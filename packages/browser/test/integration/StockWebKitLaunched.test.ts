@@ -979,6 +979,7 @@ describe("Stock WebKit, launched in automation mode", () => {
       "loads a file: HTML page, renders WebGL/WebGL2 screenshots, and plays local HTTP MP3/MP4 media",
       () =>
         launched(Effect.gen(function*() {
+          assert.strictEqual(process.env["GSK_RENDERER"], "cairo")
           const fs = yield* FileSystem.FileSystem
           const dir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-webkit-env-" })
           const htmlFile = `${dir}/page.html`
@@ -1052,7 +1053,12 @@ describe("Stock WebKit, launched in automation mode", () => {
             if (request.url === "/gl") {
               response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
               response.end(
-                `<!DOCTYPE html><body style="margin:0"><canvas id="gl" width="64" height="64" style="display:block"></canvas><canvas id="gl2" width="64" height="64" style="display:block"></canvas><div id="ref" style="width:64px;height:64px;background:rgb(0,255,0)"></div></body>`
+                `<!DOCTYPE html><body style="margin:0">
+                  <canvas id="gl" width="64" height="64" style="display:block"></canvas>
+                  <canvas id="gl-default" width="64" height="64" style="display:block"></canvas>
+                  <canvas id="gl2" width="64" height="64" style="display:block"></canvas>
+                  <div id="ref" style="width:64px;height:64px;background:rgb(0,255,0)"></div>
+                </body>`
               )
             } else if (request.url === "/media") {
               response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
@@ -1087,8 +1093,10 @@ describe("Stock WebKit, launched in automation mode", () => {
             const glInfo = yield* page.evaluateInMainWorld(() => {
               const c1 = document.getElementById("gl") as HTMLCanvasElement
               const c2 = document.getElementById("gl2") as HTMLCanvasElement
+              const defaultCanvas = document.getElementById("gl-default") as HTMLCanvasElement
               const gl = c1.getContext("webgl", { preserveDrawingBuffer: true })
               const gl2 = c2.getContext("webgl2", { preserveDrawingBuffer: true })
+              const defaultGl = defaultCanvas.getContext("webgl")
               const pixel = new Uint8Array(4)
               if (gl !== null) {
                 gl.clearColor(0, 1, 0, 1)
@@ -1098,6 +1106,10 @@ describe("Stock WebKit, launched in automation mode", () => {
               if (gl2 !== null) {
                 gl2.clearColor(0, 1, 0, 1)
                 gl2.clear(gl2.COLOR_BUFFER_BIT)
+              }
+              if (defaultGl !== null) {
+                defaultGl.clearColor(0, 1, 0, 1)
+                defaultGl.clear(defaultGl.COLOR_BUFFER_BIT)
               }
               const debug = gl?.getExtension("WEBGL_debug_renderer_info")
               return {
@@ -1117,17 +1129,19 @@ describe("Stock WebKit, launched in automation mode", () => {
             assert.isTrue(glInfo.hasWebGL, `WebGL unavailable: ${JSON.stringify(glInfo)}`)
             assert.isTrue(glInfo.hasWebGL2, `WebGL2 unavailable: ${JSON.stringify(glInfo)}`)
             assert.deepStrictEqual(glInfo.pixel, [0, 255, 0, 255])
-            const canvasPng = yield* page.screenshot({ area: { element: page.locator("#gl") } }).pipe(
-              Deadline.within("15 seconds")
-            )
             const divPng = yield* page.screenshot({ area: { element: page.locator("#ref") } }).pipe(
               Deadline.within("15 seconds")
             )
-            assert.deepStrictEqual([...canvasPng.subarray(1, 4)], [0x50, 0x4e, 0x47])
-            assert.isTrue(
-              Buffer.from(canvasPng).equals(Buffer.from(divPng)),
-              "WebGL canvas screenshot should match green div"
-            )
+            assert.deepStrictEqual([...divPng.subarray(1, 4)], [0x50, 0x4e, 0x47])
+            for (const selector of ["#gl", "#gl-default"]) {
+              const canvasPng = yield* page.screenshot({ area: { element: page.locator(selector) } }).pipe(
+                Deadline.within("15 seconds")
+              )
+              assert.isTrue(
+                Buffer.from(canvasPng).equals(Buffer.from(divPng)),
+                `WebGL canvas ${selector} screenshot should match green div`
+              )
+            }
 
             // Local-HTTP MP3/MP4 playback requires pinned GStreamer plugins on GST_PLUGIN_SYSTEM_PATH_1_0
             yield* page.goto(`${origin}/media`, { waitUntil: "load" }).pipe(Deadline.within("15 seconds"))
