@@ -156,11 +156,13 @@ export interface ChangedRequest {
   readonly seen: NetworkRequest.NetworkRequest
   /** Its body, when a change set one: empty when a change cleared it. */
   readonly body: Option.Option<Uint8Array>
+  /** The diagnostics preset of the registration that last updated this pending change. */
+  readonly preset: Diagnostics.Preset
   /**
    * Continuing it: only what changed from the request the browser paused, or why it can't be continued with these
-   * changes, so it continues unchanged. The route that made the change supplies the default preset for the reason.
+   * changes, so it continues unchanged. The registration reporting the refusal supplies the preset for the reason.
    */
-  readonly decision: Result.Result<Adapter.Decision, (preset?: Diagnostics.Preset) => string>
+  readonly decision: Result.Result<Adapter.Decision, (preset: Diagnostics.Preset) => string>
 }
 
 /** What a route said about a paused request. */
@@ -184,6 +186,7 @@ export type RouteAnswer =
 /** A route, as the model asks it. */
 export interface RouteEntry {
   readonly phase: "request" | "response" | "auth"
+  readonly preset: Diagnostics.Preset
   readonly matches: (url: string) => boolean
   /** Asks the route, in its own scope, with its own budget, about the request as the routes before it changed it. */
   readonly ask: (

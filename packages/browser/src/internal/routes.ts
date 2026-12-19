@@ -232,8 +232,9 @@ const changedTo = (
         ...HeaderFields.of(HeaderFields.fieldsOf(request.headers))
       }),
       body: Option.fromUndefinedOr(body),
+      preset,
       decision: new URL(after).protocol !== new URL(before).protocol
-        ? Result.fail((shown = preset) =>
+        ? Result.fail((shown: Diagnostics.Preset) =>
           `its new URL, ${Redaction.describeUrl(after, shown)}, has another scheme than the request's, ${
             Redaction.describeUrl(before, shown)
           }`
@@ -488,6 +489,7 @@ export const register = <E, R, P extends Route.Phase>(
     })
     const route: Model.RouteEntry = {
       phase,
+      preset,
       matches,
       ask: (obligation, paused, changed) =>
         Effect.suspend((): Effect.Effect<Model.RouteAnswer> => {
