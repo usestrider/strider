@@ -1432,14 +1432,17 @@ and visibility filters count the element as hidden. Opacity alone does not make 
 
 **Focus and scrolling don't wait for a visible element.** `focus`, `press`, and `pressSequentially` check only not
 inert by default, and `scrollIntoView` only stability, as Playwright's do: a zero-height `tabindex` sentinel focuses,
-and a `visibility: hidden` or zero-height anchor scrolls. Scrolling still needs a layout box, so `scrollIntoView` waits
-with `NotVisible` while its element has none (`display: none`), whatever its checks; a `display: contents` element
-passes when content it shows has one, and scrolls to what it renders.
-`checks: { visible: true }` opts back in.
+and a `visibility: hidden` or zero-height anchor scrolls. `checks: { visible: true }` opts back in.
+Pointer actions, `scrollIntoView`, and the `inViewport` and `receivesPointer` checks require a layout box on
+the target and on every ancestor iframe. They wait with `NotVisible` when a box is missing, even with
+`checks: { visible: false }`. A `display: contents` target uses the boxes of the content it renders.
+With `inViewport` on, a zero-area box such as a `<br>` or a zero-size element still reports `OutsideViewport`
+when it leaves no nonempty fragment in view.
 
-- **Rejected:** waiting for visibility by default, which made a zero-size focusable element or a hidden scroll target
-  time out where the browser can act on it; and dropping the wait for a box as well, which would report a scroll of a
-  `display: none` element as done.
+- **Rejected**. Requiring visibility by default for focus and scrolling would make a zero-size focusable element or
+  a hidden scroll target time out where the browser can act on it. Allowing geometry without a layout box could
+  report a scroll as done or dispatch input at the viewport origin. Reporting `OutsideViewport` for a missing box
+  suggests scrolling could bring it into view.
 
 ## Local upload transport follows launch and attach
 
