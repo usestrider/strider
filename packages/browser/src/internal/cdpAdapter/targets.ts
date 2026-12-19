@@ -321,6 +321,7 @@ const dropTargetState = (
     state,
     (request) => request.target === target || request.responder === target || requestScope(request.target) === target
   )
+  target.prefetchRedirects?.clear()
   target.proxyAuth?.clear()
   target.unroutedAuthPauses?.clear()
   // Drop input capture, drag, and hover state before returning frame ownership to the parent so `each.owner === target` matches
@@ -619,6 +620,7 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
     }
   }
   const target = state.targets.get(session)
+  target?.prefetchRedirects?.clear()
   if (target?.kind === "page" && target.page !== undefined) {
     state.control.sync(session, snapshot(state, target, target.page, false, false).pipe(Effect.scoped), crash)
   } else {
