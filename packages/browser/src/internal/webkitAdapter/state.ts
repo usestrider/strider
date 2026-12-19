@@ -91,6 +91,18 @@ export interface PageEntry {
   ended: boolean
 }
 
+export interface HeldFrameEvent {
+  readonly method: string
+  readonly params: unknown
+  readonly received: number
+}
+
+export interface FrameDiscovery {
+  readonly generation: number
+  readonly held: Array<HeldFrameEvent>
+  readonly done: Deferred.Deferred<void>
+}
+
 export interface TargetEntry {
   event: Event
   readonly targetId: string
@@ -105,6 +117,10 @@ export interface TargetEntry {
   ended: boolean
   /** Held from reading the bootstrap script's bundle through sending it. */
   bootstrapLock?: Semaphore.Semaphore | undefined
+  /** Monotonic generation invalidating in-flight `Page.getResourceTree` discovery runs. */
+  discoveryGeneration: number
+  /** Active per-target frame discovery holding events until unknown frames resolve. */
+  frameDiscovery?: FrameDiscovery | undefined
 }
 
 export interface WorkerEntry {
@@ -198,10 +214,12 @@ export interface RequestEntry {
   url: string
   readonly frame: FrameEntry | undefined
   /**
-   * The context its sizes and timing are kept in: its frame's, or for a service worker's script download, which
-   * has no frame, the registering page's.
+   * The context its sizes and timing are kept in: its frame's, or for a frameless request (such as a service worker's
+   * script download or a vanished iframe's request), its target's page's.
    */
   readonly context: ContextEntry | undefined
+  /** Whether this request is a service worker's script download (attributed to its context alone, never a page). */
+  readonly serviceWorkerScript?: boolean | undefined
   readonly navigation: NavigationEntry | undefined
   readonly worker: WorkerEntry | undefined
   /** Completes when the last hop finishes loading, or fails with the browser's error text. */

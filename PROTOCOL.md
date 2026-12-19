@@ -1323,3 +1323,39 @@ preserves the primary outcome, ignoring confirmed vanished windows and warning o
 reserves its last second for a final measurement inside the same shared five-second budget. Nested cleanup
 inherits that deadline rather than extending it; genuine operation deadlines remain timeouts. Popup defaults are attempted without confirmation,
 since there is no creation operation to receive that failure; an explicit page declaration confirms them.
+
+### Stock WebKit per-target frame discovery
+
+Stock WebKit emits no `Page.frameAttached` (QUIRKS.md, Q201), and a static `<iframe src>` or dynamic iframe whose `src`
+is set before insertion emits no initial `about:blank` `Page.frameNavigated`: its first event is
+`Network.requestWillBeSent` (or `Network.requestServedFromMemoryCache`) for the child's document, naming an unknown
+`frameId` with no `parentId`. `Page.getResourceTree()` already includes the new frame (and any ancestors) with its
+exact `parentId` before `Page.frameNavigated`, including while paused at `Network.requestIntercepted` and when parent
+and child share the same URL.
+
+When a non-provisional, non-worker page target folds a non-local `Network.requestWillBeSent` (excluding redirects of
+already-tracked requests), `Network.requestServedFromMemoryCache`, or `Page.frameNavigated` whose `parentId` is missing,
+`webkitAdapter/frameDiscovery.ts` holds that target's events in receive order and schedules a detached
+`target.session.sendSequenced(Page.getResourceTree())` under `Protocol.CommandTimeout`. When the reply arrives,
+`drainFrameDiscovery` replays held events one at a time in the worker:
+
+- Missing frames are installed top-down only for the ancestry each held event needs, emitting only `FrameAdded` (never a
+  synthetic `InitialBlank`, since WebKit emits no execution context for the pre-commit placeholder, and never eagerly
+  adding unrelated children from a later document before its `Page.frameNavigated` replays).
+- A frame no longer in `Page.getResourceTree()` (e.g. committed and detached before the fetch ran) is reconstructed from
+  queued `Page.frameNavigated` `id -> parentId` links with cycle protection.
+- If a frame is still unresolved and its event arrived after the snapshot reply (`received > treeReceived`, with
+  `treeReceived = Infinity` on fetch failure), the remaining held events trigger a fresh `Page.getResourceTree()`,
+  strictly advancing `treeReceived` and keeping the same completion `Deferred`.
+- A non-worker, non-service-worker-script request whose frame vanished before committing (removed in flight before
+  `Page.getResourceTree()` ran) falls back to `initiator: Unattributed` with `page: target.page.id` (retaining context
+  cleanup) without leaking a frame; service-worker script downloads remain context-only.
+- `Target.didCommitProvisionalTarget` and `endedEvent` flush held events before swap or target end; `lostEvent` discards
+  them before `snapshot` rebuilds the tree. `Evaluation.evaluate`, `Evaluation.settled`, `Input.contentFrameLaunched`,
+  and `Input.dispatchInputLaunched` wait for active discovery completion, signaled through `FactBuffer.onDelivered` after
+  L1's sink applies every drained fact.
+- `Urls.answeredLocally` covers `about:` alongside `data:` and `blob:` so stock WebKit's `about:srcdoc` (`status: 0`)
+  and `about:blank` error-page events neither trigger `Page.getResourceTree()` nor emit requests or routes. Failed
+  initial child loads (`canceled: false`) emit no `about:blank` error page on WebKit, so `state.errorPageFor` is only
+  set for a main frame or a child frame that already has a committed document, and cleared on `removeFrame` and
+  non-`ErrorPage` commits.
