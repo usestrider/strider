@@ -197,7 +197,11 @@ export interface Recording extends Declaration.Registration {
  *   Console locations, uncaught exception names, messages, and stacks, and browser-generated console diagnostics also
  *   follow the export preset. Under `strict`, URLs in those fields lose credentials and fragments, query values
  *   become `REDACTED`, `data:` URLs become `data:REDACTED`, and withheld URLs such as `javascript:` become
- *   `REDACTED`. In diagnostic text, redacting an unquoted script URL can remove the rest of its line.
+ *   `REDACTED`. In diagnostic text, an explicit `data URL:` label identifies an unquoted `data:` value
+ *   through the end of its line. Strict export preserves the label and replaces the value with `data:REDACTED`.
+ *   In unlabeled prose, the payload of an unquoted data URL can remain visible even under strict export
+ *   if the header contains spaces and falls outside recognized media-type syntax. Redacting an unquoted
+ *   script URL can remove the rest of its line.
  *   Console locations and stack frames retain their line and column under both presets. Under
  *   `local`, the exporter copies those fields in full. Page-authored console text is copied as recorded under
  *   both presets.

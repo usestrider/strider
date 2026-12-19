@@ -1076,7 +1076,8 @@ Adapter responsibilities:
   - a document's failed request ends its navigation: `BecameDownload` when the response said `attachment`, `NoContent` after a 204 or 205, `Superseded` by the earliest sent navigate command still waiting for its navigation to start when the request was `canceled`, since WebKit cancels the old load before the new one's request, otherwise `Failed` with the error (Q198); the error page, `about:blank`, claims no `goto` elsewhere, and one that starts while a `goto` waits fails it (Q199);
   - a document's `Network.requestWillBeSent` starts its navigation. A `Page.frameNavigated` with no request before it takes the place of a pending command to the same URL only for an `about:` URL, and no other commit without a request does: WebKit's empty-document path (`DocumentLoader::maybeLoadEmpty`), which `about:blank` takes, makes no resource load. WebKitGTK 2.54.1 cancels `about:` URLs other than `about:blank` and `about:srcdoc` before that path (`shouldCancelLoadingAboutURL`), and loads an iframe's `srcdoc` from substitute data;
   - `screenshot` is `Page.snapshotRect`, PNG at the device's scale; a JPEG or WebP is that PNG re-encoded in the main frame's main-world realm by the helper's `encodeImage`, its base64 staged in parts of 64 KiB, as a large function's declaration is, decoded by `createImageBitmap`, and written by `OffscreenCanvas.convertToBlob`, a blob of another type, as a build without that encoder writes, refused as `Unsupported`;
-  - cookies are `Page.getCookies`, `setCookie`, and `deleteCookie`, through any open page;
+  - cookies are read, written, and deleted through any open page. `Page.getCookies` and `Page.setCookie` use
+    milliseconds since the Unix epoch for expiry. The adapter converts between those values and its own seconds.
   - an adopted page's `document.readyState` is asked as its first target is set up (Q201).
 - **The engine's world** (`Runtime.engineWorld`, `Runtime.ownWorld`). Where `isolatedWorlds` is `unsupported`, the engine, the trace capture, `inspect`'s setup, and the storage reads run in the main world (Q194); a caller's `evaluate` is refused. On WebKitGTK 2.54.1 the inspector reports only `normal` execution contexts, one per frame, never `internal` or `user`, before or after `Automation.evaluateJavaScriptFunction` runs in a frame, and after a navigation; a `contextId` it hasn't reported is refused (`Missing injected script for given executionContextId`). Automation's function runs in the page's world too: it sees the page's globals, the page sees what it sets, and it fails once the page deletes `window.Node`. So there is no world to build isolated realms on. A main-world fallback for the isolated `evaluate` was rejected, since page scripts could see and change it with nothing at the call site to say so; a caller's function runs in the page's world only through a main-world call it chooses, such as `evaluateInMainWorld` or `evaluateHandleInMainWorld`, and an opt-in fallback would go through the explicit capability-fallback design.
 - **Refused input says nothing was sent:** an action whose `dispatchInput` fails `Unsupported` reports `dispatch: NotSent`, on every backend.
@@ -1116,7 +1117,7 @@ Adapter responsibilities:
   - dialogs found by `isShowingJavaScriptDialog` every 100 ms, reported `unknown` with their message, and answered by accepting, dismissing, or setting a prompt's text first, which fails for a dialog that wasn't one (Q206);
   - the viewport as the window's size, less the toolbar measured once per process; JavaScript off by `Page.overrideSetting`; media without forced colors;
   - a file input's files by `setFilesForInputFileUpload`, the element found by its path through Automation;
-  - cookies through a page of the context.
+  - cookies are read through the context's open pages with `Page.getCookies`, which reports expiry in milliseconds.
 - **`Dialog.Unknown`** (`Dialog`, `AutoResolution`, `Page.Prompt`, `Reason.PromptBlocking`; the adapter's prompt kind `unknown`). A dialog with its message, `accept`, `dismiss`, and `respond(text)`; `acceptAll` accepts it and `dismissAll` dismisses it.
 - **A context's defaults** (`browser.ts`). Where `downloads` or `fileChooser` is `unsupported`, a new context makes no download directory and arms no chooser; asked for, they fail (Q220).
 - **The CLI.** A session that launches the MiniBrowser doesn't emulate focus: its pages are windows.
@@ -1143,7 +1144,9 @@ Adapter responsibilities:
   - the engine's timers are the page's own where a clock shares its world (Q222; `clock.ts`, `engine.ts`);
   - the engine's constructors, and the evaluation helper's `Map`, `Set`, `Promise`, `RegExp`, and `TypeError`, its argument decoder's included, are the ones each document started with (`keepConstructors`, `engine.ts`; `webkitUtility.ts`): the bootstrap script keeps them in a frozen object under a registered symbol, before any script of the page's. WebKitGTK 2.54.1 doesn't run that script in a page's first `about:blank`, a popup's included, so the read of its `readyState` in the target's gate keeps them there. An opener can change its popup's window in the same task that opens it, before any command reaches the popup: a constructor it deletes then is missing for the engine, and was also missing in a same-origin document the popup then loaded. An attached page has no such script, and the engine and the helper take what the page has when each is installed. Where the page has none, the engine's error names it, and the helper reads `Promise` and `RegExp` from the language's syntax, throws an `Error` for a `TypeError`, and refuses only the values that need a `Map` or `Set`, with the browser's own error;
   - `dragTo` and files made in the page run the library's own function in the page's world where there is no other (`locator.ts`, `fileInput.ts`), and a node passed to a function is its binding as it is, since stock WebKit's `DOM.resolveNode` takes a node id only (Q229);
-  - cookies set through Automation's `addSingleCookie`, on the process's anchor window, since the inspector's `setCookie` ends the Automation session (Q230), so a context with no page open, as a storage state's, has them set at once;
+  - Launched WebKit writes cookies with `Automation.addSingleCookie` because the inspector's `Page.setCookie` ends
+    the Automation session (Q230). `Automation.addSingleCookie` takes expiry in seconds, the unit the adapter uses.
+    It sets cookies on the process's anchor window, so a context with no page open can still load cookies from storage state.
   - a trace's polled frames are PNG, since the adapter says it doesn't write JPEG itself (`writesJpeg`): its JPEG would run the encoder in the traced page at every frame (Q231; `trace.ts`);
   - `close({ runBeforeUnload: true })` refused by the backend fails with `PageError{Unsupported}` (`page.ts`), not a defect;
   - `Popup`, `Download`, and `FileChooser` subscriptions fail at once with `SubscriptionError{Unsupported}` where the backend can't report them (`Popup.ts`, `Download.ts`, `FileChooser.ts`), as filters already did.
@@ -1323,3 +1326,39 @@ preserves the primary outcome, ignoring confirmed vanished windows and warning o
 reserves its last second for a final measurement inside the same shared five-second budget. Nested cleanup
 inherits that deadline rather than extending it; genuine operation deadlines remain timeouts. Popup defaults are attempted without confirmation,
 since there is no creation operation to receive that failure; an explicit page declaration confirms them.
+
+### Stock WebKit per-target frame discovery
+
+Stock WebKit emits no `Page.frameAttached` (QUIRKS.md, Q201), and a static `<iframe src>` or dynamic iframe whose `src`
+is set before insertion emits no initial `about:blank` `Page.frameNavigated`: its first event is
+`Network.requestWillBeSent` (or `Network.requestServedFromMemoryCache`) for the child's document, naming an unknown
+`frameId` with no `parentId`. `Page.getResourceTree()` already includes the new frame (and any ancestors) with its
+exact `parentId` before `Page.frameNavigated`, including while paused at `Network.requestIntercepted` and when parent
+and child share the same URL.
+
+When a non-provisional, non-worker page target folds a non-local `Network.requestWillBeSent` (excluding redirects of
+already-tracked requests), `Network.requestServedFromMemoryCache`, or `Page.frameNavigated` whose `parentId` is missing,
+`webkitAdapter/frameDiscovery.ts` holds that target's events in receive order and schedules a detached
+`target.session.sendSequenced(Page.getResourceTree())` under `Protocol.CommandTimeout`. When the reply arrives,
+`drainFrameDiscovery` replays held events one at a time in the worker:
+
+- Missing frames are installed top-down only for the ancestry each held event needs, emitting only `FrameAdded` (never a
+  synthetic `InitialBlank`, since WebKit emits no execution context for the pre-commit placeholder, and never eagerly
+  adding unrelated children from a later document before its `Page.frameNavigated` replays).
+- A frame no longer in `Page.getResourceTree()` (e.g. committed and detached before the fetch ran) is reconstructed from
+  queued `Page.frameNavigated` `id -> parentId` links with cycle protection.
+- If a frame is still unresolved and its event arrived after the snapshot reply (`received > treeReceived`, with
+  `treeReceived = Infinity` on fetch failure), the remaining held events trigger a fresh `Page.getResourceTree()`,
+  strictly advancing `treeReceived` and keeping the same completion `Deferred`.
+- A non-worker, non-service-worker-script request whose frame vanished before committing (removed in flight before
+  `Page.getResourceTree()` ran) falls back to `initiator: Unattributed` with `page: target.page.id` (retaining context
+  cleanup) without leaking a frame; service-worker script downloads remain context-only.
+- `Target.didCommitProvisionalTarget` and `endedEvent` flush held events before swap or target end; `lostEvent` discards
+  them before `snapshot` rebuilds the tree. `Evaluation.evaluate`, `Evaluation.settled`, `Input.contentFrameLaunched`,
+  and `Input.dispatchInputLaunched` wait for active discovery completion, signaled through `FactBuffer.onDelivered` after
+  L1's sink applies every drained fact.
+- `Urls.answeredLocally` covers `about:` alongside `data:` and `blob:` so stock WebKit's `about:srcdoc` (`status: 0`)
+  and `about:blank` error-page events neither trigger `Page.getResourceTree()` nor emit requests or routes. Failed
+  initial child loads (`canceled: false`) emit no `about:blank` error page on WebKit, so `state.errorPageFor` is only
+  set for a main frame or a child frame that already has a committed document, and cleared on `removeFrame` and
+  non-`ErrorPage` commits.

@@ -24,6 +24,7 @@ import {
   UncaughtException,
   Url
 } from "@usestrider/browser"
+import * as DateTime from "effect/DateTime"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -6800,11 +6801,15 @@ register(function (self, n) {
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* Browser.newPage()
+            const target = DateTime.makeUnsafe((Math.floor(Date.now() / 1000) + 86_400) * 1000)
             yield* page.goto(
               fixtureUrl(
                 origin,
                 `<script>document.cookie = "plain=1; path=/"; ` +
-                  `document.cookie = "strict=2; path=/; SameSite=Strict"</script><p>hi</p>`
+                  `document.cookie = "strict=2; path=/; SameSite=Strict"; ` +
+                  `document.cookie = "persistent=3; path=/; expires=${
+                    DateTime.toDateUtc(target).toUTCString()
+                  }"</script><p>hi</p>`
               ),
               { waitUntil: "load" }
             )
@@ -6828,7 +6833,11 @@ register(function (self, n) {
               before.map((cookie) =>
                 cookie.name
               ),
-              ["plain", "strict"]
+              ["persistent", "plain", "strict"]
+            )
+            assert.deepStrictEqual(
+              before.map((cookie) => cookie.expires),
+              [Option.some(target), Option.none(), Option.none()]
             )
             yield* jar.clear
             for (const cookie of listed) {
@@ -6836,6 +6845,7 @@ register(function (self, n) {
                 name: cookie.name,
                 value: cookie.value,
                 scope: { domain: cookie.domain, path: cookie.path },
+                expires: Option.getOrUndefined(cookie.expires),
                 httpOnly: cookie.httpOnly,
                 secure: cookie.secure,
                 sameSite: Option.getOrUndefined(cookie.sameSite)

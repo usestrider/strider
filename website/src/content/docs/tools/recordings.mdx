@@ -257,9 +257,12 @@ A HAR is committed as a fixture or attached to a bug report, so its export leave
 - A trace follows the [diagnostics preset](/docs/errors#secrets-and-urls) active at export. Under `strict`, the
   default, URLs in console locations, uncaught exception names, messages, and stacks, and browser-generated console
   diagnostics lose credentials and fragments. Query values become `REDACTED`, `data:` URLs become
-  `data:REDACTED`, and withheld URLs such as `javascript:` become `REDACTED`. Redacting an unquoted script URL in
-  diagnostic text can remove the rest of its line. Both presets preserve line and column numbers in console
-  locations and stack frames. Under `local`, the full fields are exported.
+  `data:REDACTED`, and withheld URLs such as `javascript:` become `REDACTED`. Strict export preserves an explicit
+  `data URL:` label and redacts the unquoted `data:` value through the end of that line. In unlabeled prose,
+  the payload of an unquoted data URL can remain visible even under strict export if the header contains spaces
+  and falls outside recognized media-type syntax.
+  Redacting an unquoted script URL in diagnostic text can remove the rest of its line. Both presets preserve
+  line and column numbers in console locations and stack frames. Under `local`, the full fields are exported.
 - Under `strict`, DOM snapshots write password fields and fields filled with a `Redacted` value as `REDACTED`.
 - Page-authored console text is included as recorded under both presets. Screenshots, bodies, and DOM snapshots
   also contain page content. Treat them as a screen recording.
