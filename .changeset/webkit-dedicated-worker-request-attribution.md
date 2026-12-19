@@ -7,5 +7,5 @@ and the starting frame's navigable (across page and context events, redirects, a
 target-scoped worker lookup and collector cleanup when the worker realm ends.
 
 On Chromium, a route now receives the dedicated worker's initiator when the matching Network event follows the
-pause on its page or frame session. If that event is missing, the route uses the pause's frame attribution after a
-bounded wait.
+pause on its page or frame session, even if the event comes late. If the request ends, the session reports event
+loss, or the last worker in scope detaches first, the route uses the frame attribution available from the pause.
