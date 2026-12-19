@@ -216,19 +216,24 @@ Errors are Schemas, so they encode as data; the [`strider` CLI](/docs/agents/cli
 ## Secrets and URLs
 
 A failure's message ends up in logs, traces, and bug reports, so `Redacted` values, cookies, and typed passwords are
-left out of it, and of spans and logs. A diagnostics preset sets how much of a URL or URL pattern they show: under the
-default `strict` preset, ordinary URLs (`url.full`, logs, and inspection) keep the origin and path, redact query values,
-and drop credentials and fragments, while URL and pattern `InvalidInput` errors, `RouteError.pattern`, and
-`browser.route.pattern` span or trace attributes also withhold unparseable inputs, `javascript:` and unsafe `about:`
-URLs, non-authority URLs, `data:` payloads, non-hierarchical `URLPattern` objects, and `RegExp` route patterns.
+left out of it, and of spans and logs. Under the default `strict` diagnostics preset, ordinary URLs
+(`url.full`, logs, and inspection) keep the origin and path, redact query values, and drop credentials and fragments.
+URL and pattern validation messages, navigation and tag insertion failures, route handler warnings, event-wait hints,
+invalid CLI `--site` errors, and toolkit `control` mismatches also redact or withhold unparseable inputs,
+`javascript:` and unsafe `about:` URLs, non-authority URLs, and `data:` payloads. Opaque patterns, such as
+`RegExp` route patterns, are withheld in route diagnostics, including `RouteError.pattern` and
+`browser.route.pattern` span and trace attributes.
 
 Navigation, script tag, and style tag failures use the preset active when the failure occurs. Their messages and
 encoded reason fields show the same URL. Under `strict`, a withheld navigation URL is `None` and a withheld tag URL
-is `REDACTED`. CSP keywords such as `inline` stay visible. A trace uses the preset active at export for the recorded
-error message.
+is `REDACTED`. CSP keywords such as `inline` stay visible. Chromium WebUI navigation refusals name the host
+under both presets.
+
+Route handler warnings use the preset at registration. Event-wait timeout hints use the preset at subscription.
+Trace exports format recorded error messages, including event-wait timeouts, under the preset active at export.
 
 To see URLs and patterns whole while debugging on your own machine, apply `Diagnostics.withPreset("local")` where a
-debug run starts:
+debug run starts.
 
 ```ts title="debug.ts"
 import { NodeRuntime, NodeServices } from "@effect/platform-node"

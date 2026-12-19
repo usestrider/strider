@@ -18,7 +18,7 @@ import * as Adapter from "./adapter.ts"
 import type * as Fold from "./fold.ts"
 import * as Handoff from "./handoff.ts"
 import type * as Model from "./model.ts"
-import * as Spans from "./spans.ts"
+import * as Redaction from "./redaction.ts"
 
 /** An obligation that opened, with who decides it, as the fold chose when it opened. */
 export type Obligation =
@@ -283,7 +283,7 @@ const decideByRoutes = Effect.fnUntraced(function*(
     ? { _tag: "CancelAuth" }
     : { _tag: "Continue", overrides: Option.none() }
   // The URL as the diagnostics preset shows it
-  const shown = Spans.redactUrl(paused.request.url, yield* Diagnostics.CurrentPreset)
+  const shown = Redaction.describeUrl(paused.request.url, yield* Diagnostics.CurrentPreset)
   let changed: Model.ChangedRequest | undefined
   let matched = false
   for (const route of routes) {
@@ -320,7 +320,7 @@ const decideByRoutes = Effect.fnUntraced(function*(
   })
   if (changed !== undefined) {
     let why: Option.Option<string>
-    if (Result.isFailure(changed.decision)) why = Option.some(changed.decision.failure)
+    if (Result.isFailure(changed.decision)) why = Option.some(changed.decision.failure())
     else {
       const sent = yield* Effect.exit(adapter.resolve(obligation, changed.decision.success))
       if (Exit.isSuccess(sent)) return yield* continued(fold, adapter, paused, changed.decision.success)

@@ -24,9 +24,9 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "NetworkRequestEnd",
   noun: "a request's end",
-  describe: (filter) =>
+  describe: (filter, preset) =>
     Filters.described([
-      Filters.describeUrl(filter?.url),
+      Filters.describeUrl(filter?.url, preset),
       Filters.describeAmong("with method", filter?.method),
       Filters.describeAmong("of type", filter?.resourceType),
       Filters.describeAmong("that", filter?.end)
