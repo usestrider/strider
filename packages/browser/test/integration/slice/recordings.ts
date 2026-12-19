@@ -884,12 +884,9 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             assert.strictEqual(childFetch!.pageref, log.pages[0]!.id)
             assert.isString(childFetch!._frameref)
             assert.notStrictEqual(childFetch!._frameref, page.id)
-            // Stock WebKit reports an iframe's initial document request before Page.frameNavigated registers the frame (QUIRKS.md, Q201)
-            if (name !== "WebKit") {
-              assert.isDefined(childDoc)
-              assert.strictEqual(childDoc!.pageref, log.pages[0]!.id)
-              assert.strictEqual(childDoc!._frameref, childFetch!._frameref)
-            }
+            assert.isDefined(childDoc)
+            assert.strictEqual(childDoc!.pageref, log.pages[0]!.id)
+            assert.strictEqual(childDoc!._frameref, childFetch!._frameref)
           })),
         timeout
       )
