@@ -246,6 +246,7 @@ export interface Handover {
   finished: boolean
   readonly done: Deferred.Deferred<void>
   readonly afterwards: Array<() => void>
+  readonly owed?: ReadonlyArray<Owed> | undefined
 }
 
 const handovers = new WeakMap<ReadonlyArray<Adapter.InputEvent>, Handover>()
@@ -267,10 +268,18 @@ export const isAcknowledged = (events: ReadonlyArray<Adapter.InputEvent>): boole
  * An adapter that owes the release of what a gesture's events pressed, because the dispatch failed or was cut short,
  * says so with the events array it was given, until it knows the outcome. Until `settled`, the release is
  * uncertain: the caller's accounting records it, and `settled` clears that record. This way a release that
- * finishes after the caller has accounted for the gesture is neither lost nor sent twice.
+ * finishes after the caller has accounted for the gesture is neither lost nor sent twice. When the adapter knows
+ * the exact releases still open (such as the current pair of a multi-click sequence), it passes `owed` so unsettled
+ * accounting records those rather than reconstructing from the full `events` array.
  */
-export const handOver = (events: ReadonlyArray<Adapter.InputEvent>): void => {
-  handovers.set(events, { settled: false, finished: false, done: Deferred.makeUnsafe<void>(), afterwards: [] })
+export const handOver = (events: ReadonlyArray<Adapter.InputEvent>, owed?: ReadonlyArray<Owed>): void => {
+  handovers.set(events, {
+    settled: false,
+    finished: false,
+    done: Deferred.makeUnsafe<void>(),
+    afterwards: [],
+    ...(owed === undefined ? {} : { owed })
+  })
 }
 
 /** The adapter's release of a gesture handed over has ended, whether or not it settled it. */
@@ -289,6 +298,19 @@ export const settled = (events: ReadonlyArray<Adapter.InputEvent>): void => {
   if (handover !== undefined) handover.settled = true
 }
 
+const recordUnsettled = (
+  state: State,
+  description: string,
+  events: ReadonlyArray<Adapter.InputEvent>,
+  handover: Handover | undefined
+): void => {
+  if (handover?.owed !== undefined) {
+    if (handover.owed.length > 0) owe(state, description, handover.owed)
+    return
+  }
+  record(state, description, events)
+}
+
 /**
  * After a gesture's dispatch failed: records the release of what it may have left pressed, the buttons and keys
  * its events press that weren't already held, so the next gesture sends it first. `buttons` and `keys` stay as
@@ -302,7 +324,7 @@ export const uncertain = (state: State, description: string, events: ReadonlyArr
   if (handover !== undefined && !handover.finished) {
     state.cleanups.push(handover)
     handover.afterwards.push(() => {
-      if (!handover.settled) record(state, description, events)
+      if (!handover.settled) recordUnsettled(state, description, events, handover)
     })
     return
   }
@@ -310,7 +332,7 @@ export const uncertain = (state: State, description: string, events: ReadonlyArr
     recordAcknowledged(state, description, events)
     return
   }
-  record(state, description, events)
+  recordUnsettled(state, description, events, handover)
 }
 
 const recordAcknowledged = (state: State, description: string, events: ReadonlyArray<Adapter.InputEvent>): void => {
@@ -429,22 +451,44 @@ export const released = (state: State, definition: Keys.Definition): void => {
 
 const bits: Readonly<Record<Mouse.Button, number>> = { left: 1, right: 2, middle: 4, back: 8, forward: 16 }
 
-/** One move, press and release at the same point, with no other buttons held or modifier transitions. */
+const sameModifiers = (a: Adapter.Modifiers, b: Adapter.Modifiers): boolean =>
+  a.alt === b.alt && a.control === b.control && a.meta === b.meta && a.shift === b.shift
+
+/**
+ * One move followed by one or more press/release pairs at the same point, with the same button and modifiers and
+ * no other buttons held or modifier transitions.
+ */
 export const singleClick = (events: ReadonlyArray<Adapter.InputEvent>) => {
-  const [move, down, up] = events
+  if (events.length < 3 || events.length % 2 === 0) return undefined
+  const move = events[0]
+  const firstDown = events[1]
   if (
-    events.length !== 3 || move?._tag !== "Mouse" || down?._tag !== "Mouse" || up?._tag !== "Mouse" ||
+    move?._tag !== "Mouse" || firstDown?._tag !== "Mouse" ||
     move.type !== "move" || move.buttons !== 0 || move.button !== "none" || move.clickCount !== 0 ||
-    down.type !== "down" || down.button === "none" ||
-    down.buttons !== bits[down.button] || down.clickCount !== 1 ||
-    up.type !== "up" || up.button !== down.button || up.buttons !== 0 || up.clickCount !== 1 ||
-    move.x !== down.x || move.y !== down.y || up.x !== down.x || up.y !== down.y ||
-    [move, up].some((event) =>
-      event.modifiers.alt !== down.modifiers.alt || event.modifiers.control !== down.modifiers.control ||
-      event.modifiers.meta !== down.modifiers.meta || event.modifiers.shift !== down.modifiers.shift
-    )
+    firstDown.type !== "down" || firstDown.button === "none"
   ) return undefined
-  return [move, down, up] as const
+  const button = firstDown.button
+  const mask = bits[button]
+  const pairs: Array<
+    readonly [
+      Extract<Adapter.InputEvent, { readonly _tag: "Mouse" }>,
+      Extract<Adapter.InputEvent, { readonly _tag: "Mouse" }>
+    ]
+  > = []
+  for (let index = 1; index < events.length; index += 2) {
+    const count = (index + 1) / 2
+    const down = events[index]
+    const up = events[index + 1]
+    if (
+      down?._tag !== "Mouse" || up?._tag !== "Mouse" ||
+      down.type !== "down" || down.button !== button || down.buttons !== mask || down.clickCount !== count ||
+      down.x !== move.x || down.y !== move.y || !sameModifiers(down.modifiers, move.modifiers) ||
+      up.type !== "up" || up.button !== button || up.buttons !== 0 || up.clickCount !== count ||
+      up.x !== move.x || up.y !== move.y || !sameModifiers(up.modifiers, move.modifiers)
+    ) return undefined
+    pairs.push([down, up] as const)
+  }
+  return { move, pairs } as const
 }
 
 /** The modifier flags of what is held, with `extra`. */
