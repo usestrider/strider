@@ -1,7 +1,7 @@
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem"
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, ConsoleMessage, Diagnostics, Trace, Url } from "@usestrider/browser"
+import { Browser, ConsoleMessage, Diagnostics, Trace, UncaughtException, Url } from "@usestrider/browser"
 import * as DateTime from "effect/DateTime"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -21,6 +21,21 @@ import * as Recordings from "../src/internal/recordings.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
 
 const runtime = (fs: FileSystem.FileSystem): Runtime.Runtime => ({ fileSystem: Option.some(fs) }) as Runtime.Runtime
+
+const readTraceEvents = Effect.fnUntraced(function*(fs: FileSystem.FileSystem, archive: FilePath.Local) {
+  const entries = yield* fs.stream(archive).pipe(
+    Stream.pipeThroughChannel(Zip.decode()),
+    Stream.mapEffect((entry) =>
+      Stream.mkString(Stream.decodeText(entry.body)).pipe(
+        Effect.map((body) => [entry.header.path, body] as const)
+      )
+    ),
+    Stream.runCollect
+  )
+  const traceText = new Map(entries).get("trace.trace")
+  if (traceText === undefined) return assert.fail("Missing trace.trace")
+  return traceText.trim().split("\n").map((line) => JSON.parse(line))
+})
 
 describe("Trace.exportTrace", () => {
   it.effect("redacts console location URLs under the export preset and preserves their coordinates", () =>
@@ -54,23 +69,104 @@ describe("Trace.exportTrace", () => {
 
       for (const preset of ["strict", "local"] as const) {
         const archive = yield* trace.exportTrace(`${directory}/${preset}.zip`).pipe(Diagnostics.withPreset(preset))
-        const entries = yield* fs.stream(archive).pipe(
-          Stream.pipeThroughChannel(Zip.decode()),
-          Stream.mapEffect((entry) =>
-            Stream.mkString(Stream.decodeText(entry.body)).pipe(
-              Effect.map((body) => [entry.header.path, body] as const)
-            )
-          ),
-          Stream.runCollect
-        )
-        const traceText = new Map(entries).get("trace.trace")
-        if (traceText === undefined) return assert.fail("Missing trace.trace")
-        const locations = traceText.trim().split("\n").map((line) => JSON.parse(line))
+        const locations = (yield* readTraceEvents(fs, archive))
           .filter((event) => event.type === "console")
           .map((event) => event.location)
         const expected = preset === "strict" ? ["REDACTED", "https://example.test/script.js?token=REDACTED"] : urls
         assert.deepStrictEqual(locations, expected.map((url) => ({ url, lineNumber: 12, columnNumber: 34 })), preset)
       }
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest("").pipe(Layer.provideMerge(NodeServices.layer)))))
+
+  it.effect("applies the export preset to URLs in page errors and browser console diagnostics", () =>
+    Effect.gen(function*() {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const page = yield* Browser.newPage()
+      const trace = yield* Trace.record(page)
+      const events = Handles.page(page).entry.events
+      const origin = { _tag: "Page", page: page.id } as const
+      const url = "https://reader:trace-password@example.test/script.js?token=trace-token#trace-fragment"
+      const safeUrl = "https://example.test/script.js?token=REDACTED"
+      const message = `Failed to load "${url}"`
+      const corsText = `Access to fetch at '${url}' has been blocked by CORS policy.`
+      const stack = [
+        `Error: ${message}`,
+        `    at load (${url}:12:34)`,
+        "    at run (javascript:void('trace-script-payload'):56:78)",
+        "    at data:text/javascript,traceDataPayload():90:12"
+      ].join("\n")
+      for (
+        const exception of [
+          { kind: "thrown", name: "Error", message, stack: Option.some(stack) },
+          { kind: "unknown", name: "Error", message: corsText, stack: Option.none() }
+        ] as const
+      ) {
+        Events.publish(
+          events.exception,
+          new UncaughtException.UncaughtException({
+            ...exception,
+            stackTrace: [],
+            location: Option.none(),
+            origin,
+            at: Adapter.now()
+          })
+        )
+      }
+      for (const source of [{ _tag: "Browser", category: "security" }, { _tag: "Page", method: "error" }] as const) {
+        Events.publish(
+          events.console,
+          new ConsoleMessage.ConsoleMessage({
+            level: "error",
+            text: corsText,
+            location: Option.none(),
+            stackTrace: [],
+            origin,
+            frame: Option.none(),
+            source,
+            timestamp: DateTime.makeUnsafe(0),
+            at: Adapter.now()
+          })
+        )
+      }
+      yield* TestClock.adjust("1 millis")
+
+      const exported = yield* Effect.forEach(["local", "strict"] as const, (preset) =>
+        Effect.gen(function*() {
+          const archive = yield* trace.exportTrace(`${directory}/${preset}.zip`).pipe(Diagnostics.withPreset(preset))
+          const events = yield* readTraceEvents(fs, archive)
+          return {
+            preset,
+            exceptions: events.filter((event) => event.type === "event" && event.method === "pageError")
+              .map((event) => event.params.error.error),
+            consoleText: events.filter((event) => event.type === "console").map((event) => event.text)
+          }
+        }))
+      const safeMessage = `Failed to load "${safeUrl}"`
+      const safeCorsText = corsText.replace(url, safeUrl)
+      assert.deepStrictEqual(exported, [
+        {
+          preset: "local",
+          exceptions: [{ name: "Error", message, stack }, { name: "Error", message: corsText }],
+          consoleText: [corsText, corsText]
+        },
+        {
+          preset: "strict",
+          exceptions: [
+            {
+              name: "Error",
+              message: safeMessage,
+              stack: [
+                `Error: ${safeMessage}`,
+                `    at load (${safeUrl}:12:34)`,
+                "    at run (REDACTED:56:78)",
+                "    at data:REDACTED:90:12"
+              ].join("\n")
+            },
+            { name: "Error", message: safeCorsText }
+          ],
+          consoleText: [safeCorsText, corsText]
+        }
+      ])
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest("").pipe(Layer.provideMerge(NodeServices.layer)))))
 })
 
