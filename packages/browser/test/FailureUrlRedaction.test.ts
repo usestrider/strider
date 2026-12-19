@@ -408,25 +408,75 @@ describe("diagnostics for navigation and tag failures", () => {
       }
     }).pipe(Effect.scoped, Effect.provide(invalidSelectorLayer("div"))))
 
+  const relativeLocatorCases = [
+    [
+      `a[href="/reset?token=private-relative-token#private-fragment"]`,
+      `a[href="/reset?token=REDACTED"]`
+    ],
+    [
+      `iframe[src='//reader:private-password@cdn.example.test/embed?key=private-protocol-relative']`,
+      `iframe[src='//cdn.example.test/embed?key=REDACTED']`
+    ],
+    [
+      `a[href="?token=private-query-only"]`,
+      `a[href="?token=REDACTED"]`
+    ],
+    [
+      `a[href^="../reset?token=private-parent-relative"][href$="#private-anchor"]`,
+      `a[href^="../reset?token=REDACTED"][href$=""]`
+    ],
+    [
+      `a[ping="/audit?t=private-first //cdn.example.test/notice?t=private-second#private-anchor"]`,
+      `a[ping="/audit?t=REDACTED //cdn.example.test/notice?t=REDACTED"]`
+    ],
+    [
+      `img[srcset="../small.png?t=private-small 1x, data:image/png,private-data 2x, //cdn.example.test/large.png?t=private-large 3x"]`,
+      `img[srcset="../small.png?t=REDACTED 1x, data:REDACTED 2x, //cdn.example.test/large.png?t=REDACTED 3x"]`
+    ]
+  ] as const
+
   it.effect("strict locator descriptions redact query values of relative URLs in URL attributes", () =>
     Effect.gen(function*() {
       const page = yield* Browser.newPage()
-      for (
-        const [selector, secret] of [
-          [`a[href="/reset?token=private-relative-token"]`, "private-relative-token"],
-          [`iframe[src='//cdn.example.test/embed?key=private-protocol-relative']`, "private-protocol-relative"],
-          [`a[href="?token=private-query-only"]`, "private-query-only"]
-        ] as const
-      ) {
+      for (const [selector, shown] of relativeLocatorCases) {
         const locator = page.locator(selector)
         const local = yield* locator.readText.pipe(Diagnostics.withPreset("local"), Effect.flip)
         const strict = yield* locator.readText.pipe(Diagnostics.withPreset("strict"), Effect.flip)
         assert(Locator.isLocatorError(local) && Locator.isLocatorError(strict))
         expect.soft(local.locator, selector).toBe(`page.locator(${JSON.stringify(selector)})`)
-        expect.soft(strict.locator, selector).not.toContain(secret)
-        expect.soft(strict.message, selector).not.toContain(secret)
+        expect.soft(strict.locator, selector).toBe(`page.locator(${JSON.stringify(shown)})`)
+        expect.soft(strict.message, selector).not.toContain("private-")
       }
     }).pipe(Effect.scoped, Effect.provide(invalidSelectorLayer("a"))))
+
+  it.effect("a local recording exports relative locator URLs in strict trace parameters and error hints", () => {
+    const selector = relativeLocatorCases.map(([raw]) => raw).join(", ") + " ["
+    const shown = relativeLocatorCases.map(([, strict]) => strict).join(", ") + " ["
+    return Effect.gen(function*() {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const page = yield* Browser.newPage()
+      const trace = yield* Trace.record(page).pipe(Diagnostics.withPreset("local"))
+      const localError = yield* page.locator(selector).readText.pipe(Diagnostics.withPreset("local"), Effect.flip)
+      for (const preset of ["strict", "local"] as const) {
+        const archive = path.join(directory, `${preset}.zip`)
+        yield* trace.exportTrace(archive).pipe(Diagnostics.withPreset(preset))
+        const events = yield* traceEvents(archive)
+        const before = events.find((event) => event.type === "before" && event.title === "Locator.readText")
+        const after = events.find((event) => event.type === "after" && event.callId === before?.callId)
+        const expected = `page.locator(${JSON.stringify(preset === "strict" ? shown : selector)})`
+        expect.soft(before?.params["browser.locator"], preset).toBe(expected)
+        if (preset === "strict") {
+          expect.soft(after?.error?.message).toContain(expected)
+          expect.soft(after?.error?.message).toContain(`Invalid selector: ${shown}`)
+          expect.soft(JSON.stringify(events)).not.toContain("private-")
+        } else {
+          expect.soft(after?.error?.message).toBe(localError.message)
+        }
+      }
+    }).pipe(Effect.scoped, Effect.provide(invalidSelectorLayer(selector).pipe(Layer.provideMerge(NodeServices.layer))))
+  })
 
   it("locator descriptions withhold non-authority URLs under strict, as other URL fields do", () => {
     for (
