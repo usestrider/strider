@@ -49,6 +49,7 @@ import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Launch from "./launch.ts"
 import * as Link from "./link.ts"
+import { mediaOverride, refuseWebKitMedia } from "./mediaEmulation.ts"
 import * as Operation from "./operation.ts"
 import * as OperationKey from "./operationKey.ts"
 import * as ProtocolClient from "./protocolClient.ts"
@@ -170,16 +171,19 @@ export const launchScale = (options: ProcessOptions): number => options.deviceSc
 export const wholeScales =
   "a whole number, set as the context is created: each context's MiniBrowser takes its scale at launch (GDK_SCALE)"
 
-/** Refuses a default context whose viewport's scale its process can't launch at, before the browser starts. */
+/** Refuses default context emulation its process can't apply, before the browser starts. */
 export const refuseDefault = (options: UserContext.Options): Reason.Unsupported | undefined => {
   const scale = options.emulation?.viewport?.deviceScaleFactor
-  return scale === undefined || isLaunchScale(scale)
-    ? undefined
-    : new Reason.Unsupported({
+  if (scale !== undefined && !isLaunchScale(scale)) {
+    return new Reason.Unsupported({
       capability: "emulation.viewport.deviceScaleFactor",
       backend: "WebKit",
       hint: wholeScales
     })
+  }
+  const media = options.emulation?.media
+  const refused = media === undefined ? undefined : refuseWebKitMedia(mediaOverride(media))
+  return refused === undefined ? undefined : new Reason.Unsupported({ ...refused, backend: "WebKit" })
 }
 
 /** A context's browser process, and its Automation session. */
