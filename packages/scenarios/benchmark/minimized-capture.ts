@@ -3,7 +3,9 @@
 // using Strider's own CDP transport for window bounds control (no Playwright controller, no flag wrapper).
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { Browser, Deadline, Pixels } from "@usestrider/browser"
+import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
 import * as Stream from "effect/Stream"
 import * as assert from "node:assert/strict"
@@ -226,7 +228,7 @@ interface StepRecord {
   readonly pngSha256?: string | undefined
   readonly pngFile?: string | undefined
   readonly proofBefore: NativeMinimizedProof
-  readonly proofAfter: NativeMinimizedProof
+  readonly proofAfter?: NativeMinimizedProof | undefined
   readonly verification?: CaptureVerificationResult | undefined
   readonly error?: string | undefined
 }
@@ -508,26 +510,34 @@ try {
           else verifyVisibleProof(proofBefore, `${label} (before)`)
           const metrics = yield* readMetrics()
           const t0 = performance.now()
-          let png: Uint8Array | undefined
-          let verification: CaptureVerificationResult | undefined
-          let failure: string | undefined
-          try {
-            png = yield* captureFor(kind).pipe(Deadline.within("15 seconds"))
-            verification = verifyCaptureGeometryAndPixels(png, kind, state, metrics, CLIP_RECT)
-          } catch (error) {
-            failure = error instanceof Error ? error.stack ?? error.message : String(error)
-            if (!config.continueOnError) throw error
-          }
+          const capture = yield* Effect.exit(captureFor(kind).pipe(Deadline.within("15 seconds")))
           const captureMs = performance.now() - t0
-          const proofAfter = yield* readProof()
-          if (expectMinimized) verifyMinimizedProof(proofAfter, `${label} (after)`)
-          else verifyVisibleProof(proofAfter, `${label} (after)`)
-
+          const png = Exit.isSuccess(capture) ? capture.value : undefined
           let pngFile: string | undefined
           if (png !== undefined && config.pngDir !== undefined) {
             pngFile = path.join(config.pngDir, `${label}.png`)
             fs.writeFileSync(pngFile, png)
           }
+
+          const verified = Exit.isFailure(capture)
+            ? Exit.failCause(capture.cause)
+            : yield* Effect.exit(
+              Effect.sync(() => verifyCaptureGeometryAndPixels(capture.value, kind, state, metrics, CLIP_RECT))
+            )
+          const verification = Exit.isSuccess(verified) ? verified.value : undefined
+          const after = yield* Effect.exit(readProof())
+          const proofAfter = Exit.isSuccess(after) ? after.value : undefined
+          const checkedProof = Exit.isFailure(after)
+            ? Exit.failCause(after.cause)
+            : yield* Effect.exit(Effect.sync(() => {
+              if (expectMinimized) verifyMinimizedProof(after.value, `${label} (after)`)
+              else verifyVisibleProof(after.value, `${label} (after)`)
+            }))
+          const failures = [
+            ...(Exit.isFailure(verified) ? [Cause.pretty(verified.cause)] : []),
+            ...(Exit.isFailure(checkedProof) ? [`After capture: ${Cause.pretty(checkedProof.cause)}`] : [])
+          ]
+          const failure = failures.length === 0 ? undefined : failures.join("\n")
           const stepRecord: StepRecord = {
             label,
             stateId: state.id,
@@ -553,6 +563,10 @@ try {
                 : `FAIL ${failure.split("\n")[0]}`
             }\n`
           )
+          if (!config.continueOnError) {
+            if (Exit.isFailure(verified)) return yield* verified
+            if (Exit.isFailure(checkedProof)) return yield* checkedProof
+          }
         })
 
         // 1. Bring page to front and verify visible baseline before minimizing

@@ -267,7 +267,11 @@ if (config.mode === "uninstrumented") {
   const byCase = Object.fromEntries(
     selectedCases.map((entry) => {
       const measured = samples.filter((s) => s.caseName === entry.name && !s.warmup).map((s) => s.wallMs)
-      return [entry.name, { count: measured.length, wall: summarizeDistribution(measured, false), samples: measured }]
+      return [entry.name, {
+        count: measured.length,
+        wall: summarizeDistribution(measured, "positive"),
+        samples: measured
+      }]
     })
   )
   const payload = {
@@ -466,7 +470,7 @@ if (config.mode === "uninstrumented") {
                 sessionId: pending.sessionId,
                 sendAt: pending.sendAt,
                 recvAt,
-                responseBytes: Buffer.byteLength(message)
+                responseBytes: message.length
               })
             }
             return true

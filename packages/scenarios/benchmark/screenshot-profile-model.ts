@@ -178,6 +178,7 @@ export interface SampleAttribution {
   readonly mode: ProfileMode
   readonly wallMs: number
   readonly preCommands: ReadonlyArray<{ readonly phase: string; readonly ms: number }>
+  readonly interCommands: SampleAttribution["preCommands"]
   readonly postCommands: ReadonlyArray<{ readonly phase: string; readonly ms: number }>
   readonly captures: ReadonlyArray<CaptureAttribution>
   readonly totals: SampleTotals
@@ -209,10 +210,13 @@ const sumBounded = (intervals: ReadonlyArray<BoundedInterval>): BoundedInterval 
   return bounded(min, max)
 }
 
-export const summarizeDistribution = (values: ReadonlyArray<number>, allowZero = true): Distribution => {
+export const summarizeDistribution = (
+  values: ReadonlyArray<number>,
+  range: "signed" | "nonnegative" | "positive" = "nonnegative"
+): Distribution => {
   if (
     values.length === 0 ||
-    values.some((n) => !Number.isFinite(n) || (allowZero ? n < 0 : n <= 0))
+    values.some((n) => !Number.isFinite(n) || (range === "nonnegative" && n < 0) || (range === "positive" && n <= 0))
   ) {
     throw new Error(`Invalid timing distribution: ${JSON.stringify(values.slice(0, 5))}`)
   }
@@ -456,6 +460,11 @@ export const attributeSample = (input: AttributeSampleInput): SampleAttribution 
 
   const preCommands = input.commands
     .filter((cmd) => cmd.sendAt < firstCapture.sendAt)
+    .map((cmd) => ({ phase: cmd.phase, ms: cmd.recvAt - cmd.sendAt }))
+  const interCommands = input.commands
+    .filter((cmd) =>
+      cmd.method !== "Page.captureScreenshot" && cmd.sendAt > firstCapture.sendAt && cmd.sendAt < lastCapture.sendAt
+    )
     .map((cmd) => ({ phase: cmd.phase, ms: cmd.recvAt - cmd.sendAt }))
   const postCommands = input.commands
     .filter((cmd) => cmd.sendAt > lastCapture.sendAt)
@@ -741,6 +750,7 @@ export const attributeSample = (input: AttributeSampleInput): SampleAttribution 
     mode: input.mode,
     wallMs,
     preCommands,
+    interCommands,
     postCommands,
     captures,
     totals,
@@ -785,12 +795,12 @@ export const compareObserverOverhead = (input: {
 }): ReadonlyArray<ModeComparison> => {
   const names = Object.keys(input.uninstrumented)
   return names.map((caseName) => {
-    const base = summarizeDistribution(input.uninstrumented[caseName]!, false)
+    const base = summarizeDistribution(input.uninstrumented[caseName]!, "positive")
     const wireDist = input.wire?.[caseName] !== undefined
-      ? summarizeDistribution(input.wire[caseName]!, false)
+      ? summarizeDistribution(input.wire[caseName]!, "positive")
       : undefined
     const traceDist = input.trace?.[caseName] !== undefined
-      ? summarizeDistribution(input.trace[caseName]!, false)
+      ? summarizeDistribution(input.trace[caseName]!, "positive")
       : undefined
     return {
       caseName,
@@ -808,9 +818,9 @@ export const summarizeCaseAttribution = (samples: ReadonlyArray<SampleAttributio
   const measured = samples.filter((s) => !s.warmup)
   assert.ok(measured.length > 0, "No measured samples to summarize")
   const mode = measured[0]!.mode
-  const wall = summarizeDistribution(measured.map((s) => s.wallMs), false)
+  const wall = summarizeDistribution(measured.map((s) => s.wallMs), "positive")
   const preCapture = summarizeDistribution(measured.map((s) => s.totals.preCaptureMs))
-  const wireCapture = summarizeDistribution(measured.map((s) => s.totals.wireCaptureMs), false)
+  const wireCapture = summarizeDistribution(measured.map((s) => s.totals.wireCaptureMs), "positive")
   const pipeStream = summarizeDistribution(measured.map((s) => s.totals.pipeStreamMs))
   const utf8Decode = summarizeDistribution(measured.map((s) => s.totals.utf8DecodeMs))
   const jsonParse = summarizeDistribution(measured.map((s) => s.totals.jsonParseMs))
@@ -821,11 +831,11 @@ export const summarizeCaseAttribution = (samples: ReadonlyArray<SampleAttributio
   const maxAbsResidualMs = Math.max(...measured.map((s) => Math.abs(s.totals.unresolvedResidualMs)))
   const responseBytes = summarizeDistribution(
     measured.map((s) => s.captures.reduce((sum, c) => sum + c.responseBytes, 0)),
-    false
+    "positive"
   )
   const chunkCount = summarizeDistribution(
     measured.map((s) => s.captures.reduce((sum, c) => sum + c.chunkCount, 0)),
-    false
+    "positive"
   )
 
   if (mode !== "trace") {
@@ -859,7 +869,9 @@ export const summarizeCaseAttribution = (samples: ReadonlyArray<SampleAttributio
     wall,
     preCapture,
     wireCapture,
-    dispatchMid: summarizeDistribution(measured.map((s) => s.totals.dispatchMs!.mid)),
+    dispatchMin: summarizeDistribution(measured.map((s) => s.totals.dispatchMs!.min), "signed"),
+    dispatchMid: summarizeDistribution(measured.map((s) => s.totals.dispatchMs!.mid), "signed"),
+    dispatchMax: summarizeDistribution(measured.map((s) => s.totals.dispatchMs!.max), "signed"),
     syncAndReadback: summarizeDistribution(measured.map((s) => s.totals.syncAndReadbackMs!)),
     subSplitAvailableCount,
     browserPreCopy: allSubSplit ? summarizeDistribution(measured.map((s) => s.totals.browserPreCopyMs!)) : null,
@@ -868,8 +880,17 @@ export const summarizeCaseAttribution = (samples: ReadonlyArray<SampleAttributio
     vizCopyReadback: allSubSplit ? summarizeDistribution(measured.map((s) => s.totals.vizCopyReadbackMs!)) : null,
     vizResultTransfer: allSubSplit ? summarizeDistribution(measured.map((s) => s.totals.vizResultTransferMs!)) : null,
     encodePng: summarizeDistribution(measured.map((s) => s.totals.encodePngMs!)),
+    postEncodeToFirstChunkMin: summarizeDistribution(
+      measured.map((s) => s.totals.postEncodeToFirstChunkMs!.min),
+      "signed"
+    ),
     postEncodeToFirstChunkMid: summarizeDistribution(
-      measured.map((s) => Math.max(0, s.totals.postEncodeToFirstChunkMs!.mid))
+      measured.map((s) => s.totals.postEncodeToFirstChunkMs!.mid),
+      "signed"
+    ),
+    postEncodeToFirstChunkMax: summarizeDistribution(
+      measured.map((s) => s.totals.postEncodeToFirstChunkMs!.max),
+      "signed"
     ),
     pipeStream,
     utf8Decode,

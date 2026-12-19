@@ -208,6 +208,19 @@ describe("screenshot pipeline attribution", () => {
     expect(result.captures[0]!.native!.postEncodeToFirstChunkMs.max).toBeCloseTo(0.50, 6)
   })
 
+  it("preserves signed clock bounds when the post-encode midpoint is negative", () => {
+    const input = makeBaseInput()
+    input.pipeFrames[0]!.firstChunkAt = 57.02
+    const summary = summarizeCaseAttribution([attributeSample(input)])
+    expect(summary.mode).toBe("trace")
+    if (summary.mode !== "trace") throw new Error("Expected a trace summary")
+    expect(summary.dispatchMin.median).toBeCloseTo(0, 6)
+    expect(summary.dispatchMax.median).toBeCloseTo(0.15, 6)
+    expect(summary.postEncodeToFirstChunkMin.median).toBeCloseTo(-0.13, 6)
+    expect(summary.postEncodeToFirstChunkMid.median).toBeCloseTo(-0.055, 6)
+    expect(summary.postEncodeToFirstChunkMax.median).toBeCloseTo(0.02, 6)
+  })
+
   it("explicitly marks syncSubSplit unavailable instead of guessing when Viz CopyOutputRequest events are absent", () => {
     const input = makeBaseInput()
     const stripped: NativeTraceDocument = {
@@ -308,6 +321,14 @@ describe("screenshot pipeline attribution", () => {
           responseBytes: 12_000
         },
         {
+          id: 34,
+          phase: "Page.getLayoutMetrics",
+          method: "Page.getLayoutMetrics",
+          sendAt: 68,
+          recvAt: 69,
+          responseBytes: 500
+        },
+        {
           id: 35,
           phase: "Page.captureScreenshot",
           method: "Page.captureScreenshot",
@@ -355,6 +376,7 @@ describe("screenshot pipeline attribution", () => {
       minCalibrationMatches: 2
     })
     expect(result.captures).toHaveLength(2)
+    expect(result.interCommands).toEqual([{ phase: "Page.getLayoutMetrics", ms: 1 }])
     expect(result.totals.syncAndReadbackMs).toBeCloseTo(33.0 + 12.0, 6)
     expect(result.totals.encodePngMs).toBeCloseTo(4.0 + 3.5, 6)
     expect(result.totals.interCaptureMs).toBeCloseTo(70 - 60.2, 6)
