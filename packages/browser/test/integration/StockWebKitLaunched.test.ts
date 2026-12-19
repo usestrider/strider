@@ -83,6 +83,26 @@ const launched = Effect.fnUntraced(function*<A, E, R>(effect: Effect.Effect<A, E
   )
 }, Effect.scoped)
 
+/** Thread names from the WebKit web processes descended from this test worker. */
+const webProcessThreads = Effect.fnUntraced(function*(
+  fs: FileSystem.FileSystem,
+  pid: string
+): Effect.fn.Return<ReadonlyArray<string>> {
+  const command = yield* fs.readFileString(`/proc/${pid}/cmdline`).pipe(Effect.orElseSucceed(() => ""))
+  if (command.split("\0", 1)[0]?.endsWith("/WebKitWebProcess")) {
+    const tids = yield* fs.readDirectory(`/proc/${pid}/task`).pipe(Effect.orElseSucceed(() => []))
+    return yield* Effect.forEach(tids, (tid) =>
+      fs.readFileString(`/proc/${pid}/task/${tid}/comm`).pipe(
+        Effect.map((name) => name.trim()),
+        Effect.orElseSucceed(() => "")
+      ))
+  }
+  const children = yield* fs.readFileString(`/proc/${pid}/task/${pid}/children`).pipe(
+    Effect.orElseSucceed(() => "")
+  )
+  return (yield* Effect.forEach(children.match(/\d+/g) ?? [], (child) => webProcessThreads(fs, child))).flat()
+})
+
 /** Register cleanup before binding, including failed or interrupted binds. */
 const listen = Effect.fnUntraced(function*(server: Server, port: number) {
   yield* Effect.addFinalizer(() => Effect.sync(() => server.close()))
@@ -1083,7 +1103,7 @@ describe("Stock WebKit, launched in automation mode", () => {
           const origin = `http://127.0.0.1:${address.port}`
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* Browser.newPage()
-            // file: HTML load requires shared-mime-info on XDG_DATA_DIRS
+            // Load local HTML in the integration shell, which provides the MIME database.
             yield* page.goto(pathToFileURL(htmlFile).href, { waitUntil: "load" })
             assert.strictEqual(yield* page.title, "Local file")
             assert.strictEqual(yield* page.locator("p").readText, "loaded")
@@ -1111,23 +1131,20 @@ describe("Stock WebKit, launched in automation mode", () => {
                 defaultGl.clearColor(0, 1, 0, 1)
                 defaultGl.clear(defaultGl.COLOR_BUFFER_BIT)
               }
-              const debug = gl?.getExtension("WEBGL_debug_renderer_info")
               return {
                 hasWebGL: gl !== null,
                 hasWebGL2: gl2 !== null,
-                renderer: gl === null ? null : String(gl.getParameter(gl.RENDERER)),
-                vendor: gl === null ? null : String(gl.getParameter(gl.VENDOR)),
-                unmaskedRenderer: gl !== null && debug != null
-                  ? String(gl.getParameter(debug.UNMASKED_RENDERER_WEBGL))
-                  : null,
-                unmaskedVendor: gl !== null && debug != null
-                  ? String(gl.getParameter(debug.UNMASKED_VENDOR_WEBGL))
-                  : null,
                 pixel: [...pixel]
               }
             }).pipe(Deadline.within("15 seconds"))
             assert.isTrue(glInfo.hasWebGL, `WebGL unavailable: ${JSON.stringify(glInfo)}`)
             assert.isTrue(glInfo.hasWebGL2, `WebGL2 unavailable: ${JSON.stringify(glInfo)}`)
+            // WebKit masks the actual driver even in WEBGL_debug_renderer_info.
+            const threads = yield* webProcessThreads(fs, String(process.pid))
+            assert.isTrue(
+              threads.some((name) => /^llvmpipe-\d+$/.test(name)),
+              `Expected llvmpipe workers in WebKitWebProcess. Found: ${threads.join(", ")}`
+            )
             assert.deepStrictEqual(glInfo.pixel, [0, 255, 0, 255])
             const divPng = yield* page.screenshot({ area: { element: page.locator("#ref") } }).pipe(
               Deadline.within("15 seconds")
