@@ -19,6 +19,7 @@ import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as BidiContexts from "../src/internal/bidiAdapter/contexts.ts"
 import * as BidiDeclare from "../src/internal/bidiAdapter/declare.ts"
+import * as BidiObligations from "../src/internal/bidiAdapter/obligations.ts"
 import * as BidiState from "../src/internal/bidiAdapter/state.ts"
 import * as BidiTree from "../src/internal/bidiAdapter/tree.ts"
 import * as Windows from "../src/internal/bidiAdapter/windows.ts"
@@ -723,6 +724,64 @@ describe("BiDi closePage", () => {
       assert.deepStrictEqual(state.endedPages.get(page.id), new Target.PageClosed({ by: "script" }))
     }))
 
+  it.effect("restores JavaScript on a surviving page when its override expires during close preparation", () =>
+    Effect.gen(function*() {
+      const counting = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<void, Protocol.ProtocolError>()
+      const { page, state } = yield* makeBidi((command) => {
+        if (command.method === "browsingContext.getTree") {
+          return Deferred.succeed(counting, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+        }
+        if (command.method === "script.evaluate") {
+          const enabled = String(command.params.expression).includes("bc.allowJavascript = true")
+          return Effect.succeed({ type: "success", result: { type: "boolean", value: enabled } })
+        }
+        return Effect.succeed({})
+      })
+      state.systemAccess = { _tag: "Present", chrome: "chrome" as BrowsingContext.BrowsingContext }
+      const lifetime = yield* Scope.make()
+      yield* BidiDeclare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Override",
+        override: { _tag: "JavaScriptEnabled", enabled: false }
+      }).pipe(Effect.provideService(Scope.Scope, lifetime))
+      assert.strictEqual(page.scriptsWritten, false)
+      const close = yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      yield* Deferred.await(counting)
+      yield* Scope.close(lifetime, Exit.void)
+      yield* Deferred.fail(reply, refused("browsingContext.getTree"))
+      const error = yield* Fiber.join(close).pipe(Effect.flip)
+      assert.strictEqual(error.reason._tag, "Protocol")
+      assert.strictEqual(page.scriptsWritten, true)
+    }))
+
+  it.effect("keeps the last tab's spare when a prompt stays during a forced close", () =>
+    Effect.gen(function*() {
+      const prompted = yield* Deferred.make<void>()
+      const forced = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const { page, state } = yield* makeBidi((command) => {
+        if (command.method === "browsingContext.getTree") return Effect.succeed({ contexts: [{ context: "P1" }] })
+        if (command.method === "browsingContext.create") return Effect.succeed({ context: "blank" })
+        if (command.method !== "browsingContext.close") return Effect.succeed({})
+        const sent = command.params.promptUnload === true ? prompted : forced
+        return Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(release)))
+      })
+      const events = BidiObligations.register(Kit.handlers<BidiState.Event>())
+      yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: true })
+      yield* Deferred.await(prompted)
+      events.apply("browsingContext.userPromptOpened", { context: page.bidi, type: "beforeunload", message: "" }, {
+        state
+      })
+      const close = yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      yield* Deferred.await(forced)
+      assert.isDefined(page.closing)
+      assert.strictEqual(state.obligations.size, 1)
+      events.apply("browsingContext.userPromptClosed", { context: page.bidi, accepted: false }, { state })
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(close)
+      assert.strictEqual(Windows.of(state).pages.get(page.bidi), "blank")
+    }))
+
   it.effect("takes back a blank tab added for a forced close the live page refused", () =>
     Effect.gen(function*() {
       const { page, sent, state } = yield* makeBidi((command) => {
@@ -765,6 +824,7 @@ describe("BiDi closePage", () => {
           sent.filter((cmd) => cmd.method === "browsingContext.close" && cmd.params.context === page.bidi),
           []
         )
+        assert.deepStrictEqual(state.endedPages.get(page.id), new Target.PageClosed({ by: "script" }))
         assert.isFalse(Windows.of(state).pages.has(page.bidi))
         assert.isTrue(
           Windows.of(state).idle.includes("blank") ||
