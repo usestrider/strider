@@ -47,13 +47,17 @@ const isUrlPattern = (pattern: string): boolean =>
 export const normalize = (pattern: Url.Pattern | string): string =>
   pattern.includes("*") || isUrlPattern(pattern) ? pattern : URL.parse(pattern)?.href ?? pattern
 
+const objectToString = Object.prototype.toString
+const functionToString = Function.prototype.toString
+const nativeToStringSource = functionToString.call(objectToString)
+
 type BrandResult =
   | { readonly _tag: "Ok"; readonly value: string }
   | { readonly _tag: "Failed"; readonly error: unknown }
 
 const brandOf = (value: unknown): BrandResult => {
   try {
-    return { _tag: "Ok", value: Object.prototype.toString.call(value) }
+    return { _tag: "Ok", value: objectToString.call(value) }
   } catch (error) {
     return { _tag: "Failed", error }
   }
@@ -112,29 +116,13 @@ const classify = (filter: unknown): Classified => {
   return { _tag: "Other", value: filter, brand: brand.value }
 }
 
-const nativeToStringSource = Function.prototype.toString.call(Object.prototype.toString)
-
-const isRootObjectToString = (value: object, fn: unknown): boolean => {
-  if (fn === Object.prototype.toString) return true
+const isObjectToString = (fn: unknown): boolean => {
+  if (fn === objectToString) return true
   if (typeof fn !== "function") return false
   try {
-    const seen = new Set<object>()
-    let current: object | null = value
-    let rootProto: object | null = null
-    while (current !== null) {
-      if (seen.has(current)) return false
-      seen.add(current)
-      const next = Object.getPrototypeOf(current)
-      if (next === null) {
-        rootProto = current === value ? null : current
-        break
-      }
-      current = next
-    }
-    if (rootProto === null) return false
-    if (Object.getOwnPropertyDescriptor(rootProto, "toString")?.value !== fn) return false
-    if (Function.prototype.toString.call(fn) !== nativeToStringSource) return false
-    return Reflect.apply(fn, null, []) === "[object Null]"
+    return functionToString.call(fn) === nativeToStringSource &&
+      Reflect.apply(fn, null, []) === "[object Null]" &&
+      Reflect.apply(fn, undefined, []) === "[object Undefined]"
   } catch {
     return false
   }
@@ -146,8 +134,8 @@ const isPrimitive = (value: unknown): boolean =>
 const primitiveToString = (value: unknown): string => typeof value === "symbol" ? "[Unreadable]" : String(value)
 
 /**
- * Formats a rejected non-string/non-pattern value without re-reading `Symbol.toStringTag` when `toString` is the
- * root `Object.prototype.toString` (in this realm or another), mirroring `ToString(ToPrimitive(value, "string"))`.
+ * Formats a rejected value using string conversion order. A conversion method that is
+ * `Object.prototype.toString` from any realm uses the captured brand to avoid re-reading `Symbol.toStringTag`.
  */
 const formatOther = (value: unknown, brand: string | undefined): string => {
   if (brand === undefined || typeof value !== "object" || value === null) return guardedString(value)
@@ -155,17 +143,19 @@ const formatOther = (value: unknown, brand: string | undefined): string => {
     const exotic = (value as Record<PropertyKey, unknown>)[Symbol.toPrimitive]
     if (exotic !== undefined && exotic !== null) {
       if (typeof exotic !== "function") return "[Unreadable]"
+      if (isObjectToString(exotic)) return brand
       const result = Reflect.apply(exotic, value, ["string"])
       return isPrimitive(result) ? primitiveToString(result) : "[Unreadable]"
     }
     const toString = (value as Record<PropertyKey, unknown>).toString
     if (typeof toString === "function") {
-      if (isRootObjectToString(value, toString)) return brand
+      if (isObjectToString(toString)) return brand
       const result = Reflect.apply(toString, value, [])
       if (isPrimitive(result)) return primitiveToString(result)
     }
     const valueOf = (value as Record<PropertyKey, unknown>).valueOf
     if (typeof valueOf === "function") {
+      if (isObjectToString(valueOf)) return brand
       const result = Reflect.apply(valueOf, value, [])
       if (isPrimitive(result)) return primitiveToString(result)
     }
@@ -249,13 +239,7 @@ const snapshotUrlPattern = (filter: URLPattern, native: boolean): Redaction.Rout
   }
 }
 
-const compileUrlPattern = (pattern: URLPattern, native: boolean): (url: string) => boolean => {
-  if (native) {
-    const own = (globalThis as { URLPattern?: typeof URLPattern }).URLPattern
-    const test = own === undefined ? undefined : Object.getOwnPropertyDescriptor(own.prototype, "test")?.value
-    if (typeof test !== "function") throw invalidFilterError()
-    return (url) => Boolean(Reflect.apply(test, pattern, [url]))
-  }
+const compileUrlPattern = (pattern: URLPattern): (url: string) => boolean => {
   const test: unknown = pattern.test
   if (typeof test !== "function") throw invalidFilterError()
   return (url) => Boolean(Reflect.apply(test, pattern, [url]))
@@ -331,7 +315,7 @@ export const compileString = (pattern: unknown): (url: string) => boolean => {
 
 /**
  * Captures a filter's `RoutePattern` snapshot and prepares its compiler in one pass so `RegExp` getters (`source`,
- * `flags`) and `Symbol.toStringTag` are read once and the snapshot matches what `compile` builds.
+ * `flags`) and `Symbol.toStringTag` are read once. Native `URLPattern` snapshots describe the native components.
  */
 export const prepare = (
   filter: Url.Filter
@@ -353,7 +337,7 @@ export const prepare = (
     case "URLPattern":
       return {
         snapshot: snapshotUrlPattern(classified.value, classified.native),
-        compile: () => compileUrlPattern(classified.value, classified.native)
+        compile: () => compileUrlPattern(classified.value)
       }
     case "Other":
       return {
@@ -407,7 +391,7 @@ export const tryCompile = (
     }
     case "URLPattern":
       try {
-        return { _tag: "Success", matches: compileUrlPattern(classified.value, classified.native) }
+        return { _tag: "Success", matches: compileUrlPattern(classified.value) }
       } catch (error) {
         return {
           _tag: "Failure",
@@ -445,7 +429,7 @@ export const compile = (pattern: Url.Filter): (url: string) => boolean => {
     case "RegExp":
       return compileCapturedRegExp(readRegExp(classified.value))
     case "URLPattern":
-      return compileUrlPattern(classified.value, classified.native)
+      return compileUrlPattern(classified.value)
     case "Other":
       throw invalidFilterError()
     case "Failed":
