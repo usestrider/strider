@@ -863,6 +863,30 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      it.effect(
+        "reports a console message logged immediately when a popup opens",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const logged = yield* ConsoleMessage.next(page.context, { level: "log" }).pipe(Deadline.within("5 seconds"))
+            const opened = yield* page.context.pages
+              .waitFor((pages) => pages.some((other) => other.id !== page.id))
+              .pipe(
+                Effect.map((pages) => pages.find((other) => other.id !== page.id)!),
+                Effect.forkScoped
+              )
+            yield* page.evaluateInMainWorld(() => {
+              window.open("javascript:console.log(\"from popup\")")
+            }).pipe(Page.withUserGesture)
+            const popup = yield* Fiber.join(opened)
+            yield* Effect.addFinalizer(() => popup.close().pipe(Effect.ignore))
+            const message = yield* logged
+            assert.strictEqual(message.text, "from popup")
+            assert.deepStrictEqual(message.origin, { _tag: "Page", page: popup.id })
+          })),
+        timeout
+      )
+
       // Whether the browser sends an uncaught exception's thrown value, which tells an Error from a string: partly
       // means for a script of the page's own origin, not one from another origin served without CORS, nor a timer an
       // evaluation started
@@ -1756,6 +1780,71 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
       )
 
       it.effect(
+        "refuses an unknown waitUntil before contacting the browser",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const page = yield* SharedContext.newPage
+            const invalidWaitUntil = "networkidle2" as unknown as PageNavigation.LoadState
+            const target = `${served.origin}/fixture?html=invalid-wait-until`
+
+            const gotoReason = refusal(yield* Effect.exit(page.goto(target, { waitUntil: invalidWaitUntil })))
+            assert.deepInclude(gotoReason, { _tag: "InvalidInput", input: "waitUntil" })
+            assert.include(gotoReason.message, "waitUntil")
+            assert.isFalse(served.served.some((each) => each.path === "/fixture?html=invalid-wait-until"))
+
+            yield* page.goto(fixtureUrl(served.origin, "<iframe src=\"/child\"></iframe>"), { waitUntil: "load" })
+
+            const reloadReason = refusal(yield* Effect.exit(page.reload({ waitUntil: invalidWaitUntil })))
+            assert.deepInclude(reloadReason, { _tag: "InvalidInput", input: "waitUntil" })
+            assert.include(reloadReason.message, "waitUntil")
+
+            const backReason = refusal(yield* Effect.exit(page.back({ waitUntil: invalidWaitUntil })))
+            assert.deepInclude(backReason, { _tag: "InvalidInput", input: "waitUntil" })
+            assert.include(backReason.message, "waitUntil")
+
+            const forwardReason = refusal(yield* Effect.exit(page.forward({ waitUntil: invalidWaitUntil })))
+            assert.deepInclude(forwardReason, { _tag: "InvalidInput", input: "waitUntil" })
+            assert.include(forwardReason.message, "waitUntil")
+
+            const setContentReason = refusal(
+              yield* Effect.exit(page.setContent("<p>never</p>", { waitUntil: invalidWaitUntil }))
+            )
+            assert.deepInclude(setContentReason, { _tag: "InvalidInput", input: "waitUntil" })
+            assert.include(setContentReason.message, "waitUntil")
+
+            const nextExit = yield* Effect.exit(PageNavigation.next(page, { waitUntil: invalidWaitUntil }))
+            assert(Exit.isFailure(nextExit), `expected SubscriptionError(filter.waitUntil), got ${String(nextExit)}`)
+            const nextError = Cause.squash(nextExit.cause)
+            assert(Subscription.isSubscriptionError(nextError), String(nextError))
+            assert.deepInclude(nextError.reason, { _tag: "InvalidInput", input: "filter.waitUntil" })
+            assert.include(nextError.message, "waitUntil")
+
+            const urlExit = yield* Expect.toHaveURL(page, /invalid-wait-until/, { waitUntil: invalidWaitUntil }).pipe(
+              Deadline.within("100 millis"),
+              Effect.exit
+            )
+            assert(Exit.isFailure(urlExit) && Exit.hasDies(urlExit), `expected die, got ${String(urlExit)}`)
+            const urlDefect = Cause.squash(urlExit.cause)
+            assert.instanceOf(urlDefect, Error)
+            assert.include(urlDefect.message, "waitUntil")
+
+            const child = (yield* page.frames).children[0]!
+            assert.isDefined(child)
+            const frame = yield* page.frameById(child.id)
+            const childTarget = `${served.origin}/fixture?html=child-invalid-wait-until`
+            const childExit = yield* Effect.exit(frame.goto(childTarget, { waitUntil: invalidWaitUntil }))
+            assert(Exit.isFailure(childExit), `expected FrameError(waitUntil), got ${String(childExit)}`)
+            const childError = Cause.squash(childExit.cause)
+            assert(Frame.isFrameError(childError), String(childError))
+            assert.deepInclude(childError.reason, { _tag: "InvalidInput", input: "waitUntil" })
+            assert.include(childError.message, "waitUntil")
+            assert.isFalse(served.served.some((each) => each.path === "/fixture?html=child-invalid-wait-until"))
+          })),
+        timeout
+      )
+
+      it.effect(
         "refuses either referrer option while inherited extra headers set Referer",
         () =>
           Effect.scoped(Effect.gen(function*() {
@@ -1960,6 +2049,274 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             assert.deepStrictEqual([replay.method, replay.url], ["GET", `${origin}/json`])
           }))
         }), timeout)
+
+      it.effect(
+        "reports static and dynamic same-site and cross-site iframe initial document loads",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const staticSame = `${served.origin}/child?kind=static-same`
+            const staticCross = `${served.crossSite}/child?kind=static-cross`
+            const dynamicSame = `${served.origin}/child?kind=dynamic-same`
+            const dynamicCross = `${served.crossSite}/child?kind=dynamic-cross`
+            const parentUrl = fixtureUrl(
+              served.origin,
+              `<iframe src="${staticSame}"></iframe><iframe src="${staticCross}"></iframe>`
+            )
+            const expected = [
+              { label: "static same-site", url: staticSame, host: new URL(served.origin).host },
+              { label: "static cross-site", url: staticCross, host: new URL(served.crossSite).host },
+              { label: "dynamic same-site", url: dynamicSame, host: new URL(served.origin).host },
+              { label: "dynamic cross-site", url: dynamicCross, host: new URL(served.crossSite).host }
+            ] as const
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const routed = new Map<string, NetworkRequest.NetworkRequest>()
+              yield* page.route("**/child*", ({ request }) => {
+                routed.set(request.url, request)
+                return Route.continue
+              })
+              const subscribe = (targetUrl: string) =>
+                Effect.all({
+                  request: NetworkRequest.next(page, { url: targetUrl }).pipe(Deadline.within("5 seconds")),
+                  response: NetworkResponse.next(page, { url: targetUrl }).pipe(Deadline.within("5 seconds")),
+                  withBody: NetworkResponse.next(page, {
+                    url: targetUrl,
+                    body: (message) => message.text
+                  }).pipe(Deadline.within("5 seconds"))
+                })
+              const staticWaiters = [
+                [staticSame, yield* subscribe(staticSame)],
+                [staticCross, yield* subscribe(staticCross)]
+              ] as const
+              yield* page.goto(parentUrl, { waitUntil: "load" })
+              const dynamicWaiters = [
+                [dynamicSame, yield* subscribe(dynamicSame)],
+                [dynamicCross, yield* subscribe(dynamicCross)]
+              ] as const
+              yield* page.evaluateInMainWorld(
+                (urls: ReadonlyArray<string>) =>
+                  Promise.all(
+                    urls.map(
+                      (src) =>
+                        new Promise<void>((resolve) => {
+                          const iframe = document.createElement("iframe")
+                          iframe.onload = () => resolve()
+                          iframe.src = src
+                          document.body.append(iframe)
+                        })
+                    )
+                  ),
+                [dynamicSame, dynamicCross]
+              )
+              const waiters = new Map([...staticWaiters, ...dynamicWaiters])
+              const tree = yield* page.frames
+              const history = (yield* NetworkRequest.history(page)).entries
+              const navigations = (yield* PageNavigation.history(page, { frames: "all" })).entries
+              for (const { host, label, url: childUrl } of expected) {
+                const child = tree.children.find((frame) => frame.url === childUrl)
+                assert.isDefined(child, `${label}: child frame in page.frames`)
+                assert.notStrictEqual(child.id, page.id, `${label}: child frame id differs from page id`)
+
+                const fromHistory = history.find((request) => request.url === childUrl)
+                assert.isDefined(fromHistory, `${label}: present in NetworkRequest.history(page)`)
+                assert(
+                  fromHistory.initiator._tag === "Document",
+                  `${label}: history initiator is Document, got ${fromHistory.initiator._tag}`
+                )
+                assert.strictEqual(fromHistory.initiator.navigable, child.id, `${label}: history frame id`)
+                assert.isTrue(Option.isSome(fromHistory.initiator.navigation), `${label}: history navigation`)
+
+                const fromRoute = routed.get(childUrl)
+                assert.isDefined(fromRoute, `${label}: seen by page.route`)
+                assert(
+                  fromRoute.initiator._tag === "Document",
+                  `${label}: route initiator is Document, got ${fromRoute.initiator._tag}`
+                )
+                assert.strictEqual(fromRoute.initiator.navigable, child.id, `${label}: route frame id`)
+                assert.isTrue(Option.isSome(fromRoute.initiator.navigation), `${label}: route navigation`)
+
+                const nav = navigations.find((entry) => entry.frame === child.id && entry.url === childUrl)
+                assert.isDefined(nav, `${label}: present in PageNavigation.history(page, { frames: "all" })`)
+                assert(nav._tag === "Committed", `${label}: navigation committed, got ${nav._tag}`)
+                assert.isTrue(Option.isSome(nav.response), `${label}: initial child navigation has response`)
+
+                const waiter = waiters.get(childUrl)!
+                const nextRequest = yield* waiter.request
+                assert(
+                  nextRequest.initiator._tag === "Document",
+                  `${label}: next request initiator is Document, got ${nextRequest.initiator._tag}`
+                )
+                assert.strictEqual(nextRequest.initiator.navigable, child.id, `${label}: next request frame id`)
+                assert.isTrue(Option.isSome(nextRequest.initiator.navigation), `${label}: next request navigation`)
+
+                const nextResponse = yield* waiter.response
+                assert.strictEqual(nextResponse.status, 200, `${label}: next response status`)
+                const nextWithBody = yield* waiter.withBody
+                assert.strictEqual(nextWithBody.status, 200, `${label}: next response with body status`)
+                assert.include(nextWithBody.body, `child of ${host}`, `${label}: next response body`)
+              }
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "reports nested, redirected, aborted-then-recovered, and srcdoc-hosted iframe loads",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const grandchildUrl = `${served.origin}/child?role=grandchild`
+            const nestedChildUrl = fixtureUrl(served.origin, `<iframe src="${grandchildUrl}"></iframe>`)
+            const redirectDest = `${served.origin}/child?role=redirect-dest`
+            const redirectSrc = `${served.origin}/redirect-to?to=${encodeURIComponent(redirectDest)}`
+            const abortedUrl = `${served.origin}/child?role=aborted`
+            const recoveredUrl = `${served.origin}/child?role=recovered`
+            const srcdocChildUrl = `${served.origin}/child?role=srcdoc-child`
+            const parentUrl = fixtureUrl(
+              served.origin,
+              `<iframe src="${nestedChildUrl}"></iframe><iframe src="${redirectSrc}"></iframe>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const links = yield* NetworkRequest.redirects(page)
+              const routed = new Map<string, NetworkRequest.NetworkRequest>()
+              yield* page.route("**/*", ({ request }) => {
+                routed.set(request.url, request)
+                if (request.url === abortedUrl) return Route.abort()
+                return Route.continue
+              })
+
+              // 1. Nested (main -> child -> grandchild) and redirected initial iframe loads
+              yield* page.goto(parentUrl, { waitUntil: "load" })
+
+              // 2. Aborted initial iframe load, then navigate that same iframe to a live URL
+              const abortedNavWait = yield* PageNavigation.next(page, {
+                frames: "all",
+                url: abortedUrl
+              }).pipe(Deadline.within("5 seconds"))
+              yield* page.evaluateInMainWorld((src) => {
+                const iframe = document.createElement("iframe")
+                iframe.id = "aborted-frame"
+                iframe.src = src
+                document.body.append(iframe)
+              }, abortedUrl)
+              const abortedError = yield* abortedNavWait.pipe(Effect.flip)
+              assert(Page.isPageError(abortedError), String(abortedError))
+              assert.strictEqual(abortedError.reason._tag, "NavigationFailed")
+              yield* page.evaluateInMainWorld(
+                (src) =>
+                  new Promise<void>((resolve) => {
+                    const iframe = document.getElementById("aborted-frame") as HTMLIFrameElement
+                    iframe.onload = () => resolve()
+                    iframe.src = src
+                  }),
+                recoveredUrl
+              )
+
+              // 3. <iframe srcdoc> with a nested <iframe src="/child"> inside it
+              yield* page.evaluateInMainWorld(
+                (childSrc) =>
+                  new Promise<void>((resolve) => {
+                    const iframe = document.createElement("iframe")
+                    iframe.onload = () => resolve()
+                    iframe.srcdoc = `<iframe src="${childSrc}"></iframe>`
+                    document.body.append(iframe)
+                  }),
+                srcdocChildUrl
+              )
+
+              const tree = yield* page.frames
+              const history = (yield* NetworkRequest.history(page)).entries
+              const navigations = (yield* PageNavigation.history(page, { frames: "all" })).entries
+
+              // Nested iframes: main -> child -> grandchild with route interception
+              const nestedChild = tree.children.find((frame) => frame.url === nestedChildUrl)
+              assert.isDefined(nestedChild, "nested child frame present")
+              const grandchild = nestedChild.children.find((frame) => frame.url === grandchildUrl)
+              assert.isDefined(grandchild, "grandchild frame present under nested child")
+              for (
+                const [label, frame, url] of [
+                  ["nested child", nestedChild, nestedChildUrl],
+                  ["grandchild", grandchild, grandchildUrl]
+                ] as const
+              ) {
+                const req = history.find((entry) => entry.url === url)
+                assert.isDefined(req, `${label}: present in history`)
+                assert(req.initiator._tag === "Document", `${label}: history initiator is Document`)
+                assert.strictEqual(req.initiator.navigable, frame.id, `${label}: history frame id`)
+                assert.isTrue(Option.isSome(req.initiator.navigation), `${label}: history navigation`)
+                const fromRoute = routed.get(url)
+                assert.isDefined(fromRoute, `${label}: seen by page.route`)
+                assert(fromRoute.initiator._tag === "Document", `${label}: route initiator is Document`)
+                assert.strictEqual(fromRoute.initiator.navigable, frame.id, `${label}: route frame id`)
+                assert.isTrue(Option.isSome(fromRoute.initiator.navigation), `${label}: route navigation`)
+                const nav = navigations.find((entry) => entry.frame === frame.id && entry.url === url)
+                assert.isDefined(nav, `${label}: navigation recorded`)
+                assert(nav._tag === "Committed", `${label}: navigation committed`)
+                assert.isTrue(Option.isSome(nav.response), `${label}: committed navigation has response`)
+              }
+
+              // Redirected initial iframe load and redirect chain links
+              const redirectedFrame = tree.children.find((frame) => frame.url === redirectDest)
+              assert.isDefined(redirectedFrame, "redirected iframe present at final URL")
+              const firstHop = history.find((entry) => entry.url === redirectSrc)
+              const finalHop = history.find((entry) => entry.url === redirectDest)
+              assert.isDefined(firstHop, "redirect initial hop in history")
+              assert.isDefined(finalHop, "redirect final hop in history")
+              assert(firstHop.initiator._tag === "Document")
+              assert(finalHop.initiator._tag === "Document")
+              assert.strictEqual(firstHop.initiator.navigable, redirectedFrame.id)
+              assert.strictEqual(finalHop.initiator.navigable, redirectedFrame.id)
+              assert.isTrue(Option.isSome(firstHop.initiator.navigation))
+              assert.isTrue(Option.isSome(finalHop.initiator.navigation))
+              const nextHop = yield* links.to(firstHop)
+              const prevHop = yield* links.from(finalHop)
+              assert(Option.isSome(nextHop), "links.to(firstHop) resolves to final hop")
+              assert.strictEqual(nextHop.value.hop, finalHop.hop)
+              assert(Option.isSome(prevHop), "links.from(finalHop) resolves to initial hop")
+              assert.strictEqual(prevHop.value.hop, firstHop.hop)
+
+              // Aborted initial iframe load followed by recovery on the same frame id
+              const abortedReq = history.find((entry) => entry.url === abortedUrl)
+              assert.isDefined(abortedReq, "aborted iframe request in history")
+              assert(abortedReq.initiator._tag === "Document")
+              const recoveredFrame = tree.children.find((frame) => frame.url === recoveredUrl)
+              assert.isDefined(recoveredFrame, "recovered iframe present at live URL")
+              assert.strictEqual(
+                recoveredFrame.id,
+                abortedReq.initiator.navigable,
+                "navigating after aborted initial load reuses the same frame id"
+              )
+              const recoveredNav = navigations.find(
+                (entry) => entry.frame === recoveredFrame.id && entry.url === recoveredUrl
+              )
+              assert.isDefined(recoveredNav, "recovered iframe navigation recorded")
+              assert(recoveredNav._tag === "Committed")
+              assert.isTrue(Option.isSome(recoveredNav.response))
+
+              // <iframe srcdoc> emits no NetworkRequest; its nested <iframe src="/child"> does
+              assert.isUndefined(
+                history.find((entry) => entry.url.startsWith("about:")),
+                "about:srcdoc must not emit a NetworkRequest"
+              )
+              assert.isUndefined(
+                [...routed.keys()].find((url) => url.startsWith("about:")),
+                "about:srcdoc must not invoke page.route"
+              )
+              const srcdocFrame = tree.children.find((frame) => frame.url === "about:srcdoc")
+              assert.isDefined(srcdocFrame, "srcdoc frame present in page.frames")
+              const insideSrcdoc = srcdocFrame.children.find((frame) => frame.url === srcdocChildUrl)
+              assert.isDefined(insideSrcdoc, "nested iframe inside srcdoc present")
+              const srcdocChildReq = history.find((entry) => entry.url === srcdocChildUrl)
+              assert.isDefined(srcdocChildReq, "nested iframe inside srcdoc emits a NetworkRequest")
+              assert(srcdocChildReq.initiator._tag === "Document")
+              assert.strictEqual(srcdocChildReq.initiator.navigable, insideSrcdoc.id)
+              assert.isTrue(Option.isSome(srcdocChildReq.initiator.navigation))
+            }))
+          }),
+        timeout
+      )
 
       it.effect(
         "reports a navigation's request and response without the fragment, which is never sent",

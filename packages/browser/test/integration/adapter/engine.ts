@@ -5358,6 +5358,32 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
             assert.strictEqual(count(yield* send({ op: "count", steps: chain })), 1)
           }), timeout)
 
+        it.effect("times out a rendered action with a zero cap without changing the target", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<select><option>Red</option><option>Blue</option></select>")
+            const steps = [{ _tag: "Css", selector: "select" }] as const
+            const response = yield* send({
+              op: "act",
+              steps,
+              checks: { ...all, rendered: true, stable: 0, inViewport: false, receivesPointer: false },
+              cap: 0,
+              action: { _tag: "Select", choices: [{ label: "Blue" }] },
+              apply: true
+            })
+            const value = yield* send({ op: "read", steps, read: { _tag: "Value" } })
+            assert.deepStrictEqual({ response, value }, {
+              response: {
+                _tag: "NotReady",
+                reason: { _tag: "NoMatch" },
+                history: [],
+                scrolled: false,
+                alignment: 0,
+                checked: false
+              },
+              value: { _tag: "Read", value: "Red" }
+            })
+          }), timeout)
+
         it.effect("rechecks a label's enabled state after focusing its control for fill", () =>
           Effect.gen(function*() {
             const { send, adapter, page } = yield* open(

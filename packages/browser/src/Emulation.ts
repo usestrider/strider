@@ -142,7 +142,10 @@ export type TimeZoneId = typeof TimeZoneId.Type
  * failure remains visible as a defect alongside the original failure. Ordinary scope release is non-failing:
  * confirmed gone pages need no restoration, and other release failures produce warnings. Cleanup reserves its
  * final second for measurement within the same five-second budget. Creation defaults are confirmed when a
- * page is created by an operation. Popup defaults are attempted but unconfirmed until explicitly emulated.
+ * page is created by an operation. Strider applies a popup's declared viewport as it discovers the window
+ * and attempts to confirm it before operations on the popup proceed. Confirmation failures produce a warning.
+ * On WebKitGTK the opener can read a viewport of 0 by 0 synchronously after `window.open("about:blank")`
+ * while the native window is still opening.
  *
  * A popup gets its context's viewport. On headless Linux and macOS Chromium, a popup whose opener gave `window.open`
  * both a `width` and a `height` (or `innerWidth` and `innerHeight`), and whose window confirms that size, keeps that
@@ -193,7 +196,30 @@ export interface Viewport {
 }
 
 /**
- * Emulated CSS media features.
+ * Emulated CSS media type and features.
+ *
+ * **Details**
+ *
+ * Check the capability for the field you use: `emulation.media.type`, `emulation.media.colorScheme`,
+ * `emulation.media.reducedMotion`, `emulation.media.forcedColors`, or `emulation.media.contrast`.
+ * Launched stock WebKit reports `emulation.media` as `partial`. It supports media type, color scheme,
+ * reduced motion, and contrast values `"more"` and `"noPreference"`. It refuses forced colors and the
+ * other contrast values with `Unsupported` before any overrides in the call are applied.
+ *
+ * **Example** (Emulating dark mode when supported)
+ *
+ * ```ts import.meta.vitest
+ * import { Browser, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const emulateDarkMode = Effect.fn("emulateDarkMode")(function*(page: Page.Page) {
+ *   const browser = yield* Browser.Browser
+ *   const capabilities = yield* browser.capabilities
+ *   if (capabilities.has("emulation.media.colorScheme")) {
+ *     yield* page.emulate({ media: { colorScheme: "dark" } })
+ *   }
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
@@ -236,6 +262,11 @@ export interface NetworkConditions {
 
 /**
  * An emulated position, in degrees and metres.
+ *
+ * **Details**
+ *
+ * Latitude is a finite number in `[-90, 90]` and longitude is a finite number
+ * in `[-180, 180]`. If supplied, accuracy is a finite number at least 0.
  *
  * **Example** (Finding stores near Berlin)
  *
@@ -336,7 +367,7 @@ export interface ClientHints {
  * - Firefox can't emulate `media`, `touch`, `clientHints`, a mobile `viewport`, network throttling, a CPU slowdown, or an
  *   unavailable position. It turns scripts off (`javaScript`) only when launched with
  *   `Firefox.LaunchOptions.allowSystemAccess`, through its own per-tab switch.
- * - WebKit can emulate only `extraHTTPHeaders`, `media`, `javaScript: "enabled"`, and a `viewport`, which sizes the
+ * - WebKit can emulate only `extraHTTPHeaders`, some {@link Media} fields, `javaScript: "enabled"`, and a `viewport`, which sizes the
  *   window, not mobile, and at the device scale its context was created with (`deviceScaleFactor`). It refuses `javaScript: "disabled"`
  *   (`emulation.javaScript.disabled`): with scripts off, it gives the page no script context, so nothing can read or
  *   act on it. Attached, it can emulate nothing.
@@ -396,6 +427,13 @@ export interface Emulation {
   /**
    * A position, or `"unavailable"` to make position requests fail. A page still needs the `geolocation`
    * permission to ask (`UserContext.grant`).
+   *
+   * **Details**
+   *
+   * A position is an object with finite latitude in `[-90, 90]`, finite longitude in
+   * `[-180, 180]`, and optional finite accuracy at least 0, which defaults to 0 metres.
+   * Invalid values fail with `InvalidInput` naming `geolocation`, `geolocation.latitude`,
+   * `geolocation.longitude`, or `geolocation.accuracy` before any emulation field is applied.
    */
   readonly geolocation?: Geolocation | "unavailable" | undefined
   readonly media?: Media | undefined
@@ -429,7 +467,8 @@ export interface Emulation {
    * Chromium also sends the scope's requests past a worker already registered, so it can be declared at any time
    * (`emulation.serviceWorkers.existing`). Firefox can't: it accepts the block only in the options of a new
    * context, where no worker can exist yet, and refuses it anywhere else with `Unsupported`. WebKit refuses it
-   * everywhere (`emulation.serviceWorkers`), since a popup there doesn't get the context's settings and could register.
+   * everywhere (`emulation.serviceWorkers`), since a popup's synchronous initial `about:blank` document can
+   * register before context init scripts can run.
    *
    * **Example** (Keeping a context's pages off service workers)
    *

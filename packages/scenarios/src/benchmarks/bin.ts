@@ -18,25 +18,31 @@ import {
   captureCases,
   cases as ordinaryCases,
   handlerMeasurementNames,
+  queryMeasurementNames,
+  transferMeasurementNames,
   viewport,
   viewportMeasurementNames
 } from "./cases.ts"
+import { lifecycleRunners } from "./lifecycle.ts"
 import { compare, elapsed, measure, options } from "./measure.ts"
 
 const cases = [...ordinaryCases, ...captureCases]
 const config = options(process.argv.slice(2))
 const lifecycleNames = ["launch-first-page", "launch", "first-page", "shutdown", "page-lifecycle", "repeated-lifecycle"]
+const directTransferNames = ["response-body-small", "response-body-large"]
 const networkNames = [
   "navigate",
   "resources",
   "routed-scripts",
   "routed-workers",
-  "response-body-small",
-  "response-body-large"
+  ...directTransferNames
 ]
 const names = [
   "network",
+  "transfer",
+  "transfer-direct",
   "lifecycle",
+  "queries",
   "handler-default-path",
   "viewport-install",
   ...lifecycleNames,
@@ -159,6 +165,9 @@ const save = () => {
 const chosen = (name: string) =>
   config.only === undefined || config.only === name || (config.only === "lifecycle" && lifecycleNames.includes(name)) ||
   (config.only === "network" && networkNames.includes(name)) ||
+  (config.only === "transfer" && transferMeasurementNames.includes(name)) ||
+  (config.only === "transfer-direct" && directTransferNames.includes(name)) ||
+  (config.only === "queries" && queryMeasurementNames.includes(name)) ||
   (config.only === "handler-default-path" && handlerMeasurementNames.includes(name)) ||
   (config.only === "viewport-install" && viewportMeasurementNames.includes(name))
 const record = async (
@@ -346,43 +355,40 @@ try {
       name === "first-page"
         ? "Acquire the first isolated context/page after Browser availability; launch and cleanup excluded; Strider initial-page setup may overlap"
         : "Shutdown after Browser availability; Strider signals its process with an initial page possibly still setting up; Playwright closes its browser with no targets; launch excluded",
-      {
-        strider: async () => {
+      lifecycleRunners(name, {
+        strider: () => {
           const runtime = makeRuntime()
           const scope = Scope.makeUnsafe()
-          try {
-            const browser = await runtime.runPromise(Browser.Browser)
-            assert.ok(browser.info.product.includes(pins.chromium.version))
-            if (name === "shutdown") return (await elapsed(() => runtime.dispose())).ms
-            const sample = await elapsed(() =>
-              runtime.runPromise(Browser.newPage(pageOptions).pipe(Scope.provide(scope)))
-            )
-            assert.equal(await runtime.runPromise(sample.value.evaluateInMainWorld(() => document.URL)), "about:blank")
-            return sample.ms
-          } finally {
-            try {
-              if (name !== "shutdown") await runtime.runPromise(Scope.close(scope, Exit.void))
-            } finally {
-              await runtime.dispose()
+          return {
+            acquire: async () => {
+              const browser = await runtime.runPromise(Browser.Browser)
+              assert.ok(browser.info.product.includes(pins.chromium.version))
+            },
+            firstPage: () => runtime.runPromise(Browser.newPage(pageOptions).pipe(Scope.provide(scope))),
+            readUrl: (page) => runtime.runPromise(page.evaluateInMainWorld(() => document.URL)),
+            closePage: () => runtime.runPromise(Scope.close(scope, Exit.void)),
+            shutdown: () => runtime.dispose()
+          }
+        },
+        playwright: () => {
+          let browser: Awaited<ReturnType<typeof launchPlaywright>> | undefined
+          return {
+            acquire: async () => {
+              browser = await launchPlaywright()
+              assert.equal(browser.version(), pins.chromium.version)
+            },
+            firstPage: async () => {
+              const context = await browser!.newContext({ viewport, deviceScaleFactor: 1 })
+              return context.newPage()
+            },
+            readUrl: (page) => page.evaluate(() => document.URL),
+            shutdown: async () => {
+              if (browser !== undefined) await browser.close()
             }
           }
         },
-        playwright: async () => {
-          const browser = await launchPlaywright()
-          try {
-            assert.equal(browser.version(), pins.chromium.version)
-            if (name === "shutdown") return (await elapsed(() => browser.close())).ms
-            const sample = await elapsed(async () => {
-              const context = await browser.newContext({ viewport, deviceScaleFactor: 1 })
-              return context.newPage()
-            })
-            assert.equal(await sample.value.evaluate(() => document.URL), "about:blank")
-            return sample.ms
-          } finally {
-            await browser.close()
-          }
-        }
-      }
+        captureArguments
+      })
     )
   }
   if (config.only === undefined || !["launch-first-page", "launch", "first-page", "shutdown"].includes(config.only)) {

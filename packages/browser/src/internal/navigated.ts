@@ -120,7 +120,8 @@ export const reached = (
   if (Option.isNone(found)) return Effect.succeed<Reached>({ _tag: "Ended", reason: Option.none() })
   const document = found.value
   const ready = (readiness: string) =>
-    waitUntil === "load" ? readiness === "complete" : readiness === "interactive" || readiness === "complete"
+    (waitUntil === "load" && readiness === "complete") ||
+    (waitUntil === "domContentLoaded" && (readiness === "interactive" || readiness === "complete"))
   const wait = document.state.changes.pipe(
     Stream.filter((state) => ready(state.readiness)),
     Stream.runHead,

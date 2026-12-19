@@ -206,7 +206,7 @@ A state file contains cookies, localStorage, and IndexedDB, not sessionStorage o
 
 \`${
     shellCommand(examples.fork[0])
-  }\` instead copies a still-running session's state without a file. It does not copy secret bindings. \`--user-data-dir PATH\` uses a persistent browser profile; two browsers cannot use that profile concurrently.
+  }\` instead copies a still-running session's state without a file. It does not copy secret bindings. \`--user-data-dir PATH\` uses a persistent browser profile on Chromium and Firefox; two browsers cannot use that profile concurrently, and stock WebKit does not support \`--user-data-dir\`.
 
 ## Existing tabs and cleanup
 

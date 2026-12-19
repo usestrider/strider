@@ -295,11 +295,12 @@ export const navigate = Effect.fnUntraced(function*(
       })
     )
   }
-  if (!frame.page.context.isDefault && crashingWebUiHost(url) !== undefined) {
+  const webUiHost = frame.page.context.isDefault ? undefined : crashingWebUiHost(url)
+  if (webUiHost !== undefined) {
     return yield* Effect.fail(
       new Adapter.AdapterError({
         reason: new Reason.Unsupported({
-          capability: `navigation to ${url}`,
+          capability: `navigation to chrome://${webUiHost}`,
           backend: "Chromium",
           hint: "Chromium exits when a context it created over the protocol opens this page; " +
             "open it in the browser's default context"

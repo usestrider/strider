@@ -7,6 +7,7 @@ import * as Option from "effect/Option"
 import type * as Deadline from "../Deadline.ts"
 import type * as Page from "../Page.ts"
 import type * as PageNavigation from "../PageNavigation.ts"
+import * as Reason from "../Reason.ts"
 import * as Target from "../Target.ts"
 import type * as UserContext from "../UserContext.ts"
 import * as BaseUrl from "./baseUrl.ts"
@@ -16,7 +17,9 @@ import * as Filters from "./filters.ts"
 import * as Handles from "./handles.ts"
 import type * as Model from "./model.ts"
 import * as Navigated from "./navigated.ts"
+import * as NavigationOptions from "./navigationOptions.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 
 export const { history, next, stream } = EventModule.make<
   Page.ObservedPage | UserContext.ObservedUserContext,
@@ -27,16 +30,27 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "PageNavigation",
   noun: "a navigation",
-  describe: (filter) =>
-    Filters.described([
-      Filters.describeUrl(filter?.url),
+  describe: (filter, preset) => {
+    if (!NavigationOptions.isOptions(filter)) return []
+    const waitUntil = NavigationOptions.decodeLoadState(filter?.waitUntil)
+    return Filters.described([
+      Filters.describeUrl(filter?.url, preset),
       filter?.frames === "all" ? "in any frame" : undefined,
-      Filters.describeAmong("that reached", filter?.waitUntil)
-    ]),
-  prepare: (target, filter, operation) => {
+      Filters.describeAmong("that reached", Option.getOrUndefined(waitUntil))
+    ])
+  },
+  prepare: (target, filter, operation, forNext) => {
+    let waitUntil: PageNavigation.LoadState = "commit"
+    if (forNext) {
+      const validated = NavigationOptions.checkOptions(filter, "filter") ??
+        NavigationOptions.waitUntil(filter?.waitUntil, waitUntil, "filter.waitUntil")
+      if (validated instanceof Reason.InvalidInput) {
+        return Effect.fail(Filters.invalid(operation, validated.input, validated.expected, validated.hint))
+      }
+      waitUntil = validated
+    }
     const { behind } = Handles.target(target)
     const all = filter?.frames === "all"
-    const waitUntil = filter?.waitUntil ?? "commit"
     const { model } = behind.runtime
     return Effect.map(Filters.url(operation, filter?.url, BaseUrl.of(behind.entry)), (matches) => {
       // A page's own navigations, not its frames', unless the filter takes all of them
@@ -87,11 +101,19 @@ export const { history, next, stream } = EventModule.make<
             }
             return result
           }),
-          unfinished: (event: Model.NavigationEvent) =>
-            `A navigation to ${event.url} committed, but its document hadn't reached ${waitUntil}`
+          unfinished: (event: Model.NavigationEvent, preset) =>
+            `A navigation to ${
+              Redaction.describeUrl(event.url, preset)
+            } committed, but its document hadn't reached ${waitUntil}`
         }
       }
     })
   },
-  attributes: (filter) => ({ "browser.navigation.wait_until": filter?.waitUntil ?? "commit" })
+  attributes: (filter) => {
+    if (!NavigationOptions.isOptions(filter)) return {}
+    const waitUntil = filter?.waitUntil
+    if (waitUntil === undefined) return { "browser.navigation.wait_until": "commit" }
+    const decoded = NavigationOptions.decodeLoadState(waitUntil)
+    return Option.isSome(decoded) ? { "browser.navigation.wait_until": decoded.value } : {}
+  }
 })

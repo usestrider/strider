@@ -30,39 +30,48 @@ process argument capture and cleanup are outside timing. Strider launches Chromi
 as Playwright does, so both are checked for no default page. Playwright creates one isolated context and page,
 with the same viewport and DPR.
 
-| Case                     | Timed work                                                                                                      |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------- |
-| `launch-first-page`      | Fresh launch and first isolated configured page, retaining both phases and their combined time from one browser |
-| `launch`                 | Start a fresh browser and establish its automation connection; shutdown excluded                                |
-| `first-page`             | Acquire the first isolated context/page after each fresh launch; launch and cleanup excluded                    |
-| `shutdown`               | Release each library’s freshly launched browser after availability; launch excluded                             |
-| `repeated-lifecycle`     | Five sequential isolated context/page acquisitions and releases on a persistent browser; checks excluded        |
-| `page-lifecycle`         | Create and close an isolated context and page, including viewport configuration                                 |
-| `navigate`               | Navigate to a local document through `load`, then read its title                                                |
-| `navigate-title-locator` | Navigate through load, read the title, then resolve and read a heading; both results are verified               |
-| `resources`              | Load a local document with 100 uncached images through `load`, then count loaded images                         |
-| `routed-scripts`         | With a page route no request matches, load a local document with 100 uncached scripts through `load`            |
-| `routed-workers`         | With a page route no request matches, load a document that starts 20 dedicated workers until each has answered  |
-| `evaluate`               | 20 sequential main-world evaluations returning small objects; time per batch                                    |
-| `locator-read`           | 20 sequential role locator text reads; time per batch                                                           |
-| `locator-values`         | 20 sequential input value reads across distinct elements; time per batch                                        |
-| `read-snapshot-100`      | One synchronous main-world query returning 100 inputs × four properties                                         |
-| `read-snapshot-1000`     | The same query returning 1,000 inputs × four properties                                                         |
-| `click`                  | Click with default actionability, then read the updated counter                                                 |
-| `fill`                   | Fill a labeled input with default actionability, then read its value                                            |
-| `visible`                | Wait for an already visible heading                                                                             |
-| `screenshot`             | Capture the viewport as PNG                                                                                     |
-| `screenshot-repeated`    | Five sequential viewport PNG captures on one page; time per batch                                               |
-| `screenshot-dense`       | Capture a seeded dense 1280 × 2880 canvas full page; setup excluded                                             |
-| `screenshot-large`       | Capture a 1280 × 2880 full page; fixture setup excluded                                                         |
-| `screenshot-element`     | Capture a visible 320 × 180 element; fixture setup excluded                                                     |
+| Case                       | Timed work                                                                                                      |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `launch-first-page`        | Fresh launch and first isolated configured page, retaining both phases and their combined time from one browser |
+| `launch`                   | Start a fresh browser and establish its automation connection; shutdown excluded                                |
+| `first-page`               | Acquire the first isolated context/page after each fresh launch; launch and cleanup excluded                    |
+| `shutdown`                 | Release each library’s freshly launched browser after availability; launch excluded                             |
+| `repeated-lifecycle`       | Five sequential isolated context/page acquisitions and releases on a persistent browser; checks excluded        |
+| `page-lifecycle`           | Create and close an isolated context and page, including viewport configuration                                 |
+| `navigate`                 | Navigate to a local document through `load`, then read its title                                                |
+| `navigate-title-locator`   | Navigate through load, read the title, then resolve and read a heading; both results are verified               |
+| `resources`                | Load a local document with 100 uncached images through `load`, then count loaded images                         |
+| `routed-scripts`           | With a page route no request matches, load a local document with 100 uncached scripts through `load`            |
+| `routed-workers`           | With a page route no request matches, load a document that starts 20 dedicated workers until each has answered  |
+| `response-body-small`      | Collect an uncached 4 KiB binary fetch (`NetworkResponse.next` vs `waitForResponse` + `body()`)                 |
+| `response-body-large`      | Collect an uncached 4 MiB binary fetch                                                                          |
+| `response-body-gzip`       | Collect an uncached gzip-compressed 4 MiB binary fetch (decompressed 4 MiB payload verified)                    |
+| `response-body-redirect`   | Collect an uncached 302-redirected 4 MiB binary fetch at its final 200 response                                 |
+| `response-body-concurrent` | Collect four concurrent distinct-seed 4 MiB fetches (16 MiB total) in one scoped batch on one page              |
+| `evaluate`                 | 20 sequential main-world evaluations returning small objects; time per batch                                    |
+| `evaluate-warm`            | 20 sequential main-world evaluations returning small objects after one untimed no-op warmup; time per batch     |
+| `locator-read`             | 20 sequential role locator text reads; time per batch                                                           |
+| `locator-values`           | 20 sequential input value reads across distinct elements; time per batch                                        |
+| `read-snapshot-100`        | One synchronous main-world query returning 100 inputs × four properties                                         |
+| `read-snapshot-1000`       | The same query returning 1,000 inputs × four properties                                                         |
+| `click`                    | Click with default actionability, then read the updated counter                                                 |
+| `fill`                     | Fill a labeled input with default actionability, then read its value                                            |
+| `visible`                  | Wait for an already visible heading                                                                             |
+| `screenshot`               | Capture the viewport as PNG                                                                                     |
+| `screenshot-repeated`      | Five sequential viewport PNG captures on one page; time per batch                                               |
+| `screenshot-dense`         | Capture a seeded dense 1280 × 2880 canvas full page; setup excluded                                             |
+| `screenshot-large`         | Capture a 1280 × 2880 full page; fixture setup excluded                                                         |
+| `screenshot-element`       | Capture a visible 320 × 180 element; fixture setup excluded                                                     |
 
 For operation cases, each sample gets a fresh context and page loaded with the same fixture. Page creation,
 initial navigation and cleanup are outside timing. Results are checked after the timer stops, including
 each evaluation/read in a batch, image load counts, and screenshot format and dimensions. Warmups are checked
 too. Cases stop on the first failure; the report marks an incomplete run as an error.
 
-The query/read controls retain `evaluate` (small objects) and `locator-read` (one repeated role query).
+The query/read controls retain `evaluate` (small objects), `evaluate-warm` (the same twenty small-object evaluations
+after one untimed main-world no-op warmup, which excludes first-call initialization without acting as a rendering
+barrier), and `locator-read` (one repeated role query). `--only queries` selects `evaluate`, `evaluate-warm`,
+`locator-read`, `locator-values`, `read-snapshot-100` and `read-snapshot-1000`.
 `locator-values` reads distinct inputs independently and sequentially: each operation can observe a later moment.
 It compares Strider `readValue` with Playwright `inputValue`, including each library's normal locator resolution.
 The snapshot cases instead use Strider `evaluateInMainWorld` and Playwright `page.evaluate` with the identical
@@ -88,6 +97,9 @@ startup window, and Playwright's nonpersistent launch has no initial targets or 
 no additional context or page. Strider disposes its scope, signals the process and removes its temporary profile;
 Playwright uses its supported `browser.close()` path. Shutdown costs and first-page comparisons describe these
 supported defaults with different readiness and release paths, rather than equal work.
+On Linux, both cases record the actual browser argv for Strider and Playwright from `/proc` in
+`launchArguments`. The first-page runner reads it after the timer and the URL check. The shutdown runner
+reads it before starting the timer, while the browser is still alive.
 `repeated-lifecycle` reports the sum of acquisition and release times for five sequential isolated context/page
 cycles, not a per-cycle average. Between timers, it checks `about:blank`, one additional live page and return
 to the initial page count after every release. Strider also awaits each context's acknowledged terminal state;
@@ -383,14 +395,55 @@ counters, warmup-independent measured cells and failures; preserve the exact too
 
 ## Capture diagnostics
 
-Screenshot diagnostics use `pnpm profile:screenshot /absolute/path/diagnostic.json` in the same browser lock.
-This separate, instrumented Strider run records command intervals, response sizes, extra JSON parsing cost and
-replayed Effect/Buffer/adapter-helper base64 decoding cost for 20 samples of each screenshot workload. It does not measure an isolated renderer or network duration:
-`Page.captureScreenshot` combines renderer synchronization, capture/encoding and response transfer. Time after
-its response includes protocol decoding, base64 decoding and operation completion. Do not use diagnostic times
-as uninstrumented performance results. The dense case reconstructs every PNG row and checks every seeded pixel.
-Solid large and element cases check dimensions and the first pixel's color. The cross-browser capture integration
-tests retain the broader scale, clip, transparency and invalidation checks.
+Run the controls and instrumented modes in order in the pinned Linux integration environment. Use a
+different output path for each run and retain the trace directory with the trace report.
+
+```sh
+pnpm profile:screenshot --mode uninstrumented --output .data/benchmarks/screenshot-before.json
+nix develop .#integration --ignore-environment --keep TERM --command \
+  node --import ./packages/scenarios/benchmark/screenshot-profile-loader.mjs \
+  packages/scenarios/benchmark/screenshot-profile.ts --mode wire --output .data/benchmarks/screenshot-wire.json
+nix develop .#integration --ignore-environment --keep TERM --command \
+  node --import ./packages/scenarios/benchmark/screenshot-profile-loader.mjs \
+  packages/scenarios/benchmark/screenshot-profile.ts --mode trace --output .data/benchmarks/screenshot-trace.json \
+  --traces-dir .data/benchmarks/screenshot-traces
+pnpm profile:screenshot --mode uninstrumented --output .data/benchmarks/screenshot-after.json
+```
+
+The Strider-only `uninstrumented` mode times the five screenshot workloads through the ordinary Chromium
+layer. `wire` records pipe receipt, UTF-8 decoding, JSON parsing, and base64 decoding from the running
+operation. `trace` adds Chromium's `devtools,viz` events to time synchronization, readback, result transfer,
+and PNG encoding. It checks trace completeness and bounds the offset between the native and host clocks.
+The interval from PNG encode completion to the first host pipe chunk includes response serialization and
+pipe delivery. Its bounds describe the combined interval. The report also includes commands sent before,
+between, and after captures. Workload verification stays outside timing. The dense case reconstructs
+every PNG row and checks every seeded pixel. The solid large and element cases check the dimensions
+and first pixel's color.
+
+The profiler defaults to 20 measured samples and three warmups per case. Compare wire and trace to
+both uninstrumented controls and to each other. Control drift and differences in the measured distributions
+limit what those comparisons can attribute to instrumentation. Use `--only` to select cases and
+`--profile` or `--screenshot-surface` for a separate diagnostic configuration. Keep the pinned browser
+build with the reports because the native event names and coverage can change across builds.
+
+### Minimized-window capture
+
+```sh
+nix develop .#integration --ignore-environment --keep TERM --command \
+  node packages/scenarios/benchmark/minimized-capture.ts --profile concurrent \
+  --output .data/benchmarks/minimized-capture.json --png-dir .data/benchmarks/minimized-pngs
+```
+
+This headed Chromium probe uses a private Xvfb display with Openbox and reads X11 window properties using
+`xprop`. Pass `--openbox` and `--xprop` to select the executables when needed. The probe checks the
+browser's window bounds, the native minimized state, and document visibility around capture. Once the
+window is confirmed minimized, it changes the fixture twice and verifies fresh pixels and exact PNG
+dimensions for viewport, clip, and element captures at CSS and device scale, using the runtime device pixel
+ratio. The report records the native window proofs and the actual launch arguments. Use
+`--screenshot-surface on --continue-on-error` for a
+bounded opt-in contrast that records individual capture failures and exits unsuccessfully if any step fails.
+Retain the PNGs and JSON together when comparing runs. These results are specific to the pinned Chromium
+build and Xvfb/Openbox setup.
 
 ### Screenshot surface experiment
 
@@ -497,11 +550,17 @@ input-heavy fixture. Without a controlled test, do not assign those events to ca
 to PNG readback, screenshots, or Playwright as a whole. Record setup cost and setup-plus-query latency too.
 
 `boundary-trace` collects each browser's renderer events independently, with clock-sync brackets and recorded
-setup/timing windows. Both now use the same category list from `query-profile-config.ts`, also recorded in reports.
-Historical boundary traces through commit `c66ef71` used `v8`, `devtools.timeline`,
+setup/timing windows. Both Strider and Playwright now pass the identical shared `traceStartOptions` from
+`query-profile-config.ts` (`traceConfig` with `recordMode: "recordAsMuchAsPossible"` and `includedCategories` from
+`traceCategories`, plus `transferMode: "ReportEvents"`), check `Tracing.start`, `Tracing.recordClockSyncMarker` and
+`Tracing.end` for protocol errors, capture `Tracing.tracingComplete` parameters, and validate each trace with
+`verifyTrace` before marking the report `completed`. Both `traceStartOptions` and completion metadata are recorded in
+reports. Historical boundary traces through commit `c66ef71` used `v8`, `devtools.timeline`,
 `disabled-by-default-devtools.timeline`, `disabled-by-default-v8.runtime_stats` and `blink.console` for Strider,
-but only `devtools.timeline` and `disabled-by-default-devtools.timeline` for Playwright. Keep those artifacts and
-measurements unchanged; their different tracing overhead limits cross-library duration comparisons.
+but only `devtools.timeline` and `disabled-by-default-devtools.timeline` for Playwright; later traces prior to
+`traceStartOptions` alignment shared categories while requesting `record-as-much-as-possible` only on Strider and
+skipping `dataLossOccurred` validation. Keep those artifacts and measurements unchanged; their different tracing
+overhead limits cross-library duration comparisons.
 
 Map local document requests to renderer processes, then check setup and operation windows for layout, pre-paint
 and paint. Keep traces separate from ordinary wall-time comparisons. Report whether rendering overlapped timing
@@ -515,10 +574,14 @@ alternating libraries and rotating boundary order. Existing modes and defaults a
 The warmed boundary excludes first-call initialization; it is not a rendering barrier.
 Wire send/reply intervals include scheduling, transport and browser work and cannot identify serialization time.
 Reply-to-next-send intervals include host continuation work, observers and scheduling; their residual is not an Effect cost.
-No renderer traces are required for this host/wire partition. Current trace runs share categories but still use
-different recording options: only Strider requests `record-as-much-as-possible`. They do not validate
-`dataLossOccurred` or reject missing events. Align the recording options and add checks that reject data loss
-and missing events before relying on new traces.
+No renderer traces are required for this host/wire partition.
+
+`trace` captures Strider alone. `boundary-trace` captures Strider and Playwright with identical `traceStartOptions`.
+For each trace it collects, the profiler checks `Tracing.start`, `Tracing.recordClockSyncMarker` and `Tracing.end`
+for protocol errors. Before marking the report `completed`, `verifyTrace` requires each trace to have a
+`Tracing.tracingComplete` event with `dataLossOccurred: false`, valid host-clock bounds for the sync marker, a
+matching `clock_sync` marker with a finite timestamp, and at least one named event with a finite timestamp outside
+the `clock_sync` and `__metadata` events.
 
 In these captures Strider's send observer precedes transport enqueueing; Playwright's checked send
 observer precedes its pipe write. Send-to-reply comparisons therefore include different host transport
@@ -560,9 +623,12 @@ Timing starts before response subscription registration. Strider awaits body-col
 before starting the fetch; Playwright installs `waitForResponse` before starting it. Timing includes registration,
 fetch dispatch, server/network completion, protocol body retrieval, decoding and delivery of bytes to the caller.
 The page also consumes the fetch body on both sides. Initial navigation, byte verification and context cleanup
-are excluded. Strider closes the collection scope before returning. These are end-to-end collection cases,
-not isolated decoder measurements or streaming/throughput/memory tests. The 4 MiB case stays below Strider's
-default 10 MiB collection limit; Playwright has no equivalent collection-limit contract here.
+are excluded. Strider closes the collection scope before returning. On Chromium, releasing the last collection
+that keeps response bodies sends `Network.configureDurableMessages({})` and waits for the reply inside the
+end-to-end timer. The 4 MiB case stays below Strider's default 10 MiB collection limit. Playwright has no
+equivalent collection-limit contract here. These are end-to-end collection cases, not isolated decoder
+measurements or streaming/throughput/memory tests. To measure the release separately, see the
+[hosted transfer reset diagnostic](#hosted-transfer-reset-diagnostic).
 
 For separate critical-path diagnostics (never a speed comparison), use the exact-site loader without overlapping
 other browser runs:
@@ -639,7 +705,9 @@ Currently only pinned stock Chromium is supported. Different `flake.lock`, `flak
 in the driver, base or head are rejected so the browser and system environment remain common. Before workers start, the driver records its executable path, SHA-256 and
 version output and checks the version against its pins. Dependencies and builds are separate for each ref.
 The dispatched branch supplies the measurement driver, overlaid onto both checkouts, so a base predating this driver works.
-Both refs use the dispatched driver’s workload definitions (`cases.ts` / `scenarios.ts` and supporting runner files),
+Both refs use the dispatched driver’s workload definitions (`cases.ts` / `scenarios.ts` and supporting runner files; for
+`workload=scenarios`, `packages/scenarios/recordings.json` is also overlaid into both checkouts and copied to
+`driver/recordings.json` so a base predating new recordings can fetch them from the bucket),
 including when head names a different branch. Changes to head’s own workloads are therefore not measured; dispatch
 from the branch containing the workload definitions to measure. The libraries and their dependency lockfiles come
 from the respective refs; driver files are saved separately.
@@ -946,3 +1014,82 @@ Evidence for the placement change (hosted Chromium 155.0.8059.79): a trace of th
 twenty windows taking about 22 ms each, serially inside the browser, so that closing them concurrently saved nothing
 (release 430.5 ms against 427.3 ms). The default path measured 1.578× Playwright [1.560, 1.597] and the emulated
 variant 0.907× [0.898, 0.916], head against base main (32 rounds, one job).
+
+## Transfer scaling and retention diagnostics
+
+`--only transfer` selects the five response-body transfer cases while leaving `--only network` unchanged:
+
+- `response-body-small` (4 KiB direct 200) and `response-body-large` (4 MiB direct 200),
+- `response-body-gzip` (precomputed gzip of the 4 MiB payload served with `Content-Encoding: gzip` and `Cache-Control: no-store`, verified against the exact 4 MiB decompressed bytes),
+- `response-body-redirect` (`302` to `/benchmark/body?size=4194304` with `Cache-Control: no-store`, matching the final 200 response URL and verifying exact bytes),
+- `response-body-concurrent` (four concurrent distinct-seed 4 MiB fetches, 16 MiB total, in one scoped batch on one page, verifying every response byte-for-byte with bounded scalar `Buffer.equals` assertions).
+
+These cases compare supported public contracts explicitly: Strider declares and acknowledges scoped `BodyCollection`
+at `NetworkResponse.BodyLimit` (10 MiB default per resource; 100 MiB total durable buffer in Chromium) and closes
+that scope when the batch completes, whereas Playwright has no equivalent collection-limit declaration. Page/context
+creation, initial navigation, exact byte verification and page cleanup are outside timing; subscription setup,
+page-side `fetch`, transfer, body decoding and (for Strider) collection-scope release are inside timing.
+
+### Hosted transfer reset diagnostic
+
+Set `DRIVER_REF` to a branch containing the diagnostic driver and set `BASE_SHA` and `HEAD_SHA` to full commit
+SHAs. Choose a base that closes the collection scope without resetting Chromium's durable messages and a head
+that sends one successful reset per Strider sample during scope release. The driver checks these expectations
+for warmups and measured samples.
+
+```sh
+gh workflow run benchmarks.yml --ref "$DRIVER_REF" \
+  -f base="$BASE_SHA" -f head="$HEAD_SHA" \
+  -f workload=bench -f only=transfer-reset-diagnostic -f browser=chromium -f runs=40
+```
+
+The driver runs `--only transfer-direct` on both refs, selecting the direct 4 KiB and 4 MiB cases. Both refs
+use the same benchmark code, exact-byte checks and instrumentation. The run takes three warmup repetitions
+before the measured repetitions for each case. `runs` must be a multiple of four from 4 to 40.
+
+Open `samples.ndjson` at the root of the `benchmarks-<driver SHA>` artifact. Group rows by case (`name`) and
+match `base:strider` and `head:strider` roles by `repetition` after filtering to `warmup: false`. Their
+`transferTiming` fields contain the following durations in milliseconds:
+
+- `releaseMs` starts after the body bytes have been prepared for return, just before scope finalization, and
+  ends when the scoped effect returns after its finalizers finish.
+- `reset` is `null` on base. On head, `reset.sendOffsetMs` and `reset.replyOffsetMs` are measured from the
+  start of release to CDP pipe enqueue and dispatch of the matching decoded reply. `reset.sendToReplyMs`
+  spans those two marks within `releaseMs`. It includes browser processing, transport and host scheduling.
+
+Compare total `ms`, `releaseMs`, and time outside release (`ms - releaseMs` per sample) between base and head
+to see how much of the measured difference falls inside scope release. The two Playwright arms provide a
+control for differences between refs and have no `transferTiming` field.
+Use the ordinary uninstrumented `only=transfer` run with the same pins to compare
+end-to-end performance across all five cases. Use the diagnostic to locate differences in the two direct
+cases. Identical hooks can still add different overhead when only head sends a reset.
+
+### Standalone retention diagnostic
+
+Use the standalone retention and attribution diagnostic separately from uninstrumented parity benchmarks, under
+`--expose-gc` in the pinned Nix integration environment:
+
+```sh
+nix develop .#integration --ignore-environment --keep TERM --command node --expose-gc \
+  packages/scenarios/benchmark/transfer-retention-profile.ts /absolute/path/retention.json
+```
+
+It runs three controlled Chromium 155 experiments and writes raw samples, `/proc/<pid>/smaps_rollup` (`Rss`, `Pss`,
+`Anonymous`) snapshots for browser, `NetworkService` and renderers, Node `process.memoryUsage()` before and after
+`global.gc()`, source/browser hashes, and command/argv provenance:
+
+1. **Durable OFF vs ON `Network.getResponseBody` pairs:** 20 alternating pairs after 3 warmups on the same Chromium
+   process, Strider `CdpConnection`, pipe transport and 4 MiB payload, isolating the browser-configuration difference
+   between renderer-buffered (`off`, Playwright's default) and `NetworkService` durable (`on`, Strider's
+   `BodyCollection`) reads.
+2. **Public-API post-release retention, memory/GC and streaming check:** closes a single scoped buffered
+   `NetworkResponse.next`, performs 15 × 4 MiB uncollected fetches (60 MiB), checks whether a subsequent
+   `NetworkResponse.next(page, { body: "stream" })` receives its first chunk while the server holds the response open
+   on the same document, and navigates cross-site (`127.0.0.1` → `localhost`) while recording process and Node memory.
+3. **Raw-CDP reclamation boundary:** compares no-reset retention, disabling durable messages with
+   `Network.configureDurableMessages({})` before subsequent fetches, and sending `{}`, `{0, 0}`, and `{1, 1}` after
+   15 × 4 MiB responses have already been stored while durable collection was active, distinguishing stopped
+   post-release buffering from non-evicted pre-reset durable buffers.
+
+These diagnostic runs are for attribution and retention verification, never uninstrumented speed comparisons. Keep
+raw JSON and command logs outside disposable worktrees.

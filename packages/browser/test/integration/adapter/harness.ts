@@ -69,6 +69,14 @@ const routes: Record<string, Route> = {
     response.writeHead(200, { "content-type": "text/html; charset=utf-8", "referrer-policy": "no-referrer" })
     response.end(new URL(request.url ?? "/", "http://site").searchParams.get("html") ?? "")
   },
+  // Any page, as `/fixture`, under Cross-Origin-Opener-Policy: same-origin
+  "/coop": (request, response) => {
+    response.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "cross-origin-opener-policy": "same-origin"
+    })
+    response.end(new URL(request.url ?? "/", "http://site").searchParams.get("html") ?? "<title>coop</title>")
+  },
   // Any page, as `/fixture`, under a policy that forbids eval
   "/csp": (request, response) => {
     response.writeHead(200, {
@@ -541,11 +549,13 @@ export const site: Effect.Effect<Site, never, Scope.Scope> = Effect.acquireRelea
       if (answers !== undefined) return void answers.push(answer)
       answer()
     })
-    // closeAllConnections() doesn't reach upgraded sockets, so the release destroys them itself
+    // closeAllConnections() doesn't reach upgraded sockets, so the release destroys them itself.
+    // http.Server drops its built-in socket error listener on "upgrade", so guard the socket here.
     const upgraded = new Set<net.Socket>()
     server.on("upgrade", (request: http.IncomingMessage, socket: net.Socket) => {
       upgraded.add(socket)
       socket.on("close", () => upgraded.delete(socket))
+      socket.on("error", () => socket.destroy())
       upgrade(request, socket)
     })
     server.listen(0, "127.0.0.1", () => {
@@ -597,9 +607,22 @@ export const tlsSite: Effect.Effect<{ readonly origin: string }, never, Scope.Sc
       "-addext",
       "subjectAltName=IP:127.0.0.1"
     ], { stdio: "ignore" })
-    const server = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (_, response) => {
-      html(response, "<title>secure</title><p>secure</p>")
-    })
+    const server = https.createServer(
+      { key: fs.readFileSync(key), cert: fs.readFileSync(cert) },
+      (request, response) => {
+        const url = new URL(request.url ?? "/", "https://site")
+        if (url.pathname === "/coop-coep") {
+          response.writeHead(200, {
+            "content-type": "text/html; charset=utf-8",
+            "cross-origin-opener-policy": "same-origin",
+            "cross-origin-embedder-policy": "require-corp"
+          })
+          response.end(url.searchParams.get("html") ?? "<title>coop-coep</title><p>isolated</p>")
+          return
+        }
+        html(response, "<title>secure</title><p>secure</p>")
+      }
+    )
     server.listen(0, "127.0.0.1", () => {
       const { port } = server.address() as net.AddressInfo
       resume(Effect.succeed({ server, directory, origin: `https://127.0.0.1:${port}` }))

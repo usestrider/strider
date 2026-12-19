@@ -33,8 +33,9 @@ const openOrders = Effect.fn("openOrders")(function*(page: Page.Page) {
 The navigation is data: `Committed` with its response, `SameDocument` for a fragment or the History API, which
 WebKit doesn't report, `Restored` from the back/forward cache, and the rest of
 [`PageNavigation`'s variants](/docs/api/browser/PageNavigation#PageNavigation). A committed navigation's response
-is an `Option`, with `None` for `about:blank`, `data:`, and `blob:` URLs, because these loads don't use the network.
-`waitUntil: "load"` also waits for the document to load.
+is an `Option`, with `None` for `about:` URLs (including `about:blank` and `about:srcdoc`), `data:` URLs, and
+`blob:` URLs, because these loads don't use the network. In `PageNavigation.next`, `waitUntil: "load"` also waits for
+the document to load. An invalid load state fails the subscription with `InvalidInput` naming `filter.waitUntil`.
 
 On a context, `PageNavigation` takes the navigations of every page in it, and each navigation's `page` says which:
 
@@ -97,6 +98,44 @@ const connectAccount = Effect.fn("connectAccount")(function*(page: Page.Page) {
 Here [`Dialog.handle`](#dialogs-and-file-choosers) accepts every dialog the popup opens. The popup is reported
 before its first document loads, so a handler or route registered on it applies to that document; a Chromium you
 attached to doesn't hold a popup back, so there its first document may load before either.
+
+The popup's initial `about:blank` document can already be `interactive` or `complete` before the requested URL
+commits. To wait until the destination document has been parsed, match its URL and readiness together in
+`popup.status.waitFor`.
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const waitForReceipt = Effect.fn("waitForReceipt")(function*(popup: Page.ObservedPage) {
+  return yield* popup.status.waitFor((status) =>
+    status._tag === "Open" &&
+    status.url === "https://shop.example.com/receipt" &&
+    (status.document.readiness === "interactive" ||
+      status.document.readiness === "complete")
+  )
+})
+```
+
+If you only need the destination URL, use [`popup.url.waitFor`](/docs/api/browser/Page#ObservedPage.url).
+To capture the navigation at commit, subscribe with `PageNavigation.next` on the opener's context before the
+action that opens the popup, then await the matching navigation.
+
+```ts
+import { Page, PageNavigation, UserContext } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const openReceipt = Effect.fn("openReceipt")(
+  function*(context: UserContext.ObservedUserContext, opener: Page.Page) {
+    const receipt = yield* PageNavigation.next(context, {
+      url: "https://shop.example.com/receipt",
+      waitUntil: "commit"
+    })
+    yield* opener.getByRole("link", { name: "Receipt" }).click()
+    return yield* receipt
+  }
+)
+```
 
 On Chromium, a popup's opener keeps rendering, since a context Strider creates there emulates focus by default
 ([`focus: "emulated"`](/docs/tools/testing#concurrent-pages)). In a context made with `focus: "system"`, it stops
@@ -163,8 +202,14 @@ const deleteAccount = Effect.fn("deleteAccount")(function*(page: Page.Page) {
 - Every kind has a `message`. A `BeforeUnload`'s is the browser's own text, not the page's: empty on Chromium,
   and a fixed sentence on Firefox.
 - `Dialog.acceptAll` and [`Dialog.dismissAll`](/docs/api/browser/Dialog#dismissAll) are ready-made handlers.
-- On WebKit every dialog is `Unknown`, since WebKit doesn't say which kind is open: a handler meant for WebKit
-  [decides from the message](/docs/browsers/webkit#differences) in its `Unknown` branch.
+- On launched stock WebKit (`WebKit.layer`), `alert`, `confirm`, and `prompt` dialogs arrive as `Unknown`, since
+  WebKit's Automation session doesn't say which kind is open: a handler meant for launched WebKit
+  [decides from the message](/docs/browsers/webkit#differences) in its `Unknown` branch. `beforeunload` prompts never
+  open on launched stock WebKit on navigation, reload, or close (WebKit answers leave for every automated page per
+  WebDriver), so no dialog is reported, neither `Dialog.next` nor a handler's `BeforeUnload` or `Unknown` branch sees
+  one, and `page.close({ runBeforeUnload: true })` fails with `Unsupported` (`close.runBeforeUnload`). With
+  inspector-only attachment (`WebKit.layerAttach`), no Automation session runs: `Dialog` fails with `Unsupported`, and
+  dialogs block the page unreported.
 
 A dialog no handler decides goes to the context's
 [`dialogs` policy](/docs/pages/contexts#settings-for-a-contexts-life), `"dismiss"` by default, at once. Under
