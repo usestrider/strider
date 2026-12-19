@@ -194,6 +194,12 @@ export const withErrorMessage = <E extends { readonly message: string }>(
   return error
 }
 
+/** Builds the active reason and retains both messages for trace export. */
+export const presetReason = <A extends { readonly message: string }>(make: (preset: Diagnostics.Preset) => A): A => {
+  const active = presetNow()
+  return withErrorMessage(make(active), (preset) => make(preset).message, active)
+}
+
 /** Whether an error or reason object carries frozen preset-dependent messages. */
 export const hasErrorMessage = (error: unknown): boolean =>
   typeof error === "object" && error !== null && errorMessages.has(error)
@@ -234,30 +240,41 @@ export const endpoint = (endpoint: string, preset: Diagnostics.Preset): string =
   return parsed !== null && hasAuthority(parsed) ? url(endpoint, preset) : "REDACTED"
 }
 
-const locatorUrlStart = /\b(?:(?<opaque>data|javascript|about|blob|view-source):|[a-z][a-z\d+.-]*:\/\/)/
+const locatorUrlStart =
+  /(?<attribute>=\s*["'])(?=[a-zA-Z][a-zA-Z\d+.-]*:)|\b(?<scheme>[a-zA-Z][a-zA-Z\d+.-]*):(?<authority>\/\/)?/
+const opaqueLocatorSchemes = new Set(["data", "javascript", "about", "blob", "view-source", "mailto", "tel", "sms"])
 // oxlint-disable-next-line no-control-regex -- JSON requires these characters to be escaped inside string literals
 const locatorString = /"(?:\\(?:["\\/bfnrt]|u[\da-fA-F]{4})|[^"\\\x00-\x1f])*"/
 
 /** A quoted attribute can contain spaces and escaped quotes. An unquoted opaque URL can contain the remaining input. */
-const redactLocator = (value: string, decodeStrings: boolean): string => {
+const redactLocator = (value: string, decodeStrings: boolean, selector = false): string => {
+  if (!value.includes(":")) return value
   const starts = new RegExp(
     decodeStrings ? locatorString.source + "|" + locatorUrlStart.source : locatorUrlStart.source,
-    "gi"
+    "g"
   )
   let result = ""
   let from = 0
   for (let match = starts.exec(value); match !== null; match = starts.exec(value)) {
-    const start = match.index
+    const start = match.index + (match.groups?.attribute?.length ?? 0)
     result += value.slice(from, start)
     if (match[0].startsWith("\"")) {
       const decoded: string = JSON.parse(match[0])
-      const shown = redactLocator(decoded, false)
+      const shown = redactLocator(decoded, false, value.slice(0, start).endsWith("locator("))
       result += shown === decoded ? match[0] : JSON.stringify(shown)
       from = starts.lastIndex
       continue
     }
     const rest = value.slice(start)
     const quote = value[start - 1]
+    const attribute = match.groups?.attribute !== undefined
+    const authority = match.groups?.authority !== undefined
+    const opaque = opaqueLocatorSchemes.has(match.groups?.scheme?.toLowerCase() ?? "")
+    if (!attribute && !authority && (!opaque || selector && quote !== "'" && quote !== "\"" && quote !== "(")) {
+      result += match[0]
+      from = starts.lastIndex
+      continue
+    }
     const quoted = quote === "'" ?
       /^(?:\\[\s\S]|[^'\\])*'/.exec(rest)
       : quote === "\"" ?
@@ -265,10 +282,10 @@ const redactLocator = (value: string, decodeStrings: boolean): string => {
       : null
     const length = quoted !== null
       ? quoted[0].length - 1
-      : match.groups?.opaque !== undefined
+      : !authority
       ? rest.length
       : /^[^\s"<>]+/.exec(rest)![0].replace(/[)\]'\x60.,:;]+$/, "").length
-    const end = start + Math.max(length, match[0].length)
+    const end = start + length
     result += strictUrlValue(value.slice(start, end)) ?? "REDACTED"
     starts.lastIndex = from = end
   }
@@ -277,14 +294,36 @@ const redactLocator = (value: string, decodeStrings: boolean): string => {
 
 /** URLs inside raw selector text, before quoting it for display. */
 export const locatorText = (value: string, preset: Diagnostics.Preset): string =>
-  preset === "local" ? value : redactLocator(value, false)
+  preset === "local" ? value : redactLocator(value, false, true)
 
 /** URLs inside locator descriptions, including their JSON-quoted arguments. */
 export const locatorDescription = (description: string, preset: Diagnostics.Preset): string =>
   preset === "local" ? description : redactLocator(description, true)
 
+/** An invalid-selector diagnostic, including the engine's explanation. */
+export const selectorError = (selector: string, message: string, preset: Diagnostics.Preset): string =>
+  `${JSON.stringify(locatorText(selector, preset))}: ${locatorDescription(message, preset)}`
+
+/** Descriptions rendered from the locator's steps for both diagnostic presets. */
+export interface LocatorDescription {
+  readonly local: string
+  readonly strict: string
+}
+
+const locatorDescriptions = new WeakSet<object>()
+
+export const makeLocatorDescription = (local: string, strict: string): LocatorDescription => {
+  const description = { local, strict }
+  locatorDescriptions.add(description)
+  return description
+}
+
+const isLocatorDescription = (value: unknown): value is LocatorDescription =>
+  typeof value === "object" && value !== null && locatorDescriptions.has(value)
+
 /** An operation's attribute as the preset shows it: one that holds a URL, an endpoint, a locator description, or a route pattern by its rule, any other as is. */
 export const attribute = (name: string, value: unknown, preset: Diagnostics.Preset): unknown => {
+  if (isLocatorDescription(value)) return value[preset]
   if (name === "browser.route.pattern") {
     if (isRoutePattern(value)) return routePattern(value, preset)
     if (typeof value === "string") return routePattern({ _tag: "String", value }, preset)

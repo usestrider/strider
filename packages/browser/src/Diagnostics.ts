@@ -222,9 +222,10 @@ export type Preset = typeof Preset.Type
  * non-authority URLs, non-hierarchical `URLPattern` objects, `RegExp` route patterns, and raw runtime `URLPattern`
  * error text are redacted or withheld. Navigation and tag insertion failures read it when they occur, for the
  * reason's `url` or `blocked` field and its message. Under `"strict"`, a withheld navigation URL is `None`, a
- * withheld tag URL is `REDACTED`, and keywords such as `inline` stay visible. Locator errors and span attributes
- * apply the preset to URLs inside locator descriptions, including drag targets. Exported traces read the preset
- * at `exportTrace` time for step params and recorded step error messages.
+ * withheld tag URL is `REDACTED`, and keywords such as `inline` stay visible. Locator descriptions in spans,
+ * errors, capture hints, handler diagnostics, and expectation subjects and diagnostic observations follow the
+ * preset. Under `"strict"`, URL details follow the same rules and locator RegExp arguments become `REDACTED`.
+ * Exported traces read the preset at `exportTrace` time for step params and recorded step error messages.
  *
  * @stability unstable
  * @category references

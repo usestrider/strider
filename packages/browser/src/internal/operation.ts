@@ -26,6 +26,7 @@ import type * as Observations from "./observations.ts"
 import * as OperationKey from "./operationKey.ts"
 import * as ProtocolClient from "./protocolClient.ts"
 import * as Recorders from "./recorders.ts"
+import type * as Redaction from "./redaction.ts"
 import * as Spans from "./spans.ts"
 
 let operations = 0
@@ -250,7 +251,7 @@ export class Record implements Operation.Operation {
 
   cleanup: Diagnostics.CleanupState = { _tag: "NotNeeded" }
   /** The locator handler trigger whose wait to be hidden the operation's deadline ended, if one's did. */
-  handlerWait: string | undefined = undefined
+  handlerWait: Redaction.LocatorDescription | undefined = undefined
   /** The pending-navigation hint if the operation was interrupted while waiting for a navigation to end. */
   pendingNavigation: string | undefined = undefined
   readonly history: Array<Diagnostics.ObservedValue> = []

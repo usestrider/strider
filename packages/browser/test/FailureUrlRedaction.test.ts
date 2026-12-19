@@ -337,10 +337,11 @@ describe("diagnostics for navigation and tag failures", () => {
       assert(Expect.isExpectationFailed(local))
       expect.soft(JSON.stringify(local.last)).toContain(fullUrl)
       const capture = (preset: Diagnostics.Preset) =>
-        page.screenshot({ area: { element: locator }, checks: { visible: false, stable: false } }).pipe(
-          Diagnostics.withPreset(preset),
-          Effect.flip
-        )
+        page.screenshot({ area: { element: locator }, checks: { visible: false, stable: false }, caret: "initial" })
+          .pipe(
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
       const strictCapture = yield* capture("strict")
       const localCapture = yield* capture("local")
       expect.soft(strictCapture.message).toContain(description(strictSelector))
@@ -368,7 +369,7 @@ describe("diagnostics for navigation and tag failures", () => {
 
   it.effect("strict diagnostics hide structured RegExp arguments and preserve CSS pseudo-classes", () => {
     const pattern = /https:\/\/example\.test\/\?token=private-pattern/i
-    const css = "a:hover:not(:focus)"
+    const css = "data:hover:not(:focus)"
     return Effect.gen(function*() {
       const page = yield* Browser.newPage()
       const locator = page.locator(css).getByRole("link", { name: pattern }).filter({ hasText: /private-filter/ })
@@ -389,7 +390,8 @@ describe("diagnostics for navigation and tag failures", () => {
       const href of [
         "mailto:alice@example.test?body=private-mail-payload",
         "tel:+15550100;ext=private-tel-payload",
-        "sms:+15550100?body=private-sms-payload"
+        "sms:+15550100?body=private-sms-payload",
+        "urn:example:private-urn-payload"
       ]
     ) {
       const description = `page.locator(${JSON.stringify(`a[href="${href}"]`)})`
