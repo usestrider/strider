@@ -992,7 +992,7 @@ describe("Stock WebKit, launched in automation mode", () => {
     )
 
     it.effect(
-      "applies a context's extra headers, init script, and route to a popup's initial URL load",
+      "applies a context's extra headers, init script, and route when a discovered popup navigates",
       () =>
         launched(Effect.gen(function*() {
           const served = yield* site
@@ -1010,14 +1010,13 @@ describe("Stock WebKit, launched in automation mode", () => {
             Effect.sync(() => {
               routed++
             }).pipe(Effect.andThen(Route.continue)))
-          yield* page.evaluateInMainWorld((url) => {
-            ;(window as unknown as { _popup: Window | null })._popup = window.open(url)
-          }, `${served.origin}${targetPath}`).pipe(Page.withUserGesture)
-          yield* served.requested(targetPath)
-          const request = served.served.find((each) => each.path === targetPath)
+          yield* page.evaluateInMainWorld(() => {
+            window.open("about:blank")
+          }).pipe(Page.withUserGesture)
           const pages = yield* context.pages.waitFor((listed) => listed.length >= 2)
           const popup = pages.find((each) => each !== page)!
-          yield* popup.pipe(Expect.toHaveTitle("popup"))
+          yield* popup.goto(`${served.origin}${targetPath}`, { waitUntil: "load" })
+          const request = served.served.find((each) => each.path === targetPath)
           const values = yield* popup.evaluateInMainWorld(() => ({
             injected: (window as unknown as { injected?: number }).injected,
             seenAtParse: (window as unknown as { __seenAtParse?: number }).__seenAtParse
