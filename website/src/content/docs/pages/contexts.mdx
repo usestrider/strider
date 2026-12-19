@@ -120,7 +120,9 @@ It does not measure the window or document layout, and is available with inspect
 A popup takes its context's viewport, unless on headless Linux or macOS Chromium its opener asked `window.open` for
 both a width and a height and the popup's window confirms that size: then the popup keeps it, with the viewport's
 scale and `mobile`. A viewport declared on the popup itself sizes it. On Firefox, headed Chromium, and unmeasured
-platforms, a popup always takes its context's viewport.
+platforms, a popup always takes its context's viewport. Launched WebKit applies the declared viewport when it
+discovers a popup and attempts to confirm it before operations on the popup proceed. On WebKitGTK an opener
+reading the size synchronously after `window.open("about:blank")` can see 0 by 0 while the window opens.
 
 | Option           | Sets                                                                               |
 | ---------------- | ---------------------------------------------------------------------------------- |
@@ -353,7 +355,8 @@ refusing registration until it navigates.
 
 Firefox can't send requests past a worker already registered, so it accepts the block only in a new context's
 options, where none can exist yet, and `emulate` fails with `Unsupported`. WebKit refuses it everywhere, a new
-context's options included: a popup there doesn't get its context's settings, so it could still register one.
+context's options included. A popup's synchronous initial `about:blank` document can register a worker before
+context init scripts can run.
 
 ## Logging in once
 

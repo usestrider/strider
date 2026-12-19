@@ -221,6 +221,12 @@ const openHelp = Effect.fn("openHelp")(function*(page: Page.Page) {
 })
 ```
 
+Strider applies context headers, routes, and init scripts as soon as the inspector discovers a popup. The browser
+starts it without pausing, so those settings reach the initial URL load on a best-effort basis. An opener calling
+`window.open("about:blank")` gets its first document synchronously, before context init scripts can run. On
+WebKitGTK, the opener can also read a size of 0 by 0 while the native window opens. Strider applies a declared
+viewport once it discovers the popup and attempts to confirm the size before operations on the popup proceed.
+
 **No [`back`](/docs/api/browser/Page#Page.back) or [`forward`](/docs/api/browser/Page#Page.forward):** WebKit
 misreports them.
 

@@ -371,7 +371,8 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     ]],
     "userContexts.proxy.socks4": ["supported", ["names are resolved at the proxy (SOCKS4a)"]],
     "pauseOnStart.popups": ["unsupported", [
-      "a page a page opens is found when the browser lists it, and isn't paused"
+      "the inspector discovers popups without pausing them; context headers, routes, and init scripts reach the initial URL load on a best-effort basis",
+      "the synchronous initial about:blank document can start before a context's init scripts are installed"
     ]],
     "input.topLevelDesignMode": ["supported", []],
     "input.frameBoundaries": ["supported", []],
@@ -418,7 +419,8 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
       "files given by path can't be set on an input that isn't in the document: stock WebKit's Automation makes no node handle for a disconnected element"
     ]],
     "emulation.viewport": ["partial", [
-      "the window is sized to it; no mobile viewport, and a device scale factor only as the context was created with"
+      "the window is sized to it; no mobile viewport, and a device scale factor only as the context was created with",
+      "Strider sizes popups as it discovers them; an opener can read 0 by 0 synchronously after window.open on WebKitGTK before the window is realized"
     ]],
     "emulation.viewport.mobile": ["unsupported", ["stock WebKit has no setting for a mobile viewport"]],
     "emulation.touch": ["unsupported", ["stock WebKit has no setting for touch"]],
@@ -434,7 +436,7 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "emulation.media": ["supported", []],
     "emulation.extraHTTPHeaders": ["supported", []],
     "emulation.serviceWorkers": ["unsupported", [
-      "a popup gets none of its context's init scripts, so it, and an opener borrowing its register, can register"
+      "a popup's synchronous initial about:blank document can register a worker before context init scripts can run"
     ]],
     "emulation.serviceWorkers.existing": ["unsupported", [
       "stock WebKit can't send requests past a worker already registered"

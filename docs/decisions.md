@@ -878,13 +878,15 @@ A launched WebKitGTK MiniBrowser's viewport is its window, so it can't be narrow
 taller than the display it opens on leaves room for. The height limit is the display's, not WebKit's, so a larger
 display raises it. Creating a page or declaring its viewport with a size outside those bounds fails with the requested
 and the measured sizes, so a layout test learns that the size was clamped instead of passing at one nobody asked for.
-A popup's default size is the exception: it stays unconfirmed until the popup's viewport is declared explicitly.
-Rejected: accepting the clamped size silently, which would run the test at another layout, and a patched build, which
-is how Playwright honors any size (Principles: Strider drives stock browsers).
+For explicit viewport requests, rejecting a clamped size keeps layout tests from proceeding at an unintended
+size. Honoring arbitrary sizes would require a patched build (Principles: Strider drives stock browsers).
 
 Pair a page before applying its explicit override. Confirm defaults on pages created by an operation; close a
-failed page before returning the failure. Popup defaults have no creation operation to fail and remain attempted
-but unconfirmed until an explicit declaration. Restore failed overrides under a detached five-second cleanup
+failed page before returning the failure. Pair a popup with a declared viewport as it is discovered and attempt
+confirmation before using the window. Retry once if the document navigates. Log a warning if confirmation fails
+because there is no creation operation to fail. Waiting for the first subsequent Automation command would let
+inspector operations observe the default window size. A synchronous read by the opener can still see 0 by 0
+before GTK realizes the window. Restore failed overrides under a detached five-second cleanup
 budget, and expose failed rollback alongside the initiating failure rather than claiming the old size was restored.
 Reserve the last second of this shared budget for a final measurement, including when multiple pages restore at
 once. Nested cleanup cannot extend it. Ordinary release retains non-failing teardown: confirmed gone resources need
@@ -2784,8 +2786,8 @@ resolves to nothing without registering, which a page then takes for a registrat
 Only Chromium can send requests past a worker already registered (`Network.setBypassServiceWorker`); WebDriver BiDi
 and stock WebKit's inspector have nothing for it, and their cache-bypass commands leave the worker answering. So on
 Firefox the block is accepted only in a new context's options, where no worker can exist yet, and refused at run time
-and on a context not newly created. Stock WebKit refuses it everywhere, since a popup there gets none of its context's
-init scripts, so the popup, or an opener borrowing its `register`, could register. Rejected: accepting it everywhere
+and on a context not newly created. Stock WebKit refuses it everywhere because a popup's synchronous
+initial `about:blank` document can register before context init scripts run. Its opener could borrow that `register`. Rejected: accepting it everywhere
 and documenting that an earlier worker still answers, since a declaration that was accepted would then not do what it
 says.
 

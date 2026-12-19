@@ -1122,7 +1122,12 @@ Adapter responsibilities:
   - **History is refused,** not driven: stock WebKit's inspector misreports a traversal (Q215).
   - **The time zone and locale aren't context options:** a context's options reach the adapter after its process starts, and the MiniBrowser takes no language from anywhere (Q218).
   - **Screenshots stay the inspector's** `snapshotRect`, since Automation's takes no rectangle.
-  - **A page's opener is unknown** (Q212), and a popup isn't paused.
+  - **A page's opener is unknown** (Q212), and the inspector discovers popups without pausing them. The adapter
+    sends `Page.enable`, `Page.getResourceTree`, `Network.enable`, target declarations, `Runtime.enable`,
+    `Console.enable`, `Worker.enable`, and the first-document readiness read in order before awaiting replies.
+    The resource tree precedes replayed events, and runtime contexts precede console replay. Sending headers,
+    interception, and bootstrap scripts early gives them a chance to reach the initial URL load. A synchronous
+    `window.open("about:blank")` creates its first document before the protocol can install bootstrap scripts.
   - **`strider browsers` doesn't find the MiniBrowser yet** (since built: Playwright's WebKit build removed, below).
 - **Tests.** `test/integration/StockWebKitLaunched.test.ts` launches the MiniBrowser through `WebKit.layer` on an X server the test names in `DISPLAY`: its name and version and first tab; a click the page trusts, `fill`, and `press`; a screenshot; a `confirm` and a `prompt` as `Unknown`, one answered with text; two contexts as processes with their own cookies, one at a 640 by 480 viewport; a fulfilled route and a file input; the capability table and the refusals of `back` and `evaluate`. The WebKit slices provide `SocketConnector`. Integration tests: 519, all passing in one full run, a file at a time.
 
@@ -1318,5 +1323,8 @@ failure; it is never described as a successful restoration. Ordinary scope relea
 gone page requires no restoration, and other failures are logged without claiming success. Callback disposal
 preserves the primary outcome, ignoring confirmed vanished windows and warning on other failures. Restoration
 reserves its last second for a final measurement inside the same shared five-second budget. Nested cleanup
-inherits that deadline rather than extending it; genuine operation deadlines remain timeouts. Popup defaults are attempted without confirmation,
-since there is no creation operation to receive that failure; an explicit page declaration confirms them.
+inherits that deadline rather than extending it; genuine operation deadlines remain timeouts. A popup with a
+declared viewport pairs when the inspector discovers it. Operations on it wait for resize and best-effort
+confirmation. The adapter retries confirmation once on navigation and logs a warning if it still cannot confirm.
+On WebKitGTK the window can be unrealized during a synchronous `window.open("about:blank")` read and report
+0 by 0. Measurements of that size never replace the cached window chrome.
