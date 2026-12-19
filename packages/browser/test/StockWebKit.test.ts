@@ -111,9 +111,12 @@ describe("Stock WebKit's capabilities", () => {
       assert.isDefined(entry)
       assert.strictEqual(entry.status, "partial")
       assert.strictEqual(entry.limitations.length, 2)
-      assert.match(entry.limitations[0], /first hop/)
-      assert.match(entry.limitations[1], /follow.*redirect.*fulfill/i)
-      assert.match(entry.limitations[1], /Location/)
+      const [first, second] = entry.limitations
+      assert.isDefined(first)
+      assert.isDefined(second)
+      assert.match(first, /first hop/)
+      assert.match(second, /follow.*redirect.*fulfill/i)
+      assert.match(second, /Location/)
       for (const limitation of entry.limitations) {
         assert.notMatch(limitation, /^[A-Z]/)
         assert.notMatch(limitation, /\.$/)

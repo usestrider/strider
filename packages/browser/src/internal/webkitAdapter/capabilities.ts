@@ -121,7 +121,8 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("interception.continueUrl", "supported"),
       entry("interception.abortReason", "unsupported", ["WebKit reports every reason as \"Blocked by Web Inspector\""]),
       entry("interception.redirects", "partial", [
-        "only a redirect's first hop pauses, so a continue's header change reaches only that hop"
+        "only a redirect's first hop pauses, so a continue's header change reaches only that hop",
+        "stock WebKit doesn't follow a redirect a route fulfills, so a fulfilled 3xx stops at that response instead of requesting its Location target"
       ]),
       entry("bodies", "supported"),
       entry("console", "supported", [
