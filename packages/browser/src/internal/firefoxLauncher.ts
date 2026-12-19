@@ -14,6 +14,7 @@ import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
+import type * as PlatformError from "effect/PlatformError"
 import * as Browser from "../Browser.ts"
 import * as Transport from "../protocol/Transport.ts"
 import * as Launch from "./launch.ts"
@@ -518,15 +519,36 @@ const takeBack = Effect.fnUntraced(function*({ left, overrides, own, profile, us
     : fs.writeFileString(`${profile}/user.js`, restored)
 })
 
+/** Fails a launch whose profile couldn't be read, restored, or written before Firefox started. */
+const profileUnavailable = (path: string, action: string, step: string) => (error: PlatformError.PlatformError) =>
+  Launch.fail(
+    new Browser.ProfileUnavailable({
+      path,
+      hint: `Couldn't ${action}: ${error.message}`,
+      cause: error
+    }),
+    step
+  )
+
 /**
  * Reads a profile directory the caller keeps, after taking back from its `prefs.js` what an earlier launch left
  * there, as one whose program was killed does. This launch's blocks replace the earlier ones in `user.js`.
  */
 const readKept = Effect.fnUntraced(function*(profile: string, prefs: Prefs, defaults: Prefs) {
-  const existing = yield* readProfileFile(`${profile}/user.js`)
-  const saved = (yield* readProfileFile(`${profile}/prefs.js`)) ?? ""
+  const userJsPath = `${profile}/user.js`
+  const prefsJsPath = `${profile}/prefs.js`
+  const existing = yield* readProfileFile(userJsPath).pipe(
+    Effect.catch(profileUnavailable(userJsPath, "read the profile's user.js", "read the profile"))
+  )
+  const saved = (yield* readProfileFile(prefsJsPath).pipe(
+    Effect.catch(profileUnavailable(prefsJsPath, "read the profile's prefs.js", "read the profile"))
+  )) ?? ""
   const earlier = existing === undefined ? undefined : leftOverrides(existing)
-  const before = earlier === undefined || saved === "" ? saved : yield* restorePrefsJs(profile, saved, earlier)
+  const before = earlier === undefined || saved === ""
+    ? saved
+    : yield* restorePrefsJs(profile, saved, earlier).pipe(
+      Effect.catch(profileUnavailable(prefsJsPath, "restore the profile's prefs.js", "restore the profile"))
+    )
   // A user.js that held only an earlier launch's blocks is one Strider made
   const text = existing === undefined ? "" : ownUserJs(existing)
   const own = existing === undefined || (text === "" && earlier !== undefined) ? undefined : text
@@ -552,26 +574,23 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
   const args = argsFor(options, profile)
   yield* Effect.annotateCurrentSpan("browser.launch.args", args)
   let ready = false
-  yield* Effect.gen(function*() {
-    if (options.userDataDir === undefined) {
-      const launchDefaults: Prefs = { ...untaggedPdfPrefs, ...startupPagePrefs }
-      yield* Effect.annotateCurrentSpan("browser.launch.prefs", JSON.stringify({ ...launchDefaults, ...prefs }))
-      return yield* fs.writeFileString(`${profile}/user.js`, profileUserJs("", prefs, launchDefaults))
-    }
+  const userJsPath = `${profile}/user.js`
+  if (options.userDataDir === undefined) {
+    const launchDefaults: Prefs = { ...untaggedPdfPrefs, ...startupPagePrefs }
+    yield* Effect.annotateCurrentSpan("browser.launch.prefs", JSON.stringify({ ...launchDefaults, ...prefs }))
+    yield* fs.writeFileString(userJsPath, profileUserJs("", prefs, launchDefaults)).pipe(
+      Effect.catch(profileUnavailable(userJsPath, "write the profile's user.js", "write the profile"))
+    )
+  } else {
     const kept = yield* readKept(profile, prefs, untaggedPdfPrefs)
     yield* Effect.annotateCurrentSpan("browser.launch.prefs", JSON.stringify({ ...kept.defaults, ...prefs }))
     // Before the browser starts, so it runs after the process release, once Firefox has exited and saved its profile.
     // Closing never fails for it, not even by a defect: what it couldn't take back is left to the next launch
     yield* Effect.addFinalizer(() => Effect.ignoreCause(takeBack(kept, ready)))
-    yield* fs.writeFileString(`${profile}/user.js`, kept.userJs)
-  }).pipe(
-    Effect.catch((error) =>
-      Launch.fail(
-        new Browser.ConnectionFailed({ stage: "refused", hint: `Couldn't write the profile: ${error.message}` }),
-        "write the profile"
-      )
+    yield* fs.writeFileString(userJsPath, kept.userJs).pipe(
+      Effect.catch(profileUnavailable(userJsPath, "write the profile's user.js", "write the profile"))
     )
-  )
+  }
   const launched = yield* Launch.spawn(path, args, profile, {
     coreDumps: options.coreDumps,
     environment: options.env

@@ -182,6 +182,12 @@ try {
           fs.mkdirSync(path.dirname(path.join(output, "driver", manyPagesMode ? role : "", file)), { recursive: true })
           fs.writeFileSync(path.join(output, "driver", manyPagesMode ? role : "", file), bytes)
         }
+        if (values.workload === "scenarios") {
+          const manifest = path.resolve(source, "../recordings.json")
+          fs.copyFileSync(manifest, path.join(root, "packages/scenarios/recordings.json"))
+          fs.mkdirSync(path.join(output, "driver"), { recursive: true })
+          fs.copyFileSync(manifest, path.join(output, "driver/recordings.json"))
+        }
         if (manyPagesMode && role === "head") {
           const file = "benchmarks/many-pages-phases.ts"
           fs.copyFileSync(path.join(source, file), path.join(target, file))

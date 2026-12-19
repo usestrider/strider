@@ -1605,7 +1605,7 @@ describe("BidiAdapter state", () => {
       const first = yield* Contexts.closePage(state, opened.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
       yield* Deferred.await(counting)
       const second = yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
-      while (state.navigables.get("C1")!.closing === undefined) yield* Effect.yieldNow
+      while (state.navigables.get("C1")!.closePreparing !== true) yield* Effect.yieldNow
       yield* Deferred.succeed(answer, undefined)
       yield* Fiber.join(first)
       yield* Fiber.join(second)
@@ -9397,6 +9397,45 @@ describe("BidiAdapter state", () => {
       }).pipe(Effect.flip)
       assert.strictEqual(error.reason._tag, "Protocol")
     }))
+
+  it.effect("ignores omitBackground for JPEG screenshots and keeps refusing it for PNG and WebP", () =>
+    Effect.gen(function*() {
+      const { commands, page, sent, state } = yield* withPage({
+        "browsingContext.captureScreenshot": { data: "AA==" }
+      })
+      const jpeg = yield* Capture.screenshot(state, page.id, {
+        format: "jpeg",
+        quality: Option.some(90),
+        clip: Option.none(),
+        fullPage: false,
+        scale: "device",
+        omitBackground: true,
+        clipScale: 1
+      })
+      assert.deepStrictEqual(Array.from(jpeg), [0])
+      assert.deepStrictEqual(sent, ["browsingContext.captureScreenshot"])
+      assert.deepInclude(commands[0]!.params as Record<string, unknown>, {
+        format: { type: "image/jpeg", quality: 0.9 }
+      })
+      for (
+        const [format, quality] of [
+          ["png", Option.none()],
+          ["webp", Option.some(90)]
+        ] as const
+      ) {
+        const error = yield* Capture.screenshot(state, page.id, {
+          format,
+          quality,
+          clip: Option.none(),
+          fullPage: false,
+          scale: "device",
+          omitBackground: true,
+          clipScale: 1
+        }).pipe(Effect.flip)
+        assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "screenshot.omitBackground" })
+      }
+      assert.lengthOf(sent, 1)
+    }))
 })
 
 it.effect("does not reuse a blank tab missing with its page from a rebuilt tree", () =>
@@ -14494,5 +14533,76 @@ describe("BiDi sandbox realms across cross-process and aborted navigations", () 
       destroyRealm("util-old")
       yield* state.buffer.flush
       assert.isEmpty(page.pendingRealms)
+    }))
+
+  it.effect("evaluates synchronous by-value node results in one callFunction with no settle or disown", () =>
+    Effect.gen(function*() {
+      const nodeReply = {
+        type: "success",
+        realm: "R1",
+        result: { type: "node", sharedId: "shared-node-1", value: { nodeType: 1, localName: "iframe" } }
+      }
+      const arrayReply = {
+        type: "success",
+        realm: "R1",
+        result: {
+          type: "array",
+          value: [
+            { type: "node", sharedId: "shared-node-2", value: { nodeType: 1, localName: "iframe" } },
+            { type: "string", value: "frame-id-1" },
+            { type: "string", value: "visible" }
+          ]
+        }
+      }
+      const replies = [nodeReply, arrayReply]
+      const commands: Array<{ readonly method: string; readonly params: unknown }> = []
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.sync(() => {
+            commands.push(command)
+            return replies.shift() ?? {}
+          }),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { document, realm, state } = yield* withPage({}, {}, root)
+
+      const first = yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => document.querySelector('iframe')",
+        arguments: [],
+        awaitPromise: false,
+        result: "value",
+        userActivation: false
+      })
+      assert(first._tag === "Value" && first.value.type === "node")
+      assert.deepStrictEqual(first.value.node, { document: document.id, binding: "shared-node-1" })
+
+      const second = yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => [document.querySelector('iframe'), 'frame-id-1', 'visible']",
+        arguments: [],
+        awaitPromise: false,
+        result: "value",
+        userActivation: false
+      })
+      assert(second._tag === "Value" && second.value.type === "array" && second.value.value !== undefined)
+      assert.strictEqual(second.value.value.length, 3)
+      const [secondNode, secondId, secondShown] = second.value.value
+      assert(secondNode?.type === "node")
+      assert.deepStrictEqual(secondNode.node, { document: document.id, binding: "shared-node-2" })
+      assert.strictEqual(secondId?.type, "string")
+      assert.strictEqual(secondShown?.type, "string")
+
+      yield* state.buffer.flush
+      assert.deepStrictEqual(commands.map((c) => c.method), ["script.callFunction", "script.callFunction"])
+      for (const command of commands) {
+        const params = command.params as {
+          readonly awaitPromise: boolean
+          readonly resultOwnership: string
+          readonly serializationOptions: { readonly maxObjectDepth: number; readonly maxDomDepth: number }
+        }
+        assert.strictEqual(params.awaitPromise, false)
+        assert.strictEqual(params.resultOwnership, "none")
+        assert.deepStrictEqual(params.serializationOptions, { maxObjectDepth: 64, maxDomDepth: 0 })
+      }
     }))
 })

@@ -18,7 +18,7 @@ import * as Adapter from "./adapter.ts"
 import type * as Fold from "./fold.ts"
 import * as Handoff from "./handoff.ts"
 import type * as Model from "./model.ts"
-import * as Spans from "./spans.ts"
+import * as Redaction from "./redaction.ts"
 
 /** An obligation that opened, with who decides it, as the fold chose when it opened. */
 export type Obligation =
@@ -282,8 +282,6 @@ const decideByRoutes = Effect.fnUntraced(function*(
   const fallback: Adapter.Decision = paused.phase === "auth"
     ? { _tag: "CancelAuth" }
     : { _tag: "Continue", overrides: Option.none() }
-  // The URL as the diagnostics preset shows it
-  const shown = Spans.redactUrl(paused.request.url, yield* Diagnostics.CurrentPreset)
   let changed: Model.ChangedRequest | undefined
   let matched = false
   for (const route of routes) {
@@ -307,7 +305,11 @@ const decideByRoutes = Effect.fnUntraced(function*(
       // one, so it gets the default
       const why = refused(sent)
       if (Option.isNone(why)) return
-      yield* logUnhandled(`A route's decision for ${shown} couldn't be applied, so it continues: ${why.value}`)
+      const { preset } = route
+      const shown = Redaction.describeUrl(paused.request.url, preset)
+      yield* logUnhandled(
+        `A route's decision for ${shown} couldn't be applied, so it continues: ${Redaction.text(why.value, preset)}`
+      ).pipe(Diagnostics.withPreset(preset))
     }
     break
   }
@@ -319,17 +321,19 @@ const decideByRoutes = Effect.fnUntraced(function*(
     at: Adapter.now()
   })
   if (changed !== undefined) {
+    const { preset } = changed
     let why: Option.Option<string>
-    if (Result.isFailure(changed.decision)) why = Option.some(changed.decision.failure)
+    if (Result.isFailure(changed.decision)) why = Option.some(changed.decision.failure(preset))
     else {
       const sent = yield* Effect.exit(adapter.resolve(obligation, changed.decision.success))
       if (Exit.isSuccess(sent)) return yield* continued(fold, adapter, paused, changed.decision.success)
-      why = refused(sent)
+      why = Option.map(refused(sent), (message) => Redaction.text(message, preset))
     }
     if (Option.isNone(why)) return
+    const shown = Redaction.describeUrl(paused.request.url, preset)
     yield* logUnhandled(
       `The changes routes made to ${shown} couldn't be applied, so it continues unchanged: ${why.value}`
-    )
+    ).pipe(Diagnostics.withPreset(preset))
   }
   yield* resolve(adapter, obligation, fallback)
 })

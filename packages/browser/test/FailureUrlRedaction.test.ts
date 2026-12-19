@@ -1,0 +1,210 @@
+import * as NodeServices from "@effect/platform-node/NodeServices"
+import { assert, describe, it } from "@effect/vitest"
+import { Browser, Diagnostics, Frame, Page, PageNavigation, Target, Trace, Url } from "@usestrider/browser"
+import * as Effect from "effect/Effect"
+import * as Zip from "effect/encoding/Zip"
+import * as FileSystem from "effect/FileSystem"
+import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
+import * as Path from "effect/Path"
+import * as Schema from "effect/Schema"
+import * as Stream from "effect/Stream"
+import { expect } from "vitest"
+import * as Adapter from "../src/internal/adapter.ts"
+import * as BrowserImpl from "../src/internal/browser.ts"
+import * as Fake from "../src/internal/fake.ts"
+
+const fullUrl = "https://reader:example-password@example.test/resource?token=example-token#example-fragment"
+const strictUrl = "https://example.test/resource?token=REDACTED"
+
+type TagReply =
+  | { readonly _tag: "Failed"; readonly url: string }
+  | { readonly _tag: "Refused"; readonly directive: string; readonly blocked: string }
+
+const failureBackend = (outcome: Adapter.NavigationOutcome, reply: TagReply) =>
+  BrowserImpl.layer((sink) =>
+    Fake.connect([], {
+      info: new Browser.Info(Fake.info),
+      capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+    })(sink).pipe(Effect.map((fake): Adapter.AdapterConnection => {
+      const ids = Adapter.makeIds()
+      const navigate = Effect.fnUntraced(function*(navigable: Target.NavigableId, url: string) {
+        const navigation = ids.navigation()
+        yield* sink({
+          _tag: "NavigationStarted",
+          navigation,
+          navigable,
+          url: Url.Url.make(url),
+          initiatedAs: "crossDocument",
+          sameDocument: false
+        })
+        yield* sink({ _tag: "NavigationEnded", navigation, outcome, evidence: "test navigation outcome" })
+        return navigation
+      })
+      return {
+        ...fake,
+        navigate,
+        reload: (id) => navigate(id, fullUrl),
+        realm: () => Effect.succeed(Target.RealmId.make("tag-realm")),
+        evaluate: () => Effect.succeed({ _tag: "Value", value: { type: "string", value: JSON.stringify(reply) } })
+      }
+    }))
+  )
+
+const networkFailure = {
+  _tag: "Failed",
+  error: `ERR_CONNECTION_REFUSED: ${fullUrl}`,
+  errorDocument: Option.none()
+} as const
+const failedTag = { _tag: "Failed", url: fullUrl } as const
+const refusedTag = (blocked: string) => ({ _tag: "Refused", directive: "style-src-elem", blocked }) as const
+const download = { _tag: "Download", download: Option.none() } as const
+
+const navigationCases = [
+  { tag: "NavigationFailed", outcome: networkFailure },
+  { tag: "NavigationCanceled", outcome: { _tag: "Canceled", reason: "beforeunload" } },
+  { tag: "NavigationSuperseded", outcome: { _tag: "Superseded", by: PageNavigation.Id.make("replacement") } },
+  { tag: "BecameDownload", outcome: download },
+  { tag: "NoContent", outcome: { _tag: "NoContent", status: 204, response: Option.none() } }
+] as const satisfies ReadonlyArray<{ readonly tag: string; readonly outcome: Adapter.NavigationOutcome }>
+
+const tagCases = [
+  { tag: "ResourceFailed", field: "url", reply: failedTag },
+  { tag: "RefusedByPolicy", field: "blocked", reply: refusedTag(fullUrl) }
+] as const
+
+describe("diagnostics for navigation and tag failures", () => {
+  for (const preset of ["strict", "local"] as const) {
+    const visibleUrl = preset === "strict" ? strictUrl : fullUrl
+
+    for (const { outcome, tag } of navigationCases) {
+      it.effect(`${tag} preserves its schema and shows the ${preset} URL`, () =>
+        Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const error = yield* Effect.flip(page.goto(fullUrl))
+          if (error._tag !== "PageError" || error.reason._tag !== tag) {
+            return assert.fail(`Expected PageError with reason ${tag}, got ${error.message}`)
+          }
+          expect.soft(error.reason.url, "reason.url").toEqual(Option.some(visibleUrl))
+          expect.soft(error.reason.message, "reason.message").toContain(visibleUrl)
+          expect.soft(error.message, "PageError.message").toContain(visibleUrl)
+          if (error.reason._tag === "NavigationFailed") {
+            expect.soft(error.reason.netError, "reason.netError").toBe(`ERR_CONNECTION_REFUSED: ${visibleUrl}`)
+          }
+
+          const encoded = Schema.encodeSync(Page.PageError)(error)
+          expect.soft(encoded.reason, "encoded reason").toMatchObject({
+            _tag: tag,
+            url: { _tag: "Some", value: visibleUrl }
+          })
+          assert.strictEqual(Schema.decodeUnknownSync(Page.PageError)(encoded).message, error.message)
+        }).pipe(Effect.scoped, Diagnostics.withPreset(preset), Effect.provide(failureBackend(outcome, failedTag))))
+    }
+
+    for (const { field, reply, tag } of tagCases) {
+      it.effect(`${tag} preserves its schema and shows the ${preset} URL`, () =>
+        Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const error = yield* (tag === "ResourceFailed"
+            ? Effect.flip(page.addScriptTag({ url: fullUrl }))
+            : Effect.flip(page.addStyleTag({ url: fullUrl })))
+          if (error._tag !== "PageError" || error.reason._tag !== tag) {
+            return assert.fail(`Expected PageError with reason ${tag}, got ${error.message}`)
+          }
+          expect.soft(error.reason, `reason.${field}`).toMatchObject({ [field]: visibleUrl })
+          expect.soft(error.reason.message, "reason.message").toContain(visibleUrl)
+          expect.soft(error.message, "PageError.message").toContain(visibleUrl)
+
+          const encoded = Schema.encodeSync(Page.PageError)(error)
+          expect.soft(encoded.reason, "encoded reason").toMatchObject({ _tag: tag, [field]: visibleUrl })
+          assert.strictEqual(Schema.decodeUnknownSync(Page.PageError)(encoded).message, error.message)
+        }).pipe(Effect.scoped, Diagnostics.withPreset(preset), Effect.provide(failureBackend(networkFailure, reply))))
+    }
+  }
+
+  it.effect("keeps unknown destinations and accepted download URLs", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const error = yield* Effect.flip(page.reload())
+      if (error._tag !== "PageError" || error.reason._tag !== "BecameDownload") {
+        return assert.fail(`Expected PageError with reason BecameDownload, got ${error.message}`)
+      }
+      assert.deepStrictEqual(error.reason.url, Option.none())
+      const encoded = Schema.encodeSync(Page.PageError)(error)
+      assert.deepStrictEqual(encoded.reason, { _tag: "BecameDownload", url: Option.none(), hint: error.reason.hint })
+
+      const accepted = yield* page.goto(fullUrl, { accept: ["download"] })
+      assert.strictEqual(accepted.url, fullUrl)
+    }).pipe(Effect.scoped, Effect.provide(failureBackend(download, failedTag))))
+
+  it.effect("keeps the CSP inline keyword under strict diagnostics", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const error = yield* Effect.flip(page.addStyleTag({ source: "body { color: red }" }))
+      if (error._tag !== "PageError" || error.reason._tag !== "RefusedByPolicy") {
+        return assert.fail(`Expected PageError with reason RefusedByPolicy, got ${error.message}`)
+      }
+      assert.strictEqual(error.reason.blocked, "inline")
+      assert.include(error.message, "refused inline under style-src-elem")
+    }).pipe(Effect.scoped, Effect.provide(failureBackend(networkFailure, refusedTag("inline")))))
+
+  it.effect("strict export redacts opaque URL payloads in locally recorded page, frame, and tag failures", () =>
+    Effect.gen(function*() {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const page = yield* Browser.newPage()
+      const frame = yield* page.frameById(page.id)
+      const trace = yield* Trace.record(page).pipe(Diagnostics.withPreset("local"))
+
+      const scriptUrl = "javascript:void('private-script-payload')"
+      const dataUrl = "data:text/css,private-style-payload"
+      const pageError = yield* Effect.flip(page.goto(scriptUrl).pipe(Diagnostics.withPreset("local")))
+      const frameError = yield* Effect.flip(frame.goto(scriptUrl).pipe(Diagnostics.withPreset("local")))
+      const tagError = yield* Effect.flip(page.addStyleTag({ url: dataUrl }).pipe(Diagnostics.withPreset("local")))
+      assert.include(pageError.message, scriptUrl)
+      assert.include(frameError.message, scriptUrl)
+      assert.include(tagError.message, dataUrl)
+      if (frameError._tag !== "FrameError" || frameError.reason._tag !== "NavigationFailed") {
+        return assert.fail(`Expected FrameError with reason NavigationFailed, got ${frameError.message}`)
+      }
+      const encoded = Schema.encodeSync(Frame.FrameError)(frameError)
+      assert.strictEqual(Schema.decodeUnknownSync(Frame.FrameError)(encoded).message, frameError.message)
+
+      const archive = path.join(directory, "failure.zip")
+      yield* trace.exportTrace(archive).pipe(Diagnostics.withPreset("strict"))
+      const bytes = yield* fs.readFile(archive)
+      const entries = yield* Stream.make(bytes).pipe(
+        Stream.pipeThroughChannel(Zip.decode()),
+        Stream.mapEffect((entry) =>
+          Stream.mkString(Stream.decodeText(entry.body)).pipe(Effect.map((body) => [entry.header.path, body] as const))
+        ),
+        Stream.runCollect
+      )
+      const traceText = new Map(entries).get("trace.trace")
+      if (traceText === undefined) return assert.fail("Missing trace.trace")
+      const events = traceText.trim().split("\n").map((line) => JSON.parse(line))
+      for (
+        const { detail, operation, payload } of [
+          { operation: "Page.goto", detail: "noop: javascriptNonString", payload: "private-script-payload" },
+          { operation: "Frame.goto", detail: "noop: javascriptNonString", payload: "private-script-payload" },
+          { operation: "Page.addStyleTag", detail: "refused data:REDACTED", payload: "private-style-payload" }
+        ]
+      ) {
+        const before = events.find((event) => event.type === "before" && event.title === operation)
+        assert.isDefined(before, operation)
+        const after = events.find((event) => event.type === "after" && event.callId === before.callId)
+        assert.isString(after?.error?.message, operation)
+        expect.soft(after.error.message, operation).toContain(detail)
+        expect.soft(after.error.message, operation).not.toContain(payload)
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        failureBackend(
+          { _tag: "NoOp", reason: "javascriptNonString" },
+          refusedTag("data:text/css,private-style-payload")
+        ).pipe(Layer.provideMerge(NodeServices.layer))
+      )
+    ))
+})

@@ -12,7 +12,7 @@ import type * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import type * as Scope from "effect/Scope"
-import type * as Browser from "../Browser.ts"
+import * as Browser from "../Browser.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import * as Transport from "../protocol/Transport.ts"
 import * as Reason from "../Reason.ts"
@@ -239,7 +239,16 @@ export const launchWithPort = Effect.fnUntraced(function*(
   const path = yield* Launch.executable(options.executablePath)
   const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
   const previous = yield* DevToolsActivePort.snapshot(userDataDir).pipe(
-    Effect.catch((error) => Launch.refused(`Couldn't read the previous DevToolsActivePort: ${error.message}`))
+    Effect.catch((error) =>
+      Launch.fail(
+        new Browser.ProfileUnavailable({
+          path: `${userDataDir}/DevToolsActivePort`,
+          hint: `Couldn't read the previous DevToolsActivePort: ${error.message}`,
+          cause: error
+        }),
+        "read the profile"
+      )
+    )
   )
   const args = argsFor(options, userDataDir, "port")
   const callerPort = debuggingPort(options.args ?? [])
