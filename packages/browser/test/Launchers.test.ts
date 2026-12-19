@@ -7,6 +7,7 @@ import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it, layer } from "@effect/vitest"
 import { Browser, Deadline } from "@usestrider/browser"
 import { Firefox } from "@usestrider/browser/firefox"
+import { WebKit } from "@usestrider/browser/webkit"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -3552,6 +3553,74 @@ describe("WebKit launcher", () => {
         ).pipe(flipLaunch)
         assert.deepInclude(headless.reason, { _tag: "InvalidInput", input: "headless" })
       }))
+
+    it.effect(
+      "fails with Unsupported before creating a userDataDir or spawning MiniBrowser, through WebKitAutomation.start and WebKit.layer",
+      () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-test-" })
+          const marker = `${directory}/spawned`
+          const executablePath = `${directory}/MiniBrowser`
+          yield* fs.writeFileString(executablePath, `#!/bin/sh\ntouch ${JSON.stringify(marker)}\nexit 1\n`)
+          yield* fs.chmod(executablePath, 0o755)
+          const userDataDir = `${directory}/kept-profile`
+          const temporaryDirectory = `${directory}/scratch`
+          yield* fs.makeDirectory(temporaryDirectory)
+          const noSocket = SocketConnector.layer(() => Effect.die(new Error("no socket in these tests")))
+          const assertRefused = (error: Browser.BrowserError) => {
+            assert.strictEqual(error._tag, "BrowserError")
+            assert(error.reason._tag === "Unsupported")
+            assert.strictEqual(error.reason.capability, "userDataDir")
+            assert.strictEqual(error.reason.backend, "WebKit")
+            assert.include(error.reason.hint, "StorageState")
+            assert.include(error.reason.hint, "WebKit.layerAttach")
+            assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["check the options"])
+          }
+          for (
+            const options of [
+              { executablePath, userDataDir },
+              { executablePath, userDataDir, temporaryDirectory }
+            ]
+          ) {
+            const fromStart = yield* Effect.scoped(
+              WebKitAutomation.start(options).pipe(onPlatform("linux"))
+            ).pipe(flipLaunch)
+            assertRefused(fromStart)
+            const fromLayer = yield* Effect.scoped(
+              Layer.build(WebKit.layer(options).pipe(Layer.provide(noSocket))).pipe(onPlatform("linux"))
+            ).pipe(Effect.flip)
+            assert(fromLayer._tag === "BrowserError")
+            assertRefused(fromLayer)
+          }
+          assert.isFalse(yield* fs.exists(userDataDir))
+          assert.isFalse(yield* fs.exists(marker))
+          assert.deepStrictEqual(yield* fs.readDirectory(temporaryDirectory), [])
+        })
+    )
+
+    it.effect("reports ProfileUnavailable when WebKit cannot create its temporary profile before spawning", () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-test-" })
+        const executablePath = `${directory}/MiniBrowser`
+        const temporaryDirectory = `${directory}/file`
+        yield* fs.writeFileString(executablePath, "")
+        yield* fs.chmod(executablePath, 0o755)
+        yield* fs.writeFileString(temporaryDirectory, "")
+        const noSpawn = ChildProcessSpawner.make(() => Effect.die("must not spawn"))
+        const error = yield* WebKitAutomation.start({ executablePath, temporaryDirectory }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+          onPlatform("linux"),
+          Effect.scoped,
+          flipLaunch
+        )
+        assert(error.reason._tag === "ProfileUnavailable")
+        assert.strictEqual(error.reason.path, temporaryDirectory)
+        assert.include(error.reason.hint, "Couldn't create a temporary profile")
+        assert.isTrue(PlatformError.isPlatformError(error.reason.cause))
+        assert.strictEqual(error.cause, error.reason.cause)
+      }))
   })
 
   // A browser that never starts its inspector server: each connection is refused
@@ -3804,20 +3873,29 @@ describe("Launch profile location and environment", () => {
         }
       ]
       for (const { accepted, backend, launch, refused } of launches) {
-        it.effect(`on ${backend}, fails with InvalidInput naming userDataDir before starting`, () =>
-          Effect.gen(function*() {
-            for (const args of refused) {
-              const error = yield* launch(args).pipe(flipLaunch)
-              assert(error.reason._tag === "InvalidInput", args.join(" "))
-              assert.strictEqual(error.reason.input, "args")
-              assert.include(error.reason.hint, "userDataDir")
-              assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["check the arguments"])
-            }
-            for (const args of accepted) {
-              const error = yield* launch(args).pipe(flipLaunch)
-              assert.strictEqual(error.reason._tag, "ExecutableNotFound", args.join(" "))
-            }
-          }))
+        it.effect(
+          `on ${backend}, fails with InvalidInput before starting`,
+          () =>
+            Effect.gen(function*() {
+              for (const args of refused) {
+                const error = yield* launch(args).pipe(flipLaunch)
+                assert(error.reason._tag === "InvalidInput", args.join(" "))
+                assert.strictEqual(error.reason.input, "args")
+                if (backend === "WebKit") {
+                  assert.include(error.reason.hint, "StorageState")
+                  assert.include(error.reason.hint, "WebKit.layerAttach")
+                  assert.notInclude(error.reason.hint, "userDataDir")
+                } else {
+                  assert.include(error.reason.hint, "userDataDir")
+                }
+                assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["check the arguments"])
+              }
+              for (const args of accepted) {
+                const error = yield* launch(args).pipe(flipLaunch)
+                assert.strictEqual(error.reason._tag, "ExecutableNotFound", args.join(" "))
+              }
+            })
+        )
       }
     })
 

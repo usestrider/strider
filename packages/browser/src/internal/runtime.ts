@@ -325,12 +325,13 @@ const call = (
   functionDeclaration: string,
   args: ReadonlyArray<Adapter.LocalValue>,
   releaseResult?: boolean,
-  userActivation = false
+  userActivation = false,
+  awaitPromise = true
 ) =>
   runtime.model.adapter.evaluate(realm, {
     functionDeclaration,
     arguments: args,
-    awaitPromise: true,
+    awaitPromise,
     result: "value",
     ...(releaseResult === true ? { releaseResult: true } : {}),
     userActivation
@@ -356,7 +357,7 @@ export const makeEngineRealms = (model: Model.Model): Effect.Effect<EngineRealms
       const installed = yield* model.adapter.evaluate(realm, {
         functionDeclaration: Engine.install,
         arguments: [],
-        awaitPromise: true,
+        awaitPromise: false,
         result: "value",
         userActivation: false
       })
@@ -521,7 +522,9 @@ const callInDocument = Effect.fnUntraced(function*(
   // Whether this call applies an action's input, which a trace captures the action phase of just before it is sent
   input = false,
   // Whether the call runs as a user gesture, as an action's round that moves the focus does
-  userActivation = false
+  userActivation = false,
+  // Whether the adapter should await a returned promise; false for strictly synchronous internal entry points
+  awaitPromise = true
 ) {
   let sent = false
   return yield* prepareRealm.pipe(
@@ -537,8 +540,8 @@ const callInDocument = Effect.fnUntraced(function*(
           }
           sent = true
           return yield* encoded === undefined
-            ? call(runtime, realm, functionDeclaration, [], releaseResult, userActivation)
-            : call(runtime, realm, functionDeclaration, [string(encoded)], releaseResult, userActivation)
+            ? call(runtime, realm, functionDeclaration, [], releaseResult, userActivation, awaitPromise)
+            : call(runtime, realm, functionDeclaration, [string(encoded)], releaseResult, userActivation, awaitPromise)
         })
       )
     ),
@@ -623,7 +626,11 @@ export const readTitle = (
           id,
           undefined,
           true,
-          runtime.model.adapter.realm(document, utilityWorld)
+          runtime.model.adapter.realm(document, utilityWorld),
+          undefined,
+          false,
+          false,
+          false
         )
       } else {
         const request = JSON.stringify({ op: "title" })
@@ -697,7 +704,13 @@ export const elementIn = (
       ...(control ? { control: true } : {})
     }),
     id,
-    frame?.identify === true ? true : undefined
+    frame?.identify === true ? true : undefined,
+    true,
+    engineRealm(runtime, document),
+    undefined,
+    false,
+    false,
+    false
   ).pipe(
     Effect.flatMap(Option.match({
       onNone: () => Effect.succeedNone,
@@ -1281,6 +1294,80 @@ const prepareApplyingRealm = Effect.fnUntraced(function*(
   return outcome
 })
 
+/** Whether resolving `steps` in a document requires every ancestor iframe to be `"visible"` (not `"hidden"` or `"rendered"`). */
+const stepsRequireVisibleFrame = (steps: ReadonlyArray<Engine.Step>): boolean => {
+  let required = false
+  for (const step of steps) {
+    switch (step._tag) {
+      case "Filter":
+        if (step.visible === true || (step.has !== null && stepsRequireVisibleFrame(step.has))) {
+          required = true
+        }
+        break
+      case "And":
+        if (stepsRequireVisibleFrame(step.other)) required = true
+        break
+      case "Chain":
+        if (stepsRequireVisibleFrame(step.steps)) required = true
+        break
+      case "Or":
+        required = required && stepsRequireVisibleFrame(step.other)
+        break
+    }
+  }
+  return required
+}
+
+/** Whether `expectation` requires at least one matching element to pass. */
+const positiveExpectation = (expectation: Engine.Expectation): boolean => {
+  switch (expectation._tag) {
+    case "Title":
+    case "Detached":
+    case "Hidden":
+      return false
+    case "Aria":
+      return !expectation.document
+    case "Viewport":
+      return expectation.inViewport
+    case "Count":
+      return expectation.count > 0
+    case "Text":
+    case "ContainsText":
+    case "Class":
+    case "ContainsClass":
+      return !expectation.list || expectation.expected.length > 0
+    default:
+      return true
+  }
+}
+
+/**
+ * The outermost ancestor hop whose frozen `shown` state prevents `request` from passing in the child document,
+ * or `undefined` when no ancestor hop blocks the round.
+ */
+const blockingHopIndex = (
+  request: Engine.Request,
+  last: ReadonlyArray<Engine.Step>,
+  hops: ReadonlyArray<Hop>
+): number | undefined => {
+  if (hops.length === 0) return undefined
+  let needsVisible: boolean | undefined
+  if (request.op === "expect") {
+    if (
+      request.expectation._tag === "Visible" ||
+      (positiveExpectation(request.expectation) && stepsRequireVisibleFrame(last))
+    ) {
+      needsVisible = true
+    }
+  } else if (request.op === "act") {
+    if (stepsRequireVisibleFrame(last)) needsVisible = true
+    else if (request.checks.visible) needsVisible = false
+  }
+  if (needsVisible === undefined) return undefined
+  const index = hops.findIndex((hop) => needsVisible ? hop.shown !== "visible" : hop.shown === "hidden")
+  return index === -1 ? undefined : index
+}
+
 const sendRoutedImpl = (
   runtime: Runtime,
   page: Model.PageEntry,
@@ -1321,7 +1408,10 @@ const sendRoutedImpl = (
         // Plain title reads need the same isolated world and replay rules, but none of the query engine.
         // Backends without isolated worlds retain the existing shared-world engine path.
         const directTitle = request.op === "title" && !(yield* makesNoWorlds(runtime))
-        const applying = request.op === "act" && request.apply && Engine.appliesInRound(request.action)
+        const blockingIndex = route._tag === "Entered" ? blockingHopIndex(request, last, routed.hops) : undefined
+        const diagnosingBlockedFrame = request.op === "act" && blockingIndex !== undefined && request.cap > 0
+        const applying = request.op === "act" && request.apply && !diagnosingBlockedFrame &&
+          Engine.appliesInRound(request.action)
         let applyingRealm: Target.RealmId | undefined
         if (!directTitle && applying && !waitForNavigation) {
           const readyRealm = yield* prepareApplyingRealm(runtime, page, routed.document, targetFrame, id)
@@ -1329,10 +1419,11 @@ const sendRoutedImpl = (
           if (readyRealm._tag === "Moved") return Option.none()
           applyingRealm = readyRealm.realm
         }
-        const guardedPoint = request.op === "act" && request.apply &&
+        const guardedPoint = request.op === "act" && request.apply && !diagnosingBlockedFrame &&
             request.action._tag === "Point" && request.action.guard && request.action.guardId !== undefined
           ? request.action.guardId
           : undefined
+        let waitCap = 0
         sending?.(routed.document)
         const pending = directTitle
           ? callInDocument(
@@ -1343,7 +1434,11 @@ const sendRoutedImpl = (
             id,
             undefined,
             true,
-            runtime.model.adapter.realm(routed.document, utilityWorld)
+            runtime.model.adapter.realm(routed.document, utilityWorld),
+            undefined,
+            false,
+            false,
+            false
           )
           : callInDocument(
             runtime,
@@ -1351,12 +1446,21 @@ const sendRoutedImpl = (
             Engine.run,
             Effect.gen(function*() {
               // Recompute after every route and install, including a stale realm's replacement.
-              const current = request.op === "expect"
+              const computedCap = request.op === "expect"
+                ? Math.min(request.cap, roundCap(yield* BrowserClock.left(at)))
+                : request.op === "act"
+                ? request.cap
+                : 0
+              const blockedWait = blockingIndex !== undefined && computedCap > 0
+              waitCap = blockedWait ? computedCap : 0
+              const current: Engine.Request = request.op === "expect"
                 ? {
                   ...request,
                   ...(token === undefined ? {} : { token }),
-                  cap: Math.min(request.cap, roundCap(yield* BrowserClock.left(at)))
+                  cap: blockedWait ? 0 : computedCap
                 }
+                : diagnosingBlockedFrame
+                ? { ...request, cap: 0, diagnoseBlockedFrame: true }
                 : request
               return JSON.stringify({
                 ...retarget(
@@ -1428,9 +1532,56 @@ const sendRoutedImpl = (
                   : Effect.succeedNone,
               onSome: (value) =>
                 value.type === "string"
-                  ? Effect.map(
+                  ? Effect.flatMap(
                     decode(value.value),
-                    (response) => Option.some<Answer | Navigating>({ response, routed })
+                    Effect.fnUntraced(function*(response) {
+                      if (
+                        blockingIndex !== undefined &&
+                        waitCap > 0 &&
+                        ((response._tag === "Expected" && !response.passed) || response._tag === "NotReady")
+                      ) {
+                        if (!waitForNavigation) {
+                          return Option.some<Answer | Navigating>({ response, routed })
+                        }
+                        const leftCap = Math.min(waitCap, Math.max(0, yield* BrowserClock.left(at)))
+                        if (leftCap <= 0) {
+                          return Option.some<Answer | Navigating>({ response, routed })
+                        }
+                        const hop = routed.hops[blockingIndex]!
+                        const hopFrame = blockingIndex === 0 ? page.id : routed.hops[blockingIndex - 1]!.frame
+                        const watched = yield* Effect.raceFirst(
+                          Effect.map(
+                            sendToDocument(
+                              runtime,
+                              page,
+                              hop.document,
+                              {
+                                op: "frameVisibility",
+                                steps: hop.steps,
+                                identity: hop.identity,
+                                current: hop.shown,
+                                cap: leftCap,
+                                ...shownAt(routed.hops, blockingIndex)
+                              },
+                              id
+                            ),
+                            (watchedValue) => ({ _tag: "Value" as const, value: watchedValue })
+                          ),
+                          Effect.as(
+                            Effect.raceFirst(navigationPending(page, hopFrame), navigationPending(page, targetFrame)),
+                            { _tag: "Navigating" as const }
+                          )
+                        )
+                        if (
+                          watched._tag === "Navigating" ||
+                          Option.isNone(watched.value) ||
+                          (watched.value.value._tag === "FrameVisibility" && watched.value.value.changed)
+                        ) {
+                          return Option.none<Answer | Navigating>()
+                        }
+                      }
+                      return Option.some<Answer | Navigating>({ response, routed })
+                    })
                   )
                   : Effect.die(new Error("The engine answered with something other than text"))
             })
@@ -2427,7 +2578,13 @@ export const elements = (
               Engine.element,
               JSON.stringify({ steps: last, all: true, ...frameShown(routed.hops) }),
               id,
-              true
+              true,
+              true,
+              engineRealm(runtime, routed.document),
+              undefined,
+              false,
+              false,
+              false
             ),
             navigationPending(page, targetFrame)
           )

@@ -1484,7 +1484,8 @@ export interface Page extends ReadonlyPage {
    * **Details**
    *
    * A URL that isn't absolute, such as `"/cart"`, resolves against the context's `baseURL`, as a link in a page at
-   * the base would. Without a base it fails with `InvalidInput`.
+   * the base would. Without a base, or when `url` or `options.referer` doesn't parse, it fails with `InvalidInput`,
+   * with rejected URLs and the context's `baseURL` formatted under `Diagnostics.CurrentPreset`.
    *
    * **Gotchas**
    *
