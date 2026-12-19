@@ -23,6 +23,7 @@ const didStart =
   "0000002e0144696453746172744175746f6d6174696f6e53657373696f6e004d696e6942726f7773657200322e35342e31000c"
 const targetList =
   "00000081015365745461726765744c69737400010000000000000002000000000000004175746f6d6174696f6e0065306236643062302d303030302d343030302d383030302d303030303030303030303031006e756c6c00003d381300000000000000010000000000000057656250616765000061626f75743a626c616e6b00001d11104169"
+const didClose = "0000000901446964436c6f736500"
 
 describe("GVariant", () => {
   it("encodes and decodes the specification's examples", () => {
@@ -90,8 +91,66 @@ describe("The inspector socket's frames", () => {
     ])
   })
 
-  it("refuses a frame too small to have a name", () => {
-    assert.throws(() => InspectorSocket.makeFrameReader()(hex("0000000101")), /frame of 1 bytes/)
+  it("reads complete frames before buffering a trailing partial frame", () => {
+    const bytes = hex("ff" + didClose + didStart + didClose + "ff")
+    const trailing = 1 + (didClose.length + didStart.length) / 2
+    const first = bytes.subarray(1, trailing + 7)
+    const read = InspectorSocket.makeFrameReader()
+
+    assert.deepStrictEqual(read(first), [
+      { _tag: "DidClose" },
+      { _tag: "DidStartAutomationSession", browserName: "MiniBrowser", browserVersion: "2.54.1" }
+    ])
+    first.fill(0)
+    assert.deepStrictEqual(read(bytes.subarray(trailing + 7, -1)), [{ _tag: "DidClose" }])
+  })
+
+  it.each([2, 4])("reads a header split after %i bytes while the caller reuses its buffer", (split) => {
+    const bytes = hex(didStart)
+    const chunk = Buffer.alloc(bytes.length + 1).subarray(1)
+    const read = InspectorSocket.makeFrameReader()
+
+    assert.deepStrictEqual(read(chunk.subarray(0, 0)), [])
+    chunk.set(bytes.subarray(0, split))
+    assert.deepStrictEqual(read(chunk.subarray(0, split)), [])
+    assert.deepStrictEqual(read(chunk.subarray(0, 0)), [])
+    chunk.set(bytes.subarray(split, 9))
+    assert.deepStrictEqual(read(chunk.subarray(0, 9 - split)), [])
+    assert.deepStrictEqual(read(chunk.subarray(0, 0)), [])
+    chunk.set(bytes.subarray(9))
+    assert.deepStrictEqual(read(chunk.subarray(0, bytes.length - 9)), [
+      { _tag: "DidStartAutomationSession", browserName: "MiniBrowser", browserVersion: "2.54.1" }
+    ])
+  })
+
+  it.each([0, 1, 512 * 1024 * 1024 + 1, 0xffffffff])(
+    "rejects a body size of %i as soon as the header arrives",
+    (size) => {
+      const header = new Uint8Array(5)
+      new DataView(header.buffer).setUint32(0, size, false)
+      header[4] = 1
+      const error = new RegExp(`A frame of ${size} bytes`)
+
+      assert.throws(() => InspectorSocket.makeFrameReader()(header), GVariant.GVariantError, error)
+      const read = InspectorSocket.makeFrameReader()
+      assert.deepStrictEqual(read(header.subarray(0, 4)), [])
+      assert.throws(() => read(header.subarray(4)), GVariant.GVariantError, error)
+    }
+  )
+
+  it("skips an unknown message split across chunks and reads the next frame", () => {
+    // "constructor" is a name inherited by the table of known messages.
+    const bytes = hex("0000000c01636f6e7374727563746f7200" + didClose)
+    const read = InspectorSocket.makeFrameReader()
+
+    assert.deepStrictEqual(read(bytes.subarray(0, 9)), [])
+    assert.deepStrictEqual(read(bytes.subarray(9)), [{ _tag: "DidClose" }])
+  })
+
+  it("rejects a frame whose body has no NUL", () => {
+    const read = InspectorSocket.makeFrameReader()
+    assert.deepStrictEqual(read(hex("000000020161")), [])
+    assert.throws(() => read(hex("62")), GVariant.GVariantError, "A frame without a name")
   })
 
   it("reads a 100 MiB SendMessageToFrontend frame in 64 KiB chunks in linear time", () => {
