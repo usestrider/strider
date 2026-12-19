@@ -341,6 +341,27 @@ describe("Navigation options validation", () => {
       assert(Exit.isSuccess(history), `PageNavigation.history: ${String(history)}`)
     })).pipe(Effect.provide(Browser.layerTest(""))))
 
+  it.effect("PageNavigation.stream and history accept legacy filter shapes and still validate URLs", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      for (const value of [null, [], 42]) {
+        const filter = value as unknown as PageNavigation.Filter
+        const stream = yield* Effect.exit(PageNavigation.stream(page, filter))
+        assert(Exit.isSuccess(stream), `PageNavigation.stream with ${JSON.stringify(value)}: ${String(stream)}`)
+        const history = yield* Effect.exit(PageNavigation.history(page, filter))
+        assert(Exit.isSuccess(history), `PageNavigation.history with ${JSON.stringify(value)}: ${String(history)}`)
+      }
+      const invalidUrl = Object.assign([], { url: null }) as unknown as PageNavigation.Filter
+      const stream = yield* Effect.exit(PageNavigation.stream(page, invalidUrl))
+      const history = yield* Effect.exit(PageNavigation.history(page, invalidUrl))
+      for (const exit of [stream, history]) {
+        assert(Exit.isFailure(exit))
+        const error = Cause.squash(exit.cause)
+        assert(Subscription.isSubscriptionError(error))
+        assert.deepInclude(error.reason, { _tag: "InvalidInput", input: "filter.url" })
+      }
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
   it.live("Expect.toHaveURL dies with an error naming waitUntil on unknown waitUntil", () =>
     Effect.scoped(Effect.gen(function*() {
       const page = yield* Browser.newPage()
