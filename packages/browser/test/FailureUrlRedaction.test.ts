@@ -414,8 +414,8 @@ describe("diagnostics for navigation and tag failures", () => {
       `a[href="/reset?token=REDACTED"]`
     ],
     [
-      `iframe[src='//reader:private-password@cdn.example.test/embed?key=private-protocol-relative']`,
-      `iframe[src='//cdn.example.test/embed?key=REDACTED']`
+      `iframe[src='//reader:private-password@cdn.example.test:443/embed/../view?key=private-protocol-relative']`,
+      `iframe[src='//cdn.example.test:443/embed/../view?key=REDACTED']`
     ],
     [
       `a[href="?token=private-query-only"]`,
@@ -430,8 +430,12 @@ describe("diagnostics for navigation and tag failures", () => {
       `a[ping="/audit?t=REDACTED //cdn.example.test/notice?t=REDACTED"]`
     ],
     [
-      `img[srcset="../small.png?t=private-small 1x, data:image/png,private-data 2x, //cdn.example.test/large.png?t=private-large 3x"]`,
-      `img[srcset="../small.png?t=REDACTED 1x, data:REDACTED 2x, //cdn.example.test/large.png?t=REDACTED 3x"]`
+      `img[srcset="../small.png?t=private-small, data:image/png,private-data 2x, //cdn.example.test/large.png?t=private-large 3x"]`,
+      `img[srcset="../small.png?t=REDACTED, data:REDACTED 2x, //cdn.example.test/large.png?t=REDACTED 3x"]`
+    ],
+    [
+      `img[srcset="/small.png 1x /large.png?t=private-malformed"]`,
+      `img[srcset="REDACTED"]`
     ]
   ] as const
 

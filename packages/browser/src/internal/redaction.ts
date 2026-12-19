@@ -15,6 +15,10 @@ export const presetNow = (): Diagnostics.Preset => {
   return Context.get(fiber?.context ?? Context.empty(), Diagnostics.CurrentPreset)
 }
 
+const redactQuery = (params: URLSearchParams): void => {
+  for (const key of new Set(params.keys())) params.set(key, "REDACTED")
+}
+
 /**
  * A URL as the preset shows it: whole under `"local"`; under `"strict"`, its origin and path, each query value
  * `REDACTED`, credentials and fragment dropped.
@@ -26,7 +30,7 @@ export const url = (url: string, preset: Diagnostics.Preset): string => {
   parsed.username = ""
   parsed.password = ""
   parsed.hash = ""
-  for (const key of new Set(parsed.searchParams.keys())) parsed.searchParams.set(key, "REDACTED")
+  redactQuery(parsed.searchParams)
   return parsed.href
 }
 
@@ -241,7 +245,7 @@ export const endpoint = (endpoint: string, preset: Diagnostics.Preset): string =
 }
 
 const locatorUrlStart =
-  /(?<attribute>(?<![\w.:\\|-])(?<name>[a-zA-Z][\w.-]*(?:(?:\\?:|\|)[a-zA-Z][\w.-]*)?)\s*[~|^$*]?=\s*(?<quote>["'])\s*)(?=[a-zA-Z][a-zA-Z\d+.-]*:)|\b(?<scheme>[a-zA-Z][a-zA-Z\d+.-]*):(?<authority>\/\/)?/
+  /(?<attribute>(?<![\w.:\\|-])(?<name>[a-zA-Z][\w.-]*(?:(?:\\?:|\|)[a-zA-Z][\w.-]*)?)\s*[~|^$*]?=\s*(?<quote>["'])\s*)|\b(?<scheme>[a-zA-Z][a-zA-Z\d+.-]*):(?<authority>\/\/)?/
 const locatorUrlAttributes = new Set([
   "action",
   "background",
@@ -259,9 +263,53 @@ const opaqueLocatorSchemes = new Set(["data", "javascript", "about", "blob", "vi
 // oxlint-disable-next-line no-control-regex -- JSON requires these characters to be escaped inside string literals
 const locatorString = /"(?:\\(?:["\\/bfnrt]|u[\da-fA-F]{4})|[^"\\\x00-\x1f])*"/
 
+/** Keeps the spelling of a relative path, which cannot be resolved without the page's base URL. */
+const strictLocatorReference = (raw: string): string => {
+  // oxlint-disable-next-line no-control-regex -- URL parsing trims leading and trailing C0 controls and spaces
+  const reference = raw.replace(/[\t\r\n]/g, "").replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, "")
+  if (/^[a-z][a-z\d+.-]*:/i.test(reference)) return strictUrlValue(reference) ?? "REDACTED"
+  let host = ""
+  let path = reference
+  if (reference.startsWith("//")) {
+    const authority = /^\/{2,}([^/?#]+)/.exec(reference)
+    if (authority === null || URL.parse("https:" + reference) === null) return "REDACTED"
+    // Preserve the explicit port and path spelling instead of serializing under the validation scheme.
+    const userInfoAndHost = authority[1]!
+    host = "//" + userInfoAndHost.slice(userInfoAndHost.lastIndexOf("@") + 1)
+    path = reference.slice(authority[0].length)
+  }
+  const withoutFragment = host + path.split("#", 1)[0]!
+  const query = withoutFragment.indexOf("?")
+  if (query < 0) return withoutFragment
+  const params = new URLSearchParams(withoutFragment.slice(query + 1))
+  redactQuery(params)
+  return withoutFragment.slice(0, query + 1) + params.toString()
+}
+
+// https://html.spec.whatwg.org/multipage/images.html#parsing-a-srcset-attribute
+// A URL token can contain commas, as data URLs do. Whitespace starts the descriptors, and trailing commas end a token.
+const srcsetCandidate = /([^,\t\n\f\r ][^\t\n\f\r ]*)(?:(?<!,)([^,]*))?/g
+const srcsetDescriptors = /^(?:[\t\n\f\r ]+(?:\d+[wh]|-?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?x))*[\t\n\f\r ]*$/i
+
+const strictLocatorAttribute = (name: string, value: string): string => {
+  // A selector escape can encode a URL delimiter. Withhold the value when its URL syntax is ambiguous.
+  if (value.includes("\\")) return "REDACTED"
+  if (name === "ping") return value.replace(/[^\t\n\f\r ]+/g, strictLocatorReference)
+  if (name === "srcset") {
+    let malformed = false
+    const shown = value.replace(srcsetCandidate, (_, token: string, descriptors: string | undefined) => {
+      if (descriptors !== undefined && !srcsetDescriptors.test(descriptors)) malformed = true
+      const reference = token.replace(/,+$/, "")
+      return strictLocatorReference(reference) + token.slice(reference.length) + (descriptors ?? "")
+    })
+    return malformed ? "REDACTED" : shown
+  }
+  return strictLocatorReference(value)
+}
+
 /** A quoted attribute can contain spaces and escaped quotes. An unquoted opaque URL can contain the remaining input. */
 const redactLocator = (value: string, decodeStrings: boolean, selector = false): string => {
-  if (!value.includes(":")) return value
+  if (!/[:=]/.test(value)) return value
   const starts = new RegExp(
     decodeStrings ? locatorString.source + "|" + locatorUrlStart.source : locatorUrlStart.source,
     "g"
@@ -281,17 +329,14 @@ const redactLocator = (value: string, decodeStrings: boolean, selector = false):
     const rest = value.slice(start)
     const quote = match.groups?.quote ?? value[start - 1]
     const attributeName = match.groups?.name?.toLowerCase().replace("\\:", ":").replace("|", ":")
-    const attribute = attributeName !== undefined && locatorUrlAttributes.has(attributeName)
-    if (attributeName !== undefined && !attribute) {
-      // A non-URL attribute can still contain a URL that is recognizable on its own.
-      starts.lastIndex = from = start
-      continue
-    }
     const authority = match.groups?.authority !== undefined
     const afterColon = value[starts.lastIndex]
     const opaque = opaqueLocatorSchemes.has(match.groups?.scheme?.toLowerCase() ?? "") &&
       afterColon !== undefined && afterColon !== quote && !/\s/.test(afterColon)
-    if (!attribute && !authority && (!opaque || selector && quote !== "'" && quote !== "\"" && quote !== "(")) {
+    if (
+      attributeName === undefined && !authority &&
+      (!opaque || selector && quote !== "'" && quote !== "\"" && quote !== "(")
+    ) {
       result += match[0]
       from = starts.lastIndex
       continue
@@ -307,8 +352,17 @@ const redactLocator = (value: string, decodeStrings: boolean, selector = false):
       ? rest.length
       : /^[^\s"<>]+/.exec(rest)![0].replace(/[)\]'\x60.,:;]+$/, "").length
     const end = start + length
-    result += strictUrlValue(value.slice(start, end)) ?? "REDACTED"
-    starts.lastIndex = from = end
+    const raw = value.slice(start, end)
+    if (attributeName === undefined) {
+      result += strictUrlValue(raw) ?? "REDACTED"
+    } else if (locatorUrlAttributes.has(attributeName)) {
+      result += strictLocatorAttribute(attributeName, raw)
+    } else {
+      // A non-URL attribute can still contain an explicitly recognizable URL.
+      result += redactLocator(raw, false, selector)
+    }
+    if (quoted !== null) result += value[end]!
+    starts.lastIndex = from = end + (quoted === null ? 0 : 1)
   }
   return result + value.slice(from)
 }
