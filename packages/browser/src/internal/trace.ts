@@ -224,8 +224,9 @@ const observedText = (value: unknown): string => {
 }
 
 /** Keep the evidence in the message: existing trace viewers display only name and message. */
-const expectationMessage = (error: Expect.ExpectationFailed, preset: Diagnostics.Preset): string => {
-  const kind = ExpectImpl.evidenceKind(error)
+const expectationMessage = (failure: Expect.ExpectationFailed, preset: Diagnostics.Preset): string => {
+  const kind = ExpectImpl.evidenceKind(failure)
+  const error = ExpectImpl.failureForPreset(failure, preset)
   const url = kind === "URL" || kind === "SourceURL"
   // Form values are classified typed text in both presets; titles are hidden only under strict.
   const hidden = kind === "Value" || (kind === "Title" || kind === "SourceTitle") && preset === "strict"
@@ -263,7 +264,11 @@ const expectationMessage = (error: Expect.ExpectationFailed, preset: Diagnostics
     condition = `to have the URL ${expected}${loadState}`
   }
   const lines = [`Expected ${error.subject} ${condition}`]
-  if (error.handlerFailure !== undefined) lines.push(error.handlerFailure.message)
+  if (error.handlerFailure !== undefined) {
+    lines.push(Redaction.errorMessage(error.handlerFailure, error.handlerFailure.message, preset))
+  } else if (error.handlerTrigger !== undefined) {
+    lines.push(`Waiting for the locator handler trigger ${error.handlerTrigger} to be hidden`)
+  }
   if (Option.isSome(error.last)) lines.push(`Last observed: ${valueText(error.last.value.value)}`)
   if (error.history.length > 0) {
     lines.push("History:", ...error.history.map((entry) => `  ${valueText(entry.value)}`))
