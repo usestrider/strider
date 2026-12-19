@@ -239,21 +239,24 @@ command's timeout, which leaves a command outside an operation unbounded.
 
 ## The browser model (L1)
 
-**A plain click's commands go out as one step, and only their replies overlap.** The move's reply waits a rendering
-frame the click has no use for. So `sendOrdered` writes the move, press, and release to the transport in order, in a
-step interruption doesn't split, then waits for all three replies together. A deadline or interruption stops only
-the waiting, so it can't leave the button pressed, and no cleanup has to run: a failed click needs no release, and the
-failure is reported on time. A transport send that never finishes holds the click until it does, which the built-in
-transports don't do. CDP uses this only for one unheld move/press/release click at the same point, on a page without
-child frames and before the page has enabled HTML drag interception; late drag announcements still need sequential
-cancellation. Frame routing stays sequential after an acknowledged cross-site click failed to reach its target in a
-full integration run, and checking the whole page also covers coordinate clicks, whose target frame is
-unknown before dispatch. Playwright's `mouse.click` also sends these commands without waiting for each reply.
-Rejected: starting the sends concurrently, which can reorder them when a transport send suspends; awaiting every
-reply before the next send, which adds the measured wait; letting interruption stop the sends and releasing the button
-afterwards, which sends a stray `mouseup` in the usual case where all three were already written, overruns the deadline,
-and on Firefox, whose release repeats the click's move, can leave an off-viewport click's page blocked for good; and
-applying this to drags or modifier transitions without establishing their semantics.
+**A plain click sequence overlaps its move and first press, then completes each release and subsequent click in order.**
+A standalone `mouseMoved` reply waits a rendering frame the click has no use for. So on CDP, for a plain click
+sequence (`move` followed by one or more same-point, same-button, same-modifier press/release pairs with `clickCount`
+`1..k`, no held buttons, no stepped moves, and no modifier transitions) on a page without child frames, active drags, or
+HTML drag interception enabled, `sendOrdered` writes the move and first press in order in one step and awaits their
+replies together. Each release waits for its press first, because a modal `mousedown` dialog can suspend the press while
+Chromium acknowledges and discards an already-queued release; each subsequent press/release pair runs sequentially after
+the prior release completes. Cleanup stays installed across the sequence: an interrupted or failed open press whose
+release hasn't been written forks a detached release; interruption between a completed release and an unwritten next
+press settles cleanly without an extra release; and once a release is written, cancellation abandons only its reply
+without sending a duplicate `mouseup`. Only the final pair's written release treats `SessionEnded` as terminal
+completion; an earlier pair's `SessionEnded` fails as `Gone`. Frame routing stays sequential after an acknowledged
+cross-site click failed to reach its target in a full integration run, and checking the whole page also covers
+coordinate clicks, whose target frame is unknown before dispatch.
+Rejected: awaiting `mouseMoved` before the first press, which adds a full rendering-frame wait to clicks and double
+clicks; overlapping the release with the press, which lets a `mousedown` dialog discard the release; starting sends
+concurrently without ordering; and applying this to drags, stepped moves, or modifier transitions without establishing
+their semantics.
 
 **The fold is the model's one writer, and a caller's setting is a command in its stream.** Every write goes through
 the fold: entity state, and the caller's settings (handlers, routes, a context's options, a page's owner, grants, a
@@ -438,18 +441,23 @@ rendering disabled, timeouts retain readiness reasons rather than a no-frame hin
 on, which delays ready fills; a uniform default off, which risks pointer routing; and a suite-wide switch, which
 hides the choice from the action that needs it.
 
-**An unqueued click, check, or uncheck may reuse stability within the same rendering frame.** Its preliminary check returns a
-single-use token. Under the input permit, the engine resolves the locator again and checks every condition; only
-the stability wait can be reused, and only for the same element, rectangle, and requested frame count. The next
-rendering update or another action attempt invalidates the token. The engine retains at most one such record.
+**Any unqueued action that requires stability may reuse it within the same rendering frame.** Its preliminary check
+returns a single-use token whenever `checks.stable > 0`. Under the input permit, the engine resolves the locator again
+and checks every condition; only the stability wait can be reused, and only for the same element, rectangle, and
+requested frame count. The next rendering update or another action attempt invalidates the token, and an attempt that
+paused to draw an `overlay.actions` annotation withholds the token. The engine retains at most one such record.
 
-- **Why.** Repeating the observation window for a target just observed to be stable adds two frames to an ordinary
-  click or an acting check/uncheck. Immediate revalidation retains that observation while checking the conditions
-  that could have changed. Check and uncheck still read the initial state and confirm the result after input.
-  A queued action always takes new samples; an expired token, moved target, or replacement also takes new samples.
-- **Rejected:** dropping the second check, sharing evidence across rendering updates, or treating matching
-  rectangles on different elements as the same observation. Each can dispatch input using stale readiness.
-  Moving the entire wait under the input permit would also block other actions while a target isn't ready.
+- **Why.** Repeating the observation window for a target just observed to be stable adds two frames to every
+  stability-checked action (`click`, `dblclick`, `tap`, `hover`, `dragTo`, `check`, `uncheck`, `scrollIntoView`, and
+  actions with explicit `checks.stable`). Immediate revalidation retains that observation while checking the conditions
+  that could have changed. Check and uncheck still read the initial state and confirm the result after input. A queued
+  action or an annotated attempt always takes new samples; an expired token, moved target, or replacement also takes new
+  samples.
+- **Rejected:** limiting reuse to `click`, `check`, and `uncheck`, which left `dblclick`, `hover`, `tap`, `dragTo`, and
+  `scrollIntoView` paying a duplicate two-frame wait; dropping the second check; sharing evidence across rendering
+  updates; or treating matching rectangles on different elements as the same observation. Each of the latter can
+  dispatch input using stale readiness. Moving the entire wait under the input permit would also block other actions
+  while a target isn't ready.
 
 **A value means the same on every backend.** Where backends measure differently, Strider measures once itself. HAR
 timings are an example. Chromium, Firefox, and WebKit each time a response on their own base, so `wait` and `receive`
