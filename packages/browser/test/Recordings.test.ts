@@ -325,6 +325,38 @@ describe("Trace.exportTrace", () => {
         violation("https://example.test/script.js?token=REDACTED", "data: blob:")
       ])
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest("").pipe(Layer.provideMerge(NodeServices.layer)))))
+
+  it.effect("keeps scheme sources inside a quoted policy in strict browser console diagnostics", () =>
+    Effect.gen(function*() {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const page = yield* Browser.newPage()
+      const trace = yield* Trace.record(page)
+      // Chromium quotes a whole report-only policy that has nowhere to report, so a scheme source can end a directive
+      const text =
+        "The Content Security Policy 'img-src 'self' data:; script-src 'self' blob:' was delivered in report-only mode, but does not specify a 'report-uri'; the policy will have no effect. Please either add a 'report-uri' directive, or deliver the policy via the 'Content-Security-Policy' header."
+      Events.publish(
+        Handles.page(page).entry.events.console,
+        new ConsoleMessage.ConsoleMessage({
+          level: "warning",
+          text,
+          location: Option.none(),
+          stackTrace: [],
+          origin: { _tag: "Page", page: page.id },
+          frame: Option.none(),
+          source: { _tag: "Browser", category: "security" },
+          timestamp: DateTime.makeUnsafe(0),
+          at: Adapter.now()
+        })
+      )
+      yield* TestClock.adjust("1 millis")
+      for (const preset of ["local", "strict"] as const) {
+        const archive = yield* trace.exportTrace(`${directory}/${preset}.zip`).pipe(Diagnostics.withPreset(preset))
+        const texts = (yield* readTraceEvents(fs, archive)).filter((event) => event.type === "console")
+          .map((event) => event.text)
+        assert.deepStrictEqual(texts, [text], preset)
+      }
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest("").pipe(Layer.provideMerge(NodeServices.layer)))))
 })
 
 describe("Recordings.writeStream", () => {
