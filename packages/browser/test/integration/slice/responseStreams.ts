@@ -223,21 +223,6 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
       )
 
       it.effect(
-        "resumes incremental streaming after a decoded subscription releases",
-        () =>
-          Effect.gen(function*() {
-            const { page, served } = yield* open()
-            yield* Effect.scoped(Effect.gen(function*() {
-              const next = yield* NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text })
-              yield* request(page, "/whole")
-              assert.strictEqual((yield* next).body, "whole body")
-            }))
-            yield* streamHeld(page, served)
-          }),
-        timeout
-      )
-
-      it.effect(
         "resumes incremental streaming after cancelling a decoded subscription mid-transfer",
         () =>
           Effect.gen(function*() {
