@@ -4,9 +4,16 @@
  * its page proxy closes before `Page.getResourceTree` or `Runtime.enable` runs.
  */
 import { assert, describe, it } from "@effect/vitest"
+import { ConsoleMessage, type UserContext } from "@usestrider/browser"
+import * as DateTime from "effect/DateTime"
 import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import type * as Adapter from "../src/internal/adapter.ts"
+import * as ConsoleArguments from "../src/internal/consoleArguments.ts"
+import * as Fold from "../src/internal/fold.ts"
+import * as Handles from "../src/internal/handles.ts"
+import type * as Runtime from "../src/internal/runtime.ts"
 import * as WebKitAdapter from "../src/internal/webkitAdapter.ts"
 import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
 
@@ -37,7 +44,7 @@ const consolePayload = (text: string) => ({
 })
 
 describe("WebKit console messages during target sync", () => {
-  it.effect("delivers a console message replayed on Console.enable before Page.getResourceTree completes", () =>
+  it.effect("delivers a console message replayed on Console.enable after the resource tree", () =>
     Effect.scoped(Effect.gen(function*() {
       const browser = yield* makeBrowser
       const fromTarget = (message: unknown) =>
@@ -93,10 +100,15 @@ describe("WebKit console messages during target sync", () => {
           if (fact._tag === tag) return fact as Extract<Adapter.Fact, { _tag: Tag }>
         }
       })
-      yield* WebKitAdapter.connect(browser.transport, {
+      const consoleArguments = ConsoleArguments.make()
+      const model = yield* Fold.make({ release: () => Effect.void, consoleArguments })
+      const adapter = yield* WebKitAdapter.connect(browser.transport, {
         ownership: "attached",
-        sink: (fact) => Queue.offer(facts, fact).pipe(Effect.asVoid)
+        sink: (fact) => model.sink(fact).pipe(Effect.andThen(Queue.offer(facts, fact)), Effect.asVoid)
       })
+      const context = yield* model.context(adapter.defaultContext, true)
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, { _tag: "ConsoleArguments" })
+      const claimant = yield* ConsoleArguments.claimant(consoleArguments, context.events.console, () => true)
       yield* browser.receive({
         method: "Envelope.pageProxyCreated",
         params: { browserContextId: "default", pageProxyId: "1-4" }
@@ -120,8 +132,16 @@ describe("WebKit console messages during target sync", () => {
         1,
         `expected replayed ConsoleMessage, saw facts: ${seen.map((f) => f._tag).join(", ")}`
       )
-      assert.strictEqual(messages[0]!.message.text, "hello")
-      assert.deepStrictEqual(messages[0]!.message.origin, { _tag: "Page", page: added.page })
+      const [fact] = messages
+      assert.strictEqual(fact!.message.text, "hello")
+      assert.deepStrictEqual(fact!.message.origin, { _tag: "Page", page: added.page })
+      assert(Option.isSome(fact!.realm))
+      assert.deepStrictEqual(fact!.args?.values, [{ type: "string", value: "hello" }])
+      const kept = ConsoleArguments.take(claimant, fact!.message)
+      assert.isDefined(kept)
+      assert.strictEqual(kept.realm, fact!.realm.value)
+      assert.deepStrictEqual(kept.args.map((arg) => arg.value), fact!.args!.values)
+      for (const arg of kept.args) yield* ConsoleArguments.disown(kept, arg)
     })))
 
   it.effect("delivers a page console message folded without a realm when the popup closes mid-sync", () =>
@@ -144,11 +164,15 @@ describe("WebKit console messages during target sync", () => {
           case "Target.sendMessageToTarget":
             return answer(inner(), fromTarget)
           case "Page.getResourceTree":
-            return reply({ id: sent.id, result: { frameTree: { frame: frame("0.4", ""), resources: [] } } })
+          case "Runtime.enable":
+            return Effect.void
           case "Console.enable":
-            // Exact WebKitGTK 2.54.1 close-immediately sequence: Console.messageAdded and Console.enable reply
-            // arrive right before the page proxy disappears, before Page.getResourceTree or Runtime.enable runs.
+            // The proxy disappears with the messages on the wire and the target sync still pending.
             return fromTarget(consolePayload("hello")).pipe(
+              Effect.andThen(fromTarget({
+                method: "Console.messageRepeatCountUpdated",
+                params: { count: 2, timestamp: 2 }
+              })),
               Effect.andThen(reply({ id: sent.id, result: {} })),
               Effect.andThen(Effect.sync(() => {
                 destroyed = true
@@ -183,10 +207,19 @@ describe("WebKit console messages during target sync", () => {
           if (fact._tag === tag) return fact as Extract<Adapter.Fact, { _tag: Tag }>
         }
       })
-      yield* WebKitAdapter.connect(browser.transport, {
+      const model = yield* Fold.make({ release: () => Effect.void })
+      const adapter = yield* WebKitAdapter.connect(browser.transport, {
         ownership: "attached",
-        sink: (fact) => Queue.offer(facts, fact).pipe(Effect.asVoid)
+        sink: (fact) => model.sink(fact).pipe(Effect.andThen(Queue.offer(facts, fact)), Effect.asVoid)
       })
+      const context = {} as UserContext.ObservedUserContext
+      Handles.registerContext(context, {
+        runtime: { model } as unknown as Runtime.Runtime,
+        entry: yield* model.context(adapter.defaultContext, true),
+        grant: Option.none()
+      })
+      const logged = yield* ConsoleMessage.next(context)
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, { _tag: "ConsoleArguments" })
       yield* browser.receive({
         method: "Envelope.pageProxyCreated",
         params: { browserContextId: "default", pageProxyId: "1-4" }
@@ -204,10 +237,16 @@ describe("WebKit console messages during target sync", () => {
       )
       assert.strictEqual(
         messages.length,
-        1,
-        `expected ConsoleMessage before NavigableRemoved, saw facts: ${seen.map((f) => f._tag).join(", ")}`
+        2,
+        `expected both console messages before NavigableRemoved, saw facts: ${seen.map((f) => f._tag).join(", ")}`
       )
-      assert.strictEqual(messages[0]!.message.text, "hello")
-      assert.deepStrictEqual(messages[0]!.message.origin, { _tag: "Page", page: added.page })
+      for (const fact of messages) {
+        assert.strictEqual(fact.message.text, "hello")
+        assert.deepStrictEqual(fact.message.origin, { _tag: "Page", page: added.page })
+        assert(Option.isNone(fact.realm))
+        assert.isUndefined(fact.args)
+      }
+      assert.deepStrictEqual(messages.map(({ message }) => DateTime.toEpochMillis(message.timestamp)), [1000, 2000])
+      assert.strictEqual(yield* logged, messages[0]!.message)
     })))
 })

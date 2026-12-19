@@ -740,13 +740,13 @@ describe("WebKit focus confirmation", () => {
         session: {
           key: "popup",
           send: () => Effect.succeed({ result: { value: 1 } }),
-          sendSequenced: () =>
-            Effect.succeed({
-              result: {
-                frameTree: { frame: { id: "frame", loaderId: "loader", url: "about:blank", securityOrigin: "" } }
-              },
+          start: (command: { readonly definition: { readonly method: string } }) =>
+            Effect.succeed(Effect.succeed({
+              result: command.definition.method === "Page.getResourceTree"
+                ? { frameTree: { frame: { id: "frame", loaderId: "loader", url: "about:blank", securityOrigin: "" } } }
+                : { result: { value: 1 } },
               received: 0
-            })
+            }))
         }
       } as unknown as State.TargetEntry
       popup.target = target

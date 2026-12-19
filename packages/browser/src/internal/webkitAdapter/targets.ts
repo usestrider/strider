@@ -339,38 +339,48 @@ const installTree = (state: State, target: TargetEntry, tree: Page.FrameResource
   visit(tree, page.main)
 }
 
-/** Enables the target's domains and takes its resource tree, the snapshot its session is synced with. */
+/** Takes the target snapshot and enables its domains without waiting between command writes. */
 export const snapshot = Effect.fnUntraced(function*(
   state: State,
   target: TargetEntry,
   first: boolean,
   configure: Effect.Effect<void, Adapter.AdapterError | Protocol.ProtocolError>
 ) {
-  const on = Protocol.on(target.session)
-  yield* Effect.all([
-    Page.enable().pipe(on),
-    Network.enable().pipe(on),
-    Console.enable().pipe(on)
-  ], { concurrency: "unbounded", discard: true })
-  const { result, received } = yield* target.session.sendSequenced(Page.getResourceTree())
-  // Contexts it replays arrive after the snapshot, so they are folded on top of it
-  yield* Runtime.enable().pipe(on)
-  yield* Worker.enable().pipe(on)
-  // An adopted page's document loaded before we came, and no event will say how far: it's asked (QUIRKS.md,
-  // Q201). The bootstrap script doesn't run in a page's first document, so on a launched browser the same read keeps
-  // its constructors for the engine, before the page is ready for its caller
-  const readyState = first
-    ? yield* Runtime.evaluate({
-      expression: `${
-        state.automation === undefined ? "" : Engine.keepConstructors + Engine.keepWindow(false)
-      } document.readyState`,
-      returnByValue: true
-    }).pipe(
-      on,
-      Effect.map(({ result }) => result.value as unknown),
-      Effect.option
-    )
-    : Option.none()
+  const [{ result, received }, readyState] = yield* Effect.scoped(Effect.gen(function*() {
+    const scope = yield* Effect.scope
+    const page = yield* target.session.start(Page.enable(), scope)
+    const tree = yield* target.session.start(Page.getResourceTree(), scope)
+    const network = yield* target.session.start(Network.enable(), scope)
+    // The tree is the replay boundary. Runtime replays contexts after the tree, then the first Console.enable
+    // replays messages that can use those contexts.
+    const runtime = yield* target.session.start(Runtime.enable(), scope)
+    const console = yield* target.session.start(Console.enable(), scope)
+    const worker = yield* target.session.start(Worker.enable(), scope)
+    // An adopted page's document loaded before we came, and no event will say how far: it's asked (QUIRKS.md,
+    // Q201). The bootstrap script doesn't run in a page's first document, so on a launched browser the same read
+    // keeps its constructors for the engine before the page is ready for its caller.
+    const readiness = first
+      ? (yield* target.session.start(
+        Runtime.evaluate({
+          expression: `${
+            state.automation === undefined ? "" : Engine.keepConstructors + Engine.keepWindow(false)
+          } document.readyState`,
+          returnByValue: true
+        }),
+        scope
+      )).pipe(
+        Effect.map(({ result }) => result.result.value as unknown),
+        Effect.option
+      )
+      : Effect.succeed(Option.none())
+    const [snapshot, readyState] = yield* Effect.all([
+      tree,
+      readiness,
+      Effect.all([page, network, runtime, console, worker], { concurrency: "unbounded", discard: true })
+    ], { concurrency: "unbounded" })
+    return [snapshot, readyState] as const
+  }))
+  // Prepare the host bridge before the held Runtime and Console events are folded.
   const failure = yield* configure.pipe(Effect.flip, Effect.option)
   const page = target.page
   return {

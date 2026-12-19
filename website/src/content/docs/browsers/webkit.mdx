@@ -256,6 +256,11 @@ fails with `UnknownError`. WebKit refuses them in a private session, and automat
 For WebM files, [enable PNG-polled video explicitly](/docs/browsers/webkit-video). It uses a supplied writer and
 a caller-owned directory, independently of downloads.
 
+**A popup that closes immediately can lose its console messages.** WebKit discovers popups while they are
+already running and can discard buffered messages when one closes before the inspector enables console reporting.
+A message that WebKit does send can still reach the context after the popup closes. If the inspector never
+reported a realm for it, the message has text and a page ID, and its console call has no argument handles.
+
 **One CORS message is an uncaught exception.** WebKit sends "Fetch API cannot load … due to access control
 checks" as a script error, so it arrives as an [`UncaughtException`](/docs/events/events#history), with no
 [`source`](/docs/events/console). Its other CORS and CSP messages are console messages from the
