@@ -576,6 +576,21 @@ describe("diagnostics for navigation and tag failures", () => {
     expect.soft(Redaction.locatorText(midValue, "local")).toBe(midValue)
   })
 
+  it("redacts bare query fragments whose leading value holds a slash or has no later key's value", () => {
+    // A redirect value such as `/settings` ends before `&token=…`, and a fragment can end at the next key.
+    for (
+      const [raw, hidden] of [
+        [`a[href*="/settings&token=private"]`, /private/],
+        [`//a[contains(@href, '/settings&token=private')]`, /private/],
+        [`a[href*="private&next"]`, /private/],
+        [`a[href$="private&"]`, /private/]
+      ] as const
+    ) {
+      expect.soft(Redaction.locatorText(raw, "strict"), raw).not.toMatch(hidden)
+      expect.soft(Redaction.locatorText(raw, "local"), raw).toBe(raw)
+    }
+  })
+
   it.effect("XPath contains redacts a relative URL for a URL-bearing attribute", () => {
     const expression =
       `//a[contains(@href, '/reset?token=private-xpath#private-fragment')][contains(@title, "About: our team")]`
