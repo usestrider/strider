@@ -417,7 +417,8 @@ const openReceipt = Effect.fn("openReceipt")(function*(page: Page.Page) {
 ```
 
 Its `status` is `Attached`, with the frame's URL and document, or `Detached`. Stock WebKit doesn't report a child
-frame's readiness, so there a frame's `goto` can only wait for `"commit"`.
+frame's readiness, so there a child frame's `goto` can only wait for `"commit"`. An invalid `waitUntil` fails with
+`InvalidInput` on every browser.
 
 ## Counting matches
 

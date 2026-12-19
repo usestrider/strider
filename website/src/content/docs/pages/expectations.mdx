@@ -209,7 +209,8 @@ const checkResults = Effect.fn("checkResults")(function*(page: Page.ReadonlyPage
 `toHaveURL` passes as soon as the URL matches, when the new document has only committed. `waitUntil` waits for the
 document to reach a load state too: `"domContentLoaded"` once its HTML is parsed, and `"load"` once its stylesheets,
 images, and other resources have loaded. It is checked again whenever the URL or the document changes, and a
-failure reports each URL with its document's `readiness`.
+failure reports each URL with its document's `readiness`. An invalid load state dies with an `Error` naming
+`waitUntil` when the expectation runs.
 
 ```ts
 import { Expect, Page } from "@usestrider/browser"

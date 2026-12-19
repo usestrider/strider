@@ -31,6 +31,7 @@ import * as Sources from "./expectSource.ts"
 import * as Handles from "./handles.ts"
 import type { LocatorImpl } from "./locator.ts"
 import type * as Model from "./model.ts"
+import * as NavigationOptions from "./navigationOptions.ts"
 import * as Operation from "./operation.ts"
 import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
@@ -697,7 +698,13 @@ export const polling = Operation.fn("Expect.that")(
 
 /** The page's URL is expected to match: checked on each change of it. */
 export const toHaveURL = (page: Page.ReadonlyPage, expected: string | RegExp, options?: URLOptions | undefined) =>
-  Effect.suspend(() => Handles.page(page).entry.execution.url(page, expected, options))
+  Effect.suspend(() => {
+    const waitUntil = NavigationOptions.readinessOptions(options, "commit")
+    if (waitUntil instanceof Reason.InvalidInput) {
+      return Effect.die(new Error(`Expect.toHaveURL: ${waitUntil.message}`))
+    }
+    return Handles.page(page).entry.execution.url(page, expected, { ignoreCase: options?.ignoreCase, waitUntil })
+  })
 
 /** The options of `toHaveURL`. */
 export interface URLOptions {
@@ -706,8 +713,17 @@ export interface URLOptions {
 }
 
 /** The readiness a document must have reached for `waitUntil`; `undefined` for `"commit"`, which needs none. */
-const readinessFor = (waitUntil: PageNavigation.LoadState | undefined): "interactive" | "complete" | undefined =>
-  waitUntil === "domContentLoaded" ? "interactive" : waitUntil === "load" ? "complete" : undefined
+const readinessFor = (waitUntil: PageNavigation.LoadState | undefined): "interactive" | "complete" | undefined => {
+  switch (waitUntil) {
+    case undefined:
+    case "commit":
+      return undefined
+    case "domContentLoaded":
+      return "interactive"
+    case "load":
+      return "complete"
+  }
+}
 
 /** What the URL condition says: the URL, its case, and the readiness its document must reach. */
 const urlCondition = (expected: string | RegExp, options: URLOptions | undefined) => {
