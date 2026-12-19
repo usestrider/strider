@@ -1,7 +1,9 @@
 /**
  * The network on stock WebKit: requests and their hops, responses, bodies, and WebSockets. A redirect is the same
  * request's next hop; a request answered from the memory cache is reported whole at once. A document's request is
- * its navigation's: stock WebKit reports neither a failed load nor a download any other way (QUIRKS.md, Q198).
+ * its navigation's: stock WebKit reports neither a failed load nor a download any other way (QUIRKS.md, Q198), and
+ * on a response-time process swap (such as `Cross-Origin-Opener-Policy`) cancels the old target's unresponded
+ * document request and replays it in the provisional target under fresh process-local ids (QUIRKS.md, Q195).
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -19,6 +21,7 @@ import * as Sizes from "../requestSizes.ts"
 import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import { wireFrames } from "./console.ts"
+import { flushFrameDiscovery } from "./frameDiscovery.ts"
 import {
   type Event,
   frameKey,
@@ -28,9 +31,12 @@ import {
   placement,
   type RequestEntry,
   requestKey,
-  type State
+  retiredTransferKey,
+  type State,
+  type TargetEntry,
+  type TransferredLoad
 } from "./state.ts"
-import { endNavigation, errorPage, failLoad, startNavigation } from "./tree.ts"
+import { discardTransferred, endNavigation, errorPage, failLoad, startNavigation, withoutFragment } from "./tree.ts"
 
 // ── Mapping ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -192,6 +198,92 @@ const serviceWorkerScript = (headers: Network.Headers | undefined) =>
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
+/** Registers size and timing collectors for a request's current hop, anchored to its target process's clock. */
+const trackMetrics = (state: State, request: RequestEntry, timestamp: number, walltime: number) => {
+  // Kept by its frame, so a removed frame drops them; a script download's by its context
+  const owner = request.frame?.id ?? request.context?.id ?? ""
+  if (request.context?.requestSizes !== undefined) {
+    Sizes.keep(request.context.requestSizes, request.hop, owner)
+  }
+  if (request.context?.requestTiming !== undefined) {
+    const hop = request.hop
+    Timing.keep(
+      request.context.requestTiming,
+      hop,
+      Timing.collector(
+        Timing.webkit,
+        { timestamp, wallTime: walltime },
+        (timing) => state.buffer.emit({ _tag: "HopTiming", hop, timing }),
+        owner
+      )
+    )
+  }
+}
+
+/** Settles a parked transferred request as failed and retires it under a unique key so `state.hops` stays bounded. */
+const failTransferredRequest = (state: State, transferred: TransferredLoad) => {
+  const { request } = transferred
+  if (Deferred.isDoneUnsafe(request.finished)) return
+  settleSent(state, request)
+  request.context?.requestTiming?.delete(request.hop)
+  request.context?.requestSizes?.delete(request.hop)
+  state.buffer.emit({
+    _tag: "RequestFailed",
+    hop: request.hop,
+    error: transferred.errorText,
+    ...Sizes.noHeaders,
+    canceled: transferred.canceled,
+    at: Adapter.now()
+  })
+  Deferred.doneUnsafe(request.finished, Effect.fail(transferred.errorText))
+  const retiredKey = retiredTransferKey(request)
+  state.requests.set(retiredKey, request)
+  state.retire(retiredKey)
+}
+
+/**
+ * Settles a load parked on a provisional target that ended before adopting it: emits `RequestFailed` and settles
+ * the navigation while the page is live, or cleans up silently when the page has already ended.
+ */
+export const settleTransferred = (state: State, target: TargetEntry, evidence: string) => {
+  if (target.page.ended) {
+    discardTransferred(state, target)
+    return
+  }
+  const transferred = target.transferred
+  if (transferred === undefined) return
+  target.transferred = undefined
+  failTransferredRequest(state, transferred)
+  const { navigation } = transferred
+  if (navigation.ended) return
+  const replacement = transferred.canceled
+    ? Kit.replacement(navigation.frame.expected.list.map((expected) => expected.id), navigation.id)
+    : undefined
+  if (replacement !== undefined) {
+    endNavigation(state, navigation, { _tag: "Superseded", by: replacement }, evidence)
+  } else {
+    failLoad(state, navigation, transferred.errorText, evidence)
+  }
+}
+
+/** Fails an in-flight frame request whose uncommitted provisional target ended without `Network.loadingFailed`. */
+export const failProvisionalRequest = (state: State, key: string, request: RequestEntry) => {
+  if (Deferred.isDoneUnsafe(request.finished)) return
+  settleSent(state, request)
+  request.context?.requestTiming?.delete(request.hop)
+  request.context?.requestSizes?.delete(request.hop)
+  state.buffer.emit({
+    _tag: "RequestFailed",
+    hop: request.hop,
+    error: "Target ended",
+    ...Sizes.noHeaders,
+    canceled: true,
+    at: Adapter.now()
+  })
+  Deferred.doneUnsafe(request.finished, Effect.fail("Target ended"))
+  state.retire(key)
+}
+
 /** Ends a WebSocket's handshake that got no response as failed; one that got its response has ended already. */
 const handshakeFailed = (state: State, session: ProtocolClient.Session, requestId: string, error: string) => {
   const key = requestKey(session, requestId)
@@ -232,12 +324,62 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request.requestHeaders = params.request.headers
         state.hops.set(request.hop, request)
       } else {
-        const reported = state.frames.get(frameKey(target, params.frameId))
+        const reportedFrame = state.frames.get(frameKey(target, params.frameId))
         // A service worker's script download is reported on the registering page's main frame, but is no request
         // of the page: it is its context's alone, as a service worker's requests are
         const swScript = serviceWorkerScript(params.request.headers)
-        const frame = swScript ? undefined : reported
+        const frame = swScript ? undefined : reportedFrame
+        const previous = target.page.target
+        if (
+          target.page.provisional === target && previous !== undefined &&
+          params.type === "Document" && frame === target.page.main
+        ) {
+          // The old target's cancellation can be queued behind child frame discovery. Fold it before the replay
+          // tries to adopt the request, which happens before Target.didCommitProvisionalTarget.
+          flushFrameDiscovery(state, previous)
+        }
         const loader = loaderKey(target, params.loaderId)
+        // A response-time process swap (as for Cross-Origin-Opener-Policy) cancels the committed target's document
+        // request and replays the already-fetched load in the provisional target under fresh process-local ids:
+        // adopt the parked request and navigation when the URL matches, or settle them before the new load starts
+        let unadopted: TransferredLoad | undefined
+        if (
+          target.transferred !== undefined &&
+          params.redirectResponse === undefined &&
+          params.type === "Document" &&
+          frame === target.page.main
+        ) {
+          const transferred = target.transferred
+          target.transferred = undefined
+          if (
+            request === undefined &&
+            !transferred.navigation.ended &&
+            transferred.navigation.documentHop === transferred.request.hop &&
+            !Urls.answeredLocally(params.request.url) &&
+            Kit.normalize(withoutFragment(transferred.request.url)) ===
+              Kit.normalize(withoutFragment(params.request.url))
+          ) {
+            const { navigation, request: carried } = transferred
+            const previousLoader = navigation.loaderId
+            if (frame.navigations.get(previousLoader) === navigation) frame.navigations.delete(previousLoader)
+            if (state.navigations.get(previousLoader) === navigation) state.navigations.delete(previousLoader)
+            navigation.loaderId = loader
+            frame.navigations.set(loader, navigation)
+            state.navigations.set(loader, navigation)
+            carried.session = session
+            carried.requestId = params.requestId
+            carried.loaderId = loader
+            if (reported(params.request.headers)) carried.requestHeaders = params.request.headers
+            if (carried.postData[carried.redirects] === undefined && params.request.postData !== undefined) {
+              carried.postData[carried.redirects] = params.request.postData
+            }
+            state.requests.set(key, carried)
+            trackMetrics(state, carried, params.timestamp, params.walltime)
+            return
+          }
+          failTransferredRequest(state, transferred)
+          unadopted = transferred
+        }
         let navigation: NavigationEntry | undefined
         if (params.type === "Document" && frame !== undefined) {
           navigation = state.navigations.get(loader)
@@ -247,6 +389,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           ) {
             navigation = startNavigation(state, frame, loader, params.request.url, "crossDocument", false)
           }
+        }
+        if (unadopted !== undefined && !unadopted.navigation.ended) {
+          failLoad(state, unadopted.navigation, unadopted.errorText, "webkit:Network.requestWillBeSent")
         }
         // The browser answers it itself: its navigation goes on, but it is no request, so the events that follow
         // for its id find none
@@ -268,7 +413,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           responseHeaders: undefined,
           url: params.request.url,
           frame,
-          context: reported?.page.context ?? target.page.context,
+          context: reportedFrame?.page.context ?? target.page.context,
           serviceWorkerScript: swScript,
           navigation: navigation !== undefined && navigation.documentHop === undefined ? navigation : undefined,
           worker,
@@ -284,24 +429,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.requests.set(key, request)
         state.hops.set(request.hop, request)
       }
-      // Kept by its frame, so a removed frame drops them; a script download's by its context
-      const owner = request.frame?.id ?? request.context?.id ?? ""
-      if (request.context?.requestSizes !== undefined) {
-        Sizes.keep(request.context.requestSizes, request.hop, owner)
-      }
-      if (request.context?.requestTiming !== undefined) {
-        const hop = request.hop
-        Timing.keep(
-          request.context.requestTiming,
-          hop,
-          Timing.collector(
-            Timing.webkit,
-            { timestamp: params.timestamp, wallTime: params.walltime },
-            (timing) => state.buffer.emit({ _tag: "HopTiming", hop, timing }),
-            owner
-          )
-        )
-      }
+      trackMetrics(state, request, params.timestamp, params.walltime)
       if (request.navigation !== undefined) request.navigation.documentHop = request.hop
       state.buffer.emit({
         _tag: "RequestSent",
@@ -464,9 +592,47 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       Deferred.doneUnsafe(request.finished, Effect.void)
       state.retire(requestKey(session, params.requestId))
     })
-    .on(Network.loadingFailed, (params, { state, session }) => {
-      const request = state.requests.get(requestKey(session, params.requestId))
+    .on(Network.loadingFailed, (params, { state, session, target }) => {
+      const key = requestKey(session, params.requestId)
+      const request = state.requests.get(key)
       if (request === undefined) return
+      const navigation = request.navigation
+      // WebKit cancels the old load before the request that starts its replacement: a navigate command waiting
+      // to start, whose expectations are in the order they were sent
+      const replacement = params.canceled === true && navigation !== undefined
+        ? Kit.replacement(navigation.frame.expected.list.map((expected) => expected.id), navigation.id)
+        : undefined
+      // On a response-time process swap (such as Cross-Origin-Opener-Policy), WebKit creates a paused provisional
+      // target before cancelling the committed target's unresponded main-frame document request, then replays the
+      // load in the provisional target: park the request and navigation on that provisional target instead of
+      // failing them
+      const provisional = request.frame?.page.provisional
+      if (
+        params.canceled === true &&
+        request.resourceType === "document" &&
+        request.frame !== undefined &&
+        request.frame.parent === undefined &&
+        !request.frame.page.ended &&
+        request.responded !== request.hop &&
+        navigation !== undefined &&
+        !navigation.ended &&
+        navigation.documentHop === request.hop &&
+        navigation.status !== 204 &&
+        navigation.status !== 205 &&
+        !navigation.attachment &&
+        replacement === undefined &&
+        provisional !== undefined &&
+        !provisional.ended &&
+        provisional !== target &&
+        provisional.session !== session &&
+        provisional.transferred === undefined
+      ) {
+        state.requests.delete(key)
+        request.context?.requestTiming?.delete(request.hop)
+        request.context?.requestSizes?.delete(request.hop)
+        provisional.transferred = { request, navigation, errorText: params.errorText, canceled: true }
+        return
+      }
       settleSent(state, request)
       request.context?.requestTiming?.delete(request.hop)
       request.context?.requestSizes?.delete(request.hop)
@@ -480,9 +646,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         at: Adapter.now()
       })
       Deferred.doneUnsafe(request.finished, Effect.fail(params.errorText))
-      state.retire(requestKey(session, params.requestId))
+      state.retire(key)
       // A document's load that failed after a 204 or 205 kept the old document
-      const navigation = request.navigation
       if (navigation !== undefined && (navigation.status === 204 || navigation.status === 205)) {
         failLoad(state, navigation, params.errorText, "webkit:Network.loadingFailed")
       } else if (navigation !== undefined && navigation.documentHop === request.hop) {
@@ -494,28 +659,19 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             { _tag: "Download", download: Option.none() },
             "webkit:Network.loadingFailed"
           )
+        } else if (replacement !== undefined) {
+          endNavigation(
+            state,
+            navigation,
+            { _tag: "Superseded", by: replacement },
+            "webkit:Network.loadingFailed"
+          )
         } else {
-          // WebKit cancels the old load before the request that starts its replacement: a navigate command waiting
-          // to start, whose expectations are in the order they were sent
-          const replacement = params.canceled
-            ? Kit.replacement(navigation.frame.expected.list.map((expected) => expected.id), navigation.id)
-            : undefined
-          if (replacement !== undefined) {
-            endNavigation(
-              state,
-              navigation,
-              { _tag: "Superseded", by: replacement },
-              "webkit:Network.loadingFailed"
-            )
-          } else {
-            failLoad(state, navigation, params.errorText, "webkit:Network.loadingFailed")
-            // Failed initial child loads emit no about:blank error page on WebKit; only a main frame or a child frame
-            // with an existing document can receive one
-            if (
-              !params.canceled && (navigation.frame.parent === undefined || navigation.frame.document !== undefined)
-            ) {
-              state.errorPageFor.set(navigation.frame, navigation.id)
-            }
+          failLoad(state, navigation, params.errorText, "webkit:Network.loadingFailed")
+          // Failed initial child loads emit no about:blank error page on WebKit; only a main frame or a child frame
+          // with an existing document can receive one
+          if (!params.canceled && (navigation.frame.parent === undefined || navigation.frame.document !== undefined)) {
+            state.errorPageFor.set(navigation.frame, navigation.id)
           }
         }
       }
