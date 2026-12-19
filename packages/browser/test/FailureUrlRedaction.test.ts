@@ -526,6 +526,16 @@ describe("diagnostics for navigation and tag failures", () => {
     expect.soft(Redaction.locatorDescription(description(selector), "local")).toBe(description(selector))
   })
 
+  it("XPath starts-with redacts a relative URL for a URL-bearing attribute", () => {
+    const expression = `//a[starts-with(@href, '/reset?token=private-starts-with#private-fragment')]`
+    const shown = `//a[starts-with(@href, '/reset?token=REDACTED')]`
+    const description = (value: string) => `page.locator(Locator.xpath(${JSON.stringify(value)}))`
+    expect.soft(Redaction.locatorText(expression, "strict")).toBe(shown)
+    expect.soft(Redaction.locatorDescription(description(expression), "strict")).toBe(description(shown))
+    expect.soft(Redaction.locatorText(expression, "local")).toBe(expression)
+    expect.soft(Redaction.locatorDescription(description(expression), "local")).toBe(description(expression))
+  })
+
   it.effect("XPath contains redacts a relative URL for a URL-bearing attribute", () => {
     const expression =
       `//a[contains(@href, '/reset?token=private-xpath#private-fragment')][contains(@title, "About: our team")]`
