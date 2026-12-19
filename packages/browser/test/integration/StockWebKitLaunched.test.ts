@@ -5,7 +5,7 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
-import { AutoResolution, Browser, Dialog, Expect, FileChooser, FileInput, Route } from "@usestrider/browser"
+import { AutoResolution, Browser, Deadline, Dialog, Expect, FileChooser, FileInput, Route } from "@usestrider/browser"
 import { SocketConnector } from "@usestrider/browser/protocol"
 import { WebKit } from "@usestrider/browser/webkit"
 import * as Cause from "effect/Cause"
@@ -21,7 +21,10 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import type * as CommandLine from "effect/process/CommandLine"
 import * as Random from "effect/Random"
 import * as Redacted from "effect/Redacted"
+import { execFileSync } from "node:child_process"
+import * as http from "node:http"
 import { createServer, type Server, type Socket } from "node:net"
+import { pathToFileURL } from "node:url"
 import * as BrowserImpl from "../../src/internal/browser.ts"
 import * as GVariant from "../../src/internal/gvariant.ts"
 import * as Launch from "../../src/internal/launch.ts"
@@ -971,5 +974,184 @@ describe("Stock WebKit, launched in automation mode", () => {
           assert.strictEqual(yield* page.evaluateInMainWorld(() => document.title), "two")
         }))
       })), timeout)
+
+    it.effect(
+      "loads a file: HTML page, renders WebGL/WebGL2 screenshots, and plays local HTTP MP3/MP4 media",
+      () =>
+        launched(Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const dir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-webkit-env-" })
+          const htmlFile = `${dir}/page.html`
+          const mp3File = `${dir}/tone.mp3`
+          const mp4File = `${dir}/clip.mp4`
+          yield* fs.writeFileString(htmlFile, "<title>Local file</title><p>loaded</p>")
+          const ffmpeg = process.env["STRIDER_FFMPEG"]!
+          execFileSync(ffmpeg, [
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "64k",
+            mp3File
+          ])
+          execFileSync(ffmpeg, [
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=green:s=64x64:d=1:r=10",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            mp4File
+          ])
+          const mp3 = yield* fs.readFile(mp3File)
+          const mp4 = yield* fs.readFile(mp4File)
+          const serveMedia = (
+            request: http.IncomingMessage,
+            response: http.ServerResponse,
+            contentType: string,
+            body: Uint8Array
+          ) => {
+            const range = request.headers.range
+            if (range !== undefined) {
+              const match = /^bytes=(\d+)-(\d*)$/.exec(range)
+              if (match !== null) {
+                const start = Number(match[1])
+                const end = match[2] === "" ? body.length - 1 : Math.min(Number(match[2]), body.length - 1)
+                const slice = body.subarray(start, end + 1)
+                response.writeHead(206, {
+                  "accept-ranges": "bytes",
+                  "content-length": slice.length,
+                  "content-range": `bytes ${start}-${end}/${body.length}`,
+                  "content-type": contentType
+                })
+                response.end(slice)
+                return
+              }
+            }
+            response.writeHead(200, {
+              "accept-ranges": "bytes",
+              "content-length": body.length,
+              "content-type": contentType
+            })
+            response.end(body)
+          }
+          const server = http.createServer((request, response) => {
+            if (request.url === "/gl") {
+              response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+              response.end(
+                `<!DOCTYPE html><body style="margin:0"><canvas id="gl" width="64" height="64" style="display:block"></canvas><canvas id="gl2" width="64" height="64" style="display:block"></canvas><div id="ref" style="width:64px;height:64px;background:rgb(0,255,0)"></div></body>`
+              )
+            } else if (request.url === "/media") {
+              response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+              response.end(
+                `<!DOCTYPE html><audio id="audio" src="/tone.mp3" muted></audio><video id="video" src="/clip.mp4" muted playsinline></video>`
+              )
+            } else if (request.url === "/tone.mp3") {
+              serveMedia(request, response, "audio/mpeg", mp3)
+            } else if (request.url === "/clip.mp4") {
+              serveMedia(request, response, "video/mp4", mp4)
+            } else {
+              response.writeHead(404)
+              response.end()
+            }
+          })
+          yield* Effect.addFinalizer(() => Effect.sync(() => server.close()))
+          yield* Effect.callback<void, Error>((resume) => {
+            server.once("error", (error) => resume(Effect.fail(error)))
+            server.listen(0, "127.0.0.1", () => resume(Effect.void))
+          })
+          const address = server.address() as { port: number }
+          const origin = `http://127.0.0.1:${address.port}`
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            // file: HTML load requires shared-mime-info on XDG_DATA_DIRS
+            yield* page.goto(pathToFileURL(htmlFile).href, { waitUntil: "load" })
+            assert.strictEqual(yield* page.title, "Local file")
+            assert.strictEqual(yield* page.locator("p").readText, "loaded")
+
+            // WebGL and WebGL2 rendering + screenshot under software GL
+            yield* page.goto(`${origin}/gl`, { waitUntil: "load" })
+            const glInfo = yield* page.evaluateInMainWorld(() => {
+              const c1 = document.getElementById("gl") as HTMLCanvasElement
+              const c2 = document.getElementById("gl2") as HTMLCanvasElement
+              const gl = c1.getContext("webgl", { preserveDrawingBuffer: true })
+              const gl2 = c2.getContext("webgl2", { preserveDrawingBuffer: true })
+              const pixel = new Uint8Array(4)
+              if (gl !== null) {
+                gl.clearColor(0, 1, 0, 1)
+                gl.clear(gl.COLOR_BUFFER_BIT)
+                gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel)
+              }
+              if (gl2 !== null) {
+                gl2.clearColor(0, 1, 0, 1)
+                gl2.clear(gl2.COLOR_BUFFER_BIT)
+              }
+              const debug = gl?.getExtension("WEBGL_debug_renderer_info")
+              return {
+                hasWebGL: gl !== null,
+                hasWebGL2: gl2 !== null,
+                renderer: gl === null ? null : String(gl.getParameter(gl.RENDERER)),
+                vendor: gl === null ? null : String(gl.getParameter(gl.VENDOR)),
+                unmaskedRenderer: gl !== null && debug != null
+                  ? String(gl.getParameter(debug.UNMASKED_RENDERER_WEBGL))
+                  : null,
+                unmaskedVendor: gl !== null && debug != null
+                  ? String(gl.getParameter(debug.UNMASKED_VENDOR_WEBGL))
+                  : null,
+                pixel: [...pixel]
+              }
+            }).pipe(Deadline.within("15 seconds"))
+            assert.isTrue(glInfo.hasWebGL, `WebGL unavailable: ${JSON.stringify(glInfo)}`)
+            assert.isTrue(glInfo.hasWebGL2, `WebGL2 unavailable: ${JSON.stringify(glInfo)}`)
+            assert.deepStrictEqual(glInfo.pixel, [0, 255, 0, 255])
+            const canvasPng = yield* page.screenshot({ area: { element: page.locator("#gl") } }).pipe(
+              Deadline.within("15 seconds")
+            )
+            const divPng = yield* page.screenshot({ area: { element: page.locator("#ref") } }).pipe(
+              Deadline.within("15 seconds")
+            )
+            assert.deepStrictEqual([...canvasPng.subarray(1, 4)], [0x50, 0x4e, 0x47])
+            assert.isTrue(
+              Buffer.from(canvasPng).equals(Buffer.from(divPng)),
+              "WebGL canvas screenshot should match green div"
+            )
+
+            // Local-HTTP MP3/MP4 playback requires pinned GStreamer plugins on GST_PLUGIN_SYSTEM_PATH_1_0
+            yield* page.goto(`${origin}/media`, { waitUntil: "load" }).pipe(Deadline.within("15 seconds"))
+            const media = yield* page.evaluateInMainWorld(async () => {
+              const audio = document.getElementById("audio") as HTMLAudioElement
+              const video = document.getElementById("video") as HTMLVideoElement
+              await audio.play()
+              await video.play()
+              const deadline = Date.now() + 10_000
+              while (Date.now() < deadline && !(audio.currentTime > 0.1 && video.readyState >= 3)) {
+                await new Promise((resolve) => setTimeout(resolve, 50))
+              }
+              return {
+                audioCurrentTime: audio.currentTime,
+                videoReadyState: video.readyState,
+                audioError: audio.error?.message ?? null,
+                videoError: video.error?.message ?? null
+              }
+            }).pipe(Deadline.within("15 seconds"))
+            assert.isAbove(media.audioCurrentTime, 0.1, JSON.stringify(media))
+            assert.isAtLeast(media.videoReadyState, 3, JSON.stringify(media))
+          }))
+        })),
+      timeout
+    )
   })
 })

@@ -710,6 +710,79 @@ describe("Firefox over WebDriver BiDi", () => {
           const event = yield* started.pipe(Stream.take(1), Stream.runCollect, Effect.timeoutOption("2 seconds"))
           if (event._tag === "Some") assert.strictEqual(event.value[0]?.context, context)
         }), timeout)
+
+      it.effect(
+        "renders WebGL/WebGL2 with Mesa llvmpipe in headless Firefox under Xvfb and matches a green div screenshot",
+        () =>
+          Effect.gen(function*() {
+            yield* useXvfb()
+            yield* Effect.gen(function*() {
+              const page = yield* StriderBrowser.newPage()
+              yield* page.goto(
+                `data:text/html,${
+                  encodeURIComponent(
+                    `<!DOCTYPE html><body style="margin:0"><canvas id="gl" width="64" height="64" style="display:block"></canvas><canvas id="gl2" width="64" height="64" style="display:block"></canvas><div id="ref" style="width:64px;height:64px;background:rgb(0,255,0)"></div></body>`
+                  )
+                }`,
+                { waitUntil: "load" }
+              )
+              const info = yield* page.evaluate(() => {
+                const c1 = document.getElementById("gl") as HTMLCanvasElement
+                const c2 = document.getElementById("gl2") as HTMLCanvasElement
+                const gl = c1.getContext("webgl", { preserveDrawingBuffer: true })
+                const gl2 = c2.getContext("webgl2", { preserveDrawingBuffer: true })
+                if (gl !== null) {
+                  gl.clearColor(0, 1, 0, 1)
+                  gl.clear(gl.COLOR_BUFFER_BIT)
+                }
+                if (gl2 !== null) {
+                  gl2.clearColor(0, 1, 0, 1)
+                  gl2.clear(gl2.COLOR_BUFFER_BIT)
+                }
+                const debug1 = gl?.getExtension("WEBGL_debug_renderer_info")
+                const debug2 = gl2?.getExtension("WEBGL_debug_renderer_info")
+                return {
+                  hasWebGL: gl !== null,
+                  hasWebGL2: gl2 !== null,
+                  renderer1: gl !== null && debug1 != null
+                    ? String(gl.getParameter(debug1.UNMASKED_RENDERER_WEBGL))
+                    : gl === null
+                    ? null
+                    : String(gl.getParameter(gl.RENDERER)),
+                  vendor1: gl !== null && debug1 != null
+                    ? String(gl.getParameter(debug1.UNMASKED_VENDOR_WEBGL))
+                    : gl === null
+                    ? null
+                    : String(gl.getParameter(gl.VENDOR)),
+                  renderer2: gl2 !== null && debug2 != null
+                    ? String(gl2.getParameter(debug2.UNMASKED_RENDERER_WEBGL))
+                    : gl2 === null
+                    ? null
+                    : String(gl2.getParameter(gl2.RENDERER)),
+                  vendor2: gl2 !== null && debug2 != null
+                    ? String(gl2.getParameter(debug2.UNMASKED_VENDOR_WEBGL))
+                    : gl2 === null
+                    ? null
+                    : String(gl2.getParameter(gl2.VENDOR))
+                }
+              })
+              assert.isTrue(info.hasWebGL, `WebGL unavailable: ${JSON.stringify(info)}`)
+              assert.isTrue(info.hasWebGL2, `WebGL2 unavailable: ${JSON.stringify(info)}`)
+              assert.match(info.renderer1 ?? "", /llvmpipe/i, JSON.stringify(info))
+              assert.match(info.vendor1 ?? "", /Mesa/i, JSON.stringify(info))
+              assert.match(info.renderer2 ?? "", /llvmpipe/i, JSON.stringify(info))
+              assert.match(info.vendor2 ?? "", /Mesa/i, JSON.stringify(info))
+              const canvasPng = yield* page.screenshot({ area: { element: page.locator("#gl") } })
+              const divPng = yield* page.screenshot({ area: { element: page.locator("#ref") } })
+              assert.deepStrictEqual([...canvasPng.subarray(1, 4)], [0x50, 0x4e, 0x47])
+              assert.isTrue(
+                Buffer.from(canvasPng).equals(Buffer.from(divPng)),
+                "WebGL canvas screenshot should match green div"
+              )
+            }).pipe(Effect.provide(Firefox.layer({ executablePath: executable })))
+          }).pipe(Effect.scoped),
+        timeout
+      )
     }
   )
 })
