@@ -71,11 +71,10 @@ export const refused = (hint: string) => fail(new Browser.ConnectionFailed({ sta
  * Fails a connection whose protocol handshake failed, with `advice` after why. For an endpoint that came from a
  * variable, why is Strider's own words, since the browser's can quote the endpoint.
  *
- * When `launched` is given and the failure is a lost connection (`SessionEnded { why: "connectionLost" }`), this
- * awaits process exit reaping up to the launch deadline: if the browser exited, it fails with `ProcessExited`
- * (including its exit code and stderr collected within the deadline) instead of `ConnectionFailed`; if the process
- * stays alive past the deadline, it fails with `ConnectionFailed`, never `Deadline.Timeout`. Attached connections
- * (`launched === undefined`) and non-`connectionLost` protocol errors stay `ConnectionFailed`.
+ * For a launched browser whose connection is lost, waits up to the launch deadline for confirmation of its exit.
+ * A confirmed exit fails with `ProcessExited`, including the exit code and stderr collected by the deadline.
+ * If no exit is confirmed by then, the failure is `ConnectionFailed`. Attached connections and other handshake
+ * errors fail with `ConnectionFailed` immediately.
  */
 export const handshakeFailed = Effect.fnUntraced(function*(
   error: Protocol.ProtocolError,
@@ -91,13 +90,7 @@ export const handshakeFailed = Effect.fnUntraced(function*(
   if (launched === undefined || error.reason._tag !== "SessionEnded" || error.reason.why !== "connectionLost") {
     return yield* Effect.fail(connectionFailed)
   }
-  // If waiting for exit reaping reaches the launch deadline while the browser is still alive, `bound` must report
-  // ConnectionFailed rather than Deadline.Timeout; `reportExited` replaces this with ProcessExited once exit is seen.
-  yield* decide(Effect.succeed(connectionFailed))
-  const deadline = yield* deadlineOf(undefined)
-  const exited = yield* awaitExit(launched, deadline)
-  if (Option.isSome(exited)) return yield* reportExited(launched, exited.value, why, deadline)
-  return yield* Effect.fail(connectionFailed)
+  return yield* connectionFailedOrExited(launched, connectionFailed, why, yield* deadlineOf(undefined))
 })
 
 /** Fails a launch given what it can't take. */
@@ -763,6 +756,32 @@ const reportExited = Effect.fnUntraced(function*(
   if (remaining > 0) yield* launched.stderrDone.pipe(BrowserClock.timeoutOn(BrowserClock.live, remaining))
   return yield* Effect.flatMap(exited, Effect.fail)
 })
+
+/** Keeps the connection failure at the deadline unless the browser's exit is confirmed first. */
+const connectionFailedOrExited = Effect.fnUntraced(function*(
+  launched: Launched,
+  connectionFailed: LaunchError,
+  description: string,
+  deadline: MonotonicInstant.MonotonicInstant
+): Effect.fn.Return<never, LaunchError> {
+  yield* decide(Effect.succeed(connectionFailed))
+  const exited = yield* awaitExit(launched, deadline)
+  if (Option.isSome(exited)) return yield* reportExited(launched, exited.value, description, deadline)
+  return yield* Effect.fail(connectionFailed)
+})
+
+/** Waits for a confirmed exit after a WebSocket refusal, keeping the original refusal if the deadline passes. */
+export const webSocketRefused = (
+  launched: Launched,
+  hint: string,
+  deadline: MonotonicInstant.MonotonicInstant
+): Effect.Effect<never, LaunchError> =>
+  connectionFailedOrExited(
+    launched,
+    failure(new Browser.ConnectionFailed({ stage: "refused", hint }), "connect"),
+    hint,
+    deadline
+  )
 
 /**
  * Runs a launched browser's protocol handshake `self` while watching `launched.handle.exitCode`. If the browser

@@ -595,17 +595,7 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
   }
   ready = true
   const transport = yield* Transport.webSocket(`${listening.value[1]}/session`).pipe(
-    Effect.catch((error) =>
-      Effect.flatMap(
-        // If Firefox exited between printing its BiDi endpoint and the WebSocket dial, report ProcessExited rather
-        // than ConnectionFailed; a still-running browser keeps the immediate refusal.
-        launched.handle.isRunning.pipe(Effect.orElseSucceed(() => true)),
-        (running) =>
-          running
-            ? Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint: error.message }), "connect")
-            : Launch.notReady(launched, error.message, deadline)
-      )
-    )
+    Effect.catch((error) => Launch.webSocketRefused(launched, error.message, deadline))
   )
   yield* Launch.waiting("Firefox to start its WebDriver BiDi session")
   return { launched, transport }

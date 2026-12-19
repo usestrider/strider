@@ -12,7 +12,7 @@ import type * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import type * as Scope from "effect/Scope"
-import * as Browser from "../Browser.ts"
+import type * as Browser from "../Browser.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import * as Transport from "../protocol/Transport.ts"
 import * as Reason from "../Reason.ts"
@@ -269,17 +269,7 @@ export const launchWithPort = Effect.fnUntraced(function*(
     )
   }
   const transport = yield* Transport.webSocket(endpoint.value).pipe(
-    Effect.catch((error) =>
-      Effect.flatMap(
-        // If the browser exited between reporting its endpoint and the WebSocket dial, report ProcessExited rather
-        // than ConnectionFailed; a still-running browser keeps the immediate refusal.
-        launched.handle.isRunning.pipe(Effect.orElseSucceed(() => true)),
-        (running) =>
-          running
-            ? Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint: error.message }), "connect")
-            : Launch.notReady(launched, error.message, deadline)
-      )
-    )
+    Effect.catch((error) => Launch.webSocketRefused(launched, error.message, deadline))
   )
   yield* Launch.waiting("the browser to answer over its WebSocket")
   return { launched, transport }

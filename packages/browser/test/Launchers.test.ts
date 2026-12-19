@@ -816,13 +816,13 @@ describe("Chromium launcher", () => {
           startupWindow: true,
           executablePath: "/fake/chromium",
           userDataDir: "/fake/profile",
-          timeout: "5 seconds"
+          timeout: "1 second"
         }).pipe(
           Effect.provideService(FileSystem.FileSystem, partialWrites),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.provideService(Socket.WebSocketConstructor, (url) => {
             events.push({ connect: url })
-            // Stop at the connection attempt; no browser or real socket is involved.
+            // Refuse the connection without opening a real socket.
             throw new Error("scripted socket refusal")
           }),
           Effect.scoped,
