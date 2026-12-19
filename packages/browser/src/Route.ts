@@ -454,6 +454,10 @@ export const continueWith: {
  * (`interception.fulfillCharset`). A response with no `Content-Type` is `text/plain` there, so an HTML body shows as
  * text, where Chromium and Firefox read the type from the body.
  *
+ * Stock WebKit exposes the fulfilled response's `Set-Cookie` headers in response events and skips the cookie
+ * store (`interception.fulfillSetCookie`). To set a cookie explicitly, call `page.context.cookies.set` in
+ * the route handler before returning `Route.fulfill`.
+ *
  * **Example** (Stubbing an API response)
  *
  * ```ts import.meta.vitest
@@ -660,6 +664,9 @@ export interface FromHarOptions {
  *
  * Bodies are matched only where the HAR has them: an export writes requests' bodies when it includes
  * `"requestBodies"`. A response recorded with `content: "omit"` is replayed with an empty body.
+ *
+ * Stock WebKit skips the cookie store for replayed `Set-Cookie` headers (`interception.fulfillSetCookie`).
+ * Use `page.context.cookies.set` to seed any cookies the replay needs before starting requests that depend on them.
  *
  * **Example** (Answering a page's API calls from a recording)
  *

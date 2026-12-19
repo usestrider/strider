@@ -116,6 +116,7 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "interception.responseBody": "Reading a paused response's body",
       "interception.responseFulfill": "Fulfilling at the response phase",
       "interception.fulfillCharset": "The charset a fulfilled response's `Content-Type` names",
+      "interception.fulfillSetCookie": "Storing cookies from a fulfilled response's `Set-Cookie` headers",
       "interception.responseHeaders": "Changing a response's status and headers",
       "interception.continueUrl": "Sending a request on to a new URL",
       "interception.abortReason": "Abort reasons other than `\"failed\"`",

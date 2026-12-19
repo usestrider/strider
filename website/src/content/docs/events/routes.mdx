@@ -61,6 +61,10 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
 - A fulfilled response can have any status from 100 to 599, an informational one such as 100 included. The page
   reads its `statusText`, or without one the status's standard phrase (`Unprocessable Content` for 422), or
   `Unknown` for a status with none, such as 430.
+- Stock WebKit exposes a fulfilled response's `Set-Cookie` headers in response events and skips the cookie store
+  (`interception.fulfillSetCookie`). To set a cookie explicitly, call
+  [`page.context.cookies.set`](/docs/pages/contexts#cookies-and-storage) in the route handler before returning
+  `Route.fulfill`.
 - On Chromium, a request already underway without response interception may miss a later response route, even
   before its headers arrive. Existing response pauses select the current routes by precedence.
 - Cross-origin CORS preflights (`OPTIONS`) differ by browser: on Chromium, a request-phase route pauses `OPTIONS`
@@ -349,3 +353,7 @@ const replayCart = Effect.fn("replayCart")(
 
 A request with no entry is aborted, unless `notFound` is `"fallthrough"`, as here, which lets it through to the
 server.
+
+On stock WebKit, replayed `Set-Cookie` headers also skip the cookie store. Use
+[`page.context.cookies.set`](/docs/pages/contexts#cookies-and-storage) to seed any cookies the replay needs
+before starting requests that depend on them.
