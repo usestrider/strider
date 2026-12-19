@@ -471,6 +471,8 @@ export type Request =
     readonly frameOrigin?: { readonly x: number; readonly y: number }
     /** Milliseconds this round may wait for the checks to pass. */
     readonly cap: number
+    /** Read one sample for a round blocked by an ancestor iframe, without waiting, scrolling, or applying. */
+    readonly diagnoseBlockedFrame?: true
     /**
      * Return after the first permitted readiness sample only when that sample recorded a blocker. Otherwise the
      * round waits like any other, retaining rendering requirements.
@@ -590,6 +592,18 @@ export type Request =
     readonly steps: ReadonlyArray<Step>
     readonly identity: string
     readonly orNothing: boolean
+  }
+  /**
+   * Waits in an ancestor document until the iframe named by `steps` and `identity` no longer matches with visibility
+   * `current` (or stops being a single match, changes identity, or throws while resolving), or `cap` milliseconds
+   * pass.
+   */
+  | {
+    readonly op: "frameVisibility"
+    readonly steps: ReadonlyArray<Step>
+    readonly identity: string
+    readonly current: FrameShown
+    readonly cap: number
   }
   /**
    * The accessibility tree of the document, or of the one match's subtree, with inferred
@@ -869,6 +883,10 @@ export const Response = Schema.Union([
    * document's focus instead of it, or `null` when the iframe has it, or nothing does and that passes.
    */
   Schema.TaggedStruct("FrameFocus", { held: Schema.Boolean, active: Schema.NullOr(Schema.String) }),
+  /**
+   * A `frameVisibility`'s answer: whether the iframe's visibility, identity, or match changed before `cap` ran out.
+   */
+  Schema.TaggedStruct("FrameVisibility", { changed: Schema.Boolean }),
   Schema.TaggedStruct("Snapshot", { root: SnapNode, generation: Schema.Number }),
   Schema.TaggedStruct("Explained", {
     /** Whether the steps match something now, so there is nothing to explain. */
@@ -5340,7 +5358,7 @@ export function engine(render: (root: SnapNode) => string) {
       dropSamples(state)
     }
     // Observation is asynchronous only when a clipping check is needed: a synchronous caller sees no extra turn.
-    const observation = element !== undefined && request.checks.inViewport &&
+    const observation = request.diagnoseBlockedFrame !== true && element !== undefined && request.checks.inViewport &&
         visibleFragment(element, request.clip) !== null
       ? clippedByScroller(element, state.end - now(), request.clip, (cancel) => {
         state.cancelObservation = cancel
@@ -5402,7 +5420,7 @@ export function engine(render: (root: SnapNode) => string) {
       else if (checks.notInert && (inert = inertReason(element, shown)) !== null) reason = inert
       else if (checks.inViewport && (visibleFragment(element, request.clip) === null || clipped)) {
         reason = { _tag: "OutsideViewport" }
-        if (!state.scrolled) {
+        if (request.diagnoseBlockedFrame !== true && !state.scrolled) {
           if (position === null) scrollToFragments(element, request.clip)
           else scrollToPoint(element, position, request.clip, request.frameOrigin)
           state.scrolled = true
@@ -5418,7 +5436,8 @@ export function engine(render: (root: SnapNode) => string) {
       }
       // The element is in view, but an explicit position's point may not be: scroll the point itself
       if (
-        reason === null && element !== undefined && position !== null && checks.inViewport &&
+        request.diagnoseBlockedFrame !== true && reason === null && element !== undefined && position !== null &&
+        checks.inViewport &&
         scrollToPoint(element, position, request.clip, request.frameOrigin)
       ) {
         reason = { _tag: "OutsideViewport" }
@@ -5434,7 +5453,7 @@ export function engine(render: (root: SnapNode) => string) {
           const hit = hitTarget(point.x, point.y)
           if (hit === null || !flatContains(pointerRecipient(element), hit)) {
             reason = missed(element, hit)
-            if (reason._tag === "Covered" && checks.inViewport) {
+            if (request.diagnoseBlockedFrame !== true && reason._tag === "Covered" && checks.inViewport) {
               scrollAside(element, position, request.clip, request.frameOrigin, state)
             }
           }
@@ -5459,6 +5478,7 @@ export function engine(render: (root: SnapNode) => string) {
         }
       }
       if (reason === null && element !== undefined) {
+        if (request.diagnoseBlockedFrame === true) return
         if (
           request.apply && action._tag === "Fill" && dom.designMode(document) === "on" &&
           !(controlTarget(element) instanceof HTMLInputElement || controlTarget(element) instanceof HTMLTextAreaElement)
@@ -5598,6 +5618,9 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   const actRounds = async (request: Extract<Request, { op: "act" }>, state: ActionState): Promise<Response> => {
+    if (request.diagnoseBlockedFrame === true) {
+      return (await checkAction(request, state)) ?? actionTimeout(request, state)
+    }
     while (true) {
       const left = state.end - now()
       if (left <= 0) return actionTimeout(request, state)
@@ -7486,6 +7509,69 @@ export function engine(render: (root: SnapNode) => string) {
     }
   }
 
+  /**
+   * Waits in an ancestor document until an iframe's visibility, identity, or match changes from `current`, or `cap`
+   * milliseconds pass. Uses the same mutation, event, animation-frame, and cap-timer loop as `expect`.
+   */
+  const frameVisibility = (
+    request: Extract<Request, { op: "frameVisibility" }>
+  ): Response | Promise<Response> => {
+    const shown = shownOf(request)
+    const changedNow = (): boolean => {
+      clearTreeCaches()
+      try {
+        const found = resolve(request.steps, shown)
+        if (found.length !== 1) return true
+        const iframe = found[0]!
+        return frameIdentity(iframe) !== request.identity || frameShown(iframe) !== request.current
+      } catch {
+        return true
+      }
+    }
+    const initial = changedNow()
+    if (initial || request.cap <= 0) {
+      return { _tag: "FrameVisibility", changed: initial }
+    }
+    return new Promise((resume) => {
+      let done = false
+      let observer: MutationObserver | undefined
+      let frame: number | undefined
+      let timer: number | undefined
+      const end = now() + request.cap
+      const stop = () => {
+        done = true
+        observer?.disconnect()
+        if (frame !== undefined) cancelFrame(frame)
+        if (timer !== undefined) clearTimer(timer)
+        for (const type of EVENTS) unlisten(type, recheck, true)
+      }
+      const finish = (changed: boolean) => {
+        if (done) return
+        stop()
+        resume({ _tag: "FrameVisibility", changed })
+      }
+      const recheck = () => {
+        if (done) return
+        if (changedNow()) finish(true)
+      }
+      const EVENTS = ["input", "change", "focusin", "focusout"]
+      const tick = () => {
+        if (done) return
+        recheck()
+        if (done) return
+        if (now() >= end) finish(false)
+        else frame = onFrame(tick)
+      }
+      setUp(() => {
+        observer = new MutationObserver(recheck)
+        observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
+        for (const type of EVENTS) listen(type, recheck, true)
+        frame = onFrame(tick)
+        timer = setTimer(() => finish(changedNow()), request.cap)
+      }, stop)
+    })
+  }
+
   // Invalid events do not bubble or cross shadow boundaries. Listen on each existing open root,
   // without probing validity or changing page behavior. Each call owns its listeners and deduplication.
   const validationObservers = new Map<string, () => Array<string>>()
@@ -7745,6 +7831,8 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify(await frame(request))
         case "frameFocus":
           return JSON.stringify(frameFocus(request))
+        case "frameVisibility":
+          return JSON.stringify(await frameVisibility(request))
         case "snapshot":
           return JSON.stringify(snapshot(request))
         case "explain":
