@@ -191,8 +191,8 @@ export interface RequestEntry {
   url: string
   readonly frame: FrameEntry | undefined
   /**
-   * The context its sizes and timing are kept in: its frame's, or for a service worker's script download, which
-   * has no frame, the registering page's.
+   * The context its sizes and timing are kept in: its frame's, its worker's page's, or for a service worker's script
+   * download, which has no frame, the registering page's.
    */
   readonly context: ContextEntry | undefined
   readonly navigation: NavigationEntry | undefined

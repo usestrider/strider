@@ -48,6 +48,21 @@ export const resourceTypes: Readonly<Record<string, NetworkRequest.ResourceType>
   EventSource: "eventSource"
 }
 
+/**
+ * What started a request: stock WebKit sends a dedicated worker's `targetId` alongside its starting frame's `frameId`
+ * on `Network.requestWillBeSent`, so a known worker realm takes precedence over the frame while keeping that frame as
+ * `navigable`.
+ */
+export const requestInitiator = (
+  entry: RequestEntry | undefined,
+  fallback: NetworkRequest.Initiator
+): NetworkRequest.Initiator =>
+  entry?.worker?.realm !== undefined
+    ? { _tag: "Worker", realm: entry.worker.realm.id, navigable: Option.fromUndefinedOr(entry.frame?.id) }
+    : entry?.frame !== undefined
+    ? { _tag: "Document", navigable: entry.frame.id, navigation: Option.fromUndefinedOr(entry.navigation?.id) }
+    : fallback
+
 // ── Responses ─────────────────────────────────────────────────────────────────────────────────────────────
 
 /** Whether WebKit reported headers as sent: an empty map is none. */
@@ -233,12 +248,20 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.hops.set(request.hop, request)
       } else {
         const reported = state.frames.get(frameKey(target, params.frameId))
+        const swScript = serviceWorkerScript(params.request.headers)
         // A service worker's script download is reported on the registering page's main frame, but is no request
         // of the page: it is its context's alone, as a service worker's requests are
-        const frame = serviceWorkerScript(params.request.headers) ? undefined : reported
+        const frame = swScript ? undefined : reported
+        // Separate page targets reuse worker ids (e.g. "worker:0.4"), and a worker's own script load arrives before
+        // `Worker.workerCreated` with its future `targetId`, so lookup must be scoped to this target
+        const worker = swScript || params.targetId === undefined
+          ? undefined
+          : [...state.workers.values()].find((worker) =>
+            worker.target === target && worker.workerId === params.targetId
+          )
         const loader = loaderKey(target, params.loaderId)
         let navigation: NavigationEntry | undefined
-        if (params.type === "Document" && frame !== undefined) {
+        if (params.type === "Document" && frame !== undefined && worker === undefined) {
           navigation = state.navigations.get(loader)
           if (
             navigation === undefined && frame.document?.loaderId !== loader &&
@@ -250,9 +273,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         // The browser answers it itself: its navigation goes on, but it is no request, so the events that follow
         // for its id find none
         if (Urls.answeredLocally(params.request.url)) return
-        const worker = params.targetId === undefined
-          ? undefined
-          : [...state.workers.values()].find((worker) => worker.workerId === params.targetId)
         const id = state.ids.request()
         request = {
           id,
@@ -267,7 +287,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           responseHeaders: undefined,
           url: params.request.url,
           frame,
-          context: reported?.page.context,
+          context: reported?.page.context ?? worker?.target.page.context,
           navigation: navigation !== undefined && navigation.documentHop === undefined ? navigation : undefined,
           worker,
           finished: Deferred.makeUnsafe(),
@@ -282,8 +302,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.requests.set(key, request)
         state.hops.set(request.hop, request)
       }
-      // Kept by its frame, so a removed frame drops them; a script download's by its context
-      const owner = request.frame?.id ?? request.context?.id ?? ""
+      // Kept by its worker's realm or its frame, so ending either drops them; a script download's by its context
+      const owner = request.worker?.realm?.id ?? request.frame?.id ?? request.context?.id ?? ""
       if (request.context?.requestSizes !== undefined) {
         Sizes.keep(request.context.requestSizes, request.hop, owner)
       }
@@ -301,6 +321,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
       }
       if (request.navigation !== undefined) request.navigation.documentHop = request.hop
+      const initiator = requestInitiator(request, { _tag: "Unattributed" })
       state.buffer.emit({
         _tag: "RequestSent",
         request: new NetworkRequest.NetworkRequest({
@@ -309,21 +330,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           url: Urls.reportedSent(params.request.url),
           ...HeaderFields.of(HeaderFields.fieldsOfJoined(params.request.headers)),
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
-          initiator: request.frame !== undefined
-            ? {
-              _tag: "Document",
-              navigable: request.frame.id,
-              navigation: Option.fromUndefinedOr(request.navigation?.id)
-            }
-            : request.worker?.realm !== undefined
-            // `Worker.workerCreated` names no frame, and the request named none
-            ? { _tag: "Worker", realm: request.worker.realm.id, navigable: Option.none() }
-            : { _tag: "Unattributed" },
+          initiator,
           cause: request.cause,
           wallTime: request.wallTime,
           at: Adapter.now()
         }),
-        context: request.frame === undefined ? request.context?.id : undefined
+        context: initiator._tag === "Unattributed" ? request.context?.id : undefined
       })
     })
     .on(Network.responseReceived, (params, { state, session }) => {
