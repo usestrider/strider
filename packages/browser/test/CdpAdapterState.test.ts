@@ -6313,36 +6313,59 @@ describe("CdpAdapter handles", () => {
 })
 
 describe("CDP request attribution snapshots", () => {
-  for (const order of ["pause first", "network first", "missing network event", "missing network id"] as const) {
+  for (
+    const order of [
+      "pause first",
+      "network first",
+      "worker session event loss",
+      "last worker detach",
+      "sibling worker can still report",
+      "icon wait after last worker detach",
+      "missing network id"
+    ] as const
+  ) {
     it.effect(`publishes the first dedicated-worker route snapshot with ${order}`, () =>
       Effect.gen(function*() {
-        const { state, target: initialTarget, page, facts } = yield* withPage()
-        const target: State.TargetEntry = { ...initialTarget, page }
-        const worker: State.TargetEntry = {
-          ...target,
-          kind: "worker",
-          attachedBy: target,
-          ownerFrameId: "T1",
-          session: { ...session, key: "worker" as Protocol.SessionKey }
+        const { state, target, page, facts } = yield* withPage()
+        Object.assign(target, { page })
+        state.targets.set(target.session, target)
+        const attachWorker = (id: string) => {
+          const worker: State.TargetEntry = {
+            ...target,
+            kind: "worker",
+            targetId: id,
+            attachedBy: target,
+            ownerFrameId: "T1",
+            session: { ...session, key: id as Protocol.SessionKey }
+          }
+          state.targets.set(worker.session, worker)
+          const realm = worker.realm = Tree.addRealm(state, {
+            uniqueId: id,
+            contextId: 1,
+            target: worker,
+            frame: undefined,
+            world: { _tag: "Main" },
+            origin
+          })
+          return { worker, realm }
         }
-        state.targets.set(worker.session, worker)
-        worker.realm = Tree.addRealm(state, {
-          uniqueId: "worker-realm",
-          contextId: 1,
-          target: worker,
-          frame: undefined,
-          world: { _tag: "Main" },
-          origin
-        })
+        const { realm, worker } = attachWorker("worker")
+        const sibling = order === "sibling worker can still report" ? attachWorker("sibling").worker : undefined
         state.registry.add({ _tag: "Page", page: page.id }, {
           _tag: "Intercept",
           patterns: ["*"],
           phases: ["request"]
         }, state.ids.registration())
         const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-        const request = { ...sent(`${origin}/data`), loaderId: "", frameId: undefined, requestId: "38910.4" }
+        const icon = order === "icon wait after last worker detach"
+        const request = {
+          ...sent(`${origin}/${icon ? "favicon.ico" : "data"}`),
+          loaderId: "",
+          frameId: icon ? "T1" : undefined,
+          requestId: "38910.4"
+        }
         const network = () =>
-          handlers.apply("Network.requestWillBeSent", request, { state, target: worker, received: 0 })
+          handlers.apply("Network.requestWillBeSent", request, { state, target: icon ? target : worker, received: 0 })
         if (order === "network first") network()
         // Chromium pauses on the page with its frameId and reports the same Network id on the worker without a frameId.
         handlers.apply("Fetch.requestPaused", {
@@ -6357,11 +6380,9 @@ describe("CDP request attribution snapshots", () => {
           facts.flatMap((fact) =>
             fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" ? [fact.subject.request] : []
           )
-        if (order === "pause first") {
-          network()
-          yield* state.buffer.flush
-        }
-        if (order === "missing network event") {
+        const detach = (worker: State.TargetEntry) =>
+          Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "detached" }))
+        if (order === "worker session event loss") {
           // An independent worker fetch of the same URL does not identify the paused request.
           handlers.apply("Network.requestWillBeSent", { ...request, requestId: "38910.5" }, {
             state,
@@ -6370,20 +6391,35 @@ describe("CDP request attribution snapshots", () => {
           })
           yield* state.buffer.flush
           assert.lengthOf(snapshots(), 0)
-          yield* TestClock.adjust("50 millis")
+          Targets.lost(state, worker.session)
         }
+        if (order === "last worker detach" || icon) detach(worker)
+        if (sibling !== undefined) {
+          detach(sibling)
+          yield* state.buffer.flush
+          assert.lengthOf(snapshots(), 0, "the remaining worker can report the matching event")
+        }
+        if (icon) {
+          yield* state.buffer.flush
+          assert.lengthOf(snapshots(), 0, "the icon pause still needs its Network event")
+        }
+        if (order === "pause first" || sibling !== undefined || icon) network()
+        yield* state.buffer.flush
         const published = facts.find((fact) => fact._tag === "RequestSent")
-        const matching = order === "pause first" || order === "network first"
+        const matching = order === "pause first" || order === "network first" || sibling !== undefined
         assert.lengthOf(snapshots(), 1)
         assert.deepStrictEqual(
           snapshots()[0]!.initiator,
           matching
-            ? { _tag: "Worker", realm: worker.realm.id, navigable: Option.some(page.id) }
+            ? { _tag: "Worker", realm: realm.id, navigable: Option.some(page.id) }
             : { _tag: "Document", navigable: page.id, navigation: Option.none() }
         )
         if (matching) assert.strictEqual(snapshots()[0]!.hop, published?.request.hop)
-        yield* TestClock.adjust("50 millis")
-        assert.lengthOf(snapshots(), 1, "a later timeout cannot publish a duplicate pause")
+        assert.strictEqual(state.undecidedPauses.size, 0)
+        if (order === "worker session event loss") network()
+        detach(worker)
+        yield* state.buffer.flush
+        assert.lengthOf(snapshots(), 1, "later Network events and detach cannot publish the pause again")
       }).pipe(onTestClock, Effect.scoped))
   }
 
