@@ -12,6 +12,7 @@ import {
   NetworkConnection,
   NetworkRequest,
   NetworkRequestEnd,
+  Operation,
   PageLifecycle,
   PageNavigation,
   UncaughtException
@@ -113,6 +114,15 @@ describe("event wait hints", () => {
         assert.include(localMessage, pattern)
         if (preset === "local") assert.include(hint, pattern)
         else assert.notMatch(hint, /filter-query-marker|filter-fragment-marker/)
+
+        const adopted = yield* Effect.flip(Operation.named("observe request")(wait))
+        assert(Deadline.isTimeout(adopted))
+        assert.strictEqual(adopted.operation, "observe request")
+        assert.include(Redaction.errorMessage(adopted, adopted.message, "local"), pattern)
+        assert.notMatch(
+          Redaction.errorMessage(adopted, adopted.message, "strict"),
+          /filter-query-marker|filter-fragment-marker/
+        )
       })).pipe(Effect.provide(Browser.layerTest(""))))
   }
 

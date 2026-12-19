@@ -24,6 +24,7 @@ import type * as BrowserWorker from "../BrowserWorker.ts"
 import type * as ConsoleMessage from "../ConsoleMessage.ts"
 import * as Deadline from "../Deadline.ts"
 import type * as Declaration from "../Declaration.ts"
+import type * as Diagnostics from "../Diagnostics.ts"
 import type * as Download from "../Download.ts"
 import type * as Keyboard from "../Keyboard.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
@@ -157,9 +158,9 @@ export interface ChangedRequest {
   readonly body: Option.Option<Uint8Array>
   /**
    * Continuing it: only what changed from the request the browser paused, or why it can't be continued with these
-   * changes, so it continues unchanged.
+   * changes, so it continues unchanged. The route that made the change supplies the default preset for the reason.
    */
-  readonly decision: Result.Result<Adapter.Decision, string>
+  readonly decision: Result.Result<Adapter.Decision, (preset?: Diagnostics.Preset) => string>
 }
 
 /** What a route said about a paused request. */

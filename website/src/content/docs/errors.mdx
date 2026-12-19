@@ -218,11 +218,15 @@ Errors are Schemas, so they encode as data; the [`strider` CLI](/docs/agents/cli
 A failure's message ends up in logs, traces, and bug reports, so `Redacted` values, cookies, and typed passwords are
 left out of it, and of spans and logs. A diagnostics preset sets how much of a URL or URL pattern they show: under the
 default `strict` preset, ordinary URLs (`url.full`, logs, and inspection) keep the origin and path, redact query values,
-and drop credentials and fragments, while URL and pattern `InvalidInput` errors, `RouteError.pattern`, and
-`browser.route.pattern` span or trace attributes also withhold unparseable inputs, `javascript:` and unsafe `about:`
-URLs, non-authority URLs, `data:` payloads, non-hierarchical `URLPattern` objects, and `RegExp` route patterns. To see
-URLs and patterns whole while debugging on your own machine, apply `Diagnostics.withPreset("local")` where a debug run
-starts, not inside a step:
+and drop credentials and fragments. URL and pattern validation messages, route warnings, event-wait timeout hints,
+invalid CLI `--site` errors, and toolkit `control` mismatches also withhold unparseable inputs, `javascript:` and unsafe
+`about:` URLs, non-authority URLs, `data:` payloads, and opaque patterns. The same rules apply to `RouteError.pattern`
+and `browser.route.pattern` span or trace attributes.
+
+Route warnings use the preset at registration. Event-wait hints use the preset at subscription, and trace exports
+format the recorded timeout message under the preset at export. Chromium WebUI navigation refusals name the host
+under both presets. To see URLs and patterns whole while debugging on your own machine, apply
+`Diagnostics.withPreset("local")` where a debug run starts.
 
 ```ts title="debug.ts"
 import { NodeRuntime, NodeServices } from "@effect/platform-node"

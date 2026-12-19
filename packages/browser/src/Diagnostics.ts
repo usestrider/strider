@@ -4,10 +4,10 @@
  * Every failure carries its operation's record as `diagnostics`, which says, for an action, whether the input was
  * sent. `CurrentPreset` decides how much of a URL or URL pattern is shown: in an operation's span attributes, wherever
  * Effect's logger, formatter, or inspection shows a `NetworkRequest` or `NetworkResponse`, in the errors of connecting
- * to a browser's endpoint, in URL and URL-pattern `InvalidInput` errors, in `RouteError.pattern`, and in exported
- * traces. Under `"strict"`, the default, `url.full` keeps a URL's origin and path with each query value redacted, and
- * validation errors, `RouteError.pattern`, and `browser.route.pattern` also withhold unparseable or unsafe inputs;
- * under `"local"` they're shown whole.
+ * to a browser's endpoint, in URL and URL-pattern validation errors, in `RouteError.pattern`, in route warnings and
+ * event-wait timeout hints, and in exported traces. Under `"strict"`, the default, `url.full` keeps a URL's origin
+ * and path with each query value redacted. URL and pattern diagnostics such as validation errors and event-wait
+ * hints also withhold unparseable or unsafe inputs. Under `"local"`, those inputs are shown whole.
  *
  * @stability unstable
  * @since 0.1.0
@@ -177,17 +177,18 @@ export class Diagnostics extends Schema.Class<Diagnostics>("@usestrider/browser/
 }) {}
 
 /**
- * Schema for how much of a URL or URL pattern Strider shows in its spans, logs, connect and validation errors,
- * `RouteError.pattern`, and exported traces.
+ * Schema for how much of a URL or URL pattern Strider shows in spans, logs, diagnostic messages, and exported traces.
  *
  * **Details**
  *
  * - `"strict"`: ordinary URLs (`url.full`, logs, inspection) keep their origin and path, with each query value
- *   `REDACTED` and no credentials or fragment. URL and URL-pattern `InvalidInput` errors, `RouteError.pattern`, and
- *   `browser.route.pattern` also redact or withhold unparseable, `javascript:`, unsafe `about:`, and non-authority
- *   URLs, `data:` payloads, opaque route patterns, and raw runtime `URLPattern` error text. For production, exported
- *   traces, and agents.
- * - `"local"`: URLs and patterns are shown whole. For a developer's own machine.
+ *   `REDACTED` and no credentials or fragment. URL and pattern validation diagnostics, route warnings, event-wait
+ *   hints, invalid CLI `--site` errors, and toolkit `control` mismatch errors also redact or withhold unparseable or
+ *   non-authority URLs, `javascript:` and unsafe `about:` URLs, `data:` payloads, and opaque patterns. For production,
+ *   exported traces, and agents.
+ * - `"local"`: URL and pattern redaction is off. For a developer's own machine.
+ *
+ * Chromium WebUI navigation refusals name the host under both presets.
  *
  * Text passed as `Redacted` stays redacted under both, except in an exported trace's DOM snapshots: there,
  * `"local"` shows the values of password inputs and of fields filled with `Redacted` text.
@@ -199,8 +200,7 @@ export class Diagnostics extends Schema.Class<Diagnostics>("@usestrider/browser/
 export const Preset = Schema.Literals(["local", "strict"])
 
 /**
- * How much of a URL or URL pattern Strider shows in its spans, logs, connect and validation errors,
- * `RouteError.pattern`, and exported traces.
+ * How much of a URL or URL pattern Strider shows in spans, logs, diagnostic messages, and exported traces.
  *
  * @stability unstable
  * @category models
@@ -221,8 +221,10 @@ export type Preset = typeof Preset.Type
  * reads it at route registration or when a handler's `requestBody`/`responseBody` read fails: under `"strict"`,
  * credentials, query values, fragments, `data:` payloads, unparseable inputs, `javascript:`, unsafe `about:`,
  * non-authority URLs, non-hierarchical `URLPattern` objects, `RegExp` route patterns, and raw runtime `URLPattern`
- * error text are redacted or withheld. Exported traces read it at `exportTrace` time for step params (including
- * `browser.route.pattern`) and recorded step error messages.
+ * error text are redacted or withheld. Route handler warnings use the preset at registration. Event-wait hints use
+ * the preset at subscription. Invalid CLI `--site` values and toolkit `control` mismatches use the preset in force
+ * when the command runs. Exported traces read it at `exportTrace` time for step params (including
+ * `browser.route.pattern`) and recorded step error messages, including event-wait timeouts.
  *
  * @stability unstable
  * @category references

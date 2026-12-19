@@ -102,14 +102,14 @@ export const requires = (
 
 /**
  * What a filter asks of an event, in words, for a timed-out wait's hint: each part present, in order, such as
- * `whose URL matches "**\/foo.css"`. A pattern is quoted whole.
+ * `whose URL matches "**\/foo.css"`.
  */
 export const described = (parts: ReadonlyArray<string | undefined>): ReadonlyArray<string> =>
   parts.filter((part): part is string => part !== undefined)
 
 /** A URL filter in words. */
-export const describeUrl = (pattern: string | undefined): string | undefined =>
-  pattern === undefined ? undefined : `whose URL matches ${JSON.stringify(pattern)}`
+export const describeUrl = (pattern: string | undefined, preset: Diagnostics.Preset): string | undefined =>
+  pattern === undefined ? undefined : `whose URL matches ${Redaction.describeUrl(pattern, preset, "the pattern")}`
 
 /** One value or several in words, `"GET or POST"`, after what they are. */
 export const describeAmong = <A>(label: string, wanted: A | ReadonlyArray<A> | undefined): string | undefined =>
