@@ -53,8 +53,8 @@ export type Id = typeof Id.Type
  * Every navigation names its `page`, and the `frame` it happened in: the page's own id for the page's document, or
  * a frame's.
  *
- * - `Committed`: a new document. `response` is `None` for `about:blank`, `data:` URLs, and `blob:` URLs, which the browser
- *   answers without a network request.
+ * - `Committed`: a new document. `response` is `None` for `about:` URLs (such as `about:blank` and `about:srcdoc`),
+ *   `data:` URLs, and `blob:` URLs, which the browser answers without a network request.
  * - `SameDocument`: the document stayed, through a fragment, the History API, or an intercepted navigation.
  * - `Restored`: a document came back from the back/forward cache.
  * - `Activated`: a prerendered document became the page's.

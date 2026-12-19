@@ -484,9 +484,10 @@ contexts must not be enabled by a host until expiry cleanup is available.
 
 ## 6. Network
 
-A `data:` or `blob:` URL is no network request: the browser answers it from the URL or from memory. The model reports
-no request, response, or route pause for one, on any backend, though Chromium and stock WebKit report both and Firefox
-reports `data:` ones; a navigation to one commits with no response, as one to `about:blank` does.
+A `data:`, `blob:`, or `about:` URL is no network request: the browser answers it from the URL or from memory. The model
+reports no request, response, or route pause for one, on any backend, though Chromium and stock WebKit report `data:`
+and `blob:`, Firefox reports `data:` ones, and stock WebKit reports `about:srcdoc` and `about:blank` error-page loads; a
+navigation to one commits with no response.
 [No requests for URLs the browser answers](docs/decisions.md#no-requests-for-urls-the-browser-answers) says why.
 Nor does it report the browser's own ask for a site's icon: Firefox's request for the document origin's
 `/favicon.ico` after each load, and Chromium's after some, which each adapter knows by the URL and the mark the

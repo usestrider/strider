@@ -2346,13 +2346,14 @@ On Chromium, pointer input (mouse, wheel and touch) whose points all land in fra
 
 ## No requests for URLs the browser answers
 
-A `data:` or `blob:` URL is no network request: on every backend, Strider reports no request, response, or route pause
-for one, and a navigation to one commits with no response, as one to `about:blank` does. Each adapter drops such a
-request where it receives it, and continues any pause for it. The navigation docs already promised no response for
-these, Playwright's `goto` and `reload` resolve to `null` for them, and the browsers disagree: Chromium and stock WebKit
-report both kinds as requests, and Firefox reports `data:` but not `blob:`. Reporting each browser's own events was
-rejected: the same page would report different requests on each backend, and a `data:` navigation would carry a
-response with no network behind it. `file:` URLs stay requests.
+A `data:`, `blob:`, or `about:` URL is no network request: on every backend, Strider reports no request, response, or
+route pause for one, and a navigation to one commits with no response. Each adapter drops such a request where it
+receives it, and continues any pause for it. The navigation docs already promised no response for these, Playwright's
+`goto` and `reload` resolve to `null` for them, and the browsers disagree: Chromium and stock WebKit report `data:` and
+`blob:` as requests, Firefox reports `data:` but not `blob:`, and stock WebKit reports `about:srcdoc` and `about:blank`
+error-page loads through `Network.requestWillBeSent`. Reporting each browser's own events was rejected: the same page
+would report different requests on each backend, and a `data:` or `about:srcdoc` navigation would carry a response with
+no network behind it. `file:` URLs stay requests.
 
 ## No requests for the browser's own site icon
 
