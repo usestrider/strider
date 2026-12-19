@@ -48,6 +48,7 @@ const fixture = Effect.fnUntraced(function*(
     registry,
     pages: new Map([[first.id, first], [second.id, second]]),
     pageHandles: new Map([[first, handles[0]!], [second, handles[1]!]]),
+    errorPageFor: new Map(),
     pairing: yield* Semaphore.make(1),
     focusPermit: yield* Semaphore.make(1),
     capabilities: yield* SubscriptionRef.make({ entries: [{ name: "emulation.focus", status: "supported" }] }),
@@ -150,6 +151,7 @@ const unpairedCreationFixture = Effect.fnUntraced(function*(
   { another = false, emulated = true }: { readonly another?: boolean; readonly emulated?: boolean } = {}
 ) {
   const sent: Array<string> = []
+  let markedHandle: string | undefined
   const f = yield* fixture((command) =>
     Effect.sync(() => {
       const params = (command.params ?? {}) as { handle?: string; browsingContextHandle?: string; function?: string }
@@ -164,11 +166,11 @@ const unpairedCreationFixture = Effect.fnUntraced(function*(
         case "Automation.getBrowsingContexts":
           return { contexts: [{ handle: "first" }, { handle: "second" }] }
         case "Automation.evaluateJavaScriptFunction":
-          // The document's time origin, which pairs the page, or whether it has focus
+          // Whether the page has focus or its window carries the pairing mark.
           return {
             result: params.function?.includes("hasFocus")
               ? "true"
-              : JSON.stringify(handle)
+              : JSON.stringify(handle === markedHandle)
           }
         case "Automation.closeBrowsingContext":
           f.second.ended = true
@@ -184,7 +186,14 @@ const unpairedCreationFixture = Effect.fnUntraced(function*(
       ready,
       target: {
         ended: false,
-        session: { send: () => Effect.succeed({ result: { value: f.handles[index] } }), ended: Effect.never }
+        session: {
+          send: (command: Protocol.Command<string, { readonly expression: string }, unknown>) =>
+            Effect.sync(() => {
+              markedHandle = command.params.expression.startsWith("delete ") ? undefined : f.handles[index]
+              return { result: { value: true } }
+            }),
+          ended: Effect.never
+        }
       }
     })
   }
@@ -712,7 +721,7 @@ describe("WebKit focus confirmation", () => {
           case "Automation.getBrowsingContexts":
             return Effect.succeed({ contexts: [{ handle: "second" }] })
           case "Automation.evaluateJavaScriptFunction":
-            return Effect.succeed({ result: "1" })
+            return Effect.succeed({ result: "true" })
           case "Automation.switchToBrowsingContext":
             return Deferred.succeed(focusing, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.as({}))
           default:
@@ -721,7 +730,7 @@ describe("WebKit focus confirmation", () => {
       })
       f.second.target = {
         ended: false,
-        session: { send: () => Effect.succeed({ result: { value: 1 } }) }
+        session: { send: () => Effect.succeed({ result: { value: true } }) }
       } as unknown as State.TargetEntry
       f.state.pageHandles.delete(f.second)
       const state = { ...f.state, pairedHandles: new Set() } as State.State
@@ -749,7 +758,7 @@ describe("WebKit focus confirmation", () => {
               Effect.as({ contexts: [{ handle: "second" }] })
             )
           case "Automation.evaluateJavaScriptFunction":
-            return Effect.succeed({ result: "1" })
+            return Effect.succeed({ result: "true" })
           case "Automation.switchToBrowsingContext":
             return Deferred.succeed(focusing, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.as({}))
           default:
@@ -758,7 +767,7 @@ describe("WebKit focus confirmation", () => {
       })
       f.second.target = {
         ended: false,
-        session: { send: () => Effect.succeed({ result: { value: 1 } }) }
+        session: { send: () => Effect.succeed({ result: { value: true } }) }
       } as unknown as State.TargetEntry
       f.state.pageHandles.delete(f.second)
       const state = { ...f.state, pairedHandles: new Set() } as State.State
@@ -785,7 +794,7 @@ describe("WebKit focus confirmation", () => {
       })
       const f = yield* fixture(() => Effect.fail(error))
       const { popup, state, target, setup } = yield* popupFixture(f)
-      const snapshot = yield* Targets.snapshot(state, target, true)
+      const snapshot = yield* Targets.snapshot(state, target, true, false)
       yield* snapshot.apply
       assert.isDefined(setup())
       const pairing = yield* Effect.exit(setup()!)
@@ -1015,7 +1024,7 @@ describe("WebKit focus confirmation", () => {
           case "Automation.getBrowsingContexts":
             return Effect.succeed({ contexts: [{ handle: "second" }] })
           case "Automation.evaluateJavaScriptFunction":
-            return Effect.succeed({ result: "1" })
+            return Effect.succeed({ result: "true" })
           case "Automation.switchToBrowsingContext":
             return Deferred.succeed(focusing, undefined).pipe(Effect.andThen(Effect.never))
           default:
@@ -1024,7 +1033,7 @@ describe("WebKit focus confirmation", () => {
       })
       f.second.target = {
         ended: false,
-        session: { send: () => Effect.succeed({ result: { value: 1 } }) }
+        session: { send: () => Effect.succeed({ result: { value: true } }) }
       } as unknown as State.TargetEntry
       f.state.pageHandles.delete(f.second)
       const state = { ...f.state, pairedHandles: new Set() } as State.State

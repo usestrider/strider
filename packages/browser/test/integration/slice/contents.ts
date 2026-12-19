@@ -11,6 +11,7 @@ import {
   ConsoleMessage,
   CookieJar,
   Deadline,
+  Diagnostics,
   Expect,
   JSHandle,
   Locator,
@@ -23,6 +24,7 @@ import {
   UncaughtException,
   Url
 } from "@usestrider/browser"
+import * as DateTime from "effect/DateTime"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -3095,7 +3097,7 @@ register(function (self, n) {
           }))
         }), timeout)
 
-      it.effect("finds test ids by pattern, and names the pattern when it matches several", () =>
+      it.effect("finds test ids by pattern and formats strict and local errors", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
@@ -3109,11 +3111,16 @@ register(function (self, n) {
             )
             assert.strictEqual(yield* page.getByTestId(/^row-/).count, 2)
             assert.strictEqual(yield* page.getByTestId(/^ROW-1$/i).readText, "a")
-            const error = reasonOf(
-              yield* Effect.exit(page.getByTestId(/^row-/i).readText)
-            ) as unknown as Locator.LocatorError
-            assert.strictEqual(error.reason._tag, "StrictViolation")
-            assert.strictEqual(error.locator, "page.getByTestId(/^row-/i)")
+            const readText = page.getByTestId(/^row-/i).readText
+            const strict = yield* Effect.flip(readText)
+            assert(Locator.isLocatorError(strict), String(strict))
+            assert.strictEqual(strict.reason._tag, "StrictViolation")
+            assert.strictEqual(strict.locator, "page.getByTestId(REDACTED)")
+
+            const local = yield* readText.pipe(Diagnostics.withPreset("local"), Effect.flip)
+            assert(Locator.isLocatorError(local), String(local))
+            assert.strictEqual(local.reason._tag, "StrictViolation")
+            assert.strictEqual(local.locator, "page.getByTestId(/^row-/i)")
           }))
         }), timeout)
 
@@ -5238,11 +5245,46 @@ register(function (self, n) {
             const width = yield* page.evaluateInMainWorld(() =>
               innerWidth
             )
+            const clip = cssRect({ x: 0, y: 200, width: 20, height: 20 })
+            const firstPixel = (bytes: Uint8Array, type: string) =>
+              page.evaluateInMainWorld(
+                async ([base64, mime]: readonly [string, string]) => {
+                  const binary = atob(base64)
+                  const data = new Uint8Array(binary.length)
+                  for (let i = 0; i < binary.length; i++) {
+                    data[i] = binary.charCodeAt(i)
+                  }
+                  const bitmap = await createImageBitmap(new Blob([data], { type: mime }))
+                  try {
+                    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
+                    const ctx = canvas.getContext("2d")!
+                    ctx.drawImage(bitmap, 0, 0)
+                    return Array.from(ctx.getImageData(0, 0, 1, 1).data)
+                  } finally {
+                    bitmap.close()
+                  }
+                },
+                [Buffer.from(bytes).toString("base64"), type] as const
+              )
             const css = yield* Effect.exit(page.screenshot({ scale: "css" }))
             const clear = yield* Effect.exit(
               page.screenshot({
                 omitBackground: true,
-                area: { clip: cssRect({ x: 0, y: 200, width: 20, height: 20 }) }
+                area: { clip }
+              })
+            )
+            const jpeg = yield* page.screenshot({
+              format: "jpeg",
+              quality: 90,
+              omitBackground: true,
+              area: { clip }
+            })
+            const webp = yield* Effect.exit(
+              page.screenshot({
+                format: "webp",
+                quality: 90,
+                omitBackground: true,
+                area: { clip }
               })
             )
             if (yield* supports("screenshot.cssScale")) {
@@ -5253,20 +5295,32 @@ register(function (self, n) {
                 capability: "screenshot.cssScale"
               })
             }
+            assert.deepStrictEqual([...jpeg.subarray(0, 3)], [0xff, 0xd8, 0xff])
+            assert.deepStrictEqual(yield* firstPixel(jpeg, "image/jpeg"), [255, 255, 255, 255])
             if (yield* supports("screenshot.omitBackground")) {
               assert.isTrue(Exit.isSuccess(clear))
               if (Exit.isSuccess(clear)) {
                 assert.strictEqual(firstAlpha(clear.value), 0)
+              }
+              assert.isTrue(Exit.isSuccess(webp))
+              if (Exit.isSuccess(webp)) {
+                assert.strictEqual(new TextDecoder().decode(webp.value.subarray(0, 4)), "RIFF")
+                assert.strictEqual(new TextDecoder().decode(webp.value.subarray(8, 12)), "WEBP")
+                assert.strictEqual((yield* firstPixel(webp.value, "image/webp"))[3], 0)
               }
             } else {
               assert.deepInclude((reasonOf(clear) as unknown as Page.PageError).reason, {
                 _tag: "Unsupported",
                 capability: "screenshot.omitBackground"
               })
+              assert.deepInclude((reasonOf(webp) as unknown as Page.PageError).reason, {
+                _tag: "Unsupported",
+                capability: "screenshot.omitBackground"
+              })
             }
             // The background is back afterwards
             const after = yield* page.screenshot({
-              area: { clip: cssRect({ x: 0, y: 200, width: 20, height: 20 }) }
+              area: { clip }
             })
             assert.strictEqual(firstAlpha(after), 255)
           }))
@@ -6608,6 +6662,28 @@ register(function (self, n) {
               waitUntil: "load"
             })
             const jar = page.context.cookies
+            for (
+              const { expectedHint, omitted, url } of [
+                { url: "about:blank", expectedHint: `"about:blank" isn't one` },
+                { url: "data:,Hello%2C%20World!", expectedHint: `"data:REDACTED" isn't one`, omitted: "Hello" }
+              ]
+            ) {
+              const rejected = yield* Effect.result(jar.set({ name: "bad", value: "1", scope: { url } }))
+              assert.isTrue(Result.isFailure(rejected), `expected ${url} to fail`)
+              if (Result.isFailure(rejected)) {
+                assert.isTrue(CookieJar.isCookieJarError(rejected.failure), String(rejected.failure))
+                if (CookieJar.isCookieJarError(rejected.failure)) {
+                  assert.strictEqual(rejected.failure.reason._tag, "InvalidInput")
+                  if (rejected.failure.reason._tag === "InvalidInput") {
+                    assert.strictEqual(rejected.failure.reason.input, "scope")
+                    assert.strictEqual(rejected.failure.reason.hint, expectedHint)
+                    if (omitted !== undefined) {
+                      assert.notInclude(rejected.failure.message, omitted)
+                    }
+                  }
+                }
+              }
+            }
             if (!(yield* fullySupports("cookies"))) {
               // Where a context's list is the cookies its pages are sent (QUIRKS.md, Q225), one shows once a page is
               const listed = Effect.map(jar.list, (cookies) =>
@@ -6725,11 +6801,15 @@ register(function (self, n) {
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* Browser.newPage()
+            const target = DateTime.makeUnsafe((Math.floor(Date.now() / 1000) + 86_400) * 1000)
             yield* page.goto(
               fixtureUrl(
                 origin,
                 `<script>document.cookie = "plain=1; path=/"; ` +
-                  `document.cookie = "strict=2; path=/; SameSite=Strict"</script><p>hi</p>`
+                  `document.cookie = "strict=2; path=/; SameSite=Strict"; ` +
+                  `document.cookie = "persistent=3; path=/; expires=${
+                    DateTime.toDateUtc(target).toUTCString()
+                  }"</script><p>hi</p>`
               ),
               { waitUntil: "load" }
             )
@@ -6753,7 +6833,11 @@ register(function (self, n) {
               before.map((cookie) =>
                 cookie.name
               ),
-              ["plain", "strict"]
+              ["persistent", "plain", "strict"]
+            )
+            assert.deepStrictEqual(
+              before.map((cookie) => cookie.expires),
+              [Option.some(target), Option.none(), Option.none()]
             )
             yield* jar.clear
             for (const cookie of listed) {
@@ -6761,6 +6845,7 @@ register(function (self, n) {
                 name: cookie.name,
                 value: cookie.value,
                 scope: { domain: cookie.domain, path: cookie.path },
+                expires: Option.getOrUndefined(cookie.expires),
                 httpOnly: cookie.httpOnly,
                 secure: cookie.secure,
                 sameSite: Option.getOrUndefined(cookie.sameSite)

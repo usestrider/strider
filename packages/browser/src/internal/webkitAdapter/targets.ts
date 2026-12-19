@@ -2,9 +2,10 @@
  * Pages, targets and workers on stock WebKit: what arrives and ends, and the gate each runs while paused.
  *
  * - **Pages are page proxies.** The transport presents each page as one, in our envelope (`webkitEnvelope.ts`):
- *   it outlives navigations. Its inspector target is the page in a web process, which a cross-site navigation
- *   replaces: the new target is provisional until `Target.didCommitProvisionalTarget`, and its main frame has a new
- *   frame id, which this maps onto the same navigable.
+ *   it outlives navigations. Its inspector target is the page in a web process, which a cross-site or response-time
+ *   process swap (such as a `Cross-Origin-Opener-Policy` change) replaces: the new target is provisional until
+ *   `Target.didCommitProvisionalTarget`, and its main frame has a new frame id, which this maps onto the same
+ *   navigable.
  * - **The gate.** Targets can start paused once their page asks (`Target.setPauseOnStart`). The adapter stages the
  *   resource tree and target declarations ahead of runtime and console events, then resumes paused targets in a
  *   finalizer. Staging also lets declarations reach unpaused popups before their first navigation where the browser
@@ -34,6 +35,8 @@ import * as WebKitWire from "../webkitWire.ts"
 import { focusEmulated, pageHandleOf, viewportEmulated } from "./automation.ts"
 import { mainRealmOf } from "./console.ts"
 import { configureTarget, type Stage } from "./declare.ts"
+import { cancelFrameDiscovery, flushFrameDiscovery } from "./frameDiscovery.ts"
+import { failProvisionalRequest, settleTransferred } from "./network.ts"
 import {
   closingReason,
   type Event,
@@ -56,6 +59,7 @@ import {
   contextFor,
   endNavigation,
   endPage,
+  failLoad,
   originOf,
   releaseContextRequests,
   removeRealm
@@ -138,15 +142,17 @@ const targetCreated = (state: State, page: PageEntry, params: Target.TargetCreat
     targetId: info.targetId,
     session,
     page,
+    provisional: info.isProvisional === true,
     mainFrameId: undefined,
     intercepts: [],
     lastConsole: undefined,
-    ended: false
+    ended: false,
+    discoveryGeneration: 0
   }
   target.event = eventContext(state, session, page, target, undefined)
   state.targets.set(session, target)
   const first = page.target === undefined && page.provisional === undefined
-  if (info.isProvisional === true) page.provisional = target
+  if (target.provisional) page.provisional = target
   else page.target = target
   state.control.sync(session, gate(state, target, first, info.isPaused === true))
 }
@@ -174,14 +180,46 @@ export const endedEvent = (
     return
   }
   if (target !== undefined) {
+    flushFrameDiscovery(state, target)
     target.ended = true
-    for (const request of state.requests.values()) {
-      if (request.session === session) Deferred.doneUnsafe(request.finished, Effect.fail("Target ended"))
+    const page = target.page
+    const evidence = `webkit: the target's session ended (${reason.why})`
+    if (target.transferred !== undefined) settleTransferred(state, target, evidence)
+    for (const [key, request] of Array.from(state.requests)) {
+      if (request.session !== session) continue
+      if (
+        target.provisional && !page.ended && request.frame !== undefined && !Deferred.isDoneUnsafe(request.finished)
+      ) {
+        failProvisionalRequest(state, key, request)
+      } else {
+        Deferred.doneUnsafe(request.finished, Effect.fail("Target ended"))
+      }
+    }
+    if (target.provisional && !page.ended) {
+      for (const navigation of Array.from(page.main.navigations.values())) {
+        if (navigation.ended || !navigation.loaderId.startsWith(keys)) continue
+        const replacement = Kit.replacement(
+          navigation.frame.expected.list.map((expected) => expected.id),
+          navigation.id
+        )
+        if (replacement !== undefined) {
+          endNavigation(state, navigation, { _tag: "Superseded", by: replacement }, evidence)
+        } else {
+          failLoad(state, navigation, "Target ended", evidence)
+        }
+      }
     }
     releaseContextRequests(state, (request) => request.session === session)
     state.targets.delete(session)
     state.pausedRequests.delete(target)
-    const page = target.page
+    if (!page.ended && state.obligations !== undefined) {
+      for (const [id, obligation] of Array.from(state.obligations)) {
+        if (obligation._tag === "PausedRequest" && obligation.target === target) {
+          state.obligations.delete(id)
+          state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
+        }
+      }
+    }
     // A closing page's target takes its realms with the page, for the page's reason; one that ends as the page
     // swaps processes destroys them
     const closing = page.closing ??
@@ -195,11 +233,14 @@ export const endedEvent = (
         )
       }
     }
-    if (page.provisional === target) {
-      page.provisional = undefined
-      if (target.mainFrameId !== undefined && state.frames.get(target.mainFrameId) === page.main) {
-        state.frames.delete(target.mainFrameId)
-      }
+    if (page.provisional === target) page.provisional = undefined
+    if (
+      target.provisional &&
+      target.mainFrameId !== undefined &&
+      target.mainFrameId !== page.main.frameId &&
+      state.frames.get(target.mainFrameId) === page.main
+    ) {
+      state.frames.delete(target.mainFrameId)
     }
     // The page keeps its ended target, which says why it ended when the page proxy reports it
     return
@@ -223,7 +264,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Target.didCommitProvisionalTarget, (params, { state, page }) => {
       const target = page?.provisional
       if (page === undefined || target === undefined || target.targetId !== params.newTargetId) return
+      if (page.target !== undefined) flushFrameDiscovery(state, page.target)
       page.provisional = undefined
+      target.provisional = false
       page.target = target
       // The main frame is the same navigable under the new process's frame id
       const old = page.main.frameId
@@ -293,9 +336,10 @@ const installTree = (state: State, target: TargetEntry, tree: Page.FrameResource
   const page = target.page
   const mainFrame = frameKey(target, tree.frame.id)
   target.mainFrameId = mainFrame
-  if (page.provisional === target) {
-    // The navigation it loads commits in the page's main frame, under this frame id
-    state.frames.set(mainFrame, page.main)
+  if (target.provisional) {
+    // The navigation it loads commits in the page's main frame, under this frame id; a superseded provisional
+    // target never overwrites the committed main frame id or commits its empty about:blank document
+    if (!target.ended) state.frames.set(mainFrame, page.main)
     return
   }
   page.main.frameId = mainFrame
@@ -340,7 +384,7 @@ const installTree = (state: State, target: TargetEntry, tree: Page.FrameResource
   visit(tree, page.main)
 }
 
-/** Enables the target's domains and takes its resource tree, the snapshot its session is synced with. */
+/** Takes the target snapshot and enables its domains without waiting between command writes. */
 export const snapshot = Effect.fnUntraced(function*(
   state: State,
   target: TargetEntry,
@@ -367,14 +411,18 @@ export const snapshot = Effect.fnUntraced(function*(
   const pageEnabled = yield* start(Page.enable())
   const tree = yield* start(Page.getResourceTree())
   const networkEnabled = yield* start(Network.enable())
+  // Install the host bridge as the bootstrap script is staged, before held events can fold.
   const writeFailure = configure
     ? yield* configureTarget(state, target, stage).pipe(Effect.flip, Effect.option)
     : Option.none()
-  // Runtime replays contexts after the tree and before Console replays messages from those contexts.
+  // The tree is the replay boundary. Runtime replays contexts after the tree, then Console replays
+  // messages that can use those contexts.
   const runtimeEnabled = yield* start(Runtime.enable())
   const consoleEnabled = yield* start(Console.enable())
   const workerEnabled = yield* start(Worker.enable())
-  // The bootstrap script does not run in already loaded documents. Keep their constructors and read their readiness.
+  // An adopted page's document loaded before we came, and no event will say how far: it's asked (QUIRKS.md,
+  // Q201). The bootstrap script doesn't run in a page's first document, so on a launched browser the same read
+  // keeps its constructors for the engine before the page is ready for its caller.
   const probe = first
     ? yield* start(Runtime.evaluate({
       expression: `${
@@ -489,6 +537,7 @@ const pageProxyGate = Effect.fnUntraced(function*(page: PageEntry) {
 
 /** A target whose events were lost: its model is rebuilt from a fresh resource tree, as at initialization. */
 export const lostEvent = ({ state, session, target }: Event) => {
+  if (target !== undefined) cancelFrameDiscovery(target)
   state.control.sync(
     session,
     target !== undefined

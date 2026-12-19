@@ -73,7 +73,10 @@ export const proxy = (
         : https.createServer({ key: options.tls.key, cert: options.tls.cert }, listener)
       server.on("connection", track)
       const handshakes = { count: 0 }
-      server.on("secureConnection", () => handshakes.count++)
+      server.on("secureConnection", (socket: net.Socket) => {
+        handshakes.count++
+        track(socket)
+      })
       server.on("tlsClientError", () => handshakes.count++)
       server.on("connect", (request, socket, head) => {
         if (!authorized(request)) {

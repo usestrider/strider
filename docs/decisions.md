@@ -239,21 +239,25 @@ command's timeout, which leaves a command outside an operation unbounded.
 
 ## The browser model (L1)
 
-**A plain click's commands go out as one step, and only their replies overlap.** The move's reply waits a rendering
-frame the click has no use for. So `sendOrdered` writes the move, press, and release to the transport in order, in a
-step interruption doesn't split, then waits for all three replies together. A deadline or interruption stops only
-the waiting, so it can't leave the button pressed, and no cleanup has to run: a failed click needs no release, and the
-failure is reported on time. A transport send that never finishes holds the click until it does, which the built-in
-transports don't do. CDP uses this only for one unheld move/press/release click at the same point, on a page without
-child frames and before the page has enabled HTML drag interception; late drag announcements still need sequential
-cancellation. Frame routing stays sequential after an acknowledged cross-site click failed to reach its target in a
-full integration run, and checking the whole page also covers coordinate clicks, whose target frame is
-unknown before dispatch. Playwright's `mouse.click` also sends these commands without waiting for each reply.
-Rejected: starting the sends concurrently, which can reorder them when a transport send suspends; awaiting every
-reply before the next send, which adds the measured wait; letting interruption stop the sends and releasing the button
-afterwards, which sends a stray `mouseup` in the usual case where all three were already written, overruns the deadline,
-and on Firefox, whose release repeats the click's move, can leave an off-viewport click's page blocked for good; and
-applying this to drags or modifier transitions without establishing their semantics.
+**A plain click sequence overlaps its move and first press, then completes each release and subsequent click in order.**
+A standalone `mouseMoved` reply waits a rendering frame the click has no use for. So on CDP, for a plain click
+sequence (`move` followed by one or more same-point, same-button, same-modifier press/release pairs with `clickCount`
+`1..k`, no held buttons, no stepped moves, and no modifier transitions) on a page without child frames, active drags, or
+HTML drag interception enabled, `sendOrdered` writes the move and first press in order in one step and awaits their
+replies together. Each release waits for its press first, because a modal `mousedown` dialog can suspend the press while
+Chromium acknowledges and discards an already-queued release; each subsequent press/release pair runs sequentially after
+the prior release completes. Cleanup stays installed across the sequence: interruption before the first batch writes
+or between a completed release and an unwritten next press settles cleanly without an extra release; an interrupted or
+failed open press whose release hasn't been written forks a detached release; and once a release is written,
+cancellation abandons only its reply without sending a duplicate `mouseup`. In both unsettled cases, the handover
+carries that pair's owed release so later recovery retries its `clickCount`. Only the final pair's written release treats `SessionEnded` as terminal
+completion; an earlier pair's `SessionEnded` fails as `Gone`. Frame routing stays sequential after an acknowledged
+cross-site click failed to reach its target in a full integration run, and checking the whole page also covers
+coordinate clicks, whose target frame is unknown before dispatch.
+Rejected: awaiting `mouseMoved` before the first press, which adds a full rendering-frame wait to clicks and double
+clicks; overlapping the release with the press, which lets a `mousedown` dialog discard the release; starting sends
+concurrently without ordering; and applying this to drags, stepped moves, or modifier transitions without establishing
+their semantics.
 
 **The fold is the model's one writer, and a caller's setting is a command in its stream.** Every write goes through
 the fold: entity state, and the caller's settings (handlers, routes, a context's options, a page's owner, grants, a
@@ -438,18 +442,23 @@ rendering disabled, timeouts retain readiness reasons rather than a no-frame hin
 on, which delays ready fills; a uniform default off, which risks pointer routing; and a suite-wide switch, which
 hides the choice from the action that needs it.
 
-**An unqueued click, check, or uncheck may reuse stability within the same rendering frame.** Its preliminary check returns a
-single-use token. Under the input permit, the engine resolves the locator again and checks every condition; only
-the stability wait can be reused, and only for the same element, rectangle, and requested frame count. The next
-rendering update or another action attempt invalidates the token. The engine retains at most one such record.
+**Any unqueued action that requires stability may reuse it within the same rendering frame.** Its preliminary check
+returns a single-use token whenever `checks.stable > 0`. Under the input permit, the engine resolves the locator again
+and checks every condition; only the stability wait can be reused, and only for the same element, rectangle, and
+requested frame count. The next rendering update or another action attempt invalidates the token, and an attempt that
+paused to draw an `overlay.actions` annotation withholds the token. The engine retains at most one such record.
 
-- **Why.** Repeating the observation window for a target just observed to be stable adds two frames to an ordinary
-  click or an acting check/uncheck. Immediate revalidation retains that observation while checking the conditions
-  that could have changed. Check and uncheck still read the initial state and confirm the result after input.
-  A queued action always takes new samples; an expired token, moved target, or replacement also takes new samples.
-- **Rejected:** dropping the second check, sharing evidence across rendering updates, or treating matching
-  rectangles on different elements as the same observation. Each can dispatch input using stale readiness.
-  Moving the entire wait under the input permit would also block other actions while a target isn't ready.
+- **Why.** Repeating the observation window for a target just observed to be stable adds two frames to every
+  stability-checked action (`click`, `dblclick`, `tap`, `hover`, `dragTo`, `check`, `uncheck`, `scrollIntoView`, and
+  actions with explicit `checks.stable`). Immediate revalidation retains that observation while checking the conditions
+  that could have changed. Check and uncheck still read the initial state and confirm the result after input. A queued
+  action or an annotated attempt always takes new samples; an expired token, moved target, or replacement also takes new
+  samples.
+- **Rejected:** limiting reuse to `click`, `check`, and `uncheck`, which left `dblclick`, `hover`, `tap`, `dragTo`, and
+  `scrollIntoView` paying a duplicate two-frame wait; dropping the second check; sharing evidence across rendering
+  updates; or treating matching rectangles on different elements as the same observation. Each of the latter can
+  dispatch input using stale readiness. Moving the entire wait under the input permit would also block other actions
+  while a target isn't ready.
 
 **A value means the same on every backend.** Where backends measure differently, Strider measures once itself. HAR
 timings are an example. Chromium, Firefox, and WebKit each time a response on their own base, so `wait` and `receive`
@@ -1570,6 +1579,22 @@ rejected: a headless launch's pointer, or a proxy setting, would change what a l
 does there, and a value of the caller's that the launch overrode would be lost. Restoring both files byte for byte, as
 Puppeteer does, was rejected too: it would also undo the preferences the session changed.
 
+## Profile preparation has its own launch failure reason
+
+Strider reports `ProfileUnavailable` when it can't create or resolve a profile directory or read, restore, or write
+a profile file before starting the browser. A valid path can still fail because the filesystem denies access, and
+creating a profile in the system temporary directory can fail without a path supplied by the caller. `InvalidInput`
+is reserved for invalid options. `ConnectionFailed` would describe a connection failure before any browser process
+exists to accept a connection. The dedicated reason carries the path, a hint about the failed operation, and the
+filesystem error when available.
+
+## Chromium reports the process exit when it starts with a read-only profile
+
+Chromium can start with an existing read-only `userDataDir` because preparing the directory can succeed without
+writing to it. If Chromium then exits before it is ready, Strider reports `ProcessExited` and includes available
+stderr. An upfront writability probe was rejected because it would substitute a filesystem check for Chromium's
+own startup result and lose Chromium's diagnostic output.
+
 ## A launch's environment replaces the launching process's
 
 `env` is the browser process's whole environment, as in Playwright and Puppeteer, not variables merged over the
@@ -2051,11 +2076,12 @@ them have passed on it.
 
 No browser protocol Strider speaks sets a TLS client certificate for one context, so a context with
 `clientCertificates` routes its TLS traffic through a loopback proxy of its own, which ends each tunnel with a
-self-signed certificate only that context accepts, and opens its own connection to the site, presenting the
-matching certificate and checking the site's. Following [Pay for what you use](#pay-for-what-you-use), the proxy
-exists only for that context and closes with it. Rejected: launch-wide certificate stores or browser policies,
-which reach every context; and refusing plain HTTP on Firefox, whose user contexts take no PAC proxy, which would
-break `http://` pages there.
+self-signed certificate only that context accepts (per page and its dedicated workers on Chromium, where CDP has no
+per-worker or per-context certificate override; per user context on Firefox), and opens its own connection to the
+site, presenting the matching certificate and checking the site's. Following [Pay for what you use](#pay-for-what-you-use),
+the proxy exists only for that context and closes with it. Rejected: launch-wide certificate stores, browser policies,
+or browser-root `Security.setIgnoreCertificateErrors` on Chromium, which reach sibling contexts; and refusing plain
+HTTP on Firefox, whose user contexts take no PAC proxy, which would break `http://` pages there.
 
 ## Cooperative readiness checks
 
@@ -2348,13 +2374,14 @@ On Chromium, pointer input (mouse, wheel and touch) whose points all land in fra
 
 ## No requests for URLs the browser answers
 
-A `data:` or `blob:` URL is no network request: on every backend, Strider reports no request, response, or route pause
-for one, and a navigation to one commits with no response, as one to `about:blank` does. Each adapter drops such a
-request where it receives it, and continues any pause for it. The navigation docs already promised no response for
-these, Playwright's `goto` and `reload` resolve to `null` for them, and the browsers disagree: Chromium and stock WebKit
-report both kinds as requests, and Firefox reports `data:` but not `blob:`. Reporting each browser's own events was
-rejected: the same page would report different requests on each backend, and a `data:` navigation would carry a
-response with no network behind it. `file:` URLs stay requests.
+A `data:`, `blob:`, or `about:` URL is no network request: on every backend, Strider reports no request, response, or
+route pause for one, and a navigation to one commits with no response. Each adapter drops such a request where it
+receives it, and continues any pause for it. The navigation docs already promised no response for these, Playwright's
+`goto` and `reload` resolve to `null` for them, and the browsers disagree: Chromium and stock WebKit report `data:` and
+`blob:` as requests, Firefox reports `data:` but not `blob:`, and stock WebKit reports `about:srcdoc` and `about:blank`
+error-page loads through `Network.requestWillBeSent`. Reporting each browser's own events was rejected: the same page
+would report different requests on each backend, and a `data:` or `about:srcdoc` navigation would carry a response with
+no network behind it. `file:` URLs stay requests.
 
 ## No requests for the browser's own site icon
 
@@ -2943,3 +2970,53 @@ type, as Firefox doesn't support `week` and `month`, treats the input as `text`,
 HTML-AAM's "no role" for these, which leaves controls a user sees with nothing `getByRole` finds; and each
 browser's own accessibility roles, which differ between Chromium, Firefox, and WebKit and would make the same
 query match differently on each.
+
+## Guarded pointer actions arm lightweight stray guards in other live documents
+
+When `receivesPointer` is enabled on a page with more than one live document, a guarded pointer action arms its
+target guard in the element's document and also concurrently arms a lightweight reject-only capture guard in every
+other live, non-navigating document on the page right before dispatching input, using the utility world where
+supported (and the main world on stock WebKit) without installing the full query engine into unrelated frames. Both
+the source frame and a `dragTo`'s destination frame are treated as required frames while arming, so a cross-document
+navigation starting in either aborts arming and retries before any input is sent. A stray guard trips only on trusted
+gesture-start events (`pointerdown`, `mousedown`, `touchstart`), so cross-frame `dragTo` releases
+(`pointerup`/`mouseup`) in a destination document are not blocked; once tripped, it cancels that event and the
+remaining guarded events and reports a safe element description (`localName`, `#id`, and up to two classes, suffixed
+`(in another document)`). The target guard's `Guarded` reply also reports whether it observed a first trusted event
+(`decided`), and on Chromium a resolved `GuardDecided` binding verdict takes precedence over an inconclusive target
+removal reply, so a gesture whose first event the target already accepted (such as the first click of `dblclick` or a
+`tap` whose handler removes its iframe) is never retried even if a later event lands in another document. On
+single-document pages no stray guard calls are made; navigating sibling frames are skipped, and per-document failures
+on unrelated frames (gone, sandboxed without scripts, crashed) are tolerated. Each stray guard is keyed by a
+per-connection, per-page scope (`${runtime.guardScope}:${page.id}`) and a strictly monotonic sequence number
+allocated under `page.input`; disarming advances that scope's watermark (`maxDisarmed`, O(1) memory with no eviction)
+and removes any active guard at or below it, so any out-of-order or delayed arm is a no-op without colliding across
+independent connections. Non-navigating stray disarms settle before releasing `page.input`, and any stray removal
+still in flight on exit, failure, or interruption holds `page.input` closed via `page.inputGuard` (`failOnError:
+false`) until it settles or its document ends (except while only a child-frame navigation holds that child's removal,
+re-acquiring the hold if the child document survives), while letting the interrupted caller return promptly.
+
+Chromium's `Input.dispatchMouseEvent` (for same-process frames) and stock WebKit's Automation input hit-test page
+coordinates at dispatch time, and all three browsers (including Firefox) hit-test a child iframe that shifts over a
+main-document target; guarding only the target document let a page that moved or covered an iframe after `translate`
+deliver the click to an unrelated document's handlers while the target guard saw nothing. Rejected: installing the
+full query engine into every frame on the page, which adds unnecessary script injection and state to frames the
+locator never touches; blocking `pointerup`/`mouseup` in stray documents, which would break cross-frame `dragTo`
+releases; retrying on any stray block without checking `target.decided` or letting an inconclusive removal override
+Chromium's resolved `GuardDecided` verdict, which could replay an already-accepted `dblclick` or `tap`; using a
+fixed-size eviction set for out-of-order disarms, which could let a delayed arm leak listeners after eviction;
+releasing `page.input` while live stray removals are still in flight after interruption, which could suppress a
+subsequent mouse click; and letting a broken or navigating sibling frame fail a healthy frame's click.
+
+## Screenshot dimension limits stay with the browser
+
+`Page.screenshot` enforces no client-side width or height cap and leaves dimension limits to each browser. Chromium
+(`Page.captureScreenshot`) and stock WebKitGTK (`Page.snapshotRect`) capture PNG images well past 32,767 and 65,535
+pixels cleanly — modern WebKitGTK renders with Skia rather than Cairo, so Cairo's 32,767-pixel surface ceiling does not
+apply, and Chromium has no 32,767-pixel cap either — matching `API.md` and the 70,000-row PNG capture test in
+`packages/browser/test/integration/slice/contents.ts`. (On stock WebKit, JPEG and WebP are re-encoded in-page from that
+PNG via `OffscreenCanvas`, whose encoder limits are separate from `Page.snapshotRect`'s own PNG capture.) Firefox
+refuses images wider or taller than 65,535 pixels on `browsingContext.captureScreenshot`. Strider reports that refusal as
+`InvalidInput` naming `area` and includes Firefox's message. Rejected: adding Playwright's 32,767-pixel client-side
+guard for non-macOS WebKit (a carryover from Cairo-based builds that Playwright skips on macOS), which would reject
+captures stock WebKitGTK renders cleanly and split WebKit from Chromium without cause.

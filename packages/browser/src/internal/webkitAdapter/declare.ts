@@ -15,6 +15,7 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Engine from "../engine.ts"
+import { refuseWebKitMedia, webKitPreferences } from "../mediaEmulation.ts"
 import * as WebKitAutomation from "../webkitAutomation.ts"
 import {
   activateWindow,
@@ -32,23 +33,6 @@ import * as FileChooser from "./fileChooser.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { type ContextEntry, type PageEntry, placement, type State, type TargetEntry } from "./state.ts"
 import * as Viewport from "./viewport.ts"
-
-// ── Mapping ───────────────────────────────────────────────────────────────────────────────────────────────
-
-// Media features WebKit emulates, as user preferences, and the values each takes.
-const preferences: Readonly<
-  Record<string, { readonly name: Page.UserPreferenceName; readonly values: Readonly<Record<string, string>> }>
-> = {
-  "prefers-color-scheme": {
-    name: "PrefersColorScheme",
-    values: { light: "Light", dark: "Dark", "no-preference": "NoPreference" }
-  },
-  "prefers-reduced-motion": {
-    name: "PrefersReducedMotion",
-    values: { reduce: "Reduce", "no-preference": "NoPreference" }
-  },
-  "prefers-contrast": { name: "PrefersContrast", values: { more: "More", "no-preference": "NoPreference" } }
-}
 
 // ── Applying ──────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -106,23 +90,14 @@ const applyTargetOverride = (
     case "Media": {
       const media = override?._tag === "Media" ? override : undefined
       return Effect.gen(function*() {
-        const unknown = Object.keys(media?.features ?? {}).find((name) => preferences[name] === undefined)
-        if (unknown !== undefined) {
-          return yield* Effect.fail(Kit.unsupported(`override.Media.${unknown}`, "WebKit doesn't emulate this feature"))
-        }
         yield* Page.setEmulatedMedia({ media: media === undefined ? "" : Option.getOrElse(media.media, () => "") })
           .pipe(on)
-        for (const [feature, preference] of Object.entries(preferences)) {
+        for (const [feature, preference] of Object.entries(webKitPreferences)) {
           const value = media?.features[feature]
           const mapped = value === undefined ? undefined : preference.values[value]
-          if (value !== undefined && mapped === undefined) {
-            return yield* Effect.fail(
-              Kit.unsupported(`override.Media.${feature}`, `WebKit doesn't emulate ${feature}: ${value}`)
-            )
-          }
           yield* Page.overrideUserPreference({
             name: preference.name,
-            ...(mapped === undefined ? {} : { value: mapped as Page.UserPreferenceValue })
+            ...(mapped === undefined ? {} : { value: mapped })
           }).pipe(on)
         }
       })
@@ -339,6 +314,10 @@ export const declare = Effect.fnUntraced(
         : (yield* SubscriptionRef.get(state.capabilities)).entries.find((each) => each.name === capability)
       if (capability !== undefined && entry?.status === "unsupported") {
         return yield* Effect.fail(Kit.unsupported(capability, entry.limitations.join("; ")))
+      }
+      if (override._tag === "Media") {
+        const refused = refuseWebKitMedia(override)
+        if (refused !== undefined) return yield* Effect.fail(Kit.unsupported(refused.capability, refused.hint))
       }
       // A context's scale is its process's, fixed at launch: a viewport that would be in force at another is refused
       if (override._tag === "Viewport") {

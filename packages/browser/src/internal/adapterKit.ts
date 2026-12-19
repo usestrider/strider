@@ -95,6 +95,28 @@ export interface Ending {
 /** Why targets end when the connection does: the browser's reason once it is closing, else `ConnectionLost`. */
 export const closed = (ending: Ending): Target.CloseReason => ending.browserEnd ?? new Target.ConnectionLost({})
 
+/**
+ * The page-end reason carried by a wire `SessionEnded` failure when the connection, model, or renderer ended before
+ * the page's end event was folded. Page-scoped detach/target removal returns `undefined` so the caller can fall back
+ * to its own closing reason or `Vanished`.
+ */
+export const sessionEndReason = (
+  ending: Ending,
+  error: Protocol.ProtocolError | undefined
+): Target.CloseReason | undefined => {
+  if (error === undefined || error.reason._tag !== "SessionEnded") return undefined
+  switch (error.reason.why) {
+    case "connectionLost":
+      return closed(ending)
+    case "modelUnavailable":
+      return new Target.ModelUnavailable({})
+    case "crashed":
+      return new Target.PageCrashed({})
+    default:
+      return undefined
+  }
+}
+
 /** Marks the browser closing, for `reason`: what ends from then on, as it shuts down, ends with it. */
 export const closing = (ending: Ending) => (reason: Target.CloseReason): Effect.Effect<void> =>
   Effect.sync(() => {

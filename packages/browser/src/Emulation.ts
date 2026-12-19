@@ -196,7 +196,30 @@ export interface Viewport {
 }
 
 /**
- * Emulated CSS media features.
+ * Emulated CSS media type and features.
+ *
+ * **Details**
+ *
+ * Check the capability for the field you use: `emulation.media.type`, `emulation.media.colorScheme`,
+ * `emulation.media.reducedMotion`, `emulation.media.forcedColors`, or `emulation.media.contrast`.
+ * Launched stock WebKit reports `emulation.media` as `partial`. It supports media type, color scheme,
+ * reduced motion, and contrast values `"more"` and `"noPreference"`. It refuses forced colors and the
+ * other contrast values with `Unsupported` before any overrides in the call are applied.
+ *
+ * **Example** (Emulating dark mode when supported)
+ *
+ * ```ts import.meta.vitest
+ * import { Browser, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const emulateDarkMode = Effect.fn("emulateDarkMode")(function*(page: Page.Page) {
+ *   const browser = yield* Browser.Browser
+ *   const capabilities = yield* browser.capabilities
+ *   if (capabilities.has("emulation.media.colorScheme")) {
+ *     yield* page.emulate({ media: { colorScheme: "dark" } })
+ *   }
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
@@ -239,6 +262,11 @@ export interface NetworkConditions {
 
 /**
  * An emulated position, in degrees and metres.
+ *
+ * **Details**
+ *
+ * Latitude is a finite number in `[-90, 90]` and longitude is a finite number
+ * in `[-180, 180]`. If supplied, accuracy is a finite number at least 0.
  *
  * **Example** (Finding stores near Berlin)
  *
@@ -339,7 +367,7 @@ export interface ClientHints {
  * - Firefox can't emulate `media`, `touch`, `clientHints`, a mobile `viewport`, network throttling, a CPU slowdown, or an
  *   unavailable position. It turns scripts off (`javaScript`) only when launched with
  *   `Firefox.LaunchOptions.allowSystemAccess`, through its own per-tab switch.
- * - WebKit can emulate only `extraHTTPHeaders`, `media`, `javaScript: "enabled"`, and a `viewport`, which sizes the
+ * - WebKit can emulate only `extraHTTPHeaders`, some {@link Media} fields, `javaScript: "enabled"`, and a `viewport`, which sizes the
  *   window, not mobile, and at the device scale its context was created with (`deviceScaleFactor`). It refuses `javaScript: "disabled"`
  *   (`emulation.javaScript.disabled`): with scripts off, it gives the page no script context, so nothing can read or
  *   act on it. Attached, it can emulate nothing.
@@ -399,6 +427,13 @@ export interface Emulation {
   /**
    * A position, or `"unavailable"` to make position requests fail. A page still needs the `geolocation`
    * permission to ask (`UserContext.grant`).
+   *
+   * **Details**
+   *
+   * A position is an object with finite latitude in `[-90, 90]`, finite longitude in
+   * `[-180, 180]`, and optional finite accuracy at least 0, which defaults to 0 metres.
+   * Invalid values fail with `InvalidInput` naming `geolocation`, `geolocation.latitude`,
+   * `geolocation.longitude`, or `geolocation.accuracy` before any emulation field is applied.
    */
   readonly geolocation?: Geolocation | "unavailable" | undefined
   readonly media?: Media | undefined

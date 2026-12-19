@@ -44,6 +44,7 @@ with the same viewport and DPR.
 | `routed-scripts`         | With a page route no request matches, load a local document with 100 uncached scripts through `load`            |
 | `routed-workers`         | With a page route no request matches, load a document that starts 20 dedicated workers until each has answered  |
 | `evaluate`               | 20 sequential main-world evaluations returning small objects; time per batch                                    |
+| `evaluate-warm`          | 20 sequential main-world evaluations returning small objects after one untimed no-op warmup; time per batch     |
 | `locator-read`           | 20 sequential role locator text reads; time per batch                                                           |
 | `locator-values`         | 20 sequential input value reads across distinct elements; time per batch                                        |
 | `read-snapshot-100`      | One synchronous main-world query returning 100 inputs × four properties                                         |
@@ -62,7 +63,10 @@ initial navigation and cleanup are outside timing. Results are checked after the
 each evaluation/read in a batch, image load counts, and screenshot format and dimensions. Warmups are checked
 too. Cases stop on the first failure; the report marks an incomplete run as an error.
 
-The query/read controls retain `evaluate` (small objects) and `locator-read` (one repeated role query).
+The query/read controls retain `evaluate` (small objects), `evaluate-warm` (the same twenty small-object evaluations
+after one untimed main-world no-op warmup, which excludes first-call initialization without acting as a rendering
+barrier), and `locator-read` (one repeated role query). `--only queries` selects `evaluate`, `evaluate-warm`,
+`locator-read`, `locator-values`, `read-snapshot-100` and `read-snapshot-1000`.
 `locator-values` reads distinct inputs independently and sequentially: each operation can observe a later moment.
 It compares Strider `readValue` with Playwright `inputValue`, including each library's normal locator resolution.
 The snapshot cases instead use Strider `evaluateInMainWorld` and Playwright `page.evaluate` with the identical
@@ -88,6 +92,9 @@ startup window, and Playwright's nonpersistent launch has no initial targets or 
 no additional context or page. Strider disposes its scope, signals the process and removes its temporary profile;
 Playwright uses its supported `browser.close()` path. Shutdown costs and first-page comparisons describe these
 supported defaults with different readiness and release paths, rather than equal work.
+On Linux, both cases record the actual browser argv for Strider and Playwright from `/proc` in
+`launchArguments`. The first-page runner reads it after the timer and the URL check. The shutdown runner
+reads it before starting the timer, while the browser is still alive.
 `repeated-lifecycle` reports the sum of acquisition and release times for five sequential isolated context/page
 cycles, not a per-cycle average. Between timers, it checks `about:blank`, one additional live page and return
 to the initial page count after every release. Strider also awaits each context's acknowledged terminal state;
@@ -383,14 +390,55 @@ counters, warmup-independent measured cells and failures; preserve the exact too
 
 ## Capture diagnostics
 
-Screenshot diagnostics use `pnpm profile:screenshot /absolute/path/diagnostic.json` in the same browser lock.
-This separate, instrumented Strider run records command intervals, response sizes, extra JSON parsing cost and
-replayed Effect/Buffer/adapter-helper base64 decoding cost for 20 samples of each screenshot workload. It does not measure an isolated renderer or network duration:
-`Page.captureScreenshot` combines renderer synchronization, capture/encoding and response transfer. Time after
-its response includes protocol decoding, base64 decoding and operation completion. Do not use diagnostic times
-as uninstrumented performance results. The dense case reconstructs every PNG row and checks every seeded pixel.
-Solid large and element cases check dimensions and the first pixel's color. The cross-browser capture integration
-tests retain the broader scale, clip, transparency and invalidation checks.
+Run the controls and instrumented modes in order in the pinned Linux integration environment. Use a
+different output path for each run and retain the trace directory with the trace report.
+
+```sh
+pnpm profile:screenshot --mode uninstrumented --output .data/benchmarks/screenshot-before.json
+nix develop .#integration --ignore-environment --keep TERM --command \
+  node --import ./packages/scenarios/benchmark/screenshot-profile-loader.mjs \
+  packages/scenarios/benchmark/screenshot-profile.ts --mode wire --output .data/benchmarks/screenshot-wire.json
+nix develop .#integration --ignore-environment --keep TERM --command \
+  node --import ./packages/scenarios/benchmark/screenshot-profile-loader.mjs \
+  packages/scenarios/benchmark/screenshot-profile.ts --mode trace --output .data/benchmarks/screenshot-trace.json \
+  --traces-dir .data/benchmarks/screenshot-traces
+pnpm profile:screenshot --mode uninstrumented --output .data/benchmarks/screenshot-after.json
+```
+
+The Strider-only `uninstrumented` mode times the five screenshot workloads through the ordinary Chromium
+layer. `wire` records pipe receipt, UTF-8 decoding, JSON parsing, and base64 decoding from the running
+operation. `trace` adds Chromium's `devtools,viz` events to time synchronization, readback, result transfer,
+and PNG encoding. It checks trace completeness and bounds the offset between the native and host clocks.
+The interval from PNG encode completion to the first host pipe chunk includes response serialization and
+pipe delivery. Its bounds describe the combined interval. The report also includes commands sent before,
+between, and after captures. Workload verification stays outside timing. The dense case reconstructs
+every PNG row and checks every seeded pixel. The solid large and element cases check the dimensions
+and first pixel's color.
+
+The profiler defaults to 20 measured samples and three warmups per case. Compare wire and trace to
+both uninstrumented controls and to each other. Control drift and differences in the measured distributions
+limit what those comparisons can attribute to instrumentation. Use `--only` to select cases and
+`--profile` or `--screenshot-surface` for a separate diagnostic configuration. Keep the pinned browser
+build with the reports because the native event names and coverage can change across builds.
+
+### Minimized-window capture
+
+```sh
+nix develop .#integration --ignore-environment --keep TERM --command \
+  node packages/scenarios/benchmark/minimized-capture.ts --profile concurrent \
+  --output .data/benchmarks/minimized-capture.json --png-dir .data/benchmarks/minimized-pngs
+```
+
+This headed Chromium probe uses a private Xvfb display with Openbox and reads X11 window properties using
+`xprop`. Pass `--openbox` and `--xprop` to select the executables when needed. The probe checks the
+browser's window bounds, the native minimized state, and document visibility around capture. Once the
+window is confirmed minimized, it changes the fixture twice and verifies fresh pixels and exact PNG
+dimensions for viewport, clip, and element captures at CSS and device scale, using the runtime device pixel
+ratio. The report records the native window proofs and the actual launch arguments. Use
+`--screenshot-surface on --continue-on-error` for a
+bounded opt-in contrast that records individual capture failures and exits unsuccessfully if any step fails.
+Retain the PNGs and JSON together when comparing runs. These results are specific to the pinned Chromium
+build and Xvfb/Openbox setup.
 
 ### Screenshot surface experiment
 
@@ -497,11 +545,17 @@ input-heavy fixture. Without a controlled test, do not assign those events to ca
 to PNG readback, screenshots, or Playwright as a whole. Record setup cost and setup-plus-query latency too.
 
 `boundary-trace` collects each browser's renderer events independently, with clock-sync brackets and recorded
-setup/timing windows. Both now use the same category list from `query-profile-config.ts`, also recorded in reports.
-Historical boundary traces through commit `c66ef71` used `v8`, `devtools.timeline`,
+setup/timing windows. Both Strider and Playwright now pass the identical shared `traceStartOptions` from
+`query-profile-config.ts` (`traceConfig` with `recordMode: "recordAsMuchAsPossible"` and `includedCategories` from
+`traceCategories`, plus `transferMode: "ReportEvents"`), check `Tracing.start`, `Tracing.recordClockSyncMarker` and
+`Tracing.end` for protocol errors, capture `Tracing.tracingComplete` parameters, and validate each trace with
+`verifyTrace` before marking the report `completed`. Both `traceStartOptions` and completion metadata are recorded in
+reports. Historical boundary traces through commit `c66ef71` used `v8`, `devtools.timeline`,
 `disabled-by-default-devtools.timeline`, `disabled-by-default-v8.runtime_stats` and `blink.console` for Strider,
-but only `devtools.timeline` and `disabled-by-default-devtools.timeline` for Playwright. Keep those artifacts and
-measurements unchanged; their different tracing overhead limits cross-library duration comparisons.
+but only `devtools.timeline` and `disabled-by-default-devtools.timeline` for Playwright; later traces prior to
+`traceStartOptions` alignment shared categories while requesting `record-as-much-as-possible` only on Strider and
+skipping `dataLossOccurred` validation. Keep those artifacts and measurements unchanged; their different tracing
+overhead limits cross-library duration comparisons.
 
 Map local document requests to renderer processes, then check setup and operation windows for layout, pre-paint
 and paint. Keep traces separate from ordinary wall-time comparisons. Report whether rendering overlapped timing
@@ -515,10 +569,14 @@ alternating libraries and rotating boundary order. Existing modes and defaults a
 The warmed boundary excludes first-call initialization; it is not a rendering barrier.
 Wire send/reply intervals include scheduling, transport and browser work and cannot identify serialization time.
 Reply-to-next-send intervals include host continuation work, observers and scheduling; their residual is not an Effect cost.
-No renderer traces are required for this host/wire partition. Current trace runs share categories but still use
-different recording options: only Strider requests `record-as-much-as-possible`. They do not validate
-`dataLossOccurred` or reject missing events. Align the recording options and add checks that reject data loss
-and missing events before relying on new traces.
+No renderer traces are required for this host/wire partition.
+
+`trace` captures Strider alone. `boundary-trace` captures Strider and Playwright with identical `traceStartOptions`.
+For each trace it collects, the profiler checks `Tracing.start`, `Tracing.recordClockSyncMarker` and `Tracing.end`
+for protocol errors. Before marking the report `completed`, `verifyTrace` requires each trace to have a
+`Tracing.tracingComplete` event with `dataLossOccurred: false`, valid host-clock bounds for the sync marker, a
+matching `clock_sync` marker with a finite timestamp, and at least one named event with a finite timestamp outside
+the `clock_sync` and `__metadata` events.
 
 In these captures Strider's send observer precedes transport enqueueing; Playwright's checked send
 observer precedes its pipe write. Send-to-reply comparisons therefore include different host transport
@@ -639,7 +697,9 @@ Currently only pinned stock Chromium is supported. Different `flake.lock`, `flak
 in the driver, base or head are rejected so the browser and system environment remain common. Before workers start, the driver records its executable path, SHA-256 and
 version output and checks the version against its pins. Dependencies and builds are separate for each ref.
 The dispatched branch supplies the measurement driver, overlaid onto both checkouts, so a base predating this driver works.
-Both refs use the dispatched driver’s workload definitions (`cases.ts` / `scenarios.ts` and supporting runner files),
+Both refs use the dispatched driver’s workload definitions (`cases.ts` / `scenarios.ts` and supporting runner files; for
+`workload=scenarios`, `packages/scenarios/recordings.json` is also overlaid into both checkouts and copied to
+`driver/recordings.json` so a base predating new recordings can fetch them from the bucket),
 including when head names a different branch. Changes to head’s own workloads are therefore not measured; dispatch
 from the branch containing the workload definitions to measure. The libraries and their dependency lockfiles come
 from the respective refs; driver files are saved separately.

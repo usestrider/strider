@@ -162,9 +162,13 @@ const localHttps = Effect.fn("localHttps")(function*() {
 ```
 
 Certificate checks remain enabled by default and in sibling contexts. Chromium, Firefox, and launched stock WebKit
-support this option; on Chromium every page of the context ignores certificate errors, and a reclaimable context
-refuses `true` with `Unsupported`. Attached stock WebKit cannot create contexts. `Browser.newPage` accepts the same
-option. It is fixed at creation: `UserContext.reclaim` refuses either explicit value and preserves the existing
+support this option; on Chromium the override applies per page (and dedicated workers inherit their owning page's
+override), while a reclaimable context refuses `true` with `Unsupported`. Because CDP exposes no `Security` domain on
+worker sessions and has no per-context certificate override (browser-wide `Security.setIgnoreCertificateErrors` would
+leak across sibling contexts), registering a service worker on an untrusted HTTPS origin fails on the script fetch,
+service-worker fetches to untrusted HTTPS origins fail, and shared-worker fetches to untrusted HTTPS origins not
+already loaded by the creating page fail. Attached stock WebKit cannot create contexts. `Browser.newPage` accepts the
+same option. It is fixed at creation: `UserContext.reclaim` refuses either explicit value and preserves the existing
 setting when omitted.
 
 A site that asks for a TLS client certificate gets one from `clientCertificates`: each entry names an HTTPS origin
@@ -197,8 +201,11 @@ it; stock WebKit, a Firefox Strider connected to, a reclaimable context, and a c
 `Unsupported`.
 
 Pages in such a context connect to sites over HTTP/1.1, since the proxy doesn't offer HTTP/2. On Chromium, the
-context's service workers don't accept the proxy's certificate, so their own HTTPS requests may fail; the same
-holds for a service worker's requests to an untrusted site under `acceptInsecureCerts`.
+certificate override for the proxy's self-signed certificate is sent to pages (and dedicated workers inherit their
+owning page's override), not to service workers or shared workers: registering a service worker on a proxied HTTPS
+origin fails on the script fetch, all service-worker HTTPS fetches fail, and a shared worker's fetches to HTTPS
+origins its creating page hasn't already loaded fail (fetches on an origin the creating page already loaded still
+succeed).
 
 ## Emulating a device
 
@@ -394,18 +401,22 @@ const signedIn = Effect.fn("signedIn")(function*() {
 
 - In memory, its secrets are `Redacted`. `StorageState.Json` writes them out in full: keep the file out of version
   control.
-- Origin-private files need a browser that has them and a secure origin: HTTPS, or HTTP on a loopback host such as
-  `localhost` or `127.0.0.1`. For a partitioned origin, the top-level origin it was saved under must qualify too. A
-  state with files for any other origin, or any state with files on WebKit, which has none, is refused before a
-  context is made or its storage replaced.
+- Restoring origin-private files needs a backend that supports restoring them and a secure origin: HTTPS, or HTTP on a
+  loopback host such as `localhost` or `127.0.0.1`. For a partitioned origin, the top-level origin it was saved under
+  must qualify too. A state containing origin-private files for any other origin, or any state containing them on stock
+  WebKit (`storageState.opfs` is `unsupported`, including on a persistent attach where the page exposes them), is
+  refused before a context is made or its storage replaced.
 - Firefox restores a state's partitioned cookies, each in its top-level site's partition, but exports every cookie
   as `Unpartitioned`, since its list doesn't say which partition a cookie is in. A state saved there and restored
   sends a cross-site frame's cookie to top-level pages too. A partition with a cross-site ancestor
   (`crossSiteAncestor: true`), which only Chromium has, is refused on Firefox before a context is made or its storage
   replaced.
-- It doesn't carry `sessionStorage`, service workers, or logins bound to a device. For those, use a profile
-  directory: `userDataDir` keeps the profile in a directory of yours instead of a temporary one, so a login made
-  there once, by hand in a headed run, is there at the next launch.
+- It doesn't carry `sessionStorage`, service workers, or logins bound to a device. On Chromium and Firefox, use a
+  profile directory: `userDataDir` keeps the profile in a directory of yours instead of a temporary one, so a login
+  made there once, by hand in a headed run, is there at the next launch. Launched stock WebKit is always ephemeral and
+  refuses `userDataDir` with `Unsupported`. Clicking and typing require a launched MiniBrowser. Use `StorageState`
+  to reuse cookies and storage between launches. To inspect or navigate a persistent profile, use
+  [`WebKit.layerAttach`](/docs/browsers/webkit#attaching) with a MiniBrowser started outside Strider with `--profile-dir`.
 
 A browser's default context is the one it starts with, which holds its profile's cookies and storage. A
 profile's logins are there, not in the context `Browser.newPage()` makes, so open the page in it, taking
@@ -516,6 +527,8 @@ const lastVisit = Effect.fn("lastVisit")(function*(page: Page.Page) {
   `Unpartitioned`, and for a partition when a cookie it matches may be the top-level site's own.
 - Cookie values are `Redacted`.
 - A set cookie stays when the scope closes.
+- A `{ url }` scope accepts only `http:` and `https:` URLs (using the URL's host and default path); any other scheme
+  (such as `about:blank`, `data:`, or `file:`) or an unparseable URL fails `set` with `InvalidInput`.
 - A cookie's name may be empty (`name: ""`), and the browser sends it as its value alone. Firefox can't set one, so
   [`set`](/docs/api/browser/CookieJar#CookieJar) fails there with `Unsupported`, and so do `newContext` and
   `setStorageState` for a saved state that holds one, before they change anything.
@@ -588,5 +601,6 @@ apart from the site's own restores it: Chromium and Firefox do, and stock WebKit
 with its ancestor origins.
 
 This is **not full Playwright equivalence**: it requires opt-in, preserves cache and service-worker registrations,
-and refuses held virtual authenticators. On WebKit, which has no origin-private files, a state that has some is
-refused before anything changes.
+and refuses held virtual authenticators. On stock WebKit, Strider refuses a state containing origin-private files
+(`storageState.opfs` is `unsupported`, including on a persistent attach where the page exposes them) before anything
+changes.

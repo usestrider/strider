@@ -19,13 +19,26 @@ import type * as Engine from "./engine.ts"
 import * as LocatorImpl from "./locator.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
 
 const pageError = (operation: string, reason: Page.PageErrorReason, id: Diagnostics.OperationId) =>
-  new Page.PageError({ operation, reason, diagnostics: Operation.diagnostics(id) })
+  Redaction.withReasonMessage(new Page.PageError({ operation, reason, diagnostics: Operation.diagnostics(id) }))
 
-const invalid = (operation: string, id: Diagnostics.OperationId, input: string, expected: string, hint: string) =>
-  pageError(operation, new Reason.InvalidInput({ input, expected, hint }), id)
+const invalid = (
+  operation: string,
+  id: Diagnostics.OperationId,
+  input: string,
+  expected: string,
+  hint: string | ((preset: Diagnostics.Preset) => string)
+) =>
+  pageError(
+    operation,
+    typeof hint === "string"
+      ? new Reason.InvalidInput({ input, expected, hint })
+      : Redaction.presetReason((preset) => new Reason.InvalidInput({ input, expected, hint: hint(preset) })),
+    id
+  )
 
 /** A failure to reach the engine or the adapter, as the page's errors say it. */
 const failed = (operation: string, record: Operation.Record) => (failure: Runtime.SendFailure) => {
@@ -77,21 +90,26 @@ const elementBox = (
     const id = record.id
     const at = record.budget.at
     const strict = (response: Extract<Engine.Response, { _tag: "Strict" }>) =>
-      new Page.PageError({
+      pageError(
         operation,
-        reason: new Locator.StrictViolation({
-          count: response.count,
-          candidates: response.candidates,
-          suggestions: [],
-          hint: `${response.count} elements match ${locator.displayName}, and a capture needs exactly one`
-        }),
-        diagnostics: Operation.diagnostics(id)
-      })
+        Redaction.presetReason((preset) =>
+          new Locator.StrictViolation({
+            count: response.count,
+            candidates: response.candidates,
+            suggestions: [],
+            hint: `${response.count} elements match ${
+              locator.diagnosticDescription[preset]
+            }, and a capture needs exactly one`
+          })
+        ),
+        id
+      )
     const unmatched = (response: Engine.Response) => {
       const why = response._tag === "StaleRef"
         ? `its ref is stale (${response.why})`
         : `the engine answered ${response._tag}`
-      return invalid(operation, id, "area", "a locator that matches one element", `${locator.displayName}: ${why}`)
+      return invalid(operation, id, "area", "a locator that matches one element", (preset) =>
+        `${locator.diagnosticDescription[preset]}: ${why}`)
     }
     while (true) {
       let measured: {
@@ -104,23 +122,32 @@ const elementBox = (
         const response = answer.response
         // With its checks off, a capture doesn't wait: the element is there now, or the capture says why it isn't
         if (response._tag === "NoMatch") {
-          return new Page.PageError({
+          return pageError(
             operation,
-            reason: new Locator.NoMatch({
-              hint: `${locator.displayName}: with its checks off, a capture doesn't wait for the element`
-            }),
-            diagnostics: Operation.diagnostics(id)
-          })
+            Redaction.presetReason((preset) =>
+              new Locator.NoMatch({
+                hint: `${
+                  locator.diagnosticDescription[preset]
+                }: with its checks off, a capture doesn't wait for the element`
+              })
+            ),
+            id
+          )
         }
-        if (response._tag === "Strict") return strict(response)
-        if (response._tag !== "Rect") return unmatched(response)
+        if (response._tag === "Strict") {
+          return strict(response)
+        }
+        if (response._tag !== "Rect") {
+          return unmatched(response)
+        }
         measured = { answer, rect: response.rect, scroll: response.scroll }
       } else {
         // What the checks last saw, as the capture's timeout says it
         const hint = () =>
           Option.map(
             Option.fromNullishOr(record.history.at(-1)?.value as Engine.NotReady | undefined),
-            (reason) => LocatorImpl.explain(reason, checks.stable, false)
+            (reason) =>
+              LocatorImpl.explain(reason, checks.stable, false)
           )
         // What each round sampled, for the next to go on from: the page keeps none of it, so a capture that ends,
         // however it ends, leaves nothing there
@@ -153,18 +180,26 @@ const elementBox = (
               )
             )
             const response = answer.response
-            if (response._tag === "Strict") return strict(response)
+            if (response._tag === "Strict") {
+              return strict(response)
+            }
             if (response._tag === "NotReady") {
-              for (const reason of response.history) record.observe(reason)
+              for (const reason of response.history) {
+                record.observe(reason)
+              }
               samples = response.samples
               continue
             }
-            if (response._tag !== "Ready" || response.box === undefined) return unmatched(response)
+            if (response._tag !== "Ready" || response.box === undefined) {
+              return unmatched(response)
+            }
             return { answer, rect: response.box.rect, scroll: response.box.scroll }
           }
         })
         const result = yield* rounds
-        if (Page.isPageError(result)) return result
+        if (Page.isPageError(result)) {
+          return result
+        }
         measured = result
       }
       const { answer, rect } = measured
@@ -195,7 +230,9 @@ const elementBox = (
           navigating = true
           break
         }
-        if (Option.isNone(frame.value) || frame.value.value._tag !== "Frame") return Option.none()
+        if (Option.isNone(frame.value) || frame.value.value._tag !== "Frame") {
+          return Option.none()
+        }
         x += frame.value.value.origin.x
         y += frame.value.value.origin.y
         scroll = frame.value.value.scroll
@@ -356,7 +393,7 @@ const drawMasks = (
           record.id,
           "mask",
           "locators of the page",
-          `${locator.displayName}: the engine answered ${response._tag}`
+          (preset) => `${locator.diagnosticDescription[preset]}: the engine answered ${response._tag}`
         )
       )
     }), { discard: true })
@@ -569,7 +606,7 @@ export const screenshot = (
               id,
               "area",
               "an element with a positive width and height",
-              `${locator.displayName} is ${width}×${height}`
+              (preset) => `${locator.diagnosticDescription[preset]} is ${width}×${height}`
             )
           )
         }
@@ -643,7 +680,7 @@ export const screenshot = (
         fullPage: area === "fullPage",
         scale: options?.scale ?? "device",
         clipScale,
-        omitBackground: options?.omitBackground ?? false
+        omitBackground: format !== "jpeg" && (options?.omitBackground ?? false)
       }
       record.markSent()
       return yield* runtime.model.adapter.screenshot(page.id, captureOptions).pipe(
