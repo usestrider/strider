@@ -275,13 +275,34 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
         () =>
           Effect.scoped(Effect.gen(function*() {
             const { origin, served } = yield* site
-            const context = yield* Browser.newContext()
+            const context = yield* tracked()
             yield* context.cookies.set({ name: "named", value: "1", scope: { url: origin } })
             const set = context.cookies.set({ name: "", value: "unnamed", scope: { url: origin } })
             if (!(yield* supports("cookies.nameless"))) {
               const error = yield* Effect.flip(set)
-              if (error._tag !== "CookieJarError") return yield* Effect.die(error)
-              assert.equal(error.reason._tag, "Unsupported")
+              assert(error._tag === "CookieJarError")
+              const unsupported = { _tag: "Unsupported", capability: "cookies.nameless" }
+              assert.include(error.reason, unsupported)
+              const page = yield* context.newPage
+              yield* page.goto(origin, { waitUntil: "load" })
+              const [named] = yield* context.cookies.list
+              assert.equal(named?.name, "named")
+              assert.isDefined(named)
+              const state = new StorageState.StorageState({
+                cookies: [
+                  new CookieJar.Cookie({ ...named, value: Redacted.make("replacement") }),
+                  new CookieJar.Cookie({ ...named, name: CookieJar.Name.make(""), value: Redacted.make("unnamed") })
+                ],
+                origins: []
+              })
+              const replacement = yield* Effect.flip(replace(context, state))
+              assert(replacement._tag === "UserContextError")
+              assert.include(replacement.reason, unsupported)
+              const creation = yield* Effect.flip(Effect.scoped(Browser.newContext({ storageState: state })))
+              assert(creation._tag === "UserContextError")
+              assert.include(creation.reason, unsupported)
+              assert.deepStrictEqual(yield* context.cookies.list, [named])
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => document.cookie), "named=1")
               return
             }
             yield* set
@@ -292,7 +313,6 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
             assert.deepStrictEqual(sent?.split("; ").sort(), ["named=1", "unnamed"])
             const read = yield* page.evaluateInMainWorld(() => document.cookie)
             assert.deepStrictEqual(read.split("; ").sort(), ["named=1", "unnamed"])
-            // Stock WebKit lists a context's cookies through its pages' documents, so the list waits for one
             assert.deepStrictEqual(
               (yield* context.cookies.list).map((cookie) => [cookie.name, Redacted.value(cookie.value)]).sort(),
               [["", "unnamed"], ["named", "1"]]

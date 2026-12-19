@@ -10,6 +10,7 @@ import { Browser, ConsoleMessage, Dialog, Expect, type Page, Route, Target } fro
 import { WebKit } from "@usestrider/browser/webkit"
 import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
+import * as DateTime from "effect/DateTime"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -236,7 +237,7 @@ describe("Stock WebKit, attached through its remote inspector", () => {
 
     it.effect("reads the console, the network and storage, and runs init scripts in the page's world", () =>
       Effect.gen(function*() {
-        const { origin } = yield* site
+        const { origin, crossSite } = yield* site
         const { endpoint } = yield* startMiniBrowser(tabUrl(origin, "Reads"))
         yield* Effect.gen(function*() {
           const browser = yield* Browser.Browser
@@ -272,18 +273,47 @@ describe("Stock WebKit, attached through its remote inspector", () => {
             )
             const context = yield* browser.defaultContext.control
             yield* context.cookies.set({ name: "who", value: "me", scope: { url: origin } })
-            // A cookie with an empty name is sent as its value alone, and removed by its empty name
-            yield* context.cookies.set({ name: "", value: "unnamed", scope: { url: origin } })
-            const cookies = yield* context.cookies.list
-            assert.isTrue(cookies.some((cookie) => cookie.name === "who"))
-            assert.isTrue(cookies.some((cookie) => cookie.name === "" && Redacted.value(cookie.value) === "unnamed"))
-            assert.include((yield* tab.evaluateInMainWorld(() => document.cookie)).split("; "), "unnamed")
-            yield* context.cookies.remove({ name: "" })
-            assert.deepStrictEqual((yield* context.cookies.list).map((cookie) => cookie.name), ["who"])
+            const unsupported = { _tag: "Unsupported", capability: "cookies.nameless" }
+            const set = yield* Effect.exit(context.cookies.set({ name: "", value: "refused", scope: { url: origin } }))
+            assert.include(reasonOf(set)?.reason, unsupported)
+            assert.strictEqual(yield* tab.evaluateInMainWorld(() => document.cookie), "who=me")
+            yield* tab.evaluateInMainWorld(() => {
+              document.cookie = "unnamed; path=/"
+            })
+            const listedNames = Effect.map(context.cookies.list, (cookies) => cookies.map((cookie) => cookie.name).sort())
+            assert.deepStrictEqual(yield* listedNames, ["", "who"])
+            for (const name of ["", /^(?:who)?$/]) {
+              const remove = yield* Effect.exit(context.cookies.remove({ name }))
+              assert.include(reasonOf(remove)?.reason, unsupported)
+              assert.deepStrictEqual(yield* listedNames, ["", "who"])
+            }
+            assert.deepStrictEqual(
+              (yield* tab.evaluateInMainWorld(() => document.cookie)).split("; ").sort(),
+              ["unnamed", "who=me"].sort()
+            )
             yield* tab.evaluateInMainWorld(() => localStorage.setItem("kept", "yes"))
             assert.deepStrictEqual(yield* tab.localStorage.entries, [["kept", "yes"]])
             const full = yield* tab.screenshot({ area: "fullPage" })
             assert.deepStrictEqual([...full.subarray(1, 4)], [0x50, 0x4e, 0x47])
+
+            // Write a cookie for localhost while the only open page is on 127.0.0.1.
+            const expires = DateTime.makeUnsafe(Math.floor(Date.now() / 1000) * 1000 + 3600000)
+            yield* context.cookies.set({
+              name: "remote",
+              value: "kept",
+              scope: { url: crossSite },
+              expires,
+              sameSite: "strict"
+            })
+            assert.strictEqual(yield* tab.evaluateInMainWorld(() => document.title), "made")
+            yield* tab.goto(crossSite, { waitUntil: "load" })
+            const [remote] = yield* context.cookies.list
+            assert.include(remote, { name: "remote", domain: "localhost", path: "/" })
+            assert.deepStrictEqual(remote?.expires, Option.some(expires))
+            assert.deepStrictEqual(remote?.sameSite, Option.some("strict"))
+            assert.strictEqual(yield* tab.evaluateInMainWorld(() => document.cookie), "remote=kept")
+            yield* context.cookies.remove({ name: "remote" })
+            assert.deepStrictEqual(yield* context.cookies.list, [])
           }))
         }).pipe(Effect.provide(attach(endpoint)))
       }))
