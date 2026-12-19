@@ -408,6 +408,26 @@ describe("diagnostics for navigation and tag failures", () => {
       }
     }).pipe(Effect.scoped, Effect.provide(invalidSelectorLayer("div"))))
 
+  it.effect("strict locator descriptions redact query values of relative URLs in URL attributes", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      for (
+        const [selector, secret] of [
+          [`a[href="/reset?token=private-relative-token"]`, "private-relative-token"],
+          [`iframe[src='//cdn.example.test/embed?key=private-protocol-relative']`, "private-protocol-relative"],
+          [`a[href="?token=private-query-only"]`, "private-query-only"]
+        ] as const
+      ) {
+        const locator = page.locator(selector)
+        const local = yield* locator.readText.pipe(Diagnostics.withPreset("local"), Effect.flip)
+        const strict = yield* locator.readText.pipe(Diagnostics.withPreset("strict"), Effect.flip)
+        assert(Locator.isLocatorError(local) && Locator.isLocatorError(strict))
+        expect.soft(local.locator, selector).toBe(`page.locator(${JSON.stringify(selector)})`)
+        expect.soft(strict.locator, selector).not.toContain(secret)
+        expect.soft(strict.message, selector).not.toContain(secret)
+      }
+    }).pipe(Effect.scoped, Effect.provide(invalidSelectorLayer("a"))))
+
   it("locator descriptions withhold non-authority URLs under strict, as other URL fields do", () => {
     for (
       const href of [
