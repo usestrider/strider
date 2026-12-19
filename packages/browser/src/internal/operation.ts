@@ -26,7 +26,7 @@ import type * as Observations from "./observations.ts"
 import * as OperationKey from "./operationKey.ts"
 import * as ProtocolClient from "./protocolClient.ts"
 import * as Recorders from "./recorders.ts"
-import type * as Redaction from "./redaction.ts"
+import * as Redaction from "./redaction.ts"
 import * as Spans from "./spans.ts"
 
 let operations = 0
@@ -251,7 +251,7 @@ export class Record implements Operation.Operation {
 
   cleanup: Diagnostics.CleanupState = { _tag: "NotNeeded" }
   /** The locator handler trigger whose wait to be hidden the operation's deadline ended, if one's did. */
-  handlerWait: Redaction.LocatorDescription | undefined = undefined
+  handlerWait: string | undefined = undefined
   /** The pending-navigation hint if the operation was interrupted while waiting for a navigation to end. */
   pendingNavigation: string | undefined = undefined
   readonly history: Array<Diagnostics.ObservedValue> = []
@@ -461,18 +461,21 @@ export class Record implements Operation.Operation {
    * doing: an event wait's `waitingForEvent`. Its hint is `hint`, or, where that is `None`, the hint of a call the
    * browser left unanswered at the deadline (`noteUnanswered`), which says what the operation was waiting on.
    */
-  timeout(hint: Option.Option<string>, phase?: Phase): Deadline.Timeout {
+  timeout(hint: Option.Option<string> | PresetTimeoutHints, phase?: Phase): Deadline.Timeout {
     const last = Option.fromNullishOr(this.history.at(-1))
-    return new Deadline.Timeout({
+    const timeout = new Deadline.Timeout({
       operation: this.name,
       phase: phase ?? this.phase(),
       budget: this.budget.budget,
       last,
       history: [...this.history],
-      hint: Option.orElse(hint, () => Option.fromUndefinedOr(this.unanswered?.hint)),
+      hint: "preset" in hint
+        ? Option.some(hint.values[hint.preset])
+        : Option.orElse(hint, () => Option.fromUndefinedOr(this.unanswered?.hint)),
       url: this.url,
       diagnostics: this.diagnostics()
     })
+    return "preset" in hint ? withTimeoutHints(timeout, hint) : timeout
   }
 
   /**
@@ -491,6 +494,8 @@ export class Record implements Operation.Operation {
       url: Option.orElse(this.url, () => step.url),
       diagnostics: this.diagnostics()
     }) as T
+    const hints = timeoutHints.get(step)
+    if (hints !== undefined) withTimeoutHints(adopted, hints)
     return isPendingNavigationTimeout(step) ? markPendingNavigationTimeout(adopted) : adopted
   }
 
@@ -501,7 +506,7 @@ export class Record implements Operation.Operation {
    */
   bound<A, E, R>(
     self: Effect.Effect<A, E, R>,
-    hint: () => Option.Option<string> = Option.none,
+    hint: () => Option.Option<string> | PresetTimeoutHints = Option.none,
     phase?: Phase
   ): Effect.Effect<A, E | Deadline.Timeout, R> {
     // Not `Effect.timeoutOption`, which sleeps on the fiber's `Clock`: the deadline is on the browser's clock, which
@@ -515,6 +520,30 @@ export class Record implements Operation.Operation {
       }))
     )
   }
+}
+
+/** An event wait's hint in both presets, with the preset in force when it subscribed. */
+interface PresetTimeoutHints {
+  readonly preset: Diagnostics.Preset
+  readonly values: { readonly [P in Diagnostics.Preset]: string }
+}
+
+const timeoutHints = new WeakMap<Deadline.Timeout, PresetTimeoutHints>()
+
+const withTimeoutHints = (timeout: Deadline.Timeout, hints: PresetTimeoutHints): Deadline.Timeout => {
+  timeoutHints.set(timeout, hints)
+  return Redaction.withErrorMessage(
+    timeout,
+    (preset) =>
+      Redaction.text(
+        new Deadline.Timeout({
+          ...timeout,
+          hint: Option.some(hints.values[preset]),
+          url: Option.map(timeout.url, (value) => Redaction.routePattern({ _tag: "String", value }, preset))
+        }).message,
+        preset
+      )
+  )
 }
 
 const isNoMatch = (value: unknown): boolean =>

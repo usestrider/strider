@@ -1297,7 +1297,11 @@ const exportState = Effect.fnUntraced(function*(
   for (const site of sites) {
     const host = siteHost(site)
     if (Option.isNone(host)) {
-      return yield* refuse("InvalidInput", `${JSON.stringify(site)} isn't a site, such as okta.com`)
+      const preset = yield* Diagnostics.CurrentPreset
+      return yield* refuse(
+        "InvalidInput",
+        `${Redaction.describeUrl(site, preset, "That value")} isn't a site, such as okta.com`
+      )
     }
     added.push(host.value)
   }

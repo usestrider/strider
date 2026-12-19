@@ -20,7 +20,7 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "Download",
   noun: "a download",
-  describe: (filter) => Filters.described([Filters.describeUrl(filter?.url)]),
+  describe: (filter, preset) => Filters.described([Filters.describeUrl(filter?.url, preset)]),
   prepare: (target, filter, operation) => {
     const found = Handles.target(target)
     const runtime = found.behind.runtime

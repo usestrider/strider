@@ -839,7 +839,11 @@ export const start = Effect.fnUntraced(function*(
           text: message.text,
           location: Option.match(message.location, {
             onNone: () => ({ url: "", lineNumber: 0, columnNumber: 0 }),
-            onSome: (location) => ({ url: location.url, lineNumber: location.line, columnNumber: location.column })
+            onSome: (location) => ({
+              url: Redaction.urlValue(location.url, preset) ?? "REDACTED",
+              lineNumber: location.line,
+              columnNumber: location.column
+            })
           })
         }
       })
