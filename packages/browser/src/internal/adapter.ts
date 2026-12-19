@@ -1295,6 +1295,10 @@ export interface AdapterConnection {
   /**
    * Closes a page, returning once the browser has answered; with `runBeforeUnload`, a backend whose reply waits on
    * the beforeunload prompt returns once the command is sent. Its end is the page's fact, which L1 waits for.
+   * Concurrent forced closes (`runBeforeUnload: false`) serialize per page so one close command is sent, the first
+   * close's `reason` is preserved, and calls arriving after confirmation return without resending; `runBeforeUnload`
+   * closes run outside that lock so a forced close still preempts an open prompt. A wire target-gone failure
+   * (`NoSuchTarget`, `NoSuchFrame`, or `SessionEnded`) maps to `Gone` and rolls back any unconfirmed close state.
    */
   readonly closePage: (page: Target.NavigableId, options: ClosePage) => Effect.Effect<void, AdapterError>
   /** Reads the viewport declaration in force, without measuring the browser window. */

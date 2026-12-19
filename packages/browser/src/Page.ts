@@ -2206,9 +2206,10 @@ export interface Page extends ReadonlyPage {
    *
    * **Details**
    *
-   * It is done once the browser reports the page ended, whether or not the browser has answered the command yet. If
-   * the page hasn't ended by the deadline, it fails with `Timeout`, and the browser goes on with the command, so the
-   * page may still close.
+   * It is done once the browser reports the page ended, whether or not the browser has answered the command yet.
+   * Closing a page that is already closing or closed succeeds without sending a duplicate close. If the page hasn't
+   * ended by the deadline, it fails with `Timeout`, and the browser goes on with the command, so the page may still
+   * close.
    *
    * **Example** (Checking a second page, then closing it)
    *
@@ -2234,7 +2235,8 @@ export interface Page extends ReadonlyPage {
    *
    * - `reason` goes on the page's `PageClosed`, which `page.closed` reports and whose message quotes it. An
    *   operation the close interrupts that fails with `TargetGone` carrying `PageClosed`, such as an expectation still
-   *   waiting, says why the page closed.
+   *   waiting, says why the page closed. Concurrent forced closes share the first close and keep its `reason`, and
+   *   closing a page that has already ended succeeds without sending another close.
    * - The prompt is decided as any dialog is: by the page's `Dialog.handle`, or else by its context's `dialogs`
    *   policy. `"dismiss"` and `"accept"` both leave; under `"leaveOpen"` the prompt stays open and the close times
    *   out.
