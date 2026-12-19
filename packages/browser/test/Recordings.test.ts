@@ -89,8 +89,18 @@ describe("Trace.exportTrace", () => {
       const safeUrl = "https://example.test/script.js?token=REDACTED"
       const message =
         `Failed to load "${url}", 'javascript:void('message payload')', and 'data:text/plain,data payload'`
-      const corsText =
-        `Access to fetch at '${url}' has been blocked by CORS policy for "data:text/plain,console payload".\nRefused javascript:void('bare payload')`
+      const prose = [
+        "Invalid data: expected a number, got null.",
+        "Sources include data: blob:, then other schemes.",
+        "The policy includes data:; it has other sources, too."
+      ]
+      const corsText = [
+        `Access to fetch at '${url}' has been blocked by CORS policy for "data:text/plain,console payload".`,
+        "Refused javascript:void('bare payload')",
+        "Not allowed to navigate top frame to data URL: data:hello world,trace payload",
+        "Not allowed to navigate top frame to data URL: data:text/plain; name=a/b,trace payload",
+        ...prose
+      ].join("\n")
       const stack = [
         `Error: ${message}`,
         `    at load (${url}:12:34)`,
@@ -145,9 +155,13 @@ describe("Trace.exportTrace", () => {
           }
         }))
       const safeMessage = `Failed to load "${safeUrl}", 'REDACTED', and 'data:REDACTED'`
-      const safeCorsText = corsText.replace(url, safeUrl)
-        .replace("data:text/plain,console payload", "data:REDACTED")
-        .replace("javascript:void('bare payload')", "REDACTED")
+      const safeCorsText = [
+        `Access to fetch at '${safeUrl}' has been blocked by CORS policy for "data:REDACTED".`,
+        "Refused REDACTED",
+        "Not allowed to navigate top frame to data URL: data:REDACTED",
+        "Not allowed to navigate top frame to data URL: data:REDACTED",
+        ...prose
+      ].join("\n")
       assert.deepStrictEqual(exported, [
         {
           preset: "local",
