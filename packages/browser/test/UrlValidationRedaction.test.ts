@@ -25,6 +25,7 @@ import * as Tracer from "effect/Tracer"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import * as vm from "node:vm"
 import * as Adapter from "../src/internal/adapter.ts"
 import type * as Model from "../src/internal/model.ts"
 import * as Redaction from "../src/internal/redaction.ts"
@@ -1251,8 +1252,14 @@ describe("Additional wired APIs, traces, and edge cases", () => {
       }
       assert.strictEqual(toStringCalls, 0)
 
-      const numericProtocol = new URLPattern({ pathname: "/api" })
-      Object.defineProperty(numericProtocol, "protocol", { get: () => 42 })
+      const numericProtocol = {
+        [Symbol.toStringTag]: "URLPattern",
+        get protocol() {
+          return 42
+        },
+        pathname: "/api",
+        test: () => true
+      } as unknown as URLPattern
       const strictNumErr = yield* page.route(numericProtocol, () => Route.fallthrough, { times: 0 }).pipe(
         Diagnostics.withPreset("strict"),
         Effect.flip
@@ -1268,9 +1275,17 @@ describe("Additional wired APIs, traces, and edge cases", () => {
         assert.strictEqual(localNumErr.pattern, `URLPattern { protocol: "42", pathname: "/api" }`)
       }
 
-      const coercedProtocol = new URLPattern({ protocol: "https", hostname: "example.test", pathname: "/api" })
-      Object.defineProperty(coercedProtocol, "protocol", { get: () => ({ toString: () => "https" }) })
-      Object.defineProperty(coercedProtocol, "pathname", { get: () => undefined })
+      const coercedProtocol = {
+        [Symbol.toStringTag]: "URLPattern",
+        get protocol() {
+          return { toString: () => "https" }
+        },
+        hostname: "example.test",
+        get pathname() {
+          return undefined
+        },
+        test: () => true
+      } as unknown as URLPattern
       const strictCoercedErr = yield* page.route(coercedProtocol, () => Route.fallthrough, { times: 0 }).pipe(
         Diagnostics.withPreset("strict"),
         Effect.flip
@@ -1278,6 +1293,235 @@ describe("Additional wired APIs, traces, and edge cases", () => {
       assert.strictEqual(strictCoercedErr._tag, "RouteError")
       if (strictCoercedErr._tag === "RouteError") {
         assert.strictEqual(strictCoercedErr.pattern, `URLPattern { protocol: "https", hostname: "example.test" }`)
+      }
+
+      // Native URLPattern instances read native slots and ignore shadowed protocol/component/.test overrides
+      const spoofedNative = new URLPattern({ protocol: "javascript", pathname: `secret-${password}` })
+      Object.defineProperty(spoofedNative, "protocol", { get: () => "https" })
+      Object.defineProperty(spoofedNative, "hostname", { get: () => 42 })
+      Object.defineProperty(spoofedNative, "pathname", {
+        get: () => {
+          throw new Error(`secret-shadow-${password}`)
+        }
+      })
+      Object.defineProperty(spoofedNative, "test", { value: () => false })
+      const strictNativeErr = yield* page.route(spoofedNative, () => Route.fallthrough, { times: 0 }).pipe(
+        Diagnostics.withPreset("strict"),
+        Effect.flip
+      )
+      assert.strictEqual(strictNativeErr._tag, "RouteError")
+      if (strictNativeErr._tag === "RouteError") {
+        assert.strictEqual(strictNativeErr.pattern, "REDACTED")
+        assertNoSecrets(strictNativeErr.message, "native URLPattern with shadowed protocol")
+      }
+      const localNativeErr = yield* page.route(spoofedNative, () => Route.fallthrough, { times: 0 }).pipe(
+        Diagnostics.withPreset("local"),
+        Effect.flip
+      )
+      assert.strictEqual(localNativeErr._tag, "RouteError")
+      if (localNativeErr._tag === "RouteError") {
+        assert.strictEqual(
+          localNativeErr.pattern,
+          `URLPattern { protocol: "javascript", pathname: "secret-${password}" }`
+        )
+      }
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.effect("throwing Symbol.toStringTag fails once without leaking secrets under strict or trace export", () =>
+    Effect.gen(function*() {
+      const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-throwing-tag-"))
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+
+        const makeThrowingTag = () => {
+          let reads = 0
+          const pattern = /orders/
+          Object.defineProperty(pattern, Symbol.toStringTag, {
+            get() {
+              reads += 1
+              throw new Error(`secret-tag-${password}`)
+            }
+          })
+          return {
+            pattern,
+            get reads() {
+              return reads
+            }
+          }
+        }
+
+        const ops: ReadonlyArray<
+          readonly [string, (pattern: RegExp) => Effect.Effect<unknown, Error, Scope.Scope>]
+        > = [
+          ["Page.route", (pattern) => page.route(pattern, () => Route.fallthrough)],
+          ["UserContext.route", (pattern) => page.context.route(pattern, () => Route.fallthrough)],
+          ["Har.record", (pattern) => Har.record(page, { content: "omit", url: pattern })]
+        ]
+
+        const expected: Record<Diagnostics.Preset, Record<string, string>> = { strict: {}, local: {} }
+        for (const [label, run] of ops) {
+          const strictCase = makeThrowingTag()
+          const strictErr = yield* run(strictCase.pattern).pipe(Diagnostics.withPreset("strict"), Effect.flip)
+          assert.strictEqual(strictCase.reads, 1, `strict ${label} read tag ${strictCase.reads} times`)
+          assertNoSecrets(strictErr.message, `strict ${label}`)
+          assert.notInclude(strictErr.message, "secret-tag")
+          assert.include(strictErr.message, "the pattern doesn't compile")
+          expected.strict[label] = strictErr.message
+        }
+
+        const trace = yield* Trace.record(page.context)
+        for (const [label, run] of ops) {
+          const localCase = makeThrowingTag()
+          const localErr = yield* run(localCase.pattern).pipe(
+            Operation.named(label, { attributes: { "browser.page.id": page.id } }),
+            Diagnostics.withPreset("local"),
+            Effect.flip
+          )
+          assert.strictEqual(localCase.reads, 1, `local ${label} read tag ${localCase.reads} times`)
+          assert.include(localErr.message, "[Unreadable]")
+          assert.include(localErr.message, `secret-tag-${password}`)
+          expected.local[label] = localErr.message
+        }
+
+        const exportedMessages: Record<string, Record<string, string>> = {}
+        for (const preset of ["strict", "local"] as const) {
+          const file = path.join(folder, `${preset}.zip`)
+          yield* trace.exportTrace(file).pipe(Diagnostics.withPreset(preset))
+          const files = yield* unzip(file)
+          const traceText = files.get("trace.trace")!
+          if (preset === "strict") assertNoSecrets(traceText, "strict trace for throwing Symbol.toStringTag")
+          const events = traceText.trim().split("\n").map((line) => JSON.parse(line))
+          const exported: Record<string, string> = {}
+          for (const [label] of ops) {
+            const step = events.find((event) => event.type === "before" && event.title === label)
+            assert.isDefined(step, `missing ${preset} step for ${label}`)
+            exported[label] = events.find((event) =>
+              event.type === "after" && event.callId === step.callId
+            ).error.message
+          }
+          exportedMessages[preset] = exported
+        }
+        assert.deepStrictEqual(exportedMessages, expected)
+      })).pipe(
+        Effect.provide(Browser.layerTest("")),
+        Effect.ensuring(Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+      )
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("reads rejected object Symbol.toStringTag once across observed routes, filters, WebSocket routes, and cross-realm objects", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const defaultContext = yield* browser.defaultContext.control
+      const controlled = yield* defaultContext.newPage
+      const page = yield* Browser.newPage()
+
+      const makeTagged = () => {
+        let reads = 0
+        return {
+          get reads() {
+            return reads
+          },
+          value: {
+            get [Symbol.toStringTag]() {
+              return ++reads === 1 ? "First" : "Second"
+            }
+          } as unknown as string
+        }
+      }
+
+      const observed = makeTagged()
+      const observedErr = yield* controlled.context.route(observed.value, () => Route.fallthrough).pipe(
+        Diagnostics.withPreset("local"),
+        Effect.flip
+      )
+      assert.strictEqual(observed.reads, 1)
+      assert.include(observedErr.message, "[object First]")
+
+      const filterObj = makeTagged()
+      const filterErr = yield* NetworkRequest.history(page, { url: filterObj.value }).pipe(
+        Diagnostics.withPreset("local"),
+        Effect.flip
+      )
+      assert.strictEqual(filterObj.reads, 1)
+      assert.include(filterErr.message, "[object First]")
+
+      const wsObj = makeTagged()
+      const wsErr = yield* page.routeWebSocket(wsObj.value, (socket) => socket.fail, {
+        implementation: "script"
+      }).pipe(Diagnostics.withPreset("local"), Effect.flip)
+      assert.strictEqual(wsObj.reads, 1)
+      assert.include(wsErr.message, "[object First]")
+
+      for (const op of ["Page.route", "Har.record"] as const) {
+        const crossRealm = vm.runInNewContext(`
+          let reads = 0;
+          ({
+            get reads() { return reads; },
+            value: {
+              get [Symbol.toStringTag]() {
+                return ++reads === 1 ? "RealmFirst" : "RealmSecond";
+              }
+            }
+          })
+        `) as { readonly reads: number; readonly value: string }
+        const err = op === "Page.route"
+          ? yield* page.route(crossRealm.value, () => Route.fallthrough).pipe(
+            Diagnostics.withPreset("local"),
+            Effect.flip
+          )
+          : yield* Har.record(page, { content: "omit", url: crossRealm.value }).pipe(
+            Diagnostics.withPreset("local"),
+            Effect.flip
+          )
+        assert.strictEqual(crossRealm.reads, 1, `${op} read cross-realm tag ${crossRealm.reads} times`)
+        assert.include(err.message, "[object RealmFirst]")
+      }
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.effect("forged tagged URLPattern without callable .test fails cleanly as InvalidInput", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const missingTest = {
+        [Symbol.toStringTag]: "URLPattern",
+        protocol: "https",
+        hostname: "example.test",
+        pathname: "/api"
+      } as unknown as URLPattern
+      const throwingTest = {
+        [Symbol.toStringTag]: "URLPattern",
+        protocol: "https",
+        hostname: "example.test",
+        get test() {
+          throw new Error(`secret-test-${password}`)
+        }
+      } as unknown as URLPattern
+
+      for (const forged of [missingTest, throwingTest]) {
+        for (const preset of ["strict", "local"] as const) {
+          const pageErr = yield* page.route(forged, () => Route.fallthrough).pipe(
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+          assert.strictEqual(pageErr._tag, "RouteError")
+          if (pageErr._tag === "RouteError") assert.strictEqual(pageErr.reason._tag, "InvalidInput")
+          if (preset === "strict") assertNoSecrets(pageErr.message, "strict Page.route forged URLPattern")
+
+          const ctxErr = yield* page.context.route(forged, () => Route.fallthrough).pipe(
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+          assert.strictEqual(ctxErr._tag, "RouteError")
+          if (ctxErr._tag === "RouteError") assert.strictEqual(ctxErr.reason._tag, "InvalidInput")
+          if (preset === "strict") assertNoSecrets(ctxErr.message, "strict UserContext.route forged URLPattern")
+
+          const harErr = yield* Har.record(page, { content: "omit", url: forged }).pipe(
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+          assert.strictEqual(harErr._tag, "HarError")
+          if (harErr._tag === "HarError") assert.strictEqual(harErr.reason._tag, "InvalidInput")
+          if (preset === "strict") assertNoSecrets(harErr.message, "strict Har.record forged URLPattern")
+        }
       }
     })).pipe(Effect.provide(Browser.layerTest(""))))
 

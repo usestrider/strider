@@ -265,16 +265,22 @@ describe("A URLPattern filter", () => {
     assert.strictEqual(UrlPattern.tryCompile(badSource)._tag, "Failure")
 
     let protocolToStrings = 0
-    const coercedPattern = new URLPattern({ protocol: "https", hostname: "shop.example", pathname: "/api" })
-    Object.defineProperty(coercedPattern, "protocol", {
-      get: () => ({
-        toString: () => {
-          protocolToStrings += 1
-          return "https"
+    const coercedPattern = {
+      [Symbol.toStringTag]: "URLPattern",
+      get protocol() {
+        return {
+          toString: () => {
+            protocolToStrings += 1
+            return "https"
+          }
         }
-      })
-    })
-    Object.defineProperty(coercedPattern, "pathname", { get: () => undefined })
+      },
+      hostname: "shop.example",
+      get pathname() {
+        return undefined
+      },
+      test: () => true
+    }
     const coercedSnap = UrlPattern.snapshot(coercedPattern)
     assert.strictEqual(protocolToStrings, 1)
     assert.strictEqual(
@@ -287,18 +293,150 @@ describe("A URLPattern filter", () => {
     )
     assert.strictEqual(protocolToStrings, 1)
 
-    const numericProtocol = new URLPattern({ pathname: "/api" })
-    Object.defineProperty(numericProtocol, "protocol", { get: () => 42 })
+    const numericProtocol = {
+      [Symbol.toStringTag]: "URLPattern",
+      get protocol() {
+        return 42
+      },
+      pathname: "/api",
+      test: () => true
+    }
     const numericSnap = UrlPattern.snapshot(numericProtocol)
     assert.strictEqual(Redaction.routePattern(numericSnap, "strict"), "REDACTED")
     assert.strictEqual(Redaction.routePattern(numericSnap, "local"), `URLPattern { protocol: "42", pathname: "/api" }`)
 
-    const throwingComponent = new URLPattern({ pathname: "/api" })
-    Object.defineProperty(throwingComponent, "pathname", {
-      get: () => {
+    const throwingComponent = {
+      [Symbol.toStringTag]: "URLPattern",
+      get pathname() {
         throw new Error("secret-component")
+      },
+      test: () => true
+    }
+    assert.deepStrictEqual(UrlPattern.snapshot(throwingComponent), { _tag: "Other", description: "[Unreadable]" })
+  })
+
+  it("ignores shadowed getters and .test on native URLPattern instances", () => {
+    const jsPattern = new URLPattern({ protocol: "javascript", pathname: "secret-payload" })
+    Object.defineProperty(jsPattern, "protocol", { get: () => "https" })
+    Object.defineProperty(jsPattern, "hostname", { get: () => 42 })
+    Object.defineProperty(jsPattern, "pathname", {
+      get: () => {
+        throw new Error("should-not-run")
       }
     })
-    assert.deepStrictEqual(UrlPattern.snapshot(throwingComponent), { _tag: "Other", description: "[Unreadable]" })
+    Object.defineProperty(jsPattern, "test", { value: () => false })
+    Object.defineProperty(jsPattern, Symbol.toStringTag, {
+      get: () => {
+        throw new Error("tag-should-not-run")
+      }
+    })
+
+    assert.isTrue(UrlPattern.isUrlPatternObject(jsPattern))
+    const prepared = UrlPattern.prepare(jsPattern)
+    assert.strictEqual(Redaction.routePattern(prepared.snapshot, "strict"), "REDACTED")
+    assert.strictEqual(
+      Redaction.routePattern(prepared.snapshot, "local"),
+      `URLPattern { protocol: "javascript", pathname: "secret-payload" }`
+    )
+    assert.isTrue(prepared.compile()("javascript:secret-payload"))
+    assert.isFalse(prepared.compile()("https://example.test/"))
+  })
+
+  it("validates .test on foreign tagged URLPattern objects", () => {
+    const missingTest = { [Symbol.toStringTag]: "URLPattern", protocol: "https", hostname: "shop.example" }
+    const preparedMissing = UrlPattern.prepare(missingTest as unknown as URLPattern)
+    assert.throws(() => preparedMissing.compile(), /Expected a string, a RegExp, or a URLPattern/)
+    const triedMissing = UrlPattern.tryCompile(missingTest as unknown as URLPattern)
+    assert.strictEqual(triedMissing._tag, "Failure")
+    if (triedMissing._tag === "Failure") {
+      assert.strictEqual(
+        Redaction.routePattern(triedMissing.snapshot, "strict"),
+        `URLPattern { protocol: "https", hostname: "shop.example" }`
+      )
+      assert.include(String(triedMissing.error), "Expected a string, a RegExp, or a URLPattern")
+    }
+
+    const testError = new Error("secret-test-getter")
+    const throwingTest = {
+      [Symbol.toStringTag]: "URLPattern",
+      protocol: "https",
+      hostname: "shop.example",
+      get test() {
+        throw testError
+      }
+    }
+    const triedThrowing = UrlPattern.tryCompile(throwingTest as unknown as URLPattern)
+    assert.strictEqual(triedThrowing._tag, "Failure")
+    if (triedThrowing._tag === "Failure") {
+      assert.strictEqual(triedThrowing.error, testError)
+      assert.strictEqual(
+        UrlPattern.compileHint(triedThrowing.snapshot, triedThrowing.error, "strict"),
+        `URLPattern { protocol: "https", hostname: "shop.example" } doesn't compile`
+      )
+    }
+    assert.throws(() => UrlPattern.compile(throwingTest as unknown as URLPattern), /secret-test-getter/)
+  })
+
+  it("formats rejected objects without re-reading Symbol.toStringTag and mirrors ToPrimitive", () => {
+    const crossRealm = vm.runInNewContext(`
+      let reads = 0;
+      ({
+        get reads() { return reads; },
+        obj: {
+          get [Symbol.toStringTag]() {
+            return ++reads === 1 ? "CrossFirst" : "CrossSecond";
+          }
+        }
+      })
+    `) as { readonly reads: number; readonly obj: unknown }
+    const crossTried = UrlPattern.tryCompile(crossRealm.obj as URLPattern)
+    assert.strictEqual(crossTried._tag, "Failure")
+    assert.strictEqual(crossRealm.reads, 1)
+    if (crossTried._tag === "Failure") {
+      assert.strictEqual(Redaction.routePattern(crossTried.snapshot, "local"), "[object CrossFirst]")
+    }
+
+    assert.strictEqual(UrlPattern.describe(Object.create(null)), "[Unreadable]")
+    assert.strictEqual(
+      UrlPattern.describe(Object.assign(Object.create(null), { valueOf: () => "null-proto-value" })),
+      "null-proto-value"
+    )
+    assert.strictEqual(
+      UrlPattern.describe({ toString: () => ({}), valueOf: () => 42 }),
+      "42"
+    )
+    assert.strictEqual(
+      UrlPattern.describe({ [Symbol.toPrimitive]: (hint: string) => `prim:${hint}` }),
+      "prim:string"
+    )
+    assert.strictEqual(
+      UrlPattern.describe({ [Symbol.toPrimitive]: () => Symbol("nope") }),
+      "[Unreadable]"
+    )
+    assert.strictEqual(
+      UrlPattern.describe({ [Symbol.toPrimitive]: () => ({}) }),
+      "[Unreadable]"
+    )
+    assert.strictEqual(
+      UrlPattern.describe({ toString: () => Symbol("nope") }),
+      "[Unreadable]"
+    )
+
+    const tagError = new Error("secret-tag-error")
+    let tagReads = 0
+    const throwingTag = {
+      get [Symbol.toStringTag]() {
+        tagReads += 1
+        throw tagError
+      }
+    }
+    assert.isFalse(UrlPattern.isRegExp(throwingTag))
+    assert.isFalse(UrlPattern.isUrlPatternObject(throwingTag))
+    tagReads = 0
+    const prepared = UrlPattern.prepare(throwingTag as unknown as URLPattern)
+    assert.deepStrictEqual(prepared.snapshot, { _tag: "Other", description: "[Unreadable]" })
+    assert.strictEqual(tagReads, 1)
+    assert.throws(() => prepared.compile(), /secret-tag-error/)
+    assert.strictEqual(tagReads, 1)
   })
 })
