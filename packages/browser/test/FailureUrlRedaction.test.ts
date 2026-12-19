@@ -385,6 +385,26 @@ describe("diagnostics for navigation and tag failures", () => {
     }).pipe(Effect.scoped, Effect.provide(invalidSelectorLayer(css)))
   })
 
+  it.effect("strict locator descriptions keep ordinary selector and text values that only resemble a scheme", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      for (
+        const locator of [
+          page.locator(`div[style="color:red"]`),
+          page.locator(`[title="Note: hello"]`),
+          page.locator(`[data-state='open:true']`),
+          page.getByText("About: our team"),
+          page.getByLabel("Tel:"),
+          page.getByText("SMS: 555")
+        ]
+      ) {
+        const local = yield* locator.readText.pipe(Diagnostics.withPreset("local"), Effect.flip)
+        const strict = yield* locator.readText.pipe(Diagnostics.withPreset("strict"), Effect.flip)
+        assert(Locator.isLocatorError(local) && Locator.isLocatorError(strict))
+        expect.soft(strict.locator, local.locator).toBe(local.locator)
+      }
+    }).pipe(Effect.scoped, Effect.provide(invalidSelectorLayer("div"))))
+
   it("locator descriptions withhold non-authority URLs under strict, as other URL fields do", () => {
     for (
       const href of [
