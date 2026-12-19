@@ -189,12 +189,20 @@ it.each([
   { mode: "--record", example: "comma-only", args: ["--record", "--only", ", ,"] },
   { mode: "--record", example: "flag-like", args: ["--only", "--record"] },
   { mode: "--upload", example: "flag-like", args: ["--only", "--upload"] },
+  // Accepting the attached value would select a local-only scenario. Rejecting that spelling is also safe.
+  {
+    mode: "--upload",
+    example: "attached local-only name",
+    args: ["--upload", "--only=login"],
+    message: /--only|none of the selected scenarios use a recording/i
+  },
+  { mode: "--upload", example: "attached empty value", args: ["--upload", "--only="] },
   { mode: "run", example: "missing", args: ["--only"] },
   { mode: "run", example: "empty", args: ["--only", ""] },
   { mode: "run", example: "flag-like", args: ["--only", "--runs", "1"] }
 ])(
-  "rejects $mode with a $example --only value before running",
-  ({ args }) => {
+  "rejects $mode with $example --only input before running",
+  ({ args, message }) => {
     const child = spawnSync(
       process.execPath,
       [path.resolve(import.meta.dirname, "../src/bin.ts"), ...args],
@@ -209,7 +217,7 @@ it.each([
       }
     )
     expect(child.status).toBe(1)
-    expect(child.stderr).toMatch(/--only|scenario names/i)
+    expect(child.stderr).toMatch(message ?? /--only|scenario names/i)
     expect(child.stderr).not.toContain("--upload needs")
     expect(child.stdout).not.toContain("recording ")
   }
