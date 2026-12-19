@@ -397,9 +397,9 @@ const controlsPlaywright = async (browser: Playwright.Browser, _: string, files:
 }
 // #endregion
 
-// #region saucedemo/strider
 const saucedemo = "https://www.saucedemo.com/"
 
+// #region saucedemo/strider
 const saucedemoStrider = Effect.fn("saucedemo")(function*(_: string, files: Files) {
   const context = yield* Browser.newContext()
   yield* context.route("**/*", yield* Route.fromHar(files.recording("saucedemo")))
@@ -467,7 +467,6 @@ const saucedemoPlaywright = async (browser: Playwright.Browser, _: string, files
 }
 // #endregion
 
-// #region books-toscrape/strider
 const booksHome = "https://books.toscrape.com/"
 const booksCategories = [
   {
@@ -488,6 +487,7 @@ const parsePence = (price: string): number => {
   return Number(match[1]) * 100 + Number(match[2])
 }
 
+// #region books-toscrape/strider
 const booksToscrapeStrider = Effect.fn("books-toscrape")(function*(_: string, files: Files) {
   const context = yield* Browser.newContext()
   yield* context.route("**/*", yield* Route.fromHar(files.recording("books-toscrape")))
@@ -549,9 +549,9 @@ const booksToscrapePlaywright = async (browser: Playwright.Browser, _: string, f
 }
 // #endregion
 
-// #region todomvc/strider
 const todomvc = "https://todomvc.com/examples/react/dist/"
 
+// #region todomvc/strider
 const todomvcStrider = Effect.fn("todomvc")(function*(_: string, files: Files) {
   const context = yield* Browser.newContext()
   yield* context.route("**/*", yield* Route.fromHar(files.recording("todomvc")))
@@ -631,9 +631,9 @@ const todomvcPlaywright = async (browser: Playwright.Browser, _: string, files: 
 }
 // #endregion
 
-// #region the-internet-iframe/strider
 const theInternetIframe = `${theInternet}/iframe`
 
+// #region the-internet-iframe/strider
 const theInternetIframeStrider = Effect.fn("the-internet-iframe")(function*(_: string, files: Files) {
   const context = yield* Browser.newContext()
   yield* context.route("**/*", yield* Route.fromHar(files.recording("the-internet-workflows")))
@@ -683,9 +683,9 @@ const theInternetIframePlaywright = async (browser: Playwright.Browser, _: strin
 }
 // #endregion
 
-// #region the-internet-drag/strider
 const theInternetDrag = `${theInternet}/drag_and_drop`
 
+// #region the-internet-drag/strider
 const theInternetDragStrider = Effect.fn("the-internet-drag")(function*(_: string, files: Files) {
   const context = yield* Browser.newContext()
   yield* context.route("**/*", yield* Route.fromHar(files.recording("the-internet-workflows")))
@@ -727,11 +727,11 @@ const theInternetDragPlaywright = async (browser: Playwright.Browser, _: string,
 }
 // #endregion
 
-// #region the-internet-scroll/strider
 const theInternetScroll = `${theInternet}/infinite_scroll`
 const scrollViewport = { width: 1280, height: 720 } as const
 const openingWords = (text: string) => text.trim().split(/\s+/).slice(0, 4).join(" ")
 
+// #region the-internet-scroll/strider
 const theInternetScrollStrider = Effect.fn("the-internet-scroll")(function*(_: string, files: Files) {
   const context = yield* Browser.newContext({ emulation: { viewport: scrollViewport } })
   yield* context.route("**/*", yield* Route.fromHar(files.recording("the-internet-workflows")))
@@ -781,9 +781,9 @@ const theInternetScrollPlaywright = async (browser: Playwright.Browser, _: strin
 }
 // #endregion
 
-// #region the-internet-tables/strider
 const theInternetTables = `${theInternet}/tables`
 
+// #region the-internet-tables/strider
 const theInternetTablesStrider = Effect.fn("the-internet-tables")(function*(_: string, files: Files) {
   const context = yield* Browser.newContext()
   yield* context.route("**/*", yield* Route.fromHar(files.recording("the-internet-workflows")))
@@ -1160,7 +1160,7 @@ export const scenarios: ReadonlyArray<Scenario> = [
     title: "The Internet's HTML drag and drop",
     description: "Swaps the two draggable columns three times with default dragTo and verifies the headers each time.",
     expected: "B-A,A-B,B-A",
-    chromiumOnly: "native HTML drag and drop (input.dragAndDrop) is unsupported on Firefox",
+    chromiumOnly: "Strider's Firefox backend does not support native HTML drag and drop (input.dragAndDrop)",
     recording: "the-internet-workflows",
     requiredPages: [theInternetDrag],
     strider: theInternetDragStrider,
