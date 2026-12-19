@@ -16,8 +16,8 @@ explain how to reuse cookies and storage or attach to an existing profile. When 
 ephemeral session.
 
 **How to migrate:**
-- Clicking and typing require a launched MiniBrowser. Use `StorageState` (or `strider state save <file>` and
-  `strider start --webkit <MiniBrowser> --state <file>`) to reuse cookies and storage between launches.
+- Clicking and typing require a launched MiniBrowser. Use `StorageState` (or `strider -s <session> state save <file>`
+  and `strider start --name <name> --webkit <MiniBrowser> --state <file>`) to reuse cookies and storage between launches.
 - Use `temporaryDirectory` to choose where launched MiniBrowser processes create their temporary XDG directories.
 - To inspect or navigate a persistent profile, start MiniBrowser outside Strider with `--profile-dir` and attach to
-  its inspector HTTP endpoint with `WebKit.layerAttach` or `strider start --attach`.
+  its inspector HTTP endpoint with `WebKit.layerAttach` or `strider start --name <name> --attach <endpoint>`.

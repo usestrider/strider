@@ -65,7 +65,7 @@ export const automationArguments = (executablePath: string): Option.Option<Reado
   executablePath.split(/[\\/]/).at(-1) === "MiniBrowser" ? Option.some(["--automation"]) : Option.none()
 
 const profileMigrationHint =
-  "Clicking and typing require a launched MiniBrowser. Use StorageState to reuse cookies and storage between launches, or strider state save <file> and strider start --webkit <MiniBrowser> --state <file> in the CLI. To inspect or navigate a persistent profile, start MiniBrowser outside Strider with --profile-dir and attach to its inspector HTTP endpoint with WebKit.layerAttach or strider start --attach <endpoint>."
+  "Clicking and typing require a launched MiniBrowser. Use StorageState to reuse cookies and storage between launches, or strider -s <session> state save <file> and strider start --name <name> --webkit <MiniBrowser> --state <file> in the CLI. To inspect or navigate a persistent profile, start MiniBrowser outside Strider with --profile-dir and attach to its inspector HTTP endpoint with WebKit.layerAttach or strider start --name <name> --attach <endpoint>."
 
 /**
  * MiniBrowser's command line, which GLib parses. A `--` doesn't always end its switches: an option that needs a value
