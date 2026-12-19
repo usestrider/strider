@@ -5,7 +5,9 @@ import type * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Semaphore from "effect/Semaphore"
+import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import * as TestClock from "effect/testing/TestClock"
 import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
@@ -14,6 +16,7 @@ import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Declarations from "../src/internal/declarations.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as WebKitAdapter from "../src/internal/webkitAdapter.ts"
 import * as Focus from "../src/internal/webkitAdapter/automation.ts"
 import { declare } from "../src/internal/webkitAdapter/declare.ts"
 import * as State from "../src/internal/webkitAdapter/state.ts"
@@ -23,6 +26,7 @@ import type * as WebKitAutomation from "../src/internal/webkitAutomation.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import * as L1Target from "../src/Target.ts"
 import type * as Automation from "../src/webkit-automation-protocol/Automation.ts"
+import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
 
 const declaration: Adapter.Declaration = { _tag: "Override", override: { _tag: "FocusEmulation", enabled: true } }
 
@@ -807,6 +811,92 @@ describe("WebKit focus confirmation", () => {
       assert.isDefined(setup())
       assert.isDefined(popup.initialization)
       assert.isFalse(yield* Deferred.isDone(popup.initialization!))
+    }))
+
+  it.effect("writes a popup's initial-load declarations while the page proxy's pause reply is pending", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const ready = yield* Deferred.make<void>()
+      const connecting = yield* WebKitAdapter.connect(browser.transport, {
+        ownership: "launched",
+        sink: (fact) =>
+          fact._tag === "PageReady" ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid) : Effect.void,
+        automation: {
+          first: {
+            browserName: "MiniBrowser",
+            browserVersion: "2.54.1",
+            automation: { subscribe: () => Effect.succeed(Stream.empty) }
+          }
+        } as unknown as WebKitAutomation.Group
+      }).pipe(Effect.forkChild)
+      const enable = yield* browser.next
+      assert.strictEqual(enable.method, "Envelope.enable")
+      yield* browser.receive({ id: enable.id, result: {} })
+      const connection = yield* Fiber.join(connecting)
+      const scope = { _tag: "UserContext", context: connection.defaultContext } as const
+      yield* connection.declare(scope, {
+        _tag: "Override",
+        override: { _tag: "ExtraHeaders", headers: { foo: "bar" } }
+      })
+      yield* connection.declare(scope, {
+        _tag: "InitScript",
+        source: "window.injected = 123",
+        world: { _tag: "Main" },
+        phase: "user",
+        timing: "beforeAuthorScript",
+        workers: false,
+        after: []
+      })
+      yield* connection.declare(scope, { _tag: "Intercept", patterns: ["*"], phases: ["request"] })
+      yield* browser.receive({
+        method: "Envelope.pageProxyCreated",
+        params: { pageProxyId: "5", browserContextId: "default" }
+      })
+      const pause = yield* browser.next
+      assert.strictEqual(pause.method, "Target.setPauseOnStart")
+      yield* browser.receive({
+        pageProxyId: "5",
+        method: "Target.targetCreated",
+        params: { targetInfo: { targetId: "popup", type: "page" } }
+      })
+      const methods = [
+        "Page.enable",
+        "Page.getResourceTree",
+        "Network.enable",
+        "Network.setExtraHTTPHeaders",
+        "Page.setBootstrapScript",
+        "Network.setInterceptionEnabled",
+        "Network.addInterception",
+        "Runtime.enable",
+        "Console.enable",
+        "Worker.enable",
+        "Runtime.evaluate"
+      ]
+      yield* TestClock.adjust(0)
+      assert.strictEqual(yield* browser.pending, methods.length, "all setup writes must precede every reply")
+      const commands = yield* Effect.forEach(methods, (method) =>
+        Effect.map(browser.next, (sent) => {
+          assert.strictEqual(sent.method, "Target.sendMessageToTarget")
+          assert.strictEqual(sent.params?.targetId, "popup")
+          const command = JSON.parse(sent.params!.message as string) as Sent
+          assert.strictEqual(command.method, method)
+          return command
+        }))
+      assert.isFalse(yield* Deferred.isDone(ready))
+      yield* browser.receive({ pageProxyId: "5", id: pause.id, result: {} })
+      for (const { id, method } of commands) {
+        const result = method === "Page.getResourceTree"
+          ? { frameTree: { frame: { id: "frame", loaderId: "loader", url: "about:blank", securityOrigin: "" } } }
+          : method === "Runtime.evaluate"
+          ? { result: { type: "string", value: "complete" } }
+          : {}
+        yield* browser.receive({
+          pageProxyId: "5",
+          method: "Target.dispatchMessageFromTarget",
+          params: { targetId: "popup", message: JSON.stringify({ id, result }) }
+        })
+      }
+      yield* Deferred.await(ready)
     }))
 
   for (const reject of [false, true]) {
