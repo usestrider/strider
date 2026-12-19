@@ -44,6 +44,7 @@ with the same viewport and DPR.
 | `routed-scripts`         | With a page route no request matches, load a local document with 100 uncached scripts through `load`            |
 | `routed-workers`         | With a page route no request matches, load a document that starts 20 dedicated workers until each has answered  |
 | `evaluate`               | 20 sequential main-world evaluations returning small objects; time per batch                                    |
+| `evaluate-warm`          | 20 sequential main-world evaluations returning small objects after one untimed no-op warmup; time per batch     |
 | `locator-read`           | 20 sequential role locator text reads; time per batch                                                           |
 | `locator-values`         | 20 sequential input value reads across distinct elements; time per batch                                        |
 | `read-snapshot-100`      | One synchronous main-world query returning 100 inputs × four properties                                         |
@@ -62,7 +63,10 @@ initial navigation and cleanup are outside timing. Results are checked after the
 each evaluation/read in a batch, image load counts, and screenshot format and dimensions. Warmups are checked
 too. Cases stop on the first failure; the report marks an incomplete run as an error.
 
-The query/read controls retain `evaluate` (small objects) and `locator-read` (one repeated role query).
+The query/read controls retain `evaluate` (small objects), `evaluate-warm` (the same twenty small-object evaluations
+after one untimed main-world no-op warmup, which excludes first-call initialization without acting as a rendering
+barrier), and `locator-read` (one repeated role query). `--only queries` selects `evaluate`, `evaluate-warm`,
+`locator-read`, `locator-values`, `read-snapshot-100` and `read-snapshot-1000`.
 `locator-values` reads distinct inputs independently and sequentially: each operation can observe a later moment.
 It compares Strider `readValue` with Playwright `inputValue`, including each library's normal locator resolution.
 The snapshot cases instead use Strider `evaluateInMainWorld` and Playwright `page.evaluate` with the identical
@@ -541,11 +545,17 @@ input-heavy fixture. Without a controlled test, do not assign those events to ca
 to PNG readback, screenshots, or Playwright as a whole. Record setup cost and setup-plus-query latency too.
 
 `boundary-trace` collects each browser's renderer events independently, with clock-sync brackets and recorded
-setup/timing windows. Both now use the same category list from `query-profile-config.ts`, also recorded in reports.
-Historical boundary traces through commit `c66ef71` used `v8`, `devtools.timeline`,
+setup/timing windows. Both Strider and Playwright now pass the identical shared `traceStartOptions` from
+`query-profile-config.ts` (`traceConfig` with `recordMode: "recordAsMuchAsPossible"` and `includedCategories` from
+`traceCategories`, plus `transferMode: "ReportEvents"`), check `Tracing.start`, `Tracing.recordClockSyncMarker` and
+`Tracing.end` for protocol errors, capture `Tracing.tracingComplete` parameters, and validate each trace with
+`verifyTrace` before marking the report `completed`. Both `traceStartOptions` and completion metadata are recorded in
+reports. Historical boundary traces through commit `c66ef71` used `v8`, `devtools.timeline`,
 `disabled-by-default-devtools.timeline`, `disabled-by-default-v8.runtime_stats` and `blink.console` for Strider,
-but only `devtools.timeline` and `disabled-by-default-devtools.timeline` for Playwright. Keep those artifacts and
-measurements unchanged; their different tracing overhead limits cross-library duration comparisons.
+but only `devtools.timeline` and `disabled-by-default-devtools.timeline` for Playwright; later traces prior to
+`traceStartOptions` alignment shared categories while requesting `record-as-much-as-possible` only on Strider and
+skipping `dataLossOccurred` validation. Keep those artifacts and measurements unchanged; their different tracing
+overhead limits cross-library duration comparisons.
 
 Map local document requests to renderer processes, then check setup and operation windows for layout, pre-paint
 and paint. Keep traces separate from ordinary wall-time comparisons. Report whether rendering overlapped timing
@@ -559,10 +569,14 @@ alternating libraries and rotating boundary order. Existing modes and defaults a
 The warmed boundary excludes first-call initialization; it is not a rendering barrier.
 Wire send/reply intervals include scheduling, transport and browser work and cannot identify serialization time.
 Reply-to-next-send intervals include host continuation work, observers and scheduling; their residual is not an Effect cost.
-No renderer traces are required for this host/wire partition. Current trace runs share categories but still use
-different recording options: only Strider requests `record-as-much-as-possible`. They do not validate
-`dataLossOccurred` or reject missing events. Align the recording options and add checks that reject data loss
-and missing events before relying on new traces.
+No renderer traces are required for this host/wire partition.
+
+`trace` captures Strider alone. `boundary-trace` captures Strider and Playwright with identical `traceStartOptions`.
+For each trace it collects, the profiler checks `Tracing.start`, `Tracing.recordClockSyncMarker` and `Tracing.end`
+for protocol errors. Before marking the report `completed`, `verifyTrace` requires each trace to have a
+`Tracing.tracingComplete` event with `dataLossOccurred: false`, valid host-clock bounds for the sync marker, a
+matching `clock_sync` marker with a finite timestamp, and at least one named event with a finite timestamp outside
+the `clock_sync` and `__metadata` events.
 
 In these captures Strider's send observer precedes transport enqueueing; Playwright's checked send
 observer precedes its pipe write. Send-to-reply comparisons therefore include different host transport

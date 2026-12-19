@@ -744,6 +744,15 @@ export const conformance = (backend: Backend) =>
             })
             assert(thrown._tag === "Exception")
             assert.include(thrown.text, "out of range")
+            const thrownNegativeZero = yield* world.adapter.evaluate(realm, {
+              functionDeclaration: "() => { throw -0 }",
+              arguments: [],
+              awaitPromise: false,
+              result: "value",
+              userActivation: false
+            })
+            assert(thrownNegativeZero._tag === "Exception")
+            assert.deepStrictEqual(thrownNegativeZero.exception, { type: "number", value: "-0" })
             const node = yield* world.adapter.evaluate(realm, {
               functionDeclaration: "() => document.querySelector('#f')",
               arguments: [],
@@ -773,6 +782,34 @@ export const conformance = (backend: Backend) =>
             })
             assert.deepStrictEqual(incremented, { _tag: "Value", value: { type: "number", value: 42 } })
             yield* world.adapter.releaseHandles([handle.value.handle])
+            const primitives: ReadonlyArray<readonly [string, Adapter.RemoteValue]> = [
+              ["Infinity", { type: "number", value: "Infinity" }],
+              ["-Infinity", { type: "number", value: "-Infinity" }],
+              ["NaN", { type: "number", value: "NaN" }],
+              ["-0", { type: "number", value: "-0" }],
+              ["7n", { type: "bigint", value: "7" }],
+              ["null", { type: "null" }],
+              ["undefined", { type: "undefined" }]
+            ]
+            for (const [source, expected] of primitives) {
+              const held = yield* world.adapter.evaluate(realm, {
+                functionDeclaration: `() => ${source}`,
+                arguments: [],
+                awaitPromise: false,
+                result: "handle",
+                userActivation: false
+              })
+              assert(held._tag === "Value", source)
+              assert.deepStrictEqual(held.value, expected, source)
+              const same = yield* world.adapter.evaluate(realm, {
+                functionDeclaration: `(held) => Object.is(held, ${source})`,
+                arguments: [{ _tag: "Value", value: held.value }],
+                awaitPromise: false,
+                result: "value",
+                userActivation: false
+              })
+              assert.deepStrictEqual(same, { _tag: "Value", value: { type: "boolean", value: true } }, source)
+            }
             // Probe 20: activation during the call is what every backend grants; Chromium also keeps it sticky
             assert.isFalse(yield* evaluate(world, page, "() => navigator.userActivation.isActive"))
             assert.isTrue(yield* evaluate(world, page, "() => navigator.userActivation.isActive", true))

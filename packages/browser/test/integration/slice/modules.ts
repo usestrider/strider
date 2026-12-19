@@ -863,6 +863,30 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      it.effect(
+        "reports a console message logged immediately when a popup opens",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const logged = yield* ConsoleMessage.next(page.context, { level: "log" }).pipe(Deadline.within("5 seconds"))
+            const opened = yield* page.context.pages
+              .waitFor((pages) => pages.some((other) => other.id !== page.id))
+              .pipe(
+                Effect.map((pages) => pages.find((other) => other.id !== page.id)!),
+                Effect.forkScoped
+              )
+            yield* page.evaluateInMainWorld(() => {
+              window.open("javascript:console.log(\"from popup\")")
+            }).pipe(Page.withUserGesture)
+            const popup = yield* Fiber.join(opened)
+            yield* Effect.addFinalizer(() => popup.close().pipe(Effect.ignore))
+            const message = yield* logged
+            assert.strictEqual(message.text, "from popup")
+            assert.deepStrictEqual(message.origin, { _tag: "Page", page: popup.id })
+          })),
+        timeout
+      )
+
       // Whether the browser sends an uncaught exception's thrown value, which tells an Error from a string: partly
       // means for a script of the page's own origin, not one from another origin served without CORS, nor a timer an
       // evaluation started
