@@ -241,7 +241,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("cookies.partitioned.crossSiteAncestor", "unsupported", ["WebKit doesn't report partitioned cookies"]),
       entry("cookies.nameless", "supported"),
       entry("storageState.opfs", "unsupported", [
-        "the MiniBrowser has no navigator.storage, so no origin-private file system"
+        "WebKitGTK disables StorageAPI and FileSystem by default (so navigator.storage is absent), and MiniBrowser's ephemeral automation session rejects navigator.storage.getDirectory(); Strider refuses OPFS restores on stock WebKit even when attached to a persistent session with StorageAPI and FileSystem enabled"
       ]),
       entry("storageState.closedFileHistory", "unsupported", [
         "file storage and file-top child partitions survive page closure; replacement refuses for the context lifetime"
@@ -397,12 +397,16 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
       "WebKitGTK hands a started drag to GTK's drag and drop, which Automation's synthesized mouse doesn't drive"
     ]],
     "input.touch": ["unsupported", ["WebKitGTK builds its Automation without touch"]],
-    prompts: ["partial", ["a dialog's kind and default text aren't reported"]],
-    "prompts.kind": ["unsupported", [
-      "every dialog is Unknown: stock WebKit's Automation says one is open, not which kind"
+    // `WebPageProxy::runBeforeUnloadConfirmPanel` allows every automated page to unload on navigation, reload, or
+    // close, as WebDriver dismisses beforeunload prompts implicitly; this limits `prompts` and makes
+    // `close.runBeforeUnload` unsupported.
+    prompts: ["partial", [
+      "a dialog's kind and default text aren't reported",
+      "stock WebKit answers leave for every automated page, so beforeunload prompts never open on navigation, reload, or close"
     ]],
-    // `WebPageProxy::runBeforeUnloadConfirmPanel` allows every automated page to unload, as WebDriver dismisses
-    // beforeunload prompts implicitly
+    "prompts.kind": ["unsupported", [
+      "every dialog that opens is Unknown: stock WebKit's Automation says an alert, confirm, or prompt is open, not which kind"
+    ]],
     "close.runBeforeUnload": ["unsupported", [
       "stock WebKit answers leave for every automated page, so the beforeunload prompt never opens"
     ]],

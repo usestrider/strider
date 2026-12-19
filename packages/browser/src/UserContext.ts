@@ -264,10 +264,11 @@ export interface UserContext extends ObservedUserContext {
    * virtual authenticators refuse before mutation: their credentials are outside StorageState, and replacement does
    * not invalidate their live scoped handles. Non-HTTP(S) storage and opaque ancestor partitions refuse. Clears cookies, localStorage, IndexedDB, and available origin-private
    * files for incoming and previously visited origins and partitions, then writes the supplied state, its
-   * origin-private files included. A state with files refuses before mutation, with `Unsupported`
-   * (`storageState.opfs`), where the browser has none (stock WebKit), and for an origin that can't be a secure
-   * context: one that isn't HTTPS or HTTP on a loopback host such as `localhost` or `127.0.0.1`, or, for a
-   * partitioned origin, whose top-level origin isn't. A cookie with an empty name refuses before mutation, with
+   * origin-private files included. Strider refuses a state containing origin-private files before mutation, with
+   * `Unsupported` (`storageState.opfs`), on stock WebKit (where `storageState.opfs` is `unsupported`, including on a
+   * persistent attach where the page exposes them), and for an origin that can't be a secure context: one that isn't
+   * HTTPS or HTTP on a loopback host such as `localhost` or `127.0.0.1`, or, for a partitioned origin, whose top-level
+   * origin isn't. A cookie with an empty name refuses before mutation, with
    * `Unsupported` (`cookies.nameless`), where the browser can't set one (Firefox). A `SameSite=None` cookie that
    * isn't `Secure`, which browsers refuse, refuses before mutation with `InvalidInput`, on every browser.
    * Existing-page sessionStorage, HTTP cache, and service-worker registrations are unchanged.

@@ -90,10 +90,12 @@ interface ErrorMatcher {
 - **Ordered sends with overlapping replies.** The internal session's `sendOrdered` writes its commands to the
   transport in order as one step, which interruption doesn't split, then waits for every reply, regardless of reply
   order. A failure or interruption then stops waiting; what was written can't be taken back.
-  CDP uses this for a single move/press/release click at one point, without held buttons or modifier transitions.
-  Pages with child frames or HTML drag interception enabled, drags, multiple clicks, and other input sequences
-  keep their sequential dispatch. The frame restriction also applies to coordinate clicks, whose target frame
-  is unknown before dispatch. Generated commands and the public protocol session API are unchanged.
+  CDP uses this to overlap the move and first press of a plain click sequence (one or more same-point, same-button,
+  same-modifier press/release pairs without held buttons, stepped moves, or modifier transitions), awaiting each
+  release after its press and each subsequent pair in order. Pages with child frames, active drags, or HTML drag
+  interception enabled, drags, stepped moves, and other input sequences keep their sequential dispatch. The frame
+  restriction also applies to coordinate clicks, whose target frame is unknown before dispatch. Generated commands
+  and the public protocol session API are unchanged.
 - **Pointer input into an out-of-process frame goes on that frame's session.** Chromium picks the target of input sent
   on the page's session in its browser process, from hit-test data that includes an out-of-process frame only after
   the frame has been drawn; an event sent earlier reaches the parent's iframe element, and a click can split between
