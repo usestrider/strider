@@ -1,6 +1,8 @@
 /** `Url.Pattern`'s exact URLs, compared as the browser writes a URL. */
 import { assert, describe, it } from "@effect/vitest"
+import * as Effect from "effect/Effect"
 import * as vm from "node:vm"
+import { Browser, Diagnostics, Route } from "../src/index.ts"
 import * as Redaction from "../src/internal/redaction.ts"
 import * as UrlPattern from "../src/internal/urlPattern.ts"
 
@@ -315,7 +317,7 @@ describe("A URLPattern filter", () => {
     assert.deepStrictEqual(UrlPattern.snapshot(throwingComponent), { _tag: "Other", description: "[Unreadable]" })
   })
 
-  it("ignores shadowed getters and .test on native URLPattern instances", () => {
+  it("ignores shadowed component getters and tags on native URLPattern instances", () => {
     const jsPattern = new URLPattern({ protocol: "javascript", pathname: "secret-payload" })
     Object.defineProperty(jsPattern, "protocol", { get: () => "https" })
     Object.defineProperty(jsPattern, "hostname", { get: () => 42 })
@@ -324,7 +326,6 @@ describe("A URLPattern filter", () => {
         throw new Error("should-not-run")
       }
     })
-    Object.defineProperty(jsPattern, "test", { value: () => false })
     Object.defineProperty(jsPattern, Symbol.toStringTag, {
       get: () => {
         throw new Error("tag-should-not-run")
@@ -341,6 +342,66 @@ describe("A URLPattern filter", () => {
     assert.isTrue(prepared.compile()("javascript:secret-payload"))
     assert.isFalse(prepared.compile()("https://example.test/"))
   })
+
+  it("uses a native URLPattern subclass's test method", () => {
+    class ArchivePattern extends URLPattern {
+      override test(url: string): boolean {
+        return this.pathname === "/orders" && url === "https://example.test/archive"
+      }
+    }
+    const matches = UrlPattern.compile(new ArchivePattern({ pathname: "/orders" }))
+    assert.isTrue(matches("https://example.test/archive"))
+    assert.isFalse(matches("https://example.test/orders"))
+  })
+
+  it("captures a native URLPattern instance's test method once when compiling", () => {
+    const pattern = new URLPattern({ pathname: "/orders" })
+    let reads = 0
+    Object.defineProperty(pattern, "test", {
+      get() {
+        reads += 1
+        return function(this: URLPattern, url: string) {
+          assert.strictEqual(this, pattern)
+          return url === "https://example.test/archive"
+        }
+      }
+    })
+    const compiled = UrlPattern.tryCompile(pattern)
+    assert.strictEqual(compiled._tag, "Success")
+    if (compiled._tag === "Success") {
+      assert.isTrue(compiled.matches("https://example.test/archive"))
+      assert.isFalse(compiled.matches("https://example.test/orders"))
+    }
+    assert.strictEqual(reads, 1)
+  })
+
+  it.effect("rejects unreadable or non-callable native URLPattern test methods with a redacted InvalidInput", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const secret = "secret-payload"
+      for (
+        const descriptor of [
+          { value: secret },
+          {
+            get: () => {
+              throw new Error(secret)
+            }
+          }
+        ]
+      ) {
+        const pattern = new URLPattern({ protocol: "javascript", pathname: secret })
+        Object.defineProperty(pattern, "protocol", { get: () => "https" })
+        Object.defineProperty(pattern, "test", descriptor)
+        const error = yield* page.route(pattern, () => Route.fallthrough).pipe(Effect.flip)
+        assert.strictEqual(error._tag, "RouteError")
+        if (error._tag === "RouteError") {
+          const reason = error.reason
+          assert.strictEqual(reason._tag, "InvalidInput")
+          if (reason._tag === "InvalidInput") assert.include(reason.hint, "REDACTED doesn't compile")
+        }
+        assert.notInclude(error.message, secret)
+      }
+    })).pipe(Diagnostics.withPreset("strict"), Effect.provide(Browser.layerTest(""))))
 
   it("validates .test on foreign tagged URLPattern objects", () => {
     const missingTest = { [Symbol.toStringTag]: "URLPattern", protocol: "https", hostname: "shop.example" }
@@ -438,5 +499,58 @@ describe("A URLPattern filter", () => {
     assert.strictEqual(tagReads, 1)
     assert.throws(() => prepared.compile(), /secret-tag-error/)
     assert.strictEqual(tagReads, 1)
+  })
+
+  it("reuses the tag when a null-prototype object borrows another realm's Object.prototype.toString", () => {
+    const foreignToString = vm.runInNewContext("Object.prototype.toString") as () => string
+    let reads = 0
+    const filter = Object.create(null, {
+      toString: { value: foreignToString },
+      [Symbol.toStringTag]: { get: () => ++reads === 1 ? "First" : "Second" }
+    })
+    assert.strictEqual(UrlPattern.describe(filter), "[object First]")
+    assert.strictEqual(reads, 1)
+  })
+
+  it("reuses the tag when ToPrimitive calls Object.prototype.toString through another slot", () => {
+    const foreignToString = vm.runInNewContext("Object.prototype.toString") as () => string
+    for (const converter of [Object.prototype.toString, foreignToString]) {
+      for (
+        const slot of [
+          { [Symbol.toPrimitive]: converter },
+          { toString: () => ({}), valueOf: converter }
+        ]
+      ) {
+        let reads = 0
+        const filter = {
+          ...slot,
+          get [Symbol.toStringTag]() {
+            return ++reads === 1 ? "First" : "Second"
+          }
+        }
+        assert.strictEqual(UrlPattern.describe(filter), "[object First]")
+        assert.strictEqual(reads, 1)
+      }
+    }
+  })
+
+  it("calls custom, bound, and proxied toString methods", () => {
+    const custom = function toString() {
+      return "custom description"
+    }
+    assert.strictEqual(UrlPattern.describe({ toString: custom }), "custom description")
+    assert.strictEqual(
+      UrlPattern.describe({ toString: Object.prototype.toString.bind(null) }),
+      "[object Null]"
+    )
+    let reads = 0
+    const proxied = {
+      toString: new Proxy(Object.prototype.toString, {}),
+      get [Symbol.toStringTag]() {
+        return ++reads === 1 ? "First" : "Second"
+      }
+    }
+    assert.strictEqual(UrlPattern.describe(proxied), "[object Second]")
+    assert.strictEqual(reads, 2)
   })
 })
