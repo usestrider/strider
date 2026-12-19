@@ -330,6 +330,17 @@ describe("Navigation options validation", () => {
       assert.include(error.message, "waitUntil")
     })).pipe(Effect.provide(Browser.layerTest(""))))
 
+  it.effect("PageNavigation.stream and history ignore a waitUntil their filter doesn't declare", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      // Only `next` waits for readiness; `stream` and `history` take a `Filter`, which has no `waitUntil`
+      const filter = { waitUntil: invalidWaitUntil } as unknown as PageNavigation.Filter
+      const stream = yield* Effect.exit(PageNavigation.stream(page, filter))
+      assert(Exit.isSuccess(stream), `PageNavigation.stream: ${String(stream)}`)
+      const history = yield* Effect.exit(PageNavigation.history(page, filter))
+      assert(Exit.isSuccess(history), `PageNavigation.history: ${String(history)}`)
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
   it.live("Expect.toHaveURL dies with an error naming waitUntil on unknown waitUntil", () =>
     Effect.scoped(Effect.gen(function*() {
       const page = yield* Browser.newPage()
