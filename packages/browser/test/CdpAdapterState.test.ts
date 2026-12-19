@@ -6318,6 +6318,7 @@ describe("CDP request attribution snapshots", () => {
       "pause first",
       "network first",
       "worker session event loss",
+      "worker session event loss before the pause",
       "last worker detach",
       "sibling worker can still report",
       "icon wait after last worker detach",
@@ -6367,6 +6368,9 @@ describe("CDP request attribution snapshots", () => {
         const network = () =>
           handlers.apply("Network.requestWillBeSent", request, { state, target: icon ? target : worker, received: 0 })
         if (order === "network first") network()
+        // The worker's request event was among the events its session discarded; the page's pause arrives after the
+        // loss, and no event will identify it.
+        if (order === "worker session event loss before the pause") Targets.lost(state, worker.session)
         // Chromium pauses on the page with its frameId and reports the same Network id on the worker without a frameId.
         handlers.apply("Fetch.requestPaused", {
           requestId: "interception-job-18.0",
