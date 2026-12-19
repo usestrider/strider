@@ -4,7 +4,17 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Diagnostics, Har, NetworkRequest, NetworkResponse, Route, Trace, type Url } from "@usestrider/browser"
+import {
+  Browser,
+  Diagnostics,
+  Har,
+  NetworkRequest,
+  NetworkResponse,
+  Operation,
+  Route,
+  Trace,
+  type Url
+} from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Zip from "effect/encoding/Zip"
 import * as Headers from "effect/http/Headers"
@@ -857,6 +867,60 @@ describe("Additional wired APIs, traces, and edge cases", () => {
         }
       }
     })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.effect("trace export preserves the options that failed validation", () =>
+    Effect.gen(function*() {
+      const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-validation-options-"))
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const options = { baseURL: "first relative URL", origin: "first relative origin" }
+        const suppliedUrl = new URL("https://example.test/first")
+        const attempts: ReadonlyArray<readonly [string, Effect.Effect<unknown, Error, Browser.Browser | Scope.Scope>]> =
+          [
+            ["createContext", Browser.newContext(options)],
+            ["createPage", Browser.newPage(options)],
+            ["grant", page.context.grant(["clipboard-read"], options)],
+            ["listFor", page.context.cookies.listFor(suppliedUrl as unknown as string)]
+          ]
+        const expected: Record<Diagnostics.Preset, Record<string, string>> = { local: {}, strict: {} }
+        for (const [label, attempt] of attempts) {
+          const error = yield* attempt.pipe(Diagnostics.withPreset("strict"), Effect.flip)
+          expected.strict[label] = error.message
+        }
+        const trace = yield* Trace.record(page)
+        for (const [label, attempt] of attempts) {
+          const error = yield* attempt.pipe(
+            Operation.named(label, { attributes: { "browser.page.id": page.id } }),
+            Diagnostics.withPreset("local"),
+            Effect.flip
+          )
+          expected.local[label] = error.message
+        }
+        options.baseURL = "https://example.test/new-base"
+        options.origin = "https://example.test"
+        suppliedUrl.pathname = "/second"
+        const messages: Record<string, Record<string, string>> = {}
+        for (const preset of ["strict", "local"] as const) {
+          const file = path.join(folder, `${preset}.zip`)
+          yield* trace.exportTrace(file).pipe(Diagnostics.withPreset(preset))
+          const files = yield* unzip(file)
+          const events = files.get("trace.trace")!.trim().split("\n").map((line) => JSON.parse(line))
+          const exported: Record<string, string> = {}
+          for (const [label] of attempts) {
+            const step = events.find((event) => event.type === "before" && event.title === label)
+            assert.isDefined(step)
+            exported[label] = events.find((event) =>
+              event.type === "after" && event.callId === step.callId
+            ).error.message
+          }
+          messages[preset] = exported
+        }
+        assert.deepStrictEqual(messages, expected)
+      })).pipe(
+        Effect.provide(Browser.layerTest("")),
+        Effect.ensuring(Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+      )
+    }).pipe(Effect.provide(NodeServices.layer)))
 
   it.effect("strict trace export formats local-recorded opaque pattern and URL errors under strict", () =>
     Effect.gen(function*() {

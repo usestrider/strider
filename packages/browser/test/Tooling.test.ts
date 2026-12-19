@@ -298,6 +298,14 @@ describe("Diagnostics presets", () => {
     }
   })
 
+  it.effect("a caller's tagged operation attribute cannot be mistaken for an internal route snapshot", () =>
+    Effect.gen(function*() {
+      const result = yield* Effect.succeed(42).pipe(
+        PublicOperation.named("user.step", { attributes: { "browser.route.pattern": { _tag: "URLPattern" } } })
+      )
+      assert.strictEqual(result, 42)
+    }))
+
   it("shows an error whole only locally, and otherwise a redacted copy of all it holds", () => {
     const url = "http://user:secret@a.example/?token=abc"
     const inner = Object.assign(new Error(`refused ${url}`), { code: "ECONNREFUSED", port: 80, url })
