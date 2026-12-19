@@ -661,11 +661,16 @@ const isTargetGone = (error: Adapter.AdapterError): boolean =>
     (error.reason.error.reason._tag === "Rejected" && error.reason.error.reason.reason === "NoSuchTarget")
   )
 
-const closeGone = (state: State, page: PageEntry): Adapter.AdapterError =>
-  Kit.gone(
+const closeGone = (state: State, page: PageEntry, error?: Adapter.AdapterError): Adapter.AdapterError => {
+  const protocol = error?.reason._tag === "Protocol" ? error.reason.error : undefined
+  return Kit.gone(
     { _tag: "Page", id: page.id },
-    state.endedPages?.get(page.id) ?? closingReason(state, page) ?? new L1Target.Vanished({})
+    state.endedPages?.get(page.id) ??
+      Kit.sessionEndReason(state, protocol) ??
+      closingReason(state, page) ??
+      new L1Target.Vanished({})
   )
+}
 
 export const closePageLaunched = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ClosePage) {
@@ -685,7 +690,7 @@ export const closePageLaunched = Effect.fnUntraced(
       if (page.closeConfirmed) return
       const live = yield* livePageOf(state, id)
       const handle = yield* knownPageHandleOf(state, live).pipe(
-        Effect.mapError((error) => isTargetGone(error) ? closeGone(state, live) : error)
+        Effect.mapError((error) => isTargetGone(error) ? closeGone(state, live, error) : error)
       )
       yield* livePageOf(state, id)
       const process = yield* processOfContext(state, live.context)
@@ -697,7 +702,7 @@ export const closePageLaunched = Effect.fnUntraced(
             if (live.closing === closing) live.closing = undefined
           })
         ),
-        Effect.mapError((error) => isTargetGone(error) ? closeGone(state, live) : error)
+        Effect.mapError((error) => isTargetGone(error) ? closeGone(state, live, error) : error)
       )
       live.closeConfirmed = true
     }))

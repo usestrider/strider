@@ -1605,7 +1605,7 @@ describe("BidiAdapter state", () => {
       const first = yield* Contexts.closePage(state, opened.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
       yield* Deferred.await(counting)
       const second = yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
-      while (state.navigables.get("C1")!.closing === undefined) yield* Effect.yieldNow
+      while (state.navigables.get("C1")!.closePreparing !== true) yield* Effect.yieldNow
       yield* Deferred.succeed(answer, undefined)
       yield* Fiber.join(first)
       yield* Fiber.join(second)

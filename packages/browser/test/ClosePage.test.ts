@@ -141,6 +141,30 @@ describe("stock WebKit closePageLaunched", () => {
       assert.strictEqual(error.reason.reason._tag, "ConnectionLost")
     }))
 
+  it.effect("preserves modelUnavailable and recorded page-end precedence on session loss", () =>
+    Effect.gen(function*() {
+      const unavailable = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "modelUnavailable" }) })
+      const first = yield* makeWebKit(() => Effect.fail(unavailable))
+      const modelError = yield* WebKitAutomation.closePageLaunched(first.state, first.page.id, {
+        runBeforeUnload: false
+      }).pipe(Effect.flip)
+      assert(modelError.reason._tag === "Gone")
+      assert.strictEqual(modelError.reason.reason._tag, "ModelUnavailable")
+
+      const lost = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "connectionLost" }) })
+      const recorded = new Target.PageClosed({ by: "script" })
+      const second = yield* makeWebKit(() =>
+        Effect.sync(() => {
+          second.state.endedPages.set(second.page.id, recorded)
+        }).pipe(Effect.andThen(Effect.fail(lost)))
+      )
+      const recordedError = yield* WebKitAutomation.closePageLaunched(second.state, second.page.id, {
+        runBeforeUnload: false
+      }).pipe(Effect.flip)
+      assert(recordedError.reason._tag === "Gone")
+      assert.deepStrictEqual(recordedError.reason.reason, recorded)
+    }))
+
   it.effect("serializes concurrent forced closes, sends one command, and keeps the first reason", () =>
     Effect.gen(function*() {
       const sent: Array<string> = []
@@ -427,6 +451,36 @@ describe("CDP closePage", () => {
       const error = yield* CdpContexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.flip)
       assert(error.reason._tag === "Gone")
       assert.strictEqual(error.reason.reason._tag, "ConnectionLost")
+    }))
+
+  it.effect("preserves modelUnavailable and recorded page-end precedence on session loss", () =>
+    Effect.gen(function*() {
+      const unavailable = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "modelUnavailable" }) })
+      const first = yield* makeCdp((_, command) =>
+        command.method === "Target.closeTarget"
+          ? Effect.fail(unavailable)
+          : Effect.succeed({ currentIndex: 0, entries: [] })
+      )
+      const modelError = yield* CdpContexts.closePage(first.state, first.page.id, {
+        runBeforeUnload: false
+      }).pipe(Effect.flip)
+      assert(modelError.reason._tag === "Gone")
+      assert.strictEqual(modelError.reason.reason._tag, "ModelUnavailable")
+
+      const lost = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "connectionLost" }) })
+      const recorded = new Target.PageClosed({ by: "script" })
+      const second = yield* makeCdp((_, command) =>
+        command.method === "Target.closeTarget"
+          ? Effect.sync(() => {
+            second.state.endedPages.set(second.page.id, recorded)
+          }).pipe(Effect.andThen(Effect.fail(lost)))
+          : Effect.succeed({ currentIndex: 0, entries: [] })
+      )
+      const recordedError = yield* CdpContexts.closePage(second.state, second.page.id, {
+        runBeforeUnload: false
+      }).pipe(Effect.flip)
+      assert(recordedError.reason._tag === "Gone")
+      assert.deepStrictEqual(recordedError.reason.reason, recorded)
     }))
 
   it.effect("serializes concurrent forced closes, sends one command pair, and keeps the first reason", () =>
@@ -754,6 +808,36 @@ describe("BiDi closePage", () => {
       const error = yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.flip)
       assert(error.reason._tag === "Gone")
       assert.strictEqual(error.reason.reason._tag, "ConnectionLost")
+    }))
+
+  it.effect("preserves modelUnavailable and recorded page-end precedence on session loss", () =>
+    Effect.gen(function*() {
+      const unavailable = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "modelUnavailable" }) })
+      const first = yield* makeBidi((command) =>
+        command.method === "browsingContext.close"
+          ? Effect.fail(unavailable)
+          : Effect.succeed({ contexts: [{ context: "P1" }, { context: "T0" }] })
+      )
+      const modelError = yield* BidiContexts.closePage(first.state, first.page.id, {
+        runBeforeUnload: false
+      }).pipe(Effect.flip)
+      assert(modelError.reason._tag === "Gone")
+      assert.strictEqual(modelError.reason.reason._tag, "ModelUnavailable")
+
+      const lost = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "connectionLost" }) })
+      const recorded = new Target.PageClosed({ by: "script" })
+      const second = yield* makeBidi((command) =>
+        command.method === "browsingContext.close"
+          ? Effect.sync(() => {
+            second.state.endedPages.set(second.page.id, recorded)
+          }).pipe(Effect.andThen(Effect.fail(lost)))
+          : Effect.succeed({ contexts: [{ context: "P1" }, { context: "T0" }] })
+      )
+      const recordedError = yield* BidiContexts.closePage(second.state, second.page.id, {
+        runBeforeUnload: false
+      }).pipe(Effect.flip)
+      assert(recordedError.reason._tag === "Gone")
+      assert.deepStrictEqual(recordedError.reason.reason, recorded)
     }))
 
   it.effect("serializes concurrent forced closes, sends one close, and keeps the first reason", () =>

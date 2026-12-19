@@ -23,6 +23,7 @@ import * as Carry from "./carry.ts"
 import { setFilesError } from "./input.ts"
 import { bidiHeaders, bytesOf, bytesText, fieldsOf, headersOf, originOf, resourceType } from "./mapping.ts"
 import {
+  clearCloseRequests,
   type Event,
   type HeldChallenge,
   isChallengeResponse,
@@ -377,7 +378,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         if (obligation.beforeUnload && !params.accepted) {
           const navigable = navigableOf(state, params.context)
           if (navigable !== undefined) {
-            navigable.page.closeRequested = undefined
+            clearCloseRequests(navigable.page)
           }
           // The blank tab the close added to keep its window goes again, leaving the page alone there
           const blank = Windows.refused(state, params.context)

@@ -28,6 +28,7 @@ import { applyDownloads, restoreContext } from "./declare.ts"
 import { whileSwapping } from "./navigation.ts"
 import * as Responses from "./responses.ts"
 import {
+  addCloseRequest,
   closeLock,
   closingReason,
   ContextEntry,
@@ -43,6 +44,7 @@ import {
   type PageEntry,
   pageNow,
   pageOf,
+  removeCloseRequest,
   rendererGone,
   type State,
   type TargetEntry
@@ -389,10 +391,13 @@ const isTargetGone = (error: Protocol.ProtocolError): boolean =>
   error.reason._tag === "SessionEnded" ||
   (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchTarget")
 
-const closeGone = (state: State, page: PageEntry): Adapter.AdapterError =>
+const closeGone = (state: State, page: PageEntry, error?: Protocol.ProtocolError): Adapter.AdapterError =>
   Kit.gone(
     { _tag: "Page", id: page.id },
-    state.endedPages.get(page.id) ?? closingReason(state, page) ?? new L1Target.Vanished({})
+    state.endedPages.get(page.id) ??
+      Kit.sessionEndReason(state, error) ??
+      closingReason(state, page) ??
+      new L1Target.Vanished({})
   )
 
 const closeProtocol = <A>(
@@ -400,35 +405,32 @@ const closeProtocol = <A>(
   page: PageEntry,
   effect: Effect.Effect<A, Protocol.ProtocolError>
 ): Effect.Effect<A, Adapter.AdapterError> =>
-  Effect.mapError(effect, (error) => isTargetGone(error) ? closeGone(state, page) : Kit.protocolError(error))
+  Effect.mapError(effect, (error) => isTargetGone(error) ? closeGone(state, page, error) : Kit.protocolError(error))
 
 export const closePage = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ClosePage) {
     // A close that runs `beforeunload` can open a prompt, an event the page's initial sync would hold while Chromium
     // withholds the frame tree, so it waits for the sync. A forced close causes nothing the model needs, and must
-    // not wait on a sync a paused request or an open prompt holds up.
-    const page = yield* (options.runBeforeUnload ? pageOf : pageNow)(state, id)
+    // not wait on a sync a paused request or an open prompt holds up. Once a forced close is already confirmed, a
+    // late `runBeforeUnload` call returns at once without waiting on initial sync.
+    const initial = yield* pageNow(state, id)
     if (options.runBeforeUnload) {
+      if (initial.closeConfirmed) return
+      const page = yield* pageOf(state, id)
       if (page.closeConfirmed) return
-      const requested = page.closeRequested === undefined
-        ? new L1Target.PageClosed({ by: "command", reason: options.reason })
-        : undefined
-      if (requested !== undefined) page.closeRequested = requested
+      const requested = new L1Target.PageClosed({ by: "command", reason: options.reason })
+      addCloseRequest(page, requested)
       yield* closeProtocol(
         state,
         page,
         whileSwapping(Page.close().pipe(Protocol.on(page.target.session))).pipe(
-          Effect.onError(() =>
-            Effect.sync(() => {
-              if (requested !== undefined && page.closeRequested === requested) page.closeRequested = undefined
-            })
-          )
+          Effect.onError(() => Effect.sync(() => removeCloseRequest(page, requested)))
         )
       )
       return
     }
-    yield* closeLock(page).withPermits(1)(Effect.gen(function*() {
-      if (page.closeConfirmed) return
+    yield* closeLock(initial).withPermits(1)(Effect.gen(function*() {
+      if (initial.closeConfirmed) return
       const live = yield* pageNow(state, id)
       // Chromium answers a close sent while the page swaps documents, then drops it (QUIRKS.md, Q149). A page command
       // it accepts says the swap is over; this one is the browser's, so it is answered with a dialog open or the

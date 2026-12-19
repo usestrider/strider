@@ -242,8 +242,8 @@ const applyViewport = Effect.fnUntraced(function*<E>(
   }
   for (const page of state.navigables.values()) {
     if (
-      page.parent !== undefined || page.removed || page.closing !== undefined || page.context.removing ||
-      !Declarations.covers(scope, placement(page))
+      page.parent !== undefined || page.removed || page.closing !== undefined || page.closePreparing === true ||
+      page.context.removing || !Declarations.covers(scope, placement(page))
     ) continue
     const effective = state.registry.overrides(placement(page)).get("Viewport")
     // The user-context command already applied defaults. Only page overrides need restoring after it.
@@ -280,8 +280,8 @@ const applyScriptsSwitch = Effect.fnUntraced(function*(
   }
   for (const page of state.navigables.values()) {
     if (
-      page.parent !== undefined || page.removed || page.closing !== undefined || page.context.removing ||
-      !Declarations.covers(scope, placement(page))
+      page.parent !== undefined || page.removed || page.closing !== undefined || page.closePreparing === true ||
+      page.context.removing || !Declarations.covers(scope, placement(page))
     ) continue
     const enabled = !off(state.registry.overrides(placement(page)).get("JavaScriptEnabled"))
     const read = yield* SystemAccess.setTab(state, chrome, page.bidi, enabled)

@@ -264,6 +264,8 @@ export interface PageEntry {
    * since the page stays usable until the prompt is answered.
    */
   closeRequested: L1Target.PageClosed | undefined
+  /** Active `runBeforeUnload` close requests in arrival order, with `closeRequested` kept synced to `[0]`. */
+  closeRequests?: Array<L1Target.PageClosed> | undefined
   ended: boolean
   /**
    * One screenshot of the page at a time, since Chromium applies a capture's clip to the whole page: taken before its
@@ -332,6 +334,32 @@ export const closingReason = (state: State, page: PageEntry): L1Target.CloseReas
 
 /** Serializes forced closes of `page` so concurrent calls do not clobber `closing` or send duplicate closes. */
 export const closeLock = (page: PageEntry) => page.closeLock ??= Semaphore.makeUnsafe(1)
+
+/** Records an active `runBeforeUnload` close request, keeping the earliest active request in `closeRequested`. */
+export const addCloseRequest = (page: PageEntry, request: L1Target.PageClosed): void => {
+  const requests = page.closeRequests ??= []
+  requests.push(request)
+  page.closeRequested = requests[0]
+}
+
+/** Removes a failed or interrupted `runBeforeUnload` close request, falling back to the next active one if any. */
+export const removeCloseRequest = (page: PageEntry, request: L1Target.PageClosed): void => {
+  const requests = page.closeRequests
+  if (requests === undefined) {
+    if (page.closeRequested === request) page.closeRequested = undefined
+    return
+  }
+  const index = requests.indexOf(request)
+  if (index !== -1) requests.splice(index, 1)
+  if (requests.length === 0) page.closeRequests = undefined
+  page.closeRequested = requests[0]
+}
+
+/** Clears every pending `runBeforeUnload` close request after a prompt refuses the close. */
+export const clearCloseRequests = (page: PageEntry): void => {
+  page.closeRequests = undefined
+  page.closeRequested = undefined
+}
 
 /**
  * Why a realm's page is closing, once a close command or its context's removal closes it, or why it ended, as a
