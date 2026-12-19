@@ -311,6 +311,7 @@ export interface Recording extends Declaration.Registration {
  *   the script's with `{ implementation: "script" }`.
  * - Chromium keeps only the body a request's last hop sent, so an earlier hop's body that its event didn't carry,
  *   such as a file upload that a 307 redirected, is left out.
+ * - An invalid `options.url` pattern fails with `InvalidInput`, formatted under `Diagnostics.CurrentPreset`.
  *
  * **Example** (Recording a checkout's traffic)
  *
@@ -359,17 +360,17 @@ export const record = (
     yield* Access.check(grant)
     let matches: (url: string) => boolean = () => true
     if (options.url !== undefined) {
+      const url = options.url
+      const resolved = typeof url === "string" ? BaseUrl.pattern(url, BaseUrl.of(found.behind.entry)) : url
       try {
-        const url = options.url
-        matches = UrlPattern.compile(
-          typeof url === "string" ? BaseUrl.pattern(url, BaseUrl.of(found.behind.entry)) : url
-        )
+        matches = UrlPattern.compile(resolved)
       } catch (error) {
+        const preset = yield* Diagnostics.CurrentPreset
         return yield* Effect.fail(fail(
           new Reason.InvalidInput({
             input: "url",
             expected: "a URL pattern, a RegExp, or a URLPattern",
-            hint: `${UrlPattern.describe(options.url)} doesn't compile: ${String(error)}`
+            hint: UrlPattern.compileHint(resolved, error, preset)
           })
         ))
       }

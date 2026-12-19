@@ -6,7 +6,9 @@
  * `URLPattern` object with its own `test`.
  */
 import * as RegExp_ from "effect/RegExp"
+import type * as Diagnostics from "../Diagnostics.ts"
 import type * as Url from "../Url.ts"
+import * as Redaction from "./redaction.ts"
 
 const glob = (pattern: string): RegExp =>
   new RegExp(`^${pattern.split("**").map((part) => part.split("*").map(RegExp_.escape).join("[^/]*")).join(".*")}$`)
@@ -15,9 +17,22 @@ interface UrlPatternLike {
   test(input: string): boolean
 }
 
+/** Error thrown by `compile` with a static message that never interpolates the caller's pattern. */
+class CompileError extends Error {
+  override readonly name = "CompileError"
+}
+
+const guardedString = (value: unknown): string => {
+  try {
+    return String(value)
+  } catch {
+    return "[Unreadable]"
+  }
+}
+
 const urlPattern = (pattern: string): UrlPatternLike => {
   const URLPattern = (globalThis as { URLPattern?: new(pattern: string) => UrlPatternLike }).URLPattern
-  if (URLPattern === undefined) throw new Error(`This runtime has no URLPattern to match ${pattern} with`)
+  if (URLPattern === undefined) throw new CompileError("This runtime has no URLPattern")
   return new URLPattern(pattern)
 }
 
@@ -36,7 +51,7 @@ export const normalize = (pattern: Url.Pattern | string): string =>
  * Whether a filter is a `RegExp`, told by its brand rather than `instanceof`, so one made in another realm, such as
  * a `vm` context, is one too.
  */
-export const isRegExp = (filter: Url.Filter): filter is RegExp =>
+export const isRegExp = (filter: unknown): filter is RegExp =>
   Object.prototype.toString.call(filter) === "[object RegExp]"
 
 /**
@@ -44,11 +59,11 @@ export const isRegExp = (filter: Url.Filter): filter is RegExp =>
  * `URLPattern` accepts as its own. Node before 24.22 doesn't tag its `URLPattern`, so a getter of its prototype is
  * called on the filter, which throws for anything else.
  */
-export const isUrlPatternObject = (filter: Url.Filter): filter is URLPattern => {
+export const isUrlPatternObject = (filter: unknown): filter is URLPattern => {
   if (Object.prototype.toString.call(filter) === "[object URLPattern]") return true
   const own = (globalThis as { URLPattern?: typeof URLPattern }).URLPattern
   const protocol = own === undefined ? undefined : Object.getOwnPropertyDescriptor(own.prototype, "protocol")?.get
-  if (protocol === undefined || typeof filter !== "object") return false
+  if (protocol === undefined || typeof filter !== "object" || filter === null) return false
   try {
     protocol.call(filter)
     return true
@@ -62,15 +77,38 @@ const components = ["protocol", "username", "password", "hostname", "port", "pat
 /**
  * A filter as text, for errors and spans: a string as it is, a `RegExp` as its literal (`/api/i`), and a
  * `URLPattern` object as `URLPattern { … }` with the components that aren't `*`, which no string pattern starts
- * with.
+ * with. Anything else falls back to a guarded `String(filter)` without reading component properties.
  */
-export const describe = (filter: Url.Filter): string => {
+export const describe = (filter: unknown): string => {
   if (typeof filter === "string") return filter
   if (isRegExp(filter)) return `/${filter.source}/${filter.flags}`
-  const fixed = components.filter((name) => filter[name] !== "*")
-  return fixed.length === 0
-    ? "URLPattern {}"
-    : `URLPattern { ${fixed.map((name) => `${name}: ${JSON.stringify(filter[name])}`).join(", ")} }`
+  if (isUrlPatternObject(filter)) {
+    const fixed = components.filter((name) => filter[name] !== "*")
+    return fixed.length === 0
+      ? "URLPattern {}"
+      : `URLPattern { ${fixed.map((name) => `${name}: ${JSON.stringify(filter[name])}`).join(", ")} }`
+  }
+  return guardedString(filter)
+}
+
+/**
+ * Hint for a pattern that failed `compile`, formatted under the active diagnostics preset. Under `"strict"`, raw
+ * runtime `URLPattern` exception text is omitted so runtimes that echo the input in `TypeError` cannot leak it.
+ */
+export const compileHint = (filter: unknown, error: unknown, preset: Diagnostics.Preset): string => {
+  if (preset === "local") {
+    const subject = typeof filter === "string" ? JSON.stringify(filter) : describe(filter)
+    const detail = error instanceof Error ? error.message : guardedString(error)
+    return `${subject} doesn't compile: ${detail}`
+  }
+  const subject = typeof filter === "string"
+    ? Redaction.describeUrl(filter, "strict", "the pattern")
+    : isUrlPatternObject(filter)
+    ? Redaction.routePattern(describe(filter), "strict")
+    : "the pattern"
+  return error instanceof CompileError
+    ? `${subject} doesn't compile: ${error.message}`
+    : `${subject} doesn't compile`
 }
 
 /**
@@ -83,7 +121,7 @@ export const compile = (pattern: Url.Filter): (url: string) => boolean => {
     return (url) => regex.test(url)
   }
   if (isUrlPatternObject(pattern)) return (url) => pattern.test(url)
-  if (typeof pattern !== "string") throw new Error(`${String(pattern)} is neither a string, a RegExp, nor a URLPattern`)
+  if (typeof pattern !== "string") throw new CompileError("Expected a string, a RegExp, or a URLPattern")
   if (pattern.includes("*")) {
     const regex = glob(pattern)
     return (url) => regex.test(url)

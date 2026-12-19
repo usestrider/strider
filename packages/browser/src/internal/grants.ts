@@ -21,16 +21,19 @@ import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import type * as Deadline from "../Deadline.ts"
 import * as Declaration from "../Declaration.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import type * as UserContext from "../UserContext.ts"
 import type * as Adapter from "./adapter.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import type * as Runtime from "./runtime.ts"
 
 const origin = (input: string | undefined): Option.Option<string> | undefined => {
   if (input === undefined) return Option.none()
+  if (typeof input !== "string") return undefined
   const parsed = URL.parse(input)
   return parsed === null ? undefined : Option.some(parsed.origin)
 }
@@ -116,11 +119,12 @@ export const grant = (
       new Declaration.DeclarationError({ declaration: operation, reason, diagnostics: Operation.diagnostics(id) })
     const where = origin(options?.origin)
     if (where === undefined) {
+      const preset = yield* Diagnostics.CurrentPreset
       return yield* Effect.fail(fail(
         new Reason.InvalidInput({
           input: "origin",
           expected: "an origin, such as https://maps.example.com",
-          hint: `${options?.origin} isn't one`
+          hint: `${Redaction.describeUrl(options?.origin, preset, "the origin")} isn't one`
         })
       ))
     }

@@ -22,7 +22,7 @@ import * as Result from "effect/Result"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as CookieJar from "../CookieJar.ts"
 import type * as Deadline from "../Deadline.ts"
-import type * as Diagnostics from "../Diagnostics.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as OriginStorage from "../OriginStorage.ts"
 import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
@@ -32,6 +32,7 @@ import type * as Adapter from "./adapter.ts"
 import * as Evaluation from "./evaluation.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
 
 // ── Cookies ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -251,14 +252,15 @@ export const cookieJar = (
     },
     listFor: Operation.fn("CookieJar.listFor", attributes)(function*(url: Url.Url | string) {
       const { id } = yield* Operation.record
-      const result = HttpUrl.fromString(url)
+      const result = typeof url === "string" ? HttpUrl.fromString(url) : Result.fail(undefined)
       if (Result.isFailure(result)) {
+        const preset = yield* Diagnostics.CurrentPreset
         return yield* Effect.fail(cookieError(
           "CookieJar.listFor",
           new Reason.InvalidInput({
             input: "url",
             expected: "an absolute URL",
-            hint: `${JSON.stringify(url)} doesn't parse`
+            hint: `${Redaction.describeUrl(url, preset)} doesn't parse`
           }),
           id
         ))

@@ -8,6 +8,7 @@
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as Reason from "../Reason.ts"
 import * as Subscription from "../Subscription.ts"
 import * as BaseUrl from "./baseUrl.ts"
@@ -41,10 +42,19 @@ export const url = (
   base: string | undefined,
   input = "filter.url"
 ): Effect.Effect<Option.Option<(url: string) => boolean>, Subscription.SubscriptionError> =>
-  pattern === undefined ? Effect.succeed(Option.none()) : Effect.try({
-    try: () => Option.some(UrlPattern.compile(BaseUrl.pattern(pattern, base))),
-    catch: (error) => invalid(operation, input, "a URL, a glob, or a URLPattern", String(error))
-  })
+  pattern === undefined
+    ? Effect.succeed(Option.none())
+    : Effect.gen(function*() {
+      const resolved = typeof pattern === "string" ? BaseUrl.pattern(pattern, base) : pattern
+      try {
+        return Option.some(UrlPattern.compile(resolved))
+      } catch (error) {
+        const preset = yield* Diagnostics.CurrentPreset
+        return yield* Effect.fail(
+          invalid(operation, input, "a URL, a glob, or a URLPattern", UrlPattern.compileHint(resolved, error, preset))
+        )
+      }
+    })
 
 /** Whether a URL matches a compiled filter, or there is none. */
 export const urlMatches = (matches: Option.Option<(url: string) => boolean>, url: string): boolean =>

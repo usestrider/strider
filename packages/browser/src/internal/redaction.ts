@@ -30,6 +30,137 @@ export const url = (url: string, preset: Diagnostics.Preset): string => {
 export const hasAuthority = (url: URL): boolean => url.href.startsWith(`${url.protocol}//`)
 
 /**
+ * A URL string as `"strict"` shows it, or `undefined` when it must be withheld: unparseable, `javascript:`,
+ * `about:` other than non-authority `blank`/`srcdoc`, or any other non-authority URL (such as schemeless
+ * `user:password@host`, `blob:https://...`, or `view-source:https://...`). `data:` collapses to `data:REDACTED`.
+ */
+const strictUrlValue = (raw: string): string | undefined => {
+  const parsed = URL.parse(raw)
+  if (parsed === null) return undefined
+  if (parsed.protocol === "data:") return "data:REDACTED"
+  if (parsed.protocol === "about:") {
+    return !hasAuthority(parsed) && (parsed.pathname === "blank" || parsed.pathname === "srcdoc")
+      ? `${parsed.protocol}${parsed.pathname}`
+      : undefined
+  }
+  if (parsed.protocol === "javascript:") return undefined
+  return hasAuthority(parsed) ? url(raw, "strict") : undefined
+}
+
+/**
+ * A rejected or referenced URL as the preset shows it in an error message: quoted whole (or guarded `String`)
+ * under `"local"`; under `"strict"`, quoted after redaction (`strictUrlValue`), or `fallback` when withheld or
+ * not a string.
+ */
+export const describeUrl = (
+  raw: unknown,
+  preset: Diagnostics.Preset,
+  fallback = "the URL"
+): string => {
+  if (preset === "local") return typeof raw === "string" ? JSON.stringify(raw) : guarded(() => String(raw))
+  if (typeof raw !== "string") return fallback
+  const value = strictUrlValue(raw)
+  return value === undefined ? fallback : JSON.stringify(value)
+}
+
+const patternComponents = [
+  "protocol",
+  "username",
+  "password",
+  "hostname",
+  "port",
+  "pathname",
+  "search",
+  "hash"
+] as const
+type PatternComponent = (typeof patternComponents)[number]
+
+/** Strictly parses `UrlPattern.describe`'s `URLPattern { key: "json", ... }` format, or `undefined` if malformed. */
+const parseUrlPatternDescription = (described: string): Map<PatternComponent, string> | undefined => {
+  if (described === "URLPattern {}") return new Map()
+  if (!described.startsWith("URLPattern { ") || !described.endsWith(" }")) return undefined
+  const body = described.slice("URLPattern { ".length, -2)
+  if (body.length === 0) return undefined
+  const entries = new Map<PatternComponent, string>()
+  let i = 0
+  while (i < body.length) {
+    const keyMatch = /^(protocol|username|password|hostname|port|pathname|search|hash): /.exec(body.slice(i))
+    if (keyMatch === null) return undefined
+    const key = keyMatch[1] as PatternComponent
+    if (entries.has(key)) return undefined
+    i += keyMatch[0].length
+    if (body[i] !== "\"") return undefined
+    const start = i
+    i++
+    let closed = false
+    while (i < body.length) {
+      const ch = body[i]
+      if (ch === "\\") {
+        i += 2
+        continue
+      }
+      if (ch === "\"") {
+        i++
+        closed = true
+        break
+      }
+      i++
+    }
+    if (!closed) return undefined
+    let value: unknown
+    try {
+      value = JSON.parse(body.slice(start, i))
+    } catch {
+      return undefined
+    }
+    if (typeof value !== "string") return undefined
+    entries.set(key, value)
+    if (i < body.length) {
+      if (!body.startsWith(", ", i)) return undefined
+      i += 2
+      if (i >= body.length) return undefined
+    }
+  }
+  return entries
+}
+
+/**
+ * A described route pattern (`UrlPattern.describe`) as the preset shows it in `RouteError.pattern`, spans, and
+ * exported traces. Under `"strict"`, `URLPattern { ... }` descriptions drop `username`, `password`, and `hash`,
+ * redact `search`, collapse `protocol: "data"` payloads, and withhold `javascript` and unsafe `about` patterns;
+ * other strings keep only `strictUrlValue` or collapse to `"REDACTED"`.
+ */
+export const routePattern = (described: string, preset: Diagnostics.Preset): string => {
+  if (preset === "local") return described
+  if (described.startsWith("URLPattern {")) {
+    const entries = parseUrlPatternDescription(described)
+    if (entries === undefined) return "REDACTED"
+    const protocol = entries.get("protocol")?.toLowerCase()
+    if (protocol === "data") return `URLPattern { protocol: "data", pathname: "REDACTED" }`
+    if (protocol === "javascript") return "REDACTED"
+    if (protocol === "about") {
+      const host = entries.get("hostname")
+      const port = entries.get("port")
+      const pathname = entries.get("pathname")
+      if (
+        (host !== undefined && host !== "") ||
+        (port !== undefined && port !== "") ||
+        (pathname !== "blank" && pathname !== "srcdoc")
+      ) {
+        return "REDACTED"
+      }
+    }
+    const kept: Array<string> = []
+    for (const [key, value] of entries) {
+      if (key === "username" || key === "password" || key === "hash") continue
+      kept.push(`${key}: ${JSON.stringify(key === "search" ? "REDACTED" : value)}`)
+    }
+    return kept.length === 0 ? "URLPattern {}" : `URLPattern { ${kept.join(", ")} }`
+  }
+  return strictUrlValue(described) ?? "REDACTED"
+}
+
+/**
  * A browser's endpoint as the preset shows it: as `url` does, but `REDACTED` under `"strict"` when no `//` follows its
  * scheme. `url` keeps the path of such a URL, which a page's may be, such as `about:blank`.
  */
@@ -39,7 +170,7 @@ export const endpoint = (endpoint: string, preset: Diagnostics.Preset): string =
   return parsed !== null && hasAuthority(parsed) ? url(endpoint, preset) : "REDACTED"
 }
 
-/** An operation's attribute as the preset shows it: one that holds a URL or an endpoint by its rule, any other as is. */
+/** An operation's attribute as the preset shows it: one that holds a URL, an endpoint, or a route pattern by its rule, any other as is. */
 export const attribute = (name: string, value: unknown, preset: Diagnostics.Preset): unknown => {
   if (typeof value !== "string") return value
   switch (name) {
@@ -47,6 +178,8 @@ export const attribute = (name: string, value: unknown, preset: Diagnostics.Pres
       return url(value, preset)
     case "browser.endpoint":
       return endpoint(value, preset)
+    case "browser.route.pattern":
+      return routePattern(value, preset)
     default:
       return value
   }

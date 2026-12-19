@@ -25,7 +25,7 @@ import { pipeArguments } from "effect/Pipeable"
 import type * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Deadline from "../Deadline.ts"
-import type * as Diagnostics from "../Diagnostics.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import type * as JSHandle from "../JSHandle.ts"
 import type * as Locator from "../Locator.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
@@ -63,6 +63,7 @@ import type * as Model from "./model.ts"
 import * as Navigated from "./navigated.ts"
 import * as Navigation from "./navigation.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import * as Routes from "./routes.ts"
 import * as Runtime from "./runtime.ts"
 import * as Snapshots from "./snapshot.ts"
@@ -228,16 +229,33 @@ export interface Driven<E> {
     | undefined
 }
 
+/** Why a `goto` URL didn't parse, formatted under the active diagnostics preset. */
+export const invalidGotoUrl = (
+  url: unknown,
+  base: string | undefined,
+  preset: Diagnostics.Preset
+): Reason.InvalidInput =>
+  new Reason.InvalidInput({
+    input: "url",
+    expected: base === undefined
+      ? "an absolute URL"
+      : `a URL, absolute or relative to ${Redaction.describeUrl(base, preset, "the context's baseURL")}`,
+    hint: base === undefined
+      ? `${Redaction.describeUrl(url, preset)} doesn't parse; a context's baseURL would resolve a relative one`
+      : `${Redaction.describeUrl(url, preset)} doesn't parse`
+  })
+
 /** What `goto`'s options ask of the adapter's navigation, or why its referer isn't one. */
 export const navigateOptions = (
-  options: Page.GotoOptions | undefined
+  options: Page.GotoOptions | undefined,
+  preset: Diagnostics.Preset
 ): Adapter.NavigateOptions | Reason.InvalidInput => {
   const referer = options?.referer
-  if (referer !== undefined && !URL.canParse(referer)) {
+  if (referer !== undefined && (typeof referer !== "string" || !URL.canParse(referer))) {
     return new Reason.InvalidInput({
       input: "referer",
       expected: "an absolute URL",
-      hint: `${JSON.stringify(referer)} doesn't parse as one`
+      hint: `${Redaction.describeUrl(referer, preset)} doesn't parse as one`
     })
   }
   return {
@@ -562,27 +580,19 @@ export const make = (owner: PageOwner): Page.Page => {
       >,
     capability: (capability, options) => Capabilities.acquire(runtime, entry, capability, options, owner.grant),
     context: owner.context,
-    goto: (url, options) => {
+    goto: Effect.fnUntraced(function*(url, options) {
       const base = BaseUrl.of(entry)
       const parsed = BaseUrl.url(url, base)
       if (parsed === undefined) {
-        return Effect.fail(pageError(
-          "Page.goto",
-          new Reason.InvalidInput({
-            input: "url",
-            expected: base === undefined ? "an absolute URL" : `a URL, absolute or relative to ${base}`,
-            hint: base === undefined
-              ? `${JSON.stringify(url)} doesn't parse; a context's baseURL would resolve a relative one`
-              : `${JSON.stringify(url)} doesn't parse`
-          }),
-          Operation.idNow()
-        ))
+        const preset = yield* Diagnostics.CurrentPreset
+        return yield* Effect.fail(pageError("Page.goto", invalidGotoUrl(url, base, preset), Operation.idNow()))
       }
-      const navigation = navigateOptions(options)
+      const preset = yield* Diagnostics.CurrentPreset
+      const navigation = navigateOptions(options, preset)
       if (navigation instanceof Reason.InvalidInput) {
-        return Effect.fail(pageError("Page.goto", navigation, Operation.idNow()))
+        return yield* Effect.fail(pageError("Page.goto", navigation, Operation.idNow()))
       }
-      return navigateIn(
+      return yield* navigateIn(
         self,
         "Page.goto",
         Option.some(Urls.reported(parsed.href)),
@@ -597,7 +607,7 @@ export const make = (owner: PageOwner): Page.Page => {
         options?.waitUntil ?? "commit",
         options?.accept ?? []
       ).pipe(Effect.map(Option.getOrThrow))
-    },
+    }),
     setContent: (html, options) =>
       Effect.gen(function*() {
         const record = yield* Operation.record

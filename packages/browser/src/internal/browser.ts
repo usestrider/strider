@@ -33,7 +33,7 @@ import * as Browser from "../Browser.ts"
 import * as CookieJar from "../CookieJar.ts"
 import * as Deadline from "../Deadline.ts"
 import * as Declaration from "../Declaration.ts"
-import type * as Diagnostics from "../Diagnostics.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as Ledger from "../Ledger.ts"
 import * as Page from "../Page.ts"
 import * as PageClock from "../PageClock.ts"
@@ -69,6 +69,7 @@ import * as Operation from "./operation.ts"
 import * as PageImpl from "./page.ts"
 import * as Paths from "./paths.ts"
 import * as Proxy from "./proxy.ts"
+import * as Redaction from "./redaction.ts"
 import * as Routes from "./routes.ts"
 import * as Runtime from "./runtime.ts"
 import * as Storage from "./storage.ts"
@@ -411,13 +412,14 @@ const makeDeniedContext = (
       resume: Effect.suspend(() => notInstalled("PageClock.resume"))
     },
     route: (pattern: Url.Filter) =>
-      Effect.fail(
-        new Route.RouteError({
-          pattern: Url.Pattern.make(UrlPattern.describe(pattern)),
-          reason: notPermitted("UserContext.route"),
-          diagnostics: Operation.diagnostics(id())
-        })
-      ),
+      Effect.flatMap(Diagnostics.CurrentPreset, (preset) =>
+        Effect.fail(
+          new Route.RouteError({
+            pattern: Url.Pattern.make(Redaction.routePattern(UrlPattern.describe(pattern), preset)),
+            reason: notPermitted("UserContext.route"),
+            diagnostics: Operation.diagnostics(id())
+          })
+        )),
     routeWebSocket: () =>
       Effect.fail(
         new WebSocketRoute.WebSocketRouteError({
@@ -662,14 +664,19 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
           id
         ))
       }
-      const baseURL = options?.baseURL === undefined ? undefined : URL.parse(options.baseURL)?.href
+      const baseURL = options?.baseURL === undefined
+        ? undefined
+        : typeof options.baseURL === "string"
+        ? URL.parse(options.baseURL)?.href
+        : undefined
       if (options?.baseURL !== undefined && baseURL === undefined) {
+        const preset = yield* Diagnostics.CurrentPreset
         return yield* Effect.fail(contextError(
           operation,
           new Reason.InvalidInput({
             input: "baseURL",
             expected: "an absolute URL, such as \"http://localhost:3000/\"",
-            hint: `${JSON.stringify(options.baseURL)} doesn't parse as an absolute URL`
+            hint: `${Redaction.describeUrl(options.baseURL, preset)} doesn't parse as an absolute URL`
           }),
           id
         ))

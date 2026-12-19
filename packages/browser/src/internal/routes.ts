@@ -23,6 +23,7 @@ import * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Deadline from "../Deadline.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as NetworkRequest from "../NetworkRequest.ts"
 import * as Reason from "../Reason.ts"
 import * as Route from "../Route.ts"
@@ -36,6 +37,7 @@ import * as Handlers from "./handlers.ts"
 import * as HeaderFields from "./headerFields.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import * as RouteDecision from "./routeDecision.ts"
 import type * as Runtime from "./runtime.ts"
 import * as Spans from "./spans.ts"
@@ -383,10 +385,12 @@ export const register = <E, R, P extends Route.Phase>(
 ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R> =>
   Effect.gen(function*() {
     const { id } = yield* Operation.record
+    const preset = yield* Diagnostics.CurrentPreset
     const adapter = owner.runtime.model.adapter
+    const redactedPattern = Redaction.routePattern(UrlPattern.describe(given), preset)
     const fail = (reason: Route.RouteErrorReason) =>
       new Route.RouteError({
-        pattern: UrlPattern.describe(given) as Url.Pattern,
+        pattern: redactedPattern as Url.Pattern,
         reason,
         diagnostics: Operation.diagnostics(id)
       })
@@ -401,9 +405,7 @@ export const register = <E, R, P extends Route.Phase>(
           new Reason.InvalidInput({
             input: "pattern",
             expected: "a glob such as https://*.example.com/api/**, a URLPattern, a URL, or a RegExp",
-            hint: `${typeof filter === "string" ? JSON.stringify(pattern) : pattern} doesn't compile: ${
-              error instanceof Error ? error.message : String(error)
-            }`
+            hint: UrlPattern.compileHint(filter, error, preset)
           })
         )
     })
@@ -467,7 +469,7 @@ export const register = <E, R, P extends Route.Phase>(
         changed: Model.ChangedRequest | undefined
       ) {
         yield* SubscriptionRef.update(hits, (count) => count + 1)
-        const given = intercepted(owner, pattern, obligation, paused, changed) as Route.Intercepted<P>
+        const given = intercepted(owner, redactedPattern, obligation, paused, changed) as Route.Intercepted<P>
         const request = changed?.seen ?? paused.request
         // Each decision has the route's budget from when it starts, not the deadline in force at `route`
         const fiber = yield* FiberSet.run(

@@ -8,7 +8,7 @@ import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Deadline from "../Deadline.ts"
-import type * as Diagnostics from "../Diagnostics.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as Frame from "../Frame.ts"
 import type * as JSHandle from "../JSHandle.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
@@ -240,26 +240,18 @@ export const make = (owner: Owner): Frame.Frame => {
     gone
   }
 
-  const goto = (url: string, options?: Page.GotoOptions | undefined) => {
+  const goto = Effect.fnUntraced(function*(url: string, options?: Page.GotoOptions | undefined) {
     const operation = "Frame.goto"
     const base = BaseUrl.of(entry)
     const parsed = BaseUrl.url(url, base)
     if (parsed === undefined) {
-      return Effect.fail(frameError(
-        operation,
-        new Reason.InvalidInput({
-          input: "url",
-          expected: base === undefined ? "an absolute URL" : `a URL, absolute or relative to ${base}`,
-          hint: base === undefined
-            ? `${JSON.stringify(url)} doesn't parse; a context's baseURL would resolve a relative one`
-            : `${JSON.stringify(url)} doesn't parse`
-        }),
-        Operation.idNow()
-      ))
+      const preset = yield* Diagnostics.CurrentPreset
+      return yield* Effect.fail(frameError(operation, PageImpl.invalidGotoUrl(url, base, preset), Operation.idNow()))
     }
-    const navigation = PageImpl.navigateOptions(options)
+    const preset = yield* Diagnostics.CurrentPreset
+    const navigation = PageImpl.navigateOptions(options, preset)
     if (navigation instanceof Reason.InvalidInput) {
-      return Effect.fail(frameError(operation, navigation, Operation.idNow()))
+      return yield* Effect.fail(frameError(operation, navigation, Operation.idNow()))
     }
     const href = parsed.href
     const waitUntil = options?.waitUntil ?? "commit"
@@ -283,7 +275,7 @@ export const make = (owner: Owner): Frame.Frame => {
         }
       }
     })
-    return PageImpl.navigateIn(
+    return yield* PageImpl.navigateIn(
       { ...driven, check: Effect.andThen(driven.check, ready) },
       operation,
       Option.some(Urls.reported(href)),
@@ -300,7 +292,7 @@ export const make = (owner: Owner): Frame.Frame => {
       waitUntil,
       options?.accept ?? []
     ).pipe(Effect.map(Option.getOrThrow))
-  }
+  })
 
   return {
     id: frame,
