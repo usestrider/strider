@@ -13,7 +13,6 @@ import * as Frame from "../Frame.ts"
 import type * as JSHandle from "../JSHandle.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import * as Page from "../Page.ts"
-import type * as PageNavigation from "../PageNavigation.ts"
 import * as Reason from "../Reason.ts"
 import * as Target from "../Target.ts"
 import type * as Url from "../Url.ts"
@@ -154,28 +153,52 @@ export const make = (owner: Owner): Frame.Frame => {
   ): Effect.Effect<PageImpl.Realm, Evaluation.Failure> =>
     Effect.gen(function*() {
       while (true) {
+        yield* Runtime.awaitNavigations(entry, frame, id, at).pipe(
+          Effect.mapError((failure): Evaluation.Failure =>
+            failure._tag === "Gone"
+              ? {
+                _tag: "Gone",
+                error: new Target.TargetGone({
+                  target,
+                  reason: failure.error.reason,
+                  diagnostics: failure.error.diagnostics
+                })
+              }
+              : Evaluation.fromSend(failure)
+          )
+        )
         if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<Evaluation.Failure>({ _tag: "Deadline" })
-        const current = yield* state.changes.pipe(
-          Stream.filter((each) =>
-            Option.isNone(each.frame) || Option.isSome(pageEnded(each)) ||
-            Option.isSome(Option.flatMap(each.frame, (frame) => frame.document))
+        type DocumentWait = { readonly _tag: "View"; readonly view: View } | { readonly _tag: "Navigating" }
+        const waited = yield* Effect.raceFirst(
+          state.changes.pipe(
+            Stream.filter((each) =>
+              Option.isNone(each.frame) || Option.isSome(pageEnded(each)) ||
+              Option.isSome(Option.flatMap(each.frame, (frame) => frame.document))
+            ),
+            Stream.runHead,
+            Effect.map(Option.map((view): DocumentWait => ({ _tag: "View", view })))
           ),
-          Stream.runHead,
+          Effect.as(Runtime.navigationPending(entry, frame), Option.some<DocumentWait>({ _tag: "Navigating" }))
+        ).pipe(
           BrowserClock.until(at),
           Effect.map(Option.flatten)
         )
-        if (Option.isNone(current)) return yield* Effect.fail<Evaluation.Failure>({ _tag: "Deadline" })
-        const document = Option.flatMap(current.value.frame, (each) => each.document)
+        if (Option.isNone(waited)) return yield* Effect.fail<Evaluation.Failure>({ _tag: "Deadline" })
+        if (waited.value._tag === "Navigating") continue
+        const document = Option.flatMap(waited.value.view.frame, (each) => each.document)
         if (Option.isNone(document)) {
           return yield* Effect.flip(ended).pipe(
             Effect.flatMap((error) => Effect.fail<Evaluation.Failure>({ _tag: "Gone", error }))
           )
         }
-        const found = yield* Evaluation.documentRealm(runtime, document.value, world, id).pipe(
-          Effect.map(Option.some),
-          Effect.catch((failure) =>
-            failure._tag === "Gone" ? Effect.succeed(Option.none<Target.RealmId>()) : Effect.fail(failure)
-          )
+        const found = yield* Effect.raceFirst(
+          Evaluation.documentRealm(runtime, document.value, world, id).pipe(
+            Effect.map(Option.some),
+            Effect.catch((failure) =>
+              failure._tag === "Gone" ? Effect.succeed(Option.none<Target.RealmId>()) : Effect.fail(failure)
+            )
+          ),
+          Runtime.navigationPending(entry, frame)
         )
         if (Option.isSome(found)) return { realm: found.value, document }
       }
@@ -216,30 +239,6 @@ export const make = (owner: Owner): Frame.Frame => {
     check: Access.check(owner.grant),
     gone
   }
-
-  /**
-   * A document that ends before its readiness counts as reached, as for a page; one that ended with its frame
-   * didn't get there.
-   */
-  const stillAttached = Effect.fnUntraced(
-    function*(result: PageNavigation.PageNavigation, id: Diagnostics.OperationId) {
-      if (result._tag !== "Committed") return
-      const committed = model.document(result.document)
-      const why = Option.isSome(committed) ? yield* Deferred.poll(committed.value.ended) : Option.none()
-      const detached = Option.isSome(why)
-        ? (yield* why.value)._tag === "FrameDetached"
-        : Option.isNone((yield* state.get).frame)
-      if (detached) {
-        return yield* Effect.fail(
-          new Target.TargetGone({
-            target,
-            reason: new Target.FrameDetached({}),
-            diagnostics: Operation.diagnostics(id)
-          })
-        )
-      }
-    }
-  )
 
   const goto = (url: string, options?: Page.GotoOptions | undefined) => {
     const operation = "Frame.goto"
@@ -299,8 +298,7 @@ export const make = (owner: Owner): Frame.Frame => {
           })
         ),
       waitUntil,
-      options?.accept ?? [],
-      stillAttached
+      options?.accept ?? []
     ).pipe(Effect.map(Option.getOrThrow))
   }
 

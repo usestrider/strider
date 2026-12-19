@@ -9,6 +9,18 @@ import * as Adapter from "../adapter.ts"
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
 
 /**
+ * Why stock WebKit refuses HTTP authentication challenge cancellation.
+ */
+export const noChallenges =
+  "a challenge waits on the MiniBrowser or is cancelled, and nothing over the inspector or Automation can answer it"
+
+/**
+ * Why stock WebKit refuses permission grants and resets.
+ */
+export const noPermissions =
+  "neither stock WebKit's inspector nor its Automation protocol grants permissions, apart from a camera and microphone switch for the whole context"
+
+/**
  * Stock WebKit's, attached: what its remote inspector serves. It has no `Input`, `Dialog`,
  * `Emulation` or `Screencast` domain, no navigate command, no worlds of its own and no `DOM.describeNode`, and no
  * events for a frame's attachment, a same-document navigation, a file chooser or a download.
@@ -65,11 +77,15 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ]),
       entry("pauseOnStart.frames", "supported", ["frames run in their page's process, which is paused"]),
       entry("pauseOnStart.workers", "supported"),
-      entry("network.serviceWorkers", "unsupported", ["service and shared workers aren't attached"]),
+      entry("network.serviceWorkers", "unsupported", [
+        "service and shared workers aren't attached",
+        "a service worker's script download is reported in its context alone, with no frame"
+      ]),
       entry("pauseOnStart.popups", "unsupported", [
         "a page the browser opens is found by reading the inspector's list"
       ]),
       entry("initScripts.workers", "supported", ["dedicated workers started after the script was declared"]),
+      entry("initScripts.reusedWindow", "supported"),
       entry("input.native", "unsupported", [noInput]),
       entry("input.keyboardLayout", "unsupported", [noInput]),
       entry("input.mediaKeys", "unsupported", [noInput]),
@@ -88,13 +104,16 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("interception.request", "partial", ["a page a service worker controls sends its requests past it"]),
       entry("interception.response", "partial", ["a page a service worker controls sends its requests past it"]),
       entry("interception.auth", "unsupported", ["WebKit answers challenges from credentials set in advance"]),
-      entry("network.challenges", "unsupported", [
-        "a challenge waits on the MiniBrowser, and neither the inspector nor Automation can answer it"
-      ]),
+      entry("network.challenges", "unsupported", [noChallenges]),
       entry("interception.responseBody", "unsupported", [
         "WebKit's Network.getResponseBody has no content for a response paused there"
       ]),
       entry("interception.responseFulfill", "supported"),
+      entry("interception.fulfillCharset", "partial", [
+        "a fulfilled response's text decodes in the page's default encoding unless the body declares its own, as " +
+        "with <meta charset>: WebKit's interception takes a MIME type with no parameters and ignores the charset in " +
+        "Content-Type"
+      ]),
       entry("interception.responseHeaders", "unsupported", [
         "WebKit's Network.getResponseBody has no content for a response paused there, so it can't send it on with " +
         "new headers"
@@ -153,6 +172,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "a frame's load is reported for the page's main frame only"
       ]),
       entry("fileChooser", "unsupported", ["stock WebKit's inspector reports no file chooser"]),
+      entry("fileChooser.detachedInput", "unsupported", ["stock WebKit's inspector reports no file chooser"]),
       entry("downloads", "unsupported", [`${noDownloads}: a navigation that becomes one ends as BecameDownload`]),
       entry("downloads.progress", "unsupported", [noDownloads]),
       entry("downloads.cancel", "unsupported", [noDownloads]),
@@ -160,6 +180,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("screenshot.format", "supported", [
         "stock WebKit's snapshotRect writes PNG, which WebKit's own encoder re-encodes as JPEG or WebP in the page; a build whose encoder lacks the type refuses it"
       ]),
+      entry("screenshot.crossSiteFrames", "supported"),
       entry("screenshot.cssScale", "unsupported", ["stock WebKit's snapshotRect captures device pixels, as PNG"]),
       entry("screenshot.clipScale", "unsupported", ["stock WebKit's snapshotRect captures a clip at its size"]),
       entry("screenshot.omitBackground", "unsupported", ["stock WebKit's inspector has no background override"]),
@@ -177,6 +198,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "a script or stylesheet reused from the memory cache within one document produces no request"
       ]),
       entry("network.responseBody.terminalRedirect", "supported"),
+      entry("network.responseBody.textBytes", "unsupported", [
+        "stock WebKit sends a textual response's body as text decoded in its encoding, with invalid bytes replaced and a byte-order mark dropped"
+      ]),
       entry("network.requestBody.redirects", "supported", []),
       entry("network.requestBody.absence", "unsupported", [
         "empty or missing native text cannot establish absence or completeness"
@@ -193,7 +217,8 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ]),
       entry("network.failure", "supported"),
       entry("network.headersSent", "partial", [
-        "without the Cookie header, which WebKitGTK's network process doesn't report"
+        "with the Cookie header only for a request a route continued that finishes, whose headers come from its load's metrics; other requests, and a routed request that redirects or fails, leave it out",
+        "a request a route paused that redirects or fails gives the headers its continue sent, without what the network adds, such as Content-Length and Host"
       ]),
       entry("workers.shared", "unsupported", [
         "WebKit's inspector lists no shared worker, as a target or as a page's worker"
@@ -204,6 +229,10 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("workers.evaluate", "supported"),
       entry("exceptions.kind", "supported"),
       entry("exceptions.location", "supported"),
+      entry("exceptions.thrownValue", "unsupported", [
+        "WebKit sends an uncaught exception's text and frames but not the thrown value, so a thrown value that isn't " +
+        "an Error, such as a string, has a stack written from its frames"
+      ]),
       entry("cookies", "partial", [
         "a context's list is the cookies its pages' documents and resources are sent"
       ]),
@@ -223,13 +252,19 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("storageState.partitioned", "supported", [
         "stock WebKit keys a frame's storage by its top-level origin, port included: a state saved without one is restored at its site's default port"
       ]),
-      entry("permissions", "unsupported", [noEmulation]),
-      entry("permissions.anyOrigin", "unsupported", [noEmulation]),
+      entry("storageState.partitioned.crossSiteAncestor", "unsupported", [
+        "stock WebKit keys a frame on its top-level site as first-party, whatever the frames above it"
+      ]),
+      entry("permissions", "unsupported", [noPermissions]),
+      entry("permissions.anyOrigin", "unsupported", [noPermissions]),
+      entry("permissions.localNetwork", "unsupported", [noPermissions]),
       ...[
         "emulation.viewport",
         "emulation.viewport.mobile",
         "emulation.viewport.deviceScaleFactor",
         "emulation.userAgent",
+        "emulation.userAgent.sharedWorkers",
+        "emulation.userAgent.dedicatedWorkerRequests",
         "emulation.locale",
         "emulation.timezone",
         "emulation.geolocation",
@@ -242,6 +277,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "emulation.javaScript.disabled",
         "emulation.extraHTTPHeaders",
         "emulation.touch",
+        "emulation.clientHints",
         "emulation.focus",
         "emulation.serviceWorkers",
         "emulation.serviceWorkers.existing"
@@ -320,7 +356,9 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "network.sizes": ["partial", ["context opt-in; native metrics only; cache and redirect totals unavailable"]],
     "network.sizes.request": ["supported", []],
     "network.sizes.responseHeaders": ["supported", []],
-    "network.sizes.responseBody": ["supported", []],
+    "network.sizes.responseBody": ["partial", [
+      "unavailable for a content-coded body sent chunked or over HTTP/2 or HTTP/3: stock WebKit counts it only with its framing"
+    ]],
     "network.sizes.encoded": ["unsupported", ["received body bytes include transfer framing"]],
     "network.sizes.decoded": ["supported", []],
     "network.timing": ["partial", [
@@ -329,7 +367,7 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     acceptInsecureCerts: ["supported", ["native capability in the context-owned process"]],
     userContexts: ["supported", ["each context is a browser process of its own"]],
     "userContexts.proxy": ["supported", [
-      "isolated process environment; http, socks5 and socks4 endpoints; loopback stays direct"
+      "isolated process environment; http, socks5 and socks4 endpoints; loopback and link-local go through the proxy"
     ]],
     "userContexts.proxy.socks4": ["supported", ["names are resolved at the proxy (SOCKS4a)"]],
     "pauseOnStart.popups": ["unsupported", [
@@ -372,14 +410,19 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "navigation.referrerPolicy": ["unsupported", [
       "stock WebKit's Automation navigates with no policy of the caller's"
     ]],
-    fileChooser: ["unsupported", [
-      "a chooser a click opens is cancelled by the browser, unreported; a file input's files are set (setInputFiles)"
+    fileChooser: ["partial", [
+      "the input gets a cancel event as the chooser opens, before any decision, and chosen files arrive after it",
+      "the input isn't reported for one inside a closed shadow root unless a script opens it with click or showPicker, and files for its chooser are refused"
+    ]],
+    "fileChooser.detachedInput": ["unsupported", [
+      "files given by path can't be set on an input that isn't in the document: stock WebKit's Automation makes no node handle for a disconnected element"
     ]],
     "emulation.viewport": ["partial", [
       "the window is sized to it; no mobile viewport, and a device scale factor only as the context was created with"
     ]],
     "emulation.viewport.mobile": ["unsupported", ["stock WebKit has no setting for a mobile viewport"]],
     "emulation.touch": ["unsupported", ["stock WebKit has no setting for touch"]],
+    "emulation.clientHints": ["unsupported", ["stock WebKit doesn't implement user-agent client hints"]],
     "emulation.viewport.deviceScaleFactor": ["partial", [
       "a whole number, set as the context is created: each context's MiniBrowser takes its scale at launch",
       "a declaration of another scale is refused where it would take effect; removing a viewport can't be refused, so a broader one at another scale can come back into force while the context keeps its launch scale"

@@ -1,10 +1,10 @@
 /** Drop failures preserve the typed action contract and dispatch evidence. */
 import { assert, it } from "@effect/vitest"
-import { Browser, Deadline, FileInput, Target } from "@usestrider/browser"
+import { Browser, Deadline, FileInput, type Target } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import { vi } from "vitest"
-import * as Adapter from "../src/internal/adapter.ts"
+import type * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as Evaluation from "../src/internal/evaluation.ts"
 import * as Execution from "../src/internal/execution.ts"
@@ -72,7 +72,7 @@ for (
           selected: null
         }
       }))
-      const element = vi.spyOn(Runtime, "element").mockReturnValue(Effect.succeed({
+      const element = vi.spyOn(Runtime, "elementOrNavigating").mockReturnValue(Effect.succeed({
         _tag: "Found",
         routed,
         node: { document, binding: "zone" }
@@ -179,7 +179,7 @@ it.live("Locator.dragTo: an unexpected synthetic drag result fails typed, keepin
         selected: null
       }
     }))
-    const element = vi.spyOn(Runtime, "element").mockReturnValue(Effect.succeed({
+    const element = vi.spyOn(Runtime, "elementOrNavigating").mockReturnValue(Effect.succeed({
       _tag: "Found",
       routed,
       node: { document, binding: "card" }

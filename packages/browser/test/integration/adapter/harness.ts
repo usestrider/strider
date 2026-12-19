@@ -17,6 +17,7 @@ import type * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
 import type * as Browser from "../../../src/Browser.ts"
+import type * as Deadline from "../../../src/Deadline.ts"
 import type * as Adapter from "../../../src/internal/adapter.ts"
 import { openssl } from "../browsers.ts"
 
@@ -56,7 +57,7 @@ const html = (response: http.ServerResponse, body: string, status = 200) => {
   response.end(body)
 }
 
-/** The responses `/unended` has sent its whole body for, without ending, by their query. */
+/** The responses `/unended` has sent its whole body for, and `/stalled` nothing of, without ending, by their query. */
 const unended = new Map<string, http.ServerResponse>()
 
 const routes: Record<string, Route> = {
@@ -120,6 +121,11 @@ const routes: Record<string, Route> = {
   },
   // An error page: a commit with a status of 404
   "/missing": (_request, response) => html(response, `<title>missing</title><p>No such page</p>`, 404),
+  // An error status with an empty body, the `status` parameter's
+  "/empty-status": (request, response) => {
+    response.writeHead(Number(new URL(request.url ?? "/", "http://site").searchParams.get("status")))
+    response.end()
+  },
   "/204": (_request, response) => {
     response.writeHead(204)
     response.end()
@@ -174,6 +180,30 @@ const routes: Record<string, Route> = {
     response.writeHead(200, { "content-type": "text/javascript" })
     response.end(`console.log("from the worker"); postMessage("ready")`)
   },
+  "/worker-choices.js": (_request, response) => {
+    response.writeHead(300, { "content-type": "text/javascript", location: "/worker-choices.js" })
+    response.end("postMessage(\"ready\")")
+  },
+  "/redirect-worker-repeat.js": (request, response) => {
+    if (!(request.headers.cookie ?? "").includes("workerRedirected=1")) {
+      response.writeHead(302, {
+        location: "/redirect-worker-repeat.js",
+        "set-cookie": "workerRedirected=1; Path=/"
+      })
+      response.end()
+    } else {
+      response.writeHead(200, {
+        "content-type": "text/javascript",
+        "set-cookie": "workerRedirected=; Max-Age=0; Path=/"
+      })
+      response.end("postMessage(\"ready\")")
+    }
+  },
+  // A dedicated worker that starts `/worker.js` as a dedicated worker of its own
+  "/nesting-worker.js": (_request, response) => {
+    response.writeHead(200, { "content-type": "text/javascript" })
+    response.end(`self.nested = new Worker("/worker.js")`)
+  },
   // A dedicated worker that fetches `/json?from=worker` as it starts
   "/fetching-worker.js": (_request, response) => {
     response.writeHead(200, { "content-type": "text/javascript" })
@@ -205,7 +235,7 @@ const routes: Record<string, Route> = {
   "/console-previews": (_request, response) =>
     html(
       response,
-      `<title>console previews</title><div id="d">x</div><script>console.log([1, 2, 3], {a: 1}, window); console.log({toString() { return "x" }, valueOf() { return 1 }}); { const s = []; s[1] = 1; s[4] = 2; console.log(s) } console.log([[1, [2]], {b: {c: "d"}}], new Map([["k", 1]]), new Set([1]), null, undefined, -0, 1n, "str"); console.log(document.getElementById("d"), document); console.log("an error", new Error("boom")); console.log("%o and %d", {a: 1}, 5, [2]); console.log("%cstyled", "color: red", {a: 1}); new Worker(URL.createObjectURL(new Blob(['console.log("worker", {a: 1})'])))</script>`
+      `<title>console previews</title><div id="d">x</div><script>console.log([1, 2, 3], {a: 1}, window); console.log({toString() { return "x" }, valueOf() { return 1 }}); { const s = []; s[1] = 1; s[4] = 2; console.log(s) } console.log([[1, [2]], {b: {c: "d"}}], new Map([["k", 1]]), new Set([1]), null, undefined, -0, 1n, "str"); console.log(document.getElementById("d"), document); console.log("an error", new Error("boom\\nsecond line")); console.log("%o and %d", {a: 1}, 5, [2]); console.log("%cstyled", "color: red", {a: 1}); new Worker(URL.createObjectURL(new Blob(['console.log("worker", {a: 1})'])))</script>`
     ),
   "/form": (_request, response) =>
     html(
@@ -215,6 +245,11 @@ const routes: Record<string, Route> = {
   "/headers": (request, response) => {
     response.writeHead(200, { "content-type": "application/json" })
     response.end(JSON.stringify(request.headers))
+  },
+  // Bytes that aren't UTF-8, typed as a script: a body a browser could decode as text
+  "/binary.js": (_request, response) => {
+    response.writeHead(200, { "content-type": "application/javascript" })
+    response.end(Buffer.from([0xff, 0xfe, 0x00, 0x80]))
   },
   "/json": (_request, response) => {
     response.writeHead(200, { "content-type": "application/json", "x-test": "yes" })
@@ -270,6 +305,10 @@ const routes: Record<string, Route> = {
     response.writeHead(401, { "www-authenticate": `Basic realm="strider"`, "content-type": "text/html" })
     response.end(`<title>auth</title><p>who are you?</p>`)
   },
+  "/auth-clear-storage": (request, response, site) => {
+    if (request.headers.authorization === undefined) response.setHeader("Clear-Site-Data", "\"*\"")
+    routes["/auth"]!(request, response, site)
+  },
   "/auth-with-proxy-header": (request, response, site) => {
     response.setHeader("proxy-authenticate", "Basic realm=\"not-the-proxy\"")
     routes["/auth"]!(request, response, site)
@@ -289,6 +328,10 @@ const routes: Record<string, Route> = {
   "/unended": (request, response) => {
     response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
     response.write(`<title>unended</title><!--${" ".repeat(4096)}-->`)
+    unended.set(new URL(request.url ?? "/", "http://site").search, response)
+  },
+  // A document whose server answers nothing until the site is asked for `/end` with the same query
+  "/stalled": (request, response) => {
     unended.set(new URL(request.url ?? "/", "http://site").search, response)
   },
   "/end": (request, response) => {
@@ -638,7 +681,7 @@ export interface Backend {
     sink: Adapter.Sink
   ) => Effect.Effect<
     { readonly adapter: Adapter.AdapterConnection; readonly kill: Effect.Effect<void> },
-    Browser.BrowserError,
+    Browser.BrowserError | Deadline.Timeout,
     Scope.Scope | FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner | Socket.WebSocketConstructor
   >
 }

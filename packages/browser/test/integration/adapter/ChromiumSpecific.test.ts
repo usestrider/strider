@@ -5,20 +5,35 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, BrowserWorker, Deadline, Dialog, Expect, Ledger } from "@usestrider/browser"
+import {
+  Browser,
+  BrowserWorker,
+  Deadline,
+  Dialog,
+  Expect,
+  Ledger,
+  Route,
+  Trace,
+  UncaughtException
+} from "@usestrider/browser"
 import * as BrowserCdp from "@usestrider/browser/cdp/Browser"
+import * as Debugger from "@usestrider/browser/cdp/Debugger"
 import * as Page from "@usestrider/browser/cdp/Page"
 import * as Runtime from "@usestrider/browser/cdp/Runtime"
 import * as Target from "@usestrider/browser/cdp/Target"
 import { Chromium } from "@usestrider/browser/chromium"
 import { CdpConnection, Protocol, Transport } from "@usestrider/browser/protocol"
+import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Queue from "effect/Queue"
 import * as Schedule from "effect/Schedule"
+import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Adapter from "../../../src/internal/adapter.ts"
@@ -26,6 +41,7 @@ import * as BrowserImpl from "../../../src/internal/browser.ts"
 import * as CdpAdapter from "../../../src/internal/cdpAdapter.ts"
 import * as ChromiumLauncher from "../../../src/internal/chromiumLauncher.ts"
 import * as DevToolsActivePort from "../../../src/internal/devToolsActivePort.ts"
+import type * as Launch from "../../../src/internal/launch.ts"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
 import * as L1Target from "../../../src/Target.ts"
 import { assertPinned, chromium } from "../browsers.ts"
@@ -70,7 +86,7 @@ describe("Chromium adapter, CDP only", () => {
           const served = yield* site
           const capturing = yield* Deferred.make<void>()
           const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-            const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+            const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
             return yield* CdpAdapter.connect({
               ...transport,
               send: Effect.fnUntraced(function*(message: string) {
@@ -110,17 +126,19 @@ describe("Chromium adapter, CDP only", () => {
             const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-locked-profile-" })
             yield* fs.writeFileString(`${directory}/caller-owned`, "keep")
             const { transport } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: true,
               executablePath: executable,
               userDataDir: directory
             })
             const cdp = yield* CdpConnection.make(transport)
             const previous = yield* fs.readFileString(`${directory}/DevToolsActivePort`)
             const failure = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: true,
               executablePath: executable,
               userDataDir: directory,
               timeout: "3 seconds"
             }).pipe(Effect.scoped, Effect.flip)
-            assert.strictEqual(failure.reason._tag, "ProcessExited")
+            assert(!Deadline.isTimeout(failure) && failure.reason._tag === "ProcessExited", String(failure))
             assert.strictEqual(yield* fs.readFileString(`${directory}/DevToolsActivePort`), previous)
             assert.strictEqual(yield* fs.readFileString(`${directory}/caller-owned`), "keep")
             const version = yield* BrowserCdp.getVersion().pipe(Protocol.on(cdp.browser))
@@ -140,6 +158,7 @@ describe("Chromium adapter, CDP only", () => {
             for (let round = 0; round < 10; round++) {
               const result = yield* Effect.scoped(Effect.gen(function*() {
                 const { transport } = yield* ChromiumLauncher.launchWithPort({
+                  startupWindow: true,
                   executablePath: executable,
                   userDataDir: directory
                 })
@@ -165,7 +184,7 @@ describe("Chromium adapter, CDP only", () => {
           Effect.gen(function*() {
             const served = yield* site
             const facts = makeRecorder()
-            const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+            const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
             const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
             assertPinned("Chromium", adapter.info.version, chromium.version)
             const page = yield* adapter.createPage(adapter.defaultContext)
@@ -208,8 +227,8 @@ describe("Chromium adapter, CDP only", () => {
         () =>
           Effect.gen(function*() {
             const { transport } = yield* ChromiumLauncher.launch({
-              executablePath: executable,
-              args: ["--no-startup-window"]
+              startupWindow: false,
+              executablePath: executable
             })
             const cdp = yield* CdpConnection.make(transport)
             const { targetInfos } = yield* Target.getTargets({}).pipe(Protocol.on(cdp.browser))
@@ -234,9 +253,9 @@ describe("Chromium adapter, CDP only", () => {
                     Effect.gen(function*() {
                       const launched =
                         yield* (debugging === "pipe" ? ChromiumLauncher.launch : ChromiumLauncher.launchWithPort)({
+                          startupWindow: false,
                           executablePath: executable,
-                          headless,
-                          args: ["--no-startup-window"]
+                          headless
                         })
                       const cdp = yield* CdpConnection.make(launched.transport)
                       const version = yield* BrowserCdp.getVersion().pipe(Protocol.on(cdp.browser))
@@ -298,8 +317,8 @@ describe("Chromium adapter, CDP only", () => {
               const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
                 const { transport } =
                   yield* (debugging === "pipe" ? ChromiumLauncher.launch : ChromiumLauncher.launchWithPort)({
-                    executablePath: executable,
-                    args: ["--no-startup-window"]
+                    startupWindow: false,
+                    executablePath: executable
                   })
                 return yield* CdpAdapter.connect(transport, { sink, ownership: "launched" })
               }))
@@ -377,12 +396,12 @@ describe("Chromium adapter, CDP only", () => {
               yield* fs.writeFileString(`${directory}/caller-owned`, "keep")
               for (const round of [0, 1]) {
                 let gracefulClose: Effect.Effect<unknown, unknown> = Effect.void
-                let child: import("../../../src/internal/launch.ts").Launched | undefined
+                let child: Launch.Launched | undefined
                 const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
                   const { launched, transport } =
                     yield* (round === 0 ? ChromiumLauncher.launchWithPort : ChromiumLauncher.launch)({
+                      startupWindow: !candidate,
                       executablePath: executable,
-                      args: candidate ? ["--no-startup-window"] : [],
                       userDataDir: directory
                     })
                   child = launched
@@ -434,6 +453,7 @@ describe("Chromium adapter, CDP only", () => {
             const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-session-cookie-test-" })
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
               const { transport } = yield* ChromiumLauncher.launch({
+                startupWindow: true,
                 executablePath: executable,
                 userDataDir: directory
               })
@@ -465,7 +485,7 @@ describe("Chromium adapter, CDP only", () => {
           Effect.gen(function*() {
             const served = yield* site
             const facts = makeRecorder()
-            const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+            const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
             const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
             assertPinned("Chromium", adapter.info.version, chromium.version)
             const page = yield* adapter.createPage(adapter.defaultContext)
@@ -518,7 +538,7 @@ describe("Chromium adapter, CDP only", () => {
       // A Chromium layer that logs, in order, each message sent and received with its session.
       const loggedBackend = (log: Array<{ readonly sent: boolean; readonly wire: any }>) =>
         BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-          const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+          const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
           return yield* CdpAdapter.connect({
             ...transport,
             send: (message: string) =>
@@ -532,6 +552,490 @@ describe("Chromium adapter, CDP only", () => {
             }))
           }, { sink, ownership: "launched" })
         }))
+
+      for (const mode of ["debugger", "busy loop"] as const) {
+        it.effect(
+          `delivers an uncaught exception while the page is stopped by a ${mode}`,
+          () =>
+            Effect.gen(function*() {
+              const served = yield* site
+              const facts = makeRecorder()
+              const { launched, transport } = yield* ChromiumLauncher.launchWithPort({
+                startupWindow: true,
+                executablePath: executable
+              })
+              const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
+              const { port, browserPath } = yield* DevToolsActivePort.read(launched.userDataDir)
+              const other = yield* CdpConnection.make(
+                yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`)
+              )
+              const before = new Set(
+                (yield* Target.getTargets({}).pipe(Protocol.on(other.browser))).targetInfos.map((t) => t.targetId)
+              )
+              const page = yield* adapter.createPage(adapter.defaultContext)
+              const target = (yield* Target.getTargets({}).pipe(Protocol.on(other.browser))).targetInfos.find((t) =>
+                t.type === "page" && !before.has(t.targetId)
+              )!
+              const { sessionId } = yield* Target.attachToTarget({ targetId: target.targetId, flatten: true }).pipe(
+                Protocol.on(other.browser)
+              )
+              const session = yield* other.session(sessionId)
+              const stopped = yield* Deferred.make<void>()
+              if (mode === "debugger") {
+                const events = yield* session.subscribe(Debugger.paused)
+                yield* Stream.runForEach(events, () => Deferred.succeed(stopped, undefined)).pipe(Effect.forkScoped)
+                yield* Debugger.enable({}).pipe(Protocol.on(session))
+              } else {
+                const events = yield* session.subscribe(Runtime.consoleAPICalled)
+                yield* Stream.runForEach(events, () => Deferred.succeed(stopped, undefined)).pipe(Effect.forkScoped)
+                yield* Runtime.enable().pipe(Protocol.on(session))
+              }
+              const stop = mode === "debugger"
+                ? "debugger"
+                : "const end = Date.now() + 2500; while (Date.now() < end) {}"
+              const html =
+                `<script>throw new Error("before-stop")</script><script>console.log("after-stop-error"); ${stop}</script>`
+              yield* adapter.navigate(page, `${served.origin}/fixture?html=${encodeURIComponent(html)}`, {
+                referrer: Option.none(),
+                referrerPolicy: Option.none()
+              }).pipe(Effect.forkScoped)
+              yield* Deferred.await(stopped).pipe(Effect.timeout("5 seconds"))
+              const results = yield* Effect.all([
+                facts.when("UncaughtException").pipe(Effect.timeout("1 second"), Effect.exit),
+                facts.when("ConsoleMessage", (f) => f.message.text === "after-stop-error").pipe(
+                  Effect.timeout("1 second"),
+                  Effect.exit
+                )
+              ], { concurrency: "unbounded" }).pipe(Effect.ensuring(
+                mode === "debugger"
+                  ? Debugger.resume({}).pipe(Protocol.on(session), Effect.orDie, Effect.asVoid)
+                  : Effect.void
+              ))
+              assert.deepStrictEqual(
+                results.map((r) => r._tag),
+                ["Success", "Success"],
+                "the exception and console message must arrive before the page continues"
+              )
+            }),
+          timeout
+        )
+      }
+
+      it.effect("reads an uncaught exception without running code in the page", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const log: Array<{ readonly sent: boolean; readonly wire: any }> = []
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const thrown = yield* UncaughtException.next(page)
+            const html = `<script>const e = new Error("unread"); e.name = "Unread"; throw e</script>`
+            yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(html)}`, { waitUntil: "load" })
+            const error = yield* thrown
+            assert.deepStrictEqual([error.name, error.message], ["Unread", "unread"])
+            const event = log.find(({ sent, wire }) =>
+              !sent && wire.method === "Runtime.exceptionThrown" && wire.params.exceptionDetails.exception?.objectId
+            )
+            assert.isDefined(event)
+            const objectId = event!.wire.params.exceptionDetails.exception.objectId
+            assert.isFalse(
+              log.some(({ sent, wire }) =>
+                sent && wire.method === "Runtime.callFunctionOn" && wire.params.objectId === objectId
+              ),
+              "no code runs on the thrown error"
+            )
+          })).pipe(Effect.provide(loggedBackend(log)))
+        }), timeout)
+
+      it.effect(
+        "reads an uncaught exception's name, message and stack across description edge cases",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const longName = `A: B${"N".repeat(200)}`
+            const repeatedSuffix = `${"a".repeat(60)}${"b".repeat(49)}\n    at fake\n${"b".repeat(49)}`
+            const longFrameMessage = `${"a".repeat(60)}\n    at fake\n${"b".repeat(60)}`
+            const longInheritedMessage = `${"a".repeat(60)}\n    at fake\nlast`
+            const stackLocation = `https://example.test/${"scripts/".repeat(10)}app.js:1:2`
+            const wrappedMessage = `wrapped:\n    at ${stackLocation}`
+            const longWrappedMessage = `${"a".repeat(60)}\n    at ${stackLocation}`
+            // A 99-character or 100-character non-ellipsis first line cannot produce a shortened CDP message preview.
+            const firstLine = "a".repeat(50) + stackLocation.slice(-49)
+            const messageWithShortCandidate = `${firstLine}\n    at ${stackLocation}`
+            const firstLine100 = `${"a".repeat(50)}X${stackLocation.slice(-49)}`
+            const messageWithNonEllipsisCandidate = `${firstLine100}\n    at ${stackLocation}`
+            const literal100Ellipsis = `${"a".repeat(50)}…${"b".repeat(49)}`
+            const firstLine101 = `${"a".repeat(50)}XX${stackLocation.slice(-49)}`
+            const messageWithAmbiguousCandidate = `${firstLine101}\n    at ${stackLocation}`
+            const prefixEvalUrl = `https://example.test/${"scripts/".repeat(10)}prefix.js`
+            const prefixTopFrame = `    at f (${prefixEvalUrl}:1:26)`
+            const prefixDupMessage = `${"a".repeat(52)}${prefixTopFrame.slice(-49)}\n${prefixTopFrame}`
+            const prefixTrailPad = "z".repeat(49)
+            const prefixTrailMessage = `${"a".repeat(52)}${prefixTrailPad}\n${prefixTopFrame}\n${prefixTrailPad}`
+            const cases: ReadonlyArray<readonly [string, string, string, boolean]> = [
+              // Wire-ambiguous shortened copied-stack cases: with no own `message` preview and unmatched `callFrames`,
+              // a repeated V8 location-frame line is byte-for-byte identical on the wire to a copied recursive stack,
+              // so CDP splits at the first frame line.
+              [
+                `class E extends Error {}; E.prototype.message = ${
+                  JSON.stringify(wrappedMessage)
+                }; const e = new E(); e.stack = new Error(e.message).stack; throw e`,
+                "E",
+                "wrapped:",
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = ${
+                  JSON.stringify(longWrappedMessage)
+                }; const e = new E(); e.stack = new Error(e.message).stack; throw e`,
+                "E",
+                "a".repeat(60),
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = ${
+                  JSON.stringify(wrappedMessage)
+                }; const e = new E(); const tmp = new Error(e.message); tmp.name = ""; e.stack = tmp.stack; throw e`,
+                "E",
+                "wrapped:",
+                true
+              ],
+              [
+                `const e = new Error(${JSON.stringify(wrappedMessage)}); e.stack = new Error(e.message).stack; throw e`,
+                "Error",
+                wrappedMessage,
+                true
+              ],
+              [
+                `const e = new Error(${
+                  JSON.stringify(longWrappedMessage)
+                }); e.stack = new Error(e.message).stack; throw e`,
+                "Error",
+                longWrappedMessage,
+                true
+              ],
+              [
+                `const e = new Error(${
+                  JSON.stringify(messageWithShortCandidate)
+                }); e.stack = new Error(e.message).stack; throw e`,
+                "Error",
+                messageWithShortCandidate,
+                true
+              ],
+              [
+                `const e = new Error(${
+                  JSON.stringify(messageWithNonEllipsisCandidate)
+                }); e.stack = new Error(e.message).stack; throw e`,
+                "Error",
+                messageWithNonEllipsisCandidate,
+                true
+              ],
+              [
+                `throw new Error(${JSON.stringify(literal100Ellipsis)})`,
+                "Error",
+                literal100Ellipsis,
+                true
+              ],
+              [
+                `const e = new Error(${
+                  JSON.stringify(messageWithAmbiguousCandidate)
+                }); e.stack = new Error(e.message).stack; throw e`,
+                "Error",
+                firstLine101,
+                true
+              ],
+              [
+                `throw new DOMException(${JSON.stringify(wrappedMessage)}, "AbortError")`,
+                "AbortError",
+                wrappedMessage,
+                false
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = ${JSON.stringify(wrappedMessage)}; throw new E()`,
+                "E",
+                wrappedMessage,
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "boom"; function leaf() { const e = new E(); const tmp = new Error("boom"); Error.captureStackTrace(tmp, leaf); e.stack = tmp.stack; throw e } function rec(n) { (n ? rec : leaf)(n - 1) } rec(1)`,
+                "E",
+                "boom",
+                true
+              ],
+              [
+                `class E extends Error {}
+                 E.prototype.message = "boom";
+                 function capture() {
+                   const tmp = new Error("boom");
+                   Error.captureStackTrace(tmp, capture);
+                   return tmp.stack;
+                 }
+                 function rec(n) { return (n ? rec : capture)(n - 1) }
+                 const e = new E();
+                 e.stack = rec(1);
+                 throw e`,
+                "E",
+                "boom",
+                true
+              ],
+              [
+                `const location = ${
+                  JSON.stringify(stackLocation)
+                }; const e = new Error("failed to load " + location); e.stack = "Error\\n    at " + location; throw e`,
+                "Error",
+                "failed to load " + stackLocation,
+                true
+              ],
+              [
+                `const location = ${
+                  JSON.stringify(stackLocation)
+                }; const e = new Error("failed to load " + location); e.stack = "Error: " + "x".repeat(60) + "\\n    at " + location; throw e`,
+                "Error",
+                "failed to load " + stackLocation,
+                true
+              ],
+              [
+                `const location = ${
+                  JSON.stringify(stackLocation)
+                }; const e = new Error("failed to load " + location); delete e.stack; e.a = 1; e.b = 2; e.c = 3; e.d = 4; e.e = 5; e.stack = "Error\\n    at " + location; throw e`,
+                "Error",
+                "failed to load " + stackLocation,
+                true
+              ],
+              [
+                `const e = new Error("a".repeat(60) + "\\n    at fake\\n" + "b".repeat(60)); e.stack = "Custom: trace"; throw e`,
+                "Error",
+                longFrameMessage,
+                false
+              ],
+              [
+                `const e = new Error("a".repeat(60) + "\\n    at fake\\n" + "b".repeat(60)); e.stack = "Error\\n    at real (a.js:1:1)"; throw e`,
+                "Error",
+                longFrameMessage,
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "first\\n    at fake\\nlast"; throw new E()`,
+                "E",
+                "first\n    at fake\nlast",
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "a".repeat(60) + "\\n    at fake\\nlast"; throw new E()`,
+                "E",
+                longInheritedMessage,
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "first\\n    at fake\\nlast"; const e = new E(); e.stack = "E\\n    at real (a.js:1:1)"; throw e`,
+                "E",
+                "first\n    at fake\nlast",
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "first\\n    at fake\\nlast"; const e = new E(); e.stack = "Custom: trace"; throw e`,
+                "E",
+                "first\n    at fake\nlast",
+                false
+              ],
+              [
+                `throw new DOMException("first\\n    at fake\\nlast", "AbortError")`,
+                "AbortError",
+                "first\n    at fake\nlast",
+                false
+              ],
+              [
+                `const e = new DOMException("first\\n    at fake\\nlast", "AbortError"); Error.captureStackTrace(e); throw e`,
+                "AbortError",
+                "first\n    at fake\nlast",
+                true
+              ],
+              [
+                `const e = new Error("first\\n    at fake\\nlast"); const stack = e.stack; delete e.message; delete e.stack; e.a = 1; e.b = 2; e.c = 3; e.d = 4; e.e = 5; e.message = "first\\n    at fake\\nlast"; e.stack = stack; throw e`,
+                "Error",
+                "first\n    at fake\nlast",
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "boom"; function leaf() { const e = new E(); Error.captureStackTrace(e, leaf); throw e } function rec(n) { (n ? rec : leaf)(n - 1) } rec(1)`,
+                "E",
+                "boom",
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "boom"; function leaf() { const e = new E(); Error.captureStackTrace(e, leaf); throw e } function a(n) { return (n ? b : leaf)(n) } function b(n) { return a(n - 1) } b(2)`,
+                "E",
+                "boom",
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "boom"; function leaf() { const e = new E(); delete e.stack; e.a = 1; e.b = 2; e.c = 3; e.d = 4; e.e = 5; Error.captureStackTrace(e, leaf); throw e } function rec(n) { (n ? rec : leaf)(n - 1) } rec(1)`,
+                "E",
+                "boom",
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "first\\n    at fake\\nlast"; const e = new E(); e.stack = {}; throw e`,
+                "E",
+                "first\n    at fake\nlast",
+                false
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "first\\n    at fake\\nlast"; const e = new E(); e.stack = null; throw e`,
+                "E",
+                "first\n    at fake\nlast",
+                false
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "first\\n    at fake\\nlast"; const e = new E(); e.stack = () => {}; throw e`,
+                "E",
+                "first\n    at fake\nlast",
+                false
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "first\\n    at fake\\nlast"; const e = new E(); Object.defineProperty(e, "stack", { get() { return "Error\\n    at getter (a.js:1:1)" } }); throw e`,
+                "E",
+                "first\n    at fake\nlast",
+                false
+              ],
+              [
+                `const location = ${
+                  JSON.stringify(stackLocation)
+                }; const e = new Error("failed to load " + location); e.stack = "Error: " + "x".repeat(60) + "\\n    at " + location + "\\n    at " + location + "\\n    at outer (a.js:1:1)"; throw e`,
+                "Error",
+                "failed to load " + stackLocation,
+                true
+              ],
+              [
+                `const e = new Error("wrapped:\\n    at foo (a.js:1:1)"); const stack = e.stack; delete e.message; delete e.stack; e.a = 1; e.b = 2; e.c = 3; e.d = 4; e.e = 5; e.message = "wrapped:\\n    at foo (a.js:1:1)"; e.stack = stack; throw e`,
+                "Error",
+                "wrapped:\n    at foo (a.js:1:1)",
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "boom"; const rec = (n) => n > 0 ? rec(n - 1) : (() => { throw new E() })(); rec(5)`,
+                "E",
+                "boom",
+                true
+              ],
+              [`const e = new Error(""); e.name = "a: b"; throw e`, "a: b", "", true],
+              [`const e = new Error(); e.name = "a: b"; throw e`, "a: b", "", true],
+              [`const e = new Error(""); e.name = "A: B" + "N".repeat(200); throw e`, longName, "", true],
+              [`class E extends Error {}; E.prototype.name = "a: b"; throw new E("")`, "a: b", "", true],
+              [`const e = new Error("msg"); e.name = "a: msg"; throw e`, "a: msg", "msg", true],
+              [`class E extends Error {}; E.prototype.name = "a: msg"; throw new E("msg")`, "a: msg", "msg", true],
+              [`const e = new Error("x"); e.message = 123; throw e`, "Error", "123", true],
+              [
+                `throw new Error("a".repeat(60) + "b".repeat(49) + "\\n    at fake\\n" + "b".repeat(49))`,
+                "Error",
+                repeatedSuffix,
+                true
+              ],
+              [
+                `eval(${
+                  JSON.stringify(
+                    `function f() { const e = new Error(); const top = e.stack.split("\\n")[1]; e.message = "a".repeat(52) + top.slice(-49) + "\\n" + top; throw e } f()\n//# sourceURL=${prefixEvalUrl}`
+                  )
+                })`,
+                "Error",
+                prefixDupMessage,
+                true
+              ],
+              [
+                `eval(${
+                  JSON.stringify(
+                    `function f() { const e = new Error(); const top = e.stack.split("\\n")[1]; const z = "z".repeat(49); e.message = "a".repeat(52) + z + "\\n" + top + "\\n" + z; throw e } f()\n//# sourceURL=${prefixEvalUrl}`
+                  )
+                })`,
+                "Error",
+                prefixTrailMessage,
+                true
+              ],
+              // The stack preview's last 49 characters contain both frame lines. The throw site matches only the last.
+              [
+                `setTimeout(eval(${
+                  JSON.stringify(`(function f() {
+                    class E extends Error {}
+                    E.prototype.message = "x".repeat(100)
+                    const e = new E()
+                    const top = e.stack.split("\\n")[1]
+                    e.stack = "x".repeat(100) + "\\n    at extra\\n" + top
+                    throw e
+                  })\n//# sourceURL=x`)
+                }))`,
+                "E",
+                "x".repeat(100),
+                true
+              ],
+              // Shortened own message repeating "\n    at a" with an extra "\n    at a" visible in the stack preview's suffix.
+              [
+                `setTimeout(eval(${
+                  JSON.stringify(`(function f() {
+                    const e = new Error("z".repeat(60) + "\\n    at a".repeat(6))
+                    const top = e.stack.split("\\n")[7]
+                    e.stack = "z".repeat(60) + "    at a\\n    at a\\n" + top
+                    throw e
+                  })\n//# sourceURL=https://example.test`)
+                }))`,
+                "Error",
+                "z".repeat(60) + "\n    at a".repeat(6),
+                true
+              ]
+            ]
+            const html = `<script>globalThis.throws = [${
+              cases.map(([source]) => `() => { ${source} }`).join(", ")
+            }]</script>`
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(html)}`, { waitUntil: "load" })
+              const reported: Array<readonly [string, string, string, boolean]> = []
+              for (const [index, [source]] of cases.entries()) {
+                const thrown = yield* UncaughtException.next(page)
+                yield* page.evaluateInMainWorld((index: number) => {
+                  setTimeout((globalThis as unknown as { throws: Array<() => void> }).throws[index]!)
+                }, index)
+                const error = yield* thrown
+                reported.push([source, error.name, error.message, Option.isSome(error.stack)])
+              }
+              assert.deepStrictEqual(reported, cases)
+            })).pipe(Effect.provide(Chromium.layer({ executablePath: executable })))
+          }),
+        timeout
+      )
+
+      it.effect("reads and releases an uncaught exception in a dedicated worker", () =>
+        Effect.gen(function*() {
+          const log: Array<{ readonly sent: boolean; readonly wire: any }> = []
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const started = yield* BrowserWorker.next(page)
+            yield* page.evaluateInMainWorld(() => {
+              const url = URL.createObjectURL(
+                new Blob([
+                  "onmessage = () => { const e = new Error(\"worker-error\"); e.name = \"WorkerError\"; throw e }"
+                ], { type: "text/javascript" })
+              )
+              ;(globalThis as any).worker = new Worker(url)
+              URL.revokeObjectURL(url)
+            })
+            yield* started
+            const thrown = yield* UncaughtException.next(page.context)
+            yield* page.evaluateInMainWorld(() => (globalThis as any).worker.postMessage("throw"))
+            const error = yield* thrown
+            assert.deepStrictEqual([error.name, error.message, error.origin._tag], [
+              "WorkerError",
+              "worker-error",
+              "Worker"
+            ])
+            const event = log.find(({ sent, wire }) =>
+              !sent && wire.method === "Runtime.exceptionThrown" && wire.params.exceptionDetails.exception?.objectId
+            )
+            assert.isDefined(event)
+            assert.isTrue(log.some(({ sent, wire }) =>
+              sent && wire.method === "Runtime.releaseObject" && wire.sessionId === event!.wire.sessionId &&
+              wire.params.objectId === event!.wire.params.exceptionDetails.exception.objectId
+            ))
+          })).pipe(Effect.provide(loggedBackend(log)))
+        }), timeout)
 
       const workerPage = (served: { readonly origin: string }, script = "/slow-worker.js") =>
         `${served.origin}/fixture?html=${
@@ -597,14 +1101,90 @@ describe("Chromium adapter, CDP only", () => {
             )
             assert.isDefined(attached)
             const session = attached!.wire.params.sessionId
-            const resumed = log.findIndex(({ sent, wire }) =>
-              sent && wire.sessionId === session && wire.method === "Debugger.resume"
+            const paused = log.findIndex(({ sent, wire }) =>
+              !sent && wire.sessionId === session && wire.method === "Debugger.paused" &&
+              wire.params.reason === "instrumentation"
+            )
+            const disabled = log.findIndex(({ sent, wire }) =>
+              sent && wire.sessionId === session && wire.method === "Debugger.disable"
             )
             const evaluated = log.findIndex(({ sent, wire }) =>
               sent && wire.sessionId === session && wire.method === "Runtime.callFunctionOn"
             )
-            assert.notStrictEqual(resumed, -1, "the worker never paused for its init scripts")
-            assert.isAbove(evaluated, resumed, "the evaluation went to the worker before it resumed")
+            assert.notStrictEqual(paused, -1, "the worker never paused for its init scripts")
+            assert.isAbove(disabled, paused, "the worker never exited its instrumentation pause with Debugger.disable")
+            assert.isFalse(
+              log.some(({ sent, wire }) => sent && wire.sessionId === session && wire.method === "Debugger.resume"),
+              "Debugger.resume was sent on the dedicated worker session"
+            )
+            assert.isAbove(evaluated, disabled, "the evaluation went to the worker before Debugger.disable")
+          }),
+        timeout
+      )
+
+      it.effect(
+        "exits statementless worker instrumentation pauses with Debugger.disable alone",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const log: Array<{ readonly sent: boolean; readonly wire: any }> = []
+            const script = `/script?js=${encodeURIComponent("var a; function b() {}")}`
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              yield* page.addInitScript({ source: "self.__fromInit = 'ok'" }, { workers: true })
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent("<title>workers</title>")}`, {
+                waitUntil: "load"
+              })
+              const workerStarted = yield* BrowserWorker.next(page)
+              yield* page.evaluateInMainWorld((url: string) => {
+                ;(globalThis as any).w = new Worker(url)
+              }, script)
+              const worker = yield* workerStarted
+              const marked = yield* worker.evaluate(() => (self as any).__fromInit).pipe(
+                Deadline.within("10 seconds")
+              )
+              assert.strictEqual(marked, "ok")
+
+              const swStarted = yield* BrowserWorker.next(page.context, { kind: "service" })
+              const unregistered = yield* page.evaluateInMainWorld(async (url: string) => {
+                const registration = await navigator.serviceWorker.register(url)
+                await navigator.serviceWorker.ready
+                return await registration.unregister()
+              }, script)
+              assert.isTrue(unregistered)
+              const sw = yield* swStarted
+              const ended = yield* sw.closed.pipe(Effect.timeoutOption("5 seconds"))
+              assert(Option.isSome(ended), "the unregistered statementless service worker is still running")
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => document.title), "workers")
+            })).pipe(Effect.provide(loggedBackend(log)))
+            assert.isFalse(
+              log.some(({ sent, wire }) => !sent && wire.method === "Target.targetCrashed"),
+              "a target crashed while running statementless workers"
+            )
+            for (const type of ["worker", "service_worker"] as const) {
+              const attached = log.find(({ sent, wire }) =>
+                !sent && wire.method === "Target.attachedToTarget" && wire.params.targetInfo.type === type
+              )
+              assert.isDefined(attached, `no ${type} attached`)
+              const session = attached!.wire.params.sessionId
+              const paused = log.findIndex(({ sent, wire }) =>
+                !sent && wire.sessionId === session && wire.method === "Debugger.paused" &&
+                wire.params.reason === "instrumentation"
+              )
+              assert.notStrictEqual(paused, -1, `${type} never paused at beforeScriptExecution`)
+              assert.isDefined(
+                log[paused]!.wire.params.callFrames?.[0]?.returnValue,
+                `${type} did not pause at its implicit return`
+              )
+              const disabled = log.findIndex(({ sent, wire }) =>
+                sent && wire.sessionId === session && wire.method === "Debugger.disable"
+              )
+              assert.isAbove(disabled, paused, `${type} never sent Debugger.disable after pausing`)
+              assert.isFalse(
+                log.some(({ sent, wire }) => sent && wire.sessionId === session && wire.method === "Debugger.resume"),
+                `${type} sent Debugger.resume while disabling`
+              )
+            }
           }),
         timeout
       )
@@ -668,7 +1248,7 @@ describe("Chromium adapter, CDP only", () => {
             let releaseQueued = false
             let releaseId: number | undefined
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect({
                 ...transport,
                 send: Effect.fnUntraced(function*(message: string) {
@@ -727,7 +1307,7 @@ describe("Chromium adapter, CDP only", () => {
             let pressId: number | undefined
             let pressAcknowledged = false
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect({
                 ...transport,
                 send: Effect.fnUntraced(function*(message: string) {
@@ -784,7 +1364,7 @@ describe("Chromium adapter, CDP only", () => {
             let interceptionEnabled = false
             let check = false
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect({
                 ...transport,
                 send: (message) =>
@@ -826,7 +1406,7 @@ describe("Chromium adapter, CDP only", () => {
             const served = yield* site
             const sent: Array<string> = []
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect({
                 ...transport,
                 send: (message) =>
@@ -844,7 +1424,7 @@ describe("Chromium adapter, CDP only", () => {
               const childUrl = `${served.crossSite}/fixture?html=${encodeURIComponent(child)}`
               const parent =
                 `<body style="margin:0"><script>window.events=[];addEventListener('message',e=>events.push(e.data))</script><iframe style="border:0;width:200px;height:150px" src="${childUrl}"></iframe><button id="next" onmouseup="events.push('parent up')">Next</button>`
-              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(parent)}`)
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(parent)}`, { waitUntil: "load" })
               const frame = page.frame(page.locator("iframe"))
               // A frame that paints nothing isn't in the page's hit-test data, but input on its own session reaches it
               yield* frame.locator("#target").click().pipe(Deadline.within("5 seconds"))
@@ -864,7 +1444,7 @@ describe("Chromium adapter, CDP only", () => {
           Effect.gen(function*() {
             const served = yield* site
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect(transport, { sink, ownership: "launched" })
             }))
             yield* Effect.gen(function*() {
@@ -889,7 +1469,7 @@ describe("Chromium adapter, CDP only", () => {
             const served = yield* site
             let rejected = false
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect({
                 ...transport,
                 send: Effect.fnUntraced(function*(message: string) {
@@ -914,7 +1494,8 @@ describe("Chromium adapter, CDP only", () => {
                 fixture(
                   served.origin,
                   `<body style="margin:0"><script>window.events=[];addEventListener('message',e=>events.push(e.data))</script><iframe style="border:0;width:200px;height:150px" src="${child}"></iframe><button id="next">Next</button>`
-                )
+                ),
+                { waitUntil: "load" }
               )
               const frame = page.frame(page.locator("iframe"))
               const error = yield* frame.locator("#target").click().pipe(Effect.flip)
@@ -937,7 +1518,7 @@ describe("Chromium adapter, CDP only", () => {
           Effect.gen(function*() {
             const served = yield* site
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect(transport, { sink, ownership: "launched" })
             }))
             yield* Effect.gen(function*() {
@@ -961,7 +1542,7 @@ describe("Chromium adapter, CDP only", () => {
       // Records the order of input commands sent and drag interceptions received, to show where each falls
       const recordingDrags = (order: Array<string>) =>
         BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-          const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+          const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
           return yield* CdpAdapter.connect({
             ...transport,
             send: (message) =>
@@ -988,32 +1569,58 @@ describe("Chromium adapter, CDP only", () => {
         () =>
           Effect.gen(function*() {
             const served = yield* site
-            let sourceObject: string | undefined
-            let releaseId: number | undefined
+            let resolveCommandId: number | undefined
+            let resolveObject: string | undefined
+            let describeObject: string | undefined
+            const releasedObjects = new Set<string>()
+            const droppedReleaseIds = new Set<number>()
+            const textDragFixture =
+              `<script>window.log=''</script><span id="source" style="position:absolute;left:10px;top:10px;font:20px sans-serif">Source</span><script>const source=document.getElementById('source');source.addEventListener('dragstart',()=>log+='1');const range=document.createRange();range.selectNodeContents(source);const sel=getSelection();sel.removeAllRanges();sel.addRange(range)</script><div id="target" ondragenter="log+='2'" ondragover="event.preventDefault();log+='3'" ondrop="event.preventDefault();log+='4'" style="position:absolute;left:300px;top:10px;width:60px;height:60px;background:gray">Target</div>`
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect({
                 ...transport,
                 send: Effect.fnUntraced(function*(message: string) {
                   const wire = JSON.parse(message)
+                  if (wire.method === "DOM.resolveNode") {
+                    resolveCommandId = wire.id
+                  }
                   if (wire.method === "DOM.describeNode" && wire.params.pierce === true) {
-                    sourceObject = wire.params.objectId
+                    describeObject = wire.params.objectId
                   }
                   if (
-                    wire.method === "Runtime.releaseObject" && sourceObject !== undefined &&
-                    wire.params.objectId === sourceObject
-                  ) releaseId = wire.id
+                    wire.method === "Runtime.releaseObject" &&
+                    (wire.params.objectId === resolveObject || wire.params.objectId === describeObject)
+                  ) {
+                    droppedReleaseIds.add(wire.id)
+                    releasedObjects.add(wire.params.objectId)
+                  }
                   yield* transport.send(message)
                 }),
-                messages: transport.messages.pipe(Stream.filter((message) => {
-                  const wire = JSON.parse(message)
-                  return releaseId === undefined || wire.id !== releaseId
-                }))
+                messages: transport.messages.pipe(
+                  Stream.tap((message) =>
+                    Effect.sync(() => {
+                      const wire = JSON.parse(message)
+                      if (
+                        resolveCommandId !== undefined && wire.id === resolveCommandId &&
+                        wire.result?.object?.objectId !== undefined
+                      ) {
+                        resolveObject = wire.result.object.objectId
+                      }
+                    })
+                  ),
+                  Stream.filter((message) => {
+                    const wire = JSON.parse(message)
+                    return !droppedReleaseIds.has(wire.id)
+                  })
+                )
               }, { sink, ownership: "launched" })
             }))
             yield* Effect.gen(function*() {
               const page = yield* Browser.newPage()
-              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(dragFixture)}`)
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(textDragFixture)}`, {
+                waitUntil: "load"
+              })
               const started = Date.now()
               const result = yield* page.locator("#source").dragTo(page.locator("#target")).pipe(
                 Deadline.within("1 second"),
@@ -1023,6 +1630,10 @@ describe("Chromium adapter, CDP only", () => {
               const elapsed = Date.now() - started
               assert.isBelow(elapsed, 2000, "the drag deadline must not wait for the source object release timeout")
               if (result._tag === "Failure") assert.isTrue(Deadline.isTimeout(result.failure))
+              assert.isDefined(resolveObject, "expected DOM.resolveNode to produce an objectId")
+              assert.isDefined(describeObject, "expected DOM.describeNode to inspect the dragged text node")
+              assert.isTrue(releasedObjects.has(resolveObject!), "expected Runtime.releaseObject for DOM.resolveNode")
+              assert.isTrue(releasedObjects.has(describeObject!), "expected Runtime.releaseObject for DOM.describeNode")
             }).pipe(Effect.provide(backend))
           }),
         timeout
@@ -1342,6 +1953,288 @@ describe("Chromium adapter, CDP only", () => {
         timeout
       )
 
+      const heldClosedShadowOrder: Array<string> = []
+      it.layer(recordingDrags(heldClosedShadowOrder), { timeout })((it) => {
+        for (
+          const [kind, fixture] of [
+            [
+              "a draggable inside a closed shadow root",
+              `<script>window.log=''</script><div id="host" style="position:absolute;left:10px;top:10px;width:60px;height:60px"></div><script>host.attachShadow({mode:'closed'}).innerHTML=\`<div id="source" draggable="true" ondragstart="window.log+='1'" style="width:60px;height:60px;background:red">Source</div>\`;window.dragPoint={x:40,y:40}</script><div id="target" ondragenter="log+='2'" ondragover="event.preventDefault();log+='3'" ondrop="event.preventDefault();log+='4'" style="position:absolute;left:300px;top:10px;width:60px;height:60px;background:gray">Target</div>`
+            ],
+            [
+              "a draggable host with a closed shadow root",
+              `<script>window.log=''</script><div id="host" draggable="true" ondragstart="window.log+='1'" style="position:absolute;left:10px;top:10px;width:60px;height:60px"></div><script>host.attachShadow({mode:'closed'}).innerHTML=\`<div id="inner" style="width:60px;height:60px;background:red">Host</div>\`;window.dragPoint={x:40,y:40}</script><div id="target" ondragenter="log+='2'" ondragover="event.preventDefault();log+='3'" ondrop="event.preventDefault();log+='4'" style="position:absolute;left:300px;top:10px;width:60px;height:60px;background:gray">Target</div>`
+            ],
+            [
+              "a text selection inside a closed shadow root",
+              `<script>window.log=''</script><div id="host" style="position:absolute;left:10px;top:10px;width:160px;height:40px"></div><script>const root=host.attachShadow({mode:'closed'});root.innerHTML=\`<span id="source" style="font:20px sans-serif">Drag text</span>\`;const source=root.getElementById('source');source.addEventListener('dragstart',()=>{window.log+='1'});const range=document.createRange();range.selectNodeContents(source);const sel=getSelection();sel.removeAllRanges();sel.addRange(range);const rect=range.getBoundingClientRect();window.dragPoint={x:rect.left+rect.width/2,y:rect.top+rect.height/2}</script><div id="target" ondragenter="log+='2'" ondragover="event.preventDefault();log+='3'" ondrop="event.preventDefault();log+='4'" style="position:absolute;left:300px;top:10px;width:60px;height:60px;background:gray">Target</div>`
+            ]
+          ] as const
+        ) {
+          it.effect(
+            `enters the target while held and drops a drag from ${kind}`,
+            () =>
+              Effect.gen(function*() {
+                const served = yield* site
+                heldClosedShadowOrder.length = 0
+                yield* Effect.scoped(Effect.gen(function*() {
+                  const page = yield* Browser.newPage()
+                  yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(fixture)}`, {
+                    waitUntil: "load"
+                  })
+                  const point = yield* page.evaluateInMainWorld(() =>
+                    (window as unknown as { dragPoint: { x: number; y: number } }).dragPoint
+                  )
+                  yield* page.mouse.move(point)
+                  yield* Effect.scoped(Effect.gen(function*() {
+                    const held = yield* page.mouse.hold("left")
+                    yield* page.locator("#target").hover()
+                    const whileHeld = yield* page.evaluateInMainWorld(() => (window as any).log)
+                    assert.strictEqual(whileHeld, "12", heldClosedShadowOrder.join(", "))
+                    yield* held.release
+                  }))
+                  const after = yield* page.evaluateInMainWorld(() => (window as any).log)
+                  assert.strictEqual(after, "1234", heldClosedShadowOrder.join(", "))
+                }))
+              }),
+            timeout
+          )
+        }
+      })
+
+      it.effect(
+        "drops a dragTo from inside a closed shadow root when dragIntercepted arrives after the held move",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const order: Array<string> = []
+            const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
+              const releaseDrag = yield* Deferred.make<void>()
+              const inbox = yield* Queue.unbounded<string, Transport.TransportError | Cause.Done>()
+              yield* transport.messages.pipe(
+                Stream.runForEach((message) => {
+                  if (!message.includes("\"Input.dragIntercepted\"")) {
+                    return Queue.offer(inbox, message).pipe(Effect.asVoid)
+                  }
+                  return Deferred.await(releaseDrag).pipe(
+                    Effect.timeoutOption("150 millis"),
+                    Effect.andThen(Effect.sync(() => {
+                      order.push("dragIntercepted")
+                    })),
+                    Effect.andThen(Queue.offer(inbox, message)),
+                    Effect.asVoid,
+                    Effect.forkScoped
+                  )
+                }),
+                Effect.matchCauseEffect({
+                  onFailure: (cause) => Queue.failCause(inbox, cause),
+                  onSuccess: () => Queue.end(inbox)
+                }),
+                Effect.forkScoped
+              )
+              return yield* CdpAdapter.connect({
+                ...transport,
+                send: (message) =>
+                  Effect.suspend(() => {
+                    const wire = JSON.parse(message)
+                    if (wire.method === "Input.dispatchMouseEvent") {
+                      order.push(`mouse ${wire.params.type}`)
+                      if (wire.params.type === "mouseReleased") {
+                        return transport.send(message).pipe(
+                          Effect.tap(() => Deferred.succeed(releaseDrag, undefined))
+                        )
+                      }
+                    } else if (wire.method === "Input.dispatchDragEvent") order.push(`drag ${wire.params.type}`)
+                    else if (wire.method === "Input.setInterceptDrags") {
+                      order.push(`setInterceptDrags ${wire.params.enabled}`)
+                    }
+                    return transport.send(message)
+                  }),
+                messages: Stream.fromQueue(inbox)
+              }, { sink, ownership: "launched" })
+            }))
+            const fixture =
+              `<script>window.log=''</script><div id="host" style="position:absolute;left:10px;top:10px;width:60px;height:60px"></div><script>host.attachShadow({mode:'closed'}).innerHTML=\`<div id="source" draggable="true" ondragstart="window.log+='1'" style="width:60px;height:60px;background:red">Source</div>\`</script><div id="target" ondragenter="log+='2'" ondragover="event.preventDefault();log+='3'" ondrop="event.preventDefault();log+='4'" style="position:absolute;left:300px;top:10px;width:60px;height:60px;background:gray">Target</div>`
+            yield* Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(fixture)}`, { waitUntil: "load" })
+              yield* page.locator("#host").dragTo(page.locator("#target"))
+              const log = yield* page.evaluateInMainWorld(() => (window as any).log)
+              assert.strictEqual(log, "1234", order.join(", "))
+
+              // The pressed node is a light-DOM child distributed into the draggable host.
+              order.length = 0
+              const slotted = `<div id="host" draggable="true" style="width:80px;height:80px">
+                <span style="display:block;width:80px;height:80px">Source</span></div>
+                <script>host.attachShadow({mode:"closed"}).innerHTML="<slot></slot>"</script>
+                <div id="target" style="width:80px;height:80px" ondragover="event.preventDefault()"
+                  ondrop="this.textContent='Dropped'">Target</div>`
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(slotted)}`, { waitUntil: "load" })
+              yield* page.locator("#host").dragTo(page.locator("#target"))
+              assert.strictEqual(
+                yield* page.locator("#target").evaluate((el) => el.textContent),
+                "Dropped",
+                order.join(", ")
+              )
+
+              // The host starts the drag. A document bubble listener sees it and stops further propagation.
+              order.length = 0
+              const stopped = `<div id="host" draggable="true" style="width:80px;height:80px"></div>
+                <script>
+                  host.attachShadow({mode:"closed"}).innerHTML='<div style="width:80px;height:80px">Source</div>';
+                  document.addEventListener("dragstart", event => event.stopPropagation());
+                </script>
+                <div id="target" style="width:80px;height:80px" ondragover="event.preventDefault()"
+                  ondrop="this.textContent='Dropped'">Target</div>`
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(stopped)}`, { waitUntil: "load" })
+              yield* page.locator("#host").dragTo(page.locator("#target"))
+              assert.strictEqual(
+                yield* page.locator("#target").evaluate((el) => el.textContent),
+                "Dropped",
+                order.join(", ")
+              )
+            }).pipe(Effect.provide(backend))
+          }),
+        timeout
+      )
+
+      it.layer(Chromium.layer({ executablePath: executable }), { timeout })("closed shadow root drags", (it) => {
+        it.effect(
+          "enters while held and drops a drag from nested closed shadow roots on a scrolled page",
+          () =>
+            Effect.gen(function*() {
+              const served = yield* site
+              const fixture =
+                `<body style="margin:0"><script>window.log=''</script><div style="height:1000px"></div><div id="outer" style="position:relative;left:10px;width:60px;height:60px"></div><div id="target" ondragenter="log+='2'" ondragover="event.preventDefault();log+='3'" ondrop="event.preventDefault();log+='4'" style="position:relative;left:300px;top:-60px;width:60px;height:60px;background:gray">Target</div><div style="height:1000px"></div><script>const r1=outer.attachShadow({mode:'closed'});r1.innerHTML='<div id="inner" style="width:60px;height:60px"></div>';const r2=r1.getElementById('inner').attachShadow({mode:'closed'});r2.innerHTML='<div id="source" draggable="true" ondragstart="window.log+=\\'1\\'" style="width:60px;height:60px;background:red">Source</div>';window.scrollTo(0,950);const rect=r2.getElementById('source').getBoundingClientRect();window.dragPoint={x:rect.left+rect.width/2,y:rect.top+rect.height/2}</script></body>`
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* Browser.newPage()
+                yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(fixture)}`, { waitUntil: "load" })
+                const point = yield* page.evaluateInMainWorld(() =>
+                  (window as unknown as { dragPoint: { x: number; y: number } }).dragPoint
+                )
+                yield* page.mouse.move(point)
+                yield* Effect.scoped(Effect.gen(function*() {
+                  const held = yield* page.mouse.hold("left")
+                  yield* page.locator("#target").hover()
+                  assert.strictEqual(yield* page.evaluateInMainWorld(() => (window as any).log), "12")
+                  yield* held.release
+                }))
+                assert.strictEqual(yield* page.evaluateInMainWorld(() => (window as any).log), "1234")
+              }))
+            }),
+          timeout
+        )
+
+        it.effect(
+          "enters while held and drops a drag from a closed shadow root inside a cross-site iframe",
+          () =>
+            Effect.gen(function*() {
+              const served = yield* site
+              const child =
+                `<body style="margin:0"><script>window.log=''</script><div style="height:300px"></div><div id="host" style="position:relative;left:10px;width:60px;height:60px"></div><div id="target" ondragenter="log+='2'" ondragover="event.preventDefault();log+='3'" ondrop="event.preventDefault();log+='4'" style="position:relative;left:220px;top:-60px;width:60px;height:60px;background:gray">Target</div><div style="height:400px"></div><script>host.attachShadow({mode:'closed'}).innerHTML='<div id="source" draggable="true" ondragstart="window.log+=\\'1\\'" style="width:60px;height:60px;background:red">Source</div>';window.scrollTo(0,260)</script></body>`
+              const childUrl = `${served.crossSite}/fixture?html=${encodeURIComponent(child)}`
+              const fixture =
+                `<body style="margin:0"><iframe style="position:absolute;left:100px;top:80px;width:400px;height:220px;border:0" src="${childUrl}"></iframe></body>`
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* Browser.newPage()
+                yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(fixture)}`, { waitUntil: "load" })
+                const frame = page.frame(page.locator("iframe"))
+                const resolved = yield* frame.resolve
+                yield* frame.locator("#host").hover()
+                yield* Effect.scoped(Effect.gen(function*() {
+                  const held = yield* page.mouse.hold("left")
+                  yield* frame.locator("#target").hover()
+                  assert.strictEqual(yield* resolved.evaluateInMainWorld(() => (window as any).log), "12")
+                  yield* held.release
+                }))
+                assert.strictEqual(yield* resolved.evaluateInMainWorld(() => (window as any).log), "1234")
+              }))
+            }),
+          timeout
+        )
+
+        it.effect(
+          "observes an abandoned drag in a closed root reused after document.open()",
+          () =>
+            Effect.gen(function*() {
+              const served = yield* site
+              const fixture = `<div id="host"></div><script>
+                const root = host.attachShadow({mode:"closed"});
+                root.innerHTML = '<div draggable="true" style="width:80px;height:80px">Source</div>';
+                window.replaceDocument = () => {
+                  const saved = host;
+                  document.open();
+                  document.write("<body></body>");
+                  document.close();
+                  document.body.append(saved);
+                  root.firstChild.ondragstart = event => event.target.remove();
+                };
+              </script>`
+              const page = yield* Browser.newPage()
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(fixture)}`, { waitUntil: "load" })
+              yield* page.mouse.move({ x: 30, y: 30 })
+              const first = yield* page.mouse.hold("left")
+              yield* page.mouse.move({ x: 31, y: 30 })
+              yield* first.release
+              yield* page.evaluateInMainWorld(() =>
+                (window as unknown as { replaceDocument(): void }).replaceDocument()
+              )
+              const second = yield* page.mouse.hold("left")
+              yield* page.mouse.move({ x: 200, y: 30 }).pipe(Deadline.within("3 seconds"))
+              yield* second.release
+              assert.isTrue(yield* page.evaluateInMainWorld(() => document.querySelector("#host")!.clientHeight === 0))
+            }),
+          timeout
+        )
+
+        it.effect(
+          "finishes a held move when a closed-root capture listener removes the source and stops dragstart",
+          () =>
+            Effect.gen(function*() {
+              const served = yield* site
+              const fixture = `<div id="host"></div><script>
+                const root = host.attachShadow({mode:"closed"});
+                root.innerHTML = '<div draggable="true" style="width:80px;height:80px">Source</div>';
+                root.addEventListener("dragstart", event => {
+                  event.stopImmediatePropagation();
+                  event.target.remove();
+                }, true);
+              </script>`
+              const page = yield* Browser.newPage()
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(fixture)}`, { waitUntil: "load" })
+              yield* page.mouse.move({ x: 30, y: 30 })
+              const held = yield* page.mouse.hold("left")
+              yield* page.mouse.move({ x: 200, y: 30 }).pipe(Deadline.within("3 seconds"))
+              yield* held.release
+              assert.isTrue(yield* page.evaluateInMainWorld(() => document.querySelector("#host")!.clientHeight === 0))
+            }),
+          timeout
+        )
+
+        it.effect(
+          "finishes a held move when dragstart hides a closed-shadow-tree source with display: none",
+          () =>
+            Effect.gen(function*() {
+              const served = yield* site
+              const fixture =
+                `<script>window.log=''</script><div id="host" style="position:absolute;left:10px;top:10px;width:60px;height:60px"></div><script>host.attachShadow({mode:'closed'}).innerHTML=\`<div id="source" draggable="true" ondragstart="window.log+='1';this.style.display='none'" style="width:60px;height:60px;background:red">Source</div>\`</script><div id="target" style="position:absolute;left:300px;top:10px;width:60px;height:60px">Target</div>`
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* Browser.newPage()
+                yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(fixture)}`, { waitUntil: "load" })
+                yield* page.mouse.move({ x: 40, y: 40 })
+                yield* Effect.scoped(Effect.gen(function*() {
+                  const held = yield* page.mouse.hold("left")
+                  yield* page.locator("#target").hover().pipe(Deadline.within("3 seconds"))
+                  yield* held.release
+                }))
+                assert.strictEqual(yield* page.evaluateInMainWorld(() => (window as any).log), "1")
+              }))
+            }),
+          timeout
+        )
+      })
+
       it.effect("leaves a cross-site frame's drag target on Escape", () =>
         Effect.gen(function*() {
           const served = yield* site
@@ -1525,7 +2418,7 @@ describe("Chromium adapter, CDP only", () => {
           Effect.gen(function*() {
             const served = yield* site
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect(transport, { sink, ownership: "launched" })
             }))
             yield* Effect.gen(function*() {
@@ -1560,7 +2453,10 @@ describe("Chromium adapter, CDP only", () => {
               const pending = new Set<number>()
               const sent: Array<string> = []
               const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-                const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+                const { transport } = yield* ChromiumLauncher.launch({
+                  startupWindow: true,
+                  executablePath: executable
+                })
                 return yield* CdpAdapter.connect({
                   ...transport,
                   send: (message) =>
@@ -1632,7 +2528,7 @@ describe("Chromium adapter, CDP only", () => {
             let cleanupId: number | undefined
             const sent: Array<string> = []
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect({
                 ...transport,
                 send: Effect.fnUntraced(function*(message: string) {
@@ -1705,7 +2601,10 @@ describe("Chromium adapter, CDP only", () => {
               let cleanupRejected = false
               const sent: Array<string> = []
               const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-                const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+                const { transport } = yield* ChromiumLauncher.launch({
+                  startupWindow: true,
+                  executablePath: executable
+                })
                 return yield* CdpAdapter.connect({
                   ...transport,
                   send: Effect.fnUntraced(function*(message: string) {
@@ -1828,7 +2727,10 @@ describe("Chromium adapter, CDP only", () => {
               let pendingId: number | undefined
               const sent: Array<string> = []
               const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-                const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+                const { transport } = yield* ChromiumLauncher.launch({
+                  startupWindow: true,
+                  executablePath: executable
+                })
                 return yield* CdpAdapter.connect({
                   ...transport,
                   send: Effect.fnUntraced(function*(message: string) {
@@ -1930,7 +2832,10 @@ describe("Chromium adapter, CDP only", () => {
           Effect.gen(function*() {
             const served = yield* site
             const facts = makeRecorder()
-            const { launched, transport } = yield* ChromiumLauncher.launchWithPort({ executablePath: executable })
+            const { launched, transport } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: true,
+              executablePath: executable
+            })
             const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
             assertPinned("Chromium", adapter.info.version, chromium.version)
             // Probe 25: CDP takes several clients at once. Capture creation identity before navigation.
@@ -1968,9 +2873,459 @@ describe("Chromium adapter, CDP only", () => {
         timeout
       )
 
+      it.effect(
+        "connects to a browser with a crashed tab and lists its live pages",
+        () =>
+          Effect.gen(function*() {
+            const { launched } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: true,
+              executablePath: executable
+            })
+            const { port, browserPath } = yield* DevToolsActivePort.read(launched.userDataDir)
+            const other = yield* CdpConnection.make(yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`))
+            const crashed = yield* other.browser.subscribe(Target.targetCrashed)
+            yield* Target.setDiscoverTargets({ discover: true }).pipe(Protocol.on(other.browser))
+            const { targetId } = yield* Target.createTarget({ url: "about:blank" }).pipe(Protocol.on(other.browser))
+            const { sessionId } = yield* Target.attachToTarget({ targetId, flatten: true }).pipe(
+              Protocol.on(other.browser)
+            )
+            // Page.crash can remain pending until cleanup, so wait for the crash rather than its reply. Chromium
+            // refuses it while the page has a navigation pending, so the tab stays on about:blank.
+            yield* Page.crash().pipe(Protocol.on(yield* other.session(sessionId)), Effect.exit, Effect.forkChild)
+            yield* crashed.pipe(Stream.filter((event) => event.targetId === targetId), Stream.runHead)
+            const { targetInfos } = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
+            // The launched tab, and the crashed one, which the browser still lists
+            assert.lengthOf(targetInfos.filter((info) => info.type === "page"), 2)
+            // The second connection lists only the launched tab, and reads it
+            const urls = yield* Effect.gen(function*() {
+              const browser = yield* Browser.Browser
+              return yield* Effect.forEach(yield* browser.pages, (page) => page.url)
+            }).pipe(
+              Effect.provide(Chromium.layerConnect(`http://127.0.0.1:${port}`)),
+              Effect.timeoutOption("10 seconds")
+            )
+            assert(Option.isSome(urls), "the connection didn't list and read its pages within 10 seconds")
+            assert.deepStrictEqual(urls.value, ["about:blank"])
+          }),
+        timeout
+      )
+
+      it.effect(
+        "applies page declarations after connecting with a crashed cross-site frame",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const { launched } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: false,
+              executablePath: executable
+            })
+            const { port, browserPath } = yield* DevToolsActivePort.read(launched.userDataDir)
+            const other = yield* CdpConnection.make(yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`))
+            yield* Target.setDiscoverTargets({ discover: true }).pipe(Protocol.on(other.browser))
+            yield* Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const child = `${served.crossSite}/fixture?html=${encodeURIComponent("<p>child</p>")}`
+              const url = `${served.origin}/fixture?html=${encodeURIComponent(`<iframe src="${child}"></iframe>`)}`
+              yield* page.goto(url, { waitUntil: "load" })
+              const before = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
+              const iframe = before.targetInfos.find((info) => info.type === "iframe")
+              assert.isDefined(iframe)
+              const crashed = yield* other.browser.subscribe(Target.targetCrashed)
+              const { sessionId } = yield* Target.attachToTarget({ targetId: iframe!.targetId, flatten: true }).pipe(
+                Protocol.on(other.browser)
+              )
+              yield* Page.crash().pipe(Protocol.on(yield* other.session(sessionId)), Effect.exit, Effect.forkChild)
+              yield* crashed.pipe(Stream.filter((event) => event.targetId === iframe!.targetId), Stream.runHead)
+              // The frame's crash leaves its page live
+              assert.strictEqual(yield* page.title, "")
+              // Chromium retains the iframe target even though its renderer is gone. A new client auto-attaches it.
+              const after = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
+              assert.isTrue(
+                after.targetInfos.some((info) => info.targetId === iframe!.targetId && info.type === "iframe")
+              )
+              yield* Effect.gen(function*() {
+                const browser = yield* Browser.Browser
+                const pages = yield* browser.pages
+                const urls = yield* Effect.forEach(pages, (page) => page.url)
+                const observed = pages[urls.findIndex((candidate) => candidate === url)]
+                assert.isDefined(observed)
+                const controlled = yield* observed!.control
+                // The parent is live. Its declaration must not wait for the crashed child's renderer.
+                yield* controlled.emulate({ extraHTTPHeaders: { "x-adopted": "yes" } }).pipe(
+                  Deadline.within("5 seconds")
+                )
+              }).pipe(Effect.provide(Chromium.layerConnect(`http://127.0.0.1:${port}`)))
+            }).pipe(Effect.provide(Chromium.layerConnect(`http://127.0.0.1:${port}`)))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "reloads a crashed cross-site frame without stranding its intercepted navigation",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const { launched } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: false,
+              executablePath: executable
+            })
+            const { port, browserPath } = yield* DevToolsActivePort.read(launched.userDataDir)
+            const other = yield* CdpConnection.make(yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`))
+            yield* Target.setDiscoverTargets({ discover: true }).pipe(Protocol.on(other.browser))
+            yield* Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const child = `${served.crossSite}/fixture?html=${encodeURIComponent("<p>child</p>")}`
+              const url = `${served.origin}/fixture?html=${encodeURIComponent(`<iframe src="${child}"></iframe>`)}`
+              yield* page.goto(url, { waitUntil: "load" })
+              const childFrame = yield* page.frame(page.locator("iframe")).resolve
+              yield* childFrame.evaluateInMainWorld(() => {
+                document.addEventListener("mousedown", () => {
+                  document.title = "pressed"
+                })
+              })
+              yield* page.mouse.move({ x: 40, y: 40 })
+              const held = yield* page.mouse.hold("left")
+              assert.strictEqual(yield* childFrame.evaluateInMainWorld(() => document.title), "pressed")
+              const before = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
+              const iframe = before.targetInfos.find((info) => info.type === "iframe")
+              assert.isDefined(iframe)
+              const crashed = yield* other.browser.subscribe(Target.targetCrashed)
+              const { sessionId } = yield* Target.attachToTarget({ targetId: iframe!.targetId, flatten: true }).pipe(
+                Protocol.on(other.browser)
+              )
+              yield* Page.crash().pipe(Protocol.on(yield* other.session(sessionId)), Effect.exit, Effect.forkChild)
+              yield* crashed.pipe(Stream.filter((event) => event.targetId === iframe!.targetId), Stream.runHead)
+              // The frame's crash leaves its page live
+              assert.strictEqual(yield* page.title, "")
+              yield* page.evaluateInMainWorld((url: string) =>
+                new Promise<void>((resolve) => {
+                  const iframe = document.querySelector("iframe")!
+                  iframe.style.marginLeft = "200px"
+                  document.addEventListener("mouseup", () => {
+                    document.title = "released"
+                  })
+                  iframe.onload = () => resolve()
+                  iframe.src = url
+                }), `${served.crossSite}/fixture?html=${encodeURIComponent("<p>recovered</p>")}`).pipe(
+                  Deadline.within("5 seconds")
+                )
+              // The press belonged to the renderer that crashed. Its point now lies on the parent page.
+              yield* held.release
+              assert.strictEqual(yield* page.title, "released")
+              assert.strictEqual(
+                yield* page.frame(page.locator("iframe")).locator("p").readText.pipe(Deadline.within("5 seconds")),
+                "recovered"
+              )
+            }).pipe(Effect.provide(Chromium.layerConnect(`http://127.0.0.1:${port}`)))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "handles Escape on the live page after the iframe holding an HTML drag crashes",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const { launched } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: false,
+              executablePath: executable
+            })
+            const { port, browserPath } = yield* DevToolsActivePort.read(launched.userDataDir)
+            const other = yield* CdpConnection.make(yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`))
+            yield* Target.setDiscoverTargets({ discover: true }).pipe(Protocol.on(other.browser))
+            yield* Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+              const child = fixture(
+                served.crossSite,
+                `<div draggable="true" ondragstart="document.title='dragging'">Source</div><p>Target</p>`
+              )
+              yield* page.goto(fixture(served.origin, `<iframe src="${child}"></iframe>`), { waitUntil: "load" })
+              const frame = page.frame(page.locator("iframe"))
+              yield* frame.locator("div").hover()
+              const held = yield* page.mouse.hold("left")
+              yield* frame.locator("p").hover()
+              assert.strictEqual(yield* frame.locator("p").evaluate(() => document.title), "dragging")
+
+              const { targetInfos } = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
+              const iframe = targetInfos.find((info) => info.type === "iframe")
+              assert.isDefined(iframe)
+              const crashed = yield* other.browser.subscribe(Target.targetCrashed)
+              const { sessionId } = yield* Target.attachToTarget({ targetId: iframe!.targetId, flatten: true }).pipe(
+                Protocol.on(other.browser)
+              )
+              yield* Page.crash().pipe(Protocol.on(yield* other.session(sessionId)), Effect.exit, Effect.forkChild)
+              yield* crashed.pipe(Stream.filter((event) => event.targetId === iframe!.targetId), Stream.runHead)
+              assert.strictEqual(yield* page.title, "")
+              yield* page.keyboard.press("Escape")
+              yield* held.release
+            }).pipe(Effect.provide(Chromium.layerConnect(`http://127.0.0.1:${port}`)))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "applies headers declared while a cross-site frame is crashed after it reloads",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const { launched } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: false,
+              executablePath: executable
+            })
+            const { port, browserPath } = yield* DevToolsActivePort.read(launched.userDataDir)
+            const other = yield* CdpConnection.make(yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`))
+            yield* Target.setDiscoverTargets({ discover: true }).pipe(Protocol.on(other.browser))
+            yield* Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const child = `${served.crossSite}/fixture?html=${encodeURIComponent("<p>child</p>")}`
+              const url = `${served.origin}/fixture?html=${encodeURIComponent(`<iframe src="${child}"></iframe>`)}`
+              yield* page.goto(url, { waitUntil: "load" })
+              const before = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
+              const iframe = before.targetInfos.find((info) => info.type === "iframe")
+              assert.isDefined(iframe)
+              const crashed = yield* other.browser.subscribe(Target.targetCrashed)
+              const { sessionId } = yield* Target.attachToTarget({ targetId: iframe!.targetId, flatten: true }).pipe(
+                Protocol.on(other.browser)
+              )
+              yield* Page.crash().pipe(Protocol.on(yield* other.session(sessionId)), Effect.exit, Effect.forkChild)
+              yield* crashed.pipe(Stream.filter((event) => event.targetId === iframe!.targetId), Stream.runHead)
+              // The frame's crash leaves its page live
+              assert.strictEqual(yield* page.title, "")
+              yield* page.emulate({ extraHTTPHeaders: { "x-after-crash": "present" } }).pipe(
+                Deadline.within("5 seconds")
+              )
+              yield* page.evaluateInMainWorld((url: string) =>
+                new Promise<void>((resolve) => {
+                  const iframe = document.querySelector("iframe")!
+                  iframe.onload = () => resolve()
+                  iframe.src = url
+                }), `${served.crossSite}/fixture?html=${encodeURIComponent("<p>recovered</p>")}`).pipe(
+                  Deadline.within("5 seconds")
+                )
+              assert.strictEqual(
+                yield* page.frame(page.locator("iframe")).locator("p").readText.pipe(Deadline.within("5 seconds")),
+                "recovered"
+              )
+              const frame = yield* page.frame(page.locator("iframe")).resolve
+              const headers = yield* frame.evaluateInMainWorld(() =>
+                fetch("/headers").then((response) => response.json())
+              ).pipe(Deadline.within("5 seconds"))
+              assert.strictEqual(headers["x-after-crash"], "present")
+            }).pipe(Effect.provide(Chromium.layerConnect(`http://127.0.0.1:${port}`)))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "reconciles routes, init scripts, and released headers after a crashed cross-site frame reloads",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const { launched } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: false,
+              executablePath: executable
+            })
+            const { port, browserPath } = yield* DevToolsActivePort.read(launched.userDataDir)
+            const other = yield* CdpConnection.make(yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`))
+            yield* Target.setDiscoverTargets({ discover: true }).pipe(Protocol.on(other.browser))
+            yield* Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const preCrashRouted: Array<string> = []
+              const preCrashRouteScope = yield* Scope.make()
+              yield* Effect.addFinalizer(() => Scope.close(preCrashRouteScope, Exit.void))
+              yield* page.route(`${served.crossSite}/fixture**`, ({ request }) =>
+                Effect.sync(() => {
+                  preCrashRouted.push(request.url)
+                }).pipe(Effect.andThen(Route.continue))).pipe(Scope.provide(preCrashRouteScope))
+              yield* page.addInitScript({ source: "window.__runs = (window.__runs ?? 0) + 1; window.__s1 = true" })
+              const headerScope = yield* Scope.make()
+              yield* Effect.addFinalizer(() => Scope.close(headerScope, Exit.void))
+              yield* page.emulate({ extraHTTPHeaders: { "x-before-crash": "present" } }).pipe(
+                Scope.provide(headerScope)
+              )
+              const child = `${served.crossSite}/fixture?html=${encodeURIComponent("<p>child</p>")}`
+              const url = `${served.origin}/fixture?html=${encodeURIComponent(`<iframe src="${child}"></iframe>`)}`
+              yield* page.goto(url, { waitUntil: "load" })
+              assert.isTrue(preCrashRouted.some((candidate) => candidate.includes("child")))
+              const before = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
+              const iframe = before.targetInfos.find((info) => info.type === "iframe")
+              assert.isDefined(iframe)
+              const crashed = yield* other.browser.subscribe(Target.targetCrashed)
+              const { sessionId } = yield* Target.attachToTarget({ targetId: iframe!.targetId, flatten: true }).pipe(
+                Protocol.on(other.browser)
+              )
+              yield* Page.crash().pipe(Protocol.on(yield* other.session(sessionId)), Effect.exit, Effect.forkChild)
+              yield* crashed.pipe(Stream.filter((event) => event.targetId === iframe!.targetId), Stream.runHead)
+              assert.strictEqual(yield* page.title, "")
+              // Remove the pre-crash route, add a new route for a distinct path, release the header, and add a second
+              // init script while the cross-site frame is crashed. Fetch writes apply in the browser process before
+              // reload; renderer-side declarations reconcile on reload.
+              preCrashRouted.length = 0
+              yield* Scope.close(preCrashRouteScope, Exit.void)
+              const postCrashRouted: Array<string> = []
+              yield* page.route(`${served.crossSite}/no-referrer**`, ({ request }) =>
+                Effect.sync(() => {
+                  postCrashRouted.push(request.url)
+                }).pipe(Effect.andThen(Route.continue))).pipe(Deadline.within("5 seconds"))
+              yield* Scope.close(headerScope, Exit.void)
+              yield* page.addInitScript({ source: "window.__runs = (window.__runs ?? 0) + 1; window.__s2 = true" })
+                .pipe(
+                  Deadline.within("5 seconds")
+                )
+              const navigateIframe = (path: string, html: string) =>
+                page.evaluateInMainWorld((next: string) =>
+                  new Promise<void>((resolve) => {
+                    const iframe = document.querySelector("iframe")!
+                    iframe.onload = () => resolve()
+                    iframe.src = next
+                  }), `${served.crossSite}${path}?html=${encodeURIComponent(html)}`).pipe(
+                    Deadline.within("5 seconds")
+                  )
+              yield* navigateIframe("/no-referrer", "<p>recovered</p>")
+              assert.strictEqual(
+                yield* page.frame(page.locator("iframe")).locator("p").readText.pipe(Deadline.within("5 seconds")),
+                "recovered"
+              )
+              assert.deepStrictEqual(preCrashRouted, [])
+              assert.isTrue(postCrashRouted.some((candidate) => candidate.includes("recovered")))
+              const frame = yield* page.frame(page.locator("iframe")).resolve
+              const headers = yield* frame.evaluateInMainWorld(() =>
+                fetch("/headers").then((response) => response.json())
+              ).pipe(Deadline.within("5 seconds"))
+              assert.isUndefined(headers["x-before-crash"])
+              // Chromium starts the recovery navigation on Inspector.targetReloadedAfterCrash without pausing for
+              // renderer-side declarations, so an init script added while crashed reconciles on reload and takes
+              // effect from the next document after recovery without duplicating s1.
+              yield* navigateIframe("/fixture", "<p>next</p>")
+              assert.strictEqual(
+                yield* page.frame(page.locator("iframe")).locator("p").readText.pipe(Deadline.within("5 seconds")),
+                "next"
+              )
+              assert.deepStrictEqual(preCrashRouted, [])
+              const nextFrame = yield* page.frame(page.locator("iframe")).resolve
+              const runs = yield* nextFrame.evaluateInMainWorld(() => ({
+                runs: (window as unknown as { __runs?: number }).__runs,
+                s1: (window as unknown as { __s1?: boolean }).__s1,
+                s2: (window as unknown as { __s2?: boolean }).__s2
+              })).pipe(Deadline.within("5 seconds"))
+              assert.deepStrictEqual(runs, { runs: 2, s1: true, s2: true })
+            }).pipe(Effect.provide(Chromium.layerConnect(`http://127.0.0.1:${port}`)))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "settles an evaluation when an out-of-process frame crashes",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const dispatched = yield* Deferred.make<void>()
+            const crashed = yield* Deferred.make<string>()
+            let evaluating = false
+            let evaluationSession: string | undefined
+            const { launched, transport } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: true,
+              executablePath: executable
+            })
+            const { port, browserPath } = yield* DevToolsActivePort.read(launched.userDataDir)
+            const other = yield* CdpConnection.make(yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`))
+            const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
+              return yield* CdpAdapter.connect({
+                ...transport,
+                messages: transport.messages.pipe(Stream.tap((message) => {
+                  const wire = JSON.parse(message)
+                  return wire.method === "Inspector.targetCrashed"
+                    ? Deferred.succeed(crashed, wire.sessionId)
+                    : Effect.void
+                })),
+                send: Effect.fnUntraced(function*(message: string) {
+                  const wire = JSON.parse(message)
+                  yield* transport.send(message)
+                  if (evaluating && wire.method === "Runtime.callFunctionOn") {
+                    evaluationSession = wire.sessionId
+                    yield* Deferred.succeed(dispatched, undefined)
+                  }
+                })
+              }, { sink, ownership: "launched" })
+            }))
+            yield* Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+              yield* page.goto(
+                fixture(served.origin, `<iframe src="${fixture(served.crossSite, "<p>crash me</p>")}"></iframe>`),
+                { waitUntil: "load" }
+              )
+              const frame = yield* page.frame(page.locator("iframe")).resolve
+              const { targetInfos } = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
+              const target = targetInfos.find((info) => info.type === "iframe")
+              assert.isDefined(target)
+              const { sessionId } = yield* Target.attachToTarget({ targetId: target!.targetId, flatten: true }).pipe(
+                Protocol.on(other.browser)
+              )
+              evaluating = true
+              const pending = yield* frame.evaluateInMainWorld(() => new Promise<void>(() => {})).pipe(
+                Effect.exit,
+                Effect.forkScoped
+              )
+              yield* Deferred.await(dispatched)
+              evaluating = false
+              yield* Page.crash().pipe(Protocol.on(yield* other.session(sessionId)), Effect.exit, Effect.forkScoped)
+              assert.strictEqual(yield* Deferred.await(crashed), evaluationSession)
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => 42), 42)
+              const result = yield* Fiber.join(pending).pipe(Effect.timeoutOrElse({
+                duration: "2 seconds",
+                orElse: () => Effect.die(new Error("the crashed frame's evaluation did not settle within 2 seconds"))
+              }))
+              assert(Exit.isFailure(result))
+              assert.deepInclude(Cause.squash(result.cause), {
+                _tag: "TargetGone",
+                reason: new L1Target.RealmDestroyed({})
+              })
+            }).pipe(Effect.provide(backend))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "settles a command in flight on a page when the page crashes",
+        () =>
+          Effect.gen(function*() {
+            const browser = yield* Browser.Browser
+            const scope = yield* Scope.make()
+            const { page } = yield* Effect.gen(function*() {
+              const context = yield* browser.newContext({ emulation: { viewport: { width: 1280, height: 720 } } })
+              yield* Trace.record(context, {
+                screenshots: "perAction",
+                screencast: "off",
+                domSnapshots: true,
+                network: true
+              })
+              return { page: yield* context.newPage }
+            }).pipe(Scope.provide(scope))
+            yield* page.setContent("<p>crash me</p>")
+            // chrome://crash ends the navigation with net::ERR_ABORTED, then the renderer crashes. The recording's
+            // capture after the goto is in flight on the page's session when the crash arrives.
+            const [reason] = yield* Effect.all([
+              page.closed,
+              page.goto("chrome://crash").pipe(Effect.ignore)
+            ], { concurrency: "unbounded" }).pipe(
+              Effect.timeoutOrElse({
+                duration: "2 seconds",
+                orElse: () => Effect.die(new Error("the crashed page's goto and close didn't settle within 2 seconds"))
+              })
+            )
+            assert.strictEqual(reason._tag, "PageCrashed")
+            yield* Scope.close(scope, Exit.void)
+          }).pipe(Effect.provide(Chromium.layer({ executablePath: executable }))),
+        timeout
+      )
       it.effect("replays browser console entries when attaching to a loaded page", () =>
         Effect.gen(function*() {
-          const { launched, transport } = yield* ChromiumLauncher.launchWithPort({ executablePath: executable })
+          const { launched, transport } = yield* ChromiumLauncher.launchWithPort({
+            startupWindow: true,
+            executablePath: executable
+          })
           const cdp = yield* CdpConnection.make(transport)
           const targets = yield* Target.getTargets({}).pipe(Protocol.on(cdp.browser))
           const target = targets.targetInfos.find((target) => target.type === "page")!
@@ -2009,7 +3364,10 @@ describe("Chromium adapter, CDP only", () => {
           Effect.gen(function*() {
             const served = yield* site
             const facts = makeRecorder()
-            const { transport } = yield* ChromiumLauncher.launchWithPort({ executablePath: executable })
+            const { transport } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: true,
+              executablePath: executable
+            })
             const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "attached" })
             assertPinned("Chromium", adapter.info.version, chromium.version)
             assert.strictEqual(adapter.pauseScope, "related")
@@ -2034,7 +3392,10 @@ describe("Chromium adapter, CDP only", () => {
           Effect.gen(function*() {
             const served = yield* site
             const facts = makeRecorder()
-            const { transport } = yield* ChromiumLauncher.launchWithPort({ executablePath: executable })
+            const { transport } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: true,
+              executablePath: executable
+            })
             const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
             const page = yield* adapter.createPage(adapter.defaultContext)
             const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, {

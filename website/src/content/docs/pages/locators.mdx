@@ -46,7 +46,16 @@ that replaces the built-ins it uses can change what queries find.
 Prefer `getByRole`: roles and names are what assistive technology sees, and they survive changes to markup and
 classes. An accessible name is what a screen reader announces for an element: a button's text, a field's label, or
 its `aria-label`. They're computed by [HTML-AAM](https://www.w3.org/TR/html-aam-1.0/) and
-[accname 1.2](https://www.w3.org/TR/accname-1.2/).
+[accname 1.2](https://www.w3.org/TR/accname-1.2/). Where those and Playwright disagree on a native element's name,
+such as a submit input's with a blank `value`, Strider gives the name Chromium computes. Strider also gives roles to
+a few elements HTML-AAM leaves without one: an `svg` is an `img`, a `file` input is a `button`, and date and time
+inputs are a `textbox`.
+
+CSS searches open shadow roots, and its combinators cross into them: a shadow root's top-level elements are its
+host's children, so `my-host > .child` and `section .child` find `.child` in the shadow tree of a `my-host` inside a
+`section`. `+` and `~` stay among the siblings of one tree, and a combinator inside `:is()`, `:not()`, `:has()`, or
+`:where()` matches within one tree. A selector in the list that names `:scope`, or `&`, which means the same here,
+matches only within each tree, as the browser's `querySelectorAll` does.
 
 A malformed CSS selector fails with [`InvalidInput`](/docs/errors#three-kinds-of-failure) when used, without
 waiting.
@@ -142,8 +151,9 @@ const saveCart = Effect.fn("saveCart")(function*(page: Page.Page) {
 })
 ```
 
-Text is text content with whitespace collapsed, through open shadow roots, not `innerText`. `getByText` finds the
-smallest element that has it: `"1 item"` finds the `<p>` in `<p>1 <b>item</b></p>`.
+Text is text content with whitespace collapsed, through open shadow roots, not `innerText`. A string matches it
+collapsed; a regular expression is tested against the text as written, so `/Line one\n/` can match a line break.
+`getByText` finds the smallest element that has it: `"1 item"` finds the `<p>` in `<p>1 <b>item</b></p>`.
 
 ## Role states
 
@@ -336,7 +346,7 @@ const cartCount = Effect.fn("cartCount")(function*(page: Page.Page) {
 With no badge on the page, `cartCount` fails with:
 
 ```
-Locator.readText cart badge: Nothing matched (A read never waits; Expect waits for what it expects)
+Locator.readText cart badge: Nothing matched (A read never waits for a match; Expect waits for what it expects)
 ```
 
 A label names that locator only: one built from it, such as `badge.first` or `badge.filter({ visible: true })`, is
@@ -445,9 +455,11 @@ const savePosition = Effect.fn("savePosition")(function*(page: Page.ReadonlyPage
 ```
 
 Coordinates are CSS pixels relative to the main frame's viewport, including child-frame borders and padding.
-Scrolling can make them negative. `None` means the matched element has no layout box, such as `display: none`;
-hidden, transparent, and zero-size elements retain their boxes. A missing element fails with `NoMatch`, and
-several matches fail with `StrictViolation`. The target's box follows the browser's own
+Scrolling can make them negative. `None` means the matched element has no layout box, such as `display: none`. An
+element with `display: contents` has no box of its own, so `boundingBox` returns the union of the positive-area client
+rects of its boxed children and text lines, or `None` when it renders nothing. Hidden, transparent, and zero-size
+elements with a box retain their boxes. A missing element fails with `NoMatch`, and several matches fail with
+`StrictViolation`. For an element with a box of its own, the target's box follows the browser's own
 `getBoundingClientRect`, including its transforms, motion paths, and camera clipping. It is composed through
 frames rather than reconstructing original corners or measuring painted pixels.
 

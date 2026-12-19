@@ -7,6 +7,7 @@
  */
 import * as Effect from "effect/Effect"
 import * as net from "node:net"
+import { listening } from "./proxyPorts.ts"
 
 export interface SocksRequest {
   readonly version: "socks5" | "socks4" | "socks4a"
@@ -31,7 +32,7 @@ const forwarded = (host: string) =>
 const firstLine = (chunk: Buffer) => chunk[0] === 0x16 ? "tls" : chunk.toString("latin1").split("\r\n")[0]!
 
 export const socks = (credentials?: { readonly username: string; readonly password: string }) =>
-  Effect.acquireRelease(
+  listening(
     Effect.callback<{
       readonly server: net.Server
       readonly sockets: Set<net.Socket>
@@ -178,10 +179,5 @@ export const socks = (credentials?: { readonly username: string; readonly passwo
           requests,
           address: `127.0.0.1:${(server.address() as net.AddressInfo).port}`
         })))
-    }),
-    ({ server, sockets }) =>
-      Effect.callback<void>((resume) => {
-        for (const socket of sockets) socket.destroy()
-        server.close(() => resume(Effect.void))
-      })
+    })
   )

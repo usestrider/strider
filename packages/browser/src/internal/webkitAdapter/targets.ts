@@ -8,7 +8,9 @@
  * - **The gate.** A target starts paused once its page asks (`Target.setPauseOnStart`). While it is, the adapter
  *   enables `Page`, `Network`, `Console` and `Worker`, takes the resource tree (the snapshot the session is synced
  *   with), enables `Runtime`, applies the declarations in force, and resumes it with `Target.resume`, in a
- *   finalizer. A worker waits the same way until `Worker.initialized`.
+ *   finalizer. On a launched browser, a page's first target also keeps its document's constructors for the engine
+ *   (`keepConstructors`), since the bootstrap script doesn't run there. A worker waits the same way until
+ *   `Worker.initialized`.
  */
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
@@ -25,6 +27,7 @@ import * as Target from "../../webkit-stock-protocol/Target.ts"
 import * as Worker from "../../webkit-stock-protocol/Worker.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as Engine from "../engine.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
 import * as Envelope from "../webkitEnvelope.ts"
@@ -33,6 +36,7 @@ import { focusEmulated, pageHandleOf } from "./automation.ts"
 import { mainRealmOf } from "./console.ts"
 import { configureTarget } from "./declare.ts"
 import {
+  closingReason,
   type Event,
   eventContext,
   eventOf,
@@ -47,7 +51,16 @@ import {
   type TargetEntry,
   type WorkerEntry
 } from "./state.ts"
-import { addFrame, commit, contextFor, endNavigation, endPage, originOf, removeRealm } from "./tree.ts"
+import {
+  addFrame,
+  commit,
+  contextFor,
+  endNavigation,
+  endPage,
+  originOf,
+  releaseContextRequests,
+  removeRealm
+} from "./tree.ts"
 
 // ── Arriving and ending ───────────────────────────────────────────────────────────────────────────────────
 
@@ -145,6 +158,9 @@ export const endedEvent = (
   { state, session, worker, target, page: proxyPage }: Event,
   reason: Protocol.SessionEnded
 ) => {
+  // Its sockets' handshakes can no longer be sent
+  const keys = `${session.key ?? ""}|`
+  for (const key of state.webSocketUrls.keys()) if (key.startsWith(keys)) state.webSocketUrls.delete(key)
   if (worker !== undefined) {
     state.workers.delete(session)
     if (worker.realm !== undefined) {
@@ -161,6 +177,7 @@ export const endedEvent = (
     for (const request of state.requests.values()) {
       if (request.session === session) Deferred.doneUnsafe(request.finished, Effect.fail("Target ended"))
     }
+    releaseContextRequests(state, (request) => request.session === session)
     state.targets.delete(session)
     state.pausedRequests.delete(target)
     const page = target.page
@@ -192,10 +209,7 @@ export const endedEvent = (
     ? Kit.closed(state)
     : reason.why === "modelUnavailable"
     ? new L1Target.ModelUnavailable({})
-    : page.closing ??
-      (page.context.removing
-        ? new L1Target.PageClosed({ by: "userContextRemoved" })
-        : state.browserEnd ?? new L1Target.PageClosed({ by: "script" }))
+    : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
   endPage(state, page, why, `webkit: the page proxy's session ended (${reason.why})`)
 }
 
@@ -218,17 +232,18 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.frames.set(target.mainFrameId, page.main)
       }
     })
-    .on(Worker.workerCreated, (params, { state, target }) => {
-      if (target === undefined) return
-      const session = state.control.session(
-        WebKitWire.workerKey(target.page.pageProxyId, target.targetId, params.workerId)
-      )
+    // A target announces the workers its documents start, and a worker the workers it starts
+    .on(Worker.workerCreated, (params, { state, session: on, target, worker: starter }) => {
+      if (target === undefined || on.key === undefined) return
+      const key = WebKitWire.workerKey(WebKitWire.route(on.key), params.workerId)
+      const session = key === undefined ? undefined : state.control.session(key)
       if (session === undefined) return
       const worker: WorkerEntry = {
         event: undefined as unknown as Event,
         workerId: params.workerId,
         session,
         target,
+        starter,
         url: params.url,
         realm: undefined,
         lastConsole: undefined
@@ -254,7 +269,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         origin: originOf(params.url),
         kind: {
           _tag: "Worker",
-          worker: { _tag: "Dedicated", owner: Option.fromUndefinedOr(mainRealmOf(target)?.id) },
+          worker: {
+            _tag: "Dedicated",
+            owner: Option.fromUndefinedOr(starter === undefined ? mainRealmOf(target)?.id : starter.realm?.id)
+          },
           url: Urls.reported(params.url),
           page: Option.some(target.page.id),
           context: Option.some(target.page.context.id)
@@ -263,7 +281,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       state.control.sync(session, workerGate(state, worker))
     })
     .on(Worker.workerTerminated, () => {
-      // The worker's session ends with it, and its end carries everything
+      // The worker's session ends with it, and its end carries everything. WebKit can omit this event when the
+      // page's main document is replaced, so that commit ends the page's workers too (`commit`, in `tree.ts`)
     })
 
 // ── The gate ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -293,7 +312,8 @@ const installTree = (state: State, target: TargetEntry, tree: Page.FrameResource
         {
           loaderId: loader,
           url: node.frame.url === "" ? "about:blank" : node.frame.url,
-          origin: node.frame.securityOrigin
+          origin: node.frame.securityOrigin,
+          name: node.frame.name
         },
         navigation !== undefined
           ? { _tag: "Navigation", navigation: navigation.id }
@@ -337,9 +357,15 @@ export const snapshot = Effect.fnUntraced(function*(
   yield* Runtime.enable().pipe(on)
   yield* Worker.enable().pipe(on)
   // An adopted page's document loaded before we came, and no event will say how far: it's asked (QUIRKS.md,
-  // Q201)
+  // Q201). The bootstrap script doesn't run in a page's first document, so on a launched browser the same read keeps
+  // its constructors for the engine, before the page is ready for its caller
   const readyState = first
-    ? yield* Runtime.evaluate({ expression: "document.readyState", returnByValue: true }).pipe(
+    ? yield* Runtime.evaluate({
+      expression: `${
+        state.automation === undefined ? "" : Engine.keepConstructors + Engine.keepWindow(false)
+      } document.readyState`,
+      returnByValue: true
+    }).pipe(
       on,
       Effect.map(({ result }) => result.value as unknown),
       Effect.option
@@ -415,7 +441,8 @@ const gate = (state: State, target: TargetEntry, first: boolean, paused: boolean
 const workerGate = (state: State, worker: WorkerEntry) =>
   Effect.gen(function*() {
     const on = Protocol.on(worker.session)
-    yield* Effect.all([Runtime.enable().pipe(on), Console.enable().pipe(on)], {
+    // `Worker` reports the workers this one starts, which then wait for their own gate as this one does
+    yield* Effect.all([Runtime.enable().pipe(on), Console.enable().pipe(on), Worker.enable().pipe(on)], {
       concurrency: "unbounded",
       discard: true
     }).pipe(Effect.ignore)
@@ -425,7 +452,10 @@ const workerGate = (state: State, worker: WorkerEntry) =>
     return { through: 0, apply: Effect.void } satisfies ProtocolClient.Synced
   }).pipe(
     Effect.ensuring(
-      Worker.initialized({ workerId: worker.workerId }).pipe(Protocol.on(worker.target.session), Effect.ignore)
+      Worker.initialized({ workerId: worker.workerId }).pipe(
+        Protocol.on(worker.starter?.session ?? worker.target.session),
+        Effect.ignore
+      )
     )
   )
 

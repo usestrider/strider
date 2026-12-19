@@ -6,8 +6,9 @@
  *
  * Bounded diagnostic history; independent of the optional drift fixture sampler.
  *
- * In the Firefox adapter files (`adapter/Firefox.adapter.test.ts`, `adapter/FirefoxSpecific.test.ts` and
- * `adapter/FirefoxCrashReportsWritten.test.ts`, which opt in), Firefox's crash reports are kept too, once the browser
+ * In the opted-in Firefox suites (`adapter/Firefox.adapter.test.ts`, `adapter/FirefoxSpecific.test.ts`,
+ * `adapter/FirefoxCrashReportsWritten.test.ts` and `slice/Firefox.slice.test.ts`), Firefox's crash reports are kept
+ * too, once the browser
  * that wrote them has exited: those that arrive while a test
  * runs, such as a browser's started for it, in `.data/integration-failures/<test file>-<test id>-<pid>-firefox-crash/`
  * when that test failed; the rest, such as a browser's the file's tests shared or one recycled during a passing test,
@@ -88,6 +89,19 @@
  * reply, at most once every 20 s in a test process, one at a time, never blocking the call; and to every case that
  * fails, on any backend, taken as it fails, before its trace is saved. `scripts/integration-macos.md` states its bounds.
  *
+ * In hosted macOS jobs, `firefoxScriptStallProbe.ts` watches WebDriver BiDi `script.evaluate` and
+ * `script.callFunction` calls (`bidiAdapter/evaluation.ts` via `tracePlugin.ts`) and adds `firefox-script-stall-start`
+ * and `firefox-script-stall` entries when a call goes 10 s without exiting: `ps` (target selection inspects the listing
+ * up to its 4 MiB child `maxBuffer` before its retained output is capped to 128 KiB UTF-8 bytes), `uptime`, `vm_stat`,
+ * and parallel `/usr/bin/sample <pid> 1` across up to 8 live Firefox processes descended from the test worker (parents
+ * first, then `plugin-container` `tab` children sorted by RSS descending). Fast calls allocate no trace connection,
+ * captures run at most once every 60 s per test process without blocking the call, failed commands record a bounded
+ * 512 UTF-8 byte failure summary without duplicating stderr, trace heads are capped in UTF-8 bytes (2 KiB per
+ * non-sample command, 4 KiB per sample) with bounded call metadata (256 UTF-8 bytes per identifier, 120 characters for
+ * `expression`/`functionDeclaration`), and full artifacts go to
+ * `.data/macos-crash-reports/firefox-script-stall-<pid>-<n>.json` (strictly within 1 MiB UTF-8 bytes each, verified
+ * before writing, at most 8 files). `scripts/integration-macos.md` states its bounds.
+ *
  * In hosted macOS jobs, `stallProbe.ts` adds a `stall-probe` entry to a `--remote-debugging-pipe` child's process
  * connection when its first pipe write has had no byte back for 10 s while it runs: its process tree, `sample` of
  * it and up to six descendants (first 4 KiB each here; up to 128 KiB in its file under `.data/macos-crash-reports/`),
@@ -97,12 +111,24 @@
  * holding or waiting for it. It captures once per launch,
  * never blocks the launch, and records nothing for one that answers; `scripts/integration-macos.md` states its bounds.
  *
+ * On Linux, `groupProbe.ts` adds `group-left` to a child's process connection when the process group it leads, as a
+ * browser the launcher spawns detached does, still has members 1 s after it exited: each member's pid, ppid, state,
+ * `comm`, command line, `wchan`, ids in each PID namespace, tracer, thread count and pending, blocked, ignored and
+ * caught signal masks, each of its threads' state, `wchan` and kernel stack (or that it is unreadable, as it is
+ * without root), and the same of a tracer outside the group, read from `/proc`; again at 6 s, after the launcher's
+ * first SIGTERM has had its five seconds, at 9 s, before its SIGKILL, and at 30 s, when it stops; and `group-empty`,
+ * with the time since the exit, once a recorded group empties. A group that empties within 1 s records nothing. It
+ * never signals the group, beyond signal 0 to check it exists, and nothing waits on it. The shared trace is written
+ * when the file's suite ends, not when a hook times out. But an event a shared connection records while a case's body
+ * runs goes to that case's trace, discarded when it passes, as a shared browser's group can empty after the next case
+ * has started; so the probe records a shared browser's in the shared trace, whatever runs then.
+ *
  * In macOS jobs the Chromium worker test and the deliberate-crash identity test (`ChromiumIdentity.test.ts`, crash
  * with direct page attachment), plus their files' shared scopes, keep their full ordinary bounded history, raw traffic
  * and late cleanup on a pass, independent of the 16 MiB passing quota below; `scripts/integration-macos.md` says when
  * this applies.
  *
- * STRIDER_TRACE_RETAIN_PASSES=1 additionally saves host/engine, `content-window-*`, and `page-call-probe*` diagnostic entries (plus overflow/attribution),
+ * STRIDER_TRACE_RETAIN_PASSES=1 additionally saves host/engine, `content-window-*`, `page-call-probe*`, and `firefox-script-stall*` diagnostic entries (plus overflow/attribution),
  * and one `firefox-page-create` record per `browsingContext.create` (built, reused, or blank; created, failed, or
  * unanswered; its reply time), from passing scopes for an investigation; passing raw protocol traffic is discarded, except for those scopes. Existing per-scope memory,
  * child spool and payload bounds remain in force. Passing artifacts together consume at most 16 MiB UTF-8 per test
@@ -157,8 +183,11 @@
  * there and answers `indexedDB.databases()`; (3) how long closing that new page took. Each entry holds `probe`,
  * `outcome` (`answered`, `timed out`, `failed: ...`, or `skipped: no origin`) and, except when skipped, `millis`,
  * measured on the host clock. The probes run before the case's failure is reported and never change it or its
- * message; a read that answers, or a page that is gone, runs none. The entries are in the trace of the failing case
- * only.
+ * message; a read that answers, a page that is gone, or a case whose scope exits with an interrupt (so `newPage`'s
+ * finalizer skips `readStorage`) runs none. If the scope began closing with a non-interrupted exit and an interrupt
+ * arrives during an earlier finalizer or during the storage read, `newPage`'s finalizer still receives that
+ * non-interrupted exit and runs its bounded read and probes while `guard` holds the next guarded case on its turn lock
+ * until `reset` completes. The entries are in the trace of the failing case only.
  *
  * What they can show: whether the original page still ran a script, and whether the fresh page's whole sequence
  * (open, navigate, call) completed in 2 seconds. What they can't: step 2 is one outcome, so a timeout or failure
@@ -265,9 +294,15 @@
  * cross-site frame that has not drawn its first frame yet", record Chromium's own trace of where it routed their
  * input. It exists because the first case failed in some macOS nightlies with the press reaching the parent `iframe`
  * element, and the protocol and the pointer recipients cannot say whether the child's hit-test region was published
- * before the press. Every run of either case, passing or failing, writes
- * `.data/integration-failures/iframe-native-<pid>-<uuid>/`, which CI uploads with the other failure traces
- * (Linux: every job, always; macOS: every run, passing ones included, as the upload step runs `if: always()`):
+ * before the press. It is off unless `STRIDER_IFRAME_NATIVE_CAPTURE=1` is set; without it, both cases launch as
+ * every other case does. To turn it on for those two cases:
+ *
+ *     STRIDER_IFRAME_NATIVE_CAPTURE=1 pnpm test:integration \
+ *       packages/browser/test/integration/adapter/Chromium.adapter.test.ts -t "iframe|cross-site frame"
+ *
+ * With it set, every run of either case, passing or failing, writes
+ * `.data/integration-failures/iframe-native-<pid>-<uuid>/`, which CI's upload step would include with the other
+ * failure traces (it uploads that directory with `if: always()`), though no CI job sets the variable:
  * `trace.json` (a CDP `Tracing` JSON trace, categories `input`, `latencyInfo`, `viz.hit_testing_flow`,
  * `disabled-by-default-viz.hit_testing_flow`, `viz` and `devtools`, no argument filtering), `browser.stderr.log`
  * (the browser's complete stderr, from `--enable-logging=stderr`, the only extra launch flag), `metadata.json`
@@ -280,9 +315,12 @@
  * unchanged. Limits: the routing and hit-test events carry no frame-sink, widget or command IDs, so they join to the
  * protocol by time and coordinates only, on separate clocks, and show order, not identity. The `devtools` category does
  * record each DevTools command's call ID and method. Chromium's routing and hit-test sources have no
- * verbose logging, so `--v` and `--vmodule` add nothing. Cost: about 5 seconds more for the case (draining the trace
- * after the gesture) and about 0.6 MB of artifact per run; the tracing itself runs inside the browser and may change
- * timing, which the protocol timestamps cannot show. The capture attaches before the test creates its page.
+ * verbose logging, so `--v` and `--vmodule` add nothing. Cost: about 0.6 MB of artifact per run, and on CI's
+ * hosted Linux runners up to 5 seconds more per case: there, on Chromium 155, renderer processes don't acknowledge
+ * their first stop of the trace's `track_event` source, so `Tracing.end` waits for the tracing service's 5-second
+ * stop timeout (the browser's stderr logs `Timeout while waiting for ACKs`). Locally the trace stops in about 30 ms,
+ * and the wait loses no trace content. The tracing itself runs inside the browser and may change timing, which the
+ * protocol timestamps cannot show. The capture attaches before the test creates its page.
  */
 import { Buffer } from "node:buffer"
 export interface Origin {

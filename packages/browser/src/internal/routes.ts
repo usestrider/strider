@@ -13,11 +13,13 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as FiberSet from "effect/FiberSet"
+import * as Headers from "effect/http/Headers"
 import * as HttpBody from "effect/http/HttpBody"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Deadline from "../Deadline.ts"
@@ -29,13 +31,16 @@ import type * as Url from "../Url.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BaseUrl from "./baseUrl.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as BrowserOwnedHeaders from "./browserOwnedHeaders.ts"
 import * as Handlers from "./handlers.ts"
+import * as HeaderFields from "./headerFields.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as RouteDecision from "./routeDecision.ts"
 import type * as Runtime from "./runtime.ts"
 import * as Spans from "./spans.ts"
 import * as UrlPattern from "./urlPattern.ts"
+import * as Urls from "./urls.ts"
 import * as Watchable from "./watchable.ts"
 
 /** Where a route is registered: a page or a context. */
@@ -124,9 +129,38 @@ const unchanged = (paused: Model.PausedRequestEvent): HttpClientRequest.HttpClie
 }
 
 /**
+ * `request` with the browser's own headers as `original` has them: a change can't set or remove one. Each header but
+ * `Content-Length`, which follows the body a change sets.
+ */
+const keepingBrowserOwned = (
+  request: HttpClientRequest.HttpClientRequest,
+  original: HttpClientRequest.HttpClientRequest
+): HttpClientRequest.HttpClientRequest => {
+  const owned = (headers: Headers.Headers) =>
+    Object.entries(plain(headers)).filter(([name, value]) =>
+      name.toLowerCase() !== "content-length" && BrowserOwnedHeaders.owned(name, value)
+    )
+  const changed = owned(request.headers)
+  const kept = owned(original.headers)
+  if (changed.length === 0 && kept.length === 0) return request
+  return HttpClientRequest.makeWith(
+    request.method,
+    request.url,
+    request.urlParams,
+    request.hash,
+    Headers.setAll(Headers.removeMany(request.headers, changed.map(([name]) => name)), Object.fromEntries(kept)),
+    request.body
+  )
+}
+
+/**
  * A paused request, changed by `change` on top of the changes before it: what the routes below see, and what
  * continuing it sends, which is only what differs from the request the browser paused, so a header added doesn't
  * resend the body. A body a change set, an empty one included, is read once, and reused while later changes keep it.
+ * A new URL with another scheme than the paused request's is never continued to, so the request continues unchanged;
+ * the routes below still see it, and one of them may fulfill it.
+ * The browser's own headers stay as it paused them, and a continue leaves out `Cookie`, so the browser sends its
+ * store's cookies as they are when the request goes.
  */
 const changedTo = (
   paused: Model.PausedRequestEvent,
@@ -136,13 +170,15 @@ const changedTo = (
   Effect.gen(function*() {
     const original = unchanged(paused)
     const base = previous?.request ?? original
-    const request = change(base)
+    const request = keepingBrowserOwned(change(base), original)
     const url = (request: HttpClientRequest.HttpClientRequest) =>
       Effect.map(HttpClientRequest.toWeb(request), (web) => web.url).pipe(
         Effect.mapError((error) => new Undecidable({ message: `its URL doesn't parse: ${error.message}` }))
       )
-    const before = yield* url(original)
-    const after = yield* url(request)
+    // A fragment is never sent: the routes below see the URL without it, and one that changes only the fragment
+    // changes nothing the browser is sent
+    const before = Urls.sent(yield* url(original))
+    const after = Urls.sent(yield* url(request))
     const headers = sameHeaders(request.headers, original.headers) ? undefined : plain(request.headers)
     let body: Uint8Array | undefined
     if (request.body !== base.body) {
@@ -163,30 +199,43 @@ const changedTo = (
         !Object.keys(request.headers).some((name) => name.toLowerCase() === "content-type")
       ? { ...(headers ?? plain(original.headers)), "content-type": contentType }
       : headers
-    // The browser says a body's length: Chromium refuses the header from a client
+    // The browser says a body's length: Chromium refuses the header from a client. Without a cookie, it sends the
+    // store's current ones
     const withType = typed === undefined
       ? typed
-      : Object.fromEntries(Object.entries(typed).filter(([name]) => name.toLowerCase() !== "content-length"))
+      : Object.fromEntries(
+        Object.entries(typed).filter(([name]) =>
+          name.toLowerCase() !== "content-length" && name.toLowerCase() !== "cookie"
+        )
+      )
     return {
       request,
       seen: new NetworkRequest.NetworkRequest({
         ...paused.request,
         method: request.method as typeof paused.request.method,
         url: after as Url.Url,
-        headers: request.headers
+        ...HeaderFields.of(HeaderFields.fieldsOf(request.headers))
       }),
       body: Option.fromUndefinedOr(body),
-      decision: {
-        _tag: "Continue",
-        overrides: Option.some({
-          ...(after === before ? {} : { url: after }),
-          ...(request.method === original.method ? {} : { method: request.method }),
-          ...(withType === undefined ? {} : { headers: withType }),
-          ...(body === undefined ? {} : { body })
+      decision: new URL(after).protocol !== new URL(before).protocol
+        ? Result.fail(`its new URL, ${after}, has another scheme than the request's, ${before}`)
+        : Result.succeed({
+          _tag: "Continue",
+          overrides: Option.some({
+            ...(after === before ? {} : { url: after }),
+            ...(request.method === original.method ? {} : { method: request.method }),
+            ...(withType === undefined ? {} : { headers: withType }),
+            ...(body === undefined ? {} : { body })
+          })
         })
-      }
     }
   })
+
+/** Continuing a changed request, unless it can't be continued with its changes. */
+const continued = (changed: Model.ChangedRequest): Effect.Effect<Adapter.Decision, Undecidable> =>
+  Result.isSuccess(changed.decision)
+    ? Effect.succeed(changed.decision.success)
+    : Effect.fail(new Undecidable({ message: changed.decision.failure }))
 
 /**
  * The adapter's decision for a route's, about the request as the routes before it changed it. `continue` sends
@@ -202,9 +251,11 @@ const toAdapter = (
       case "Continue":
         return paused.phase === "auth"
           ? { _tag: "CancelAuth" }
-          : changed?.decision ?? { _tag: "Continue", overrides: Option.none() }
+          : changed === undefined
+          ? { _tag: "Continue", overrides: Option.none() }
+          : yield* continued(changed)
       case "ContinueWith": {
-        return (yield* changedTo(paused, data.change, changed)).decision
+        return yield* continued(yield* changedTo(paused, data.change, changed))
       }
       case "ContinueResponse": {
         let headers: Record<string, string> | undefined
@@ -212,7 +263,7 @@ const toAdapter = (
           headers = {}
           for (const [name, value] of Object.entries(plain(data.headers))) {
             // Several cookies in one record, a line each, as a fulfilled response's are
-            headers[name] = name === "set-cookie" ? value.split(/\r?\n|, (?=[^;=]+=)/).join("\n") : value
+            headers[name] = name === "set-cookie" ? HeaderFields.splitCookies(value).join("\n") : value
           }
         }
         return {
@@ -223,7 +274,16 @@ const toAdapter = (
       }
       case "Fulfill": {
         const context = yield* Effect.context<never>()
-        const web = HttpServerResponse.toWeb(data.response, { context })
+        // A web Response can't hold a status below 200, which a browser fulfills: such a response is converted
+        // as a 200 for its headers and body, and keeps its own status and text. Any other takes the converted
+        // one's, which a raw web Response sets
+        const informational = data.response.status < 200
+        const web = HttpServerResponse.toWeb(
+          informational ? HttpServerResponse.setStatus(data.response, 200) : data.response,
+          { context }
+        )
+        const status = informational ? data.response.status : web.status
+        const statusText = informational ? data.response.statusText : web.statusText
         const headers: Record<string, string> = {}
         web.headers.forEach((value, name) => {
           if (name !== "set-cookie") headers[name] = value
@@ -231,15 +291,25 @@ const toAdapter = (
         // Several cookies in one record, a line each, which the adapters send as separate headers
         const cookies = web.headers.getSetCookie()
         if (cookies.length > 0) headers["set-cookie"] = cookies.join("\n")
-        return { _tag: "Fulfill", status: web.status, headers, body: yield* bytesOf(web) }
+        const body = yield* bytesOf(web)
+        // No browser sizes a fulfilled body itself, and Effect sizes only its text and byte array bodies
+        if (body.length > 0 && headers["content-length"] === undefined) {
+          headers["content-length"] = String(body.length)
+        }
+        // A HEAD response keeps the length of the body it stands for, but never sends it
+        const head = paused.request.method === "HEAD"
+        return { _tag: "Fulfill", status, statusText, headers, body: head ? new Uint8Array() : body }
       }
       case "Abort":
         return { _tag: "Fail", error: data.reason }
       case "ProvideCredentials":
+        // Submitted once across a request and its redirect chain, as the configured pair is: a later challenge on
+        // the chain gets the server's response, so a rejected pair can't loop
         return {
           _tag: "ProvideCredentials",
           username: data.username,
-          password: Redacted.value(data.password)
+          password: Redacted.value(data.password),
+          once: true
         }
     }
   })
@@ -300,8 +370,9 @@ const intercepted = (
 }
 
 /**
- * Registers a route for the caller's scope; removing it, or closing the scope, releases its intercept. With
- * `times`, it runs its handler for that many requests, then removes itself.
+ * Registers a route for the caller's scope. Removing it stops it matching new requests and releases its intercept
+ * once the handlers still running have decided; closing the scope releases it at once, interrupting them, and their
+ * requests fall through. With `times`, it runs its handler for that many requests, then removes itself.
  */
 export const register = <E, R, P extends Route.Phase>(
   owner: Owner,
@@ -352,13 +423,29 @@ export const register = <E, R, P extends Route.Phase>(
     const fibers = yield* FiberSet.make<Route.Decision<P>, E>().pipe(Scope.provide(scope))
     const hits = yield* SubscriptionRef.make(0)
     // Requests are decided concurrently, so a use is claimed before the handler runs: between yields, nothing else
-    // runs. The route removes itself once the last request it claimed is decided, not before, since closing its
-    // scope interrupts the handlers still running and releasing its intercept could let a request go on undecided.
+    // runs. A route that has run out of uses, or was removed, claims no more, and closes its scope once the last
+    // request it claimed is decided, not before, since closing it interrupts the handlers still running and
+    // releasing its intercept could let a request go on undecided.
     let left = times ?? Number.POSITIVE_INFINITY
     let deciding = 0
-    const settled = Effect.suspend(() =>
-      --deciding === 0 && left === 0 ? Operation.detached(Scope.close(scope, Exit.void)) : Effect.void
+    const close = Effect.suspend(() =>
+      deciding === 0 && left === 0 ? Operation.detached(Scope.close(scope, Exit.void)) : Effect.void
     )
+    // A request paused before the scope closed may still ask the route; it claims nothing then, and falls through.
+    // Added after the handlers' FiberSet, so it runs before they are interrupted, and a handler interrupted then can
+    // be told from one that interrupted itself.
+    let closed = false
+    yield* Scope.addFinalizer(
+      scope,
+      Effect.sync(() => {
+        left = 0
+        closed = true
+      })
+    )
+    const settled = Effect.suspend(() => {
+      deciding--
+      return close
+    })
     const route: Model.RouteEntry = {
       phase,
       matches,
@@ -367,7 +454,7 @@ export const register = <E, R, P extends Route.Phase>(
           if (left === 0) return Effect.succeed({ _tag: "Fallthrough" } as const)
           left--
           deciding++
-          return times === undefined ? decide(obligation, paused, changed) : decide(obligation, paused, changed).pipe(
+          return decide(obligation, paused, changed).pipe(
             Effect.map((answer): Model.RouteAnswer => ({ ...answer, settled })),
             Effect.onInterrupt(() => settled)
           )
@@ -394,6 +481,11 @@ export const register = <E, R, P extends Route.Phase>(
         if (Option.isNone(exit)) {
           yield* Fiber.interrupt(fiber)
           return yield* failed(`it took more than ${Duration.format(budget)}`)
+        }
+        // Interrupted by its route's scope closing while it ran: the routes below decide, as they would had it
+        // never matched. A handler that interrupted itself gets the default, as for any other failure.
+        if (closed && Exit.isFailure(exit.value) && Cause.hasInterruptsOnly(exit.value.cause)) {
+          return { _tag: "Fallthrough" } as const
         }
         if (Exit.isFailure(exit.value)) return yield* failed("it failed", exit.value.cause)
         const data = RouteDecision.data(exit.value.value)
@@ -424,7 +516,11 @@ export const register = <E, R, P extends Route.Phase>(
       Effect.onError(() => Scope.close(scope, Exit.void))
     )
     const registration: Route.Registration = {
-      remove: Scope.close(scope, Exit.void),
+      // A handler still running finishes within its budget, and may fall through to the routes below
+      remove: Effect.suspend(() => {
+        left = 0
+        return close
+      }),
       hits: Watchable.make({
         ref: hits,
         project: Option.some,

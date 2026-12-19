@@ -17,7 +17,8 @@ google-chrome --remote-debugging-port=9222 --user-data-dir=/tmp/chrome-debug
 ```
 
 `browser.pages` is the browser's open tabs, a [`Watchable`](/docs/pages/expectations#watchables) read as
-`page.url` is. You didn't open them, so they're observed, and [`inspect`](#access-levels) takes read access:
+`page.url` is, without a tab whose page had crashed before you connected. You didn't open them, so they're observed,
+and [`inspect`](#access-levels) takes read access:
 
 ```ts
 import { NodeSocket } from "@effect/platform-node"
@@ -49,6 +50,30 @@ const openTabs = Effect.fn("openTabs")(
 - [`WebKit.layerAttach`](/docs/browsers/webkit#attaching): a WebKitGTK or WPE browser's inspector server. Its pages
   can be read and navigated, not typed into.
 
+### A hosted browser
+
+A hosted-browser service gives you a complete endpoint, such as `wss://browsers.example.com/session?token=…`. Pass
+it to `layerConnect` unchanged. Strider connects to a `ws:` or `wss:` endpoint directly, path and query included,
+so unlike the local Chrome above, there's no debugging port to open and nothing to look up first.
+
+The endpoint usually carries the token that lets you in, so treat it as a secret: read it from the environment, and
+don't log it or commit it. Strider's own errors and spans leave out its query values, username, and password, unless
+you set the [diagnostics preset](/docs/errors#secrets-and-urls) to `"local"`:
+
+```ts
+import { NodeSocket } from "@effect/platform-node"
+import { Chromium } from "@usestrider/browser/chromium"
+import { Config, Effect, Layer, Redacted } from "effect"
+
+const Hosted = Layer.unwrap(Effect.gen(function*() {
+  const endpoint = yield* Config.Redacted("BROWSER_WS_ENDPOINT")
+  return Chromium.layerConnect(Redacted.value(endpoint))
+})).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
+```
+
+The service runs the browser, so it decides when the browser ends: when the layer's scope closes, Strider only
+disconnects. To end the browser sooner, call [`browser.close`](#the-connection).
+
 ## Access levels
 
 An access level limits what a program can do to a tab it didn't open, which a person or another program may be
@@ -62,9 +87,9 @@ act. A page has one of three types:
 | `Page.Page`         | also act, navigate, evaluate among the page's own scripts, and declare [routes](/docs/events/routes) |
 
 A page you opened is a `Page`; one you didn't, such as an attached browser's tab or a launched browser's first
-tab, is observed. Access lasts for the scope `inspect` or `control` is called in. A launch that
+tab (Chromium opens one only with `startupWindow: true`), is observed. Access lasts for the scope `inspect` or `control` is called in. A launch that
 [configures its default context](/docs/pages/contexts#configuring-the-default-context-at-launch) controls that
-context and its first tab for the layer's life instead.
+context and its pages for the layer's life instead.
 [`browser.defaultContext`](/docs/pages/contexts#logging-in-once), a context you didn't make, takes `control` the
 same way.
 

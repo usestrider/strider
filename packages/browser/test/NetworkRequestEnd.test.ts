@@ -1,6 +1,14 @@
 /** Request ends are published from the model's existing facts, and one hop's end can be awaited. */
 import { assert, describe, it } from "@effect/vitest"
-import { NetworkRequest, NetworkRequestEnd, NetworkResponse, Page, Target, Url, UserContext } from "@usestrider/browser"
+import {
+  NetworkRequest,
+  NetworkRequestEnd,
+  NetworkResponse,
+  type Page,
+  Target,
+  type Url,
+  type UserContext
+} from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -45,10 +53,12 @@ const setup = Effect.fnUntraced(function*(protocol: "cdp" | "bidi" | "webkit" = 
       hop: `${id}.0` as NetworkRequest.HopId,
       method: "GET",
       url: `https://example.com/${id}` as Url.Url,
+      headerFields: [],
       headers: Headers.empty,
       resourceType: "fetch",
       cause: Option.none(),
       initiator: { _tag: "Document", navigable, navigation: Option.none() },
+      wallTime: 0,
       at: 0 as NetworkRequest.NetworkRequest["at"]
     })
     yield* fold.sink({ _tag: "RequestSent", request })
@@ -65,6 +75,7 @@ const setup = Effect.fnUntraced(function*(protocol: "cdp" | "bidi" | "webkit" = 
         httpVersion: Option.none(),
         serverAddress: Option.none(),
         securityDetails: Option.none(),
+        headerFields: [],
         headers: Headers.empty,
         servedBy: "network",
         at: request.at
@@ -76,10 +87,20 @@ const setup = Effect.fnUntraced(function*(protocol: "cdp" | "bidi" | "webkit" = 
       hop: request.hop,
       transferBytes: Option.none(),
       bodyBytes: Option.none(),
+      requestHeadersBytes: Option.none(),
+      responseHeadersBytes: Option.none(),
       at: request.at
     })
   const fail = (request: NetworkRequest.NetworkRequest, error = "net::ERR_FAILED", canceled = false) =>
-    fold.sink({ _tag: "RequestFailed", hop: request.hop, error, canceled, at: request.at })
+    fold.sink({
+      _tag: "RequestFailed",
+      requestHeadersBytes: Option.none(),
+      responseHeadersBytes: Option.none(),
+      hop: request.hop,
+      error,
+      canceled,
+      at: request.at
+    })
   return { fold, page, context, send, respond, finish, fail }
 })
 
@@ -153,6 +174,46 @@ describe("NetworkRequestEnd", () => {
 })
 
 describe("NetworkRequest.end", () => {
+  for (const waitingFor of ["response", "end"] as const) {
+    it.effect(`does not claim an evicted request never reached its ${waitingFor}`, () =>
+      Effect.gen(function*() {
+        const { page, send, respond, finish } = yield* setup()
+        const request = yield* send("completed")
+        yield* respond(request, 200)
+        yield* finish(request)
+        for (let i = 0; i < Fold.maxHops; i++) yield* send(`later-${i}`)
+        const acquire = waitingFor === "response"
+          ? NetworkRequest.response(page, request).pipe(Effect.asVoid)
+          : NetworkRequest.end(page, request).pipe(Effect.asVoid)
+        const error = yield* Effect.flip(acquire)
+        assert.strictEqual(error._tag, "RequestError")
+        if (error._tag !== "RequestError") return
+        assert.strictEqual(error.reason._tag, "ResponseUnavailable")
+        if (error.reason._tag !== "ResponseUnavailable") return
+        assert.strictEqual(error.reason.why, "evicted")
+        assert.notInclude(error.reason.hint, "before it had a response")
+        assert.notInclude(error.reason.hint, "before it ended")
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("does not say a received response never arrived when the connection closes before the end", () =>
+    Effect.gen(function*() {
+      const { fold, page, send, respond } = yield* setup()
+      const request = yield* send("responded")
+      yield* respond(request, 200)
+      const response = yield* NetworkRequest.response(page, request)
+      assert.isTrue(Option.isSome(yield* response))
+      const end = yield* NetworkRequest.end(page, request)
+      yield* fold.loseConnection(new Target.ConnectionLost({}))
+      const error = yield* Effect.flip(end)
+      assert.strictEqual(error._tag, "RequestError")
+      if (error._tag !== "RequestError") return
+      assert.strictEqual(error.reason._tag, "ResponseUnavailable")
+      if (error.reason._tag !== "ResponseUnavailable") return
+      assert.strictEqual(error.reason.why, "targetClosed")
+      assert.notInclude(error.reason.hint, "before a response arrived")
+    }).pipe(Effect.scoped))
+
   it.effect("gives an ended hop's end at once", () =>
     Effect.gen(function*() {
       const { page, send, respond, finish } = yield* setup()

@@ -212,16 +212,21 @@ const madeIn = (state: State, realm: RealmEntry) => (error: Protocol.ProtocolErr
     ? Kit.realmGone(realm, closingOf(state, realm))
     : Kit.realmFailure(realm, closingOf(state, realm))(error)
 
-/** Observe the captured realm through acquisition and result processing, including an already-ended realm. */
-const inRealm = <A, E, R>(state: State, realm: RealmEntry, work: Effect.Effect<A, E, R>) => {
-  const gone = () => Kit.realmGone(realm, closingOf(state, realm))
-  const check = Effect.suspend(() => realm.ended ? Effect.fail(gone()) : Effect.void)
-  return check.pipe(
+/**
+ * Observe the captured realm through acquisition and result processing, including an already-ended realm, in which
+ * nothing is sent. With `outlivesPage`, for work whose result needs nothing more of the realm, a result stands though
+ * the page closed before it was read, as when the call's own input closed the page. While the page's script closed it,
+ * the work is waited for: its reply, its session's end, or its command's deadline settles it.
+ */
+const inRealm = <A, E, R>(state: State, realm: RealmEntry, work: Effect.Effect<A, E, R>, outlivesPage = false) => {
+  const gone = Effect.suspend(() => Effect.fail(Kit.realmGone(realm, closingOf(state, realm))))
+  const pageClosed = () => outlivesPage && realm.endedWith?._tag === "PageClosed" ? realm.endedWith : undefined
+  return Effect.suspend(() => realm.ended ? gone : Effect.void).pipe(
     Effect.andThen(work),
-    Effect.tap(() => check),
+    Effect.tap(() => realm.ended && pageClosed() === undefined ? gone : Effect.void),
     Effect.raceFirst(
       state.buffer.waitFor(() => realm.ended ? true : undefined).pipe(
-        Effect.andThen(Effect.fail(gone()))
+        Effect.flatMap(() => pageClosed()?.by === "script" ? Effect.never : gone)
       )
     )
   )
@@ -349,6 +354,29 @@ const withStaged = <A, E, R>(
   )
 }
 
+/**
+ * The frames of JSC's `error.stack`, one `fn@url:line:column` a line, without the helper's own last two, `run@` and
+ * `@`, only when they are the stack's last two lines: after an `await` they are gone. Code run by
+ * `Runtime.callFunctionOn` has no URL or position (`fn@`), and native code none either (`fn@[native code]`).
+ */
+export const ownFrames = (stack: string): ReadonlyArray<Kit.V8Frame> => {
+  const lines = stack.split("\n").filter((line) => line !== "")
+  const own = lines.length >= 2 && lines.at(-2) === "run@" && lines.at(-1) === "@" ? lines.slice(0, -2) : lines
+  return own.map((line) => {
+    const parts = Kit.frameParts(line)
+    const { functionName } = parts
+    const place = /^(.*):(\d+):(\d+)$/.exec(parts.place)
+    return place === null
+      ? { functionName, url: Option.none() }
+      : {
+        functionName,
+        url: place[1] === "" ? Option.none() : Option.some(place[1]!),
+        line: Number(place[2]),
+        column: Number(place[3])
+      }
+  })
+}
+
 export const evaluate = Effect.fnUntraced(function*(
   state: State,
   id: L1Target.RealmId,
@@ -356,6 +384,8 @@ export const evaluate = Effect.fnUntraced(function*(
 ) {
   const realm = yield* realmOf(state, id)
   yield* initialized(realm.target.page)
+  // A handle goes with its realm, so a call that returns one ends with the realm however it ended
+  const byValue = call.result !== "handle"
   return yield* inRealm(
     state,
     realm,
@@ -365,19 +395,26 @@ export const evaluate = Effect.fnUntraced(function*(
         ? yield* Cache.get(state.anchors, anchorKey(id, call.group))
         : undefined
       const realmGone = Kit.realmFailure(realm, closingOf(state, realm))
-      const on = <M extends string, P, A>(command: Protocol.Command<M, P, A>) =>
-        inRealm(state, realm, Protocol.on(command, realm.session).pipe(Effect.mapError(realmGone)))
+      const on = <M extends string, P, A>(command: Protocol.Command<M, P, A>, outlivesPage = false) =>
+        inRealm(state, realm, Protocol.on(command, realm.session).pipe(Effect.mapError(realmGone)), outlivesPage)
       // A node crosses as its binding: stock WebKit has one world, the page's, whose object the binding already is,
       // and its `DOM.resolveNode` takes only a node id (QUIRKS.md, Q229)
+      const handle = (handle: Adapter.HandleId): Runtime.CallArgument | undefined => {
+        const entry = state.handles.get(handle)
+        return entry === undefined ? undefined : { objectId: entry.objectId as Runtime.RemoteObjectId }
+      }
+      // The handles nested in values, passed after the arguments
+      const references: Array<Runtime.CallArgument> = []
       const args = yield* Effect.forEach(call.arguments, (local) =>
         Kit.argument<Runtime.CallArgument>(local, {
           ids: state.ids,
           realm: id,
-          value: (value) => ({ value }),
-          handle: (handle) => {
-            const entry = state.handles.get(handle)
-            return entry === undefined ? undefined : { objectId: entry.objectId as Runtime.RemoteObjectId }
+          value: (value) => {
+            const decoded = Kit.withReferences(value, references.length)
+            for (const nested of decoded.handles) references.push(handle(nested) ?? {})
+            return { value: decoded.value }
           },
+          handle,
           node: (node) => ({ objectId: node.binding as Runtime.RemoteObjectId })
         }))
       // A declaration too large for one inspector message is staged in the helper in parts, then compiled there
@@ -396,12 +433,13 @@ export const evaluate = Effect.fnUntraced(function*(
             ...(anchor === undefined ? [] : [{ objectId: helper as Runtime.RemoteObjectId }]),
             ...(key === undefined ? [] : [{ value: key }]),
             { value: call.arguments.map((argument) => argument._tag === "Value" ? "v" : "h") },
-            ...args
+            ...args,
+            ...references
           ],
           awaitPromise: call.awaitPromise,
           returnByValue: false,
           emulateUserGesture: call.userActivation
-        }).pipe(on)
+        }).pipe((command) => on(command, byValue))
       const reply = yield* (parts === undefined
         ? send(undefined)
         : withStaged(state, realm, helper, parts, "unbounded", send))
@@ -423,14 +461,35 @@ export const evaluate = Effect.fnUntraced(function*(
       }
       if (reply.wasThrown === true) {
         const thrown = reply.result
-        const text = thrown.description ?? Kit.textOf(thrown)
+        const text = thrown.description ?? Kit.textOf(thrown, "webkit")
+        // The reply has no frames: an Error's stack is its own `stack` property, read only on a throw. A read the
+        // browser refused, or whose realm went, leaves the stack out, not the error; one that got no reply, as when
+        // the operation's deadline passed, fails the evaluation
+        const jscStack = thrown.subtype === "error" && thrown.objectId !== undefined
+          ? yield* Runtime.callFunctionOn({
+            objectId: thrown.objectId,
+            functionDeclaration: "function() { return typeof this.stack === \"string\" ? this.stack : undefined }",
+            returnByValue: true
+          }).pipe(
+            on,
+            // A read the page threw from, as from a `stack` getter, gave the thrown value, not the stack
+            Effect.map((read) =>
+              read.wasThrown !== true && typeof read.result.value === "string" ? read.result.value : undefined
+            ),
+            Effect.catchIf(
+              (error) => !(error.reason._tag === "Protocol" && error.reason.error.reason._tag === "NoReply"),
+              () => Effect.succeed(undefined)
+            )
+          )
+          : undefined
+        const frames = jscStack === undefined ? [] : ownFrames(jscStack)
         return {
           _tag: "Exception",
           text,
           exception: thrown.objectId === undefined
             ? primitive(thrown)
             : { type: remoteType(thrown) } as Adapter.RemoteValue,
-          stack: Option.fromUndefinedOr(text.includes("\n") ? text : undefined)
+          stack: frames.length === 0 ? Option.none() : Option.some(Kit.v8Stack(text, frames))
         } satisfies Adapter.RemoteResult
       }
       if (call.result === "handle") {
@@ -443,32 +502,43 @@ export const evaluate = Effect.fnUntraced(function*(
       if (encoded.batch === 0 || document === undefined) {
         return { _tag: "Value", value: withBindings(encoded.value, () => undefined) } satisfies Adapter.RemoteResult
       }
-      // The nodes it holds, as remote objects: WebKit's handle on a node
-      const batch = yield* Runtime.callFunctionOn({
-        objectId: helper as Runtime.RemoteObjectId,
-        functionDeclaration: Utility.takeNodes,
-        arguments: [{ value: encoded.batch }]
-      }).pipe(on)
-      const objectIds = new Map<number, string>()
-      if (batch.result.objectId !== undefined) {
-        const { properties } = yield* Runtime.getProperties({ objectId: batch.result.objectId, ownProperties: true })
-          .pipe(on)
-        for (const property of properties) {
-          const index = Number(property.name)
-          if (Number.isInteger(index) && property.value?.objectId !== undefined) {
-            objectIds.set(index, property.value.objectId)
+      // The nodes it holds, as remote objects: WebKit's handle on a node. They go with the realm, so a realm that ends
+      // before they are all read and their batch is released ends the call, its page closed or not
+      return yield* inRealm(
+        state,
+        realm,
+        Effect.gen(function*() {
+          const batch = yield* Runtime.callFunctionOn({
+            objectId: helper as Runtime.RemoteObjectId,
+            functionDeclaration: Utility.takeNodes,
+            arguments: [{ value: encoded.batch }]
+          }).pipe(on)
+          const objectIds = new Map<number, string>()
+          if (batch.result.objectId !== undefined) {
+            const { properties } = yield* Runtime.getProperties({
+              objectId: batch.result.objectId,
+              ownProperties: true
+            })
+              .pipe(on)
+            for (const property of properties) {
+              const index = Number(property.name)
+              if (Number.isInteger(index) && property.value?.objectId !== undefined) {
+                objectIds.set(index, property.value.objectId)
+              }
+            }
+            yield* Runtime.releaseObject({ objectId: batch.result.objectId }).pipe(on, Effect.ignore)
           }
-        }
-        yield* Runtime.releaseObject({ objectId: batch.result.objectId }).pipe(on, Effect.ignore)
-      }
-      return {
-        _tag: "Value",
-        value: withBindings(encoded.value, (index) => {
-          const objectId = objectIds.get(index)
-          return objectId === undefined ? undefined : { document: document.id, binding: objectId }
+          return {
+            _tag: "Value",
+            value: withBindings(encoded.value, (index) => {
+              const objectId = objectIds.get(index)
+              return objectId === undefined ? undefined : { document: document.id, binding: objectId }
+            })
+          } satisfies Adapter.RemoteResult
         })
-      } satisfies Adapter.RemoteResult
-    })
+      )
+    }),
+    byValue
   )
 })
 
@@ -516,7 +586,7 @@ export const encodeImage = Effect.fnUntraced(function*(
     })
   )
   if (reply.wasThrown === true || typeof reply.result.value !== "string") {
-    const reason = reply.result.description ?? Kit.textOf(reply.result)
+    const reason = reply.result.description ?? Kit.textOf(reply.result, "webkit")
     return yield* Effect.fail(
       Kit.unsupported(capability, `stock WebKit couldn't encode ${type} in the page: ${reason}`)
     )

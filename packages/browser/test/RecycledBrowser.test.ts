@@ -5,16 +5,17 @@ import * as Equal from "effect/Equal"
 import * as Exit from "effect/Exit"
 import * as Hash from "effect/Hash"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import { TestClock } from "effect/testing"
-import { appendFileSync } from "node:fs"
+import * as fs from "node:fs"
 import { vi } from "vitest"
 import * as Handles from "../src/internal/handles.ts"
 import { Recycler, recycling } from "./integration/slice/recycledBrowser.ts"
 import * as SharedContext from "./integration/slice/sharedContext.ts"
 
 vi.mock("node:fs", async (original) => ({
-  ...await original<typeof import("node:fs")>(),
+  ...await original<typeof fs>(),
   appendFileSync: vi.fn()
 }))
 
@@ -28,6 +29,16 @@ const pages = Effect.fnUntraced(function*(count: number) {
 })
 
 describe("slice browser recycling", () => {
+  it.effect("exposes a browser recognized by Browser.isBrowser across recycling", () =>
+    Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const recycler = yield* Recycler
+      assert.isTrue(Browser.isBrowser(browser))
+      yield* pages(1)
+      assert.isTrue(yield* recycler.run)
+      assert.isTrue(Browser.isBrowser(browser))
+    }).pipe(Effect.provide(recycling(Browser.layerTest(""), 1))))
+
   it.effect("a popup alone blocks recycling until it closes", () => {
     let original!: Browser.Browser
     const captured = Layer.effect(
@@ -63,7 +74,7 @@ describe("slice browser recycling", () => {
       yield* browser.defaultContext.control
       const previous = process.env["STRIDER_TRACE_RETAIN_PASSES"]
       process.env["STRIDER_TRACE_RETAIN_PASSES"] = "1"
-      vi.mocked(appendFileSync).mockImplementation(() => {
+      vi.mocked(fs.appendFileSync).mockImplementation(() => {
         throw new Error("diagnostic destination is unavailable")
       })
       try {
@@ -72,11 +83,11 @@ describe("slice browser recycling", () => {
         assert.isFalse(yield* recycler.run)
         yield* browser.newContext()
         assert.isFalse(yield* recycler.due)
-        assert.strictEqual(vi.mocked(appendFileSync).mock.calls.length, 1)
+        assert.strictEqual(vi.mocked(fs.appendFileSync).mock.calls.length, 1)
       } finally {
         if (previous === undefined) delete process.env["STRIDER_TRACE_RETAIN_PASSES"]
         else process.env["STRIDER_TRACE_RETAIN_PASSES"] = previous
-        vi.mocked(appendFileSync).mockReset()
+        vi.mocked(fs.appendFileSync).mockReset()
       }
     }).pipe(Effect.scoped, Effect.provide(backend)))
 
@@ -87,7 +98,7 @@ describe("slice browser recycling", () => {
       yield* pages(100)
       const previous = process.env["STRIDER_TRACE_RETAIN_PASSES"]
       process.env["STRIDER_TRACE_RETAIN_PASSES"] = "1"
-      vi.mocked(appendFileSync).mockReset()
+      vi.mocked(fs.appendFileSync).mockReset()
       try {
         for (let index = 0; index < 205; index++) {
           yield* Effect.scoped(Effect.gen(function*() {
@@ -96,16 +107,16 @@ describe("slice browser recycling", () => {
             assert.isFalse(yield* recycler.run)
             assert.isFalse(yield* recycler.due)
           }))
-          assert.strictEqual(vi.mocked(appendFileSync).mock.calls.length, Math.min(index + 1, 201))
+          assert.strictEqual(vi.mocked(fs.appendFileSync).mock.calls.length, Math.min(index + 1, 201))
         }
-        const entries = vi.mocked(appendFileSync).mock.calls.map((call) => JSON.parse(String(call[1])))
+        const entries = vi.mocked(fs.appendFileSync).mock.calls.map((call) => JSON.parse(String(call[1])))
         assert.isTrue(entries.slice(0, 200).every((entry) => entry.held.length === 1 && entry.pages === 100))
         assert.strictEqual(entries[200].limit, 200)
         assert.isUndefined(entries[200].held)
       } finally {
         if (previous === undefined) delete process.env["STRIDER_TRACE_RETAIN_PASSES"]
         else process.env["STRIDER_TRACE_RETAIN_PASSES"] = previous
-        vi.mocked(appendFileSync).mockReset()
+        vi.mocked(fs.appendFileSync).mockReset()
       }
     }).pipe(Effect.scoped, Effect.provide(backend)))
 
@@ -282,4 +293,63 @@ describe("slice browser recycling", () => {
       yield* pages(1)
       assert.isTrue(yield* recycler.run)
     }).pipe(Effect.scoped, Effect.provide(backend)))
+
+  it.effect("recovers through Recycler.due and Recycler.run after a failed relaunch without using the closed browser", () => {
+    let attempts = 0
+    const closedAccesses: Array<string> = []
+    const flaky = Layer.effect(
+      Browser.Browser,
+      Effect.gen(function*() {
+        if (++attempts === 2) return yield* Effect.fail("launch-2-failed")
+        const browser = yield* Browser.Browser
+        let closed = false
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            closed = true
+          })
+        )
+        return new Proxy(browser, {
+          get: (target, key) => {
+            if (closed) {
+              closedAccesses.push(String(key))
+              throw new Error(`accessed closed browser property: ${String(key)}`)
+            }
+            return Reflect.get(target, key)
+          }
+        })
+      })
+    ).pipe(Layer.provide(Browser.layerTest("")))
+
+    return Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const recycler = yield* Recycler
+      yield* pages(1)
+      assert.isTrue(yield* recycler.due)
+
+      const failed = yield* Effect.exit(recycler.run)
+      assert.deepStrictEqual(Exit.findErrorOption(failed), Option.some("launch-2-failed"))
+      assert.deepStrictEqual(yield* recycler.stats, { launches: 1, pages: 0, limit: 1 })
+      assert.isTrue(yield* recycler.due)
+
+      // While current === undefined, the proxy refuses both method calls and property reads without touching the closed browser.
+      assert.isFalse(Browser.isBrowser(browser))
+      const contextExit = yield* Effect.exit(Effect.scoped(browser.newContext()))
+      const pageExit = yield* Effect.exit(Effect.scoped(browser.newPage()))
+      assert.isTrue(Exit.isFailure(contextExit))
+      assert.isTrue(Exit.isFailure(pageExit))
+      assert.throws(() => browser.defaultContext, /unavailable after a failed relaunch/)
+      assert.throws(() => browser.info, /unavailable after a failed relaunch/)
+      assert.deepStrictEqual(closedAccesses, [])
+
+      assert.isTrue(yield* recycler.run)
+      assert.strictEqual(attempts, 3)
+      assert.deepStrictEqual(yield* recycler.stats, { launches: 2, pages: 0, limit: 1 })
+      assert.isFalse(yield* recycler.due)
+      assert.isTrue(Browser.isBrowser(browser))
+
+      yield* Effect.scoped(Effect.flatMap(browser.newContext(), (context) => context.newPage))
+      assert.isDefined(browser.defaultContext)
+      assert.deepStrictEqual(closedAccesses, [])
+    }).pipe(Effect.scoped, Effect.provide(recycling(flaky, 1)))
+  })
 })

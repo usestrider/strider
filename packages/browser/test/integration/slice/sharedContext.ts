@@ -3,16 +3,25 @@
  * took most of a case's time, so a suite whose cases keep nothing in their context opens their pages in one
  * (`newPage`) and registers its cases through `guard`.
  *
- * After each case, the context must hold no page, popup or worker; no route, grant, init script, emulation or other
- * declaration, its own or the browser's; and no cookie or storage. Cookies and storage are read from each of the
- * case's pages as it closes, because stock WebKit reports only what its open pages hold. Nor may any origin a
- * document of the context committed at, under the top-level origin that partitions it, hold `localStorage`, IndexedDB
- * or a service-worker registration: each is read from the live realms of the closing page and its frames, a top-level
- * origin none of them reads by navigating the page back to it (or, once the case's pages are gone, a page opened for
- * it), and registrations by asking the origin, since Firefox and stock WebKit don't list service workers among a
- * context's workers. A case that leaves anything fails, naming what it left, and the next case gets a new context, so
- * one case's leftovers don't fail the rest; so does one whose frame's partition no live realm could read, without
- * failing.
+ * After each passing case, the context must hold no page, popup or worker; no route, grant, init script, emulation or
+ * other declaration, its own or the browser's; and no cookie or storage. Cookies and storage are read from each of the
+ * case's pages as it closes (under a detached 5-second deadline), because stock WebKit reports only what its open pages
+ * hold. Nor may any origin a document of the context committed at, under the top-level origin that partitions it, hold
+ * `localStorage`, IndexedDB or a service-worker registration: each is read from the live realms of the closing page and
+ * its frames, a top-level origin none of them reads by navigating the page back to it (or, once the case's pages are
+ * gone, a page opened for it), and registrations by asking the origin, since Firefox and stock WebKit don't list
+ * service workers among a context's workers. A case that leaves anything fails, naming what it left, and the next case
+ * gets a new context, so one case's leftovers don't fail the rest; so does one whose frame's partition or timed-out
+ * read no live realm could read, without failing.
+ *
+ * A case that fails or is interrupted resets the shared context uninterruptibly (`reset`), draining notes and replacing
+ * the context (recycling the browser if at the page limit) without probing old origins or reading cookies, and without
+ * masking the case's own failure. `newPage`'s finalizer skips `readStorage` (and stalled-read probes) and `shared.read`
+ * only when the scope exits with an interrupt; if the scope began closing with a non-interrupted exit and an interrupt
+ * arrives during an earlier finalizer or during the storage read, `newPage`'s finalizer still receives that
+ * non-interrupted exit and runs its bounded read and probes while `guard`'s `exclusive` turn lock holds the next
+ * guarded case until `reset` completes. Concurrent recovery after a failed `reset` is serialized through one
+ * acquisition so callers share the replacement context.
  */
 import { assert, type Vitest } from "@effect/vitest"
 import { Browser, Deadline, type Page, type StorageState, UserContext } from "@usestrider/browser"
@@ -25,12 +34,14 @@ import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
+import * as Semaphore from "effect/Semaphore"
 import type { TestContext, TestOptions } from "vitest"
 import type * as Adapter from "../../../src/internal/adapter.ts"
 import type * as BoundedAdapter from "../../../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../../../src/internal/browserClock.ts"
 import * as Handles from "../../../src/internal/handles.ts"
 import * as Operation from "../../../src/internal/operation.ts"
+import * as StorageStates from "../../../src/internal/storageState.ts"
 import type * as Target from "../../../src/Target.ts"
 import { connection, type Record as TraceRecord } from "../failureTrace.ts"
 import * as StorageLeft from "../storageLeft.ts"
@@ -99,55 +110,72 @@ interface Held {
 /**
  * Reads, from a page about to close, the storage of the partitions its context committed documents at
  * (`StorageLeft.storageLeft`): from the live realms of the page and its frames, then each top-level origin none of
- * them read by navigating the page back to it. A partition read is no longer pending; one that couldn't be read stays.
+ * them read by navigating the page back to it. Runs under its own detached 5-second deadline; a read that runs out of
+ * time stops without issuing a late navigation and leaves unread partitions pending so `settle` replaces the context.
  */
 const readPage = Effect.fnUntraced(
   function*(held: Held, page: Page.Page) {
-    const target = Handles.target(page)
-    if (target._tag !== "Page") return []
-    const { entry, runtime } = target.behind
-    const { model } = runtime
-    const pending = Array.from(held.committed.values())
-    const realmOf = Effect.fnUntraced(function*(navigable: Target.NavigableId) {
-      const document = yield* model.documentOf(navigable)
-      if (Option.isNone(document)) return undefined
-      return yield* model.adapter.realm(document.value, { _tag: "Main" }).pipe(Effect.orElseSucceed(() => undefined))
-    })
-    const state = yield* entry.state.get
-    const realms: Array<{ readonly realm: Target.RealmId; readonly frame: boolean }> = []
-    for (
-      const { id, frame } of [{ id: entry.id, frame: false }, ...state.frames.map(({ id }) => ({ id, frame: true }))]
-    ) {
-      const realm = yield* realmOf(id)
-      if (realm !== undefined) realms.push({ realm, frame })
-    }
-    const top = yield* page.url.pipe(
-      Effect.map((url) => new URL(String(url)).origin),
-      Effect.orElseSucceed(() => undefined)
-    )
-    const result = yield* StorageLeft.storageLeft({
-      committed: pending,
-      realms,
-      top,
-      read: (realm) => StorageLeft.readRealm(model.adapter.evaluate, realm),
-      navigateBack: (origin) => Effect.andThen(page.goto(`${origin}/`, { waitUntil: "commit" }), realmOf(entry.id))
-    })
-    const unread = new Set(result.unread.map(StorageLeft.keyOf))
-    for (const partition of pending) {
-      const key = StorageLeft.keyOf(partition)
-      if (!unread.has(key)) held.committed.delete(key)
-    }
-    return result.found
+    const record = yield* Operation.record
+    return yield* record.bound(Effect.gen(function*() {
+      const target = Handles.target(page)
+      if (target._tag !== "Page") return []
+      const { entry, runtime } = target.behind
+      const { model } = runtime
+      const pending = Array.from(held.committed.values())
+      const realmOf = Effect.fnUntraced(function*(navigable: Target.NavigableId) {
+        if (record.left() <= 0) return undefined
+        const document = yield* model.documentOf(navigable)
+        if (Option.isNone(document)) return undefined
+        return yield* model.adapter.realm(document.value, { _tag: "Main" }).pipe(Effect.orElseSucceed(() => undefined))
+      })
+      const state = yield* entry.state.get
+      const realms: Array<{ readonly realm: Target.RealmId; readonly frame: boolean }> = []
+      for (
+        const { id, frame } of [{ id: entry.id, frame: false }, ...state.frames.map(({ id }) => ({ id, frame: true }))]
+      ) {
+        if (record.left() <= 0) break
+        const realm = yield* realmOf(id)
+        if (realm !== undefined) realms.push({ realm, frame })
+      }
+      if (record.left() <= 0) return yield* Effect.fail(record.timeout(Option.none()))
+      const top = yield* page.url.pipe(
+        Effect.map((url) => new URL(String(url)).origin),
+        Effect.orElseSucceed(() => undefined)
+      )
+      const result = yield* StorageLeft.storageLeft({
+        committed: pending,
+        realms,
+        top,
+        read: (realm) =>
+          Effect.suspend(() =>
+            record.left() <= 0 ? Effect.succeed(undefined) : StorageLeft.readRealm(model.adapter.evaluate, realm)
+          ),
+        navigateBack: (origin) =>
+          Effect.suspend(() =>
+            record.left() <= 0
+              ? Effect.succeed(undefined)
+              : Effect.andThen(page.goto(`${origin}/`, { waitUntil: "commit" }), realmOf(entry.id))
+          )
+      })
+      const unread = new Set(result.unread.map(StorageLeft.keyOf))
+      for (const partition of pending) {
+        const key = StorageLeft.keyOf(partition)
+        if (!unread.has(key)) held.committed.delete(key)
+      }
+      return result.found
+    }))
   },
-  Deadline.within("5 seconds"),
+  Operation.named("Test.sharedContextStorage"),
   // A read that didn't finish leaves its partitions pending, so the context is replaced after the case
   Effect.orElseSucceed((): ReadonlyArray<string> => []),
-  Operation.named("Test.sharedContextStorage"),
+  Deadline.within("5 seconds"),
   Operation.detached
 )
 
 export class Shared extends Context.Service<Shared, {
   readonly current: Effect.Effect<UserContext.UserContext>
+  /** Serializes guarded cases so a case cannot start before its predecessor finishes teardown and `reset`. */
+  readonly exclusive: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
   /** Reads, from a case's page about to close, the storage its context's documents committed at, and notes it. */
   readonly read: (page: Page.Page) => Effect.Effect<void>
   /** The scope that lives as long as the suite: background work the harness still owns runs in it. */
@@ -156,6 +184,8 @@ export class Shared extends Context.Service<Shared, {
   readonly note: (found: ReadonlyArray<string>) => Effect.Effect<void>
   /** What the last case left, after which the cases get a new context if it left anything. */
   readonly settle: Effect.Effect<ReadonlyArray<string>, unknown>
+  /** Drains notes and replaces the shared context without probing old origins or reading cookies. */
+  readonly reset: Effect.Effect<void, unknown>
 }>()("slice/Shared") {}
 
 /** The shared context, over a backend the layer gives the cases too. */
@@ -165,85 +195,151 @@ export const layer = <E>(backend: Layer.Layer<Browser.Browser, E>) =>
     Effect.gen(function*() {
       const browser = yield* Browser.Browser
       const outer = yield* Effect.scope
-      // Set when the suite runs over `recycling` (Firefox): its browser is replaced in `settle`, after the case's scope has closed, once it has opened 100 pages and nothing the harness owns is live (pages Firefox opens itself don't count).
+      // Set when the suite runs over `recycling` (Firefox): its browser is replaced in `settle`, `reset`, or recovery `open`, after the case's scope has closed, once it has opened 100 pages (or a prior relaunch failed) and nothing the harness owns is live (pages Firefox opens itself don't count).
       const recycler = yield* Effect.serviceOption(Recycler)
       const declared = new Set<Declared>()
       const watched = new WeakSet<object>()
+      const turn = Semaphore.makeUnsafe(1)
+      const openLock = Semaphore.makeUnsafe(1)
       const open = Effect.gen(function*() {
+        if (Option.isSome(recycler)) yield* recycler.value.run
         const scope = yield* Scope.fork(outer)
-        const context = yield* browser.newContext().pipe(Scope.provide(scope))
-        // A replaced browser has a new adapter: the declaration watch goes onto each one, once.
-        const adapter = behindOf(context).runtime.model.adapter
-        if (!watched.has(adapter)) {
-          watchDeclarations(adapter, declared)
-          watched.add(adapter)
-        }
-        // Every origin a document of the context commits at, under the top-level origin that partitions it
-        const committed = new Map<string, StorageLeft.Partition>()
-        yield* behindOf(context).runtime.model.observeStorageSources(behindOf(context).entry, (origins, cookieOnly) => {
-          const origin = origins.at(-1)
-          if (cookieOnly === true || origin === undefined || !StorageLeft.holdsStorage(origin)) return
-          const partition = { origin, top: origins[0]! }
-          committed.set(StorageLeft.keyOf(partition), partition)
-        }).pipe(Scope.provide(scope))
-        return { context, scope, baseline: new Set(declared), committed } satisfies Held
-      })
-      let held: Held = yield* open
+        return yield* Effect.gen(function*() {
+          const context = yield* browser.newContext().pipe(Scope.provide(scope))
+          // A replaced browser has a new adapter: the declaration watch goes onto each one, once.
+          const adapter = behindOf(context).runtime.model.adapter
+          if (!watched.has(adapter)) {
+            watchDeclarations(adapter, declared)
+            watched.add(adapter)
+          }
+          // Every origin a document of the context commits at, under the top-level origin that partitions it
+          const committed = new Map<string, StorageLeft.Partition>()
+          yield* behindOf(context).runtime.model.observeStorageSources(
+            behindOf(context).entry,
+            (origins, cookieOnly) => {
+              const origin = origins.at(-1)
+              if (cookieOnly === true || origin === undefined || !StorageLeft.holdsStorage(origin)) return
+              const partition = { origin, top: origins[0]! }
+              committed.set(StorageLeft.keyOf(partition), partition)
+            }
+          ).pipe(Scope.provide(scope))
+          return { context, scope, baseline: new Set(declared), committed } satisfies Held
+        }).pipe(Effect.onError(() => Scope.close(scope, Exit.void)))
+      }).pipe(Operation.detached)
+      let held: Held | undefined = yield* open
       const notes: Array<string> = []
 
-      const left = Effect.gen(function*() {
+      const shouldRecycle = Effect.gen(function*() {
+        if (Option.isNone(recycler)) return false
+        const stats = yield* recycler.value.stats
+        return stats.pages >= stats.limit
+      })
+
+      const ensureOpen = openLock.withPermits(1)(
+        Effect.uninterruptible(Effect.gen(function*() {
+          if (held !== undefined) return held
+          held = yield* open
+          return held
+        }))
+      )
+
+      const replace = openLock.withPermits(1)(
+        Effect.uninterruptible(Effect.gen(function*() {
+          const previous = held
+          held = undefined
+          if (previous !== undefined) {
+            const closed = yield* Effect.exit(Scope.close(previous.scope, Exit.void))
+            if (Exit.isFailure(closed)) {
+              yield* Effect.logError("Shared context disposal failed", closed.cause)
+            }
+          }
+          held = yield* open
+        }))
+      )
+
+      const left = Effect.fnUntraced(function*(current: Held) {
         const found = notes.splice(0)
-        const { entry } = behindOf(held.context)
+        const { entry } = behindOf(current.context)
         const state = yield* entry.state.get
-        const pages = yield* held.context.pages
+        const pages = yield* current.context.pages
         if (pages.length > 0) {
           const urls = yield* Effect.forEach(pages, (page) => Effect.map(page.url, String))
           found.push(`${pages.length} page(s) open, at ${urls.join(", ")}`)
         }
-        const workers = yield* held.context.workers
+        const workers = yield* current.context.workers
         if (workers.length > 0) {
           found.push(`${workers.length} worker(s), at ${workers.map((worker) => String(worker.url)).join(", ")}`)
         }
         if (state.routes.length > 0) found.push(`${state.routes.length} route(s) on the context`)
         for (const grant of state.grants) found.push(`a grant of ${grant.permissions.join(", ")} to ${grant.origin}`)
         for (const declaration of declared) {
-          if (held.baseline.has(declaration)) continue
+          if (current.baseline.has(declaration)) continue
           if (declaration.on === entry.id) found.push(`${declaration.what} on the context`)
           else if (declaration.on === onBrowser) found.push(`${declaration.what} on the browser`)
         }
-        const cookies = yield* held.context.cookies.list
+        const cookies = yield* current.context.cookies.list.pipe(Deadline.within("5 seconds"), Operation.detached)
         found.push(...cookies.map((cookie) => `a cookie ${cookie.name} for ${cookie.domain}`))
         return [...new Set(found)]
       })
 
       return Shared.of({
-        current: Effect.sync(() => held.context),
+        current: Effect.suspend(() =>
+          held !== undefined
+            ? Effect.succeed(held.context)
+            : Effect.map(ensureOpen.pipe(Effect.orDie), (opened) => opened.context)
+        ),
+        exclusive: (effect) => turn.withPermits(1)(effect),
         owner: outer,
         note: (found) => Effect.sync(() => void notes.push(...found)),
-        read: (page) => Effect.flatMap(readPage(held, page), (found) => Effect.sync(() => void notes.push(...found))),
-        settle: Effect.gen(function*() {
+        read: (page) =>
+          Effect.suspend(() => {
+            const current = held
+            return current === undefined
+              ? Effect.void
+              : Effect.flatMap(readPage(current, page), (found) => Effect.sync(() => void notes.push(...found)))
+          }),
+        reset: Effect.uninterruptible(Effect.gen(function*() {
+          notes.length = 0
+          yield* replace
+        })),
+        settle: Effect.uninterruptible(Effect.gen(function*() {
+          const current = held
+          if (current === undefined) {
+            const found = notes.splice(0)
+            yield* replace
+            return [...new Set(found)]
+          }
           // A top-level origin no closing page read, as one whose page the case closed itself, is read from a page
           // opened for it
-          if (Array.from(held.committed.values()).some((partition) => partition.origin === partition.top)) {
-            const current = held
+          if (Array.from(current.committed.values()).some((partition) => partition.origin === partition.top)) {
             const read = yield* Effect.exit(
-              Effect.scoped(Effect.flatMap(current.context.newPage, (page) => readPage(current, page)))
+              Effect.scoped(
+                Effect.flatMap(
+                  current.context.newPage.pipe(Deadline.within("5 seconds"), Operation.detached),
+                  (page) => readPage(current, page)
+                )
+              )
             )
             if (Exit.isSuccess(read)) notes.push(...read.value)
           }
           // What no read reached, such as a gone frame's partition under another top, isolates the case by a new
           // context, without failing it
-          const unread = held.committed.size > 0
-          const found = yield* left
-          const stats = Option.isSome(recycler) ? yield* recycler.value.stats : undefined
-          const recycle = stats !== undefined && stats.pages >= stats.limit
+          const unread = current.committed.size > 0
+          const checked = yield* Effect.exit(left(current))
+          const recycle = yield* shouldRecycle
+          if (Exit.isFailure(checked)) {
+            const replaced = yield* Effect.exit(replace)
+            if (Exit.isFailure(replaced)) {
+              yield* Effect.logError("Shared context replacement failed", replaced.cause)
+            }
+            return yield* checked
+          }
+          const found = checked.value
           if (found.length > 0 || unread || recycle) {
-            yield* Scope.close(held.scope, Exit.void)
-            if (recycle) yield* Option.getOrThrow(recycler).run
-            held = yield* open
+            yield* replace
           }
           return found
-        })
+        }))
       })
     })
   ).pipe(Layer.provideMerge(backend))
@@ -329,6 +425,23 @@ export const probeStalledRead = Effect.fnUntraced(
 )
 
 /**
+ * The context's cookies and the storage of the origins its documents have open. An export would also read every
+ * origin the context saw before, from a page of its own, after every case; `StorageLeft` checks those. A handle this
+ * package didn't make, such as a test's stand-in, exports as it says.
+ */
+const openStorage = (context: UserContext.UserContext) => {
+  let target: ReturnType<typeof Handles.target>
+  try {
+    target = Handles.target(context)
+  } catch {
+    return context.exportStorageState
+  }
+  return target._tag === "UserContext"
+    ? StorageStates.exportState(target.behind.runtime, context, target.behind.entry, { history: false })
+    : context.exportStorageState
+}
+
+/**
  * Reads the context's cookies and storage from a closing page and notes what it holds. A read the page doesn't answer
  * in time is noted as unreadable, as ever, after the probes of `probeStalledRead` have recorded what they found.
  */
@@ -340,7 +453,7 @@ export const readStorage = (
   deadline: Duration.Input = "5 seconds",
   owner?: Scope.Scope
 ) =>
-  context.exportStorageState.pipe(
+  openStorage(context).pipe(
     Deadline.within(deadline),
     Effect.flatMap((state) => note(stored(state))),
     Effect.catchTag("TargetGone", () => Effect.void),
@@ -359,23 +472,32 @@ export const current = Effect.gen(function*() {
 
 /**
  * A page in the shared context, closed with the scope. Before it closes, the context's cookies and storage are read
- * from it, while its document is still there to read them from.
+ * from it while its document is still there, under a detached 5-second deadline. The finalizer skips `readStorage`
+ * (and stalled-read probes) and `shared.read` only when the scope exits with an interrupt; if the scope began closing
+ * with a non-interrupted exit and an interrupt arrives during an earlier finalizer or during the storage read, the
+ * finalizer still receives that non-interrupted exit and runs its bounded read and probes while `guard`'s `exclusive`
+ * turn lock holds the next guarded case until `reset` completes.
  */
 export const newPage = Effect.gen(function*() {
   const shared = yield* Shared
   const context = yield* shared.current
   const page = yield* context.newPage
-  yield* Effect.addFinalizer(() =>
-    readStorage(shared.note, context, page, connection("shared-context"), "5 seconds", shared.owner).pipe(
-      Effect.andThen(shared.read(page))
-    )
+  yield* Effect.addFinalizer((exit) =>
+    Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)
+      ? Effect.void
+      : readStorage(shared.note, context, page, connection("shared-context"), "5 seconds", shared.owner).pipe(
+        Operation.detached,
+        Effect.andThen(shared.read(page))
+      )
   )
   return page
 })
 
 /**
- * The suite's cases, each checked once its scope has closed: a case that left anything in the shared context fails,
- * naming what it left. A case that failed on its own reports its own failure.
+ * The suite's cases, serialized through `Shared.exclusive` and checked once each case's scope has closed: a passing
+ * case that left anything in the shared context fails, naming what it left. A case that failed or was interrupted
+ * resets the shared context uninterruptibly before releasing the turn, so even if teardown outlasts Vitest's hook
+ * timeout the next guarded case waits for `reset` to finish, and reports its own failure.
  */
 export const guard = <R>(it: { readonly effect: Vitest.Tester<R | Shared | Scope.Scope> }) => ({
   effect: <A, E>(
@@ -384,11 +506,22 @@ export const guard = <R>(it: { readonly effect: Vitest.Tester<R | Shared | Scope
     timeout?: number | TestOptions
   ) =>
     it.effect(name, (context) =>
-      Effect.gen(function*() {
-        const exit = yield* Effect.exit(Effect.scoped(self(context)))
-        const left = yield* Effect.flatMap(Effect.service(Shared), (shared) => shared.settle)
-        if (Exit.isFailure(exit)) return yield* exit
-        assert.deepStrictEqual(left, [], `"${name}" left in the shared context: ${left.join("; ")}`)
-        return exit.value
-      }), timeout)
+      Effect.flatMap(Effect.service(Shared), (shared) =>
+        shared.exclusive(
+          Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function*() {
+              const exit = yield* Effect.exit(restore(Effect.scoped(self(context))))
+              if (Exit.isFailure(exit)) {
+                const reset = yield* Effect.exit(shared.reset)
+                if (Exit.isFailure(reset)) {
+                  yield* Effect.logError("Shared context reset failed", reset.cause)
+                }
+                return yield* exit
+              }
+              const left = yield* shared.settle
+              assert.deepStrictEqual(left, [], `"${name}" left in the shared context: ${left.join("; ")}`)
+              return exit.value
+            })
+          )
+        )), timeout)
 })

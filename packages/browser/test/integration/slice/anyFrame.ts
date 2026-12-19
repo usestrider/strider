@@ -36,6 +36,28 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
       const it = SharedContext.guard(suite)
 
       it.effect(
+        "does not fill the parent when a child focus handler moves focus outside the frame",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const child =
+              `<div id="edit" contenteditable onfocus="parent.document.getElementById('other').focus()">old</div>`
+            yield* page.goto(fixtureUrl(origin, `<input id="other" value="keep">${frame(origin, child)}`))
+            const edit = page.frame(page.locator("iframe")).locator("#edit")
+            const result = yield* edit.fill("new").pipe(Effect.result)
+            assert.strictEqual(yield* page.locator("#other").readValue, "keep")
+            if (result._tag === "Success") {
+              assert.strictEqual(yield* edit.readText, "new")
+            } else {
+              assert(Locator.isLocatorError(result.failure) && result.failure.reason._tag === "WrongElement")
+              assert.strictEqual(yield* edit.readText, "old")
+            }
+          })),
+        timeout
+      )
+
+      it.effect(
         "acts in the main frame or the one child frame that matches",
         () =>
           Effect.scoped(Effect.gen(function*() {
@@ -57,7 +79,9 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
           Effect.scoped(Effect.gen(function*() {
             const { origin } = yield* site
             const page = yield* newPage
-            yield* page.goto(fixtureUrl(origin, `${button("Pay")}${frame(origin, button("Pay"))}`))
+            yield* page.goto(fixtureUrl(origin, `${button("Pay")}${frame(origin, button("Pay"))}`), {
+              waitUntil: "load"
+            })
             const pay = page.anyFrame.getByRole("button", { name: "Pay" })
             strict(yield* pay.click().pipe(Deadline.within("1 second"), Effect.flip), 2)
             strict(yield* pay.count.pipe(Effect.flip), 2)
@@ -161,7 +185,8 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
                 `<style>iframe { display: block; width: 300px; height: 100px; }</style>${
                   frame(origin, "<p>Before</p>")
                 }${frame(origin, button("Pay"))}${frame(origin, button("Decoy"))}`
-              )
+              ),
+              { waitUntil: "load" }
             )
             const execution = Handles.page(page).entry.execution
             const original = execution.action
@@ -187,6 +212,216 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
               pay: yield* page.frame(page.locator("iframe").nth(0)).locator("#out").readText,
               decoy: yield* page.frame(page.locator("iframe").nth(1)).locator("#out").readText
             }, { pay: "", decoy: "" })
+          })),
+        timeout
+      )
+
+      it.effect(
+        "keeps frame input safe when a preceding iframe disappears after the last check",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<style>iframe { display: block; width: 300px; height: 100px; }</style>${
+                  frame(origin, "<p>Before</p>")
+                }<iframe id="pay" src="${fixtureUrl(origin, button("Pay"))}"></iframe>${frame(origin, button("Decoy"))}`
+              ),
+              { waitUntil: "load" }
+            )
+            const behind = Handles.page(page)
+            const adapter = behind.runtime.model.adapter
+            const original = adapter.dispatchInput
+            let removed = false
+            const hook = vi.spyOn(adapter, "dispatchInput").mockImplementation((...args) => {
+              if (!removed && args[0] === behind.entry.id && args[1].some((event) => event._tag === "Mouse")) {
+                removed = true
+                // Remove the preceding iframe after translate has read coordinates and before input is sent.
+                return page.evaluateInMainWorld(() => document.querySelector("iframe")!.remove()).pipe(
+                  Effect.orDie,
+                  Effect.flatMap(() => original(...args))
+                )
+              }
+              return original(...args)
+            })
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            yield* page.frame(page.locator("#pay")).getByRole("button", { name: "Pay" }).click()
+            hook.mockRestore()
+            assert.isTrue(removed)
+            assert.deepEqual({
+              pay: yield* page.frame(page.locator("iframe").nth(0)).locator("#out").readText,
+              decoy: yield* page.frame(page.locator("iframe").nth(1)).locator("#out").readText
+            }, { pay: "clicked", decoy: "" })
+          })),
+        timeout
+      )
+
+      it.effect(
+        "keeps frame input safe when an ancestor element covers the iframe after the last check",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<style>body { margin: 0; } iframe { display: block; width: 300px; height: 100px; border: 0; } ` +
+                  `#cover { display: none; position: fixed; inset: 0; z-index: 10; }</style>` +
+                  `<iframe id="pay" src="${fixtureUrl(origin, button("Pay"))}"></iframe>` +
+                  `<div id="cover" onclick="document.getElementById('out').textContent='covered'"></div><p id="out"></p>`
+              ),
+              { waitUntil: "load" }
+            )
+            const behind = Handles.page(page)
+            const adapter = behind.runtime.model.adapter
+            const original = adapter.dispatchInput
+            let covered = false
+            const hook = vi.spyOn(adapter, "dispatchInput").mockImplementation((...args) => {
+              if (!covered && args[0] === behind.entry.id && args[1].some((event) => event._tag === "Mouse")) {
+                covered = true
+                return page.evaluateInMainWorld(() => {
+                  document.getElementById("cover")!.style.display = "block"
+                }).pipe(
+                  Effect.orDie,
+                  Effect.flatMap(() => original(...args)),
+                  Effect.ensuring(
+                    page.evaluateInMainWorld(() => {
+                      document.getElementById("cover")!.style.display = "none"
+                    }).pipe(Effect.ignore)
+                  )
+                )
+              }
+              return original(...args)
+            })
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            yield* page.frame(page.locator("#pay")).getByRole("button", { name: "Pay" }).click()
+            hook.mockRestore()
+            assert.isTrue(covered)
+            assert.deepEqual({
+              pay: yield* page.frame(page.locator("#pay")).locator("#out").readText,
+              main: yield* page.locator("#out").readText
+            }, { pay: "clicked", main: "" })
+          })),
+        timeout
+      )
+
+      it.effect(
+        "keeps main-document input safe when a child iframe shifts over it after the last check",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<style>body { margin: 0; } button { display: block; width: 300px; height: 100px; } ` +
+                  `iframe { display: block; width: 300px; height: 100px; border: 0; }</style>` +
+                  `${button("Main")}${
+                    frame(
+                      origin,
+                      `<style>body { margin: 0; } button { display: block; width: 300px; height: 100px; }</style>${
+                        button("Decoy")
+                      }`
+                    )
+                  }`
+              ),
+              { waitUntil: "load" }
+            )
+            const behind = Handles.page(page)
+            const adapter = behind.runtime.model.adapter
+            const original = adapter.dispatchInput
+            let shifted = false
+            const hook = vi.spyOn(adapter, "dispatchInput").mockImplementation((...args) => {
+              if (!shifted && args[0] === behind.entry.id && args[1].some((event) => event._tag === "Mouse")) {
+                shifted = true
+                return page.evaluateInMainWorld(() => {
+                  const iframe = document.querySelector("iframe")!
+                  iframe.style.position = "fixed"
+                  iframe.style.top = "0"
+                  iframe.style.left = "0"
+                  iframe.style.zIndex = "10"
+                }).pipe(
+                  Effect.orDie,
+                  Effect.flatMap(() => original(...args)),
+                  Effect.ensuring(
+                    page.evaluateInMainWorld(() => {
+                      const iframe = document.querySelector("iframe")!
+                      iframe.style.position = ""
+                      iframe.style.top = ""
+                      iframe.style.left = ""
+                      iframe.style.zIndex = ""
+                    }).pipe(Effect.ignore)
+                  )
+                )
+              }
+              return original(...args)
+            })
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            yield* page.getByRole("button", { name: "Main" }).click()
+            hook.mockRestore()
+            assert.isTrue(shifted)
+            assert.deepEqual({
+              main: yield* page.locator("#out").readText,
+              decoy: yield* page.frame(page.locator("iframe")).locator("#out").readText
+            }, { main: "clicked", decoy: "" })
+          })),
+        timeout
+      )
+
+      it.effect(
+        "allows a cross-frame dragTo drop and leaves sibling frames clickable afterward",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const dstHtml =
+              `<div id="drop" style="width:120px;height:60px">Drop</div><p id="up"></p>${button("After")}` +
+              `<script>window.addEventListener("pointerup", () => { document.getElementById("up").textContent = "up" });` +
+              `window.addEventListener("mouseup", () => { document.getElementById("up").textContent = "up" })</script>`
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<style>body { margin: 0; } #handle { width: 120px; height: 60px; } ` +
+                  `iframe { display: block; width: 300px; height: 140px; border: 0; }</style>` +
+                  `<div id="handle" onpointerdown="document.getElementById('out').textContent='down'">Drag</div>` +
+                  `<p id="out"></p><p id="up"></p>` +
+                  `<script>window.addEventListener("pointerup", () => { document.getElementById("up").textContent = "up" });` +
+                  `window.addEventListener("mouseup", () => { document.getElementById("up").textContent = "up" })</script>` +
+                  `<iframe id="dst" src="${fixtureUrl(origin, dstHtml)}"></iframe>` +
+                  `<iframe id="sib" src="${fixtureUrl(origin, button("Sibling"))}"></iframe>`
+              ),
+              { waitUntil: "load" }
+            )
+            const behind = Handles.page(page)
+            const adapter = behind.runtime.model.adapter
+            const original = adapter.dispatchInput
+            let dispatches = 0
+            const hook = vi.spyOn(adapter, "dispatchInput").mockImplementation((...args) => {
+              if (args[0] === behind.entry.id && args[1].some((event) => event._tag === "Mouse")) dispatches++
+              return original(...args)
+            })
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            const dst = page.frame(page.locator("#dst"))
+            const sib = page.frame(page.locator("#sib"))
+            yield* page.locator("#handle").dragTo(dst.locator("#drop"))
+            hook.mockRestore()
+            assert.strictEqual(dispatches, 1)
+            assert.strictEqual(yield* page.locator("#out").readText, "down")
+            const mainUp = yield* page.locator("#up").readText
+            const dstUp = yield* dst.locator("#up").readText
+            assert.isTrue(
+              mainUp === "up" || dstUp === "up",
+              `expected cross-frame dragTo release to complete unblocked (main=${mainUp}, dst=${dstUp})`
+            )
+            // Stray guards in the destination and sibling iframes must be disarmed before page.input is released.
+            yield* dst.getByRole("button", { name: "After" }).click()
+            yield* sib.getByRole("button", { name: "Sibling" }).click()
+            assert.deepEqual({
+              dst: yield* dst.locator("#out").readText,
+              sib: yield* sib.locator("#out").readText
+            }, { dst: "clicked", sib: "clicked" })
           })),
         timeout
       )
@@ -248,6 +483,63 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
             yield* pay.click().pipe(Deadline.within("5 seconds"))
             hook.mockRestore()
             assert.strictEqual(yield* page.frame(page.locator("iframe")).locator("#out").readText, "clicked")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "presses on an unfocusable element in a frame unless an element outside the frame has focus",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<body onkeydown="events.textContent += event.key + ';'"><input id="other" value="keep">${
+                frame(origin, `<div id="panel">panel</div>`)
+              }<p id="events"></p></body>`
+            ))
+            const panel = page.frame(page.locator("iframe")).locator("#panel")
+            yield* panel.press("Escape")
+            assert.strictEqual(yield* page.locator("#events").readText, "Escape;")
+            yield* page.locator("#other").focus()
+            const error = yield* panel.press("x").pipe(Effect.flip)
+            assert(Locator.isLocatorError(error) && error.reason._tag === "WrongElement", String(error))
+            assert.strictEqual(yield* page.locator("#other").readValue, "keep")
+            assert.strictEqual(yield* page.locator("#events").readText, "Escape;")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fills an editable element in a cross-site frame without a preceding click",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const page = yield* newPage
+            yield* page.goto(fixtureUrl(origin, frame(crossSite, "<div contenteditable id=\"edit\">old</div>")))
+            const edit = page.frame(page.locator("iframe")).locator("#edit")
+            yield* edit.fill("new")
+            assert.strictEqual(yield* edit.readText, "new")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "focuses and types into a field in a cross-site frame without a preceding click",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(origin, frame(crossSite, "<input id=\"field\"><textarea id=\"area\"></textarea>"))
+            )
+            const inner = page.frame(page.locator("iframe"))
+            yield* inner.locator("#field").fill("new")
+            assert.strictEqual(yield* inner.locator("#field").readValue, "new")
+            yield* inner.locator("#area").focus()
+            yield* inner.locator("#area").press("x")
+            assert.strictEqual(yield* inner.locator("#area").readValue, "x")
           })),
         timeout
       )

@@ -29,9 +29,9 @@
  * A collection that fails is logged and changes neither the test's result nor its trace. Firefox started by the
  * `strider` daemon in the CLI tests runs in another process, with its own ledger and preferences, and isn't covered.
  *
- * Only the Firefox adapter files opt in (`optIn`): `adapter/Firefox.adapter.test.ts`, `adapter/FirefoxSpecific.test.ts`
- * and `adapter/FirefoxCrashReportsWritten.test.ts`, each undoing it when it ends. Every other file, the slice suites
- * included, launches Firefox without crash reporting and keeps no crash reports.
+ * Only the opted-in Firefox suites opt in (`optIn`): `adapter/Firefox.adapter.test.ts`, `adapter/FirefoxSpecific.test.ts`,
+ * `adapter/FirefoxCrashReportsWritten.test.ts` and `slice/Firefox.slice.test.ts`, each undoing it when it ends. Every
+ * other file launches Firefox without crash reporting and keeps no crash reports.
  */
 import * as Effect from "effect/Effect"
 import * as fs from "node:fs"

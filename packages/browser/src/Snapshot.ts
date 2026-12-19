@@ -10,10 +10,24 @@
  * opened with `showModal()` are open, everything outside the topmost one, the one last in the document. That
  * dialog is kept even inside an inert subtree.
  *
+ * An element with no role gives its children to its parent. By default, a snapshot keeps a `generic` node, with its
+ * ref, for one that has a name, such as a `title`, or holds text of its own, so separate blocks of text stay
+ * separate; an inline element holding only text stays part of its parent's text even when it has a name, and a
+ * wrapper with neither still gives its children to its parent. `snapshot({ sources: "aria" })` gives every such
+ * element's children to its parent.
+ *
+ * Text that sits together in a node, with `::before` and `::after` content, is one `text` node. Where an element
+ * gives its text to its parent, it is separated from its neighbours' as in an accessible name: an element with a box
+ * of its own that isn't `display: inline`, and `<br>`, adds a space on each side, and a `display: contents` element
+ * adds none of its own. Only rendered text is read: hidden elements add none, a closed `details` gives only its
+ * summary, and a textarea's text is its value, so its textbox has no children. A name a snapshot infers from an
+ * element's text, or from the element just before it, reads text the same way.
+ *
  * An element another names in `aria-owns` appears under its owner, after the owner's own children, and not where
  * it is in the document. When several elements name it, the first in the document owns it. An id names an element
  * in the owner's own document or shadow root. An element can't own itself or an element above it, by its parents,
- * its owners, or any mix of the two, and an owned element stays out when where it is hides it.
+ * its owners, or any mix of the two, and an owned element stays out when where it is hides it, as a closed `details`
+ * does.
  *
  * The tree is data, so it can be encoded for the CLI, an MCP result, or a trace. `ref(id)` returns a locator for a
  * node, bound to the page the snapshot came from and with that page's access.
@@ -399,8 +413,8 @@ export const isSnapshot = (u: unknown): u is Snapshot => Predicate.hasProperty(u
  *
  * **Details**
  *
- * Size is explicit: nothing is truncated automatically. Narrow a large page with `depth` or
- * `interactiveOnly`, or snapshot one element's subtree with `locator.snapshot()`.
+ * Size is explicit: nothing is truncated automatically. Narrow a large page with `depth`,
+ * `interactiveOnly`, or `frames`, or snapshot one element's subtree with `locator.snapshot()`.
  *
  * @stability unstable
  * @category models
@@ -416,6 +430,28 @@ export interface Options {
   /**
    * Levels below the root to include.
    *
+   * **Details**
+   *
+   * A node at the last level keeps its children only when they are a single run of text, so a list item or
+   * paragraph there still shows its text; any other children are left out.
+   *
+   * **Example** (A list one level deep)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * // <ul><li>Milk</li><li>Eggs <button>Remove</button></li></ul>
+   * const listItems = Effect.fn("listItems")(function*(page: Page.ReadonlyPage) {
+   *   const snapshot = yield* page.getByRole("list").snapshot({ depth: 1 })
+   *   // - list [ref=e1]:
+   *   //   - listitem [ref=e2]:
+   *   //     - text: "Milk"
+   *   //   - listitem [ref=e3]
+   *   return snapshot.text
+   * })
+   * ```
+   *
    * @default every level
    */
   readonly depth?: number | undefined
@@ -425,6 +461,41 @@ export interface Options {
    * @default false
    */
   readonly interactiveOnly?: boolean | undefined
+  /**
+   * Include each iframe's content under its iframe node.
+   *
+   * **Details**
+   *
+   * By default the tree of the document in each visible iframe is read and placed under the iframe. Its refs start
+   * with `f` and a number (`f1e3`), which the page gives the iframe's document the first time a snapshot includes
+   * it. The document keeps its number in later snapshots, even when other iframes are added or removed, and the
+   * page never gives that number to another document: when the iframe navigates, its new document gets a new one.
+   * If Strider has to rebuild a document's refs, which makes the old ones stale, that document gets a new number too.
+   * While a child frame has a pending cross-document navigation, its iframe node stays in the tree and its contents are
+   * omitted so it does not block the rest of the snapshot.
+   *
+   * With `false`, no frame is read: each iframe is a node with its own ref and no children, so a snapshot of the
+   * page doesn't change when an embedded page does.
+   *
+   * **Example** (The page without its iframes' content)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * // <h1>Checkout</h1><iframe title="Payment" src="https://pay.example/form"></iframe>
+   * const hostOnly = Effect.fn("hostOnly")(function*(page: Page.ReadonlyPage) {
+   *   const snapshot = yield* page.snapshot({ frames: false })
+   *   // - document:
+   *   //   - heading "Checkout" [level=1] [ref=e1]
+   *   //   - iframe "Payment" [ref=e2]
+   *   return snapshot.text
+   * })
+   * ```
+   *
+   * @default true
+   */
+  readonly frames?: boolean | undefined
 }
 
 /**

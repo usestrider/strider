@@ -12,7 +12,7 @@ import * as nodePath from "node:path"
 import * as Handles from "../../../src/internal/handles.ts"
 import * as Tags from "../../../src/internal/tags.ts"
 import { site } from "../adapter/harness.ts"
-import * as SharedContext from "./sharedContext.ts"
+import type * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
 
 const script = (origin: string, js: string) => `${origin}/script?js=${encodeURIComponent(js)}`

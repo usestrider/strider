@@ -117,6 +117,11 @@ const berlinPhone = Effect.fn("berlinPhone")(function*() {
 It follows page, context, and browser declaration precedence, and release restores the next setting.
 It does not measure the window or document layout, and is available with inspect access.
 
+A popup takes its context's viewport, unless on headless Linux or macOS Chromium its opener asked `window.open` for
+both a width and a height and the popup's window confirms that size: then the popup keeps it, with the viewport's
+scale and `mobile`. A viewport declared on the popup itself sizes it. On Firefox, headed Chromium, and unmeasured
+platforms, a popup always takes its context's viewport.
+
 | Option           | Sets                                                                               |
 | ---------------- | ---------------------------------------------------------------------------------- |
 | `emulation`      | viewport, user agent, locale, time zone, position, media features, network, CPU     |
@@ -125,7 +130,7 @@ It does not measure the window or document layout, and is available with inspect
 | [`storageState`](#logging-in-once) | cookies and storage to start from                                |
 | `dialogs`        | what happens to a dialog no [handler](/docs/events/kinds#dialogs-and-file-choosers) decides: `"dismiss"` (the default), `"accept"`, `"leaveOpen"` |
 | [`downloads`](/docs/events/kinds#downloads) | a temporary directory (the default), `"deny"`, or `{ directory }`; on WebKit, which has no downloads, any value fails |
-| [`focus`](/docs/tools/testing#concurrent-pages) | `"emulated"` makes every page behave as if focused: on Chromium, and on a WebKit Strider launches on a display with [no window manager](/docs/browsers/performance#focus); Firefox and a WebKit Strider attaches to refuse it; otherwise only one has focus, and `toBeFocused` fails on the rest |
+| [`focus`](/docs/tools/testing#concurrent-pages) | `"emulated"` (the default on Chromium) makes every page behave as if focused: on Chromium, and on a WebKit Strider launches on a display with [no window manager](/docs/browsers/performance#focus); Firefox and a WebKit Strider attaches to refuse it; otherwise a page opened later can take focus from the rest, where `toBeFocused` fails; on a WebKit Strider launches with no window manager, every page you create keeps it |
 | [`baseURL`](#a-base-url) | the URL that relative `goto` URLs and URL patterns resolve against |
 | `bypassCSP`      | `true` lets pages run the inline scripts, `eval`, and added scripts their Content Security Policy forbids, in every frame; Chromium only |
 | [`keyboardLayout`](/docs/pages/actions#keys) | the layout typing uses: `us` (the default), `uk`, `de`, `fr`, `es`, `it`           |
@@ -155,9 +160,13 @@ const localHttps = Effect.fn("localHttps")(function*() {
 ```
 
 Certificate checks remain enabled by default and in sibling contexts. Chromium, Firefox, and launched stock WebKit
-support this option; on Chromium every page of the context ignores certificate errors, and a reclaimable context
-refuses `true` with `Unsupported`. Attached stock WebKit cannot create contexts. `Browser.newPage` accepts the same
-option. It is fixed at creation: `UserContext.reclaim` refuses either explicit value and preserves the existing
+support this option; on Chromium the override applies per page (and dedicated workers inherit their owning page's
+override), while a reclaimable context refuses `true` with `Unsupported`. Because CDP exposes no `Security` domain on
+worker sessions and has no per-context certificate override (browser-wide `Security.setIgnoreCertificateErrors` would
+leak across sibling contexts), registering a service worker on an untrusted HTTPS origin fails on the script fetch,
+service-worker fetches to untrusted HTTPS origins fail, and shared-worker fetches to untrusted HTTPS origins not
+already loaded by the creating page fail. Attached stock WebKit cannot create contexts. `Browser.newPage` accepts the
+same option. It is fixed at creation: `UserContext.reclaim` refuses either explicit value and preserves the existing
 setting when omitted.
 
 A site that asks for a TLS client certificate gets one from `clientCertificates`: each entry names an HTTPS origin
@@ -190,13 +199,16 @@ it; stock WebKit, a Firefox Strider connected to, a reclaimable context, and a c
 `Unsupported`.
 
 Pages in such a context connect to sites over HTTP/1.1, since the proxy doesn't offer HTTP/2. On Chromium, the
-context's service workers don't accept the proxy's certificate, so their own HTTPS requests may fail; the same
-holds for a service worker's requests to an untrusted site under `acceptInsecureCerts`.
+certificate override for the proxy's self-signed certificate is sent to pages (and dedicated workers inherit their
+owning page's override), not to service workers or shared workers: registering a service worker on a proxied HTTPS
+origin fails on the script fetch, all service-worker HTTPS fetches fail, and a shared worker's fetches to HTTPS
+origins its creating page hasn't already loaded fail (fetches on an origin the creating page already loaded still
+succeed).
 
 ## Emulating a device
 
 `Device.descriptors` holds named phones, tablets, and laptops, each with its viewport size, device scale, mobile
-flag, user agent, and touch. A descriptor is an `emulation` value, so a page takes it as it is, or spread with
+flag, user agent, client hints, and touch. A descriptor is an `emulation` value, so a page takes it as it is, or spread with
 other settings:
 
 ```ts
@@ -216,7 +228,9 @@ The names are the ones Chrome DevTools' device toolbar shows, such as `"iPhone S
 `"Galaxy Z Fold 5"`, each with a `" landscape"` entry for the device turned on its side. The three laptops and
 `"Nest Hub Max"`, which DevTools lists in one orientation, have one entry under their plain name. Playwright's
 names, such as `"iPhone 6"`, aren't in the table, and a name that isn't fails to compile. Android user agents carry
-the Chrome version Strider is tested with, in the reduced form `Chrome/155.0.0.0`.
+the Chrome version Strider is tested with, in the reduced form `Chrome/155.0.0.0`. On Chromium, a device's
+`clientHints` make its requests' `Sec-CH-UA-*` headers and the page's `navigator.userAgentData` describe it, such as
+an Android phone for `"Pixel 7"`.
 
 Phones and tablets are mobile and have touch, which only Chromium emulates: Firefox and WebKit refuse them with
 `Unsupported`. WebKit sets a device scale only as a context is created, in whole numbers, so `"Laptop with HiDPI
@@ -350,8 +364,10 @@ context's options included: a popup there doesn't get its context's settings, so
 
 ## Logging in once
 
-Storage state is a context's cookies, and the `localStorage`, IndexedDB, and origin-private files of each origin it
-has open.
+Storage state is a context's cookies, and the `localStorage`, IndexedDB, and origin-private files of every origin it
+has seen: those of its pages and frames, open or since closed or navigated away from, and those of the storage state
+it started from. An origin no page has open is read from a page Strider opens and closes itself, and an origin with
+nothing stored is left out.
 `exportStorageState` reads it after signing in, and the `storageState` option starts a later context from it,
 already signed in:
 
@@ -424,8 +440,9 @@ const profileInbox = Effect.fn("profileInbox")(
 
 ## Configuring the default context at launch
 
-A launch's `defaultContext` takes the settings `Browser.newContext` takes and applies them to the default context,
-its first tab and every page opened in it later, for as long as the layer lasts. The context is then controlled
+A launch's `defaultContext` takes the settings `Browser.newContext` takes and applies them to the default context
+and every page in it, for as long as the layer lasts, including a first tab where the browser opens one (Chromium
+does only with `startupWindow: true`). The context is then controlled
 for that time, and closing the layer undoes the settings without removing the context:
 
 ```ts
@@ -446,8 +463,8 @@ const intranetHome = Effect.fn("intranetHome")(
   function*() {
     const browser = yield* Browser.Browser
     const context = yield* browser.defaultContext.control
-    const [firstTab] = yield* context.pages.waitFor((pages) => pages.length > 0)
-    yield* firstTab!.goto("https://intranet.example.com")
+    const page = yield* context.newPage
+    yield* page.goto("https://intranet.example.com")
   },
   Effect.scoped,
   Effect.provide(IntranetProfile)
@@ -506,12 +523,33 @@ const lastVisit = Effect.fn("lastVisit")(function*(page: Page.Page) {
 - A cookie's name may be empty (`name: ""`), and the browser sends it as its value alone. Firefox can't set one, so
   [`set`](/docs/api/browser/CookieJar#CookieJar) fails there with `Unsupported`, and so do `newContext` and
   `setStorageState` for a saved state that holds one, before they change anything.
+- A cookie with `sameSite: "none"` must be Secure, as a cookie for an `https:` URL is unless it says
+  `secure: false`. Browsers refuse one that isn't, so `set` fails with `InvalidInput` for it, and so do `newContext` and `setStorageState` for a saved state that holds one, before they
+  change anything.
+
+A cookie that cross-site requests send, such as an embedded widget's, sets both:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const withWidgetSession = Effect.fn("withWidgetSession")(function*(page: Page.Page) {
+  yield* page.context.cookies.set({
+    name: "widget-session",
+    value: "abc123",
+    scope: { url: "https://widget.example.com" },
+    sameSite: "none",
+    secure: true
+  })
+})
+```
 
 ## Replacing storage in a live context
 
 `context.setStorageState` replaces a live context's cookies and storage with a saved state, such as another user's
-login, and keeps its pages open. It works only on a context created with `storageStateTracking: true`, which
-records the origins and partitions the context visits so replacement can clear them after their pages close:
+login, and keeps its pages open. It works only on a context created with `storageStateTracking: true`. Every
+context records the origins and partitions it visits; the option lets replacement clear them, after their pages
+close too:
 
 ```ts
 import { Browser, StorageState } from "@usestrider/browser"
@@ -547,10 +585,12 @@ authenticator's scope before replacement. Tracking is chosen at creation and can
 context. Non-HTTP(S) storage and opaque ancestor partitions cannot be replayed. Those histories remain refused after their pages close: file storage persists, and complete opaque-partition
 unreachability across descendants and workers has not been established. Unreproducible incoming metadata also
 refuses before mutation, including a partition explicitly marked
-`crossSiteAncestor: false`. A top-level origin must belong to its declared site, and incoming same-site partitions
-requiring a cross-site ancestor refuse because the saved format carries no ancestor chain. Nested partition history is replayed with its ancestor origins. No storage history is
-collected for contexts that omit the option.
+`crossSiteAncestor: false`. A top-level origin must belong to its declared site. A partition on the page's own site
+below a frame on another site needs `crossSiteAncestor: true`, and only a browser that keys such a frame's storage
+apart from the site's own restores it: Chromium and Firefox do, and stock WebKit, which doesn't, refuses it with
+`Incompatible` (the capability `storageState.partitioned.crossSiteAncestor`). Nested partition history is replayed
+with its ancestor origins.
 
 This is **not full Playwright equivalence**: it requires opt-in, preserves cache and service-worker registrations,
-and refuses held virtual authenticators. It does not import saved OPFS files or credentials. Existing new-context
-storage import and storage export keep their existing behavior and format.
+and refuses held virtual authenticators. On WebKit, which has no origin-private files, a state that has some is
+refused before anything changes.

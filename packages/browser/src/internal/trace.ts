@@ -8,12 +8,15 @@
  *   attributes as params, its duration and its error. A span of the caller's that encloses one is a step too, so
  *   the trace nests as the program did; it spans the operations recorded inside it. A dialog or file chooser
  *   handler's decision is a top-level step of its own (`handlers.ts`), after the action that opened it.
- * - **Events.** Console messages, uncaught exceptions as `pageError`s, a screenshot after each action and page expectation, and
- *   screencast frames, native or polled, or on Firefox its video of each page.
- * - **DOM snapshots** (`capture.ts`): every frame of the action's page captured before and after each
- *   action, the target, resolved by the action's locator, marked in the one after. A snapshot's secret values
- *   are redacted at export under the strict preset.
- * - **Network.** The HAR's entries, in `trace.network`, with their bodies in `resources/`.
+ * - **Events.** Console messages, uncaught exceptions as `pageError`s, screenshots, and screencast frames, native
+ *   or polled, or on Firefox its video of each page. An action has a screenshot in each of Playwright's phases:
+ *   `before`, `action` as it writes its first input (`Recorders.atInput`), and `after`; a navigation, which writes
+ *   none, has `before` and `after`, and a page expectation `after`.
+ * - **DOM snapshots** (`capture.ts`): every frame of the action's page captured in the same phases, the target,
+ *   resolved by the action's locator, marked in the `action` and `after` ones; `Page.screenshot` is captured before
+ *   and after too. A snapshot's secret values are redacted at export under the strict preset.
+ * - **Network.** The HAR's entries, in `trace.network`, with their bodies in `resources/`, but for the scripts' a
+ *   page loads unless asked.
  *
  * Times come from the library's monotonic clock, never Effect's `Clock`; params are redacted under
  * the diagnostics preset in force at export.
@@ -37,6 +40,7 @@ import * as Diagnostics from "../Diagnostics.ts"
 import * as Expect from "../Expect.ts"
 import type * as FilePath from "../FilePath.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
+import type * as NetworkRequest from "../NetworkRequest.ts"
 import type * as Target from "../Target.ts"
 import * as TestRun from "../test/TestRun.ts"
 import type * as UncaughtException from "../UncaughtException.ts"
@@ -53,14 +57,23 @@ import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Recorders from "./recorders.ts"
 import * as Recordings from "./recordings.ts"
+import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
 import * as Spans from "./spans.ts"
+
+/**
+ * The requests whose response bodies a trace leaves out unless asked: the scripts a page loads, which the viewer
+ * never runs. JavaScript fetched with `fetch` or `XMLHttpRequest` is data the page reads, so it keeps its body.
+ */
+export const scriptResources: ReadonlyArray<NetworkRequest.ResourceType> = ["script"]
 
 /** What a recording asks for. */
 export interface Settings {
   readonly screenshots: "perAction" | "off"
   readonly screencast: "native" | { readonly polled: Duration.Input } | "off"
   readonly network: boolean
+  /** Whether the network keeps the bodies of the scripts a page loads, which the viewer never runs. */
+  readonly scriptBodies: boolean
   readonly domSnapshots: boolean
 }
 
@@ -85,17 +98,21 @@ interface Step {
   readonly group: boolean
 }
 
+/** A step's phase: before it, as an action writes its input, or after it. */
+type Phase = "before" | "action" | "after"
+
 interface Shot {
   readonly callId: string
+  readonly phase: Phase
   readonly page: Target.NavigableId
   readonly at: MonotonicInstant.MonotonicInstant
   readonly png: Uint8Array
 }
 
-/** One action's capture of its page, before or after it. */
+/** One step's capture of its page, in one of its phases. */
 interface Snapshot {
   readonly callId: string
-  readonly phase: "before" | "after"
+  readonly phase: Phase
   readonly page: Target.NavigableId
   readonly at: MonotonicInstant.MonotonicInstant
   readonly captures: ReadonlyArray<Capture.FrameCapture>
@@ -127,9 +144,7 @@ const videoFailureEvent = (failure: VideoFailure, preset: Diagnostics.Preset): R
   } catch {
     detail = "[Unprintable video failure]"
   }
-  if (preset === "strict") {
-    detail = detail.replace(/\b(?:https?|wss?):\/\/[^\s"'<>]+/g, (url) => Spans.redactUrl(url, preset))
-  }
+  detail = Redaction.text(detail, preset)
   return {
     type: "console",
     time: Recordings.millis(failure.at),
@@ -165,7 +180,7 @@ interface Frame {
 
 /** A PNG's size, from its header. */
 
-/** The operations whose DOM snapshots surround changes to the page. */
+/** The operations whose DOM snapshots and screenshots surround changes to the page. */
 const actions = new Set([
   "Locator.click",
   "Locator.dblclick",
@@ -190,6 +205,9 @@ const actions = new Set([
   "Page.back",
   "Page.forward"
 ])
+
+/** The operations that write no input but take DOM snapshots around them, as Playwright's do. */
+const snapshotted = new Set(["Page.screenshot"])
 
 /** Observations may contain cycles, bigints or user-defined inspection that throws. */
 const observedText = (value: unknown): string => {
@@ -465,7 +483,10 @@ export const start = Effect.fnUntraced(function*(
     return Option.some(callId)
   }
 
-  /** Every frame of the page, captured for the step; a page with a prompt open can't be read, so it isn't. */
+  /**
+   * Every frame of the page, captured for the step; a page with a prompt open can't be read, so it isn't, and a
+   * frame whose document is being replaced isn't waited for, so the action the step records goes on at once.
+   */
   const snapshot = (
     callId: string,
     phase: Snapshot["phase"],
@@ -477,9 +498,11 @@ export const start = Effect.fnUntraced(function*(
         if (captures.length > 0) snapshots.push({ callId, phase, page: page.id, at: Adapter.now(), captures })
       }))
 
-  /** The action's target, by its locator, now: `None` where it matches no one element. */
+  /**
+   * The action's target, by its locator, now: `None` where it matches no one element, or isn't found within a second
+   * on the browser's clock, which bounds the whole lookup, its commands' replies included.
+   */
   const targetOf = (page: Model.PageEntry, subject: Recorders.Subject) =>
-    // A second on the browser's clock
     Effect.flatMap(
       BrowserClock.after(1000),
       (at) => Runtime.element(runtime, page, subject.steps, Operation.idNow(), at)
@@ -487,12 +510,14 @@ export const start = Effect.fnUntraced(function*(
       Effect.map((found): Option.Option<Capture.CaptureTarget> =>
         found._tag === "Found" ? Option.some({ node: found.node, secret: subject.secret }) : Option.none()
       ),
-      Effect.orElseSucceed(() => Option.none<Capture.CaptureTarget>())
+      Effect.orElseSucceed(() => Option.none<Capture.CaptureTarget>()),
+      BrowserClock.timeoutOption(1000),
+      Effect.map(Option.flatten)
     )
 
   const recorder: Recorders.Recorder = {
     covers,
-    begin: Effect.fnUntraced(function*(started) {
+    begin: (started) => {
       const callId = `c${++calls}`
       let parentId: Option.Option<string>
       if (started.own && Option.isSome(started.span)) {
@@ -517,41 +542,60 @@ export const start = Effect.fnUntraced(function*(
       steps.push(step)
       const page = pageOf(started.attributes["browser.page.id"])
       const action = actions.has(started.name)
-      const screenshot = action || started.name.startsWith("Expect.")
-      // The target is resolved as the action starts, where it is now, and again after it, if it wasn't there yet
-      let target = Option.none<Capture.CaptureTarget>()
-      if (settings.domSnapshots && action && Option.isSome(page)) {
-        yield* snapshot(callId, "before", page.value, Option.none())
-        if (Option.isSome(started.subject)) {
-          target = yield* targetOf(page.value, started.subject.value)
-        }
-      }
-      return (exit) =>
-        Effect.gen(function*() {
-          step.end = Option.some(Adapter.now())
-          step.error = errorOf(exit, started.name)
-          if (Option.isNone(page)) {
-            return
-          }
-          if (settings.domSnapshots && action) {
-            if (Option.isNone(target) && Option.isSome(started.subject)) {
-              target = yield* targetOf(page.value, started.subject.value)
-            }
-            yield* snapshot(callId, "after", page.value, target)
-          }
-          if (settings.screenshots !== "perAction" || !screenshot) {
-            return
-          }
-          // Completion can follow the enclosing deadline; capture has a bounded budget of its own.
-          const shot = yield* runtime.model.adapter.screenshot(page.value.id, png).pipe(
-            Operation.apart("Trace.screenshot", Duration.millis(1000)),
-            Effect.option
+      const snapshots = settings.domSnapshots && (action || snapshotted.has(started.name))
+      const screenshots = settings.screenshots === "perAction"
+      // Completion can follow the enclosing deadline; capture has a bounded budget of its own.
+      const screenshot = (phase: Phase, page: Model.PageEntry) =>
+        runtime.model.adapter.screenshot(page.id, png).pipe(
+          Operation.apart("Trace.screenshot", Duration.millis(1000)),
+          Effect.option,
+          Effect.flatMap((shot) =>
+            Effect.sync(() => {
+              if (Option.isSome(shot)) shots.push({ callId, phase, page: page.id, at: Adapter.now(), png: shot.value })
+            })
           )
-          if (Option.isSome(shot)) {
-            shots.push({ callId, page: page.value.id, at: Adapter.now(), png: shot.value })
+        )
+      // The target is resolved as the action starts, where it is now, again as it writes its input, and after it,
+      // if it wasn't there yet
+      let target = Option.none<Capture.CaptureTarget>()
+      const before = Effect.gen(function*() {
+        if (Option.isNone(page)) return
+        if (snapshots) {
+          yield* snapshot(callId, "before", page.value, Option.none())
+          if (action && Option.isSome(started.subject)) {
+            target = yield* targetOf(page.value, started.subject.value)
           }
+        }
+        if (screenshots && action) yield* screenshot("before", page.value)
+      })
+      // An action that writes input has a phase as it does, its target marked; a navigation writes none
+      const subject = started.subject
+      const atInput = action && Option.isSome(page) && Option.isSome(subject) && (snapshots || screenshots)
+        ? Effect.gen(function*() {
+          if (snapshots) {
+            const found = yield* targetOf(page.value, subject.value)
+            if (Option.isSome(found)) target = found
+            yield* snapshot(callId, "action", page.value, found)
+          }
+          if (screenshots) yield* screenshot("action", page.value)
         })
-    })
+        : undefined
+      const end = Effect.fnUntraced(function*(exit: Exit.Exit<unknown, unknown>) {
+        step.end = Option.some(Adapter.now())
+        step.error = errorOf(exit, started.name)
+        if (Option.isNone(page)) {
+          return
+        }
+        if (snapshots) {
+          if (action && Option.isNone(target) && Option.isSome(started.subject)) {
+            target = yield* targetOf(page.value, started.subject.value)
+          }
+          yield* snapshot(callId, "after", page.value, target)
+        }
+        if (screenshots && (action || started.name.startsWith("Expect."))) yield* screenshot("after", page.value)
+      })
+      return { before, atInput, end }
+    }
   }
   yield* Recorders.register(recorder).pipe(Scope.provide(own))
 
@@ -643,12 +687,14 @@ export const start = Effect.fnUntraced(function*(
     }
   }
 
-  // Network entries, with their bodies, as a HAR records them
+  // Network entries, with their bodies, as a HAR records them, but for the scripts' unless asked
   const network = settings.network
     ? Option.some(
       (yield* HarImpl.start(runtime, target.entry, {
         content: "attach",
         requestBodies: false,
+        readTitles: false,
+        ...(settings.scriptBodies ? {} : { skipResponses: scriptResources }),
         matches: () => true,
         // The browser's frames where it reports them, else those of a page script a caller put in place
         webSocketFrames: (yield* Filters.supported(runtime, "webSocketFrames")) ? "browser" : "script",
@@ -690,9 +736,7 @@ export const start = Effect.fnUntraced(function*(
             ? []
             : [[
               key,
-              typeof value === "string" && (key === "url.full" || key === "browser.endpoint")
-                ? Spans.redactUrl(value, preset)
-                : value
+              Redaction.attribute(key, value, preset)
             ]]
         )
       )
@@ -743,14 +787,14 @@ export const start = Effect.fnUntraced(function*(
       }
     }
     for (const shot of shots) {
-      const file = `screenshots/${shot.callId}-after.png`
+      const file = `screenshots/${shot.callId}-${shot.phase}.png`
       files.push({ path: file, content: shot.png })
       events.push({
         time: shot.at,
         event: {
           type: "screenshot",
           callId: shot.callId,
-          phase: "after",
+          phase: shot.phase,
           pageId: shot.page,
           timestamp: Recordings.millis(shot.at),
           file
@@ -919,14 +963,16 @@ export const start = Effect.fnUntraced(function*(
     files.unshift({ path: "trace.trace", content: `${lines}\n` })
     if (Option.isSome(network)) {
       const recorder = network.value
-      yield* recorder.flush
+      const snapshot = yield* recorder.flush
       const { files: bodies, log } = HarImpl.logOf(
-        recorder.entries,
+        snapshot.entries,
+        snapshot.loads,
         recorder.clock,
         {
           detail: "full",
           include: new Set(),
-          bodies: { _tag: "File", prefix: "resources/" }
+          bodies: { _tag: "File", prefix: "resources/" },
+          pageRef: "page"
         },
         { name: info.product, version: info.version }
       )

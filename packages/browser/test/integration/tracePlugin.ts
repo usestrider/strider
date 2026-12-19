@@ -11,12 +11,13 @@ export const instrument = (source: string, id: string) => {
   const runtime = file.endsWith("/src/internal/runtime.ts")
   const operation = file.endsWith("/src/internal/operation.ts")
   const bidiInput = file.endsWith("/src/internal/bidiAdapter/input.ts")
+  const bidiEvaluation = file.endsWith("/src/internal/bidiAdapter/evaluation.ts")
   const navigated = file.endsWith("/src/internal/navigated.ts")
   const page = file.endsWith("/src/internal/page.ts")
   const fold = file.endsWith("/src/internal/fold.ts")
   if (
-    !transport && !inspector && !trace && !engine && !runtime && !operation && !bidiInput && !navigated && !page &&
-    !fold
+    !transport && !inspector && !trace && !engine && !runtime && !operation && !bidiInput && !bidiEvaluation &&
+    !navigated && !page && !fold
   ) return
   const replace = (from: string, to: string, count: number) => {
     if (source.split(from).length - 1 !== count) {
@@ -29,6 +30,12 @@ export const instrument = (source: string, id: string) => {
     runtime || bidiInput
       ? `import { watch as __pageCallWatch } from ${
         JSON.stringify(path.join(import.meta.dirname, "pageCallProbe.ts"))
+      };`
+      : ""
+  }${
+    bidiEvaluation
+      ? `import { watch as __firefoxScriptStallWatch } from ${
+        JSON.stringify(path.join(import.meta.dirname, "firefoxScriptStallProbe.ts"))
       };`
       : ""
   }${
@@ -50,37 +57,47 @@ export const instrument = (source: string, id: string) => {
     // The wait takes a recorder of how it ended, and `reached` gives it one with the operation it runs in
     replace("export const reached = (", "const __reachedProbed = (", 1)
     replace(
-      "deadline: Option.Option<MonotonicInstant.MonotonicInstant>\n): Effect.Effect<boolean> => {",
-      "deadline: Option.Option<MonotonicInstant.MonotonicInstant>, __end: (branch: string, detail?: object) => void\n): Effect.Effect<boolean> => {",
+      "deadline: Option.Option<MonotonicInstant.MonotonicInstant>\n): Effect.Effect<Reached> => {",
+      "deadline: Option.Option<MonotonicInstant.MonotonicInstant>, __end: (branch: string, detail?: object) => void\n): Effect.Effect<Reached> => {",
       1
     )
     replace(
-      "if (waitUntil === \"commit\" || result._tag !== \"Committed\") return Effect.succeed(true)",
-      "if (waitUntil === \"commit\" || result._tag !== \"Committed\") return (__end(\"no-wait\"), Effect.succeed(true))",
+      "if (waitUntil === \"commit\" || result._tag !== \"Committed\") return Effect.succeed(reachedNow)",
+      "if (waitUntil === \"commit\" || result._tag !== \"Committed\") return (__end(\"no-wait\"), Effect.succeed(reachedNow))",
       1
     )
     replace(
-      "if (Option.isNone(found)) return Effect.succeed(true)",
-      "if (Option.isNone(found)) return (__end(\"document-missing\"), Effect.succeed(true))",
+      "if (Option.isNone(found)) return Effect.succeed<Reached>(",
+      "if (Option.isNone(found)) return (__end(\"document-missing\"), Effect.succeed<Reached>(",
       1
     )
     replace(
-      "Effect.map(Deferred.await(document.ended), () => Option.none<Model.DocumentState>())),\n    Effect.as(true)",
-      "Effect.map(Deferred.await(document.ended), (reason) => (__end(\"document-ended\", { reason }), Option.none<Model.DocumentState>()))),\n    Effect.tap((state) => Effect.sync(() => Option.isSome(state) ? __end(\"readiness-reached\", { readiness: state.value.readiness }) : __end(\"changes-ended\"))), Effect.as(true)",
+      "{ _tag: \"Ended\", reason: Option.none() })\n",
+      "{ _tag: \"Ended\", reason: Option.none() }))\n",
       1
     )
     replace(
-      "Effect.map(Option.getOrElse(() => false))",
-      "Effect.map(Option.getOrElse(() => (__end(\"deadline\"), false)))",
+      "Stream.runHead,\n    Effect.as(reachedNow),",
+      "Stream.runHead,\n    Effect.tap((state) => Effect.sync(() => Option.isSome(state) ? __end(\"readiness-reached\", { readiness: state.value.readiness }) : __end(\"changes-ended\"))), Effect.as(reachedNow),",
+      1
+    )
+    replace(
+      "(reason): Reached => ({ _tag: \"Ended\", reason: Option.some(reason) })",
+      "(reason): Reached => (__end(\"document-ended\", { reason }), { _tag: \"Ended\", reason: Option.some(reason) })",
+      1
+    )
+    replace(
+      "Option.getOrElse((): Reached => ({ _tag: \"Deadline\" }))",
+      "Option.getOrElse((): Reached => (__end(\"deadline\"), { _tag: \"Deadline\" }))",
       1
     )
     source +=
-      "export const reached = (model: Model.Model, result: PageNavigation.PageNavigation, waitUntil: PageNavigation.LoadState, deadline: Option.Option<MonotonicInstant.MonotonicInstant>): Effect.Effect<boolean> => Effect.flatMap(__currentOperation, (operation) => { const end = __navigationProbe.waitEnd(operation, result, waitUntil, deadline); return __reachedProbed(model, result, waitUntil, deadline, end).pipe(Effect.onInterrupt(() => Effect.sync(() => end(\"interrupted\")))) })"
+      "export const reached = (model: Model.Model, result: PageNavigation.PageNavigation, waitUntil: PageNavigation.LoadState, deadline: Option.Option<MonotonicInstant.MonotonicInstant>): Effect.Effect<Reached> => Effect.flatMap(__currentOperation, (operation) => { const end = __navigationProbe.waitEnd(operation, result, waitUntil, deadline); return __reachedProbed(model, result, waitUntil, deadline, end).pipe(Effect.onInterrupt(() => Effect.sync(() => end(\"interrupted\")))) })"
   }
   if (page) {
     replace(
-      "if (!(yield* Navigated.reached(model, result, waitUntil, Option.some(budget.at)))) {",
-      "__navigationProbe.settled(id, result, waitUntil); if (!(yield* Navigated.reached(model, result, waitUntil, Option.some(budget.at)))) {",
+      "const reached = yield* Navigated.reached(model, result, waitUntil, Option.some(budget.at))",
+      "__navigationProbe.settled(id, result, waitUntil); const reached = yield* Navigated.reached(model, result, waitUntil, Option.some(budget.at))",
       1
     )
   }
@@ -112,7 +129,7 @@ export const instrument = (source: string, id: string) => {
       "onFrame(() => { observation.callback = now(); if (observation.winner === null) { observation.winner = \"callback\"; observation.endVisibility = document.visibilityState ?? null };\n        clearTimer(timer)",
       1
     )
-    replace("await nextFrame(left)", "await nextFrame(left, (request as any).__rendering)", 1)
+    replace("await nextFrame(wait)", "await nextFrame(wait, (request as any).__rendering)", 1)
     replace(
       "return JSON.stringify(await act(request))",
       "return JSON.stringify({ ...await act(request), __rendering: (request as any).__rendering })",
@@ -156,14 +173,14 @@ export const instrument = (source: string, id: string) => {
   if (runtime) {
     source = "let __roundSequence = 0;" + source
     replace(
-      "call(runtime, realm, functionDeclaration, [string(encoded)], releaseResult)",
+      "call(runtime, realm, functionDeclaration, [string(encoded)], releaseResult, userActivation)",
       [
         "(() => { const __trace = __failureConnection(\"engine-round\"); const parsed = JSON.parse(encoded);",
         "const metadata = { round: ++__roundSequence, operationId: id, document, realm, call: functionDeclaration === Engine.element ? \"element\" : functionDeclaration === Engine.run ? \"run\" : \"other\", op: parsed.op, cap: parsed.cap ?? null };",
         "__trace(\"engine-round-start\", { ...metadata, hostEpochMs: Date.now() });",
         "const __stop = __pageCallWatch(runtime.backend, metadata, __trace);",
         "const diagnostic = { ...metadata, events: [], omitted: 0 };",
-        "return call(runtime, realm, functionDeclaration, [string(JSON.stringify({ ...parsed, __rendering: diagnostic }))], releaseResult).pipe(Effect.onExit(() => Effect.sync(__stop)), Effect.tap((reply) => Effect.sync(() => {",
+        "return call(runtime, realm, functionDeclaration, [string(JSON.stringify({ ...parsed, __rendering: diagnostic }))], releaseResult, userActivation).pipe(Effect.onExit(() => Effect.sync(__stop)), Effect.tap((reply) => Effect.sync(() => {",
         "const hostEpochMs = Date.now(); let rendering = null; let response = null; let page = null; try { const value = JSON.parse((reply as any).value.value); rendering = value.__rendering ?? null; page = value.__page ?? null; response = { tag: value._tag, reason: value.reason ?? null, checked: value.checked ?? null } } catch {}",
         "__trace(\"engine-round-reply\", { ...metadata, hostEpochMs, page, rendering, response }); }))); })()"
       ].join(" "),
@@ -187,6 +204,66 @@ export const instrument = (source: string, id: string) => {
         "  __stop(); const __reply = reply as any; const __items = __reply.type === \"success\" && __reply.result.type === \"array\" ? __reply.result.value : undefined;" +
         " const context = __items?.[0]?.type === \"window\" ? __items[0].value.context : undefined;" +
         " __trace(\"content-window-reply\", { ...__call, hostEpochMs: Date.now(), page: { clock: \"page-epoch-ms\", start: __items?.[1]?.value ?? null, end: __items?.[2]?.value ?? null }, window: context ?? null })"
+      ].join("\n"),
+      1
+    )
+  }
+  if (bidiEvaluation) {
+    replace(
+      [
+        "  const result = yield* Kit.protocol(state.send(Script.evaluate({",
+        "    expression: \"0\",",
+        "    target: { context: document.navigable.bidi, sandbox: WorldNames.wire(state.worlds, world.name) },",
+        "    awaitPromise: false",
+        "  })))"
+      ].join("\n"),
+      [
+        "  const result = yield* Effect.suspend(() => { const __sandbox = WorldNames.wire(state.worlds, world.name); const __stop = __firefoxScriptStallWatch({ method: \"script.evaluate\", document: id, context: document.navigable.bidi, sandbox: __sandbox, awaitPromise: false, expression: \"0\" }, () => __failureConnection(\"firefox-script-stall\")); return Kit.protocol(state.send(Script.evaluate({",
+        "    expression: \"0\",",
+        "    target: { context: document.navigable.bidi, sandbox: __sandbox },",
+        "    awaitPromise: false",
+        "  }))).pipe(Effect.onExit(() => Effect.sync(__stop))) })"
+      ].join("\n"),
+      1
+    )
+    replace(
+      [
+        "      sendInRealm(",
+        "        state,",
+        "        realm,",
+        "        Script.callFunction({",
+        "          functionDeclaration,",
+        "          awaitPromise: call.awaitPromise,",
+        "          target: { realm: realm.bidi },",
+        "          arguments: [...args],",
+        "          ...(receiver === undefined ? {} : { this: receiver }),",
+        "          resultOwnership: owned ? \"root\" : \"none\",",
+        "          serializationOptions: { maxObjectDepth: depth, maxDomDepth: 0 },",
+        "          userActivation: call.userActivation",
+        "        })",
+        "      ).pipe(",
+        "        Effect.map((reply) => ({ _tag: \"Reply\" as const, reply })),",
+        "        Effect.catch((error) => Effect.succeed({ _tag: \"ProtocolError\" as const, error }))",
+        "      ),"
+      ].join("\n"),
+      [
+        "      Effect.suspend(() => { const __stop = __firefoxScriptStallWatch({ method: \"script.callFunction\", realm: realm.bidi, context: realm.navigable?.bidi, sandbox: realm.world._tag === \"Isolated\" ? realm.world.name : undefined, awaitPromise: call.awaitPromise, functionDeclaration }, () => __failureConnection(\"firefox-script-stall\")); return sendInRealm(",
+        "        state,",
+        "        realm,",
+        "        Script.callFunction({",
+        "          functionDeclaration,",
+        "          awaitPromise: call.awaitPromise,",
+        "          target: { realm: realm.bidi },",
+        "          arguments: [...args],",
+        "          ...(receiver === undefined ? {} : { this: receiver }),",
+        "          resultOwnership: owned ? \"root\" : \"none\",",
+        "          serializationOptions: { maxObjectDepth: depth, maxDomDepth: 0 },",
+        "          userActivation: call.userActivation",
+        "        })",
+        "      ).pipe(",
+        "        Effect.onExit(() => Effect.sync(__stop)), Effect.map((reply) => ({ _tag: \"Reply\" as const, reply })),",
+        "        Effect.catch((error) => Effect.succeed({ _tag: \"ProtocolError\" as const, error }))",
+        "      ) }),"
       ].join("\n"),
       1
     )

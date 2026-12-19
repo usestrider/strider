@@ -3,10 +3,10 @@ import * as fs from "node:fs"
 import * as path from "node:path"
 import { TestRunner } from "vitest"
 import type { RunnerTask, RunnerTestCase, RunnerTestFile, RunnerTestSuite } from "vitest"
+// oxlint-disable-next-line import/no-unassigned-import -- installs process-tracing hooks on load
 import "./traceProcesses.ts"
 import type { Entry, Origin } from "./failureTrace.ts"
-import { connection } from "./failureTrace.ts"
-import { install, TraceBuffer } from "./failureTrace.ts"
+import { connection, install, TraceBuffer } from "./failureTrace.ts"
 import * as FirefoxCrashReports from "./firefoxCrashReports.ts"
 import * as PageCallProbe from "./pageCallProbe.ts"
 import { summarize } from "./pointerRecipients.ts"
@@ -140,7 +140,9 @@ const save = (file: string, trace: TraceBuffer, scope: string, passing = false):
   if (passing && file !== sharedFile) {
     const needed = new Set(
       entries.filter((entry) =>
-        /^(engine-round-|content-window-|page-call-probe|host-|pointer-|viewport-)/.test(entry.kind)
+        /^(engine-round-|content-window-|page-call-probe|firefox-script-stall|host-|pointer-|viewport-)/.test(
+          entry.kind
+        )
       ).flatMap(ownershipKeys)
     )
     const local = new Set(entries.filter((entry) => entry.kind === "connection").map(connectionKey))
@@ -156,9 +158,8 @@ const save = (file: string, trace: TraceBuffer, scope: string, passing = false):
   const diagnostics = passing
     ? [
       ...entries.filter((entry) =>
-        /^(engine-round-|content-window-|page-call-probe|host-|pointer-|viewport-|overflow$|attribution$)/.test(
-          entry.kind
-        )
+        /^(engine-round-|content-window-|page-call-probe|firefox-script-stall|host-|pointer-|viewport-|overflow$|attribution$)/
+          .test(entry.kind)
       ),
       ...entries.filter((entry) => entry.kind === "firefox-page-create")
     ].sort((a, b) => a.sequence - b.sequence)

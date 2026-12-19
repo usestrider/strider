@@ -80,9 +80,7 @@ const wrap = Effect.fnUntraced(function*<A, E, R>(
   const preset = yield* Diagnostics.CurrentPreset
   const attributes: Record<string, unknown> = { "browser.operation": name }
   for (const [key, value] of Object.entries(options.attributes ?? {})) {
-    attributes[key] = typeof value === "string" && (key === "url.full" || key === "browser.endpoint")
-      ? redactUrl(value, preset)
-      : value
+    attributes[key] = Redaction.attribute(key, value, preset)
   }
   return yield* Effect.withSpan(
     Recorders.observe(name, raw, true, self).pipe(

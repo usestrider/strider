@@ -1,19 +1,23 @@
 /**
  * Storage state: a context's cookies, and the `localStorage`, IndexedDB, and private file system of every origin
- * of a document open in its pages and frames, exported; and the same written into a new context before its first
- * page.
+ * the context has seen, in its pages and frames, open or since gone, or in a state imported into it, exported; and
+ * the same written into a new context before its first page.
  *
- * - **Export** reads each origin's storage in one of its documents, from the isolated world. A cross-site frame's
- *   storage is its page's top-level site's partition, and says so.
+ * - **Export** reads each origin's storage from the isolated world, in a document of the context open at it, or,
+ *   with none, in a seed page whose single page-scoped route fulfills its documents from a per-origin URL map,
+ *   resolving partitioned leaf documents directly from `entry.state.frames` and closing the page before the export
+ *   returns. An origin that holds nothing is left out. A cross-site frame's storage is its page's top-level site's
+ *   partition, and says so.
  * - **IndexedDB records** cross in an encoding of ours (`readOrigin`), so what JSON can't write survives. Firefox
  *   gives the isolated world the page's objects, so types are told by their tag, not `instanceof`. A value
  *   that can't be encoded fails the export with `Unsupported`, naming its database and store.
  * - **Private files** cross as a flat list sorted by path, directories as entries of their own and files' bytes in
  *   base64. A file a worker holds a sync access handle to still reads; one the page can't read fails the export,
  *   naming its path. A backend without them (`storageState.opfs`) refuses a state that has some.
- * - **Import** sets the cookies, then writes each origin's storage from a page of the new context whose document a
- *   route of ours fulfills, from a frame of a page at the partition's top-level site where it is partitioned.
- *   The page and the routes are gone when the context is returned.
+ * - **Import & replacement** set cookies and read/clear/write origins on a single seed page backed by one
+ *   page-scoped `RegExp` route (reused across clear, stock WebKit cookie clearing, and write in `setStorageState`,
+ *   and skipped altogether when none of those phases needs a page), reaching partitioned origins down nested frames
+ *   resolved from `entry.state.frames`. The page and its route are gone when the operation returns.
  */
 import * as Effect from "effect/Effect"
 import * as Encoding from "effect/encoding/Base64"
@@ -24,8 +28,10 @@ import * as Predicate from "effect/Predicate"
 import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
+import * as Semaphore from "effect/Semaphore"
+import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
-import * as CookieJar from "../CookieJar.ts"
+import type * as CookieJar from "../CookieJar.ts"
 import * as Deadline from "../Deadline.ts"
 import type * as Diagnostics from "../Diagnostics.ts"
 import type * as Page from "../Page.ts"
@@ -36,10 +42,10 @@ import * as Target from "../Target.ts"
 import * as Url from "../Url.ts"
 import * as UserContext from "../UserContext.ts"
 import type * as Adapter from "./adapter.ts"
-import type * as Engine from "./engine.ts"
+import * as BrowserClock from "./browserClock.ts"
 import * as Evaluation from "./evaluation.ts"
 import * as Handles from "./handles.ts"
-import type * as Model from "./model.ts"
+import * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Runtime from "./runtime.ts"
 import * as Storage from "./storage.ts"
@@ -437,13 +443,20 @@ const evaluationFailure = (operation: string, record: Operation.Record) => (fail
 
 // ── Export ────────────────────────────────────────────────────────────────────────────────────────────────
 
-/** A document whose origin's storage is exported, and the partition it is in. */
+/**
+ * An origin whose storage is exported, the partition it is in, the origin of the page it is under, and the origins
+ * of the documents from that page's down to it, which reach the partition again.
+ */
 interface Source {
-  readonly document: Target.DocumentId
   readonly origin: string
   readonly partition: CookieJar.PartitionKey
-  /** The origin of the page it was found under. */
   readonly topLevelOrigin: string
+  readonly chain: ReadonlyArray<string>
+}
+
+/** A source with a document open on it, which its storage is read from. */
+interface OpenSource extends Source {
+  readonly document: Target.DocumentId
 }
 
 /**
@@ -456,50 +469,136 @@ export const related = (domain: string, host: string): boolean => {
   return bare === host || bare.endsWith(`.${host}`) || host.endsWith(`.${bare}`)
 }
 
-/** One document per origin and partition, of the documents open in the context's pages and frames. */
-const sourcesOf = Effect.fnUntraced(function*(
-  runtime: Runtime.Runtime,
-  context: UserContext.Id,
-  hosts: ReadonlyArray<string> | undefined
-) {
-  const sources = new Map<string, Source>()
+/** A document's origin as its context's history records it: a file's is `file://`. */
+const originOfUrl = (url: URL): string => url.protocol === "file:" ? "file://" : url.origin
+
+/**
+ * An HTTP(S) document's origin under the documents above it, from its page's down, as a source: partitioned where
+ * its site isn't the top's, or, where the backend keys storage by it (`ancestorKeyed`), where a document between
+ * them is on another site.
+ */
+const sourceAt = (
+  chain: ReadonlyArray<URL>,
+  hosts: ReadonlyArray<string> | undefined,
+  ancestorKeyed: boolean
+): Source | undefined => {
+  const top = chain[0]
+  const url = chain[chain.length - 1]
+  if (top === undefined || url === undefined) return undefined
+  if (hosts !== undefined && !hosts.some((host) => related(top.hostname, host))) return undefined
+  if (url.protocol !== "http:" && url.protocol !== "https:") return undefined
+  // A page that isn't on a site, such as about:blank, has no site to key a frame's partition by
+  const topSite = Schema.decodeUnknownOption(Url.Site)(siteOf(top))
+  if (Option.isNone(topSite)) return undefined
+  const crossSite = (each: URL) => siteOf(each) !== topSite.value
+  const partitioned = crossSite(url) || (ancestorKeyed && chain.slice(1, -1).some(crossSite))
+  return {
+    origin: url.origin,
+    partition: partitioned
+      ? { _tag: "Partitioned", topLevelSite: topSite.value, crossSiteAncestor: Option.some(true) }
+      : { _tag: "Unpartitioned" },
+    topLevelOrigin: top.origin,
+    chain: chain.map(originOfUrl)
+  }
+}
+
+const keyOf = (source: Source) =>
+  `${source.origin} ${source.partition._tag === "Partitioned" ? source.partition.topLevelSite : ""}`
+
+/** Whether a backend keys a same-site frame's storage by whether a document above it is on another site. */
+const ancestorKeyed = (runtime: Runtime.Runtime) =>
+  Effect.map(
+    SubscriptionRef.get(runtime.model.adapter.capabilities),
+    (capabilities) =>
+      capabilities.entries.some((each) =>
+        each.name === "storageState.partitioned.crossSiteAncestor" && each.status === "supported"
+      )
+  )
+
+/** Each document open in a context's pages and frames, with the URLs of the documents from its page's down to it. */
+const openDocuments = Effect.fnUntraced(function*(runtime: Runtime.Runtime, context: UserContext.Id) {
+  const open: Array<{ readonly document: Target.DocumentId; readonly chain: ReadonlyArray<URL> }> = []
   for (const page of yield* runtime.model.pages.get) {
     if (page.context !== context) continue
     const { frames, status: state } = yield* page.state.get
     if (state._tag !== "Open") continue
     const top = URL.parse(state.url)
     if (top === null) continue
-    if (hosts !== undefined && !hosts.some((host) => related(top.hostname, host))) continue
-    // A page that isn't on a site, such as about:blank, has no site to key a frame's partition by
-    const topSite = Schema.decodeUnknownOption(Url.Site)(siteOf(top))
-    if (Option.isNone(topSite)) continue
-    const documents = [
-      state.document.id,
-      ...frames.flatMap((frame) => Option.toArray(frame.document))
-    ]
-    for (const document of documents) {
-      const entry = runtime.model.document(document)
+    open.push({ document: state.document.id, chain: [top] })
+    const byId = new Map(frames.map((frame) => [frame.id, frame]))
+    for (const frame of frames) {
+      if (Option.isNone(frame.document)) continue
+      const entry = runtime.model.document(frame.document.value)
       if (Option.isNone(entry)) continue
       const url = URL.parse((yield* entry.value.state.get).url)
-      if (url === null || (url.protocol !== "http:" && url.protocol !== "https:")) continue
-      const partition: CookieJar.PartitionKey = siteOf(url) === topSite.value
-        ? { _tag: "Unpartitioned" }
-        : { _tag: "Partitioned", topLevelSite: topSite.value, crossSiteAncestor: Option.some(true) }
-      const key = `${url.origin} ${partition._tag === "Partitioned" ? partition.topLevelSite : ""}`
-      if (!sources.has(key)) sources.set(key, { document, origin: url.origin, partition, topLevelOrigin: top.origin })
+      if (url === null) continue
+      // The URLs of the frames above it, up to the page's
+      const chain = [url]
+      let parent = frame.parent
+      while (parent !== page.id) {
+        const above = byId.get(parent)
+        const at = above === undefined ? null : URL.parse(above.url)
+        if (above === undefined || at === null) break
+        chain.unshift(at)
+        parent = above.parent
+      }
+      if (parent === page.id) open.push({ document: frame.document.value, chain: [top, ...chain] })
     }
+  }
+  return open
+})
+
+/** One document per origin and partition, of the documents open in the context's pages and frames. */
+const sourcesOf = Effect.fnUntraced(function*(
+  runtime: Runtime.Runtime,
+  context: UserContext.Id,
+  hosts: ReadonlyArray<string> | undefined,
+  ancestorKeyed: boolean
+) {
+  const sources = new Map<string, OpenSource>()
+  for (const { chain, document } of yield* openDocuments(runtime, context)) {
+    const source = sourceAt(chain, hosts, ancestorKeyed)
+    if (source !== undefined && !sources.has(keyOf(source))) sources.set(keyOf(source), { ...source, document })
   }
   return [...sources.values()]
 })
 
-/** `context.exportStorageState`, narrowed to the state of `hosts` when given (`related`). */
-export const exportState = (runtime: Runtime.Runtime, context: UserContext.Id, hosts?: ReadonlyArray<string>) =>
+/**
+ * One source per origin and partition the context's documents committed at, as its history records them, or that a
+ * storage state imported into it held: the top of each chain of origins is the partition's top-level origin.
+ */
+const historyOf = (
+  entry: Model.ContextEntry,
+  hosts: ReadonlyArray<string> | undefined,
+  ancestorKeyed: boolean
+): Array<Source> => {
+  const sources = new Map<string, Source>()
+  for (const chain of histories.get(entry)?.origins.values() ?? []) {
+    const urls = chain.map((origin) => URL.parse(origin))
+    if (!urls.every(Predicate.isNotNull)) continue
+    const source = sourceAt(urls, hosts, ancestorKeyed)
+    if (source !== undefined && !sources.has(keyOf(source))) sources.set(keyOf(source), source)
+  }
+  return [...sources.values()]
+}
+
+/**
+ * `context.exportStorageState`, narrowed to the state of `hosts` when given (`related`). An origin a document of the
+ * context has open is read from that document; one only its history holds, from a page whose documents routes
+ * fulfill, unless `history` is false. An origin that holds nothing is left out.
+ */
+export const exportState = (
+  runtime: Runtime.Runtime,
+  context: UserContext.UserContext,
+  entry: Model.ContextEntry,
+  options?: { readonly hosts?: ReadonlyArray<string> | undefined; readonly history?: boolean | undefined }
+) =>
   Effect.gen(function*() {
     const operation = "UserContext.exportStorageState"
+    const hosts = options?.hosts
     const record = yield* Operation.record
     const { id } = record
-    const budget = yield* Operation.budget
-    const cookies = yield* runtime.model.adapter.cookies(context).pipe(
+    const cookies = yield* runtime.model.adapter.cookies(context.id).pipe(
       Effect.mapError((error) => {
         const mapped = Operation.fromAdapter(error, id, runtime.backend)
         return mapped._tag === "Timeout" ? mapped.error : contextError(
@@ -516,90 +615,45 @@ export const exportState = (runtime: Runtime.Runtime, context: UserContext.Id, h
       })
     )
     const origins: Array<typeof StorageState.OriginState.Type> = []
-    for (const source of yield* sourcesOf(runtime, context, hosts)) {
-      const text = yield* Effect.gen(function*() {
-        const realm = yield* Evaluation.documentRealm(
-          runtime,
-          source.document,
-          yield* Runtime.ownWorld(runtime, Evaluation.isolatedWorld),
-          id
-        )
-        const value = yield* Evaluation.call(runtime, {
-          realm,
-          functionDeclaration: readOrigin.toString(),
-          arguments: [],
-          result: "value",
-          userActivation: false,
-          page: Option.none(),
-          at: budget.at,
-          id
-        })
-        return yield* Evaluation.fromRemote(value)
-      }).pipe(
+    const keep = (source: Source, text: unknown) =>
+      Effect.map(originOf(runtime, source, text, id), (origin) => {
+        if (origin.localStorage.length > 0 || origin.indexedDb.length > 0 || origin.opfs !== undefined) {
+          origins.push(origin)
+        }
+      })
+    const keyed = yield* ancestorKeyed(runtime)
+    const open = yield* sourcesOf(runtime, context.id, hosts, keyed)
+    for (const source of open) {
+      const text = yield* readDocument(runtime, source.document, Option.none(), id).pipe(
         Effect.map(Option.some),
         // A document that ended since it was listed has nothing to read: its origin is read elsewhere or not at all
         Effect.catchIf((failure) => failure._tag === "Gone", () => Effect.succeedNone),
         Effect.mapError(evaluationFailure(operation, record))
       )
-      if (Option.isNone(text)) continue
-      const answer = yield* Schema.decodeUnknownEffect(ReadAnswer)(text.value).pipe(
-        Effect.mapError((error) =>
-          contextError(
-            new Reason.BackendFailure({
-              kind: "IncompatibleResponse",
-              method: operation,
-              hint: `${source.origin}: the page's storage didn't read as expected (${error.message})`
-            }),
-            id,
-            operation
-          )
-        )
-      )
-      if (answer._tag === "UnreadableFile") {
-        return yield* Effect.fail(contextError(
-          new Reason.BackendFailure({
-            kind: "Rejected",
-            method: operation,
-            hint: `${source.origin}: reading the private file ${JSON.stringify(answer.path)} failed (${answer.what})`
-          }),
-          id,
-          operation
-        ))
-      }
-      if (answer._tag === "Unencodable") {
-        return yield* Effect.fail(contextError(
-          new Reason.Unsupported({
-            capability: "storageState.indexedDbValue",
-            backend: runtime.backend,
-            hint: `${source.origin}, database ${JSON.stringify(answer.database)}, store ${
-              JSON.stringify(answer.store)
-            }: ${answer.what} can't be saved`
-          }),
-          id,
-          operation
-        ))
-      }
-      origins.push({
-        origin: Url.Origin.make(source.origin),
-        partition: source.partition,
-        // Where the partition's key is an origin, as stock WebKit's is, the restore needs it
-        ...(source.partition._tag === "Partitioned" ? { topLevelOrigin: Url.Origin.make(source.topLevelOrigin) } : {}),
-        localStorage: answer.read.local.map(([key, value]) => [key, Redacted.make(value)] as const),
-        indexedDb: answer.read.indexedDb.map((database) => ({
-          name: database.name,
-          version: database.version,
-          stores: database.stores.map((store) => ({
-            name: store.name,
-            keyPath: Option.fromNullishOr(store.keyPath),
-            autoIncrement: store.autoIncrement,
-            indexes: store.indexes,
-            records: store.records.map((record) => ({ key: record.key, value: Redacted.make(record.value) }))
-          }))
-        })),
-        ...(answer.read.files.length > 0
-          ? { opfs: yield* Effect.forEach(answer.read.files, opfsEntry(source, id)) }
-          : {})
-      })
+      if (Option.isSome(text)) yield* keep(source, text.value)
+    }
+    const listed = new Set(open.map(keyOf))
+    const past = options?.history === false
+      ? []
+      : historyOf(entry, hosts, keyed).filter((source) => !listed.has(keyOf(source)))
+    if (past.length > 0) {
+      yield* withSeedPage(context, operation, id, (seed) =>
+        Effect.forEach(past, (source, index) =>
+          Effect.gen(function*() {
+            const read = (failure: unknown) =>
+              seedFailure(failure, record, id, operation, "read", source.origin)
+            const document = yield* seedDocument(seed, source, {
+              path: `export/${index}`,
+              chain: source.chain,
+              fail: read
+            })
+            const text = yield* readDocument(runtime, document, Option.some(seed.entry), id).pipe(
+              Effect.mapError((failure) =>
+                read(failure._tag === "Reason" ? failure.reason : failure)
+              )
+            )
+            yield* keep(source, text)
+          }), { discard: true }))
     }
     const kept = cookies.map(Storage.fromAdapter).filter((cookie) =>
       hosts === undefined || hosts.some((host) =>
@@ -609,7 +663,104 @@ export const exportState = (runtime: Runtime.Runtime, context: UserContext.Id, h
       )
     )
     return new StorageState.StorageState({ cookies: kept, origins })
-  }).pipe(Operation.named("UserContext.exportStorageState", { attributes: { "browser.context.id": context } }))
+  }).pipe(Operation.named("UserContext.exportStorageState", { attributes: { "browser.context.id": context.id } }))
+
+/** Reads a document's origin's storage, in the library's isolated world, as the page answers it. */
+const readDocument = Effect.fnUntraced(function*(
+  runtime: Runtime.Runtime,
+  document: Target.DocumentId,
+  page: Option.Option<Model.PageEntry>,
+  id: Diagnostics.OperationId
+) {
+  const record = yield* Operation.record
+  const realm = yield* Evaluation.documentRealm(
+    runtime,
+    document,
+    yield* Runtime.ownWorld(runtime, Evaluation.isolatedWorld),
+    id
+  )
+  const value = yield* Evaluation.call(runtime, {
+    ...(Option.isSome(page) ? { dispatch: record } : {}),
+    realm,
+    functionDeclaration: readOrigin.toString(),
+    arguments: [],
+    result: "value",
+    userActivation: false,
+    page,
+    at: record.budget.at,
+    id
+  })
+  return yield* Evaluation.fromRemote(value)
+})
+
+/** What a page read of a source's storage, as a saved origin. */
+const originOf = Effect.fnUntraced(function*(
+  runtime: Runtime.Runtime,
+  source: Source,
+  text: unknown,
+  id: Diagnostics.OperationId
+) {
+  const operation = "UserContext.exportStorageState"
+  const answer = yield* Schema.decodeUnknownEffect(ReadAnswer)(text).pipe(
+    Effect.mapError((error) =>
+      contextError(
+        new Reason.BackendFailure({
+          kind: "IncompatibleResponse",
+          method: operation,
+          hint: `${source.origin}: the page's storage didn't read as expected (${error.message})`
+        }),
+        id,
+        operation
+      )
+    )
+  )
+  if (answer._tag === "UnreadableFile") {
+    return yield* Effect.fail(contextError(
+      new Reason.BackendFailure({
+        kind: "Rejected",
+        method: operation,
+        hint: `${source.origin}: reading the private file ${JSON.stringify(answer.path)} failed (${answer.what})`
+      }),
+      id,
+      operation
+    ))
+  }
+  if (answer._tag === "Unencodable") {
+    return yield* Effect.fail(contextError(
+      new Reason.Unsupported({
+        capability: "storageState.indexedDbValue",
+        backend: runtime.backend,
+        hint: `${source.origin}, database ${JSON.stringify(answer.database)}, store ${
+          JSON.stringify(answer.store)
+        }: ${answer.what} can't be saved`
+      }),
+      id,
+      operation
+    ))
+  }
+  const origin: typeof StorageState.OriginState.Type = {
+    origin: Url.Origin.make(source.origin),
+    partition: source.partition,
+    // Where the partition's key is an origin, as stock WebKit's is, the restore needs it
+    ...(source.partition._tag === "Partitioned" ? { topLevelOrigin: Url.Origin.make(source.topLevelOrigin) } : {}),
+    localStorage: answer.read.local.map(([key, value]) => [key, Redacted.make(value)] as const),
+    indexedDb: answer.read.indexedDb.map((database) => ({
+      name: database.name,
+      version: database.version,
+      stores: database.stores.map((store) => ({
+        name: store.name,
+        keyPath: Option.fromNullishOr(store.keyPath),
+        autoIncrement: store.autoIncrement,
+        indexes: store.indexes,
+        records: store.records.map((record) => ({ key: record.key, value: Redacted.make(record.value) }))
+      }))
+    })),
+    ...(answer.read.files.length > 0
+      ? { opfs: yield* Effect.forEach(answer.read.files, opfsEntry(source, id)) }
+      : {})
+  }
+  return origin
+})
 
 /** A private file system entry as the page read it, as a saved one: a file's base64 decoded. */
 const opfsEntry = (source: Source, id: Diagnostics.OperationId) =>
@@ -635,11 +786,15 @@ const opfsEntry = (source: Source, id: Diagnostics.OperationId) =>
 
 /** Where a context's storage state is written from: a document the route fulfills. */
 const seedPath = "/__strider_storage_state__"
+/** Matches every origin's seed URL on a seed page without resolving against the context's `baseURL`. */
+const seedRoutePattern = new RegExp(`^https?://[^/]+${seedPath}/`)
+const normalizeUrl = (url: string): string => URL.parse(url)?.href ?? url
 
 /**
- * The partitions a backend can't set: those of partitioned cookies where `cookies.partitioned` is unsupported, and
- * those with a cross-site ancestor where `cookies.partitioned.crossSiteAncestor` is. Checked before the context is
- * created, so nothing is applied partly.
+ * The partitions a backend can't set: those of partitioned cookies where `cookies.partitioned` is unsupported, those
+ * with a cross-site ancestor where `cookies.partitioned.crossSiteAncestor` is, and an origin's partition on its own
+ * site where `storageState.partitioned.crossSiteAncestor` is, since the backend keys that storage as the site's own.
+ * Checked before the context is created, so nothing is applied partly.
  */
 export const unsupportedPartitions = (runtime: Runtime.Runtime, state: StorageState.StorageState) =>
   Effect.map(SubscriptionRef.get(runtime.model.adapter.capabilities), (capabilities) => {
@@ -647,15 +802,23 @@ export const unsupportedPartitions = (runtime: Runtime.Runtime, state: StorageSt
       capabilities.entries.some((each) => each.name === name && each.status === "unsupported")
     const partitions = lacks("cookies.partitioned")
     const ancestors = lacks("cookies.partitioned.crossSiteAncestor")
+    const sameSite = lacks("storageState.partitioned.crossSiteAncestor")
     return [
-      ...new Set(
-        state.cookies.flatMap((cookie) =>
+      ...new Set([
+        ...state.cookies.flatMap((cookie) =>
           cookie.partitionKey._tag === "Partitioned" &&
             (partitions || (ancestors && Option.getOrElse(cookie.partitionKey.crossSiteAncestor, () => false)))
             ? [cookie.partitionKey.topLevelSite]
             : []
-        )
-      )
+        ),
+        ...state.origins.flatMap((origin) => {
+          const url = URL.parse(origin.origin)
+          return sameSite && origin.partition._tag === "Partitioned" && url !== null &&
+              siteOf(url) === origin.partition.topLevelSite
+            ? [origin.partition.topLevelSite]
+            : []
+        })
+      ])
     ]
   })
 
@@ -668,6 +831,11 @@ const trustworthy = (origin: string): boolean => {
   if (url === null) return false
   if (url.protocol === "https:" || url.protocol === "wss:") return true
   if (url.protocol !== "http:" && url.protocol !== "ws:") return false
+  return loopback(url)
+}
+
+/** Whether a URL's host is a loopback one. */
+const loopback = (url: URL): boolean => {
   // `localhost.` and `*.localhost.` are loopback too: a trailing dot names the same host
   const host = url.hostname.toLowerCase().replace(/\.$/, "")
   return host === "localhost" || host.endsWith(".localhost") || /^127\.\d+\.\d+\.\d+$/.test(host) ||
@@ -736,6 +904,32 @@ export const refuseNamelessCookies = (
     ))
   })
 
+/**
+ * Fails with `InvalidInput` where the state has a `SameSite=None` cookie that isn't `Secure`, which every browser
+ * refuses. Checked before anything is created or changed, so nothing is applied partly.
+ */
+export const refuseInsecureSameSiteNone = (
+  state: StorageState.StorageState,
+  id: Diagnostics.OperationId,
+  operation: string
+) => {
+  const insecure = state.cookies.filter((cookie) =>
+    !cookie.secure && Option.isSome(cookie.sameSite) && cookie.sameSite.value === "none"
+  )
+  if (insecure.length === 0) return Effect.void
+  return Effect.fail(contextError(
+    new Reason.InvalidInput({
+      input: "storageState",
+      expected: "Secure on each SameSite=None cookie",
+      hint: `Browsers refuse a SameSite=None cookie that isn't Secure: ${
+        [...new Set(insecure.map((cookie) => `${cookie.name} at ${cookie.domain}${cookie.path}`))].join(", ")
+      }`
+    }),
+    id,
+    operation
+  ))
+}
+
 /** The data `writeOrigin` takes, from a saved origin. */
 const toRead = (origin: typeof StorageState.OriginState.Type): Read => ({
   local: origin.localStorage.map(([key, value]) => [key, Redacted.value(value)] as const),
@@ -757,16 +951,190 @@ const toRead = (origin: typeof StorageState.OriginState.Type): Read => ({
   )
 })
 
+/** A page's, route's or target's failure in the context's own setup, as a context's: a target that went, as BackendFailure. */
+const setupFailure = (operation: string, id: Diagnostics.OperationId) =>
+(
+  error: Route.RouteError | Page.PageError | Target.TargetGone | Deadline.Timeout
+): UserContext.UserContextError | Deadline.Timeout =>
+  Deadline.isTimeout(error)
+    ? error
+    : contextError(asReason(Target.isTargetGone(error) ? error : error.reason, operation), id, operation)
+
+/** A seed page's failure to reach or evaluate an origin: the deadline is the operation's Timeout; anything else fails it. */
+const seedFailure = (
+  failure: unknown,
+  record: Operation.Record,
+  id: Diagnostics.OperationId,
+  operation: string,
+  verb: "read" | "write",
+  origin: string
+) =>
+  Deadline.isTimeout(failure)
+    ? failure
+    : Predicate.isTagged(failure, "Deadline")
+    ? record.timeout(Option.some(`The page didn't ${verb} ${origin}'s storage before the deadline`))
+    : contextError(
+      new Reason.BackendFailure({
+        kind: "Rejected",
+        method: operation,
+        hint: `${verb === "read" ? "Reading" : "Writing"} ${origin}'s storage failed: ${
+          String((failure as { message?: string }).message ?? failure)
+        }`
+      }),
+      id,
+      operation
+    )
+
+/** A hidden seed page and its single route's normalized-URL HTML response table. */
+interface SeedPage {
+  readonly page: Page.Page
+  readonly entry: Model.PageEntry
+  readonly responses: Map<string, string>
+}
+
+/**
+ * Runs `use` with a new page of the context, backed by one page-scoped `seedRoutePattern` route that fulfills URLs
+ * registered in `responses` and falls through otherwise, and closes the page before it returns.
+ */
+const withSeedPage = <A, E>(
+  context: UserContext.UserContext,
+  operation: string,
+  id: Diagnostics.OperationId,
+  use: (seed: SeedPage) => Effect.Effect<A, E, Scope.Scope>
+) =>
+  Effect.acquireUseRelease(Scope.make(), (scope) =>
+    Effect.gen(function*() {
+      const page = yield* context.newPage.pipe(Effect.mapError(setupFailure(operation, id)))
+      const { entry } = Handles.page(page)
+      seedPages.add(entry)
+      const responses = new Map<string, string>()
+      yield* page.route(seedRoutePattern, ({ request }) => {
+        const body = responses.get(normalizeUrl(request.url))
+        return body === undefined
+          ? Route.fallthrough
+          : Route.fulfill(HttpServerResponse.text(body, { contentType: "text/html" }))
+      }).pipe(Effect.mapError(setupFailure(operation, id)))
+      const result = yield* use({ page, entry, responses })
+      // Closed and confirmed before it returns: Firefox fails a tab created while one closes (QUIRKS.md)
+      yield* page.close().pipe(
+        Effect.mapError((error) =>
+          Deadline.isTimeout(error) ? error : contextError(asReason(error, operation), id, operation)
+        )
+      )
+      return result
+    }).pipe(Scope.provide(scope)), (scope) => Scope.close(scope, Exit.void).pipe(Operation.detached))
+
+type SeedLeaf =
+  | { readonly _tag: "Found"; readonly document: Target.DocumentId }
+  | { readonly _tag: "Closed" }
+
+/**
+ * Resolves the committed leaf document of a partitioned seed chain from `entry.state.frames`, walking by `parent`
+ * and normalized `url` and requiring `Option.isSome(frame.document)` and no pending navigation on the leaf or its
+ * ancestors.
+ */
+const seedLeafIn = (
+  entry: Model.PageEntry,
+  state: Model.PageState,
+  normalizedUrls: ReadonlyArray<string>
+): SeedLeaf | undefined => {
+  if (state.status._tag !== "Open") return { _tag: "Closed" }
+  if (normalizeUrl(state.status.url) !== normalizedUrls[0]) return undefined
+  let parents: Array<Target.NavigableId> = [entry.id]
+  for (let depth = 1; depth < normalizedUrls.length; depth++) {
+    const targetUrl = normalizedUrls[depth]!
+    const isLeaf = depth === normalizedUrls.length - 1
+    const next: Array<Target.NavigableId> = []
+    for (const frame of state.frames) {
+      if (!parents.includes(frame.parent) || normalizeUrl(frame.url) !== targetUrl) continue
+      if (isLeaf) {
+        if (Option.isSome(frame.document) && Model.pendingNavigation(state, entry.id, frame.id) === undefined) {
+          return { _tag: "Found", document: frame.document.value }
+        }
+      } else if (Option.isSome(frame.document)) {
+        next.push(frame.id)
+      }
+    }
+    if (next.length === 0) return undefined
+    parents = next
+  }
+  return undefined
+}
+
+/**
+ * Navigates a seed page to a document of `origin`, which the seed page's single route fulfills, and returns it: the
+ * origin itself, or for a partition the last of frames nested down a chain of ancestor origins (resolved directly
+ * from `entry.state.frames` without running the page query engine).
+ */
+const seedDocument = Effect.fnUntraced(function*<E>(
+  seed: SeedPage,
+  origin: {
+    readonly origin: string
+    readonly partition: CookieJar.PartitionKey
+    readonly topLevelOrigin?: string | undefined
+  },
+  options: {
+    readonly path: string
+    readonly chain?: ReadonlyArray<string> | undefined
+    readonly fail: (failure: unknown) => E
+  }
+) {
+  const { budget } = yield* Operation.record
+  const { entry, page, responses } = seed
+  const { fail, path } = options
+  const chain = options.chain ?? chainOf(origin)
+  responses.clear()
+  return yield* Effect.gen(function*() {
+    if (chain !== undefined && chain.length > 1) {
+      const urls = chain.map((ancestor, depth) => `${ancestor}${seedPath}/${path}/ancestor/${depth}`)
+      const normalizedUrls = urls.map(normalizeUrl)
+      for (let depth = 0; depth < urls.length; depth++) {
+        const child = urls[depth + 1]
+        responses.set(
+          normalizedUrls[depth]!,
+          child === undefined
+            ? "<!DOCTYPE html><title>storage state</title>"
+            : `<!DOCTYPE html><iframe src="${child}"></iframe>`
+        )
+      }
+      yield* page.goto(urls[0]!, { waitUntil: "load" }).pipe(Effect.mapError(fail))
+      const immediate = seedLeafIn(entry, entry.state.getUnsafe(), normalizedUrls)
+      const resolved = immediate !== undefined
+        ? Option.some(immediate)
+        : yield* entry.state.changes.pipe(
+          Stream.map((state) => seedLeafIn(entry, state, normalizedUrls)),
+          Stream.filter(Predicate.isNotUndefined),
+          Stream.runHead,
+          Effect.map(Option.getOrElse((): SeedLeaf => ({ _tag: "Closed" }))),
+          BrowserClock.until(budget.at)
+        )
+      if (Option.isNone(resolved)) return yield* Effect.fail(fail({ _tag: "Deadline" }))
+      if (resolved.value._tag === "Closed") return yield* Effect.fail(fail(new Error("the page closed")))
+      return resolved.value.document
+    }
+    const seedUrl = `${origin.origin}${seedPath}/${path}`
+    responses.set(normalizeUrl(seedUrl), "<!DOCTYPE html><title>storage state</title>")
+    yield* page.goto(seedUrl, { waitUntil: "load" }).pipe(Effect.mapError(fail))
+    const state = (yield* entry.state.get).status
+    if (state._tag !== "Open") return yield* Effect.fail(fail(new Error("the page closed")))
+    return state.document.id
+  }).pipe(Effect.ensuring(Effect.sync(() => responses.clear())))
+})
+
 /**
  * Writes a storage state into a new context, before its first page: the cookies, then each origin's storage from
- * a page of the context whose documents a route fulfills.
+ * a page of the context whose documents its single route fulfills.
  */
 export const applyState = (
   runtime: Runtime.Runtime,
   context: UserContext.UserContext,
   state: StorageState.StorageState,
   id: Diagnostics.OperationId,
-  replacement?: { readonly chains: ReadonlyArray<ReadonlyArray<string>>; readonly phase: "clear" | "write" } | undefined
+  replacement?: {
+    readonly chains: ReadonlyArray<ReadonlyArray<string>>
+    readonly phase: "clear" | "write"
+    readonly seed?: SeedPage | undefined
+  } | undefined
 ) =>
   Effect.gen(function*() {
     const operation = replacement === undefined ? "Browser.newContext" : "UserContext.setStorageState"
@@ -798,138 +1166,58 @@ export const applyState = (
       )
       : state.origins
     if (origins.length === 0) return
-    yield* Effect.acquireUseRelease(Scope.make(), (scope) =>
-      Effect.gen(function*() {
-        // The context's own setup: a target that went fails it, as BackendFailure
-        const reasonOf = (error: Route.RouteError | Page.PageError | Target.TargetGone) =>
-          Target.isTargetGone(error) ? error : error.reason
-        const routeFailure = (error: Route.RouteError | Target.TargetGone | Deadline.Timeout) =>
-          Deadline.isTimeout(error) ? error : contextError(asReason(reasonOf(error), operation), id, operation)
-        const page = yield* context.newPage.pipe(
-          Effect.mapError((error) =>
-            Deadline.isTimeout(error) ? error : contextError(asReason(reasonOf(error), operation), id, operation)
-          )
-        )
-        const { entry } = Handles.page(page)
-        const html = (body: string) => Route.fulfill(HttpServerResponse.text(body, { contentType: "text/html" }))
-        for (const [index, origin] of origins.entries()) {
-          const seed = `${origin.origin}${seedPath}/${index}`
-          yield* page.route(seed, () => html("<!DOCTYPE html><title>storage state</title>")).pipe(
-            Effect.mapError(routeFailure)
-          )
-          // The deadline is the operation's Timeout; anything else fails the write
-          const write = (failure: unknown) =>
-            Deadline.isTimeout(failure)
-              ? failure
-              : Predicate.isTagged(failure, "Deadline")
-              ? record.timeout(Option.some(`The page didn't write ${origin.origin}'s storage before the deadline`))
-              : contextError(
-                new Reason.BackendFailure({
-                  kind: "Rejected",
-                  method: operation,
-                  hint: `Writing ${origin.origin}'s storage failed: ${
-                    String((failure as { message?: string }).message ?? failure)
-                  }`
-                }),
-                id,
-                operation
-              )
-          const data = JSON.stringify(toRead(origin))
-          let document: Target.DocumentId
-          const chain = replacement?.chains[index]
-          if (chain !== undefined && chain.length > 1) {
-            const urls = chain.map((origin, depth) => `${origin}${seedPath}/${index}/ancestor/${depth}`)
-            for (let depth = 0; depth < urls.length; depth++) {
-              const child = urls[depth + 1]
-              yield* page.route(urls[depth]!, () =>
-                html(
-                  child === undefined
-                    ? "<!DOCTYPE html><title>storage state</title>"
-                    : `<!DOCTYPE html><iframe src="${child}"></iframe>`
-                )).pipe(Effect.mapError(routeFailure))
-            }
-            yield* page.goto(urls[0]!, { waitUntil: "load" }).pipe(Effect.mapError(write))
-            const steps: Array<Engine.Step> = []
-            for (let depth = 1; depth < urls.length; depth++) {
-              steps.push({ _tag: "Css", selector: "iframe" }, { _tag: "Frame" })
-            }
-            steps.push({ _tag: "Css", selector: "html" })
-            const found = yield* Runtime.element(runtime, entry, steps, id, budget.at).pipe(Effect.mapError(write))
-            if (found._tag !== "Found") return yield* Effect.fail(write(new Error("the frame has no document")))
-            document = found.routed.document
-          } else if (origin.partition._tag === "Unpartitioned") {
-            yield* page.goto(seed, { waitUntil: "load" }).pipe(Effect.mapError(write))
-            const state = (yield* entry.state.get).status
-            if (state._tag !== "Open") return yield* Effect.fail(write(new Error("the page closed")))
-            document = state.document.id
-          } else {
-            // A partition is written from a frame of a page at its top-level site
-            // At the top-level origin it was read under, or, saved without one, its site's default port
-            const top = `${origin.topLevelOrigin ?? origin.partition.topLevelSite}${seedPath}/${index}/top`
-            yield* page.route(
-              top,
-              () => html(`<!DOCTYPE html><title>storage state</title><iframe src="${seed}"></iframe>`)
-            ).pipe(
-              Effect.mapError(routeFailure)
-            )
-            yield* page.goto(top, { waitUntil: "load" }).pipe(Effect.mapError(write))
-            const found = yield* Runtime.element(
-              runtime,
-              entry,
-              [
-                { _tag: "Css", selector: "iframe" },
-                { _tag: "Frame" },
-                { _tag: "Css", selector: "html" }
-              ],
-              id,
-              budget.at
-            ).pipe(Effect.mapError(write))
-            if (found._tag !== "Found") return yield* Effect.fail(write(new Error("the frame has no document")))
-            document = found.routed.document
+    const run = Effect.fnUntraced(function*(seed: SeedPage) {
+      for (const [index, origin] of origins.entries()) {
+        const write = (failure: unknown) => seedFailure(failure, record, id, operation, "write", origin.origin)
+        const data = JSON.stringify(toRead(origin))
+        const document = yield* seedDocument(
+          seed,
+          origin,
+          {
+            path: replacement === undefined ? `${index}` : `${replacement.phase}/${index}`,
+            chain: replacement?.chains[index],
+            fail: write
           }
-          yield* Effect.gen(function*() {
-            const realm = yield* Evaluation.documentRealm(
-              runtime,
-              document,
-              yield* Runtime.ownWorld(runtime, Evaluation.isolatedWorld),
-              id
-            )
-            if (replacement?.phase === "clear") {
-              yield* Evaluation.call(runtime, {
-                dispatch: record,
-                realm,
-                functionDeclaration: clearOrigin.toString(),
-                arguments: [],
-                result: "value",
-                userActivation: false,
-                page: Option.some(entry),
-                at: budget.at,
-                id
-              })
-            }
-            if (replacement?.phase !== "clear") {
-              yield* Evaluation.call(runtime, {
-                dispatch: record,
-                realm,
-                functionDeclaration: writeOrigin.toString(),
-                arguments: [{ _tag: "Value", value: { type: "string", value: data } }],
-                result: "value",
-                userActivation: false,
-                page: Option.some(entry),
-                at: budget.at,
-                id
-              })
-            }
-          }).pipe(Effect.mapError((failure) => write(failure._tag === "Reason" ? failure.reason : failure)))
-          yield* Effect.annotateCurrentSpan(`browser.storage_state.origin.${index}`, origin.origin)
-        }
-        // Closed and confirmed before the context is returned: Firefox fails a tab created while one closes (QUIRKS.md)
-        yield* page.close().pipe(
-          Effect.mapError((error) =>
-            Deadline.isTimeout(error) ? error : contextError(asReason(error, operation), id, operation)
-          )
         )
-      }).pipe(Scope.provide(scope)), (scope) => Scope.close(scope, Exit.void).pipe(Operation.detached))
+        yield* Effect.gen(function*() {
+          const realm = yield* Evaluation.documentRealm(
+            runtime,
+            document,
+            yield* Runtime.ownWorld(runtime, Evaluation.isolatedWorld),
+            id
+          )
+          if (replacement?.phase === "clear") {
+            yield* Evaluation.call(runtime, {
+              dispatch: record,
+              realm,
+              functionDeclaration: clearOrigin.toString(),
+              arguments: [],
+              result: "value",
+              userActivation: false,
+              page: Option.some(seed.entry),
+              at: budget.at,
+              id
+            })
+          }
+          if (replacement?.phase !== "clear") {
+            yield* Evaluation.call(runtime, {
+              dispatch: record,
+              realm,
+              functionDeclaration: writeOrigin.toString(),
+              arguments: [{ _tag: "Value", value: { type: "string", value: data } }],
+              result: "value",
+              userActivation: false,
+              page: Option.some(seed.entry),
+              at: budget.at,
+              id
+            })
+          }
+        }).pipe(Effect.mapError((failure) => write(failure._tag === "Reason" ? failure.reason : failure)))
+        yield* Effect.annotateCurrentSpan(`browser.storage_state.origin.${index}`, origin.origin)
+      }
+    })
+    if (replacement?.seed !== undefined) yield* run(replacement.seed)
+    else yield* withSeedPage(context, operation, id, run)
   }).pipe(Operation.named("StorageState.apply", { attributes: { "browser.context.id": context.id } }))
 
 /** A page's or route's failure reason, as a context's. */
@@ -965,12 +1253,34 @@ export async function clearOrigin(): Promise<void> {
   }
 }
 
+/**
+ * Every origin a context's documents committed at, or a storage state imported into it held, each as the chain of
+ * origins from its top-level one, and every host its cookies were set for.
+ */
 interface History {
   readonly origins: Map<string, ReadonlyArray<string>>
   readonly cookieOrigins: Set<string>
   unsupportedHistory: boolean
+  /** Whether `setStorageState` may replace the context's storage: it was created with `storageStateTracking`. */
+  readonly replaceable: boolean
+  /** The scopes it is recorded for, each a creation or a control of the context: the last to close ends it. */
+  holders: number
+  /** The scope its observer runs in, which lasts as long as the history, not the scope that started it. */
+  readonly observing: Scope.Closeable
 }
 const histories = new WeakMap<Model.ContextEntry, History>()
+/**
+ * The pages storage state opens to read and write origins, whose documents routes fulfill: what they reach is
+ * already in the history or holds nothing, so neither their routed ancestors nor their requests are recorded.
+ */
+const seedPages = new WeakSet<Model.PageEntry>()
+/** Serializes the scopes acquiring a context's history, so concurrent controls find or create the same one. */
+const acquiring = new WeakMap<Model.ContextEntry, Semaphore.Semaphore>()
+const acquiringLock = (entry: Model.ContextEntry) => {
+  let lock = acquiring.get(entry)
+  if (lock === undefined) acquiring.set(entry, lock = Semaphore.makeUnsafe(1))
+  return lock
+}
 
 /** A native partition is reproduced by its ancestor origins, including their ports and cross-site ancestors. */
 const remember = (history: History, chain: ReadonlyArray<string>) => {
@@ -1011,27 +1321,91 @@ export const cookieRecorder = (entry: Model.ContextEntry): ((cookie: Adapter.Coo
   return history === undefined ? undefined : (cookie) => rememberCookie(history, cookie.domain)
 }
 
-const chainOf = (origin: typeof StorageState.OriginState.Type): ReadonlyArray<string> =>
-  origin.partition._tag === "Unpartitioned"
-    ? [origin.origin]
-    : [origin.topLevelOrigin ?? origin.partition.topLevelSite, origin.origin]
+/**
+ * The origins of the documents that reach a saved origin's partition, from the page's down: a partition on the
+ * top-level site itself is reached below a frame on another site, which a route fulfills. That frame is a loopback
+ * host under a loopback page and a reserved `.example` host under any other, so a public page never frames a local
+ * one.
+ */
+const chainOf = (origin: {
+  readonly origin: string
+  readonly partition: CookieJar.PartitionKey
+  readonly topLevelOrigin?: string | undefined
+}): ReadonlyArray<string> => {
+  if (origin.partition._tag === "Unpartitioned") return [origin.origin]
+  const top = origin.topLevelOrigin ?? origin.partition.topLevelSite
+  const url = URL.parse(origin.origin)
+  if (url === null || siteOf(url) !== origin.partition.topLevelSite) return [top, origin.origin]
+  const site = origin.partition.topLevelSite
+  const across = new URL(top)
+  const hosts = loopback(across) ? ["127.0.0.1", "localhost"] : ["storage-state.example", "storage-state-2.example"]
+  across.hostname = hosts.find((host) => siteOf(new URL(`${url.protocol}//${host}`)) !== site)!
+  return [top, across.origin, origin.origin]
+}
 
-/** Installs history only for a context that requested it, before import or the first user page. */
+/**
+ * Records a context's history for the scope, seeded with the state imported into it and the documents it has open:
+ * from its creation for a context the connection creates, before import and its first page, or from when control
+ * of it begins. A history already recorded is kept until the last scope it is recorded for closes.
+ */
 export const track = Effect.fnUntraced(
-  function*(runtime: Runtime.Runtime, entry: Model.ContextEntry, state?: StorageState.StorageState) {
-    const history: History = {
-      origins: new Map(),
-      cookieOrigins: new Set(),
-      unsupportedHistory: false
-    }
-    for (const origin of state?.origins ?? []) remember(history, chainOf(origin))
-    for (const cookie of state?.cookies ?? []) rememberCookie(history, cookie.domain)
-    histories.set(entry, history)
-    yield* Effect.addFinalizer(() => Effect.sync(() => histories.delete(entry)))
-    yield* runtime.model.observeStorageSources(entry, (origins, cookieOnly) => {
-      for (const origin of origins) rememberCookieUrl(history, origin)
-      if (!cookieOnly) remember(history, origins)
-    })
+  function*(
+    runtime: Runtime.Runtime,
+    entry: Model.ContextEntry,
+    options: { readonly state?: StorageState.StorageState | undefined; readonly replaceable: boolean }
+  ) {
+    const lock = acquiringLock(entry)
+    const scope = yield* Scope.Scope
+    yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function*() {
+        const known = histories.get(entry)
+        const history: History = known ?? {
+          origins: new Map(),
+          cookieOrigins: new Set(),
+          unsupportedHistory: false,
+          replaceable: options.replaceable,
+          holders: 0,
+          observing: Scope.makeUnsafe()
+        }
+        history.holders++
+        if (known === undefined) histories.set(entry, history)
+        // Whichever scope closes last, the first or one that joined it, ends the history and its observer
+        yield* Scope.addFinalizer(
+          scope,
+          Effect.suspend(() => {
+            if (--history.holders > 0) return Effect.void
+            if (histories.get(entry) === history) histories.delete(entry)
+            return Scope.close(history.observing, Exit.void)
+          })
+        )
+        for (const origin of options.state?.origins ?? []) remember(history, chainOf(origin))
+        for (const cookie of options.state?.cookies ?? []) rememberCookie(history, cookie.domain)
+        if (known !== undefined) return
+        yield* restore(
+          Effect.gen(function*() {
+            yield* runtime.model.observeStorageSources(entry, (origins, cookieOnly, page) => {
+              if (page !== undefined && seedPages.has(page)) return
+              for (const origin of origins) rememberCookieUrl(history, origin)
+              if (!cookieOnly) remember(history, origins)
+            }).pipe(Scope.provide(history.observing))
+            // Documents committed before it observed
+            for (const { chain } of yield* openDocuments(runtime, entry.id)) {
+              if (chain.some((url) => url.protocol === "about:")) continue
+              const origins = chain.map(originOfUrl)
+              for (const origin of origins) rememberCookieUrl(history, origin)
+              remember(history, origins)
+            }
+          })
+        ).pipe(
+          // A history whose observer didn't start isn't one a later control may join
+          Effect.onExit((exit) =>
+            Effect.sync(() => {
+              if (Exit.isFailure(exit) && histories.get(entry) === history) histories.delete(entry)
+            })
+          )
+        )
+      })
+    ).pipe(lock.withPermits(1))
   }
 )
 
@@ -1050,7 +1424,7 @@ export const replaceState = (
     if (Option.isSome((yield* entry.state.get).closed)) {
       return yield* Effect.fail(refuse("The context is closed"))
     }
-    if (history === undefined || options?.recovered === true) {
+    if (history === undefined || !history.replaceable || options?.recovered === true) {
       return yield* Effect.fail(
         refuse(
           options?.recovered === true
@@ -1085,13 +1459,14 @@ export const replaceState = (
           }
           yield* refuseUnsupportedOpfs(runtime, state, id, operation)
           yield* refuseNamelessCookies(runtime, state, id, operation)
+          yield* refuseInsecureSameSiteNone(state, id, operation)
           const partitions = yield* unsupportedPartitions(runtime, state)
           if (partitions.length > 0) {
             return yield* Effect.fail(
               contextError(
                 new StorageState.Incompatible({
                   partitions,
-                  hint: "The backend cannot restore these cookie partitions"
+                  hint: "The backend cannot restore these partitions"
                 }),
                 id,
                 operation
@@ -1117,14 +1492,15 @@ export const replaceState = (
               const within = (host: string) => host === site.hostname || host.endsWith(`.${site.hostname}`)
               if (
                 top.protocol !== site.protocol || !within(top.hostname) ||
-                (child.protocol === site.protocol && within(child.hostname))
+                (child.protocol === site.protocol && within(child.hostname) &&
+                  !Option.getOrElse(origin.partition.crossSiteAncestor, () => false))
               ) {
                 return yield* Effect.fail(contextError(
                   new Reason.Unsupported({
                     capability: "storageState.partition",
                     backend: runtime.backend,
                     hint:
-                      "The top-level origin must match its declared site, and a same-site partition needs an ancestor chain the saved format does not carry"
+                      "The top-level origin must match its declared site, and a same-site partition needs crossSiteAncestor: true"
                   }),
                   id,
                   operation
@@ -1161,61 +1537,39 @@ export const replaceState = (
             }
           )
           yield* Effect.gen(function*() {
-            yield* applyState(runtime, context, new StorageState.StorageState({ cookies: [], origins }), id, {
-              chains,
-              phase: "clear"
-            })
             const capabilities = yield* SubscriptionRef.get(runtime.model.adapter.capabilities)
             const partialCookies = capabilities.entries.some((entry) =>
               entry.name === "cookies" && entry.status === "partial"
             )
-            yield* Effect.acquireUseRelease(Scope.make(), (scope) =>
-              Effect.gen(function*() {
-                const page = partialCookies
-                  ? yield* context.newPage.pipe(Effect.mapError((error) =>
-                    Deadline.isTimeout(error)
-                      ? error
-                      : contextError(
-                        asReason(Target.isTargetGone(error) ? error : error.reason, operation),
-                        id,
-                        operation
-                      )
-                  ))
-                  : undefined
-                const clear = () =>
-                  runtime.model.adapter.clearCookies(entry.id, page === undefined ? undefined : { page: page.id })
-                    .pipe(Effect.mapError((error) => {
-                      const mapped = Operation.fromAdapter(error, id, runtime.backend)
-                      return mapped._tag === "Timeout" ? mapped.error : contextError(
-                        new Reason.BackendFailure({
-                          kind: "Rejected",
-                          method: operation,
-                          hint: `Storage replacement may be partial: clearing cookies failed (${error.message})`
-                        }),
-                        id,
-                        operation
-                      )
-                    }))
-                if (page === undefined) yield* clear()
-                else {
-                  // Stock WebKit deletes all paths for a hostname through Automation; visit every possible cookie host.
-                  for (const [index, origin] of [...history.cookieOrigins].entries()) {
-                    const url = `${origin}${seedPath}/cookies/${index}`
-                    yield* page.route(
-                      url,
-                      () => Route.fulfill(HttpServerResponse.text("<!DOCTYPE html>", { contentType: "text/html" }))
-                    ).pipe(
-                      Effect.mapError((error) =>
-                        Deadline.isTimeout(error)
-                          ? error
-                          : contextError(
-                            asReason(Target.isTargetGone(error) ? error : error.reason, operation),
-                            id,
-                            operation
-                          )
-                      )
-                    )
-                    yield* page.goto(url, { waitUntil: "load" }).pipe(Effect.mapError((error) =>
+            const clear = (target?: { readonly page: Target.NavigableId }) =>
+              runtime.model.adapter.clearCookies(entry.id, target).pipe(Effect.mapError((error) => {
+                const mapped = Operation.fromAdapter(error, id, runtime.backend)
+                return mapped._tag === "Timeout" ? mapped.error : contextError(
+                  new Reason.BackendFailure({
+                    kind: "Rejected",
+                    method: operation,
+                    hint: `Storage replacement may be partial: clearing cookies failed (${error.message})`
+                  }),
+                  id,
+                  operation
+                )
+              }))
+            const run = Effect.fnUntraced(function*(seed?: SeedPage) {
+              yield* applyState(runtime, context, new StorageState.StorageState({ cookies: [], origins }), id, {
+                chains,
+                phase: "clear",
+                seed
+              })
+              if (!partialCookies) yield* clear()
+              else if (seed !== undefined) {
+                // Stock WebKit deletes all paths for a hostname through Automation; visit every possible cookie host.
+                for (const [index, origin] of [...history.cookieOrigins].entries()) {
+                  const url = `${origin}${seedPath}/cookies/${index}`
+                  seed.responses.clear()
+                  seed.responses.set(normalizeUrl(url), "<!DOCTYPE html>")
+                  yield* seed.page.goto(url, { waitUntil: "load" }).pipe(
+                    Effect.ensuring(Effect.sync(() => seed.responses.clear())),
+                    Effect.mapError((error) =>
                       Deadline.isTimeout(error)
                         ? error
                         : contextError(
@@ -1223,12 +1577,21 @@ export const replaceState = (
                           id,
                           operation
                         )
-                    ))
-                    yield* clear()
-                  }
+                    )
+                  )
+                  yield* clear({ page: seed.page.id })
                 }
-              }).pipe(Scope.provide(scope)), (scope) => Scope.close(scope, Exit.void).pipe(Operation.detached))
-            yield* applyState(runtime, context, state, id, { chains: state.origins.map(chainOf), phase: "write" })
+              }
+              yield* applyState(runtime, context, state, id, {
+                chains: state.origins.map(chainOf),
+                phase: "write",
+                seed
+              })
+            })
+            const needsSeedPage = origins.length > 0 || (partialCookies && history.cookieOrigins.size > 0) ||
+              state.origins.length > 0
+            if (needsSeedPage) yield* withSeedPage(context, operation, id, run)
+            else yield* run()
           }).pipe(Effect.mapError((error) =>
             Deadline.isTimeout(error)
               ? error
