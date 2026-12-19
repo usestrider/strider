@@ -36,6 +36,15 @@ describe("CookieJar.listFor", () => {
 })
 
 describe("CookieJar.set", () => {
+  it.effect("omits credentials from a rejected scope URL in the error message", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cookies } = yield* Browser.newContext()
+      const url = Url.Url.make("ftp://reader:example-password@example.test/app")
+      const error = yield* Effect.flip(cookies.set({ name: "session", value: "1", scope: { url } }))
+      assert.isTrue(CookieJar.isCookieJarError(error))
+      assert.notInclude(error.message, "example-password")
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
   it.effect("makes a cookie scoped by an https URL Secure when it doesn't say", () =>
     Effect.scoped(Effect.gen(function*() {
       const { cookies } = yield* Browser.newContext()
