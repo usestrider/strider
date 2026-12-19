@@ -47,6 +47,10 @@ const strictUrlValue = (raw: string): string | undefined => {
   return hasAuthority(parsed) ? url(raw, "strict") : undefined
 }
 
+/** A URL to store in a failure reason, or `undefined` if the preset withholds it. */
+export const urlValue = (raw: string, preset: Diagnostics.Preset): string | undefined =>
+  preset === "local" ? raw : strictUrlValue(raw)
+
 /**
  * A rejected or referenced URL as the preset shows it in an error message: quoted whole (or guarded `String`)
  * under `"local"`; under `"strict"`, quoted after redaction (`strictUrlValue`), or `fallback` when withheld or
@@ -197,6 +201,20 @@ export const errorMessage = (error: unknown, fallback: string, preset: Diagnosti
     if (frozen !== undefined) return frozen[preset]
   }
   return text(fallback, preset)
+}
+
+/** Carries a reason's frozen messages through its operation error and applies text redaction to the prefix. */
+export const withReasonMessage = <
+  E extends {
+    readonly operation: string
+    readonly reason: { readonly message: string }
+    readonly message: string
+  }
+>(error: E, prefix = error.operation): E => {
+  const frozen = errorMessages.get(error.reason)
+  return frozen === undefined
+    ? error
+    : withErrorMessage(error, (preset) => `${text(prefix, preset)}: ${frozen[preset]}`)
 }
 
 /**

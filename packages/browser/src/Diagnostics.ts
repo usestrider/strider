@@ -4,10 +4,10 @@
  * Every failure carries its operation's record as `diagnostics`, which says, for an action, whether the input was
  * sent. `CurrentPreset` decides how much of a URL or URL pattern is shown: in an operation's span attributes, wherever
  * Effect's logger, formatter, or inspection shows a `NetworkRequest` or `NetworkResponse`, in the errors of connecting
- * to a browser's endpoint, in URL and URL-pattern `InvalidInput` errors, in `RouteError.pattern`, and in exported
- * traces. Under `"strict"`, the default, `url.full` keeps a URL's origin and path with each query value redacted, and
- * validation errors, `RouteError.pattern`, and `browser.route.pattern` also withhold unparseable or unsafe inputs;
- * under `"local"` they're shown whole.
+ * to a browser's endpoint, in URL and URL-pattern `InvalidInput` errors, in navigation and tag insertion failures,
+ * in `RouteError.pattern`, and in exported traces. Under `"strict"`, the default, `url.full` keeps a URL's origin and
+ * path with each query value redacted. Validation, navigation, and tag insertion failures and route patterns also
+ * withhold unparseable or unsafe inputs. Under `"local"` they show the full URL or pattern.
  *
  * @stability unstable
  * @since 0.1.0
@@ -199,8 +199,7 @@ export class Diagnostics extends Schema.Class<Diagnostics>("@usestrider/browser/
 export const Preset = Schema.Literals(["local", "strict"])
 
 /**
- * How much of a URL or URL pattern Strider shows in its spans, logs, connect and validation errors,
- * `RouteError.pattern`, and exported traces.
+ * How much of a URL or URL pattern Strider shows in its spans, logs, errors, and exported traces.
  *
  * @stability unstable
  * @category models
@@ -221,8 +220,10 @@ export type Preset = typeof Preset.Type
  * reads it at route registration or when a handler's `requestBody`/`responseBody` read fails: under `"strict"`,
  * credentials, query values, fragments, `data:` payloads, unparseable inputs, `javascript:`, unsafe `about:`,
  * non-authority URLs, non-hierarchical `URLPattern` objects, `RegExp` route patterns, and raw runtime `URLPattern`
- * error text are redacted or withheld. Exported traces read it at `exportTrace` time for step params (including
- * `browser.route.pattern`) and recorded step error messages.
+ * error text are redacted or withheld. Navigation and tag insertion failures read it when they occur, for the
+ * reason's `url` or `blocked` field and its message. Under `"strict"`, a withheld navigation URL is `None`, a
+ * withheld tag URL is `REDACTED`, and keywords such as `inline` stay visible. Exported traces read the preset at
+ * `exportTrace` time for step params (including `browser.route.pattern`) and recorded step error messages.
  *
  * @stability unstable
  * @category references

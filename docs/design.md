@@ -84,6 +84,7 @@ that says how far it got.
   - `strict`: a URL's origin and path, each query value `REDACTED`, with no fragment or user info, and no titles; URL and URL-pattern validation errors, `RouteError.pattern`, and `browser.route.pattern` also redact or withhold unparseable, `javascript:`, unsafe `about:`, and non-authority URLs, `data:` payloads, non-hierarchical `URLPattern` objects, and `RegExp` route patterns; for production, exported traces, and agents.
 
   `strict` is the default everywhere, tests included; `Diagnostics.withPreset("local")` selects the other.
+- **Failure URLs.** Navigation and tag insertion reasons apply the active preset to their URL fields and messages when the failure occurs. Schema encoding keeps the field value from that preset. Under `strict`, `data:` becomes `data:REDACTED` and withheld URLs become `None` for navigation or `REDACTED` for tag insertion. CSP keywords such as `inline` stay visible. Trace export uses the export preset for the recorded error message.
 - **Raw content.** Bodies, console output, DOM snapshots, and screenshots can contain secrets the page echoed. They need an explicit capture policy before leaving the process. There is no claim of taint tracking.
 
 ### Observability
