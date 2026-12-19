@@ -608,6 +608,14 @@ Adapter responsibilities:
   - A page proxy enables `Dialog` and applies what the page proxy carries: JavaScript, focus, and the permissions granted to its context.
   - A target enables `Page`, `Network`, and `Console`, takes `Page.getResourceTree` (the snapshot), then enables `Runtime`, whose contexts arrive after it, and `Worker`. It applies the declarations in force (the target's overrides, the bootstrap script, interception, the file chooser, the isolated worlds the page has asked for) and the viewport for a page's first target, and resumes it with `Target.resume`, in a finalizer.
   - A worker enables `Runtime`, `Console`, and `Worker`, then `Worker.initialized`, sent where the worker was announced, lets it run. WebKit announces a worker that a worker starts on its starter's session, and only once that session has enabled `Worker` (recorded on WebKitGTK 2.54.1); the new worker then waits for its own `Worker.initialized`.
+  - **Dedicated worker script loading.** WebKitGTK 2.54.1 fetches the main script before creating the worker.
+    WebKit emits no `Worker.workerCreated` when the main script returns HTTP 404 for a classic or module worker,
+    or when a classic script is served with HTTP 200 and a non-JavaScript MIME type such as `text/plain` or
+    `text/html`. `page.workers` omits the worker and `BrowserWorker.next` can time out. If a module worker's
+    static import fails to load after creation, WebKit emits no `Worker.workerTerminated` for that failure.
+    The worker stays listed and `closed` stays pending until it ends for another reason.
+    `Runtime.callFunctionOn` can still succeed, so `evaluate` can return a result even though the module body
+    never ran. In both cases, a page script can listen for the `error` event on the page's `Worker` object.
 - **Correlation.**
   - A page proxy is the page. A cross-site navigation loads in a provisional target, whose main frame has a new frame id: the snapshot maps that id onto the page's main frame, and `didCommitProvisionalTarget` makes it the page's. Loader ids survive the swap, so the navigation is followed across it, and the provisional process's own empty document is never reported.
   - Realms are execution contexts, keyed by session and context id. WebKit never reports one destroyed: a document's realms end when another document commits in its frame, when the frame goes, or with their target.
@@ -1157,12 +1165,6 @@ Adapter responsibilities:
 - **What went:** `WebKit.layer`'s launch of Playwright's build and its `protocol.json` check (`internal/webkitLauncher.ts`, `internal/webkitBuild.ts`); `WebKitConnection`, the raw connection to its pipe; the adapter's Playwright profile, about a thousand lines: contexts and pages through the `Playwright` domain, input, dialogs, emulation, downloads, file choosers, screencasts, permissions, and isolated worlds, with their events; the generated `@usestrider/browser/webkit-protocol` and `packages/tools/codegen/protocols/webkit`; the pin (`browsers.json`'s `webkit`, `flake.nix`'s `playwright-driver`, `STRIDER_WEBKIT`), its fixture (`webkit-playwright-2359`), and its tests (`test/integration/WebKit.test.ts`); and `strider browsers`'s look in Playwright's cache, for every backend.
 - **The adapter is stock WebKit's,** attached, or launched with `Options.automation`, on the stock inspector's generated modules, with an envelope of our own (`internal/webkitEnvelope.ts`: `Envelope.enable`, `pageProxyCreated`, and `pageProxyDestroyed`) where Playwright's domain carried the transports' pages. Its capability tables are written out, attached and launched, rather than derived from the patched build's; an override is refused by the capability it's applied under (`overrideCapability`), `BypassCsp` as `bypassCSP`, which the context refuses before it is created.
 - **`WebKit.layer`** launches a MiniBrowser and nothing else: another executable fails with `InvalidInput`.
-- **Dedicated worker script loading.** WebKitGTK 2.54.1 fetches the main script before creating the worker. A missing
-  main script produces no `Worker.workerCreated`, so `page.workers` omits that worker and `BrowserWorker.next` can
-  time out. When a module worker is created and a static import then fails to load, WebKit emits no
-  `Worker.workerTerminated` for the failure. The worker stays in `page.workers` and `closed` stays pending until it
-  ends. `Runtime.callFunctionOn` can still succeed, so `evaluate` can return a result even though the module body
-  never ran.
 - **The error table** keeps the rows stock WebKit or the transports produce, each recorded against WebKitGTK 2.54.1 and checked by `WebKitAutomation.test.ts`, a case per row; the patched build's `Cannot find page proxy` for a command's parameter, and `Node not found` from `DOM.describeNode`, go.
 - **`strider browsers`** looks for a MiniBrowser where WebKitGTK's and WPE's packages put one, on Linux, and in Nix profiles, and reads its version from the path it leads to (Q234). `Found.matchesAdapter`, which said whether a Playwright build's `protocol.json` was the adapter's, goes, and so does the `playwright` source.
 - **Settled while building.**

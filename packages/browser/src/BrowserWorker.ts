@@ -80,9 +80,9 @@ export interface ObservedBrowserWorker extends Pipeable.Pipeable, Inspectable.In
    * can omit the worker's end then, and doesn't say which frame started it. It has ended by the time the new document
    * is reported. A frame's own navigation leaves it running.
    *
-   * On stock WebKit (WebKitGTK 2.54.1), a missing static import leaves a module worker running after creation.
-   * WebKit emits no `Worker.workerTerminated` for the failed import, so the worker stays in `page.workers` and
-   * `closed` stays pending until the worker ends.
+   * On stock WebKit (WebKitGTK 2.54.1), a module worker whose static import fails to load stays in
+   * `page.workers` and `closed` stays pending until the worker ends for another reason, such as replacement
+   * of its page's main document.
    *
    * **Example** (Logging when a worker ends)
    *
@@ -232,8 +232,8 @@ export interface Filter {
  *
  * **Gotchas**
  *
- * On stock WebKit (WebKitGTK 2.54.1), a missing main script for a dedicated worker produces no
- * `Worker.workerCreated` event. `page.workers` omits the worker, and a wait for it can time out.
+ * On stock WebKit (WebKitGTK 2.54.1), when a dedicated worker's main script fails to load, `page.workers`
+ * omits the worker and a wait for it can time out.
  *
  * **Example** (Waiting for the search worker)
  *
