@@ -51,6 +51,7 @@ interface Recorder {
  * snapshot, and resyncs a lost one with `resync`, which fails unless scripted.
  */
 const makeFold = (options?: {
+  readonly sync?: (session: ProtocolClient.Session) => Effect.Effect<ProtocolClient.Synced, unknown>
   readonly resync?: (session: ProtocolClient.Session) => Effect.Effect<number, unknown>
   readonly apply?: (params: Page.LoadEventFiredParams) => Effect.Effect<void>
   readonly ended?: (session: ProtocolClient.Session) => Effect.Effect<void>
@@ -66,7 +67,9 @@ const makeFold = (options?: {
         const session = control.session(
           (params as Target.AttachedToTargetParams).sessionId as string as Protocol.SessionKey
         )
-        if (session !== undefined) control.sync(session, Effect.succeed({ through: 0, apply: Effect.void }))
+        if (session !== undefined) {
+          control.sync(session, options?.sync?.(session) ?? Effect.succeed({ through: 0, apply: Effect.void }))
+        }
         return Effect.void
       }
       return Effect.andThen(
@@ -791,6 +794,68 @@ describe("ProtocolClient", () => {
       // With no snapshot, the held events fold on their own, and the end keeps its reason
       assert.deepStrictEqual(folded, ["1", "2", "S1 detached"])
     }))
+
+  for (
+    const scenario of [
+      { name: "the child sync fails", fails: true, ancestors: ["P"], detachChild: false },
+      { name: "the child sync succeeds", fails: false, ancestors: ["P"], detachChild: false },
+      { name: "a grandchild is syncing", fails: false, ancestors: ["P", "C"], detachChild: false },
+      { name: "the syncing child detached first", fails: true, ancestors: ["P"], detachChild: true }
+    ]
+  ) {
+    it.effect(`defers the parent end until its descendants finish when ${scenario.name}`, () =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const snapshot = yield* Deferred.make<ProtocolClient.Synced, string>()
+        const syncing = yield* Deferred.make<void>()
+        const delivered: Array<string> = []
+        const { fold } = makeFold({
+          sync: (session) =>
+            session.key === "S1"
+              ? Deferred.succeed(syncing, undefined).pipe(Effect.andThen(Deferred.await(snapshot)))
+              : Effect.succeed({ through: 0, apply: Effect.void }),
+          apply: ({ timestamp }) => Effect.sync(() => void delivered.push(String(timestamp))),
+          ended: (session) => Effect.sync(() => void delivered.push(`end ${session.key}`))
+        })
+        const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, { fold })
+        const parent = yield* attach(browser, client, "P")
+        const descendants = [...scenario.ancestors.slice(1), "S1"]
+        let parentId = "P"
+        for (const sessionId of descendants) {
+          yield* browser.receive({
+            sessionId: parentId,
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId,
+              targetInfo: { targetId: `T-${sessionId}`, type: "worker", title: "", url: "", attached: true },
+              waitingForDebugger: false
+            }
+          })
+          parentId = sessionId
+        }
+        yield* Deferred.await(syncing)
+        yield* load(browser, 1)
+        if (scenario.detachChild) {
+          yield* browser.receive({
+            sessionId: "P",
+            method: "Target.detachedFromTarget",
+            params: { sessionId: "S1", targetId: "T-S1" }
+          })
+        }
+        yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "P", targetId: "T-P" } })
+        // A command reply waits for the end messages to be dequeued, independent of the pending child sync.
+        const barrier = yield* client.root.send(Page.enable()).pipe(Effect.forkChild)
+        const command = yield* browser.next
+        yield* browser.receive({ id: command.id, result: {} })
+        yield* Fiber.join(barrier)
+        assert.deepStrictEqual(delivered, [])
+
+        if (scenario.fails) yield* Deferred.fail(snapshot, "the target is gone")
+        else yield* Deferred.succeed(snapshot, { through: 0, apply: Effect.void })
+        assert.strictEqual((yield* parent.ended).why, "detached")
+        assert.deepStrictEqual(delivered, ["1", ...descendants.toReversed().map((id) => `end ${id}`), "end P"])
+      }))
+  }
 
   for (const outcome of ["succeeds", "fails", "loses integrity again"] as const) {
     it.effect(`settles a detached session when its pending resync ${outcome}`, () =>
