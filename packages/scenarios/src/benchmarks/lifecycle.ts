@@ -7,6 +7,15 @@ export type Message = {
   ms?: number
   warmup?: boolean
   repetition?: number
+  transferTiming?: {
+    releaseMs: number
+    reset: {
+      id: number
+      sendOffsetMs: number
+      replyOffsetMs: number
+      sendToReplyMs: number
+    } | null
+  }
 }
 
 /** A terminal failure rejects both pending and future reads, even if no exit follows. */

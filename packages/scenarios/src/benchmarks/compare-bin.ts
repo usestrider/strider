@@ -36,6 +36,8 @@ if (manyPagesMode || traceMode) values.only = "many-pages"
 const launchMode = values.workload === "bench" && values.only === "launch-diagnostic"
 const phaseMode = values.workload === "bench" && values.only === "phase-diagnostic"
 const roleMode = values.workload === "bench" && values.only === "role-engine-diagnostic"
+const transferResetMode = values.workload === "bench" && values.only === "transfer-reset-diagnostic"
+if (transferResetMode && runs > 40) throw new Error("The transfer reset diagnostic permits at most 40 repetitions")
 const output = path.resolve(values.output)
 fs.mkdirSync(output, { recursive: true })
 const samples: Array<Message & { role: string; sequence: number }> = []
@@ -53,6 +55,8 @@ const report = {
       head: "instrumented",
       phaseOrder: "initial Strider, initial Playwright, then head samples in scheduler order"
     }
+    : transferResetMode
+    ? { kind: "transfer-reset", base: "instrumented", head: "instrumented" }
     : null,
   provenance: {} as Record<string, unknown>,
   environment: {
@@ -194,7 +198,7 @@ try {
           "--output",
           path.join(output, role, values.workload === "bench" ? "report.json" : "run")
         ]
-        if (values.only) args.push("--only", values.only)
+        if (values.only) args.push("--only", transferResetMode ? "transfer-direct" : values.only)
         const log = fs.openSync(path.join(output, role, "worker.log"), "w")
         // Trace mode loads the existing session-profile loader, which records every protocol message with a host
         // timestamp for each attempt. Trace output is written outside the timed region, so only these diagnostic
@@ -214,6 +218,12 @@ try {
           }
           execArgv.push("--import", path.join(root, "packages/scenarios/benchmark/session-profile-loader.mjs"))
           env["STRIDER_SESSION_PROFILE"] = path.join(output, role, "protocol-trace.jsonl")
+        }
+        if (transferResetMode) {
+          const file = "benchmarks/transfer-reset-hooks.mjs"
+          fs.copyFileSync(path.join(source, file), path.join(target, file))
+          fs.copyFileSync(path.join(source, file), path.join(output, "driver", file))
+          execArgv.push("--import", path.join(target, file))
         }
         const child = fork(path.join(target, entry), args, {
           cwd: root,
@@ -250,6 +260,13 @@ try {
             sample.type !== "sample" || sample.name !== base.name || sample.library !== library ||
             !Number.isFinite(sample.ms) || sample.ms! <= 0
           ) throw new Error("Invalid sample response")
+          if (transferResetMode && library === "strider") {
+            const timing = sample.transferTiming
+            if (
+              timing === undefined || !Number.isFinite(timing.releaseMs) || timing.releaseMs <= 0 ||
+              timing.releaseMs >= sample.ms! || (timing.reset === null) !== (ref === "base")
+            ) throw new Error(`Invalid transfer release timing for ${role}: ${JSON.stringify(sample)}`)
+          }
           const raw = { ...sample, role, sequence: samples.length }
           samples.push(raw)
           fs.appendFileSync(path.join(output, "samples.ndjson"), `${JSON.stringify(raw)}\n`)
@@ -298,6 +315,10 @@ try {
         ...(manyPagesMode
           ? [
             "Diagnostic only: head is instrumented; base is the unchanged control. Both refs must be pinned identically. Ratios are instrumentation controls, not speedups."
+          ]
+          : transferResetMode
+          ? [
+            "Both Strider refs carry identical timing hooks for the direct 4 KiB and 4 MiB cases. The per-sample scope release and reset timings are in samples.ndjson. Reset time runs from pipe enqueue to decoded reply dispatch."
           ]
           : []),
         "",
