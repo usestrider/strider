@@ -1574,6 +1574,26 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      // A frame of the page's origin takes the page's coordinates as they are, with no lookup on any backend
+      it.effect("clicks by coordinates into a frame of the page's origin", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const inner =
+            `<!doctype html><style>body{margin:0}</style><button id="go" style="width:100px;height:40px">Go</button><script>document.getElementById("go").addEventListener("click", (e) => parent.postMessage(e.target.id + ":" + e.isTrusted, "*"))</script>`
+          const html =
+            `<style>body{margin:0}iframe{position:absolute;left:20px;top:20px;width:300px;height:150px;border:0}</style><iframe src="${
+              fixtureUrl(origin, inner)
+            }"></iframe><output id="out"></output><script>addEventListener("message", (e) => { ${
+              say("String(e.data)")
+            } })</script>`
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+            yield* page.mouse.click({ x: 70, y: 40 })
+            yield* page.locator("#out").pipe(Expect.toHaveText("go:true"))
+          }))
+        }), timeout)
+
       for (const mode of ["visible control", "explicit scroll control", "automatic scroll"] as const) {
         it.effect(`clicks a wholly hidden nested-scroller link: ${mode}`, () =>
           Effect.scoped(Effect.gen(function*() {

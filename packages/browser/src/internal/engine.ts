@@ -768,7 +768,11 @@ export const Response = Schema.Union([
     samples: Schema.optionalKey(MeasureSamples)
   }),
   Schema.TaggedStruct("Final", { final: Final }),
-  Schema.TaggedStruct("Guarded", { blocked: Schema.NullOr(Schema.String) }),
+  Schema.TaggedStruct("Guarded", {
+    blocked: Schema.NullOr(Schema.String),
+    /** Whether the target guard observed a first trusted event (accepted or blocked). */
+    decided: Schema.optional(Schema.Boolean)
+  }),
   Schema.TaggedStruct("Overlaid", {}),
   /**
    * The document's child frames whose documents have animations to stop, as it answers `animationsStop`: each
@@ -4896,30 +4900,36 @@ export function engine(render: (root: SnapNode) => string) {
     "touchend"
   ]
 
-  let guard: { readonly id: string; readonly remove: () => void; blocked: string | null } | null = null
+  let guard: {
+    readonly id: string
+    readonly remove: () => void
+    blocked: string | null
+    decided: boolean
+  } | null = null
 
-  const disarm = (id: string): string | null => {
-    if (guard === null || guard.id !== id) return null
+  const disarm = (id: string): { readonly blocked: string | null; readonly decided: boolean } => {
+    if (guard === null || guard.id !== id) return { blocked: null, decided: false }
     guard.remove()
-    const blocked = guard.blocked
+    const result = { blocked: guard.blocked, decided: guard.decided }
     guard = null
-    return blocked
+    return result
   }
 
   /**
    * Arms a guard on `element`, the pointer's recipient: the gesture's first trusted event must land in it, or the
-   * gesture is stopped. With `verdict`, the guard also sends its verdict as it decides, through the function the
-   * adapter installed in this world, which reaches the host while a reply into the frame is held.
+   * gesture is stopped. Also tracks whether any trusted event reached this document (`decided`), so the host can tell
+   * an accepted gesture apart from one that landed in another document. With `verdict`, the guard also sends its
+   * verdict as it decides, through the function the adapter installed in this world, which reaches the host while a
+   * reply into the frame is held.
    */
   const arm = (element: Element, id: string, verdict?: { readonly binding: string; readonly token: string }) => {
     guard?.remove()
     guard = null
     const send = verdict === undefined ? undefined : (globalThis as any)[verdict.binding]
-    let decided = false
     const handler = (event: Event) => {
       if (!event.isTrusted || current === null) return
-      if (!decided) {
-        decided = true
+      if (!current.decided) {
+        current.decided = true
         const target = event.composedPath()[0]
         if (!(target instanceof Element) || !flatContains(element, target)) {
           current.blocked = target instanceof Element ? describe(target) : "nothing at that point"
@@ -4937,12 +4947,18 @@ export function engine(render: (root: SnapNode) => string) {
         event.stopImmediatePropagation()
       }
     }
-    const current: { readonly id: string; readonly remove: () => void; blocked: string | null } = {
+    const current: {
+      readonly id: string
+      readonly remove: () => void
+      blocked: string | null
+      decided: boolean
+    } = {
       id,
       remove: () => {
         for (const type of GUARDED) unlisten(type, handler, true)
       },
-      blocked: null
+      blocked: null,
+      decided: false
     }
     for (const type of GUARDED) listen(type, handler, true)
     guard = current
@@ -7700,8 +7716,16 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify(await watchFill() satisfies Response)
         case "insert":
           return JSON.stringify(insert(request.text, request.beforeInput) satisfies Response)
-        case "disarm":
-          return JSON.stringify({ _tag: "Guarded", blocked: disarm(request.guard) } satisfies Response)
+        case "disarm": {
+          const guarded = disarm(request.guard)
+          return JSON.stringify(
+            {
+              _tag: "Guarded",
+              blocked: guarded.blocked,
+              decided: guarded.decided
+            } satisfies Response
+          )
+        }
         case "read":
           return JSON.stringify(read(request))
         case "normalize":

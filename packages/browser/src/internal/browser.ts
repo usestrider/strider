@@ -608,6 +608,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
     fileSystem: yield* Effect.serviceOption(FileSystem.FileSystem),
     path: yield* Effect.serviceOption(Path.Path),
     engineRealms: yield* Runtime.makeEngineRealms(model),
+    guardScope: crypto.randomUUID(),
     timelines: Clock.makeTimelines(),
     settle: (operation, navigation, page, frame, url, at, outcome, id) =>
       Navigation.settle(model, operation, navigation, page, frame, url, at, outcome, id)

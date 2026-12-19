@@ -160,9 +160,13 @@ const localHttps = Effect.fn("localHttps")(function*() {
 ```
 
 Certificate checks remain enabled by default and in sibling contexts. Chromium, Firefox, and launched stock WebKit
-support this option; on Chromium every page of the context ignores certificate errors, and a reclaimable context
-refuses `true` with `Unsupported`. Attached stock WebKit cannot create contexts. `Browser.newPage` accepts the same
-option. It is fixed at creation: `UserContext.reclaim` refuses either explicit value and preserves the existing
+support this option; on Chromium the override applies per page (and dedicated workers inherit their owning page's
+override), while a reclaimable context refuses `true` with `Unsupported`. Because CDP exposes no `Security` domain on
+worker sessions and has no per-context certificate override (browser-wide `Security.setIgnoreCertificateErrors` would
+leak across sibling contexts), registering a service worker on an untrusted HTTPS origin fails on the script fetch,
+service-worker fetches to untrusted HTTPS origins fail, and shared-worker fetches to untrusted HTTPS origins not
+already loaded by the creating page fail. Attached stock WebKit cannot create contexts. `Browser.newPage` accepts the
+same option. It is fixed at creation: `UserContext.reclaim` refuses either explicit value and preserves the existing
 setting when omitted.
 
 A site that asks for a TLS client certificate gets one from `clientCertificates`: each entry names an HTTPS origin
@@ -195,8 +199,11 @@ it; stock WebKit, a Firefox Strider connected to, a reclaimable context, and a c
 `Unsupported`.
 
 Pages in such a context connect to sites over HTTP/1.1, since the proxy doesn't offer HTTP/2. On Chromium, the
-context's service workers don't accept the proxy's certificate, so their own HTTPS requests may fail; the same
-holds for a service worker's requests to an untrusted site under `acceptInsecureCerts`.
+certificate override for the proxy's self-signed certificate is sent to pages (and dedicated workers inherit their
+owning page's override), not to service workers or shared workers: registering a service worker on a proxied HTTPS
+origin fails on the script fetch, all service-worker HTTPS fetches fail, and a shared worker's fetches to HTTPS
+origins its creating page hasn't already loaded fail (fetches on an origin the creating page already loaded still
+succeed).
 
 ## Emulating a device
 
@@ -513,6 +520,8 @@ const lastVisit = Effect.fn("lastVisit")(function*(page: Page.Page) {
   `Unpartitioned`, and for a partition when a cookie it matches may be the top-level site's own.
 - Cookie values are `Redacted`.
 - A set cookie stays when the scope closes.
+- A `{ url }` scope accepts only `http:` and `https:` URLs (using the URL's host and default path); any other scheme
+  (such as `about:blank`, `data:`, or `file:`) or an unparseable URL fails `set` with `InvalidInput`.
 - A cookie's name may be empty (`name: ""`), and the browser sends it as its value alone. Firefox can't set one, so
   [`set`](/docs/api/browser/CookieJar#CookieJar) fails there with `Unsupported`, and so do `newContext` and
   `setStorageState` for a saved state that holds one, before they change anything.
