@@ -970,6 +970,173 @@ describe("Additional wired APIs, traces, and edge cases", () => {
       )
     }).pipe(Effect.provide(NodeServices.layer)))
 
+  it.effect("stateful non-string inputs are formatted once across all wired validation sites", () =>
+    Effect.gen(function*() {
+      const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-stateful-validation-"))
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const frame = yield* page.frameById(page.id)
+
+        const makeStateful = (prefix: string) => {
+          let calls = 0
+          return {
+            get calls() {
+              return calls
+            },
+            value: {
+              toString: () => `${prefix} ${++calls}`
+            }
+          }
+        }
+
+        const cases: ReadonlyArray<{
+          readonly label: string
+          readonly prefix: string
+          readonly run: (
+            value: unknown
+          ) => Effect.Effect<unknown, Error, Browser.Browser | Scope.Scope>
+          readonly inspectLocal?: (error: Error) => void
+        }> = [
+          {
+            label: "newContext",
+            prefix: "ctx-base",
+            run: (value) => Browser.newContext({ baseURL: value as string })
+          },
+          {
+            label: "newPage",
+            prefix: "page-base",
+            run: (value) => Browser.newPage({ baseURL: value as string })
+          },
+          {
+            label: "grant",
+            prefix: "grant-origin",
+            run: (value) => page.context.grant(["clipboard-read"], { origin: value as string })
+          },
+          {
+            label: "deny",
+            prefix: "deny-origin",
+            run: (value) => page.context.deny(["clipboard-read"], { origin: value as string })
+          },
+          {
+            label: "cookieSet",
+            prefix: "cookie-scope",
+            run: (value) => page.context.cookies.set({ name: "session", value: "1", scope: { url: value as string } })
+          },
+          {
+            label: "pageGotoUrl",
+            prefix: "page-goto-url",
+            run: (value) => page.goto(value as string)
+          },
+          {
+            label: "pageGotoReferer",
+            prefix: "page-goto-ref",
+            run: (value) => page.goto("https://example.test/", { referer: value as string })
+          },
+          {
+            label: "frameGotoUrl",
+            prefix: "frame-goto-url",
+            run: (value) => frame.goto(value as string)
+          },
+          {
+            label: "frameGotoReferer",
+            prefix: "frame-goto-ref",
+            run: (value) => frame.goto("https://example.test/", { referer: value as string })
+          },
+          {
+            label: "pageRoute",
+            prefix: "route-pattern",
+            run: (value) => page.route(value as string, () => Route.fallthrough),
+            inspectLocal: (error) => {
+              const routeError = error as Route.RouteError
+              assert.strictEqual(routeError._tag, "RouteError")
+              assert.strictEqual(routeError.pattern, "route-pattern 1")
+              assert.strictEqual(routeError.reason._tag, "InvalidInput")
+              if (routeError.reason._tag === "InvalidInput") {
+                assert.isTrue(
+                  routeError.reason.hint.startsWith("route-pattern 1 doesn't compile:"),
+                  `expected route hint to match snapshot, got: ${routeError.reason.hint}`
+                )
+              }
+            }
+          },
+          {
+            label: "pageRouteWebSocket",
+            prefix: "ws-pattern",
+            run: (value) => page.routeWebSocket(value as string, (socket) => socket.fail, { implementation: "script" })
+          },
+          {
+            label: "harRecord",
+            prefix: "har-url",
+            run: (value) => Har.record(page, { content: "omit", url: value as string })
+          },
+          {
+            label: "eventUrlFilter",
+            prefix: "event-filter",
+            run: (value) => NetworkRequest.history(page, { url: value as string })
+          }
+        ]
+
+        const expected: Record<Diagnostics.Preset, Record<string, string>> = { local: {}, strict: {} }
+        for (const item of cases) {
+          const stateful = makeStateful(item.prefix)
+          const strictError = yield* item.run(stateful.value).pipe(
+            Diagnostics.withPreset("strict"),
+            Effect.flip
+          )
+          assert.notInclude(strictError.message, item.prefix, `strict ${item.label} leaked stateful description`)
+          assert.strictEqual(stateful.calls, 1, `strict ${item.label} formatted stateful input ${stateful.calls} times`)
+          expected.strict[item.label] = strictError.message
+        }
+
+        const trace = yield* Trace.record(page)
+        for (const item of cases) {
+          const stateful = makeStateful(item.prefix)
+          const localError = yield* item.run(stateful.value).pipe(
+            Operation.named(item.label, { attributes: { "browser.page.id": page.id } }),
+            Diagnostics.withPreset("local"),
+            Effect.flip
+          )
+          assert.strictEqual(stateful.calls, 1, `local ${item.label} formatted stateful input ${stateful.calls} times`)
+          assert.include(localError.message, `${item.prefix} 1`, `local ${item.label} missing first description`)
+          assert.notInclude(localError.message, `${item.prefix} 2`, `local ${item.label} re-read stateful input`)
+          item.inspectLocal?.(localError)
+          expected.local[item.label] = localError.message
+        }
+
+        const exportedMessages: Record<string, Record<string, string>> = {}
+        for (const preset of ["strict", "local"] as const) {
+          const file = path.join(folder, `${preset}.zip`)
+          yield* trace.exportTrace(file).pipe(Diagnostics.withPreset(preset))
+          const files = yield* unzip(file)
+          const events = files.get("trace.trace")!.trim().split("\n").map((line) => JSON.parse(line))
+          const exported: Record<string, string> = {}
+          for (const item of cases) {
+            const step = events.find((event) => event.type === "before" && event.title === item.label)
+            assert.isDefined(step, `missing ${preset} trace step for ${item.label}`)
+            const after = events.find((event) => event.type === "after" && event.callId === step.callId)
+            exported[item.label] = after.error.message
+            if (item.label === "pageRoute") {
+              const routeStep = events.find(
+                (event) => event.type === "before" && event.parentId === step.callId && event.title === "Page.route"
+              )
+              assert.isDefined(routeStep, `missing Page.route child step in ${preset} trace`)
+              assert.strictEqual(
+                routeStep.params["browser.route.pattern"],
+                preset === "local" ? "route-pattern 1" : "REDACTED"
+              )
+              const routeAfter = events.find((event) => event.type === "after" && event.callId === routeStep.callId)
+              assert.strictEqual(routeAfter.error.message, expected[preset][item.label])
+            }
+          }
+          exportedMessages[preset] = exported
+        }
+        assert.deepStrictEqual(exportedMessages, expected)
+      })).pipe(
+        Effect.provide(Browser.layerTest("")),
+        Effect.ensuring(Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+      )
+    }).pipe(Effect.provide(NodeServices.layer)))
+
   it.effect("strict trace export formats local-recorded opaque pattern and URL errors under strict", () =>
     Effect.gen(function*() {
       const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-local-to-strict-errors-"))
