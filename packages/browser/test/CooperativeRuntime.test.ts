@@ -570,7 +570,7 @@ describe("cooperative runtime", () => {
       }).pipe(Effect.scoped, Effect.provide(layer))
     }))
 
-  it.effect("skips ancestor frame preparation for a hidden hop only when visible is required", () =>
+  it.effect("prepares only boxed ancestor frames and routes again when one loses its box", () =>
     Effect.gen(function*() {
       const childFrame = Target.NavigableId.make("frame-child")
       const childDoc = Target.DocumentId.make("doc-child")
@@ -579,7 +579,8 @@ describe("cooperative runtime", () => {
       const sentActs: Array<
         Extract<Engine.Request, { readonly op: "act" }> & { readonly frameShown?: Engine.FrameShown }
       > = []
-      let hopShown: Engine.FrameShown = "hidden"
+      let hopShown = "hidden"
+      let losesBoxInPreparation = false
       const origin = { x: 12, y: 18 }
       const viewport: Engine.Clip = { left: 0, top: 0, right: 200, bottom: 150 }
 
@@ -640,7 +641,8 @@ describe("cooperative runtime", () => {
               const parsed = JSON.parse(arg.value.value) as Engine.Request & { readonly frameShown?: Engine.FrameShown }
               if (parsed.op === "frame") {
                 frameRequests.push(parsed)
-                const response: Engine.Response = {
+                if (losesBoxInPreparation) hopShown = "boxless"
+                const response = {
                   _tag: "Frame",
                   origin,
                   viewport,
@@ -693,7 +695,8 @@ describe("cooperative runtime", () => {
 
       yield* Effect.gen(function*() {
         const page = yield* Browser.newPage()
-        const owner = (page.locator("#go") as LocatorImpl).owner
+        const locator = page.locator("#go") as LocatorImpl
+        const owner = locator.owner
 
         yield* Effect.gen(function*() {
           const record = yield* Operation.record
@@ -710,9 +713,40 @@ describe("cooperative runtime", () => {
           yield* Runtime.sendRouted(owner.runtime, owner.page, makeAct(false), record.id, record.budget.at)
           assert.strictEqual(frameRequests.length, 2)
           assert.strictEqual(frameRequests[1]!.visible, false)
-        }).pipe(Operation.named("Test.hiddenHopPrepareRound"))
 
-        assert.strictEqual(sentActs.length, 3)
+          hopShown = "boxless"
+          yield* Runtime.sendRouted(owner.runtime, owner.page, makeAct(false), record.id, record.budget.at)
+          assert.strictEqual(frameRequests.length, 2)
+
+          hopShown = "visible"
+          losesBoxInPreparation = true
+          const rerouted = yield* Runtime.sendRouted(
+            owner.runtime,
+            owner.page,
+            makeAct(false),
+            record.id,
+            record.budget.at
+          )
+          assert.strictEqual(frameRequests.length, 3)
+          assert.strictEqual(rerouted.routed.hops[0]?.shown, "boxless")
+
+          hopShown = "visible"
+          losesBoxInPreparation = false
+          const boxed = yield* Runtime.sendRouted(
+            owner.runtime,
+            owner.page,
+            makeAct(false),
+            record.id,
+            record.budget.at
+          )
+          hopShown = "boxless"
+          assert.deepStrictEqual(
+            yield* locator.translate(boxed.routed, { x: 10, y: 10 }, makeAct(false).checks, record.id),
+            { _tag: "NotReady", reason: { _tag: "NotVisible" } }
+          )
+        }).pipe(Operation.named("Test.framePreparation"))
+
+        assert.strictEqual(sentActs.length, 6)
         assert.strictEqual(sentActs[0]!.frameShown, "hidden")
         assert.isUndefined(sentActs[0]!.clip)
         assert.isUndefined(sentActs[0]!.frameOrigin)
@@ -722,165 +756,172 @@ describe("cooperative runtime", () => {
         assert.strictEqual(sentActs[2]!.frameShown, "hidden")
         assert.deepStrictEqual(sentActs[2]!.clip, viewport)
         assert.deepStrictEqual(sentActs[2]!.frameOrigin, origin)
+        for (const act of sentActs.slice(3, 5)) {
+          assert.strictEqual(act.frameShown, "boxless")
+          assert.isUndefined(act.clip)
+          assert.isUndefined(act.frameOrigin)
+        }
       }).pipe(Effect.scoped, Effect.provide(layer))
     }))
 
-  it.effect("re-prepares and invalidates a cooperative action when frameShown changes from hidden to visible on continue", () =>
-    Effect.gen(function*() {
-      const childFrame = Target.NavigableId.make("frame-child")
-      const childDoc = Target.DocumentId.make("doc-child")
-      const realmToDoc = new Map<Target.RealmId, Target.DocumentId>()
-      const frameRequests: Array<Extract<Engine.Request, { readonly op: "frame" }>> = []
-      const commands: Array<Engine.CooperativeCommand> = []
-      let hopShown: Engine.FrameShown = "hidden"
-      const origin = { x: 24, y: 30 }
-      const viewport: Engine.Clip = { left: 0, top: 0, right: 240, bottom: 160 }
+  for (const [previous, next] of [["hidden", "visible"], ["boxless", "visible"], ["boxless", "hidden"]] as const) {
+    it.effect(`invalidates a cooperative action when frame visibility changes from ${previous} to ${next}`, () =>
+      Effect.gen(function*() {
+        const childFrame = Target.NavigableId.make("frame-child")
+        const childDoc = Target.DocumentId.make("doc-child")
+        const realmToDoc = new Map<Target.RealmId, Target.DocumentId>()
+        const frameRequests: Array<Extract<Engine.Request, { readonly op: "frame" }>> = []
+        const commands: Array<Engine.CooperativeCommand> = []
+        let hopShown: string = previous
+        const origin = { x: 24, y: 30 }
+        const viewport: Engine.Clip = { left: 0, top: 0, right: 240, bottom: 160 }
 
-      const layer = BrowserImpl.layer((sink) =>
-        Fake.connect([], {
-          info: new Browser.Info(Fake.info),
-          capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
-        })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
-          ...adapter,
-          createPage: (context) =>
-            adapter.createPage(context).pipe(
-              Effect.tap((pageId) =>
-                Effect.forEach([
-                  { _tag: "FrameAdded" as const, frame: childFrame, parent: pageId, page: pageId },
-                  {
-                    _tag: "DocumentCommitted" as const,
-                    document: childDoc,
-                    navigable: childFrame,
-                    url: Urls.reported("https://example.test/child"),
-                    origin: "https://example.test",
-                    name: Option.none(),
-                    createdBy: { _tag: "InitialBlank" as const },
-                    replaced: Option.none(),
-                    evidence: "test: child frame"
-                  }
-                ], sink)
-              )
-            ),
-          realm: (document) =>
-            Effect.sync(() => {
-              const id = Target.RealmId.make(`realm-${document}`)
-              realmToDoc.set(id, document)
-              return id
-            }),
-          contentFrame: (node) =>
-            Effect.succeed(node.binding === "child-iframe" ? Option.some(childFrame) : Option.none()),
-          evaluate: (realm, call) =>
-            Effect.sync(() => {
-              const document = realmToDoc.get(realm)!
-              if (call.functionDeclaration === Engine.install) {
-                return { _tag: "Value", value: { type: "string", value: "installed" } } as const
-              }
-              const arg = call.arguments[0]
-              assert(arg?._tag === "Value" && arg.value.type === "string")
-              if (call.functionDeclaration === Engine.element) {
-                return {
-                  _tag: "Value",
-                  value: {
-                    type: "array",
-                    value: [
-                      { type: "node", node: { document, binding: "child-iframe" } },
-                      { type: "string", value: "id-child" },
-                      { type: "string", value: hopShown }
-                    ]
-                  }
-                } as const
-              }
-              if (call.functionDeclaration === Engine.cooperate) {
-                const command = JSON.parse(arg.value.value) as Engine.CooperativeCommand
-                commands.push(command)
-                const readyResponse: Engine.Response = {
-                  _tag: "Ready",
-                  element: "button#go",
-                  scrolled: false,
-                  point: { x: 10, y: 10 },
-                  draggable: false,
-                  checked: null,
-                  fill: null,
-                  selected: null
+        const layer = BrowserImpl.layer((sink) =>
+          Fake.connect([], {
+            info: new Browser.Info(Fake.info),
+            capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+          })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+            ...adapter,
+            createPage: (context) =>
+              adapter.createPage(context).pipe(
+                Effect.tap((pageId) =>
+                  Effect.forEach([
+                    { _tag: "FrameAdded" as const, frame: childFrame, parent: pageId, page: pageId },
+                    {
+                      _tag: "DocumentCommitted" as const,
+                      document: childDoc,
+                      navigable: childFrame,
+                      url: Urls.reported("https://example.test/child"),
+                      origin: "https://example.test",
+                      name: Option.none(),
+                      createdBy: { _tag: "InitialBlank" as const },
+                      replaced: Option.none(),
+                      evidence: "test: child frame"
+                    }
+                  ], sink)
+                )
+              ),
+            realm: (document) =>
+              Effect.sync(() => {
+                const id = Target.RealmId.make(`realm-${document}`)
+                realmToDoc.set(id, document)
+                return id
+              }),
+            contentFrame: (node) =>
+              Effect.succeed(node.binding === "child-iframe" ? Option.some(childFrame) : Option.none()),
+            evaluate: (realm, call) =>
+              Effect.sync(() => {
+                const document = realmToDoc.get(realm)!
+                if (call.functionDeclaration === Engine.install) {
+                  return { _tag: "Value", value: { type: "string", value: "installed" } } as const
                 }
-                const response: Engine.CooperativeResponse = command.command === "start"
-                  ? { _tag: "Check", token: "tok-1", final: false }
-                  : command.command === "resume"
-                  ? { _tag: "Done", response: readyResponse }
-                  : { _tag: "Disposed" }
+                const arg = call.arguments[0]
+                assert(arg?._tag === "Value" && arg.value.type === "string")
+                if (call.functionDeclaration === Engine.element) {
+                  return {
+                    _tag: "Value",
+                    value: {
+                      type: "array",
+                      value: [
+                        { type: "node", node: { document, binding: "child-iframe" } },
+                        { type: "string", value: "id-child" },
+                        { type: "string", value: hopShown }
+                      ]
+                    }
+                  } as const
+                }
+                if (call.functionDeclaration === Engine.cooperate) {
+                  const command = JSON.parse(arg.value.value) as Engine.CooperativeCommand
+                  commands.push(command)
+                  const readyResponse: Engine.Response = {
+                    _tag: "Ready",
+                    element: "button#go",
+                    scrolled: false,
+                    point: { x: 10, y: 10 },
+                    draggable: false,
+                    checked: null,
+                    fill: null,
+                    selected: null
+                  }
+                  const response: Engine.CooperativeResponse = command.command === "start"
+                    ? { _tag: "Check", token: "tok-1", final: false }
+                    : command.command === "resume"
+                    ? { _tag: "Done", response: readyResponse }
+                    : { _tag: "Disposed" }
+                  return { _tag: "Value", value: { type: "string", value: JSON.stringify(response) } } as const
+                }
+                const parsed = JSON.parse(arg.value.value) as Engine.Request
+                assert(parsed.op === "frame")
+                frameRequests.push(parsed)
+                const response = {
+                  _tag: "Frame",
+                  origin,
+                  viewport,
+                  scrolled: false,
+                  covered: null,
+                  scroll: { x: 0, y: 0 },
+                  held: true,
+                  shown: hopShown
+                }
                 return { _tag: "Value", value: { type: "string", value: JSON.stringify(response) } } as const
-              }
-              const parsed = JSON.parse(arg.value.value) as Engine.Request
-              assert(parsed.op === "frame")
-              frameRequests.push(parsed)
-              const response: Engine.Response = {
-                _tag: "Frame",
-                origin,
-                viewport,
-                scrolled: false,
-                covered: null,
-                scroll: { x: 0, y: 0 },
-                held: true,
-                shown: hopShown
-              }
-              return { _tag: "Value", value: { type: "string", value: JSON.stringify(response) } } as const
-            })
-        })))
-      )
-
-      const act: Engine.CooperativeRequest = {
-        op: "act",
-        steps: [
-          { _tag: "Css", selector: "iframe" },
-          { _tag: "Frame" },
-          { _tag: "Css", selector: "#go" }
-        ],
-        cap: 1000,
-        apply: false,
-        checks: {
-          rendered: true,
-          visible: true,
-          enabled: true,
-          editable: false,
-          notInert: true,
-          inViewport: true,
-          stable: 0,
-          receivesPointer: true
-        },
-        action: { _tag: "Point", position: null, guard: false }
-      }
-
-      yield* Effect.gen(function*() {
-        const page = yield* Browser.newPage()
-        const owner = (page.locator("#go") as LocatorImpl).owner
-
-        yield* run(
-          owner,
-          () =>
-            Effect.sync(() => {
-              assert.strictEqual(frameRequests.length, 0)
-              hopShown = "visible"
-              return "continue" as const
-            }),
-          act
+              })
+          })))
         )
 
-        assert.deepStrictEqual(commands.map((c) => c.command), ["start", "resume"])
-        const start = commands[0]!
-        const resume = commands[1]!
-        assert(start.command === "start" && start.request.op === "act")
-        assert.strictEqual((start.request as { readonly frameShown?: Engine.FrameShown }).frameShown, "hidden")
-        assert.isUndefined(start.request.clip)
-        assert.isUndefined(start.request.frameOrigin)
-        assert(resume.command === "resume")
-        assert.strictEqual(resume.decision, "invalidate")
-        assert.strictEqual(resume.frameShown, "visible")
-        assert.deepStrictEqual(resume.clip, viewport)
-        assert.deepStrictEqual(resume.frameOrigin, origin)
-        assert.strictEqual(frameRequests.length, 1)
-        assert.strictEqual(frameRequests[0]!.visible, true)
-      }).pipe(Effect.scoped, Effect.provide(layer))
-    }))
+        const act: Engine.CooperativeRequest = {
+          op: "act",
+          steps: [
+            { _tag: "Css", selector: "iframe" },
+            { _tag: "Frame" },
+            { _tag: "Css", selector: "#go" }
+          ],
+          cap: 1000,
+          apply: false,
+          checks: {
+            rendered: true,
+            visible: previous === "hidden",
+            enabled: true,
+            editable: false,
+            notInert: true,
+            inViewport: true,
+            stable: 0,
+            receivesPointer: true
+          },
+          action: { _tag: "Point", position: null, guard: false }
+        }
+
+        yield* Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const owner = (page.locator("#go") as LocatorImpl).owner
+
+          yield* run(
+            owner,
+            () =>
+              Effect.sync(() => {
+                assert.strictEqual(frameRequests.length, 0)
+                hopShown = next
+                return "continue" as const
+              }),
+            act
+          )
+
+          assert.deepStrictEqual(commands.map((c) => c.command), ["start", "resume"])
+          const start = commands[0]!
+          const resume = commands[1]!
+          assert(start.command === "start" && start.request.op === "act")
+          assert.strictEqual((start.request as { readonly frameShown?: Engine.FrameShown }).frameShown, previous)
+          assert.isUndefined(start.request.clip)
+          assert.isUndefined(start.request.frameOrigin)
+          assert(resume.command === "resume")
+          assert.strictEqual(resume.decision, "invalidate")
+          assert.strictEqual(resume.frameShown, next)
+          assert.deepStrictEqual(resume.clip, viewport)
+          assert.deepStrictEqual(resume.frameOrigin, origin)
+          assert.strictEqual(frameRequests.length, 1)
+          assert.strictEqual(frameRequests[0]!.visible, act.checks.visible)
+        }).pipe(Effect.scoped, Effect.provide(layer))
+      }))
+  }
 
   it.effect("uses awaitPromise: false for synchronous internal engine calls while keeping Engine.run async", () =>
     Effect.gen(function*() {
@@ -1112,7 +1153,7 @@ describe("cooperative runtime", () => {
               }
               childRequests.push(parsed)
               const passed = parsed.frameShown === "visible" && parsed.op === "expect"
-              const ready = parsed.frameShown !== "hidden" && parsed.op === "act"
+              const ready = parsed.frameShown !== "hidden" && parsed.frameShown !== "boxless" && parsed.op === "act"
               const response: Engine.Response = passed
                 ? { _tag: "Expected", passed: true, observed: { matches: 1, visible: 1 }, changed: false }
                 : ready
@@ -1236,10 +1277,7 @@ describe("cooperative runtime", () => {
           assert.strictEqual(visibilityRequests.length, 1)
           assert.strictEqual(visibilityRequests[0]!.req.current, "rendered")
 
-          // 3. Act checks.visible on hidden hop: changed: false returns child's cap: 0 NotReady observation
-          childRequests.length = 0
-          visibilityRequests.length = 0
-          outerShown = "hidden"
+          // 3. An unchanged blocker returns the child's immediate diagnostic.
           childReply = {
             _tag: "NotReady",
             reason: { _tag: "NotVisible" },
@@ -1247,19 +1285,25 @@ describe("cooperative runtime", () => {
             scrolled: false,
             checked: true
           }
-          frameVisResults = [{ changed: false }]
-          const res3 = yield* Runtime.sendRouted(
-            owner.runtime,
-            owner.page,
-            makeAct(singleFrameSteps, true),
-            record.id,
-            record.budget.at
-          )
-          assert.deepStrictEqual(res3.response, childReply)
-          assert.strictEqual(childRequests.length, 1)
-          assert.strictEqual(childRequests[0]!.cap, 0)
-          assert.strictEqual(childRequests[0]!.diagnoseBlockedFrame, true)
-          assert.strictEqual(visibilityRequests.length, 1)
+          for (const [shown, visible] of [["hidden", true], ["boxless", true], ["boxless", false]] as const) {
+            childRequests.length = 0
+            visibilityRequests.length = 0
+            outerShown = shown
+            frameVisResults = [{ changed: false }]
+            const res3 = yield* Runtime.sendRouted(
+              owner.runtime,
+              owner.page,
+              makeAct(singleFrameSteps, visible),
+              record.id,
+              record.budget.at
+            )
+            assert.deepStrictEqual(res3.response, childReply)
+            assert.strictEqual(childRequests.length, 1)
+            assert.strictEqual(childRequests[0]!.cap, 0)
+            assert.strictEqual(childRequests[0]!.diagnoseBlockedFrame, true)
+            assert.strictEqual(visibilityRequests.length, 1)
+            assert.strictEqual(visibilityRequests[0]!.req.current, shown)
+          }
 
           // 4. Skips frameVisibility on Final, InvalidSelector, StaleRef, and under-permit (!waitForNavigation)
           for (

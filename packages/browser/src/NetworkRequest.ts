@@ -1326,12 +1326,14 @@ export class Timing extends Schema.Class<Timing>("@usestrider/browser/NetworkReq
  * and connection owners. Copied, decoded, evicted, and foreign requests refuse. Save the returned Schema
  * snapshot to retain it beyond those owners. History does not pin timing observations.
  *
- * `responseEnd` appears only after successful transfer completion, including redirect hops. A failure after
- * headers preserves earlier phases with no successful end. Redirect end can be an observation bound from
- * the next request event. Response-header boundaries differ by backend; unknown origins leave dependent
- * values unavailable. Chromium reports header start when present, Firefox its native response start, and
- * stock WebKit its native response-header start. WebKit's ambiguous zero phases and redirect origins are
- * unavailable. Worker requests without a page-attributed native timing collector have unavailable phases.
+ * `responseEnd` appears only after successful transfer completion. A failure after headers preserves earlier
+ * phases with no successful end. On Chromium, the next request event can bound when a redirect hop completed.
+ * The stock WebKit inspector omits timing on redirect responses, so all timing fields for those hops are `None`.
+ *
+ * Response-header boundaries differ by backend. Chromium reports header start when present, Firefox its
+ * native response start, and stock WebKit its native response-header start. Unknown origins leave dependent
+ * values unavailable. Stock WebKit's ambiguous zero phases are unavailable. Worker requests without a
+ * page-attributed native timing collector also have unavailable phases.
  *
  * **Example** (Opting into timings)
  *

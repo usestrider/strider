@@ -423,9 +423,10 @@ export type Clip = typeof Clip.Type
 
 /**
  * How the iframes that embed a document show it, as the documents they are in judge them: `visible` when every one
- * is visible, `rendered` when every one is rendered but one is fully transparent, `hidden` when one isn't rendered.
+ * is visible, `rendered` when every one is rendered but one is fully transparent, `hidden` when all have boxes
+ * but one isn't rendered, and `boxless` when one has no layout box.
  */
-export type FrameShown = "visible" | "rendered" | "hidden"
+export type FrameShown = "visible" | "rendered" | "hidden" | "boxless"
 
 /** A request routed into a frame carries how the iframes on the way show its document. */
 interface Embedded {
@@ -876,7 +877,7 @@ export const Response = Schema.Union([
     /** Given an identity, whether the iframe found has it: the same iframe, holding the same frame. */
     held: Schema.optionalKey(Schema.Boolean),
     /** How the iframe shows the document it holds, in this document alone. */
-    shown: Schema.optionalKey(Schema.Literals(["visible", "rendered", "hidden"]))
+    shown: Schema.optionalKey(Schema.Literals(["visible", "rendered", "hidden", "boxless"]))
   }),
   /**
    * A `frameFocus`'s answer: whether the steps still find the iframe with the identity given, and who has this
@@ -2550,7 +2551,13 @@ export function engine(render: (root: SnapNode) => string) {
 
   /** How an iframe shows the document it holds, in this document alone. */
   const frameShown = (iframe: Element): FrameShown =>
-    renderedHere(iframe, true) ? "visible" : renderedHere(iframe, false) ? "rendered" : "hidden"
+    renderedHere(iframe, true)
+      ? "visible"
+      : renderedHere(iframe, false)
+      ? "rendered"
+      : hasBox(iframe)
+      ? "hidden"
+      : "boxless"
 
   /** Whether the element's own border box has a positive width and height. */
   const ownArea = (element: Element): boolean => {
@@ -5358,7 +5365,8 @@ export function engine(render: (root: SnapNode) => string) {
       dropSamples(state)
     }
     // Observation is asynchronous only when a clipping check is needed: a synchronous caller sees no extra turn.
-    const observation = request.diagnoseBlockedFrame !== true && element !== undefined && request.checks.inViewport &&
+    const observation = request.diagnoseBlockedFrame !== true && element !== undefined && shown !== "boxless" &&
+        request.checks.inViewport &&
         visibleFragment(element, request.clip) !== null
       ? clippedByScroller(element, state.end - now(), request.clip, (cancel) => {
         state.cancelObservation = cancel
@@ -5406,10 +5414,6 @@ export function engine(render: (root: SnapNode) => string) {
       // A measure captures the element's own box, so one whose box is empty, as a display:contents element whose
       // content shows, waits until it has an area
       else if (action._tag === "Measure" && checks.visible && !ownArea(element)) reason = { _tag: "NotVisible" }
-      // Scrolling needs a box to bring into view, whatever the checks: an element with none (display:none, or
-      // outside the rendering) waits for one. A zero-size or visibility:hidden element has one and scrolls, and a
-      // display:contents element passes when content it shows has one.
-      else if (action._tag === "Scroll" && !hasBox(element)) reason = { _tag: "NotVisible" }
       else if (
         checks.enabled && (
           !enabledControl(element) || (action._tag === "Point" && action.checked === true &&
@@ -5418,6 +5422,10 @@ export function engine(render: (root: SnapNode) => string) {
       ) reason = { _tag: "Disabled" }
       else if (checks.editable && readOnly(controlTarget(element))) reason = { _tag: "ReadOnly" }
       else if (checks.notInert && (inert = inertReason(element, shown)) !== null) reason = inert
+      else if (
+        (action._tag === "Scroll" || action._tag === "Point" || checks.inViewport || checks.receivesPointer) &&
+        (shown === "boxless" || !hasBox(element))
+      ) reason = { _tag: "NotVisible" }
       else if (checks.inViewport && (visibleFragment(element, request.clip) === null || clipped)) {
         reason = { _tag: "OutsideViewport" }
         if (request.diagnoseBlockedFrame !== true && !state.scrolled) {
@@ -7425,7 +7433,7 @@ export function engine(render: (root: SnapNode) => string) {
         } satisfies Response
       )
     }
-    if (request.scroll === true && !inViewport(one)) {
+    if (request.scroll === true && request.frameShown !== "boxless" && !inViewport(one) && hasBox(one)) {
       scrollIntoView(one, "center", "center")
     }
     if (request.control === true) return controlTarget(one)
@@ -7441,8 +7449,11 @@ export function engine(render: (root: SnapNode) => string) {
     const iframe = found[0]
     if (iframe === undefined) return { _tag: "NoMatch" }
     let ownShown = frameShown(iframe)
+    const canUseGeometry = () =>
+      ownShown !== "boxless" && shown !== "boxless" &&
+      !(request.visible === true && (ownShown === "hidden" || shown === "hidden"))
     let scrolled = false
-    if (request.scroll && !(request.visible === true && (ownShown === "hidden" || shown === "hidden"))) {
+    if (request.scroll && canUseGeometry()) {
       let outside = visibleFragment(iframe, request.clip) === null
       if (!outside) {
         const observation = clippedByScroller(iframe, request.cap ?? 1000, request.clip)
@@ -7455,7 +7466,7 @@ export function engine(render: (root: SnapNode) => string) {
           outside = result
         }
       }
-      if (outside && !(request.visible === true && (ownShown === "hidden" || shown === "hidden"))) {
+      if (outside && canUseGeometry()) {
         scrollToFragments(iframe, request.clip)
         scrolled = true
       }
@@ -7467,7 +7478,7 @@ export function engine(render: (root: SnapNode) => string) {
       y: rect.top + parseFloat(style.borderTopWidth) + parseFloat(style.paddingTop)
     }
     let covered: NotReady | null = null
-    if (request.point !== null) {
+    if (request.point !== null && canUseGeometry()) {
       const hit = hitTarget(origin.x + request.point.x, origin.y + request.point.y)
       if (hit !== iframe) covered = missed(iframe, hit)
     }

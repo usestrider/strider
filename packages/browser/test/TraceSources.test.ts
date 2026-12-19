@@ -60,7 +60,7 @@ const scenario = (run: Effect.Effect<void>, read?: "missing" | "interrupt", page
       screenshots: "off",
       screencast: "off",
       domSnapshots: false,
-      network: false,
+      responseBodyLimit: undefined,
       scriptBodies: false
     }, yield* Effect.scope)
     yield* run

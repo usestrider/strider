@@ -97,6 +97,14 @@ export interface TargetEntry {
    * sends it as it takes in a document a frame of the target committed.
    */
   policyUpdated?: number | undefined
+  /** Recent network redirects of prefetch requests on this session, by their monotonic request time. */
+  prefetchRedirects?:
+    | Map<number, {
+      readonly url: string
+      readonly status: number
+      readonly responseTime: number
+    }>
+    | undefined
   proxyAuth?: Map<string, { readonly networkId: string | undefined; attempted: boolean }> | undefined
   readonly kind: TargetKind
   readonly targetId: string
@@ -593,6 +601,9 @@ export interface RequestEntry {
   attribution: Attribution
   /** What the `Network` domain calls it: `Fetch` calls a `fetch()` an `XHR`. */
   readonly resourceType: NetworkRequest.ResourceType
+  readonly prefetch?: true | undefined
+  /** Monotonic start of the document request, before any of its redirects. */
+  readonly documentStartedAt?: number | undefined
   /**
    * The script a dedicated worker runs, whose redirects Chromium doesn't announce: each shows only in the `ExtraInfo`
    * of the hop it ends (`unannouncedRedirects`).

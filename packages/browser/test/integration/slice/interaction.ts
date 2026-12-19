@@ -2959,7 +2959,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       it.effect("fills, clears and types into every kind of field", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>
-            `<input id="name" value="old"><textarea id="notes"></textarea><div id="rich" contenteditable="true">old</div><input id="day" type="date"><input id="keys"><div id="plain">plain</div>`
+            `<input id="name" value="old"><textarea id="notes"></textarea><div id="rich" contenteditable="true">old</div><input id="day" type="date"><input id="boxless-day" type="date" hidden><input id="keys"><div id="plain">plain</div>`
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
@@ -2977,6 +2977,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             assert.strictEqual(yield* page.locator("#day").readValue, "2026-10-23")
             yield* page.locator("#day").clear()
             assert.strictEqual(yield* page.locator("#day").readValue, "")
+            const boxless = page.locator("#boxless-day")
+            yield* boxless.fill("2026-10-23", { checks: { visible: false } })
+            assert.strictEqual(yield* boxless.readValue, "2026-10-23")
             const refused = yield* page.locator("#day").fill("soon").pipe(Effect.flip)
             assert(Locator.isLocatorError(refused) && refused.reason._tag === "InvalidInput", String(refused))
             const plain = yield* page.locator("#plain").fill("x").pipe(Effect.flip)
@@ -4772,6 +4775,75 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               target: yield* page.locator("#target").readValue,
               events: yield* page.locator("#events").readText
             }, { other: "keep", target: "old", events: "" })
+          })),
+        timeout
+      )
+
+      it.effect(
+        "reports NotVisible when clicking a boxless element with the visible check off",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}#hidden{visibility:hidden;width:80px;height:30px}#zero{width:0;height:0}</style><button id="none" style="display:none">None</button><div style="display:none"><button id="ancestor">Ancestor</button></div><button id="contents" style="display:contents"></button><br id="br"><div id="zero"></div><button id="hidden">Hidden</button>${out}${recordsClick}`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const rectCounts = yield* page.evaluateInMainWorld(() => ({
+              none: document.getElementById("none")!.getClientRects().length,
+              ancestor: document.getElementById("ancestor")!.getClientRects().length,
+              contents: document.getElementById("contents")!.getClientRects().length,
+              br: document.getElementById("br")!.getClientRects().length,
+              zero: document.getElementById("zero")!.getClientRects().length,
+              hidden: document.getElementById("hidden")!.getClientRects().length
+            }))
+            assert.strictEqual(rectCounts.none, 0)
+            assert.strictEqual(rectCounts.ancestor, 0)
+            assert.strictEqual(rectCounts.contents, 0)
+            assert.isAbove(rectCounts.br, 0)
+            assert.isAbove(rectCounts.zero, 0)
+            assert.isAbove(rectCounts.hidden, 0)
+
+            const clickOutcome = (selector: string, options: Parameters<Locator.Locator["click"]>[0]) =>
+              page.locator(selector).click(options).pipe(
+                Deadline.within("300 millis"),
+                Effect.match({
+                  onFailure: (error) =>
+                    Deadline.isTimeout(error)
+                      ? Option.match(error.last, {
+                        onNone: () => "Timeout(none)",
+                        onSome: ({ value }) => (value as { _tag?: string })._tag ?? "Timeout(unknown)"
+                      })
+                      : String(error),
+                  onSuccess: () => "clicked"
+                })
+              )
+
+            const outcomes = {
+              none: yield* clickOutcome("#none", { checks: { visible: false } }),
+              ancestor: yield* clickOutcome("#ancestor", { checks: { visible: false } }),
+              contents: yield* clickOutcome("#contents", { checks: { visible: false } }),
+              inViewportOff: yield* clickOutcome("#none", { checks: { visible: false, inViewport: false } }),
+              explicitPosition: yield* clickOutcome("#none", {
+                position: { x: 1, y: 1 },
+                checks: { visible: false, inViewport: false, receivesPointer: false }
+              }),
+              br: yield* clickOutcome("#br", { checks: { visible: false } }),
+              zero: yield* clickOutcome("#zero", { checks: { visible: false } })
+            }
+            const beforeHidden = yield* page.locator("#out").readText
+            yield* page.locator("#hidden").click({ checks: { visible: false, receivesPointer: false } })
+            const afterHidden = yield* page.locator("#out").readText
+            assert.deepStrictEqual(outcomes, {
+              none: "NotVisible",
+              ancestor: "NotVisible",
+              contents: "NotVisible",
+              inViewportOff: "NotVisible",
+              explicitPosition: "NotVisible",
+              br: "OutsideViewport",
+              zero: "OutsideViewport"
+            })
+            assert.strictEqual(beforeHidden, "nothing yet")
+            assert.notStrictEqual(afterHidden, "nothing yet")
           })),
         timeout
       )

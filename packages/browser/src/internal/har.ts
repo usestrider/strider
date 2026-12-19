@@ -140,6 +140,7 @@ export interface Load {
 /** What a recording asks for. */
 export interface Settings {
   readonly content: "embed" | "attach" | "omit"
+  readonly responseBodyLimit: ByteSize.ByteSize
   /** Whether requests' bodies are read, which only an export that can include them needs. */
   readonly requestBodies: boolean
   /** Whether each top-level document's title is read once it finishes loading. */
@@ -268,6 +269,7 @@ export const start = (
     )
     const hops = yield* FiberSet.make<void>().pipe(Scope.provide(own))
     let stopped = false
+    const responseBodyLimit = ByteSize.toNumberUnsafe(settings.responseBodyLimit)
     // Bodies are read as each hop ends, while the browser still has them
     const follow = (recorded: Recorded) => Effect.ensuring(read(recorded), Deferred.done(recorded.done, Exit.void))
     const read = Effect.fnUntraced(function*(recorded: Recorded) {
@@ -288,8 +290,11 @@ export const start = (
         settings.content !== "omit" && end._tag === "Finished" && Option.isSome(response) &&
         hasBody(response.value.status) && settings.skipResponses?.includes(recorded.request.resourceType) !== true
       ) {
+        const sizeKnown = Option.isSome(end.bodyBytes)
+        if (sizeKnown && end.bodyBytes.value > responseBodyLimit) return
         recorded.body = yield* runtime.model.adapter.responseBody(recorded.request.hop).pipe(
-          Effect.option
+          Effect.option,
+          Effect.map(Option.filter((bytes) => sizeKnown || bytes.length <= responseBodyLimit))
         )
       }
     })

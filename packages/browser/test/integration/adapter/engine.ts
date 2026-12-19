@@ -5486,19 +5486,21 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
           }), timeout)
         it.effect("checks actionability at each frame: ready, covered, disabled, scrolled into view", () =>
           Effect.gen(function*() {
-            const { send } = yield* open(
+            const { adapter, call, page, send } = yield* open(
               backend,
               `<button id="go">Go</button>
 <div style="position:relative"><button id="under">Under</button>
 <div style="position:absolute;inset:0;background:white" class="overlay">Saving</div></div>
 <button id="off" disabled>Off</button>
-<div style="height:3000px"></div><button id="far">Far</button>`
+<div style="height:3000px"></div><button id="far" onclick="this.dataset.clicked = 'yes'">Far</button>`,
+              countFrames(`document.querySelector("#far").hidden = false`)
             )
-            const act = (selector: string) =>
+            const act = (selector: string, checks = all, sample = false) =>
               send({
                 op: "act",
                 steps: [{ _tag: "Css", selector }],
-                checks: all,
+                checks,
+                sample,
                 cap: 1000,
                 action: { _tag: "Point", position: null, guard: false },
                 apply: false
@@ -5515,6 +5517,41 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
             const far = yield* act("#far")
             assert(far._tag === "Ready", JSON.stringify(far))
             assert.isTrue(far.scrolled)
+            const hide = yield* call(
+              `() => {
+              window.scrollTo(0, 0);
+              document.querySelector("#far").hidden = true;
+              document.querySelector("#off").hidden = true;
+            }`,
+              []
+            )
+            assert(hide._tag === "Value")
+            const immediate = { ...all, rendered: false, visible: false, stable: 0 }
+            const hiddenDisabled = yield* act("#off", immediate, true)
+            assert(hiddenDisabled._tag === "NotReady", JSON.stringify(hiddenDisabled))
+            assert.deepStrictEqual(hiddenDisabled.reason, { _tag: "Disabled" })
+            const shownLater = yield* act("#far", immediate)
+            assert(shownLater._tag === "Ready" && shownLater.point !== null, JSON.stringify(shownLater))
+            assert.isTrue(shownLater.scrolled)
+            const modifiers = { alt: false, control: false, meta: false, shift: false }
+            yield* adapter.dispatchInput(page, [
+              {
+                _tag: "Mouse",
+                type: "down",
+                ...shownLater.point,
+                button: "left",
+                clickCount: 1,
+                modifiers,
+                buttons: 1
+              },
+              { _tag: "Mouse", type: "up", ...shownLater.point, button: "left", clickCount: 1, modifiers, buttons: 0 }
+            ])
+            const clicked = yield* send({
+              op: "read",
+              steps: [{ _tag: "Css", selector: "#far" }],
+              read: { _tag: "Attribute", name: "data-clicked" }
+            })
+            assert.deepStrictEqual(clicked, { _tag: "Read", value: "yes" })
             const none = yield* act("#missing")
             assert(none._tag === "NotReady")
             assert.deepStrictEqual(none.reason, { _tag: "NoMatch" })

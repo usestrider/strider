@@ -21,6 +21,7 @@
  * Times come from the library's monotonic clock, never Effect's `Clock`; params are redacted under
  * the diagnostics preset in force at export.
  */
+import type * as ByteSize from "effect/ByteSize"
 import * as Cause from "effect/Cause"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -71,7 +72,8 @@ export const scriptResources: ReadonlyArray<NetworkRequest.ResourceType> = ["scr
 export interface Settings {
   readonly screenshots: "perAction" | "off"
   readonly screencast: "native" | { readonly polled: Duration.Input } | "off"
-  readonly network: boolean
+  /** The response body limit captured at startup, or undefined when network recording is off. */
+  readonly responseBodyLimit: ByteSize.ByteSize | undefined
   /** Whether the network keeps the bodies of the scripts a page loads, which the viewer never runs. */
   readonly scriptBodies: boolean
   readonly domSnapshots: boolean
@@ -769,10 +771,11 @@ export const start = Effect.fnUntraced(function*(
   }
 
   // Network entries, with their bodies, as a HAR records them, but for the scripts' unless asked
-  const network = settings.network
+  const network = settings.responseBodyLimit !== undefined
     ? Option.some(
       (yield* HarImpl.start(runtime, target.entry, {
         content: "attach",
+        responseBodyLimit: settings.responseBodyLimit,
         requestBodies: false,
         readTitles: false,
         ...(settings.scriptBodies ? {} : { skipResponses: scriptResources }),

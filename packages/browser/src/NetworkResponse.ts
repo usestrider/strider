@@ -400,13 +400,14 @@ export interface Filter {
 }
 
 /**
- * Reference to the largest response body a subscription collects; 10 MiB unless set.
+ * Reference to the largest response body a subscription or recording collects (10 MiB by default).
  *
  * **Details**
  *
- * It's read when a subscription with a `body` starts, and declared to the browser with it; `Har.record` and
- * `Trace.record` with `network` read it too. A larger body fails with `BodyUnavailable`, `why: "overLimit"`. The size
- * compared is the body as sent, content-coded, without its headers or transfer framing, where the browser counts
+ * A subscription with a `body`, a `Har.record` and a `Trace.record` with `network` each take their limit when they
+ * start and declare it to the browser. For a subscription, a larger body fails with `BodyUnavailable`,
+ * `why: "overLimit"`. For a recording, its entry is kept with the body omitted. The size compared is the body as
+ * sent, content-coded, without its headers or transfer framing, where the browser counts
  * it (Firefox, and Chromium and WebKit unless the body is content-coded and sent chunked or over HTTP/2 or
  * HTTP/3), and the body as read otherwise, which is decoded: a 38-byte gzip body that decodes to 4096 bytes is
  * held to the limit as 38 on Firefox and, chunked, as 4096 on Chromium and WebKit. The body of a response a route
@@ -423,7 +424,7 @@ export const BodyLimit: Context.Reference<ByteSize.ByteSize> = Context.Reference
 )
 
 /**
- * Sets the largest response body that the subscriptions started inside an effect collect.
+ * Sets the largest response body that subscriptions and recordings started inside an effect collect.
  *
  * **Example** (Collecting a large export)
  *

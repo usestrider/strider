@@ -5,6 +5,7 @@
 import { assert } from "@effect/vitest"
 import { Deadline, Expect } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
 import * as BrowserClock from "../../../src/internal/browserClock.ts"
 import * as Engine from "../../../src/internal/engine.ts"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
@@ -88,6 +89,34 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
       assert(
         error.history.some((entry) => (entry.value as { _tag: string })._tag === "NotVisible"),
         JSON.stringify(error.history)
+      )
+      assert.strictEqual(yield* frame.locator("#count").readText, "0")
+    }).pipe(Effect.scoped))
+
+  it.effect("reports NotVisible when clicking inside a display:none iframe with the visible check off", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      yield* page.goto(
+        fixtureUrl(
+          origin,
+          `<iframe id="none" style="display:none" src="${fixtureUrl(origin, counter("Hidden"))}"></iframe>`
+        ),
+        { waitUntil: "load" }
+      )
+      const frame = page.frame(page.locator("#none"))
+      const error = yield* frame.locator("button").click({ checks: { visible: false } }).pipe(
+        Deadline.within("1 second"),
+        Effect.flip
+      )
+      assert(Deadline.isTimeout(error), String(error))
+      assert.strictEqual(
+        Option.match(error.last, {
+          onNone: () => undefined,
+          onSome: ({ value }) => (value as { _tag?: string })._tag
+        }),
+        "NotVisible",
+        `${JSON.stringify(error.history)} (${error.message})`
       )
       assert.strictEqual(yield* frame.locator("#count").readText, "0")
     }).pipe(Effect.scoped))
@@ -243,7 +272,8 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
           origin,
           `<iframe id="hidden-wait" style="visibility:hidden" src="${fixtureUrl(origin, counter("Hidden"))}"></iframe>
 <iframe id="transparent-wait" style="opacity:0" src="${fixtureUrl(origin, counter("Transparent"))}"></iframe>
-<iframe id="hidden-click" style="visibility:hidden" src="${fixtureUrl(origin, counter("Click"))}"></iframe>`
+<iframe id="hidden-click" style="visibility:hidden" src="${fixtureUrl(origin, counter("Click"))}"></iframe>
+<iframe id="boxless-click" style="display:none" src="${fixtureUrl(origin, counter("Boxless"))}"></iframe>`
         ),
         { waitUntil: "load" }
       )
@@ -278,17 +308,20 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
         Effect.sync(() => Object.assign(adapter, { evaluate: evaluateAndReveal })),
         () => Effect.sync(() => Object.assign(adapter, { evaluate }))
       )
-      for (const id of ["hidden-wait", "transparent-wait", "hidden-click"]) {
+      for (const id of ["hidden-wait", "transparent-wait", "hidden-click", "boxless-click"]) {
         const frame = page.frame(page.locator(`#${id}`))
         const button = frame.getByRole("button", { name: "Add" })
         started = undefined
         const within = Deadline.within("3 seconds")
         if (id === "hidden-click") yield* within(button.click())
+        else if (id === "boxless-click") yield* within(button.click({ checks: { visible: false } }))
         else yield* within(Expect.toBeVisible(button))
         assert(started !== undefined, `${id} must watch the blocked iframe`)
         assert.isBelow((BrowserClock.now() - started) / 1e6, 1000, `${id} must wake before the round cap`)
       }
-      const clickFrame = page.frame(page.locator("#hidden-click"))
-      assert.strictEqual(yield* clickFrame.locator("#count").readText, "1")
+      for (const id of ["hidden-click", "boxless-click"]) {
+        const clickFrame = page.frame(page.locator(`#${id}`))
+        assert.strictEqual(yield* clickFrame.locator("#count").readText, "1")
+      }
     }).pipe(Effect.scoped))
 }
