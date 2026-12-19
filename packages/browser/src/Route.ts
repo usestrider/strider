@@ -817,6 +817,12 @@ const RouteErrorTypeId = "~@usestrider/browser/Route/RouteError"
 /**
  * Error for a route that couldn't be registered, or a body a handler couldn't read.
  *
+ * **Details**
+ *
+ * `pattern`, pattern-validation `InvalidInput` hints, and the `browser.route.pattern` span and trace attribute follow
+ * `Diagnostics.CurrentPreset`: under `"strict"`, credentials, query values, fragments, `data:` payloads, unparseable
+ * strings, and `RegExp` patterns are redacted or withheld.
+ *
  * @stability unstable
  * @category errors
  * @since 0.1.0
