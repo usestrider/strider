@@ -87,13 +87,16 @@ describe("Trace.exportTrace", () => {
       const origin = { _tag: "Page", page: page.id } as const
       const url = "https://reader:trace-password@example.test/script.js?token=trace-token#trace-fragment"
       const safeUrl = "https://example.test/script.js?token=REDACTED"
-      const message = `Failed to load "${url}", "javascript:void('message payload')", and 'data:text/plain,data payload'`
-      const corsText = `Access to fetch at '${url}' has been blocked by CORS policy for "data:text/plain,console payload".`
+      const message =
+        `Failed to load "${url}", 'javascript:void('message payload')', and 'data:text/plain,data payload'`
+      const corsText =
+        `Access to fetch at '${url}' has been blocked by CORS policy for "data:text/plain,console payload".\nRefused javascript:void('bare payload')`
       const stack = [
         `Error: ${message}`,
         `    at load (${url}:12:34)`,
         "    at run (javascript:void('trace script payload'):56:78)",
-        "    at data:text/javascript,traceDataPayload():90:12"
+        "    at data:text/javascript,traceDataPayload():90:12",
+        "    at eval (eval at run (javascript:void('eval payload'):1:2), <anonymous>:3:4)"
       ].join("\n")
       for (
         const exception of [
@@ -141,8 +144,10 @@ describe("Trace.exportTrace", () => {
             consoleText: events.filter((event) => event.type === "console").map((event) => event.text)
           }
         }))
-      const safeMessage = `Failed to load "${safeUrl}", "REDACTED", and 'data:REDACTED'`
-      const safeCorsText = corsText.replace(url, safeUrl).replace("data:text/plain,console payload", "data:REDACTED")
+      const safeMessage = `Failed to load "${safeUrl}", 'REDACTED', and 'data:REDACTED'`
+      const safeCorsText = corsText.replace(url, safeUrl)
+        .replace("data:text/plain,console payload", "data:REDACTED")
+        .replace("javascript:void('bare payload')", "REDACTED")
       assert.deepStrictEqual(exported, [
         {
           preset: "local",
@@ -159,7 +164,8 @@ describe("Trace.exportTrace", () => {
                 `Error: ${safeMessage}`,
                 `    at load (${safeUrl}:12:34)`,
                 "    at run (REDACTED:56:78)",
-                "    at data:REDACTED:90:12"
+                "    at data:REDACTED:90:12",
+                "    at eval (eval at run (REDACTED:1:2), <anonymous>:3:4)"
               ].join("\n")
             },
             { name: "Error", message: safeCorsText }
