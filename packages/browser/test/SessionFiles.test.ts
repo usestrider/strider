@@ -663,4 +663,78 @@ describe("session files", () => {
       fs.rmSync(temporary, { recursive: true, force: true })
     }
   })
+
+  it("refuses strider start --webkit --user-data-dir before creating the directory or spawning MiniBrowser", () => {
+    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
+    try {
+      const marker = path.join(temporary, "spawned")
+      const executable = path.join(temporary, "MiniBrowser")
+      fs.writeFileSync(executable, `#!/bin/sh\ntouch ${JSON.stringify(marker)}\nexit 1\n`)
+      fs.chmodSync(executable, 0o755)
+      const missingDir = path.join(temporary, "kept-profile")
+      const result = strider(
+        { XDG_RUNTIME_DIR: temporary, XDG_STATE_HOME: temporary },
+        "start",
+        "--name",
+        "wk-uda",
+        "--webkit",
+        executable,
+        "--user-data-dir",
+        missingDir
+      )
+      assert.isUndefined(result.error)
+      assert.notStrictEqual(result.status, 0)
+      assert.include(result.stderr, "BrowserError")
+      assert.include(result.stderr, "userDataDir is unsupported on WebKit")
+      assert.include(result.stderr, "StorageState")
+      assert.include(result.stderr, "WebKit.layerAttach")
+      assert.isFalse(fs.existsSync(missingDir), "must not create --user-data-dir on WebKit")
+      assert.isFalse(fs.existsSync(marker), "must not spawn MiniBrowser when --user-data-dir is refused")
+      assert.isFalse(
+        fs.existsSync(path.join(temporary, "strider", "wk-uda")),
+        "must clean up the session directory after launch refusal"
+      )
+    } finally {
+      fs.rmSync(temporary, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(process.platform !== "linux")(
+    "passes the session profile directory as temporaryDirectory when starting WebKit without --user-data-dir",
+    () => {
+      const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
+      try {
+        const recorded = path.join(temporary, "xdg-data-home")
+        const executable = path.join(temporary, "MiniBrowser")
+        fs.writeFileSync(
+          executable,
+          `#!/bin/sh\nprintf '%s' "$XDG_DATA_HOME" > ${JSON.stringify(recorded)}\nexit 1\n`
+        )
+        fs.chmodSync(executable, 0o755)
+        const result = strider(
+          { XDG_RUNTIME_DIR: temporary, XDG_STATE_HOME: temporary },
+          "start",
+          "--name",
+          "wk-tmp",
+          "--webkit",
+          executable
+        )
+        assert.isUndefined(result.error)
+        assert.notStrictEqual(result.status, 0)
+        assert.isTrue(fs.existsSync(recorded), `MiniBrowser should have run: ${result.stderr}`)
+        const xdgDataHome = fs.readFileSync(recorded, "utf8")
+        const expectedProfile = path.join(temporary, "strider", "wk-tmp", "profile")
+        assert.isTrue(
+          xdgDataHome.startsWith(path.join(expectedProfile, "strider-webkit-")) && xdgDataHome.endsWith("/data"),
+          `expected temporary profile under ${expectedProfile}, got ${xdgDataHome}`
+        )
+        assert.isFalse(
+          fs.existsSync(path.join(temporary, "strider", "wk-tmp")),
+          "must clean up the session directory after failed launch"
+        )
+      } finally {
+        fs.rmSync(temporary, { recursive: true, force: true })
+      }
+    }
+  )
 })

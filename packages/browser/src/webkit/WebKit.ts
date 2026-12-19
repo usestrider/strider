@@ -97,7 +97,9 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  * `ChildProcessSpawner` and `FileSystem`, which `NodeServices.layer` from `@effect/platform-node` provides. The
  * browser's inspector server listens on a local port, which Strider reaches through the `SocketConnector` in
  * context: provide one with `SocketConnector.layer` (`@usestrider/browser/protocol`). Each context is a browser
- * process of its own, with an ephemeral profile; the default context's process holds the browser's first tab.
+ * process of its own, with an ephemeral automation profile; the default context's process holds the browser's first
+ * tab. `userDataDir` fails with `Unsupported` before creating the directory or starting MiniBrowser (`temporaryDirectory`
+ * still chooses where each process's temporary XDG directories go).
  * The launch is the `Browser.launch` operation, from starting the browser to configuring its default context, so it
  * has the deadline around it, from `Deadline.within`, or else the default budget; a new context's process has its
  * `newContext`'s. A process still starting when that deadline passes fails with `Deadline.Timeout` and is stopped. The
@@ -129,6 +131,11 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  * **Gotchas**
  *
  * - WebKitGTK has no headless mode: `headless: true` fails with `InvalidInput`. Give it a display, such as Xvfb's.
+ * - `MiniBrowser --automation` is always ephemeral: `userDataDir` fails with `Unsupported` before directory creation or
+ *   launch, and `--profile-dir` in `args` fails with `InvalidInput`. Clicking and typing require a launched
+ *   MiniBrowser. Use `StorageState` to reuse cookies and storage between launches, and `temporaryDirectory` to
+ *   choose where temporary directories live. To inspect or navigate a persistent profile, use `layerAttach` with a
+ *   MiniBrowser started outside Strider with `--profile-dir`.
  * - Stock WebKit has no isolated worlds: `evaluate` fails with `Unsupported`, so use `evaluateInMainWorld`. The
  *   locator engine and init scripts run in the page's own world, where its scripts can see them.
  * - `alert`, `confirm`, and `prompt` dialogs arrive as `Unknown`, with their message: stock WebKit's Automation
