@@ -97,8 +97,7 @@ const primitive = (object: Runtime.RemoteObject): Adapter.RemoteValue => {
     case "boolean":
       return { type: "boolean", value: Boolean(object.value) }
     case "number": {
-      // JSON has no -0, so WebKit sends { type: "number", value: 0, description: "-0" };
-      // read special number descriptions before falling back to object.value.
+      // WebKit reports negative zero as value: 0 with description: "-0", so check the description first.
       const description = object.description ?? (Object.is(object.value, -0) ? "-0" : String(object.value))
       return {
         type: "number",

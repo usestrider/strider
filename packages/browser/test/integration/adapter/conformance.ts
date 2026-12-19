@@ -799,10 +799,11 @@ export const conformance = (backend: Backend) =>
                 result: "handle",
                 userActivation: false
               })
-              assert.deepStrictEqual(held, { _tag: "Value", value: expected }, source)
+              assert(held._tag === "Value", source)
+              assert.deepStrictEqual(held.value, expected, source)
               const same = yield* world.adapter.evaluate(realm, {
                 functionDeclaration: `(held) => Object.is(held, ${source})`,
-                arguments: [{ _tag: "Value", value: expected }],
+                arguments: [{ _tag: "Value", value: held.value }],
                 awaitPromise: false,
                 result: "value",
                 userActivation: false
