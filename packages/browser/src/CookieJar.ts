@@ -306,8 +306,8 @@ export interface CookieJar {
    *
    * **Gotchas**
    *
-   * A cookie with an empty name is set, and sent as its value alone, on Chromium and WebKit; Firefox refuses it as
-   * `Unsupported` (`cookies.nameless`). A cookie whose name and value are both empty is `InvalidInput`, since a
+   * A cookie with an empty name is set on Chromium and sent as its value alone. Firefox and stock WebKit refuse it
+   * with `Unsupported` (`cookies.nameless`). A cookie whose name and value are both empty is `InvalidInput`, since a
    * browser ignores one, and so is a `sameSite: "none"` cookie that isn't `secure`, which browsers refuse.
    *
    * A partitioned cookie is `Unsupported` on WebKit (`cookies.partitioned`). Firefox sets one in its top-level site's
@@ -336,7 +336,8 @@ export interface CookieJar {
    *
    * **Details**
    *
-   * A match that gives no field removes every cookie, as `clear` does.
+   * A match that gives no field matches every listed cookie. On stock WebKit, if any match has an empty name,
+   * the operation fails with `Unsupported` (`cookies.nameless`) before deleting any cookie.
    *
    * **Example** (Forgetting a cookie consent)
    *

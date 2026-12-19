@@ -228,7 +228,8 @@ misreports them.
 be emulated.
 
 **Cookies.** [`context.cookies`](/docs/pages/contexts#cookies-and-storage) lists only the cookies its open pages are
-sent, and a host's cookie is set as its domain's.
+sent. You can set a named cookie for a host before navigating to it. Setting an empty-name cookie or removing
+one with a cookie match fails with `Unsupported` (`cookies.nameless`).
 
 **Requests.** No `Cookie` header in request events, nor in
 [`headersSent`](/docs/events/network#sent-headers) except for a request a route continued that finishes; a routed
