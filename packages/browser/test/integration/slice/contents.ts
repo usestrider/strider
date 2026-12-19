@@ -11,6 +11,7 @@ import {
   ConsoleMessage,
   CookieJar,
   Deadline,
+  Diagnostics,
   Expect,
   JSHandle,
   Locator,
@@ -3095,7 +3096,7 @@ register(function (self, n) {
           }))
         }), timeout)
 
-      it.effect("finds test ids by pattern, and names the pattern when it matches several", () =>
+      it.effect("finds test ids by pattern and formats strict and local errors", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
@@ -3109,11 +3110,16 @@ register(function (self, n) {
             )
             assert.strictEqual(yield* page.getByTestId(/^row-/).count, 2)
             assert.strictEqual(yield* page.getByTestId(/^ROW-1$/i).readText, "a")
-            const error = reasonOf(
-              yield* Effect.exit(page.getByTestId(/^row-/i).readText)
-            ) as unknown as Locator.LocatorError
-            assert.strictEqual(error.reason._tag, "StrictViolation")
-            assert.strictEqual(error.locator, "page.getByTestId(/^row-/i)")
+            const readText = page.getByTestId(/^row-/i).readText
+            const strict = yield* Effect.flip(readText)
+            assert(Locator.isLocatorError(strict), String(strict))
+            assert.strictEqual(strict.reason._tag, "StrictViolation")
+            assert.strictEqual(strict.locator, "page.getByTestId(REDACTED)")
+
+            const local = yield* readText.pipe(Diagnostics.withPreset("local"), Effect.flip)
+            assert(Locator.isLocatorError(local), String(local))
+            assert.strictEqual(local.reason._tag, "StrictViolation")
+            assert.strictEqual(local.locator, "page.getByTestId(/^row-/i)")
           }))
         }), timeout)
 
