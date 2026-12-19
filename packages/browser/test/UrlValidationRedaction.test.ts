@@ -4,14 +4,22 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Diagnostics, Har, NetworkRequest, Route, Trace } from "@usestrider/browser"
+import { Browser, Diagnostics, Har, NetworkRequest, NetworkResponse, Route, Trace, type Url } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Zip from "effect/encoding/Zip"
+import * as Headers from "effect/http/Headers"
+import * as Option from "effect/Option"
+import type * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Tracer from "effect/Tracer"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import * as Adapter from "../src/internal/adapter.ts"
+import type * as Model from "../src/internal/model.ts"
+import * as Redaction from "../src/internal/redaction.ts"
+import * as Routes from "../src/internal/routes.ts"
+import type * as Runtime from "../src/internal/runtime.ts"
 
 const password = "example-password"
 const token = "secret-token"
@@ -849,4 +857,194 @@ describe("Additional wired APIs, traces, and edge cases", () => {
         }
       }
     })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.effect("strict trace export formats local-recorded opaque pattern and URL errors under strict", () =>
+    Effect.gen(function*() {
+      const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-local-to-strict-errors-"))
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const urlPattern = new URLPattern({
+          protocol: "https",
+          username: "reader",
+          password,
+          hostname: "example.test",
+          pathname: "/api/items",
+          search: `token=${token}`,
+          hash: "frag"
+        })
+        const opaquePattern = new URLPattern({ protocol: "data*", pathname: `${password}` })
+        const regex = new RegExp(`reader:${password}@example\\.test/api\\?token=${token}`)
+        const schemeless = `reader:${password}@example.test`
+
+        const cases: ReadonlyArray<
+          readonly [string, Effect.Effect<unknown, { readonly message: string }, Scope.Scope>]
+        > = [
+          ["URLPattern", page.route(urlPattern, () => Route.fallthrough, { times: 0 })],
+          ["opaque URLPattern", page.route(opaquePattern, () => Route.fallthrough, { times: 0 })],
+          ["RegExp", page.route(regex, () => Route.fallthrough, { times: 0 })],
+          ["unparseable route pattern", page.route(invalidPattern, () => Route.fallthrough)],
+          ["schemeless route pattern", page.route(schemeless, () => Route.fallthrough, { times: 0 })],
+          ["malformed CookieJar.listFor", page.context.cookies.listFor(malformedUrl)]
+        ]
+
+        const expected = new Map<string, string>()
+        for (const [label, effect] of cases) {
+          const strictError = yield* effect.pipe(Diagnostics.withPreset("strict"), Effect.flip)
+          assertNoSecrets(strictError.message, `strict ${label}`)
+          expected.set(label, strictError.message)
+        }
+
+        const trace = yield* Trace.record(page.context)
+        for (const [label, effect] of cases) {
+          yield* effect.pipe(Effect.withSpan(`case:${label}`), Diagnostics.withPreset("local"), Effect.flip)
+        }
+
+        const strictFile = path.join(folder, "strict.zip")
+        yield* trace.exportTrace(strictFile).pipe(Diagnostics.withPreset("strict"))
+        const strictFiles = yield* unzip(strictFile)
+        const strictTrace = strictFiles.get("trace.trace")!
+        assertNoSecrets(strictTrace, "strict exported trace")
+        const events = strictTrace.trim().split("\n").map((line) => JSON.parse(line))
+        for (const [label, strictMessage] of expected) {
+          const group = events.find((event) => event.type === "before" && event.title === `case:${label}`)
+          assert.isDefined(group, `missing group step for ${label}`)
+          const child = events.find((event) => event.type === "before" && event.parentId === group.callId)
+          assert.isDefined(child, `missing operation step for ${label}`)
+          const after = events.find((event) => event.type === "after" && event.callId === child.callId)
+          assert.strictEqual(after?.error?.message, strictMessage, `strict export mismatch for ${label}`)
+        }
+      })).pipe(
+        Effect.provide(Browser.layerTest("")),
+        Effect.ensuring(Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+      )
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("delayed requestBody and responseBody failures format RouteError.pattern under body-read preset", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const pattern = `https://reader:${password}@example.test/api?token=${token}#frag`
+      let registered: Model.RouteEntry | undefined
+      const unsupportedBody = (capability: string) =>
+        Effect.fail(
+          new Adapter.AdapterError({
+            reason: { _tag: "Unsupported", capability, hint: "unavailable" }
+          })
+        )
+      const owner: Routes.Owner = {
+        runtime: {
+          backend: "test",
+          model: {
+            adapter: {
+              declare: () => Effect.succeed("reg-1" as Adapter.RegistrationId),
+              pausedRequestBody: () => unsupportedBody("interception.requestBody"),
+              pausedResponseBody: () => unsupportedBody("interception.responseBody")
+            },
+            route: (_target: unknown, entry: Model.RouteEntry) =>
+              Effect.sync(() => {
+                registered = entry
+              })
+          }
+        } as unknown as Runtime.Runtime,
+        scope: { _tag: "Page", page: "page-1" as never },
+        routes: {
+          contextEntry: { state: { getUnsafe: () => ({ settings: { baseURL: undefined } }) } }
+        } as unknown as Model.PageEntry,
+        target: { _tag: "Page", id: "page-1" as never },
+        operation: "Page.route"
+      }
+
+      const observedPatterns: Array<string> = []
+      const observedErrors: Array<Route.RouteError> = []
+      // Register under "local", read responseBody under "strict"
+      yield* Routes.register(
+        owner,
+        pattern,
+        (intercepted) =>
+          Effect.gen(function*() {
+            const err = yield* intercepted.responseBody.pipe(Diagnostics.withPreset("strict"), Effect.flip)
+            assert.strictEqual(err._tag, "RouteError")
+            if (err._tag === "RouteError") {
+              observedPatterns.push(err.pattern)
+              observedErrors.push(err)
+            }
+            return yield* Route.continue
+          }),
+        "response",
+        undefined
+      ).pipe(Diagnostics.withPreset("local"))
+
+      assert.isDefined(registered)
+      const obligation = "ob-1" as Adapter.ObligationId
+      const paused: Model.PausedRequestEvent = {
+        _tag: "PausedRequest",
+        phase: "response",
+        request: new NetworkRequest.NetworkRequest({
+          hop: "req-1" as never,
+          url: "https://example.test/api" as Url.Url,
+          method: "GET",
+          resourceType: "fetch",
+          headerFields: [],
+          headers: Headers.empty,
+          initiator: { _tag: "Unattributed" },
+          cause: Option.none(),
+          wallTime: 0,
+          at: 0 as NetworkRequest.NetworkRequest["at"]
+        }),
+        response: Option.some(
+          new NetworkResponse.NetworkResponse({
+            hop: "req-1" as never,
+            url: "https://example.test/api" as Url.Url,
+            status: 200 as NetworkResponse.StatusCode,
+            statusText: "OK",
+            httpVersion: Option.none(),
+            serverAddress: Option.none(),
+            securityDetails: Option.none(),
+            headerFields: [],
+            headers: Headers.empty,
+            servedBy: "network",
+            at: 0 as NetworkResponse.NetworkResponse["at"]
+          })
+        ),
+        challenge: Option.none()
+      }
+
+      yield* registered!.ask(obligation, paused, undefined)
+      assert.deepStrictEqual(observedPatterns, ["https://example.test/api?token=REDACTED"])
+      assertNoSecrets(observedErrors[0]!.message, "delayed responseBody RouteError")
+      assert.include(
+        Redaction.errorMessage(observedErrors[0], observedErrors[0]!.message, "local"),
+        password,
+        "attached formatter renders local preset on demand"
+      )
+
+      // Register under "strict", read requestBody under "local"
+      const requestPatterns: Array<string> = []
+      const requestErrors: Array<Route.RouteError> = []
+      yield* Routes.register(
+        owner,
+        pattern,
+        (intercepted) =>
+          Effect.gen(function*() {
+            const err = yield* intercepted.requestBody.pipe(Diagnostics.withPreset("local"), Effect.flip)
+            assert.strictEqual(err._tag, "RouteError")
+            if (err._tag === "RouteError") {
+              requestPatterns.push(err.pattern)
+              requestErrors.push(err)
+            }
+            return yield* Route.continue
+          }),
+        "request",
+        undefined
+      ).pipe(Diagnostics.withPreset("strict"))
+
+      yield* registered!.ask(
+        obligation,
+        { ...paused, phase: "request", response: Option.none() },
+        undefined
+      )
+      assert.deepStrictEqual(requestPatterns, [pattern])
+      assertNoSecrets(
+        Redaction.errorMessage(requestErrors[0], requestErrors[0]!.message, "strict"),
+        "attached formatter redacts local body error under strict export"
+      )
+    })))
 })

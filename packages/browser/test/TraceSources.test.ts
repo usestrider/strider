@@ -374,6 +374,20 @@ it.effect("records the construction caller of a preconstructed Page.goto", () =>
     assert.strictEqual(step.stack[0].line, line + 1)
   })).pipe(Effect.provide(Browser.layerTest(""))))
 
+it.effect("records the construction caller of a preconstructed Frame.goto", () =>
+  Effect.scoped(Effect.gen(function*() {
+    const page = yield* Browser.newPage()
+    const frame = yield* page.frameById(page.id)
+    const navigate = frame.goto("https://example.test/")
+    const { events } = yield* scenario(Effect.asVoid(Effect.exit(navigate)), undefined, page.id)
+    const step = events.find((event) => event.type === "before" && event.title === "Frame.goto")
+    assert.isDefined(step)
+    const lines = readFileSync(file, "utf8").split("\n")
+    const line = lines.findIndex((line) => line.includes("const navigate = frame.goto("))
+    assert.strictEqual(step.stack?.[0]?.file, file)
+    assert.strictEqual(step.stack[0].line, line + 1)
+  })).pipe(Effect.provide(Browser.layerTest(""))))
+
 it("filters both source and distribution library frames before selecting the caller", () => {
   const prepare = Error.prepareStackTrace
   try {
