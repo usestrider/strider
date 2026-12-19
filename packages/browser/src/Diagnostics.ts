@@ -5,7 +5,7 @@
  * sent. `CurrentPreset` decides how much of a URL or URL pattern is shown: in an operation's span attributes, wherever
  * Effect's logger, formatter, or inspection shows a `NetworkRequest` or `NetworkResponse`, in the errors of connecting
  * to a browser's endpoint, in URL and URL-pattern validation errors, in navigation and tag insertion failures,
- * in `RouteError.pattern`, in route handler warnings and event-wait timeout hints, and in exported traces.
+ * in `RouteError.pattern`, in route warnings and event-wait timeout hints, and in exported traces.
  * Under `"strict"`, the default, `url.full` keeps a URL's origin and path with each query value redacted. Diagnostics
  * such as validation errors, navigation and tag insertion failures, and event-wait hints also withhold unparseable
  * or unsafe inputs. Under `"local"`, these diagnostics show the full URL or pattern.
@@ -184,7 +184,7 @@ export class Diagnostics extends Schema.Class<Diagnostics>("@usestrider/browser/
  *
  * - `"strict"`: ordinary URLs (`url.full`, logs, inspection) keep their origin and path, with each query value
  *   `REDACTED` and no credentials or fragment. URL and pattern validation diagnostics, navigation and tag insertion
- *   failures, route handler warnings, event-wait hints, invalid CLI `--site` errors, and toolkit `control` mismatches
+ *   failures, route warnings, event-wait hints, invalid CLI `--site` errors, and toolkit `control` mismatches
  *   also redact or withhold unparseable or non-authority URLs, `javascript:` and unsafe `about:` URLs, `data:`
  *   payloads, and opaque patterns. For production, exported traces, and agents.
  * - `"local"`: URL and pattern redaction is off. For a developer's own machine.
@@ -238,10 +238,11 @@ export type Preset = typeof Preset.Type
  * attributes. The URL rules apply to each URL in `ping` and `srcset`. A recognizable URL in an ordinary
  * attribute follows the same policy, and labels such as `Tel:` or `About: our team` stay visible.
  *
- * Route handler warnings use the preset at registration. Event-wait hints use the preset at subscription. Invalid
- * CLI `--site` values and toolkit `control` mismatches use the preset in force when the command runs. Exported
- * traces read it at `exportTrace` time for step params (including `browser.route.pattern`) and recorded step error
- * messages, including event-wait timeouts.
+ * Route warnings use the preset at registration. A warning about a refused decision uses the deciding route's
+ * preset. A warning about pending changes that couldn't be applied uses the preset of the last route to update
+ * those changes. Event-wait hints use the preset at subscription. Invalid CLI `--site` values and toolkit
+ * `control` mismatches use the preset in force when the command runs. Exported traces read it at `exportTrace` time
+ * for step params (including `browser.route.pattern`) and recorded step error messages, including event-wait timeouts.
  *
  * @stability unstable
  * @category references

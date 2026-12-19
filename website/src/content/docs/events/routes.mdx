@@ -98,6 +98,9 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
   own interruption. A handler interrupted because its route's scope closed falls through to the routes below
   instead, with nothing logged.
 
+Warnings use the [diagnostics preset](/docs/errors#secrets-and-urls) from the route's registration. If pending
+`fallthroughWith` changes can't be applied, the warning uses the preset of the last route to update those changes.
+
 Each decision is an Effect, so a handler returns it directly. After other work in a generator, use
 `return yield*` to return its decision, as in the response handler below.
 
