@@ -2154,7 +2154,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 const pageNestedReq = yield* NetworkRequest.next(page, { url: `${origin}/json?worker=nested` })
                 const ctxNestedReq = yield* NetworkRequest.next(page.context, { url: `${origin}/json?worker=nested` })
 
-                yield* page.goto(url)
+                yield* page.goto(url, { waitUntil: "domContentLoaded" })
                 yield* page.evaluateInMainWorld(() => (window as any).workersDone)
 
                 const mainWorker = yield* mainWorkerNext
