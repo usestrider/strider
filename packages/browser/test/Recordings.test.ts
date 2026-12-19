@@ -251,19 +251,31 @@ describe("Trace.exportTrace", () => {
 
   it.effect("keeps standalone schemes and redacts script payloads starting with punctuation", () =>
     Effect.gen(function*() {
-      const prose = ["Unexpected data:", "Sources (data:) [blob:] 'javascript:' and “data:”."]
+      const prose = [
+        "Unexpected data:",
+        "Sources (data:) [blob:] 'javascript:' and “data:”.",
+        "Policy 'img-src data:; script-src blob:; frame-src about: view-source:;' still applies."
+      ]
       const scripts = [
         "Refused to run javascript:!flag",
         "Refused to run javascript:'script payload'",
-        "Refused to load data:,data payload"
+        "Refused to load data:, data payload",
+        "Refused to load “data:;base64,c2NyaXB0” and run 'javascript:;void(0)'.",
+        "Refused to load “blob:https://example.test/trace-id” and blob:null/trace-id."
       ]
       const exceptions = [...prose, ...scripts].map((message) => ({ name: "Error", message }))
       const { local, strict } = yield* exportedPageErrors(exceptions)
       assert.deepStrictEqual(local, exceptions)
       assert.deepStrictEqual(
         strict,
-        [...prose, "Refused to run REDACTED", "Refused to run REDACTED", "Refused to load data:REDACTED"]
-          .map((message) => ({ name: "Error", message }))
+        [
+          ...prose,
+          "Refused to run REDACTED",
+          "Refused to run REDACTED",
+          "Refused to load data:REDACTED",
+          "Refused to load “data:REDACTED” and run 'REDACTED'.",
+          "Refused to load “REDACTED” and REDACTED."
+        ].map((message) => ({ name: "Error", message }))
       )
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest("").pipe(Layer.provideMerge(NodeServices.layer)))))
 
