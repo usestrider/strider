@@ -101,6 +101,9 @@
             GBM_BACKENDS_PATH = "${pkgs.mesa}/lib/gbm";
             LIBGL_ALWAYS_SOFTWARE = "1";
             GALLIUM_DRIVER = "llvmpipe";
+            # Cairo keeps MiniBrowser's GTK4 window renderer from compiling llvmpipe shaders in each fresh
+            # XDG_CACHE_HOME or probing host Vulkan ICDs. WebKitWebProcess still uses llvmpipe for WebGL/WebGL2.
+            GSK_RENDERER = "cairo";
             # Minimal pinned GStreamer plugins for WebKitGTK audio/video playback; omit gst-plugins-bad
             # (its OpenAL plugin stalls on PipeWire and its VA plugin probes host VA-API)
             GST_PLUGIN_SYSTEM_PATH_1_0 = lib.makeSearchPath "lib/gstreamer-1.0" [

@@ -75,8 +75,10 @@ emulation; attached, input, dialogs, file choosers and new pages too (`WebKit.la
   before a handler's files arrive; files for a chooser whose input is in a closed shadow root are refused. A context's cookie list is what its open pages are sent. A MiniBrowser from Nix needs
   `GIO_EXTRA_MODULES` naming `glib-networking`'s modules, or HTTPS fails with "TLS support is not available",
   `shared-mime-info`'s `share` on `XDG_DATA_DIRS`, or a file set from a local path has an empty `type` and `file:` HTML loads fail,
-  Mesa's driver paths (`LIBGL_DRIVERS_PATH`, `__EGL_VENDOR_LIBRARY_FILENAMES`, `GBM_BACKENDS_PATH`, with `LIBGL_ALWAYS_SOFTWARE=1` and `GALLIUM_DRIVER=llvmpipe` for software GL) when no host OpenGL driver is installed, or WebGL hangs, and
-  GStreamer plugins (`gstreamer.out`, `gst-plugins-base`, `gst-plugins-good`, `gst-libav` on `GST_PLUGIN_SYSTEM_PATH_1_0`), or `<audio>` and `<video>` playback hangs.
+  Mesa's driver paths (`LIBGL_DRIVERS_PATH`, `__EGL_VENDOR_LIBRARY_FILENAMES`, `GBM_BACKENDS_PATH`, with `LIBGL_ALWAYS_SOFTWARE=1` and `GALLIUM_DRIVER=llvmpipe` for software GL) when no host OpenGL driver is installed, or WebGL hangs,
+  and GStreamer plugins (`gstreamer.out`, `gst-plugins-base`, `gst-plugins-good`, `gst-libav` on `GST_PLUGIN_SYSTEM_PATH_1_0`), or `<audio>` and `<video>` playback hangs.
+  With software GL, `GSK_RENDERER=cairo` keeps the MiniBrowser's GTK4 window renderer on Cairo while the web
+  process uses llvmpipe for WebGL.
 - **Errors are per module, with a reason.** Recover with
   `Effect.catchReason("LocatorError", "StrictViolation", …)`. Any operation can also fail with `TargetGone` or
   `Timeout`, which says how far it got (`timeout.phase`); a `waitFor` on a value that settled for good, such as a

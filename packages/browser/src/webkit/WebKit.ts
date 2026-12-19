@@ -154,6 +154,8 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  * - A MiniBrowser from Nix needs Mesa's driver paths (`LIBGL_DRIVERS_PATH`, `__EGL_VENDOR_LIBRARY_FILENAMES`,
  *   `GBM_BACKENDS_PATH`, with `LIBGL_ALWAYS_SOFTWARE=1` and `GALLIUM_DRIVER=llvmpipe` for software rendering) on
  *   machines without `/run/opengl-driver` or system OpenGL drivers, or WebGL hangs.
+ *   Set `GSK_RENDERER=cairo` with software GL to keep the MiniBrowser's GTK4 window renderer on Cairo while its
+ *   web process uses llvmpipe for WebGL and WebGL2.
  * - A MiniBrowser from Nix needs GStreamer plugins (`gstreamer.out`, `gst-plugins-base`, `gst-plugins-good`, and
  *   `gst-libav` on `GST_PLUGIN_SYSTEM_PATH_1_0`) for `<audio>` and `<video>` playback, which otherwise hangs; other
  *   distributions install them on GStreamer's default plugin path.
