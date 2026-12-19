@@ -141,19 +141,33 @@ interface VideoFailure {
   readonly cause: Cause.Cause<unknown>
 }
 
-const scriptUrl = /(?:data|javascript):/.source
-const diagnosticUrl = /(?:[a-z][a-z\d+.-]*:\/\/|(?:about|blob|data|javascript|view-source):)/.source
-const scriptPayload = String.raw`${scriptUrl}(?:\\[^\r\n]|[^\\\r\n])*?`
-const quotedScript = String.raw`(?<quote>["'\x60])${scriptPayload}\k<quote>|“${scriptPayload}”|‘${scriptPayload}’`
-// Treat a closing quote or bracket after a scheme as a delimiter only when it ends the token.
-const bareUrlContent = /(?!(?:["'`”’)\]}>]+[.,:;!?]*)?(?:\s|$))/.source
+const urlScheme = /[a-z][a-z\d+.-]*:/.source
+const authorityUrl = String.raw`${urlScheme}\/\/`
+// A closing quote or bracket can end a scheme token, with sentence punctuation after it.
+const tokenEnd = /(?:["'`”’)\]}>]+[.,:;!?]*)?(?:\s|$)/.source
+// In prose, a data URL has a comma after its media type, and a blob URL has an origin.
+const dataUrl = /data:[^\s,"'`“”‘’<>()[\]{}]*,/.source
+const diagnosticUrl = String
+  .raw`(?:${authorityUrl}|about:(?!;?${tokenEnd})|blob:(?=${authorityUrl}|null\/)|view-source:(?=${urlScheme}))`
+const quoteEnd = /(?=\)*(?:$|[\s,.:;!?\]<>]))/.source
+// A quoted data URL can have spaces in its header. Find its comma before the closing quote.
+const quotedScriptBody = (close: string) => {
+  const dataHeader = String.raw`(?:\\[^\r\n]|(?!${close}${quoteEnd})[^\\,\r\n])*`
+  return String.raw`(?:data:${dataHeader},|javascript:)(?:\\[^\r\n]|[^\\\r\n])*?${close}`
+}
+const asciiQuote = String.raw`\k<quote>`
+const quotedScript = String.raw`(?<quote>["'\x60])${quotedScriptBody(asciiQuote)}|“${quotedScriptBody("”")}|‘${
+  quotedScriptBody("’")
+}`
 const diagnosticUrls = new RegExp(
   String
-    .raw`(${quotedScript})(?=\)*(?:$|[\s,.:;!?\]<>]))|\b(?:(${scriptUrl}${bareUrlContent}[^\r\n]*)|${diagnosticUrl}${bareUrlContent}[^\s"“”‘’<>]*)`,
+    .raw`(${quotedScript})${quoteEnd}|\b(?:((?:${dataUrl}|javascript:(?!${tokenEnd}))[^\r\n]*)|${diagnosticUrl}[^\s"“”‘’<>]*)`,
   "gi"
 )
+// A V8 location identifies the URL even when its spelling would be ambiguous in prose.
+const frameUrl = String.raw`(?:${authorityUrl}|(?:about|blob|data|javascript|view-source):)`
 const stackFrameUrl = new RegExp(
-  String.raw`(^[ \t]+at (?:async )?|^[ \t]+at .*? \()(${diagnosticUrl}.*?)(:\d+:\d+)((?:\), <anonymous>:\d+:\d+)*\)?)$`,
+  String.raw`(^[ \t]+at (?:async )?|^[ \t]+at .*? \()(${frameUrl}.*?)(:\d+:\d+)((?:\), <anonymous>:\d+:\d+)*\)?)$`,
   "i"
 )
 
