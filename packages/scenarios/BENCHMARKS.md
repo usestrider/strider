@@ -402,12 +402,12 @@ pnpm profile:screenshot --mode uninstrumented --output .data/benchmarks/screensh
 ```
 
 The Strider-only `uninstrumented` mode times the five screenshot workloads through the ordinary Chromium
-layer. `wire` records pipe receipt, UTF-8 decoding, JSON parsing and base64 decoding from the running
-operation. `trace` adds Chromium's `devtools,viz` events to time synchronization, readback, result transfer
+layer. `wire` records pipe receipt, UTF-8 decoding, JSON parsing, and base64 decoding from the running
+operation. `trace` adds Chromium's `devtools,viz` events to time synchronization, readback, result transfer,
 and PNG encoding. It checks trace completeness and bounds the offset between the native and host clocks.
 The interval from PNG encode completion to the first host pipe chunk includes response serialization and
 pipe delivery. Its bounds describe the combined interval. The report also includes commands sent before,
-between and after captures. Workload verification stays outside timing. The dense case reconstructs
+between, and after captures. Workload verification stays outside timing. The dense case reconstructs
 every PNG row and checks every seeded pixel. The solid large and element cases check the dimensions
 and first pixel's color.
 
@@ -427,9 +427,9 @@ nix develop .#integration --ignore-environment --keep TERM --command \
 
 This headed Chromium probe uses a private Xvfb display with Openbox and reads X11 window properties using
 `xprop`. Pass `--openbox` and `--xprop` to select the executables when needed. The probe checks the
-browser's window bounds, the native minimized state and document visibility around capture. Once the
+browser's window bounds, the native minimized state, and document visibility around capture. Once the
 window is confirmed minimized, it changes the fixture twice and verifies fresh pixels and exact PNG
-dimensions for viewport, clip and element captures at CSS and device scale, using the runtime device pixel
+dimensions for viewport, clip, and element captures at CSS and device scale, using the runtime device pixel
 ratio. The report records the native window proofs and the actual launch arguments. Use
 `--screenshot-surface on --continue-on-error` for a
 bounded opt-in contrast that records individual capture failures and exits unsuccessfully if any step fails.
