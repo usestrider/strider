@@ -594,6 +594,87 @@ describe("Additional wired APIs, traces, and edge cases", () => {
       }
     })).pipe(Effect.provide(Browser.layerTest(""))))
 
+  for (const protocol of ["data*", "javascript*", "blob", "user", "*"]) {
+    it.effect(`withholds opaque pathname text for a ${protocol} route pattern`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const pattern = new URLPattern({ protocol, pathname: "sample-payload" })
+        const { spans, tracer } = captureSpans()
+        const error = yield* page.route(pattern, () => Route.fallthrough, { times: 0 }).pipe(
+          Effect.withTracer(tracer),
+          Effect.flip
+        )
+        assert.strictEqual(error._tag, "RouteError")
+        if (error._tag !== "RouteError") return
+        const span = spans.find((span) => span.name === "Page.route")
+        assert.isDefined(span)
+        assert.notInclude(error.pattern, "sample-payload")
+        assert.notInclude(String(span!.attributes["browser.route.pattern"]), "sample-payload")
+      })).pipe(Effect.provide(Browser.layerTest(""))))
+  }
+
+  it.effect("withholds an opaque string even when it resembles a displayed URLPattern", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const pattern = "URLPattern { protocol: \"https\", pathname: \"/items\" }"
+      const error = yield* page.route(pattern, () => Route.fallthrough, { times: 0 }).pipe(Effect.flip)
+      assert.strictEqual(error._tag, "RouteError")
+      if (error._tag === "RouteError") assert.strictEqual(error.pattern, "REDACTED")
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.effect("unreadable runtime filter objects fail with InvalidInput", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const { proxy, revoke } = Proxy.revocable({}, {})
+      revoke()
+      const error = yield* page.route(proxy as string, () => Route.fallthrough).pipe(Effect.flip)
+      assert.strictEqual(error._tag, "RouteError")
+      if (error._tag === "RouteError") assert.strictEqual(error.reason._tag, "InvalidInput")
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.effect("strict trace export formats failed route steps under the export preset", () =>
+    Effect.gen(function*() {
+      const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-route-error-"))
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const pattern = "https://example.test/items?count=42"
+        const register = page.route(pattern, () => Route.fallthrough, { times: 0 })
+        const strictError = yield* register.pipe(Diagnostics.withPreset("strict"), Effect.flip)
+        const trace = yield* Trace.record(page)
+        yield* register.pipe(Diagnostics.withPreset("local"), Effect.flip)
+        const file = path.join(folder, "trace.zip")
+        yield* trace.exportTrace(file).pipe(Diagnostics.withPreset("strict"))
+        const files = yield* unzip(file)
+        const events = files.get("trace.trace")!.trim().split("\n").map((line) => JSON.parse(line))
+        const call = events.find((event) => event.type === "before" && event.title === "Page.route")
+        assert.isDefined(call)
+        const after = events.find((event) => event.type === "after" && event.callId === call.callId)
+        assert.strictEqual(after?.error?.message, strictError.message)
+      })).pipe(
+        Effect.provide(Browser.layerTest("")),
+        Effect.ensuring(Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+      )
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("event URL filters reject a RegExp as InvalidInput", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage({ baseURL: "https://example.test/" })
+      const error = yield* NetworkRequest.history(page, { url: /items/ as unknown as string }).pipe(Effect.flip)
+      assert.strictEqual(error._tag, "SubscriptionError")
+      if (error._tag === "SubscriptionError") assert.strictEqual(error.reason._tag, "InvalidInput")
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.effect("WebSocket routes reject a RegExp as InvalidInput", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage({ baseURL: "https://example.test/" })
+      const pattern = /items/ as unknown as string
+      const error = yield* page.routeWebSocket(pattern, (socket) => socket.fail, {
+        implementation: "script"
+      }).pipe(Effect.flip)
+      assert.strictEqual(error._tag, "WebSocketRouteError")
+      if (error._tag === "WebSocketRouteError") assert.strictEqual(error.reason._tag, "InvalidInput")
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
   it.effect("exported trace params redact browser.route.pattern under strict and preserve it under local", () =>
     Effect.gen(function*() {
       const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-route-trace-"))
