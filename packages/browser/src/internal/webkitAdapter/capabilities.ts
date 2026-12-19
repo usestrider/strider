@@ -239,7 +239,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("cookies.partitioned", "unsupported", ["WebKit doesn't report partitioned cookies"]),
       entry("cookies.partitioned.reported", "unsupported", ["WebKit doesn't report partitioned cookies"]),
       entry("cookies.partitioned.crossSiteAncestor", "unsupported", ["WebKit doesn't report partitioned cookies"]),
-      entry("cookies.nameless", "supported"),
+      entry("cookies.nameless", "unsupported", [
+        "WebKit's Storage inspector rejects empty names when setting cookies and treats them as wildcards when deleting"
+      ]),
       entry("storageState.opfs", "unsupported", [
         "the MiniBrowser has no navigator.storage, so no origin-private file system"
       ]),

@@ -281,7 +281,7 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
             if (!(yield* supports("cookies.nameless"))) {
               const error = yield* Effect.flip(set)
               assert(error._tag === "CookieJarError")
-              const unsupported = { _tag: "Unsupported", capability: "cookies.nameless" }
+              const unsupported = { _tag: "Unsupported", capability: "cookies.nameless" } as const
               assert.include(error.reason, unsupported)
               const page = yield* context.newPage
               yield* page.goto(origin, { waitUntil: "load" })

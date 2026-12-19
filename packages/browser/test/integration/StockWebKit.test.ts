@@ -17,7 +17,6 @@ import * as Fiber from "effect/Fiber"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
-import * as Redacted from "effect/Redacted"
 import * as Stream from "effect/Stream"
 import * as net from "node:net"
 import { site } from "./adapter/harness.ts"
@@ -280,7 +279,10 @@ describe("Stock WebKit, attached through its remote inspector", () => {
             yield* tab.evaluateInMainWorld(() => {
               document.cookie = "unnamed; path=/"
             })
-            const listedNames = Effect.map(context.cookies.list, (cookies) => cookies.map((cookie) => cookie.name).sort())
+            const listedNames = Effect.map(
+              context.cookies.list,
+              (cookies) => cookies.map((cookie) => cookie.name).sort()
+            )
             assert.deepStrictEqual(yield* listedNames, ["", "who"])
             for (const name of ["", /^(?:who)?$/]) {
               const remove = yield* Effect.exit(context.cookies.remove({ name }))
@@ -297,20 +299,24 @@ describe("Stock WebKit, attached through its remote inspector", () => {
             assert.deepStrictEqual([...full.subarray(1, 4)], [0x50, 0x4e, 0x47])
 
             // Write a cookie for localhost while the only open page is on 127.0.0.1.
+            const title = yield* tab.evaluateInMainWorld(() => document.title)
             const expires = DateTime.makeUnsafe(Math.floor(Date.now() / 1000) * 1000 + 3600000)
             yield* context.cookies.set({
               name: "remote",
               value: "kept",
               scope: { url: crossSite },
               expires,
-              sameSite: "strict"
+              sameSite: "lax"
             })
-            assert.strictEqual(yield* tab.evaluateInMainWorld(() => document.title), "made")
+            assert.strictEqual(yield* tab.evaluateInMainWorld(() => document.title), title)
             yield* tab.goto(crossSite, { waitUntil: "load" })
             const [remote] = yield* context.cookies.list
-            assert.include(remote, { name: "remote", domain: "localhost", path: "/" })
-            assert.deepStrictEqual(remote?.expires, Option.some(expires))
-            assert.deepStrictEqual(remote?.sameSite, Option.some("strict"))
+            assert.isDefined(remote)
+            assert.strictEqual(remote.name, "remote")
+            assert.strictEqual(remote.domain, "localhost")
+            assert.strictEqual(remote.path, "/")
+            assert.deepStrictEqual(remote.expires, Option.some(expires))
+            assert.deepStrictEqual(remote.sameSite, Option.some("lax"))
             assert.strictEqual(yield* tab.evaluateInMainWorld(() => document.cookie), "remote=kept")
             yield* context.cookies.remove({ name: "remote" })
             assert.deepStrictEqual(yield* context.cookies.list, [])
