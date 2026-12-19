@@ -220,9 +220,15 @@ left out of it, and of spans and logs. A diagnostics preset sets how much of a U
 default `strict` preset, ordinary URLs (`url.full`, logs, and inspection) keep the origin and path, redact query values,
 and drop credentials and fragments, while URL and pattern `InvalidInput` errors, `RouteError.pattern`, and
 `browser.route.pattern` span or trace attributes also withhold unparseable inputs, `javascript:` and unsafe `about:`
-URLs, non-authority URLs, `data:` payloads, non-hierarchical `URLPattern` objects, and `RegExp` route patterns. To see
-URLs and patterns whole while debugging on your own machine, apply `Diagnostics.withPreset("local")` where a debug run
-starts, not inside a step:
+URLs, non-authority URLs, `data:` payloads, non-hierarchical `URLPattern` objects, and `RegExp` route patterns.
+
+Navigation, script tag, and style tag failures use the preset active when the failure occurs. Their messages and
+encoded reason fields show the same URL. Under `strict`, a withheld navigation URL is `None` and a withheld tag URL
+is `REDACTED`. CSP keywords such as `inline` stay visible. A trace uses the preset active at export for the recorded
+error message.
+
+To see URLs and patterns whole while debugging on your own machine, apply `Diagnostics.withPreset("local")` where a
+debug run starts:
 
 ```ts title="debug.ts"
 import { NodeRuntime, NodeServices } from "@effect/platform-node"

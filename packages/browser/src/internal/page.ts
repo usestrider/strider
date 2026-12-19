@@ -102,7 +102,7 @@ const frameTree = (page: Target.NavigableId, state: Model.PageState): Page.Frame
 }
 
 const pageError = (operation: string, reason: Page.PageErrorReason, id: Diagnostics.OperationId) =>
-  new Page.PageError({ operation, reason, diagnostics: Operation.diagnostics(id) })
+  Redaction.withReasonMessage(new Page.PageError({ operation, reason, diagnostics: Operation.diagnostics(id) }))
 
 /** What any handle for a page is made from: its runtime and entry, and how it gains access. */
 export interface ObservedOwner {

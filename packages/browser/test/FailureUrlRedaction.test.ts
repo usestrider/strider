@@ -51,7 +51,11 @@ const failureBackend = (outcome: Adapter.NavigationOutcome, reply: TagReply) =>
     }))
   )
 
-const networkFailure = { _tag: "Failed", error: "ERR_CONNECTION_REFUSED", errorDocument: Option.none() } as const
+const networkFailure = {
+  _tag: "Failed",
+  error: `ERR_CONNECTION_REFUSED: ${fullUrl}`,
+  errorDocument: Option.none()
+} as const
 const failedTag = { _tag: "Failed", url: fullUrl } as const
 const refusedTag = (blocked: string) => ({ _tag: "Refused", directive: "style-src-elem", blocked }) as const
 const download = { _tag: "Download", download: Option.none() } as const
@@ -84,6 +88,9 @@ describe("diagnostics for navigation and tag failures", () => {
           expect.soft(error.reason.url, "reason.url").toEqual(Option.some(visibleUrl))
           expect.soft(error.reason.message, "reason.message").toContain(visibleUrl)
           expect.soft(error.message, "PageError.message").toContain(visibleUrl)
+          if (error.reason._tag === "NavigationFailed") {
+            expect.soft(error.reason.netError, "reason.netError").toBe(`ERR_CONNECTION_REFUSED: ${visibleUrl}`)
+          }
 
           const encoded = Schema.encodeSync(Page.PageError)(error)
           expect.soft(encoded.reason, "encoded reason").toMatchObject({

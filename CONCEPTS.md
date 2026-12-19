@@ -438,7 +438,7 @@ contexts must not be enabled by a host until expiry cleanup is available.
 - **Projection for callers** (API.md):
   - **Success:** `Committed`, `SameDocument`, `Restored`, `Activated`. An HTTP 404/500 document is a successful commit.
   - **`back`/`forward`:** `NoOp{noHistoryEntry}` becomes `None`.
-  - **Failure:** everything else becomes `PageError` with a navigation reason (`NavigationFailed`, `NavigationCanceled`, `NavigationSuperseded`, `BecameDownload`, `NoContent`). `BecameDownload` and `NoContent` count as failures unless the call accepts them.
+  - **Failure:** everything else becomes `PageError` or `FrameError` with a navigation reason (`NavigationFailed`, `NavigationCanceled`, `NavigationSuperseded`, `BecameDownload`, `NoContent`). The reason's optional URL follows the failure's diagnostics preset. `BecameDownload` and `NoContent` count as failures unless the call accepts them.
   - **Accepted outcomes** (built): `goto({ accept })` returns a download as `BecameDownload{id, url}` and a 204 or 205 as `NoContent{id, url, response}`, variants of `PageNavigation` that nothing else returns.
   - **`waitUntil`:** a navigation resolves at commit. `domContentLoaded` or `load`, when asked for, waits on the resulting document and generation within the same deadline.
 
