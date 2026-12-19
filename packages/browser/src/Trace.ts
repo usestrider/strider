@@ -192,9 +192,9 @@ export interface Recording extends Declaration.Registration {
  *   created with (`UserContext.Options.emulation`), or its page's context was; a setting it wasn't created with is
  *   left out. Its extra HTTP headers, credentials, and cookies are never written, nor emulation applied later with
  *   `emulate`, whose calls are steps.
- * - `exportTrace` writes a zip that trace.playwright.dev opens, with params redacted under
- *   `Diagnostics.CurrentPreset`. Under the strict preset, snapshots also redact password inputs and fields filled
- *   with `Redacted` text.
+ * - `exportTrace` writes a zip that trace.playwright.dev opens, with step params (including `browser.route.pattern`)
+ *   and recorded step error messages formatted under the `Diagnostics.CurrentPreset` active at `exportTrace` time.
+ *   Under the strict preset, snapshots also redact password inputs and fields filled with `Redacted` text.
  *
  * **Gotchas**
  *

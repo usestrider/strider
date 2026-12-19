@@ -84,6 +84,10 @@ export interface PageEntry {
   /** Whether the page's window has been given the system's focus, which its emulated focus checks it kept. */
   focusGiven?: boolean | undefined
   closing: L1Target.CloseReason | undefined
+  /** Serializes forced closes so concurrent calls send one close and keep the first reason. */
+  closeLock?: Semaphore.Semaphore | undefined
+  /** Set once `Automation.closeBrowsingContext` has answered, while the page's end event is still pending. */
+  closeConfirmed?: boolean | undefined
   ended: boolean
 }
 
@@ -155,6 +159,9 @@ export const closingOf = (state: State, realm: RealmEntry) => (): L1Target.Close
 export const closingReason = (state: State, page: PageEntry): L1Target.CloseReason | undefined =>
   page.closing ??
     (page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
+
+/** Serializes forced closes of `page` so concurrent calls do not clobber `closing` or send duplicate closes. */
+export const closeLock = (page: PageEntry) => page.closeLock ??= Semaphore.makeUnsafe(1)
 
 export interface NavigationEntry extends Kit.NavigationNode {
   readonly frame: FrameEntry
