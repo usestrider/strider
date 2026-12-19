@@ -25,7 +25,7 @@ import { pipeArguments } from "effect/Pipeable"
 import type * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Deadline from "../Deadline.ts"
-import type * as Diagnostics from "../Diagnostics.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import type * as JSHandle from "../JSHandle.ts"
 import type * as Locator from "../Locator.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
@@ -63,6 +63,7 @@ import type * as Model from "./model.ts"
 import * as Navigated from "./navigated.ts"
 import * as Navigation from "./navigation.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import * as Routes from "./routes.ts"
 import * as Runtime from "./runtime.ts"
 import * as Snapshots from "./snapshot.ts"
@@ -228,17 +229,37 @@ export interface Driven<E> {
     | undefined
 }
 
-/** What `goto`'s options ask of the adapter's navigation, or why its referer isn't one. */
+/** Why a `goto` URL didn't parse, formatted under the active diagnostics preset. */
+export const invalidGotoUrl = (
+  url: unknown,
+  base: string | undefined,
+  preset: Diagnostics.Preset
+): Reason.InvalidInput =>
+  new Reason.InvalidInput({
+    input: "url",
+    expected: base === undefined
+      ? "an absolute URL"
+      : `a URL, absolute or relative to ${Redaction.describeUrl(base, preset, "the context's baseURL")}`,
+    hint: base === undefined
+      ? `${Redaction.describeUrl(url, preset)} doesn't parse; a context's baseURL would resolve a relative one`
+      : `${Redaction.describeUrl(url, preset)} doesn't parse`
+  })
+
+/** Why a `goto` `referer` didn't parse, formatted under the active diagnostics preset. */
+export const invalidReferer = (referer: unknown, preset: Diagnostics.Preset): Reason.InvalidInput =>
+  new Reason.InvalidInput({
+    input: "referer",
+    expected: "an absolute URL",
+    hint: `${Redaction.describeUrl(referer, preset)} doesn't parse as one`
+  })
+
+/** What `goto`'s options ask of the adapter's navigation, or the rejected `referer` when it isn't a valid absolute URL. */
 export const navigateOptions = (
   options: Page.GotoOptions | undefined
-): Adapter.NavigateOptions | Reason.InvalidInput => {
+): Adapter.NavigateOptions | { readonly _tag: "InvalidReferer"; readonly referer: unknown } => {
   const referer = options?.referer
-  if (referer !== undefined && !URL.canParse(referer)) {
-    return new Reason.InvalidInput({
-      input: "referer",
-      expected: "an absolute URL",
-      hint: `${JSON.stringify(referer)} doesn't parse as one`
-    })
+  if (referer !== undefined && (typeof referer !== "string" || !URL.canParse(referer))) {
+    return { _tag: "InvalidReferer", referer }
   }
   return {
     referrer: referer === undefined ? Option.none() : Option.some(new URL(referer).href),
@@ -566,21 +587,20 @@ export const make = (owner: PageOwner): Page.Page => {
       const base = BaseUrl.of(entry)
       const parsed = BaseUrl.url(url, base)
       if (parsed === undefined) {
-        return Effect.fail(pageError(
-          "Page.goto",
-          new Reason.InvalidInput({
-            input: "url",
-            expected: base === undefined ? "an absolute URL" : `a URL, absolute or relative to ${base}`,
-            hint: base === undefined
-              ? `${JSON.stringify(url)} doesn't parse; a context's baseURL would resolve a relative one`
-              : `${JSON.stringify(url)} doesn't parse`
-          }),
-          Operation.idNow()
-        ))
+        return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
+          const id = Operation.idNow()
+          const make = (p: Diagnostics.Preset) => pageError("Page.goto", invalidGotoUrl(url, base, p), id)
+          return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
+        })
       }
       const navigation = navigateOptions(options)
-      if (navigation instanceof Reason.InvalidInput) {
-        return Effect.fail(pageError("Page.goto", navigation, Operation.idNow()))
+      if ("_tag" in navigation) {
+        const referer = navigation.referer
+        return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
+          const id = Operation.idNow()
+          const make = (p: Diagnostics.Preset) => pageError("Page.goto", invalidReferer(referer, p), id)
+          return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
+        })
       }
       return navigateIn(
         self,

@@ -23,6 +23,7 @@ import * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Deadline from "../Deadline.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as NetworkRequest from "../NetworkRequest.ts"
 import * as Reason from "../Reason.ts"
 import * as Route from "../Route.ts"
@@ -36,6 +37,7 @@ import * as Handlers from "./handlers.ts"
 import * as HeaderFields from "./headerFields.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import * as RouteDecision from "./routeDecision.ts"
 import type * as Runtime from "./runtime.ts"
 import * as Spans from "./spans.ts"
@@ -314,25 +316,32 @@ const toAdapter = (
     }
   })
 
-/** A body read for a handler, failing as a route does. */
-const bodyError =
-  (owner: Owner, pattern: string) =>
-  (error: Adapter.AdapterError | Deadline.Timeout): Route.RouteError | Target.TargetGone | Deadline.Timeout => {
+/** A body read for a handler, failing as a route does under the preset active at body-read time. */
+const bodyError = (owner: Owner, pattern: Redaction.RoutePattern) =>
+(
+  error: Adapter.AdapterError | Deadline.Timeout
+): Effect.Effect<never, Route.RouteError | Target.TargetGone | Deadline.Timeout> =>
+  Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
     const id = Operation.idNow()
     const mapped = Operation.fromAdapter(error, id, owner.runtime.backend)
-    return mapped._tag !== "Reason"
+    const failure: Route.RouteError | Target.TargetGone | Deadline.Timeout = mapped._tag !== "Reason"
       ? mapped.error
-      : new Route.RouteError({
-        pattern: pattern as Url.Pattern,
-        reason: mapped.reason,
-        diagnostics: Operation.diagnostics(id)
-      })
-  }
+      : Redaction.withErrorMessage(
+        new Route.RouteError({
+          pattern: Redaction.routePattern(pattern, preset) as Url.Pattern,
+          reason: mapped.reason,
+          diagnostics: Operation.diagnostics(id)
+        }),
+        (p) => `${Redaction.routePattern(pattern, p)}: ${mapped.reason.message}`,
+        preset
+      )
+    return Effect.fail(failure)
+  })
 
 /** What a handler is given for a paused request. */
 const intercepted = (
   owner: Owner,
-  pattern: string,
+  pattern: Redaction.RoutePattern,
   obligation: Adapter.ObligationId,
   paused: Model.PausedRequestEvent,
   changed: Model.ChangedRequest | undefined
@@ -344,7 +353,7 @@ const intercepted = (
     // A body a change cleared is none, as a request without one has
     requestBody: changed !== undefined && Option.isSome(changed.body)
       ? Effect.succeed(Option.filter(changed.body, (bytes) => bytes.length > 0))
-      : adapter.pausedRequestBody(obligation).pipe(Effect.mapError(failed))
+      : adapter.pausedRequestBody(obligation).pipe(Effect.catch(failed))
   }
   switch (paused.phase) {
     case "request":
@@ -354,7 +363,7 @@ const intercepted = (
         ...base,
         phase: "response",
         response: Option.getOrThrow(paused.response),
-        responseBody: adapter.pausedResponseBody(obligation).pipe(Effect.mapError(failed))
+        responseBody: adapter.pausedResponseBody(obligation).pipe(Effect.catch(failed))
       }
     case "auth":
       return {
@@ -380,32 +389,42 @@ export const register = <E, R, P extends Route.Phase>(
   handler: Route.Handler<E, R, P>,
   phase: P,
   times: number | undefined
-): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R> =>
-  Effect.gen(function*() {
+): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R> => {
+  const prepared = UrlPattern.prepare(given)
+  const snapshot = prepared.snapshot
+  return Effect.gen(function*() {
     const { id } = yield* Operation.record
+    const preset = yield* Diagnostics.CurrentPreset
     const adapter = owner.runtime.model.adapter
-    const fail = (reason: Route.RouteErrorReason) =>
-      new Route.RouteError({
-        pattern: UrlPattern.describe(given) as Url.Pattern,
+    const fail = (reason: Route.RouteErrorReason, formatReason?: (preset: Diagnostics.Preset) => string) => {
+      const routeError = new Route.RouteError({
+        pattern: Redaction.routePattern(snapshot, preset) as Url.Pattern,
         reason,
         diagnostics: Operation.diagnostics(id)
       })
+      return Redaction.withErrorMessage(
+        routeError,
+        (p) =>
+          `${Redaction.routePattern(snapshot, p)}: ${formatReason === undefined ? reason.message : formatReason(p)}`,
+        preset
+      )
+    }
     // A relative pattern resolves against the context's base URL, or the page's context's; a RegExp or a URLPattern
     // object is used as given
     const filter = typeof given === "string" ? BaseUrl.pattern(given, BaseUrl.of(owner.routes)) : given
-    const pattern = UrlPattern.describe(filter)
+    const filterSnapshot = typeof given === "string" ? UrlPattern.snapshot(filter) : snapshot
+    const pattern = Redaction.routePattern(filterSnapshot, "local")
     const matches = yield* Effect.try({
-      try: () => UrlPattern.compile(filter),
-      catch: (error) =>
-        fail(
+      try: () => typeof given === "string" ? UrlPattern.compileString(filter) : prepared.compile(),
+      catch: (error) => {
+        const invalid = (p: Diagnostics.Preset) =>
           new Reason.InvalidInput({
             input: "pattern",
             expected: "a glob such as https://*.example.com/api/**, a URLPattern, a URL, or a RegExp",
-            hint: `${typeof filter === "string" ? JSON.stringify(pattern) : pattern} doesn't compile: ${
-              error instanceof Error ? error.message : String(error)
-            }`
+            hint: UrlPattern.compileHint(filterSnapshot, error, p)
           })
-        )
+        return fail(invalid(preset), (p) => invalid(p).message)
+      }
     })
     if (times !== undefined && !(Number.isSafeInteger(times) && times > 0)) {
       return yield* fail(
@@ -467,7 +486,7 @@ export const register = <E, R, P extends Route.Phase>(
         changed: Model.ChangedRequest | undefined
       ) {
         yield* SubscriptionRef.update(hits, (count) => count + 1)
-        const given = intercepted(owner, pattern, obligation, paused, changed) as Route.Intercepted<P>
+        const given = intercepted(owner, snapshot, obligation, paused, changed) as Route.Intercepted<P>
         const request = changed?.seen ?? paused.request
         // Each decision has the route's budget from when it starts, not the deadline in force at `route`
         const fiber = yield* FiberSet.run(
@@ -534,8 +553,9 @@ export const register = <E, R, P extends Route.Phase>(
     Operation.named(owner.operation, {
       attributes: {
         ...Spans.scopeAttributes(owner.scope),
-        "browser.route.pattern": UrlPattern.describe(given),
+        "browser.route.pattern": snapshot,
         "browser.route.phase": phase
       }
     })
   )
+}
