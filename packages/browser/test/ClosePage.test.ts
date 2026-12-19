@@ -21,6 +21,7 @@ import * as BidiContexts from "../src/internal/bidiAdapter/contexts.ts"
 import * as BidiDeclare from "../src/internal/bidiAdapter/declare.ts"
 import * as BidiState from "../src/internal/bidiAdapter/state.ts"
 import * as BidiTree from "../src/internal/bidiAdapter/tree.ts"
+import * as Windows from "../src/internal/bidiAdapter/windows.ts"
 import * as CdpContexts from "../src/internal/cdpAdapter/contexts.ts"
 import * as CdpResponses from "../src/internal/cdpAdapter/responses.ts"
 import * as CdpState from "../src/internal/cdpAdapter/state.ts"
@@ -129,6 +130,17 @@ const makeWebKit = Effect.fnUntraced(function*(
 })
 
 describe("stock WebKit closePageLaunched", () => {
+  it.effect("reports connection loss when the session ends before the page end is recorded", () =>
+    Effect.gen(function*() {
+      const failure = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "connectionLost" }) })
+      const { page, state } = yield* makeWebKit(() => Effect.fail(failure))
+      const error = yield* WebKitAutomation.closePageLaunched(state, page.id, { runBeforeUnload: false }).pipe(
+        Effect.flip
+      )
+      assert(error.reason._tag === "Gone")
+      assert.strictEqual(error.reason.reason._tag, "ConnectionLost")
+    }))
+
   it.effect("serializes concurrent forced closes, sends one command, and keeps the first reason", () =>
     Effect.gen(function*() {
       const sent: Array<string> = []
@@ -303,7 +315,8 @@ const makeCdp = Effect.fnUntraced(function*(
   send: (
     session: "root" | "page",
     command: Protocol.Command<string, unknown, unknown>
-  ) => Effect.Effect<unknown, Protocol.ProtocolError>
+  ) => Effect.Effect<unknown, Protocol.ProtocolError>,
+  synced = true
 ) {
   const facts: Array<Adapter.Fact> = []
   const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void facts.push(fact)))
@@ -332,7 +345,7 @@ const makeCdp = Effect.fnUntraced(function*(
   const context = new CdpState.ContextEntry(state.defaultContext, undefined, true)
   state.contexts.set(context.id, context)
   const ready = yield* Deferred.make<void, Adapter.AdapterError>()
-  yield* Deferred.succeed(ready, undefined)
+  if (synced) yield* Deferred.succeed(ready, undefined)
   const treeRead = yield* Deferred.make<void>()
   yield* Deferred.succeed(treeRead, undefined)
   const rendererChecked = yield* Deferred.make<void>()
@@ -369,6 +382,53 @@ const makeCdp = Effect.fnUntraced(function*(
 })
 
 describe("CDP closePage", () => {
+  it.effect("returns a post-confirmation prompt close even when initial page sync is pending", () =>
+    Effect.gen(function*() {
+      const { page, state } = yield* makeCdp(() => Effect.succeed({}), false)
+      yield* CdpContexts.closePage(state, page.id, { runBeforeUnload: false })
+      const late = yield* CdpContexts.closePage(state, page.id, { runBeforeUnload: true }).pipe(
+        Effect.forkChild({ startImmediately: true })
+      )
+      assert.isDefined(late.pollUnsafe())
+    }))
+
+  it.effect("keeps the second prompt close's reason when the first request is refused", () =>
+    Effect.gen(function*() {
+      const reply = yield* Deferred.make<void, Protocol.ProtocolError>()
+      const sent = yield* Deferred.make<void>()
+      let requests = 0
+      const { page, state } = yield* makeCdp((_, command) => {
+        if (command.method !== "Page.close") return Effect.succeed({ contexts: [{ context: "P1" }, { context: "T0" }] })
+        if (++requests === 1) return Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+        return Effect.succeed({})
+      })
+      const first = yield* CdpContexts.closePage(state, page.id, { runBeforeUnload: true, reason: "First" }).pipe(
+        Effect.forkChild
+      )
+      yield* Deferred.await(sent)
+      yield* CdpContexts.closePage(state, page.id, { runBeforeUnload: true, reason: "Second" })
+
+      yield* Deferred.fail(reply, refused("Page.close"))
+      yield* Fiber.join(first).pipe(Effect.flip)
+      assert.deepStrictEqual(
+        CdpState.closingReason(state, page),
+        new Target.PageClosed({ by: "command", reason: "Second" })
+      )
+    }))
+
+  it.effect("reports connection loss when the session ends before the page end is recorded", () =>
+    Effect.gen(function*() {
+      const failure = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "connectionLost" }) })
+      const { page, state } = yield* makeCdp((_, command) =>
+        command.method === "Target.closeTarget"
+          ? Effect.fail(failure)
+          : Effect.succeed({ currentIndex: 0, entries: [] })
+      )
+      const error = yield* CdpContexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.flip)
+      assert(error.reason._tag === "Gone")
+      assert.strictEqual(error.reason.reason._tag, "ConnectionLost")
+    }))
+
   it.effect("serializes concurrent forced closes, sends one command pair, and keeps the first reason", () =>
     Effect.gen(function*() {
       const sent: Array<string> = []
@@ -587,6 +647,115 @@ const makeBidi = Effect.fnUntraced(function*(
 })
 
 describe("BiDi closePage", () => {
+  it.effect("records an external page end during the last-tab check before sending the close", () =>
+    Effect.gen(function*() {
+      const counting = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const { page, state } = yield* makeBidi(() =>
+        Deferred.succeed(counting, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+          Effect.as({ contexts: [{ context: "P1" }, { context: "T0" }] })
+        )
+      )
+      const close = yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: false, reason: "Requested" }).pipe(
+        Effect.forkChild
+      )
+      yield* Deferred.await(counting)
+      BidiContexts.register(Kit.handlers<BidiState.Event>()).apply("browsingContext.contextDestroyed", {
+        context: page.bidi
+      }, { state })
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.await(close)
+      assert.deepStrictEqual(state.endedPages.get(page.id), new Target.PageClosed({ by: "script" }))
+    }))
+
+  it.effect("takes back a blank tab added for a forced close the live page refused", () =>
+    Effect.gen(function*() {
+      const { page, sent, state } = yield* makeBidi((command) => {
+        if (command.method === "browsingContext.getTree") return Effect.succeed({ contexts: [{ context: "P1" }] })
+        if (command.method === "browsingContext.create") return Effect.succeed({ context: "blank" })
+        if (command.params.context === "P1") return Effect.fail(refused(command.method))
+        return Effect.succeed({})
+      })
+      const error = yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.flip)
+      assert.strictEqual(error.reason._tag, "Protocol")
+      assert.isFalse(Windows.of(state).added.has(page.bidi))
+      assert.isTrue(sent.some((cmd) => cmd.method === "browsingContext.close" && cmd.params.context === "blank"))
+    }))
+
+  for (const runBeforeUnload of [false, true]) {
+    it.effect(`releases the blank tab when the page ends before its creation reply (runBeforeUnload=${runBeforeUnload})`, () =>
+      Effect.gen(function*() {
+        const creating = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const { page, sent, state } = yield* makeBidi((command) => {
+          if (command.method === "browsingContext.getTree") return Effect.succeed({ contexts: [{ context: "P1" }] })
+          if (command.method === "browsingContext.create") {
+            return Deferred.succeed(creating, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.as({ context: "blank" })
+            )
+          }
+          return Effect.succeed({})
+        })
+        const close = yield* BidiContexts.closePage(state, page.id, { runBeforeUnload }).pipe(Effect.forkChild)
+        yield* Deferred.await(creating)
+        BidiContexts.register(Kit.handlers<BidiState.Event>()).apply(
+          "browsingContext.contextDestroyed",
+          { context: page.bidi },
+          { state }
+        )
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.await(close)
+        assert.deepStrictEqual(
+          sent.filter((cmd) => cmd.method === "browsingContext.close" && cmd.params.context === page.bidi),
+          []
+        )
+        assert.isFalse(Windows.of(state).pages.has(page.bidi))
+        assert.isTrue(
+          Windows.of(state).idle.includes("blank") ||
+            sent.some((cmd) => cmd.method === "browsingContext.close" && cmd.params.context === "blank")
+        )
+      }))
+  }
+
+  it.effect("keeps the second prompt close's reason when the first request is refused", () =>
+    Effect.gen(function*() {
+      const reply = yield* Deferred.make<void, Protocol.ProtocolError>()
+      const sent = yield* Deferred.make<void>()
+      let requests = 0
+      const { page, state, started } = yield* makeBidi((command) => {
+        if (command.method !== "browsingContext.close") {
+          return Effect.succeed({ contexts: [{ context: "P1" }, { context: "T0" }] })
+        }
+        if (++requests === 1) return Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+        return Effect.succeed({})
+      })
+      yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: true, reason: "First" })
+      yield* Deferred.await(sent)
+      yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: true, reason: "Second" })
+      yield* Fiber.join(started[1]!)
+      yield* Deferred.fail(reply, refused("browsingContext.close"))
+      yield* Fiber.join(started[0]!).pipe(Effect.flip)
+      assert.deepStrictEqual(
+        BidiState.closingReason(state, page),
+        new Target.PageClosed({ by: "command", reason: "Second" })
+      )
+    }))
+
+  it.effect("reports connection loss when the session ends before the page end is recorded", () =>
+    Effect.gen(function*() {
+      const failure = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "connectionLost" }) })
+      const { page, state } = yield* makeBidi((command) =>
+        command.method === "browsingContext.close"
+          ? Effect.fail(failure)
+          : Effect.succeed({ contexts: [{ context: "P1" }, { context: "T0" }] })
+      )
+      const error = yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.flip)
+      assert(error.reason._tag === "Gone")
+      assert.strictEqual(error.reason.reason._tag, "ConnectionLost")
+    }))
+
   it.effect("serializes concurrent forced closes, sends one close, and keeps the first reason", () =>
     Effect.gen(function*() {
       const closing = yield* Deferred.make<void>()
