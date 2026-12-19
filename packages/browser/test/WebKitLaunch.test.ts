@@ -31,4 +31,24 @@ describe("WebKit launch", () => {
         }
       }
     }).pipe(Effect.scoped))
+
+  it.effect("refuses unsupported default context media before launching", () =>
+    Effect.gen(function*() {
+      for (
+        const [media, capability] of [
+          [{ forcedColors: "active" }, "emulation.media.forcedColors"],
+          [{ contrast: "less" }, "emulation.media.contrast"],
+          [{ contrast: "custom" }, "emulation.media.contrast"]
+        ] as const
+      ) {
+        const error = yield* Layer.build(
+          WebKit.layer({
+            executablePath: "/unused/MiniBrowser",
+            defaultContext: { emulation: { media } }
+          }).pipe(Layer.provide(services))
+        ).pipe(Effect.flip)
+        assert(error._tag === "UserContextError" && error.reason._tag === "Unsupported", String(error))
+        assert.strictEqual(error.reason.capability, capability)
+      }
+    }).pipe(Effect.scoped))
 })
