@@ -1755,6 +1755,71 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
       )
 
       it.effect(
+        "omits oversized bodies in a solo HAR and enforces each overlapping HAR and trace limit",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const { origin } = yield* site
+            const urlFor = (html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+            yield* page.goto(urlFor("<title>Body limits</title>"))
+            const soloBody = "solo".repeat(8)
+            const sharedBody = "shared".repeat(8)
+            const soloUrl = urlFor(soloBody)
+            const sharedUrl = urlFor(sharedBody)
+            const fetchBody = Effect.fnUntraced(function*(url: string) {
+              const ended = yield* NetworkRequestEnd.next(page, { url, end: "finished" })
+              const body = yield* page.evaluateInMainWorld((url) => fetch(url).then((response) => response.text()), url)
+              yield* ended
+              return body
+            })
+
+            const harOptions: Har.Options = { content: "embed", url: /\/fixture\?/ }
+            const smaller = yield* Har.record(page, harOptions).pipe(NetworkResponse.withBodyLimit(16))
+            assert.strictEqual(yield* fetchBody(soloUrl), soloBody)
+
+            const trace = yield* Trace.record(page, { network: true }).pipe(NetworkResponse.withBodyLimit(16))
+            const larger = yield* Har.record(page, harOptions).pipe(NetworkResponse.withBodyLimit(64))
+            assert.strictEqual(yield* fetchBody(sharedUrl), sharedBody)
+
+            const out = yield* Effect.acquireRelease(
+              Effect.sync(directory),
+              (dir) => Effect.sync(() => fs.rmSync(dir, { recursive: true, force: true }))
+            )
+            const smallerFile = path.join(out, "smaller.har")
+            const largerFile = path.join(out, "larger.har")
+            const traceFile = path.join(out, "smaller.zip")
+            yield* smaller.exportHar(smallerFile)
+            yield* larger.exportHar(largerFile)
+            yield* trace.exportTrace(traceFile)
+
+            const assertBody = (entries: ReadonlyArray<HarEntry>, url: string, body?: string) => {
+              const entry = entries.find((entry) => entry.request.url === url)
+              assert.isDefined(entry, url)
+              assert.strictEqual(entry.response.status, 200)
+              assert.strictEqual(entry.response.content.text, body)
+              assert.isUndefined(entry.response.content._file)
+            }
+            const readHar = (file: string): ReadonlyArray<HarEntry> =>
+              JSON.parse(fs.readFileSync(file, "utf8")).log.entries
+            const smallerEntries = readHar(smallerFile)
+            assertBody(smallerEntries, soloUrl)
+            assertBody(smallerEntries, sharedUrl)
+            assertBody(readHar(largerFile), sharedUrl, sharedBody)
+
+            const files = yield* unzip(traceFile)
+            const traceEntries: ReadonlyArray<HarEntry> = lines(files.get("trace.network"))
+              .filter((line) => line.type === "resource-snapshot")
+              .map((line) => line.snapshot)
+            const traceEntry = traceEntries.find((entry) => entry.request.url === sharedUrl)
+            assert.isDefined(traceEntry, sharedUrl)
+            assert.strictEqual(traceEntry.response.status, 200)
+            assert.isUndefined(traceEntry.response.content._file)
+            assert.isUndefined(traceEntry.response.content.text)
+          })),
+        timeout
+      )
+
+      it.effect(
         "leaves a script's body out of a trace unless asked, keeping a fetched script's, and a HAR's",
         () =>
           Effect.gen(function*() {
