@@ -6080,6 +6080,54 @@ describe("CDP click cleanup", () => {
       }).pipe(Effect.scoped))
   }
 
+  it.effect("retries the second release with its click count when detached cleanup fails", () =>
+    Effect.gen(function*() {
+      const releases: Array<number> = []
+      let attempts = 0
+      const protocolSession = {
+        ...session,
+        sendOrdered: (
+          commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+          onWritten?: () => void
+        ) =>
+          Effect.suspend(() => {
+            for (const command of commands) {
+              if (command.params.type !== "mouseReleased") continue
+              if (command.params.clickCount === 2) {
+                attempts++
+                // The original action ends before its release writes. The detached release gets rejected.
+                if (attempts === 1) return Effect.interrupt
+                if (attempts === 2) {
+                  onWritten?.()
+                  return Effect.fail(
+                    new Protocol.ProtocolError({
+                      reason: new Protocol.Rejected({
+                        method: command.method,
+                        reason: "Unrecognized",
+                        code: -32000,
+                        description: "release rejected"
+                      })
+                    })
+                  )
+                }
+              }
+              releases.push(command.params.clickCount!)
+            }
+            onWritten?.()
+            return Effect.void
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(protocolSession)
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+      const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+      assert(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))
+      Input.uncertain(input, "dblclick", events)
+      yield* Input.recover(input, (owed) => CdpInput.dispatchInput(state, page.id, owed))
+      assert.deepStrictEqual(releases, [1, 2])
+      assert.isTrue(Option.isNone(input.broken))
+    }).pipe(Effect.scoped))
+
   it.effect("doesn't release again and leaves input uncertain when interrupted after up(2) writes", () =>
     Effect.gen(function*() {
       const sent: Array<string> = []
