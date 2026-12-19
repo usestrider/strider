@@ -28,6 +28,9 @@ import { applyDownloads, restoreContext } from "./declare.ts"
 import { whileSwapping } from "./navigation.ts"
 import * as Responses from "./responses.ts"
 import {
+  addCloseRequest,
+  closeLock,
+  closingReason,
   ContextEntry,
   contextLock,
   contextOf,
@@ -41,6 +44,7 @@ import {
   type PageEntry,
   pageNow,
   pageOf,
+  removeCloseRequest,
   rendererGone,
   type State,
   type TargetEntry
@@ -383,31 +387,76 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
   return page.id
 })
 
+const isTargetGone = (error: Protocol.ProtocolError): boolean =>
+  error.reason._tag === "SessionEnded" ||
+  (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchTarget")
+
+const closeGone = (state: State, page: PageEntry, error?: Protocol.ProtocolError): Adapter.AdapterError =>
+  Kit.gone(
+    { _tag: "Page", id: page.id },
+    state.endedPages.get(page.id) ??
+      Kit.sessionEndReason(state, error) ??
+      closingReason(state, page) ??
+      new L1Target.Vanished({})
+  )
+
+const closeProtocol = <A>(
+  state: State,
+  page: PageEntry,
+  effect: Effect.Effect<A, Protocol.ProtocolError>
+): Effect.Effect<A, Adapter.AdapterError> =>
+  Effect.mapError(effect, (error) => isTargetGone(error) ? closeGone(state, page, error) : Kit.protocolError(error))
+
 export const closePage = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ClosePage) {
     // A close that runs `beforeunload` can open a prompt, an event the page's initial sync would hold while Chromium
     // withholds the frame tree, so it waits for the sync. A forced close causes nothing the model needs, and must
-    // not wait on a sync a paused request or an open prompt holds up.
-    const page = yield* (options.runBeforeUnload ? pageOf : pageNow)(state, id)
+    // not wait on a sync a paused request or an open prompt holds up. Once a forced close is already confirmed, a
+    // late `runBeforeUnload` call returns at once without waiting on initial sync.
+    const initial = yield* pageNow(state, id)
     if (options.runBeforeUnload) {
-      page.closeRequested = new L1Target.PageClosed({ by: "command", reason: options.reason })
-      yield* Kit.protocol(whileSwapping(Page.close().pipe(Protocol.on(page.target.session)))).pipe(
-        Effect.onError(() =>
-          Effect.sync(() => {
-            page.closeRequested = undefined
-          })
+      if (initial.closeConfirmed) return
+      const page = yield* pageOf(state, id)
+      if (page.closeConfirmed) return
+      const requested = new L1Target.PageClosed({ by: "command", reason: options.reason })
+      addCloseRequest(page, requested)
+      yield* closeProtocol(
+        state,
+        page,
+        whileSwapping(Page.close().pipe(Protocol.on(page.target.session))).pipe(
+          Effect.onError(() => Effect.sync(() => removeCloseRequest(page, requested)))
         )
       )
       return
     }
-    // Chromium answers a close sent while the page swaps documents, then drops it (QUIRKS.md, Q149). A page command
-    // it accepts says the swap is over; this one is the browser's, so it is answered with a dialog open or the
-    // page's script stuck
-    yield* Kit.protocol(whileSwapping(Page.getNavigationHistory().pipe(Protocol.on(page.target.session))))
-    page.closing = new L1Target.PageClosed({ by: "command", reason: options.reason })
-    yield* Kit.protocol(
-      Target.closeTarget({ targetId: page.targetId as Target.TargetID }).pipe(Protocol.on(state.root()))
-    )
+    yield* closeLock(initial).withPermits(1)(Effect.gen(function*() {
+      if (initial.closeConfirmed) return
+      const live = yield* pageNow(state, id)
+      // Chromium answers a close sent while the page swaps documents, then drops it (QUIRKS.md, Q149). A page command
+      // it accepts says the swap is over; this one is the browser's, so it is answered with a dialog open or the
+      // page's script stuck
+      yield* closeProtocol(
+        state,
+        live,
+        whileSwapping(Page.getNavigationHistory().pipe(Protocol.on(live.target.session)))
+      )
+      yield* pageNow(state, id)
+      const closing = new L1Target.PageClosed({ by: "command", reason: options.reason })
+      live.closing = closing
+      yield* closeProtocol(
+        state,
+        live,
+        Target.closeTarget({ targetId: live.targetId as Target.TargetID }).pipe(
+          Protocol.on(state.root()),
+          Effect.onError(() =>
+            Effect.sync(() => {
+              if (live.closing === closing) live.closing = undefined
+            })
+          )
+        )
+      )
+      live.closeConfirmed = true
+    }))
   }
 )
 

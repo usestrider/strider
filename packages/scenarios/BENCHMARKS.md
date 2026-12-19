@@ -639,7 +639,9 @@ Currently only pinned stock Chromium is supported. Different `flake.lock`, `flak
 in the driver, base or head are rejected so the browser and system environment remain common. Before workers start, the driver records its executable path, SHA-256 and
 version output and checks the version against its pins. Dependencies and builds are separate for each ref.
 The dispatched branch supplies the measurement driver, overlaid onto both checkouts, so a base predating this driver works.
-Both refs use the dispatched driver’s workload definitions (`cases.ts` / `scenarios.ts` and supporting runner files),
+Both refs use the dispatched driver’s workload definitions (`cases.ts` / `scenarios.ts` and supporting runner files; for
+`workload=scenarios`, `packages/scenarios/recordings.json` is also overlaid into both checkouts and copied to
+`driver/recordings.json` so a base predating new recordings can fetch them from the bucket),
 including when head names a different branch. Changes to head’s own workloads are therefore not measured; dispatch
 from the branch containing the workload definitions to measure. The libraries and their dependency lockfiles come
 from the respective refs; driver files are saved separately.

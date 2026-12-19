@@ -30,6 +30,194 @@ export const url = (url: string, preset: Diagnostics.Preset): string => {
 export const hasAuthority = (url: URL): boolean => url.href.startsWith(`${url.protocol}//`)
 
 /**
+ * A URL string as `"strict"` shows it, or `undefined` when it must be withheld: unparseable, `javascript:`,
+ * `about:` other than non-authority `blank`/`srcdoc`, or any other non-authority URL (such as schemeless
+ * `user:password@host`, `blob:https://...`, or `view-source:https://...`). `data:` collapses to `data:REDACTED`.
+ */
+const strictUrlValue = (raw: string): string | undefined => {
+  const parsed = URL.parse(raw)
+  if (parsed === null) return undefined
+  if (parsed.protocol === "data:") return "data:REDACTED"
+  if (parsed.protocol === "about:") {
+    return !hasAuthority(parsed) && (parsed.pathname === "blank" || parsed.pathname === "srcdoc")
+      ? `${parsed.protocol}${parsed.pathname}`
+      : undefined
+  }
+  if (parsed.protocol === "javascript:") return undefined
+  return hasAuthority(parsed) ? url(raw, "strict") : undefined
+}
+
+/** A URL to store in a failure reason, or `undefined` if the preset withholds it. */
+export const urlValue = (raw: string, preset: Diagnostics.Preset): string | undefined =>
+  preset === "local" ? raw : strictUrlValue(raw)
+
+/**
+ * A rejected or referenced URL as the preset shows it in an error message: quoted whole (or guarded `String`)
+ * under `"local"`; under `"strict"`, quoted after redaction (`strictUrlValue`), or `fallback` when withheld or
+ * not a string.
+ */
+export const describeUrl = (
+  raw: unknown,
+  preset: Diagnostics.Preset,
+  fallback = "the URL"
+): string => {
+  if (preset === "local") return typeof raw === "string" ? JSON.stringify(raw) : guarded(() => String(raw))
+  if (typeof raw !== "string") return fallback
+  const value = strictUrlValue(raw)
+  return value === undefined ? fallback : JSON.stringify(value)
+}
+
+/** Components of a `URLPattern` object kept in a `RoutePattern` snapshot. */
+export type PatternComponent =
+  | "protocol"
+  | "username"
+  | "password"
+  | "hostname"
+  | "port"
+  | "pathname"
+  | "search"
+  | "hash"
+
+/**
+ * Structured snapshot of a route filter captured at registration time so display formatting and strict redaction
+ * preserve the distinction between raw strings, `RegExp`s, `URLPattern` objects, and other runtime values.
+ */
+export type RoutePattern =
+  | { readonly _tag: "String"; readonly value: string }
+  | { readonly _tag: "RegExp"; readonly source: string; readonly flags: string }
+  | { readonly _tag: "URLPattern"; readonly entries: ReadonlyArray<readonly [PatternComponent, string]> }
+  | { readonly _tag: "Other"; readonly description: string }
+
+const routePatterns = new WeakSet<object>()
+
+/** Creates a branded internal `RoutePattern` snapshot recognized by `attribute("browser.route.pattern", ...)`. */
+export const makeRoutePattern = (pattern: RoutePattern): RoutePattern => {
+  routePatterns.add(pattern)
+  return pattern
+}
+
+const isRoutePattern = (value: unknown): value is RoutePattern =>
+  typeof value === "object" && value !== null && routePatterns.has(value)
+
+const hierarchicalSchemes = new Set(["http", "https", "ws", "wss", "ftp", "file"])
+
+const formatUrlPatternEntries = (entries: ReadonlyArray<readonly [PatternComponent, string]>): string =>
+  entries.length === 0
+    ? "URLPattern {}"
+    : `URLPattern { ${entries.map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join(", ")} }`
+
+/**
+ * A structured `RoutePattern` snapshot as the preset shows it in `RouteError.pattern`, spans, and exported traces.
+ * Under `"strict"`:
+ * - `"String"` keeps only `strictUrlValue(value)` or collapses to `"REDACTED"` (never parsed as a `URLPattern`).
+ * - `"RegExp"` and `"Other"` collapse to `"REDACTED"`.
+ * - `"URLPattern"` applies an explicit scheme allowlist: empty components (or only `username`/`password`/`hash`)
+ *   render as `"URLPattern {}"`; `protocol: "data"` collapses to `URLPattern { protocol: "data", pathname: "REDACTED" }`;
+ *   `protocol: "about"` is kept only for non-host/non-port `blank`/`srcdoc` (redacting `search`); explicit
+ *   hierarchical schemes (`http`, `https`, `ws`, `wss`, `ftp`, `file`) keep safe components with `search` redacted;
+ *   any other `URLPattern` (including unrestricted `"*"`, wildcards such as `"data*"`/`"javascript*"`, `"blob"`, or
+ *   `"user"`) collapses to `"REDACTED"`.
+ */
+export const routePattern = (pattern: RoutePattern, preset: Diagnostics.Preset): string => {
+  if (preset === "local") {
+    switch (pattern._tag) {
+      case "String":
+        return pattern.value
+      case "RegExp":
+        return `/${pattern.source}/${pattern.flags}`
+      case "URLPattern":
+        return formatUrlPatternEntries(pattern.entries)
+      case "Other":
+        return pattern.description
+    }
+  }
+  switch (pattern._tag) {
+    case "String":
+      return strictUrlValue(pattern.value) ?? "REDACTED"
+    case "RegExp":
+    case "Other":
+      return "REDACTED"
+    case "URLPattern": {
+      const visible = pattern.entries.filter(([key]) => key !== "username" && key !== "password" && key !== "hash")
+      if (visible.length === 0) return "URLPattern {}"
+      const byKey = new Map(visible)
+      const protocol = byKey.get("protocol")?.toLowerCase()
+      if (protocol === "data") return `URLPattern { protocol: "data", pathname: "REDACTED" }`
+      if (protocol === "about") {
+        const host = byKey.get("hostname")
+        const port = byKey.get("port")
+        const pathname = byKey.get("pathname")
+        if (
+          (host !== undefined && host !== "") ||
+          (port !== undefined && port !== "") ||
+          (pathname !== "blank" && pathname !== "srcdoc")
+        ) {
+          return "REDACTED"
+        }
+        return formatUrlPatternEntries(
+          visible.map(([key, value]) => [key, key === "search" ? "REDACTED" : value] as const)
+        )
+      }
+      if (protocol !== undefined && hierarchicalSchemes.has(protocol)) {
+        return formatUrlPatternEntries(
+          visible.map(([key, value]) => [key, key === "search" ? "REDACTED" : value] as const)
+        )
+      }
+      return "REDACTED"
+    }
+  }
+}
+
+const errorMessages = new WeakMap<object, { readonly strict: string; readonly local: string }>()
+
+/**
+ * Evaluates and freezes both preset messages (`"strict"` and `"local"`) at error creation so trace exports select
+ * between two immutable strings and never re-read caller-owned objects, options, or getters. When `activePreset` is
+ * supplied, `error.message` is reused for that preset so stateful non-string inputs are not formatted twice.
+ */
+export const withErrorMessage = <E extends { readonly message: string }>(
+  error: E,
+  format: (preset: Diagnostics.Preset) => string,
+  activePreset?: Diagnostics.Preset
+): E => {
+  errorMessages.set(error, {
+    strict: activePreset === "strict" ? error.message : format("strict"),
+    local: activePreset === "local" ? error.message : format("local")
+  })
+  return error
+}
+
+/** Whether an error or reason object carries frozen preset-dependent messages. */
+export const hasErrorMessage = (error: unknown): boolean =>
+  typeof error === "object" && error !== null && errorMessages.has(error)
+
+/**
+ * Formats a recorded error's message under `preset`: selecting its frozen preset message when present, or falling
+ * back to `text(fallback, preset)`.
+ */
+export const errorMessage = (error: unknown, fallback: string, preset: Diagnostics.Preset): string => {
+  if (typeof error === "object" && error !== null) {
+    const frozen = errorMessages.get(error)
+    if (frozen !== undefined) return frozen[preset]
+  }
+  return text(fallback, preset)
+}
+
+/** Carries a reason's frozen messages through its operation error and applies text redaction to the prefix. */
+export const withReasonMessage = <
+  E extends {
+    readonly operation: string
+    readonly reason: { readonly message: string }
+    readonly message: string
+  }
+>(error: E, prefix = error.operation): E => {
+  const frozen = errorMessages.get(error.reason)
+  return frozen === undefined
+    ? error
+    : withErrorMessage(error, (preset) => `${text(prefix, preset)}: ${frozen[preset]}`)
+}
+
+/**
  * A browser's endpoint as the preset shows it: as `url` does, but `REDACTED` under `"strict"` when no `//` follows its
  * scheme. `url` keeps the path of such a URL, which a page's may be, such as `about:blank`.
  */
@@ -39,8 +227,13 @@ export const endpoint = (endpoint: string, preset: Diagnostics.Preset): string =
   return parsed !== null && hasAuthority(parsed) ? url(endpoint, preset) : "REDACTED"
 }
 
-/** An operation's attribute as the preset shows it: one that holds a URL or an endpoint by its rule, any other as is. */
+/** An operation's attribute as the preset shows it: one that holds a URL, an endpoint, or a route pattern by its rule, any other as is. */
 export const attribute = (name: string, value: unknown, preset: Diagnostics.Preset): unknown => {
+  if (name === "browser.route.pattern") {
+    if (isRoutePattern(value)) return routePattern(value, preset)
+    if (typeof value === "string") return routePattern({ _tag: "String", value }, preset)
+    return value
+  }
   if (typeof value !== "string") return value
   switch (name) {
     case "url.full":

@@ -82,8 +82,13 @@ export type Recorded =
   | { readonly _tag: "Page"; readonly entry: Model.PageEntry }
   | { readonly _tag: "UserContext"; readonly entry: Model.ContextEntry }
 
-/** Ordinary errors are already text; expectations retain evidence until the export chooses its preset. */
-type RecordedError = { readonly name: string; readonly message: string } | Expect.ExpectationFailed
+/**
+ * Ordinary errors retain the original error object so `exportTrace` can re-format preset-dependent messages under
+ * the export preset; expectations retain evidence until the export chooses its preset.
+ */
+type RecordedError =
+  | { readonly name: string; readonly message: string; readonly error?: unknown }
+  | Expect.ExpectationFailed
 
 interface Step {
   readonly stack: ReadonlyArray<Recorders.Location>
@@ -135,6 +140,76 @@ interface VideoFailure {
   readonly stage: "acquisition" | "stop" | "file-read"
   readonly cause: Cause.Cause<unknown>
 }
+
+const urlScheme = /[a-z][a-z\d+.-]*:/.source
+const authorityUrl = String.raw`${urlScheme}\/\/`
+// A closing quote or bracket can end a scheme token, with sentence punctuation after it.
+const tokenEnd = /(?:["'`”’)\]}>]+[.,:;!?]*)?(?:\s|$)/.source
+// In prose, require a data header before the comma so a standalone policy source cannot consume later prose.
+const compactDataHeader = /[^\s,"'`“”‘’<>()[\]{}]*/.source
+const mimeToken = /[!#$%&'*+.^_`|~a-z\d-]+/.source
+// The first literal comma starts the data payload even when it occurs inside a MIME parameter's quotes.
+const mimeValue = String.raw`(?:${mimeToken}|"(?:\\[^,\r\n]|[^"\\,\r\n])*(?:"|\\?(?=,)))`
+const mimeParameter = String.raw`;[ \t]*(?:${mimeToken}[ \t]*=[ \t]*${mimeValue}[ \t]*)?`
+const mediaType = String.raw`[ \t]*(?:${mimeToken}\/${mimeToken}[ \t]*)?(?:${mimeParameter})*(?:;[ \t]*base64[ \t]*)?`
+const dataUrl = String.raw`data:(?:${compactDataHeader}|${mediaType}),`
+// The label identifies the URL even when its header would be ambiguous in prose.
+const labeledDataUrl = /\b(data URL:[ \t]*)data:[^\r\n]*/.source
+const diagnosticUrl = String
+  .raw`(?:${authorityUrl}|about:(?!;?${tokenEnd})|blob:(?=${authorityUrl}|null\/)|view-source:(?=${urlScheme}))`
+const quoteEnd = /(?=\)*(?:$|[\s,.:;!?\]<>]))/.source
+// A quoted data URL can have spaces in its header. Find its comma before the closing quote.
+const quotedScriptBody = (close: string) => {
+  const dataHeader = String.raw`(?:\\[^\r\n]|(?!${close}${quoteEnd})[^\\,\r\n])*`
+  return String.raw`(?:data:${dataHeader},|javascript:)(?:\\[^\r\n]|[^\\\r\n])*?${close}`
+}
+const asciiQuote = String.raw`\k<quote>`
+const quotedScript = String.raw`(?<quote>["'\x60])${quotedScriptBody(asciiQuote)}|“${quotedScriptBody("”")}|‘${
+  quotedScriptBody("’")
+}`
+const diagnosticUrls = new RegExp(
+  String
+    .raw`${labeledDataUrl}|(${quotedScript})${quoteEnd}|\b(?:((?:${dataUrl}|javascript:(?!${tokenEnd}))[^\r\n]*)|${diagnosticUrl}[^\s"“”‘’<>]*)`,
+  "gi"
+)
+// A V8 location identifies the URL even when its spelling would be ambiguous in prose.
+const frameUrl = String.raw`(?:${authorityUrl}|(?:about|blob|data|javascript|view-source):)`
+const stackFrameUrl = new RegExp(
+  String.raw`(^[ \t]+at (?:async )?|^[ \t]+at .*? \()(${frameUrl}.*?)(:\d+:\d+)((?:\), <anonymous>:\d+:\d+)*\)?)$`,
+  "i"
+)
+
+const strictDiagnosticUrl = (url: string): string => Redaction.urlValue(url, "strict") ?? "REDACTED"
+
+/** Quoted script URLs can contain spaces. An unquoted script payload can run to the end of the line. */
+const redactDiagnosticUrls = (line: string, frame = false): string =>
+  line.replace(diagnosticUrls, (found, label?: string, quoted?: string, _quote?: string, bareScript?: string) => {
+    if (label !== undefined) return label + strictDiagnosticUrl(found.slice(label.length))
+    if (quoted !== undefined) {
+      const url = quoted.slice(1, -1)
+      if (url.slice(url.indexOf(":") + 1).trim() === "") return quoted
+      return quoted[0] + strictDiagnosticUrl(url) + quoted.slice(-1)
+    }
+    if (bareScript !== undefined && !frame) return strictDiagnosticUrl(bareScript)
+    const end = /[)\]'`.,:;]*$/.exec(found)!.index
+    const url = found.slice(0, end)
+    // Keep coordinates on URL tokens in other frame shapes too.
+    const coordinates = frame ? /:\d+:\d+$/.exec(url) : null
+    const urlEnd = coordinates?.index ?? end
+    return strictDiagnosticUrl(found.slice(0, urlEnd)) + found.slice(urlEnd)
+  })
+
+const diagnosticText = (text: string, preset: Diagnostics.Preset): string =>
+  preset === "local" ? text : redactDiagnosticUrls(text)
+
+/** Split the V8 location from its coordinates before redacting, since a query or fragment can swallow them. */
+const diagnosticStack = (stack: string, preset: Diagnostics.Preset): string =>
+  preset === "local" ? stack : stack.replace(/[^\r\n]+/g, (line) => {
+    const location = stackFrameUrl.exec(line)
+    if (location === null) return redactDiagnosticUrls(line, /^[ \t]+at /.test(line))
+    const [, prefix, url, coordinates, suffix] = location
+    return redactDiagnosticUrls(prefix!) + strictDiagnosticUrl(url!) + coordinates + suffix
+  })
 
 /** Console errors are displayed by the reader, including their page and the complete underlying cause. */
 const videoFailureEvent = (failure: VideoFailure, preset: Diagnostics.Preset): Record<string, unknown> => {
@@ -289,7 +364,8 @@ const errorOf = (exit: Exit.Exit<unknown, unknown>, name: string): Option.Option
     }
     return Option.some({
       name: typeof error._tag === "string" ? error._tag : typeof error.name === "string" ? error.name : "Error",
-      message: typeof error.message === "string" ? error.message : String(failure.error)
+      message: typeof error.message === "string" ? error.message : String(failure.error),
+      error: failure.error
     })
   }
   return Option.some(
@@ -731,14 +807,12 @@ export const start = Effect.fnUntraced(function*(
     }
     const params = (raw: Readonly<Record<string, unknown>>) =>
       Object.fromEntries(
-        Object.entries(raw).flatMap(([key, value]) =>
-          value === undefined || typeof value === "object" && value !== null
+        Object.entries(raw).flatMap(([key, value]) => {
+          const redacted = Redaction.attribute(key, value, preset)
+          return redacted === undefined || typeof redacted === "object" && redacted !== null
             ? []
-            : [[
-              key,
-              Redaction.attribute(key, value, preset)
-            ]]
-        )
+            : [[key, redacted]]
+        })
       )
     for (const step of steps) {
       const { start, end } = bounds(step)
@@ -767,7 +841,10 @@ export const start = Effect.fnUntraced(function*(
             ? {
               error: Expect.isExpectationFailed(step.error.value)
                 ? { name: step.error.value._tag, message: expectationMessage(step.error.value, preset) }
-                : step.error.value
+                : {
+                  name: step.error.value.name,
+                  message: Redaction.errorMessage(step.error.value.error, step.error.value.message, preset)
+                }
             }
             : {})
         }
@@ -824,10 +901,14 @@ export const start = Effect.fnUntraced(function*(
           time: Recordings.millis(message.at),
           ...(message.origin._tag === "Page" ? { pageId: message.origin.page } : {}),
           messageType: message.level,
-          text: message.text,
+          text: message.source._tag === "Browser" ? diagnosticText(message.text, preset) : message.text,
           location: Option.match(message.location, {
             onNone: () => ({ url: "", lineNumber: 0, columnNumber: 0 }),
-            onSome: (location) => ({ url: location.url, lineNumber: location.line, columnNumber: location.column })
+            onSome: (location) => ({
+              url: Redaction.urlValue(location.url, preset) ?? "REDACTED",
+              lineNumber: location.line,
+              columnNumber: location.column
+            })
           })
         }
       })
@@ -843,9 +924,9 @@ export const start = Effect.fnUntraced(function*(
           params: {
             error: {
               error: {
-                name: exception.name,
-                message: exception.message,
-                ...(Option.isSome(exception.stack) ? { stack: exception.stack.value } : {})
+                name: diagnosticText(exception.name, preset),
+                message: diagnosticText(exception.message, preset),
+                ...(Option.isSome(exception.stack) ? { stack: diagnosticStack(exception.stack.value, preset) } : {})
               }
             }
           },

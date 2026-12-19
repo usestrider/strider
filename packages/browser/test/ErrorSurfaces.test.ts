@@ -126,6 +126,7 @@ const summarized: Readonly<Record<string, string>> = {
   "BackendFailure.cause": cause,
   "ConnectionFailed.cause": cause,
   "FileUnreadable.cause": cause,
+  "ProfileUnavailable.cause": cause,
   "ReadFailed.cause": cause,
   "WriteFailed.cause": cause,
   "EvaluationThrown.exception": "summarized as the exception's name and message; its stack stays out",
