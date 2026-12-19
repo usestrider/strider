@@ -68,4 +68,86 @@ describe("A URLPattern filter", () => {
       `URLPattern { pathname: "/api/*" }`
     )
   })
+
+  it("does not read component properties off non-URLPattern objects and guards toString", () => {
+    const runtimeUrl = new URL("https://reader:secret@shop.example/api?token=abc#frag")
+    assert.strictEqual(UrlPattern.describe(runtimeUrl), runtimeUrl.href)
+    assert.isFalse(UrlPattern.describe(runtimeUrl).startsWith("URLPattern {"))
+    const throwing = {
+      toString(): string {
+        throw new Error("secret")
+      }
+    }
+    assert.strictEqual(UrlPattern.describe(throwing), "[Unreadable]")
+  })
+
+  it("throws a static CompileError and omits runtime TypeError text under strict", () => {
+    const runtimeUrl = new URL("https://reader:secret@shop.example/api?token=abc#frag")
+    let caught: unknown
+    try {
+      UrlPattern.compile(runtimeUrl as unknown as string)
+    } catch (error) {
+      caught = error
+    }
+    assert.instanceOf(caught, Error)
+    assert.strictEqual((caught as Error).message, "Expected a string, a RegExp, or a URLPattern")
+    assert.strictEqual(
+      UrlPattern.compileHint(runtimeUrl, caught, "strict"),
+      "the pattern doesn't compile: Expected a string, a RegExp, or a URLPattern"
+    )
+    assert.strictEqual(
+      UrlPattern.compileHint(runtimeUrl, caught, "local"),
+      `${runtimeUrl.href} doesn't compile: Expected a string, a RegExp, or a URLPattern`
+    )
+
+    const echoingRuntimeError = new TypeError("Failed to construct URLPattern: https://reader:secret@shop.example/:id(")
+    assert.strictEqual(
+      UrlPattern.compileHint("https://reader:secret@shop.example/:id(", echoingRuntimeError, "strict"),
+      `"https://shop.example/:id(" doesn't compile`
+    )
+    assert.strictEqual(
+      UrlPattern.compileHint("https://reader:secret@shop.example:badport/(", echoingRuntimeError, "strict"),
+      "the pattern doesn't compile"
+    )
+    assert.strictEqual(
+      UrlPattern.compileHint("https://reader:secret@shop.example/:id(", echoingRuntimeError, "local"),
+      `"https://reader:secret@shop.example/:id(" doesn't compile: ${echoingRuntimeError.message}`
+    )
+    const patternObj = new URLPattern({
+      protocol: "https",
+      username: "reader",
+      password: "secret",
+      hostname: "shop.example",
+      pathname: "/api",
+      search: "token=abc",
+      hash: "frag"
+    })
+    assert.strictEqual(
+      UrlPattern.compileHint(patternObj, echoingRuntimeError, "strict"),
+      `URLPattern { protocol: "https", hostname: "shop.example", pathname: "/api", search: "REDACTED" } doesn't compile`
+    )
+
+    const saved = (globalThis as { URLPattern?: unknown }).URLPattern
+    try {
+      ;(globalThis as { URLPattern?: unknown }).URLPattern = undefined
+      let missingError: unknown
+      try {
+        UrlPattern.compile("https://reader:secret@shop.example/api/:id?token=abc#frag")
+      } catch (error) {
+        missingError = error
+      }
+      assert.instanceOf(missingError, Error)
+      assert.strictEqual((missingError as Error).message, "This runtime has no URLPattern")
+      assert.strictEqual(
+        UrlPattern.compileHint(
+          "https://reader:secret@shop.example/api/:id?token=abc#frag",
+          missingError,
+          "strict"
+        ),
+        `"https://shop.example/api/:id?token=REDACTED" doesn't compile: This runtime has no URLPattern`
+      )
+    } finally {
+      ;(globalThis as { URLPattern?: unknown }).URLPattern = saved
+    }
+  })
 })

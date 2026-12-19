@@ -2,10 +2,16 @@
  * URL and URL-pattern validation `InvalidInput` errors (and route span attributes) must not echo raw credentials or
  * query secrets under the default `"strict"` diagnostics preset.
  */
+import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Har, NetworkRequest, Route } from "@usestrider/browser"
+import { Browser, Diagnostics, Har, NetworkRequest, Route, Trace } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
+import * as Zip from "effect/encoding/Zip"
+import * as Stream from "effect/Stream"
 import * as Tracer from "effect/Tracer"
+import * as fs from "node:fs"
+import * as os from "node:os"
+import * as path from "node:path"
 
 const password = "example-password"
 const token = "secret-token"
@@ -243,5 +249,523 @@ describe("URL validation redaction under default strict preset", () => {
       }).pipe(Effect.flip)
       assert.strictEqual(error._tag, "SubscriptionError")
       if (error._tag === "SubscriptionError") assertRedactedInvalidInput(error, "NetworkRequest.history")
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+})
+
+const assertIncludesSecrets = (value: string, label: string) => {
+  assert.include(value, password, `${label} expected password under local preset`)
+  assert.include(value, token, `${label} expected query token under local preset`)
+}
+
+const unzip = (file: string) =>
+  Stream.make(new Uint8Array(fs.readFileSync(file))).pipe(
+    Stream.pipeThroughChannel(Zip.decode()),
+    Stream.mapEffect((entry) =>
+      Stream.mkString(Stream.decodeText(entry.body)).pipe(Effect.map((text) => [entry.header.path, text] as const))
+    ),
+    Stream.runCollect,
+    Effect.map((entries) => new Map(entries))
+  )
+
+describe("URL validation under local diagnostics preset", () => {
+  it.effect("CookieJar.listFor shows raw malformed URL under local preset", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      const error = yield* context.cookies.listFor(malformedUrl).pipe(Effect.flip)
+      assert.strictEqual(error._tag, "CookieJarError")
+      if (error._tag === "CookieJarError") {
+        assert.strictEqual(error.reason._tag, "InvalidInput")
+        assertIncludesSecrets(error.message, "CookieJar.listFor")
+      }
+    })).pipe(Diagnostics.withPreset("local"), Effect.provide(Browser.layerTest(""))))
+
+  it.effect("Browser.newContext and Browser.newPage show raw malformed baseURL under local preset", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const contextError = yield* Browser.newContext({ baseURL: malformedUrl }).pipe(Effect.flip)
+      assert.strictEqual(contextError._tag, "UserContextError")
+      if (contextError._tag === "UserContextError") {
+        assert.strictEqual(contextError.reason._tag, "InvalidInput")
+        assertIncludesSecrets(contextError.message, "Browser.newContext")
+      }
+      const pageError = yield* Browser.newPage({ baseURL: malformedUrl }).pipe(Effect.flip)
+      assert.strictEqual(pageError._tag, "PageError")
+      if (pageError._tag === "PageError") {
+        assert.strictEqual(pageError.reason._tag, "InvalidInput")
+        assertIncludesSecrets(pageError.message, "Browser.newPage")
+      }
+    })).pipe(Diagnostics.withPreset("local"), Effect.provide(Browser.layerTest(""))))
+
+  it.effect("Page.goto and Frame.goto show raw url, baseURL, and referer under local preset", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const frame = yield* page.frameById(page.id)
+      const pageUrlError = yield* page.goto(malformedUrl).pipe(Effect.flip)
+      assert.strictEqual(pageUrlError._tag, "PageError")
+      if (pageUrlError._tag === "PageError") assertIncludesSecrets(pageUrlError.message, "Page.goto(url)")
+      const pageRefererError = yield* page.goto("https://example.test/", { referer: malformedUrl }).pipe(Effect.flip)
+      assert.strictEqual(pageRefererError._tag, "PageError")
+      if (pageRefererError._tag === "PageError") assertIncludesSecrets(pageRefererError.message, "Page.goto(referer)")
+      const frameUrlError = yield* frame.goto(malformedUrl).pipe(Effect.flip)
+      assert.strictEqual(frameUrlError._tag, "FrameError")
+      if (frameUrlError._tag === "FrameError") assertIncludesSecrets(frameUrlError.message, "Frame.goto(url)")
+      const frameRefererError = yield* frame.goto("https://example.test/", { referer: malformedUrl }).pipe(Effect.flip)
+      assert.strictEqual(frameRefererError._tag, "FrameError")
+      if (frameRefererError._tag === "FrameError") {
+        assertIncludesSecrets(frameRefererError.message, "Frame.goto(referer)")
+      }
+
+      const withBase = yield* Browser.newPage({ baseURL: credentialedBaseUrl })
+      const baseFrame = yield* withBase.frameById(withBase.id)
+      const pageBaseError = yield* withBase.goto("http://example.test:badport/").pipe(Effect.flip)
+      assert.strictEqual(pageBaseError._tag, "PageError")
+      if (pageBaseError._tag === "PageError") assertIncludesSecrets(pageBaseError.message, "Page.goto(baseURL)")
+      const frameBaseError = yield* baseFrame.goto("http://example.test:badport/").pipe(Effect.flip)
+      assert.strictEqual(frameBaseError._tag, "FrameError")
+      if (frameBaseError._tag === "FrameError") assertIncludesSecrets(frameBaseError.message, "Frame.goto(baseURL)")
+    })).pipe(Diagnostics.withPreset("local"), Effect.provide(Browser.layerTest(""))))
+
+  it.effect("UserContext.grant and UserContext.deny show raw malformed origin under local preset", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      const grantError = yield* context.grant(["clipboard-read"], { origin: malformedUrl }).pipe(Effect.flip)
+      assert.strictEqual(grantError._tag, "DeclarationError")
+      if (grantError._tag === "DeclarationError") assertIncludesSecrets(grantError.message, "UserContext.grant")
+      const denyError = yield* context.deny(["clipboard-read"], { origin: malformedUrl }).pipe(Effect.flip)
+      assert.strictEqual(denyError._tag, "DeclarationError")
+      if (denyError._tag === "DeclarationError") assertIncludesSecrets(denyError.message, "UserContext.deny")
+    })).pipe(Diagnostics.withPreset("local"), Effect.provide(Browser.layerTest(""))))
+
+  it.effect("Page.route and UserContext.route show raw pattern in RouteError and span attribute under local preset", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { spans, tracer } = captureSpans()
+      const page = yield* Browser.newPage()
+      const pageError = yield* page.route(invalidPattern, () => Route.fallthrough).pipe(
+        Effect.withTracer(tracer),
+        Effect.flip
+      )
+      assert.strictEqual(pageError._tag, "RouteError")
+      if (pageError._tag === "RouteError") {
+        assert.strictEqual(pageError.pattern, invalidPattern)
+        assert.include(pageError.message, password)
+      }
+      const context = yield* Browser.newContext()
+      const contextError = yield* context.route(invalidPattern, () => Route.fallthrough).pipe(
+        Effect.withTracer(tracer),
+        Effect.flip
+      )
+      assert.strictEqual(contextError._tag, "RouteError")
+      if (contextError._tag === "RouteError") {
+        assert.strictEqual(contextError.pattern, invalidPattern)
+        assert.include(contextError.message, password)
+      }
+      const pageSpan = spans.find((span) => span.name === "Page.route")
+      const contextSpan = spans.find((span) => span.name === "UserContext.route")
+      assert.strictEqual(pageSpan?.attributes["browser.route.pattern"], invalidPattern)
+      assert.strictEqual(contextSpan?.attributes["browser.route.pattern"], invalidPattern)
+    })).pipe(Diagnostics.withPreset("local"), Effect.provide(Browser.layerTest(""))))
+
+  it.effect("Page.routeWebSocket, UserContext.routeWebSocket, Har.record, and Filters.url show raw pattern under local preset", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const context = yield* Browser.newContext()
+      const pageWsError = yield* page.routeWebSocket(
+        runtimeWsUrlObject as unknown as string,
+        (socket) => socket.fail,
+        { implementation: "script" }
+      ).pipe(Effect.flip)
+      assert.strictEqual(pageWsError._tag, "WebSocketRouteError")
+      if (pageWsError._tag === "WebSocketRouteError") {
+        assertIncludesSecrets(pageWsError.message, "Page.routeWebSocket")
+      }
+      const contextWsError = yield* context.routeWebSocket(
+        runtimeWsUrlObject as unknown as string,
+        (socket) => socket.fail,
+        { implementation: "script" }
+      ).pipe(Effect.flip)
+      assert.strictEqual(contextWsError._tag, "WebSocketRouteError")
+      if (contextWsError._tag === "WebSocketRouteError") {
+        assertIncludesSecrets(contextWsError.message, "UserContext.routeWebSocket")
+      }
+      const harError = yield* Har.record(page, { content: "omit", url: invalidPattern }).pipe(Effect.flip)
+      assert.strictEqual(harError._tag, "HarError")
+      if (harError._tag === "HarError") assert.include(harError.message, password)
+      const filterError = yield* NetworkRequest.history(page, {
+        url: runtimeUrlObject as unknown as string
+      }).pipe(Effect.flip)
+      assert.strictEqual(filterError._tag, "SubscriptionError")
+      if (filterError._tag === "SubscriptionError") {
+        assertIncludesSecrets(filterError.message, "NetworkRequest.history")
+      }
+    })).pipe(Diagnostics.withPreset("local"), Effect.provide(Browser.layerTest(""))))
+})
+
+describe("Additional wired APIs, traces, and edge cases", () => {
+  it.effect("observed context route redacts RouteError.pattern under strict and shows it under local", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const defaultContext = yield* browser.defaultContext.control
+      const controlled = yield* defaultContext.newPage
+      const urlPattern = new URLPattern(
+        `https://reader:${password}@example.test/api/items?token=${token}#frag`
+      )
+      const regex = new RegExp(`reader:${password}@example\\.test/api\\?token=${token}`)
+
+      for (const preset of ["strict", "local"] as const) {
+        const stringError = yield* controlled.context.route(invalidPattern, () => Route.fallthrough).pipe(
+          Diagnostics.withPreset(preset),
+          Effect.flip
+        )
+        assert.strictEqual(stringError._tag, "RouteError")
+        if (stringError._tag === "RouteError") {
+          assert.strictEqual(stringError.reason._tag, "NotPermitted")
+          if (preset === "strict") {
+            assert.strictEqual(stringError.pattern, "REDACTED")
+            assertNoSecrets(stringError.message, "observed context route string")
+          } else {
+            assert.strictEqual(stringError.pattern, invalidPattern)
+            assert.include(stringError.message, password)
+          }
+        }
+
+        const patternError = yield* controlled.context.route(urlPattern, () => Route.fallthrough).pipe(
+          Diagnostics.withPreset(preset),
+          Effect.flip
+        )
+        assert.strictEqual(patternError._tag, "RouteError")
+        if (patternError._tag === "RouteError") {
+          assert.strictEqual(patternError.reason._tag, "NotPermitted")
+          if (preset === "strict") {
+            assert.strictEqual(
+              patternError.pattern,
+              `URLPattern { protocol: "https", hostname: "example.test", port: "", pathname: "/api/items", search: "REDACTED" }`
+            )
+            assertNoSecrets(patternError.message, "observed context route URLPattern")
+          } else {
+            assert.include(patternError.pattern, password)
+            assert.include(patternError.pattern, token)
+          }
+        }
+
+        const regexError = yield* controlled.context.route(regex, () => Route.fallthrough).pipe(
+          Diagnostics.withPreset(preset),
+          Effect.flip
+        )
+        assert.strictEqual(regexError._tag, "RouteError")
+        if (regexError._tag === "RouteError") {
+          assert.strictEqual(regexError.reason._tag, "NotPermitted")
+          if (preset === "strict") {
+            assert.strictEqual(regexError.pattern, "REDACTED")
+            assertNoSecrets(regexError.message, "observed context route RegExp")
+          } else {
+            assert.include(regexError.pattern, password)
+            assert.include(regexError.pattern, token)
+          }
+        }
+      }
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.effect("route with times: 0 redacts credentialed URLPattern and RegExp in RouteError and span attribute", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const urlPattern = new URLPattern({
+        protocol: "https",
+        username: "reader",
+        password,
+        hostname: "example.test",
+        pathname: "/api/items",
+        search: `token=${token}`,
+        hash: "frag"
+      })
+      const regex = new RegExp(`reader:${password}@example\\.test/api\\?token=${token}`)
+
+      for (const preset of ["strict", "local"] as const) {
+        const { spans, tracer } = captureSpans()
+        const patternError = yield* page.route(urlPattern, () => Route.fallthrough, { times: 0 }).pipe(
+          Effect.withTracer(tracer),
+          Diagnostics.withPreset(preset),
+          Effect.flip
+        )
+        assert.strictEqual(patternError._tag, "RouteError")
+        if (patternError._tag === "RouteError") {
+          assert.strictEqual(patternError.reason._tag, "InvalidInput")
+          if (preset === "strict") {
+            assert.strictEqual(
+              patternError.pattern,
+              `URLPattern { protocol: "https", hostname: "example.test", pathname: "/api/items", search: "REDACTED" }`
+            )
+            assertNoSecrets(patternError.message, "route times:0 URLPattern")
+            assert.notInclude(patternError.pattern, "frag")
+          } else {
+            assertIncludesSecrets(patternError.pattern, "route times:0 URLPattern local")
+          }
+        }
+
+        const regexError = yield* page.route(regex, () => Route.fallthrough, { times: 0 }).pipe(
+          Effect.withTracer(tracer),
+          Diagnostics.withPreset(preset),
+          Effect.flip
+        )
+        assert.strictEqual(regexError._tag, "RouteError")
+        if (regexError._tag === "RouteError") {
+          assert.strictEqual(regexError.reason._tag, "InvalidInput")
+          if (preset === "strict") {
+            assert.strictEqual(regexError.pattern, "REDACTED")
+            assertNoSecrets(regexError.message, "route times:0 RegExp")
+          } else {
+            assertIncludesSecrets(regexError.pattern, "route times:0 RegExp local")
+          }
+        }
+
+        const routeSpans = spans.filter((span) => span.name === "Page.route")
+        assert.strictEqual(routeSpans.length, 2)
+        if (preset === "strict") {
+          assert.strictEqual(
+            routeSpans[0]!.attributes["browser.route.pattern"],
+            `URLPattern { protocol: "https", hostname: "example.test", pathname: "/api/items", search: "REDACTED" }`
+          )
+          assert.strictEqual(routeSpans[1]!.attributes["browser.route.pattern"], "REDACTED")
+        } else {
+          assertIncludesSecrets(
+            String(routeSpans[0]!.attributes["browser.route.pattern"]),
+            "route span URLPattern local"
+          )
+          assertIncludesSecrets(String(routeSpans[1]!.attributes["browser.route.pattern"]), "route span RegExp local")
+        }
+      }
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.effect("routeWebSocket and Filters.url with context baseURL set handle runtime URL objects and invalid patterns", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage({ baseURL: credentialedBaseUrl })
+      const relativeInvalid = `//reader:${password}@example.test:badport/(`
+
+      for (const preset of ["strict", "local"] as const) {
+        const wsRuntimeError = yield* page.routeWebSocket(
+          runtimeWsUrlObject as unknown as string,
+          (socket) => socket.fail,
+          { implementation: "script" }
+        ).pipe(Diagnostics.withPreset(preset), Effect.flip)
+        assert.strictEqual(wsRuntimeError._tag, "WebSocketRouteError")
+        if (wsRuntimeError._tag === "WebSocketRouteError") {
+          if (preset === "strict") {
+            assertRedactedInvalidInput(wsRuntimeError, "routeWebSocket(baseURL, URL)")
+          } else {
+            assertIncludesSecrets(wsRuntimeError.message, "routeWebSocket(baseURL, URL) local")
+          }
+        }
+
+        const wsRelativeError = yield* page.routeWebSocket(
+          relativeInvalid,
+          (socket) => socket.fail,
+          { implementation: "script" }
+        ).pipe(Diagnostics.withPreset(preset), Effect.flip)
+        assert.strictEqual(wsRelativeError._tag, "WebSocketRouteError")
+        if (wsRelativeError._tag === "WebSocketRouteError") {
+          if (preset === "strict") {
+            assertRedactedInvalidInput(wsRelativeError, "routeWebSocket(baseURL, relative)")
+          } else {
+            assert.include(wsRelativeError.message, password)
+          }
+        }
+
+        const filterRuntimeError = yield* NetworkRequest.history(page, {
+          url: runtimeUrlObject as unknown as string
+        }).pipe(Diagnostics.withPreset(preset), Effect.flip)
+        assert.strictEqual(filterRuntimeError._tag, "SubscriptionError")
+        if (filterRuntimeError._tag === "SubscriptionError") {
+          if (preset === "strict") {
+            assertRedactedInvalidInput(filterRuntimeError, "Filters.url(baseURL, URL)")
+          } else {
+            assertIncludesSecrets(filterRuntimeError.message, "Filters.url(baseURL, URL) local")
+          }
+        }
+
+        const filterRelativeError = yield* NetworkRequest.history(page, {
+          url: relativeInvalid
+        }).pipe(Diagnostics.withPreset(preset), Effect.flip)
+        assert.strictEqual(filterRelativeError._tag, "SubscriptionError")
+        if (filterRelativeError._tag === "SubscriptionError") {
+          if (preset === "strict") {
+            assertRedactedInvalidInput(filterRelativeError, "Filters.url(baseURL, relative)")
+          } else {
+            assert.include(filterRelativeError.message, password)
+          }
+        }
+      }
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.effect("exported trace params redact browser.route.pattern under strict and preserve it under local", () =>
+    Effect.gen(function*() {
+      const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-route-trace-"))
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const trace = yield* Trace.record(page)
+        const parseablePattern = `https://reader:${password}@*.example.test/api/**?token=${token}#frag`
+        const urlPattern = new URLPattern({
+          protocol: "https",
+          username: "reader",
+          password,
+          hostname: "example.test",
+          pathname: "/api/items",
+          search: `token=${token}`,
+          hash: "frag"
+        })
+        const regex = new RegExp(`reader:${password}@example\\.test/api\\?token=${token}`)
+        yield* page.route(parseablePattern, () => Route.fallthrough)
+        yield* page.route(urlPattern, () => Route.fallthrough)
+        yield* page.route(regex, () => Route.fallthrough)
+
+        const strictFile = path.join(folder, "strict.zip")
+        yield* trace.exportTrace(strictFile).pipe(Diagnostics.withPreset("strict"))
+        const strictFiles = yield* unzip(strictFile)
+        const strictTrace = strictFiles.get("trace.trace")!
+        const strictParams = strictTrace.trim().split("\n").map((line) => JSON.parse(line))
+          .filter((event) => event.type === "before" && event.title === "Page.route")
+          .map((event) => event.params["browser.route.pattern"])
+        assert.deepStrictEqual(strictParams, [
+          "https://*.example.test/api/**?token=REDACTED",
+          `URLPattern { protocol: "https", hostname: "example.test", pathname: "/api/items", search: "REDACTED" }`,
+          "REDACTED"
+        ])
+        assertNoSecrets(strictTrace, "strict trace.trace")
+
+        const localFile = path.join(folder, "local.zip")
+        yield* trace.exportTrace(localFile).pipe(Diagnostics.withPreset("local"))
+        const localFiles = yield* unzip(localFile)
+        const localTrace = localFiles.get("trace.trace")!
+        const localParams = localTrace.trim().split("\n").map((line) => JSON.parse(line))
+          .filter((event) => event.type === "before" && event.title === "Page.route")
+          .map((event) => event.params["browser.route.pattern"])
+        assert.strictEqual(localParams[0], parseablePattern)
+        assertIncludesSecrets(String(localParams[1]), "local trace URLPattern")
+        assertIncludesSecrets(String(localParams[2]), "local trace RegExp")
+      })).pipe(
+        Effect.provide(Browser.layerTest("")),
+        Effect.ensuring(Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+      )
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("Page.goto and Frame.goto redact special and non-authority context baseURLs under strict", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const cases = [
+        [`data:text/plain,${password}`, `"data:REDACTED"`],
+        [`data:///,${password}`, `"data:REDACTED"`],
+        [`javascript:alert(${JSON.stringify(password)})`, "the context's baseURL"],
+        [`javascript://reader:${password}@example.test/%0aalert(1)`, "the context's baseURL"],
+        [`about:blank?token=${token}#${password}`, `"about:blank"`],
+        [`about:srcdoc?token=${token}#${password}`, `"about:srcdoc"`],
+        [`about://reader:${password}@example.test/blank`, "the context's baseURL"],
+        [`user:${password}@host`, "the context's baseURL"],
+        [`blob:https://reader:${password}@example.test/${token}`, "the context's baseURL"],
+        [`view-source:https://reader:${password}@example.test/a?token=${token}`, "the context's baseURL"]
+      ] as const
+
+      for (const [baseURL, expectedBase] of cases) {
+        const page = yield* Browser.newPage({ baseURL })
+        const frame = yield* page.frameById(page.id)
+        const pageError = yield* page.goto("http://example.test:badport/").pipe(Effect.flip)
+        assert.strictEqual(pageError._tag, "PageError")
+        if (pageError._tag === "PageError" && pageError.reason._tag === "InvalidInput") {
+          assert.strictEqual(pageError.reason.expected, `a URL, absolute or relative to ${expectedBase}`)
+          assertNoSecrets(pageError.message, `Page.goto(${baseURL})`)
+        }
+        const frameError = yield* frame.goto("http://example.test:badport/").pipe(Effect.flip)
+        assert.strictEqual(frameError._tag, "FrameError")
+        if (frameError._tag === "FrameError" && frameError.reason._tag === "InvalidInput") {
+          assert.strictEqual(frameError.reason.expected, `a URL, absolute or relative to ${expectedBase}`)
+          assertNoSecrets(frameError.message, `Frame.goto(${baseURL})`)
+        }
+      }
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.effect("invalid runtime values (WHATWG URL and throwing toString) fail cleanly without leaking secrets", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const throwing = {
+        toString(): string {
+          throw new Error(`boom:${password}:${token}`)
+        }
+      }
+      const context = yield* Browser.newContext()
+      const page = yield* Browser.newPage()
+
+      for (const bad of [runtimeUrlObject, throwing] as const) {
+        for (const preset of ["strict", "local"] as const) {
+          const check = (
+            error: {
+              readonly message: string
+              readonly reason: { readonly _tag: string; readonly expected?: string; readonly hint?: string }
+            },
+            label: string
+          ) => {
+            assert.strictEqual(error.reason._tag, "InvalidInput", `${label} expected InvalidInput`)
+            if (preset === "strict" || bad === throwing) {
+              assertNoSecrets(error.message, `${label} (${preset})`)
+            } else {
+              assertIncludesSecrets(error.message, `${label} (${preset})`)
+            }
+            if (preset === "local" && bad === throwing) {
+              assert.include(error.message, "[Unreadable]")
+            }
+          }
+
+          const cookieErr = yield* context.cookies.listFor(bad as unknown as string).pipe(
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+          if (cookieErr._tag === "CookieJarError") check(cookieErr, "CookieJar.listFor")
+
+          const baseErr = yield* Browser.newContext({ baseURL: bad as unknown as string }).pipe(
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+          if (baseErr._tag === "UserContextError") check(baseErr, "Browser.newContext")
+
+          const gotoErr = yield* page.goto(bad as unknown as string).pipe(
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+          if (gotoErr._tag === "PageError") check(gotoErr, "Page.goto(url)")
+
+          const refErr = yield* page.goto("https://example.test/", { referer: bad as unknown as string }).pipe(
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+          if (refErr._tag === "PageError") check(refErr, "Page.goto(referer)")
+
+          const grantErr = yield* context.grant(["clipboard-read"], { origin: bad as unknown as string }).pipe(
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+          if (grantErr._tag === "DeclarationError") check(grantErr, "UserContext.grant")
+
+          const routeErr = yield* page.route(bad as unknown as string, () => Route.fallthrough).pipe(
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+          if (routeErr._tag === "RouteError") {
+            check(routeErr, "Page.route")
+            if (preset === "strict" || bad === throwing) {
+              assertNoSecrets(routeErr.pattern, `Page.route.pattern (${preset})`)
+            }
+          }
+
+          const wsErr = yield* page.routeWebSocket(bad as unknown as string, (socket) => socket.fail, {
+            implementation: "script"
+          }).pipe(Diagnostics.withPreset(preset), Effect.flip)
+          if (wsErr._tag === "WebSocketRouteError") check(wsErr, "Page.routeWebSocket")
+
+          const harErr = yield* Har.record(page, { content: "omit", url: bad as unknown as string }).pipe(
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+          if (harErr._tag === "HarError") check(harErr, "Har.record")
+
+          const filterErr = yield* NetworkRequest.history(page, { url: bad as unknown as string }).pipe(
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+          if (filterErr._tag === "SubscriptionError") check(filterErr, "NetworkRequest.history")
+        }
+      }
     })).pipe(Effect.provide(Browser.layerTest(""))))
 })

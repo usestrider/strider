@@ -142,6 +142,112 @@ describe("Diagnostics presets", () => {
     assert.strictEqual(Redaction.attribute("url.full", "about:blank", "strict"), "about:blank")
   })
 
+  it("describes rejected URLs by preset across authority, special, non-authority, and runtime inputs", () => {
+    const authority = "https://reader:secret@shop.example.com/cart?token=abc#frag"
+    assert.strictEqual(Redaction.describeUrl(authority, "local"), JSON.stringify(authority))
+    assert.strictEqual(
+      Redaction.describeUrl(authority, "strict"),
+      JSON.stringify("https://shop.example.com/cart?token=REDACTED")
+    )
+    assert.strictEqual(Redaction.describeUrl("http://reader:secret@host:badport/", "strict"), "the URL")
+    assert.strictEqual(
+      Redaction.describeUrl("http://reader:secret@host:badport/", "strict", "the origin"),
+      "the origin"
+    )
+    assert.strictEqual(Redaction.describeUrl("user:secret@host", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("data:text/plain,secret", "strict"), JSON.stringify("data:REDACTED"))
+    assert.strictEqual(Redaction.describeUrl("data:///,secret", "strict"), JSON.stringify("data:REDACTED"))
+    assert.strictEqual(Redaction.describeUrl("javascript:alert('secret')", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("javascript://user:secret@host/%0aalert(1)", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("about:blank?token=secret#frag", "strict"), JSON.stringify("about:blank"))
+    assert.strictEqual(
+      Redaction.describeUrl("about:srcdoc?token=secret#frag", "strict"),
+      JSON.stringify("about:srcdoc")
+    )
+    assert.strictEqual(Redaction.describeUrl("about://user:secret@host/blank", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("about:config", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("blob:https://user:secret@host/uuid", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("view-source:https://user:secret@host/a?token=1", "strict"), "the URL")
+    const runtimeUrl = new URL(authority)
+    assert.strictEqual(Redaction.describeUrl(runtimeUrl, "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl(runtimeUrl, "local"), authority)
+    const throwing = {
+      toString(): string {
+        throw new Error("secret")
+      }
+    }
+    assert.strictEqual(Redaction.describeUrl(throwing, "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl(throwing, "local"), "[Unreadable]")
+  })
+
+  it("redacts route patterns and browser.route.pattern attributes across URLPattern, authority, and opaque forms", () => {
+    const parseable = "https://reader:secret@*.shop.example.com/api/**?token=abc#frag"
+    assert.strictEqual(Redaction.attribute("browser.route.pattern", parseable, "local"), parseable)
+    assert.strictEqual(
+      Redaction.attribute("browser.route.pattern", parseable, "strict"),
+      "https://*.shop.example.com/api/**?token=REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.routePattern("http://reader:secret@host/:id(", "strict"),
+      "http://host/:id("
+    )
+    assert.strictEqual(Redaction.routePattern("//reader:secret@host/api?token=abc", "strict"), "REDACTED")
+    assert.strictEqual(Redaction.routePattern("/api?token=abc", "strict"), "REDACTED")
+    assert.strictEqual(Redaction.routePattern("user:secret@host", "strict"), "REDACTED")
+    assert.strictEqual(Redaction.routePattern("/reader:secret/i", "strict"), "REDACTED")
+    assert.strictEqual(Redaction.routePattern("data:text/plain,secret", "strict"), "data:REDACTED")
+    assert.strictEqual(Redaction.routePattern("data:///,secret", "strict"), "data:REDACTED")
+    assert.strictEqual(Redaction.routePattern("javascript:alert(1)", "strict"), "REDACTED")
+    assert.strictEqual(Redaction.routePattern("about:blank?token=abc#frag", "strict"), "about:blank")
+    assert.strictEqual(Redaction.routePattern("about://reader:secret@host/blank", "strict"), "REDACTED")
+
+    assert.strictEqual(Redaction.routePattern("URLPattern {}", "strict"), "URLPattern {}")
+    assert.strictEqual(
+      Redaction.routePattern(
+        `URLPattern { protocol: "https", username: "reader", password: "secret", hostname: "shop.example.com", port: "443", pathname: "/api/a, \\"b\\": \\"c\\"", search: "token=abc", hash: "frag" }`,
+        "strict"
+      ),
+      `URLPattern { protocol: "https", hostname: "shop.example.com", port: "443", pathname: "/api/a, \\"b\\": \\"c\\"", search: "REDACTED" }`
+    )
+    assert.strictEqual(
+      Redaction.routePattern(`URLPattern { protocol: "data", pathname: "text/plain,secret" }`, "strict"),
+      `URLPattern { protocol: "data", pathname: "REDACTED" }`
+    )
+    assert.strictEqual(
+      Redaction.routePattern(`URLPattern { protocol: "javascript", pathname: "alert(1)" }`, "strict"),
+      "REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.routePattern(
+        `URLPattern { protocol: "about", pathname: "blank", search: "token=abc", hash: "frag" }`,
+        "strict"
+      ),
+      `URLPattern { protocol: "about", pathname: "blank", search: "REDACTED" }`
+    )
+    assert.strictEqual(
+      Redaction.routePattern(`URLPattern { protocol: "about", hostname: "", pathname: "srcdoc" }`, "strict"),
+      `URLPattern { protocol: "about", hostname: "", pathname: "srcdoc" }`
+    )
+    assert.strictEqual(
+      Redaction.routePattern(`URLPattern { protocol: "about", hostname: "host", pathname: "blank" }`, "strict"),
+      "REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.routePattern(`URLPattern { protocol: "about", pathname: "config" }`, "strict"),
+      "REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.routePattern(`URLPattern { username: "reader", password: "secret" }`, "strict"),
+      "URLPattern {}"
+    )
+    assert.strictEqual(Redaction.routePattern(`URLPattern { malformed`, "strict"), "REDACTED")
+    assert.strictEqual(Redaction.routePattern(`URLPattern { unknown: "secret" }`, "strict"), "REDACTED")
+    assert.strictEqual(
+      Redaction.routePattern(`URLPattern { pathname: "/a", pathname: "/b" }`, "strict"),
+      "REDACTED"
+    )
+  })
+
   it("shows an error whole only locally, and otherwise a redacted copy of all it holds", () => {
     const url = "http://user:secret@a.example/?token=abc"
     const inner = Object.assign(new Error(`refused ${url}`), { code: "ECONNREFUSED", port: 80, url })
