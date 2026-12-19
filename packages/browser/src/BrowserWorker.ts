@@ -80,6 +80,10 @@ export interface ObservedBrowserWorker extends Pipeable.Pipeable, Inspectable.In
    * can omit the worker's end then, and doesn't say which frame started it. It has ended by the time the new document
    * is reported. A frame's own navigation leaves it running.
    *
+   * On stock WebKit (WebKitGTK 2.54.1), a missing static import leaves a module worker running after creation.
+   * WebKit emits no `Worker.workerTerminated` for the failed import, so the worker stays in `page.workers` and
+   * `closed` stays pending until the worker ends.
+   *
    * **Example** (Logging when a worker ends)
    *
    * ```ts import.meta.vitest
@@ -120,6 +124,11 @@ export interface BrowserWorker extends ObservedBrowserWorker {
    * On Chromium, an evaluation in a dedicated worker that has just started waits until the worker's script has
    * loaded and any init scripts for it have run, then goes ahead; if the worker ends first, it fails with the
    * worker's end. The wait counts against the evaluation's deadline.
+   *
+   * **Gotchas**
+   *
+   * On stock WebKit (WebKitGTK 2.54.1), evaluation in a module worker can succeed after a static import fails
+   * to load, even though the module body never ran.
    *
    * **Example** (Reading each worker's user agent)
    *
@@ -220,6 +229,11 @@ export interface Filter {
 /**
  * Subscribes to workers and returns the wait: an effect that gives the first match, with its owner's access, and
  * gives the same worker each time it runs.
+ *
+ * **Gotchas**
+ *
+ * On stock WebKit (WebKitGTK 2.54.1), a missing main script for a dedicated worker produces no
+ * `Worker.workerCreated` event. `page.workers` omits the worker, and a wait for it can time out.
  *
  * **Example** (Waiting for the search worker)
  *

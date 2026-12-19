@@ -224,6 +224,15 @@ const openHelp = Effect.fn("openHelp")(function*(page: Page.Page) {
 **No [`back`](/docs/api/browser/Page#Page.back) or [`forward`](/docs/api/browser/Page#Page.forward):** WebKit
 misreports them.
 
+**Dedicated workers with missing scripts.** In WebKitGTK 2.54.1, a missing main script produces no
+`Worker.workerCreated` event, so [`page.workers`](/docs/api/browser/Page#Page.workers) omits the worker and
+[`BrowserWorker.next`](/docs/api/browser/BrowserWorker#next) can time out waiting for it.
+
+If a module worker is created and a static import then fails to load, WebKit emits no `Worker.workerTerminated`
+for the failure. The worker stays listed, its [`closed`](/docs/api/browser/BrowserWorker#ObservedBrowserWorker.closed)
+stays pending, and [`evaluate`](/docs/api/browser/BrowserWorker#BrowserWorker.evaluate) can succeed even though
+the module body never ran.
+
 **Little emulation.** The viewport is the window's size. Locale, time zone, user agent, touch, and throttling can't
 be emulated.
 
