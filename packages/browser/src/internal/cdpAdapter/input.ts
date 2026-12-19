@@ -798,47 +798,69 @@ export const dispatchInput = Effect.fnUntraced(
       !state.interceptingDrags.has(page.id) && !state.drags.has(page.id) &&
       (state.heldButtons.get(page.id) ?? 0) === 0
     ) {
-      // Move and press may overlap, but a modal mousedown handler can suspend the press while Chromium
-      // acknowledges (and discards) a release. Wait for the press before sending the normal release.
-      // Keep cleanup installed until the release write completes, including the boundary after the press.
-      // The protocol marks that write before restoring interruption for replies: once written, cancellation
-      // must only abandon the reply, since another release would deliver an extra mouseup to the page.
-      yield* leaveSessions(state, page, sent.target, modifierBits(click[0].modifiers))
+      // Move and the first press may overlap, but a modal mousedown handler can suspend a press while Chromium
+      // acknowledges (and discards) a release. Wait for each press before sending its release, and finish each
+      // pair before starting the next. Keep cleanup installed across the sequence: release only an open press
+      // whose release hasn't been written; settle cleanly between a completed release and an unwritten next press;
+      // once a release is written, cancellation must only abandon its reply, since another release would deliver
+      // an extra mouseup to the page.
+      yield* leaveSessions(state, page, sent.target, modifierBits(click.move.modifiers))
+      let openRelease: Extract<Adapter.InputEvent, { readonly _tag: "Mouse" }> | undefined = undefined
       let releaseWritten = false
-      // A release written whose session then ended was delivered: its handler closed the page, and Chromium
-      // drops the reply of a command whose page it closes
-      const release = sent.target.session.sendOrdered([mouseCommand(click[2], sent)], () => {
-        releaseWritten = true
-      }).pipe(
-        Effect.catchIf(
-          (error) => releaseWritten && error.reason._tag === "SessionEnded",
-          () =>
-            Effect.sync(() => {
-              terminal = true
-            })
-        ),
-        protocol(sent.target.session)
-      )
-      yield* Effect.gen(function*() {
-        yield* protocol(sent.target.session)(
-          sent.target.session.sendOrdered(click.slice(0, 2).map((each) => mouseCommand(each, sent)))
+      const sendRelease = (up: Extract<Adapter.InputEvent, { readonly _tag: "Mouse" }>, final: boolean) =>
+        sent.target.session.sendOrdered([mouseCommand(up, sent)], () => {
+          releaseWritten = true
+        }).pipe(
+          Effect.catchIf(
+            // Only the final pair's written release is terminal: if its handler closes the page, Chromium drops
+            // its reply, so the write is the evidence the gesture completed. An earlier pair's SessionEnded leaves
+            // the remaining clicks unsent and fails as Gone.
+            (error) => final && releaseWritten && error.reason._tag === "SessionEnded",
+            () =>
+              Effect.sync(() => {
+                terminal = true
+              })
+          ),
+          protocol(sent.target.session)
         )
-        yield* release
+      yield* Effect.gen(function*() {
+        for (let index = 0; index < click.pairs.length; index++) {
+          const [down, up] = click.pairs[index]!
+          const final = index === click.pairs.length - 1
+          releaseWritten = false
+          yield* protocol(sent.target.session)(
+            sent.target.session.sendOrdered(
+              index === 0 ? [mouseCommand(click.move, sent), mouseCommand(down, sent)] : [mouseCommand(down, sent)],
+              () => {
+                openRelease = up
+              }
+            )
+          )
+          yield* sendRelease(up, final)
+          openRelease = undefined
+          releaseWritten = false
+        }
       }).pipe(
-        // The release is owed until the browser is known to have accepted one: the caller's accounting records it
-        // as uncertain unless `settled` says so, and the next gesture sends it again first. A release already
-        // written whose reply was lost or abandoned is uncertain too, and isn't sent again here.
+        // An open press whose release hasn't been written gets a detached release, and the next gesture waits for
+        // it under its own deadline. Before the first batch writes, or between a completed release and the next
+        // unwritten press, nothing is held and cleanup settles at once without sending another release. A release
+        // already written whose reply was lost or abandoned stays uncertain with that pair's owed release and isn't
+        // sent again here.
         Effect.onError(() =>
           Effect.suspend(() => {
-            Gestures.handOver(events)
+            Gestures.handOver(events, openRelease === undefined ? undefined : Gestures.owing([openRelease]))
             if (releaseWritten) {
               Gestures.finished(events)
               return Effect.void
             }
-            // The release runs apart from the failed click, which keeps its error and its input permit: the next
-            // gesture waits for it under its own deadline. It waits for its reply on the protocol's timeout, not
-            // the passed deadline.
-            return release.pipe(
+            if (openRelease === undefined) {
+              Gestures.settled(events)
+              Gestures.finished(events)
+              return Effect.void
+            }
+            const up = openRelease
+            return sent.target.session.sendOrdered([mouseCommand(up, sent)]).pipe(
+              protocol(sent.target.session),
               Effect.tap(() => Effect.sync(() => Gestures.settled(events))),
               Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
               Operation.detached,

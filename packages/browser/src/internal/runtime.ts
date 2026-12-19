@@ -94,6 +94,8 @@ export interface Runtime {
   readonly path: Option.Option<Path.Path>
   /** Where the engine is installed, per document (`makeEngineRealms`). */
   readonly engineRealms: EngineRealms
+  /** Unique scope prefix for this connection's stray pointer guards, isolating independent connections. */
+  readonly guardScope: string
   /** The page clocks installed, by the page or context that owns each. */
   readonly timelines: Clock.Timelines
   /**
@@ -315,6 +317,7 @@ export const openState = (page: Model.PageEntry, id: Diagnostics.OperationId) =>
   )
 
 const string = (value: string): Adapter.LocalValue => ({ _tag: "Value", value: { type: "string", value } })
+const number = (value: number): Adapter.LocalValue => ({ _tag: "Value", value: { type: "number", value } })
 
 const call = (
   runtime: Runtime,
@@ -322,12 +325,13 @@ const call = (
   functionDeclaration: string,
   args: ReadonlyArray<Adapter.LocalValue>,
   releaseResult?: boolean,
-  userActivation = false
+  userActivation = false,
+  awaitPromise = true
 ) =>
   runtime.model.adapter.evaluate(realm, {
     functionDeclaration,
     arguments: args,
-    awaitPromise: true,
+    awaitPromise,
     result: "value",
     ...(releaseResult === true ? { releaseResult: true } : {}),
     userActivation
@@ -353,7 +357,7 @@ export const makeEngineRealms = (model: Model.Model): Effect.Effect<EngineRealms
       const installed = yield* model.adapter.evaluate(realm, {
         functionDeclaration: Engine.install,
         arguments: [],
-        awaitPromise: true,
+        awaitPromise: false,
         result: "value",
         userActivation: false
       })
@@ -518,7 +522,9 @@ const callInDocument = Effect.fnUntraced(function*(
   // Whether this call applies an action's input, which a trace captures the action phase of just before it is sent
   input = false,
   // Whether the call runs as a user gesture, as an action's round that moves the focus does
-  userActivation = false
+  userActivation = false,
+  // Whether the adapter should await a returned promise; false for strictly synchronous internal entry points
+  awaitPromise = true
 ) {
   let sent = false
   return yield* prepareRealm.pipe(
@@ -534,8 +540,8 @@ const callInDocument = Effect.fnUntraced(function*(
           }
           sent = true
           return yield* encoded === undefined
-            ? call(runtime, realm, functionDeclaration, [], releaseResult, userActivation)
-            : call(runtime, realm, functionDeclaration, [string(encoded)], releaseResult, userActivation)
+            ? call(runtime, realm, functionDeclaration, [], releaseResult, userActivation, awaitPromise)
+            : call(runtime, realm, functionDeclaration, [string(encoded)], releaseResult, userActivation, awaitPromise)
         })
       )
     ),
@@ -620,7 +626,11 @@ export const readTitle = (
           id,
           undefined,
           true,
-          runtime.model.adapter.realm(document, utilityWorld)
+          runtime.model.adapter.realm(document, utilityWorld),
+          undefined,
+          false,
+          false,
+          false
         )
       } else {
         const request = JSON.stringify({ op: "title" })
@@ -694,7 +704,13 @@ export const elementIn = (
       ...(control ? { control: true } : {})
     }),
     id,
-    frame?.identify === true ? true : undefined
+    frame?.identify === true ? true : undefined,
+    true,
+    engineRealm(runtime, document),
+    undefined,
+    false,
+    false,
+    false
   ).pipe(
     Effect.flatMap(Option.match({
       onNone: () => Effect.succeedNone,
@@ -1278,6 +1294,80 @@ const prepareApplyingRealm = Effect.fnUntraced(function*(
   return outcome
 })
 
+/** Whether resolving `steps` in a document requires every ancestor iframe to be `"visible"` (not `"hidden"` or `"rendered"`). */
+const stepsRequireVisibleFrame = (steps: ReadonlyArray<Engine.Step>): boolean => {
+  let required = false
+  for (const step of steps) {
+    switch (step._tag) {
+      case "Filter":
+        if (step.visible === true || (step.has !== null && stepsRequireVisibleFrame(step.has))) {
+          required = true
+        }
+        break
+      case "And":
+        if (stepsRequireVisibleFrame(step.other)) required = true
+        break
+      case "Chain":
+        if (stepsRequireVisibleFrame(step.steps)) required = true
+        break
+      case "Or":
+        required = required && stepsRequireVisibleFrame(step.other)
+        break
+    }
+  }
+  return required
+}
+
+/** Whether `expectation` requires at least one matching element to pass. */
+const positiveExpectation = (expectation: Engine.Expectation): boolean => {
+  switch (expectation._tag) {
+    case "Title":
+    case "Detached":
+    case "Hidden":
+      return false
+    case "Aria":
+      return !expectation.document
+    case "Viewport":
+      return expectation.inViewport
+    case "Count":
+      return expectation.count > 0
+    case "Text":
+    case "ContainsText":
+    case "Class":
+    case "ContainsClass":
+      return !expectation.list || expectation.expected.length > 0
+    default:
+      return true
+  }
+}
+
+/**
+ * The outermost ancestor hop whose frozen `shown` state prevents `request` from passing in the child document,
+ * or `undefined` when no ancestor hop blocks the round.
+ */
+const blockingHopIndex = (
+  request: Engine.Request,
+  last: ReadonlyArray<Engine.Step>,
+  hops: ReadonlyArray<Hop>
+): number | undefined => {
+  if (hops.length === 0) return undefined
+  let needsVisible: boolean | undefined
+  if (request.op === "expect") {
+    if (
+      request.expectation._tag === "Visible" ||
+      (positiveExpectation(request.expectation) && stepsRequireVisibleFrame(last))
+    ) {
+      needsVisible = true
+    }
+  } else if (request.op === "act") {
+    if (stepsRequireVisibleFrame(last)) needsVisible = true
+    else if (request.checks.visible) needsVisible = false
+  }
+  if (needsVisible === undefined) return undefined
+  const index = hops.findIndex((hop) => needsVisible ? hop.shown !== "visible" : hop.shown === "hidden")
+  return index === -1 ? undefined : index
+}
+
 const sendRoutedImpl = (
   runtime: Runtime,
   page: Model.PageEntry,
@@ -1318,7 +1408,10 @@ const sendRoutedImpl = (
         // Plain title reads need the same isolated world and replay rules, but none of the query engine.
         // Backends without isolated worlds retain the existing shared-world engine path.
         const directTitle = request.op === "title" && !(yield* makesNoWorlds(runtime))
-        const applying = request.op === "act" && request.apply && Engine.appliesInRound(request.action)
+        const blockingIndex = route._tag === "Entered" ? blockingHopIndex(request, last, routed.hops) : undefined
+        const diagnosingBlockedFrame = request.op === "act" && blockingIndex !== undefined && request.cap > 0
+        const applying = request.op === "act" && request.apply && !diagnosingBlockedFrame &&
+          Engine.appliesInRound(request.action)
         let applyingRealm: Target.RealmId | undefined
         if (!directTitle && applying && !waitForNavigation) {
           const readyRealm = yield* prepareApplyingRealm(runtime, page, routed.document, targetFrame, id)
@@ -1326,10 +1419,11 @@ const sendRoutedImpl = (
           if (readyRealm._tag === "Moved") return Option.none()
           applyingRealm = readyRealm.realm
         }
-        const guardedPoint = request.op === "act" && request.apply &&
+        const guardedPoint = request.op === "act" && request.apply && !diagnosingBlockedFrame &&
             request.action._tag === "Point" && request.action.guard && request.action.guardId !== undefined
           ? request.action.guardId
           : undefined
+        let waitCap = 0
         sending?.(routed.document)
         const pending = directTitle
           ? callInDocument(
@@ -1340,7 +1434,11 @@ const sendRoutedImpl = (
             id,
             undefined,
             true,
-            runtime.model.adapter.realm(routed.document, utilityWorld)
+            runtime.model.adapter.realm(routed.document, utilityWorld),
+            undefined,
+            false,
+            false,
+            false
           )
           : callInDocument(
             runtime,
@@ -1348,12 +1446,21 @@ const sendRoutedImpl = (
             Engine.run,
             Effect.gen(function*() {
               // Recompute after every route and install, including a stale realm's replacement.
-              const current = request.op === "expect"
+              const computedCap = request.op === "expect"
+                ? Math.min(request.cap, roundCap(yield* BrowserClock.left(at)))
+                : request.op === "act"
+                ? request.cap
+                : 0
+              const blockedWait = blockingIndex !== undefined && computedCap > 0
+              waitCap = blockedWait ? computedCap : 0
+              const current: Engine.Request = request.op === "expect"
                 ? {
                   ...request,
                   ...(token === undefined ? {} : { token }),
-                  cap: Math.min(request.cap, roundCap(yield* BrowserClock.left(at)))
+                  cap: blockedWait ? 0 : computedCap
                 }
+                : diagnosingBlockedFrame
+                ? { ...request, cap: 0, diagnoseBlockedFrame: true }
                 : request
               return JSON.stringify({
                 ...retarget(
@@ -1425,9 +1532,56 @@ const sendRoutedImpl = (
                   : Effect.succeedNone,
               onSome: (value) =>
                 value.type === "string"
-                  ? Effect.map(
+                  ? Effect.flatMap(
                     decode(value.value),
-                    (response) => Option.some<Answer | Navigating>({ response, routed })
+                    Effect.fnUntraced(function*(response) {
+                      if (
+                        blockingIndex !== undefined &&
+                        waitCap > 0 &&
+                        ((response._tag === "Expected" && !response.passed) || response._tag === "NotReady")
+                      ) {
+                        if (!waitForNavigation) {
+                          return Option.some<Answer | Navigating>({ response, routed })
+                        }
+                        const leftCap = Math.min(waitCap, Math.max(0, yield* BrowserClock.left(at)))
+                        if (leftCap <= 0) {
+                          return Option.some<Answer | Navigating>({ response, routed })
+                        }
+                        const hop = routed.hops[blockingIndex]!
+                        const hopFrame = blockingIndex === 0 ? page.id : routed.hops[blockingIndex - 1]!.frame
+                        const watched = yield* Effect.raceFirst(
+                          Effect.map(
+                            sendToDocument(
+                              runtime,
+                              page,
+                              hop.document,
+                              {
+                                op: "frameVisibility",
+                                steps: hop.steps,
+                                identity: hop.identity,
+                                current: hop.shown,
+                                cap: leftCap,
+                                ...shownAt(routed.hops, blockingIndex)
+                              },
+                              id
+                            ),
+                            (watchedValue) => ({ _tag: "Value" as const, value: watchedValue })
+                          ),
+                          Effect.as(
+                            Effect.raceFirst(navigationPending(page, hopFrame), navigationPending(page, targetFrame)),
+                            { _tag: "Navigating" as const }
+                          )
+                        )
+                        if (
+                          watched._tag === "Navigating" ||
+                          Option.isNone(watched.value) ||
+                          (watched.value.value._tag === "FrameVisibility" && watched.value.value.changed)
+                        ) {
+                          return Option.none<Answer | Navigating>()
+                        }
+                      }
+                      return Option.some<Answer | Navigating>({ response, routed })
+                    })
                   )
                   : Effect.die(new Error("The engine answered with something other than text"))
             })
@@ -1983,6 +2137,208 @@ export const insertText = (
   })
 
 /**
+ * Lightweight stray-document pointer guard arm script. Runs in the document's utility world (or main world where the
+ * backend makes no worlds) without installing the full query engine. State lives under
+ * `Symbol.for("@usestrider/browser/strayPointerGuard")` as `{ scopes: Map<string, { active, maxDisarmed }> }`,
+ * keyed by per-connection/per-page `scope` with a monotonic sequence watermark `maxDisarmed` (O(1) memory per scope,
+ * zero eviction) so any out-of-order or delayed `arm(scope, seq)` with `seq <= maxDisarmed` is a no-op and never
+ * leaks listeners. Only trusted gesture-start events (`pointerdown`, `mousedown`, `touchstart`) trigger `blocked`,
+ * so a cross-frame `dragTo` drop (`pointerup`/`mouseup` in the destination document) is not blocked; once blocked,
+ * that event and every remaining guarded event are stopped.
+ */
+export const strayPointerGuardArm = `function(scope, seq) {
+  if (typeof scope !== "string" || typeof seq !== "number" || !Number.isFinite(seq)) return;
+  const key = Symbol.for("@usestrider/browser/strayPointerGuard");
+  let root = globalThis[key];
+  if (!root || !(root.scopes instanceof Map)) {
+    root = { scopes: new Map() };
+    globalThis[key] = root;
+  }
+  let state = root.scopes.get(scope);
+  if (!state || !(state.active instanceof Map) || typeof state.maxDisarmed !== "number") {
+    state = { active: new Map(), maxDisarmed: 0 };
+    root.scopes.set(scope, state);
+  }
+  if (seq <= state.maxDisarmed) return;
+  const previous = state.active.get(seq);
+  if (previous) {
+    previous.remove();
+    state.active.delete(seq);
+  }
+  const GUARDED = [
+    "pointerdown",
+    "mousedown",
+    "pointerup",
+    "mouseup",
+    "click",
+    "dblclick",
+    "auxclick",
+    "contextmenu",
+    "touchstart",
+    "touchend"
+  ];
+  const STARTS = new Set(["pointerdown", "mousedown", "touchstart"]);
+  const safe = (text) => String(text).replace(/[\\u0000-\\u001f\\u007f\\s]+/g, "").slice(0, 64);
+  const describe = (target) => {
+    if (!(target instanceof Element)) return "another document";
+    const tag = typeof target.localName === "string" ? safe(target.localName) : "";
+    let out = tag !== "" ? tag : "element";
+    const idAttr = typeof target.getAttribute === "function" ? target.getAttribute("id") : target.id;
+    if (typeof idAttr === "string") {
+      const elId = safe(idAttr);
+      if (elId !== "") out += "#" + elId;
+    }
+    const classes = target.classList;
+    if (classes && typeof classes.length === "number") {
+      const count = Math.min(classes.length, 2);
+      for (let i = 0; i < count; i++) {
+        const raw = typeof classes.item === "function" ? classes.item(i) : classes[i];
+        if (typeof raw === "string") {
+          const name = safe(raw);
+          if (name !== "") out += "." + name;
+        }
+      }
+    }
+    if (out.length > 180) out = out.slice(0, 180);
+    return out + " (in another document)";
+  };
+  const entry = {
+    blocked: null,
+    remove: () => {
+      for (const type of GUARDED) window.removeEventListener(type, handler, true);
+    }
+  };
+  const handler = (event) => {
+    if (!event.isTrusted) return;
+    if (entry.blocked === null) {
+      if (!STARTS.has(event.type)) return;
+      const target = typeof event.composedPath === "function" ? event.composedPath()[0] : event.target;
+      entry.blocked = describe(target);
+    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  for (const type of GUARDED) window.addEventListener(type, handler, true);
+  state.active.set(seq, entry);
+}`
+
+/**
+ * Lightweight stray-document pointer guard disarm script. Advances `maxDisarmed` for `scope` to at least `seq`,
+ * removes capture listeners for `seq` and any active entry with `activeSeq <= maxDisarmed`, and returns `seq`'s
+ * intercepted element description (or `null`).
+ */
+export const strayPointerGuardDisarm = `function(scope, seq) {
+  if (typeof scope !== "string" || typeof seq !== "number" || !Number.isFinite(seq)) return null;
+  const key = Symbol.for("@usestrider/browser/strayPointerGuard");
+  let root = globalThis[key];
+  if (!root || !(root.scopes instanceof Map)) {
+    root = { scopes: new Map() };
+    globalThis[key] = root;
+  }
+  let state = root.scopes.get(scope);
+  if (!state || !(state.active instanceof Map) || typeof state.maxDisarmed !== "number") {
+    state = { active: new Map(), maxDisarmed: 0 };
+    root.scopes.set(scope, state);
+  }
+  if (seq > state.maxDisarmed) state.maxDisarmed = seq;
+  let blocked = null;
+  for (const [activeSeq, entry] of Array.from(state.active.entries())) {
+    if (activeSeq <= state.maxDisarmed) {
+      state.active.delete(activeSeq);
+      entry.remove();
+      if (activeSeq === seq && typeof entry.blocked === "string") blocked = entry.blocked;
+    }
+  }
+  return blocked;
+}`
+
+const strayBlockedPattern = /^(?:another document|\S{1,200} \(in another document\))$/
+
+const hasControlChar = (value: string): boolean => {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+const validateStrayBlocked = (raw: string): Option.Option<string> =>
+  !hasControlChar(raw) && strayBlockedPattern.test(raw) ? Option.some(raw) : Option.none()
+
+const isPageWideGone = (error: Adapter.AdapterError | Deadline.Timeout): boolean =>
+  !Deadline.isTimeout(error) && error.reason._tag === "Gone" &&
+  (error.reason.target._tag === "Page" || error.reason.target._tag === "UserContext" ||
+    error.reason.target._tag === "Browser")
+
+const runStrayPointerGuard = (
+  runtime: Runtime,
+  document: Target.DocumentId,
+  functionDeclaration: string,
+  scope: string,
+  seq: number,
+  id: Diagnostics.OperationId
+): Effect.Effect<Option.Option<Adapter.RemoteValue>, SendFailure> =>
+  Effect.suspend(() => {
+    const entry = runtime.model.document(document)
+    if (Option.isNone(entry)) return Effect.succeedNone
+    const run = Effect.gen(function*() {
+      const world = yield* ownWorld(runtime, utilityWorld)
+      const realm = yield* runtime.model.adapter.realm(document, world)
+      return yield* call(runtime, realm, functionDeclaration, [string(scope), number(seq)])
+    })
+    return Effect.raceFirst(
+      Effect.map(run, (result) => ({ _tag: "Result" as const, result })),
+      Effect.as(Deferred.await(entry.value.ended), { _tag: "Ended" as const })
+    ).pipe(
+      Effect.map((outcome): Option.Option<Adapter.RemoteValue> =>
+        outcome._tag === "Result" && outcome.result._tag === "Value"
+          ? Option.some(outcome.result.value)
+          : Option.none()
+      ),
+      // Per-document failures on unrelated frames (gone document/realm/frame, sandboxed without scripts,
+      // crashed OOP iframe, script exception) never fail a healthy frame's click; Deadline and page closure do.
+      Effect.catch((error: Adapter.AdapterError | Deadline.Timeout) => {
+        if (Deadline.isTimeout(error) || isPageWideGone(error)) {
+          return Effect.fail(fromAdapter(error, id, runtime.backend))
+        }
+        return Effect.succeedNone
+      })
+    )
+  })
+
+/**
+ * Arms a lightweight capture-phase pointer guard in an unrelated live document (`document`), running in
+ * `ownWorld(runtime, utilityWorld)` without installing the full query engine.
+ */
+export const armStrayPointerGuard = (
+  runtime: Runtime,
+  document: Target.DocumentId,
+  scope: string,
+  seq: number,
+  id: Diagnostics.OperationId
+): Effect.Effect<void, SendFailure> =>
+  Effect.asVoid(runStrayPointerGuard(runtime, document, strayPointerGuardArm, scope, seq, id))
+
+/**
+ * Removes the lightweight stray-document pointer guard `(scope, seq)` from `document` and returns a validated
+ * description of the intercepted element if it stopped a trusted gesture start, or `None`.
+ */
+export const disarmStrayPointerGuard = (
+  runtime: Runtime,
+  document: Target.DocumentId,
+  scope: string,
+  seq: number,
+  id: Diagnostics.OperationId
+): Effect.Effect<Option.Option<string>, SendFailure> =>
+  Effect.map(
+    runStrayPointerGuard(runtime, document, strayPointerGuardDisarm, scope, seq, id),
+    (value) =>
+      Option.isSome(value) && value.value.type === "string"
+        ? validateStrayBlocked(value.value.value)
+        : Option.none()
+  )
+
+/**
  * Idempotent engine cleanup in its original document, including while a dialog is open. Unlike a read, release
  * must remain queued until the document can execute it. Run apart in an owning scope; never wait for it in a
  * caller's uninterruptible finalizer. A gone document needs no release, and a document whose realm is destroyed
@@ -2222,7 +2578,13 @@ export const elements = (
               Engine.element,
               JSON.stringify({ steps: last, all: true, ...frameShown(routed.hops) }),
               id,
-              true
+              true,
+              true,
+              engineRealm(runtime, routed.document),
+              undefined,
+              false,
+              false,
+              false
             ),
             navigationPending(page, targetFrame)
           )

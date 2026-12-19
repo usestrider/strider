@@ -400,10 +400,12 @@ export const make = Effect.fnUntraced(function*(options: {
       if (item.done || !documents.has(item.document)) continue
       const polled = item.removal.pollUnsafe()
       if (polled !== undefined) {
-        const exit = Exit.isSuccess(polled) ? polled.value : polled
-        if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause) && !page.inputGuard.broken) {
-          page.inputGuard.broken = true
-          yield* page.input.resize(0)
+        if (item.failOnError) {
+          const exit = Exit.isSuccess(polled) && Exit.isExit(polled.value) ? polled.value : polled
+          if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause) && !page.inputGuard.broken) {
+            page.inputGuard.broken = true
+            yield* page.input.resize(0)
+          }
         }
         continue
       }
