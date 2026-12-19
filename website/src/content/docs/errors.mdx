@@ -229,8 +229,8 @@ encoded reason fields show the same URL. Under `strict`, a withheld navigation U
 is `REDACTED`. CSP keywords such as `inline` stay visible. Chromium WebUI navigation refusals name the host
 under both presets.
 
-Route warnings use the preset at registration. A refused decision uses the deciding route's preset. If pending
-changes can't be applied, the warning uses the preset of the last route to update those changes.
+Route warnings use the preset at registration. The warning for a refused decision uses the deciding route's preset.
+If pending changes can't be applied, the warning uses the preset of the last route to update those changes.
 Event-wait timeout hints use the preset at subscription.
 Trace exports format recorded error messages, including event-wait timeouts, under the preset active at export.
 

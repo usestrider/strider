@@ -228,8 +228,7 @@ describe("decision Effects", () => {
   for (
     const [label, routes] of [
       ["continueWith", [Route.continueWith(toFile)]],
-      ["continue after fallthroughWith", [Route.continue, Route.fallthroughWith(toFile)]],
-      ["the default after fallthroughWith", [Route.fallthroughWith(toFile)]]
+      ["continue after fallthroughWith", [Route.continue, Route.fallthroughWith(toFile)]]
     ] as const
   ) {
     it.effect(`continues the request unchanged when ${label} changes its URL's scheme`, () => {
@@ -247,6 +246,41 @@ describe("decision Effects", () => {
         assert.strictEqual(asked, routes.length)
         assert.deepStrictEqual(calls, [{ _tag: "Continue", overrides: Option.none() }])
       })).pipe(Effect.provide(fixture.connection))
+    })
+  }
+
+  for (const [preset, otherPreset] of [["strict", "local"], ["local", "strict"]] as const) {
+    it.effect(`warns under the ${preset} rewrite preset and continues unchanged after a pending scheme change`, () => {
+      const requestUrl = "https://example.com/original?token=request-query-marker"
+      const changedUrl = "http://example.com/changed?token=changed-query-marker"
+      const shownRequest = preset === "strict" ? "https://example.com/original?token=REDACTED" : requestUrl
+      const shownChange = preset === "strict" ? "http://example.com/changed?token=REDACTED" : changedUrl
+      const reports: Array<unknown> = []
+      const fixture = routed()
+      return Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const passed = yield* page.route(changedUrl, () => Route.fallthrough).pipe(Diagnostics.withPreset(otherPreset))
+        const rewritten = yield* page.route(
+          requestUrl,
+          () => Route.fallthroughWith(HttpClientRequest.setUrl(changedUrl))
+        ).pipe(Diagnostics.withPreset(preset))
+        assert.deepStrictEqual(yield* fixture.pause(page, requestUrl), [{ _tag: "Continue", overrides: Option.none() }])
+        assert.strictEqual(yield* rewritten.hits, 1)
+        assert.strictEqual(yield* passed.hits, 1)
+        assert.deepStrictEqual(
+          reports.filter((report) => typeof report === "string" && report.startsWith("The changes routes made to")),
+          [
+            `The changes routes made to "${shownRequest}" couldn't be applied, so it continues unchanged: its new URL, "${shownChange}", has another scheme than the request's, "${shownRequest}"`
+          ]
+        )
+      })).pipe(
+        Effect.provide(fixture.connection),
+        Diagnostics.withPreset(otherPreset),
+        Effect.provideService(
+          Logger.CurrentLoggers,
+          new Set([Logger.make((entry) => reports.push(Logger.formatStructured.log(entry).message))])
+        )
+      )
     })
   }
 
