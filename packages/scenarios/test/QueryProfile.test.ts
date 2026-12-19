@@ -5,8 +5,13 @@ import {
   pipeFrames,
   profileOptions,
   replaceAnchor,
+  traceCategories,
+  traceClockSyncId,
+  traceStartOptions,
+  verifyCdpReply,
   verifyCompletion,
-  verifyPipeWrites
+  verifyPipeWrites,
+  verifyTrace
 } from "../benchmark/query-profile-config.ts"
 
 const installed = new Set<string>(instrumentationTargets)
@@ -219,5 +224,84 @@ describe("pipe write attribution", () => {
         timeout: 20_000
       })
     ).toBe("observed")
+  })
+})
+
+describe("trace integrity", () => {
+  const validTrace = () => ({
+    label: "strider",
+    completion: { dataLossOccurred: false },
+    events: [
+      { name: "clock_sync", ts: 123_456, args: { sync_id: traceClockSyncId } },
+      { name: "Layout", ts: 123_500 }
+    ],
+    clockSync: { before: 10, after: 12 }
+  })
+
+  it("defines one shared traceConfig start payload without deprecated recording options", () => {
+    expect(traceStartOptions).toEqual({
+      traceConfig: {
+        recordMode: "recordAsMuchAsPossible",
+        includedCategories: traceCategories.split(",")
+      },
+      transferMode: "ReportEvents"
+    })
+    expect("options" in traceStartOptions).toBe(false)
+    expect("categories" in traceStartOptions).toBe(false)
+  })
+
+  it("rejects CDP command errors on tracing control replies", () => {
+    expect(() => verifyCdpReply("Tracing.start", { id: -1, result: {} })).not.toThrow()
+    expect(() => verifyCdpReply("Tracing.start", undefined)).toThrow("Tracing.start")
+    expect(() => verifyCdpReply("Tracing.start", { id: -1, error: { code: -32602, message: "Invalid" } })).toThrow(
+      "Tracing.start"
+    )
+    expect(() => verifyCdpReply("Tracing.end", { id: -2, error: { code: -32000, message: "Not started" } })).toThrow(
+      "Tracing.end"
+    )
+  })
+
+  it("accepts a complete lossless trace with valid clock sync and events", () => {
+    expect(() => verifyTrace(validTrace())).not.toThrow()
+  })
+
+  it("rejects missing completion, dataLossOccurred: true, and missing or non-boolean dataLossOccurred", () => {
+    expect(() => verifyTrace({ ...validTrace(), completion: undefined })).toThrow("tracingComplete")
+    expect(() => verifyTrace({ ...validTrace(), completion: { dataLossOccurred: true } })).toThrow("dataLossOccurred")
+    expect(() => verifyTrace({ ...validTrace(), completion: {} })).toThrow("dataLossOccurred")
+    expect(() => verifyTrace({ ...validTrace(), completion: { dataLossOccurred: undefined } })).toThrow(
+      "dataLossOccurred"
+    )
+    expect(() => verifyTrace({ ...validTrace(), completion: { dataLossOccurred: "false" } })).toThrow(
+      "dataLossOccurred"
+    )
+    expect(() => verifyTrace({ ...validTrace(), completion: { dataLossOccurred: 0 } })).toThrow("dataLossOccurred")
+  })
+
+  it("rejects empty trace events", () => {
+    expect(() => verifyTrace({ ...validTrace(), events: [] })).toThrow("events")
+  })
+
+  it("rejects missing or invalid clock-sync metadata and missing clock_sync trace markers", () => {
+    expect(() => verifyTrace({ ...validTrace(), clockSync: undefined })).toThrow("clockSync")
+    expect(() => verifyTrace({ ...validTrace(), clockSync: { before: 12, after: 10 } })).toThrow("clockSync")
+    expect(() => verifyTrace({ ...validTrace(), clockSync: { before: -1, after: 10 } })).toThrow("clockSync")
+    expect(() => verifyTrace({ ...validTrace(), clockSync: { before: Number.NaN, after: 10 } })).toThrow("clockSync")
+    expect(() => verifyTrace({ ...validTrace(), clockSync: { before: 10, after: Number.POSITIVE_INFINITY } })).toThrow(
+      "clockSync"
+    )
+    expect(() => verifyTrace({ ...validTrace(), events: [{ name: "Layout", ts: 123_500 }] })).toThrow("clock_sync")
+    expect(() =>
+      verifyTrace({
+        ...validTrace(),
+        events: [{ name: "clock_sync", ts: 123_456, args: { sync_id: "other" } }]
+      })
+    ).toThrow("clock_sync")
+    expect(() =>
+      verifyTrace({
+        ...validTrace(),
+        events: [{ name: "clock_sync", ts: Number.NaN, args: { sync_id: traceClockSyncId } }]
+      })
+    ).toThrow("clock_sync")
   })
 })
