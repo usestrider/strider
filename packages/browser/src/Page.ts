@@ -908,7 +908,17 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
   readonly [TypeId]: typeof TypeId
   readonly id: Target.NavigableId
   /**
-   * One consistent view of the page's state; ends with `Closed`.
+   * Gives one consistent view of the page's state and ends with `Closed`.
+   *
+   * **Details**
+   *
+   * An open page's URL and readiness describe its current committed document. A new popup's initial
+   * `about:blank` document can already be `interactive` or `complete` before the requested URL commits.
+   * To wait for the destination document to be ready, match its URL and readiness in the same
+   * `status.waitFor` predicate.
+   *
+   * To wait for the destination URL alone, use `popup.url.waitFor`. To capture the navigation at commit,
+   * subscribe with `PageNavigation.next` on the context before the action that opens the popup.
    *
    * **Example** (Checking for an open prompt)
    *
@@ -919,6 +929,22 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
    * const promptOpen = Effect.fn("promptOpen")(function*(page: Page.ObservedPage) {
    *   const status = yield* page.status
    *   return status._tag === "Open" && Option.isSome(status.prompt)
+   * })
+   * ```
+   *
+   * **Example** (Waiting for the popup's receipt document to be parsed)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const waitForReceipt = Effect.fn("waitForReceipt")(function*(popup: Page.ObservedPage) {
+   *   return yield* popup.status.waitFor((status) =>
+   *     status._tag === "Open" &&
+   *     status.url === "https://shop.example.com/receipt" &&
+   *     (status.document.readiness === "interactive" ||
+   *       status.document.readiness === "complete")
+   *   )
    * })
    * ```
    */
