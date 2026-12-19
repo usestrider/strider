@@ -15,6 +15,7 @@ import * as Url from "../Url.ts"
 import type * as Adapter from "./adapter.ts"
 import type * as Model from "./model.ts"
 import * as Navigated from "./navigated.ts"
+import type * as NavigationOptions from "./navigationOptions.ts"
 import * as Operation from "./operation.ts"
 import * as Redaction from "./redaction.ts"
 
@@ -39,7 +40,7 @@ export const settle = (
   at: Url.Url,
   outcome: Adapter.NavigationOutcome,
   id: Diagnostics.OperationId,
-  accept: ReadonlyArray<"download" | "noContent"> = []
+  accept: ReadonlyArray<typeof NavigationOptions.GotoAccept.Type> = []
 ): Effect.Effect<PageNavigation.PageNavigation, Page.PageError> => {
   const fail = (
     reason: (visibleUrl: Option.Option<Url.Url>, preset: Diagnostics.Preset) => FailureReason

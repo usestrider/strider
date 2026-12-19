@@ -234,6 +234,18 @@ const openHelp = Effect.fn("openHelp")(function*(page: Page.Page) {
 })
 ```
 
+Strider applies context headers, routes, and init scripts as soon as the inspector discovers a popup. The browser
+starts it without pausing, so those settings reach the initial URL load on a best-effort basis. An opener calling
+`window.open("about:blank")` gets its first document synchronously, before context init scripts can run. On
+WebKitGTK, the opener can also read a size of 0 by 0 while the native window opens.
+
+Before first resizing a popup, Strider checks its native window size every 50 ms for up to five seconds. Once both
+dimensions are positive, Strider saves the original size so it can restore it later. If the wait expires, Strider
+skips an inherited viewport with a warning and reports an error for an explicit popup viewport change. After resizing,
+Strider separately checks the CSS viewport size for up to five seconds by default, subject to any operation deadline.
+For an inherited viewport, confirmation runs before operations on the popup proceed and logs a warning if it fails.
+An explicit viewport change reports confirmation failures to the caller.
+
 **No [`back`](/docs/api/browser/Page#Page.back) or [`forward`](/docs/api/browser/Page#Page.forward):** WebKit
 misreports them.
 
@@ -315,6 +327,32 @@ The capability `console.frame` is `unsupported` here.
 `cancel` event before any decision, and the files a handler chooses arrive after it. A chooser opened by an input inside
 a closed shadow root, other than by a script's `click` or `showPicker`, is reported without its input, and files for it
 are refused. Attached, no chooser is reported.
+
+**Multipart forms with files set by path can crash the web process.** When Strider launches a WebKitGTK or WPE
+2.54.x MiniBrowser, submitting a native `multipart/form-data` form after selecting a file with `FileInput.local`
+or `FileInput.remote` can terminate the web process before the request reaches the server. Both ports include the
+fix in 2.55.1 ([WebKit bug 330664](https://bugs.webkit.org/show_bug.cgi?id=330664)).
+
+Use [`FileInput.bytes`](/docs/api/browser/FileInput#bytes) when you need to exercise native form submission and
+can supply the file contents as bytes. If you can send the upload from page code, keep the path-based file and use
+`fetch` with `FormData`. For a `POST` form with the ID `upload`, run this after selecting the file.
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const sendUpload = Effect.fn("sendUpload")(function*(page: Page.Page) {
+  return yield* page.evaluateInMainWorld(async () => {
+    const form = document.querySelector<HTMLFormElement>("form#upload")
+    if (!form) throw new Error("Upload form missing")
+    const response = await fetch(form.action, {
+      method: "POST",
+      body: new FormData(form)
+    })
+    return response.status
+  })
+})
+```
 
 **No downloads, PDFs, or screencasts.** [`setInputFiles`](/docs/pages/actions#files) works. Screenshots are PNG, JPEG, or WebP: WebKit captures PNG, and re-encodes it in the page for the others.
 

@@ -31,6 +31,14 @@ export interface Case {
 
 const equals = (expected: unknown) => (value: unknown) => assert.deepEqual(value, expected)
 
+const verifyBodyBytes = (expected: Buffer, label = "Response body") => (value: unknown) => {
+  assert.ok(value instanceof Uint8Array, `${label} must be a Uint8Array`)
+  assert.ok(
+    Buffer.from(value.buffer, value.byteOffset, value.byteLength).equals(expected),
+    `${label} bytes or length differ`
+  )
+}
+
 const bodyCase = (name: string, size: number): Case => {
   const expected = responseBody(size)
   return ({
@@ -55,12 +63,103 @@ const bodyCase = (name: string, size: number): Case => {
       }, url)
       return (await next).body()
     },
-    verify: (value) => {
-      assert.ok(value instanceof Uint8Array)
-      assert.ok(Buffer.from(value).equals(expected), "Response body bytes or length differ")
-    }
+    verify: verifyBodyBytes(expected)
   })
 }
+
+const largeBodySize = 4 * 1024 * 1024
+const expectedLargeBody = responseBody(largeBodySize, 0)
+const concurrentSeeds = [0, 1, 2, 3] as const
+const expectedConcurrentBodies = concurrentSeeds.map((seed) => responseBody(largeBodySize, seed))
+
+const transferExtraCases: ReadonlyArray<Case> = [
+  {
+    name: "response-body-gzip",
+    description:
+      `Collect an uncached gzip-compressed ${largeBodySize}-byte binary fetch (decompressed payload), including subscription readiness and transfer; exact verification excluded`,
+    strider: (page, origin) =>
+      Effect.scoped(Effect.gen(function*() {
+        const url = `${origin}/benchmark/body-gzip?size=${largeBodySize}`
+        const next = yield* NetworkResponse.next(page, { url, body: (message) => message.arrayBuffer })
+        yield* page.evaluateInMainWorld((url: string) => {
+          void fetch(url).then((r) => r.arrayBuffer())
+        }, url)
+        const response = yield* next
+        return new Uint8Array(response.body)
+      })),
+    playwright: async (page, origin) => {
+      const url = `${origin}/benchmark/body-gzip?size=${largeBodySize}`
+      const next = page.waitForResponse(url)
+      await page.evaluate((url) => {
+        void fetch(url).then((r) => r.arrayBuffer())
+      }, url)
+      return (await next).body()
+    },
+    verify: verifyBodyBytes(expectedLargeBody, "Gzip response body")
+  },
+  {
+    name: "response-body-redirect",
+    description:
+      `Collect an uncached 302-redirected ${largeBodySize}-byte binary fetch at its final 200 response, including subscription readiness and transfer; exact verification excluded`,
+    strider: (page, origin) =>
+      Effect.scoped(Effect.gen(function*() {
+        const requestUrl = `${origin}/benchmark/body-redirect?size=${largeBodySize}`
+        const responseUrl = `${origin}/benchmark/body?size=${largeBodySize}`
+        const next = yield* NetworkResponse.next(page, { url: responseUrl, body: (message) => message.arrayBuffer })
+        yield* page.evaluateInMainWorld((url: string) => {
+          void fetch(url).then((r) => r.arrayBuffer())
+        }, requestUrl)
+        const response = yield* next
+        return new Uint8Array(response.body)
+      })),
+    playwright: async (page, origin) => {
+      const requestUrl = `${origin}/benchmark/body-redirect?size=${largeBodySize}`
+      const responseUrl = `${origin}/benchmark/body?size=${largeBodySize}`
+      const next = page.waitForResponse(responseUrl)
+      await page.evaluate((url) => {
+        void fetch(url).then((r) => r.arrayBuffer())
+      }, requestUrl)
+      return (await next).body()
+    },
+    verify: verifyBodyBytes(expectedLargeBody, "Redirected response body")
+  },
+  {
+    name: "response-body-concurrent",
+    description:
+      `Collect four concurrent distinct-seed ${largeBodySize}-byte binary fetches (16 MiB total) in one scoped batch on one page; exact verification excluded`,
+    strider: (page, origin) =>
+      Effect.scoped(Effect.gen(function*() {
+        const urls = concurrentSeeds.map((seed) => `${origin}/benchmark/body?size=${largeBodySize}&seed=${seed}`)
+        const waits = yield* Effect.forEach(
+          urls,
+          (url) => NetworkResponse.next(page, { url, body: (message) => message.arrayBuffer })
+        )
+        yield* page.evaluateInMainWorld((urls: ReadonlyArray<string>) => {
+          for (const url of urls) void fetch(url).then((r) => r.arrayBuffer())
+        }, urls)
+        return yield* Effect.forEach(
+          waits,
+          (wait) => wait.pipe(Effect.map((response) => new Uint8Array(response.body))),
+          { concurrency: "unbounded" }
+        )
+      })),
+    playwright: async (page, origin) => {
+      const urls = concurrentSeeds.map((seed) => `${origin}/benchmark/body?size=${largeBodySize}&seed=${seed}`)
+      const waits = urls.map((url) => page.waitForResponse(url))
+      await page.evaluate((urls) => {
+        for (const url of urls) void fetch(url).then((r) => r.arrayBuffer())
+      }, urls)
+      return Promise.all(waits.map(async (wait) => (await wait).body()))
+    },
+    verify: (value) => {
+      assert.ok(Array.isArray(value), "Concurrent response bodies must be an array")
+      assert.equal(value.length, expectedConcurrentBodies.length, "Concurrent response body count differs")
+      for (let i = 0; i < expectedConcurrentBodies.length; i++) {
+        verifyBodyBytes(expectedConcurrentBodies[i]!, `Concurrent response body ${i}`)(value[i])
+      }
+    }
+  }
+]
 
 // One synchronous page-side turn: fields in a row share an observation moment.
 const snapshot = () =>
@@ -247,13 +346,22 @@ export const handlerMeasurementNames = [
   "visible"
 ]
 
+export const transferMeasurementNames = [
+  "response-body-small",
+  "response-body-large",
+  "response-body-gzip",
+  "response-body-redirect",
+  "response-body-concurrent"
+]
+
 export const cases: ReadonlyArray<Case> = [
   ...viewportCases,
   unusedPages("never"),
   unusedPages("other"),
   unusedPages("removed"),
   bodyCase("response-body-small", 4096),
-  bodyCase("response-body-large", 4 * 1024 * 1024),
+  bodyCase("response-body-large", largeBodySize),
+  ...transferExtraCases,
   {
     name: "navigate",
     description: "Navigate to a local document, wait for load, then read its title",

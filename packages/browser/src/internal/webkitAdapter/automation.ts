@@ -238,6 +238,14 @@ export const focusEmulated = (state: State, page: PageEntry): boolean => {
   return focus?._tag === "FocusEmulation" && focus.enabled
 }
 
+/** Whether a declared viewport covers the page. */
+export const viewportEmulated = (state: State, page: PageEntry): boolean =>
+  state.registry.overrides(placement(page)).has("Viewport")
+
+const viewportNavigation = (error: Protocol.ProtocolError): boolean =>
+  error.reason._tag === "Rejected" &&
+  (error.reason.reason === "NoSuchFrame" || error.reason.description === "FrameNotFound")
+
 const focusRefused = Kit.unsupported(
   "emulation.focus",
   "the display's window manager took focus from the browser's other emulated pages: emulated focus needs a display with no window manager, such as Xvfb"
@@ -316,7 +324,7 @@ export const focusPage = Effect.fnUntraced(function*(
   )
 })
 
-// Once paired: the page's declared viewport and focus, and a watch for its dialogs
+// Once paired: apply declared focus, watch for dialogs, then size the window
 export const afterPairing = Effect.fnUntraced(function*(
   state: State,
   page: PageEntry,
@@ -333,24 +341,28 @@ export const afterPairing = Effect.fnUntraced(function*(
       )
     )
   }
+  state.buffer.start(watchDialogs(state, page, handle, process))
   const viewport = state.registry.overrides(placement(page)).get("Viewport")
-  if (viewport !== undefined) {
-    yield* resizeWindow(state, page, viewport).pipe(
+  if (viewport?._tag !== "Viewport") return
+  yield* resizeWindow(state, page, viewport).pipe(
+    Effect.catch((error) =>
+      Effect.gen(function*() {
+        page.viewportFailure = Kit.protocolError(error)
+        yield* Effect.logWarning("A stock WebKit page default viewport could not be applied", error)
+      })
+    )
+  )
+  if (page.popup && !page.ended && page.closing === undefined && page.viewportFailure === undefined) {
+    yield* Viewport.confirm(process, handle, viewport).pipe(
+      Effect.retry({
+        times: 1,
+        while: (error) => error.reason._tag === "Protocol" && viewportNavigation(error.reason.error)
+      }),
       Effect.catch((error) =>
-        Effect.gen(function*() {
-          page.viewportFailure = Kit.protocolError(error)
-          yield* Effect.logWarning("A stock WebKit page default viewport could not be applied", error)
-        })
+        Effect.logWarning("A stock WebKit popup's declared viewport could not be confirmed", { page: page.id, error })
       )
     )
   }
-  if (viewport !== undefined && page.popup) {
-    yield* Effect.logWarning(
-      "Stock WebKit popup viewport default is unconfirmed; explicitly emulate the popup to confirm its size",
-      { page: page.id }
-    )
-  }
-  state.buffer.start(watchDialogs(state, page, handle, process))
 })
 
 // A dialog Automation says is open, reported with its message, unless it already is
@@ -418,6 +430,8 @@ export const watchDialogs = Effect.fnUntraced(function*(
 
 // ── The viewport ──────────────────────────────────────────────────────────────────────────────────────────
 
+const windowRealizationMillis = 5000
+
 /** The viewport, as the window's size less its toolbar's; a page's own window again when it's released. */
 export const resizeWindow = (
   state: State,
@@ -427,32 +441,68 @@ export const resizeWindow = (
   Effect.gen(function*() {
     const handle = state.pageHandles.get(page)
     const process = state.automation?.process(page.context.browserContextId ?? "default")
-    if (handle === undefined || process === undefined) return
+    const closing = () => page.ended || page.closing !== undefined
+    if (handle === undefined || process === undefined || closing()) return
     const on = Protocol.on(process.automation)
     if (override?._tag !== "Viewport") {
       const natural = state.naturalWindows.get(page)
       if (natural === undefined) return
+      yield* Automation.setWindowFrameOfBrowsingContext({ handle, size: natural }).pipe(on)
       state.naturalWindows.delete(page)
-      return yield* Automation.setWindowFrameOfBrowsingContext({ handle, size: natural }).pipe(on)
+      return
     }
     if (!state.naturalWindows.has(page)) {
-      const { context } = yield* Automation.getBrowsingContext({ handle }).pipe(on)
-      state.naturalWindows.set(page, context.windowSize)
-      {
-        const { result } = yield* Automation.evaluateJavaScriptFunction({
-          browsingContextHandle: handle,
-          function: "function() { return [innerWidth, innerHeight] }",
-          arguments: []
-        }).pipe(on)
-        const [width, height] = Option.getOrElse(resultOf(result), () => [0, 0]) as [number, number]
-        state.naturalViewports.set(page, { width, height })
-        state.chrome.set(process.key, {
-          width: context.windowSize.width - width,
-          height: context.windowSize.height - height
-        })
+      // WebKit GTK can report a popup before its window is realized. Resizing it before this read would lose
+      // its original size, so wait for a positive frame before writing anything.
+      const read = Automation.getBrowsingContext({ handle }).pipe(on, Effect.map(({ context }) => context.windowSize))
+      const realized = yield* Effect.suspend(() => closing() ? Effect.undefined : read).pipe(
+        Effect.repeat({
+          schedule: Schedule.spaced("50 millis"),
+          until: (size) => size === undefined || closing() || (size.width > 0 && size.height > 0)
+        }),
+        BrowserClock.onLive,
+        BrowserClock.timeoutOption(windowRealizationMillis)
+      )
+      if (closing()) return
+      const windowSize = Option.getOrUndefined(realized)
+      if (windowSize === undefined) {
+        return yield* Effect.fail(
+          new Protocol.ProtocolError({
+            reason: new Protocol.NoReply({
+              method: "Automation.getBrowsingContext (realized window)",
+              timeout: Duration.millis(windowRealizationMillis)
+            })
+          })
+        )
+      }
+      const viewport = yield* Automation.evaluateJavaScriptFunction({
+        browsingContextHandle: handle,
+        function: "function() { return [innerWidth, innerHeight] }",
+        arguments: []
+      }).pipe(
+        on,
+        Effect.map(({ result }) => resultOf(result)),
+        Effect.catch((error) =>
+          state.chrome.has(process.key) && viewportNavigation(error)
+            ? Effect.succeed(Option.none())
+            : Effect.fail(error)
+        )
+      )
+      if (closing()) return
+      if (!state.naturalWindows.has(page)) {
+        // If the WebProcess is switching documents, keep the cached toolbar dimensions.
+        state.naturalViewports.delete(page)
+        state.naturalWindows.set(page, windowSize)
+        if (Option.isSome(viewport) && Array.isArray(viewport.value)) {
+          const [width, height] = viewport.value as ReadonlyArray<unknown>
+          if (typeof width === "number" && typeof height === "number" && width > 0 && height > 0) {
+            state.naturalViewports.set(page, { width, height })
+            state.chrome.set(process.key, { width: windowSize.width - width, height: windowSize.height - height })
+          }
+        }
       }
     }
-    const frame = state.chrome.get(process.key)!
+    const frame = state.chrome.get(process.key) ?? { width: 0, height: 0 }
     yield* Automation.setWindowFrameOfBrowsingContext({
       handle,
       size: { width: override.width + frame.width, height: override.height + frame.height }
