@@ -6941,6 +6941,23 @@ register(function (self, n) {
           assert.deepStrictEqual(cookie.sameSite, Option.some("none"))
         })), timeout)
 
+      it.effect("clears a cookie a page set with an empty name along with the named ones", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            const page = yield* context.newPage
+            yield* page.goto(origin, { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              document.cookie = "unnamed; path=/"
+              document.cookie = "named=1; path=/"
+            })
+            yield* context.cookies.clear
+            assert.deepStrictEqual(yield* context.cookies.list, [])
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.cookie), "")
+          }))
+        }), timeout)
+
       it.effect("keeps host-only localhost cookies off subdomains, removes them, and stores __Host- cookies", () =>
         Effect.gen(function*() {
           const { crossSite } = yield* site
