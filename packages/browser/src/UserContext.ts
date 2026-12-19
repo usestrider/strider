@@ -264,10 +264,11 @@ export interface UserContext extends ObservedUserContext {
    * virtual authenticators refuse before mutation: their credentials are outside StorageState, and replacement does
    * not invalidate their live scoped handles. Non-HTTP(S) storage and opaque ancestor partitions refuse. Clears cookies, localStorage, IndexedDB, and available origin-private
    * files for incoming and previously visited origins and partitions, then writes the supplied state, its
-   * origin-private files included. A state with files refuses before mutation, with `Unsupported`
-   * (`storageState.opfs`), where the browser has none (stock WebKit), and for an origin that can't be a secure
-   * context: one that isn't HTTPS or HTTP on a loopback host such as `localhost` or `127.0.0.1`, or, for a
-   * partitioned origin, whose top-level origin isn't. A cookie with an empty name refuses before mutation, with
+   * origin-private files included. Strider refuses a state containing origin-private files before mutation, with
+   * `Unsupported` (`storageState.opfs`), on stock WebKit (where `storageState.opfs` is `unsupported`, including on a
+   * persistent attach where the page exposes them), and for an origin that can't be a secure context: one that isn't
+   * HTTPS or HTTP on a loopback host such as `localhost` or `127.0.0.1`, or, for a partitioned origin, whose top-level
+   * origin isn't. A cookie with an empty name refuses before mutation, with
    * `Unsupported` (`cookies.nameless`), where the browser can't set one (Firefox). A `SameSite=None` cookie that
    * isn't `Secure`, which browsers refuse, refuses before mutation with `InvalidInput`, on every browser.
    * Existing-page sessionStorage, HTTP cache, and service-worker registrations are unchanged.
@@ -593,8 +594,9 @@ export interface UserContext extends ObservedUserContext {
    *
    * Removing one leaves the others in force, and a later `deny` of the same permission, for its origin or every
    * origin, overrides it while the denial lives. A name the browser doesn't know fails with `InvalidInput`
-   * naming it: Firefox's list is shorter than Chromium's. WebKit can't grant permissions, so there `grant` fails
-   * with `Unsupported` (`permissions`).
+   * naming it: Firefox's list is shorter than Chromium's. An invalid `origin` fails with `InvalidInput`, formatted
+   * under `Diagnostics.CurrentPreset`. WebKit can't grant permissions, so there `grant` fails with `Unsupported`
+   * (`permissions`).
    *
    * **Example** (Geolocation for one origin)
    *
@@ -624,7 +626,8 @@ export interface UserContext extends ObservedUserContext {
    * For each permission and origin, the latest grant or denial in force that covers it wins, whether it names that
    * origin or every origin. Removing a denial restores what the others say, or `prompt` when none is left: there is no separate
    * way to set a permission back to `prompt`. Only the permissions named are denied. A name the browser doesn't know
-   * fails with `InvalidInput` naming it. WebKit can't set permissions, so there `deny` fails with `Unsupported`
+   * fails with `InvalidInput` naming it, and an invalid `origin` fails with `InvalidInput`, formatted under
+   * `Diagnostics.CurrentPreset`. WebKit can't set permissions, so there `deny` fails with `Unsupported`
    * (`permissions`).
    *
    * **Example** (Notifications refused for one origin)
@@ -1030,7 +1033,7 @@ export interface Options {
    *   `http://localhost:3000/`, `"/api/**"` matches what `"http://localhost:3000/api/**"` would.
    * - A WebSocket route's pattern takes the base's scheme as `ws:` for `http:`, and `wss:` for `https:`.
    *
-   * A base that isn't an absolute URL fails with `InvalidInput`.
+   * A base that isn't an absolute URL fails with `InvalidInput`, formatted under `Diagnostics.CurrentPreset`.
    *
    * **Example** (Navigating and routing against a local server)
    *

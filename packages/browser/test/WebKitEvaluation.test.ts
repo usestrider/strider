@@ -5,6 +5,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as Option from "effect/Option"
 import { TestClock } from "effect/testing"
 import { runInNewContext } from "node:vm"
 import * as Deadline from "../src/Deadline.ts"
@@ -15,6 +16,7 @@ import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Engine from "../src/internal/engine.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as Capture from "../src/internal/webkitAdapter/capture.ts"
 import * as Evaluation from "../src/internal/webkitAdapter/evaluation.ts"
 import type * as State from "../src/internal/webkitAdapter/state.ts"
 import * as Envelope from "../src/internal/webkitEnvelope.ts"
@@ -771,5 +773,104 @@ describe("WebKit primitive remote objects", () => {
 
       const args = Evaluation.consoleArguments(f.state, f.realm, cases.map(([, object]) => object))
       assert.deepStrictEqual(args.values, cases.map(([, , expected]) => expected))
+    }).pipe(Effect.scoped))
+})
+
+describe("WebKit screenshot omitBackground", () => {
+  it.effect("ignores omitBackground for JPEG screenshots and keeps refusing it for PNG and WebP", () =>
+    Effect.gen(function*() {
+      const buffer = yield* Kit.makeFactBuffer(() => Effect.void)
+      const ids = Kit.makeIds()
+      const pageId = ids.navigable()
+      const documentId = ids.document()
+      const realmId = ids.realm()
+      const commands: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = []
+      const session = {
+        send: (command: { readonly method: string; readonly params: Record<string, unknown> }) =>
+          Effect.sync(() => {
+            commands.push(command)
+            if (command.method === "Page.snapshotRect") {
+              return { dataURL: "data:image/png;base64,AAAA" }
+            }
+            if (
+              command.method === "Runtime.callFunctionOn" &&
+              command.params.functionDeclaration === Utility.encodeImage
+            ) {
+              return { result: { type: "string", value: "AA==" } }
+            }
+            return { result: { type: "undefined" } }
+          })
+      }
+      const page = {
+        id: pageId,
+        ended: false,
+        closing: undefined,
+        context: { removing: false },
+        main: { document: undefined as unknown },
+        target: undefined as unknown
+      }
+      const target = { session, ended: false, page }
+      page.target = target
+      const document = { id: documentId, realms: new Set<State.RealmEntry>() }
+      page.main.document = document
+      const realm = {
+        id: realmId,
+        ended: false,
+        world: { _tag: "Main" as const },
+        target,
+        document,
+        session
+      } as unknown as State.RealmEntry
+      document.realms.add(realm)
+      const helpers = yield* Cache.make({ capacity: 4, lookup: () => Effect.succeed("helper") })
+      const state = {
+        buffer,
+        ids,
+        pages: new Map([[pageId, page]]),
+        endedPages: new Map(),
+        documents: new Map([[documentId, document]]),
+        realms: new Map([[realmId, realm]]),
+        helpers
+      } as unknown as State.State
+      const clip = Option.some({ x: 0, y: 0, width: 20, height: 20 })
+      const jpeg = yield* Capture.screenshot(state, pageId, {
+        format: "jpeg",
+        quality: Option.some(90),
+        clip,
+        fullPage: false,
+        scale: "device",
+        clipScale: 1,
+        omitBackground: true
+      })
+      assert.deepStrictEqual(Array.from(jpeg), [0])
+      assert.isTrue(commands.some((command) => command.method === "Page.snapshotRect"))
+      const encode = commands.find((command) =>
+        command.method === "Runtime.callFunctionOn" &&
+        command.params.functionDeclaration === Utility.encodeImage
+      )
+      assert.isDefined(encode)
+      assert.deepStrictEqual(
+        (encode!.params.arguments as ReadonlyArray<{ readonly value?: unknown }>).slice(1),
+        [{ value: "image/png" }, { value: "image/jpeg" }, { value: 0.9 }]
+      )
+      const sentBefore = commands.length
+      for (
+        const [format, quality] of [
+          ["png", Option.none()],
+          ["webp", Option.some(90)]
+        ] as const
+      ) {
+        const error = yield* Capture.screenshot(state, pageId, {
+          format,
+          quality,
+          clip,
+          fullPage: false,
+          scale: "device",
+          clipScale: 1,
+          omitBackground: true
+        }).pipe(Effect.flip)
+        assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "screenshot.omitBackground" })
+      }
+      assert.strictEqual(commands.length, sentBefore)
     }).pipe(Effect.scoped))
 })

@@ -10,6 +10,7 @@ import { Browser, ConsoleMessage, Dialog, Expect, type Page, Route, Target } fro
 import { WebKit } from "@usestrider/browser/webkit"
 import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
+import * as DateTime from "effect/DateTime"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -271,14 +272,18 @@ describe("Stock WebKit, attached through its remote inspector", () => {
               "number"
             )
             const context = yield* browser.defaultContext.control
+            const target = DateTime.makeUnsafe((Math.floor(Date.now() / 1000) + 86_400) * 1000)
             yield* context.cookies.set({ name: "who", value: "me", scope: { url: origin } })
+            yield* context.cookies.set({ name: "lasting", value: "day", scope: { url: origin }, expires: target })
             // A cookie with an empty name is sent as its value alone, and removed by its empty name
             yield* context.cookies.set({ name: "", value: "unnamed", scope: { url: origin } })
             const cookies = yield* context.cookies.list
-            assert.isTrue(cookies.some((cookie) => cookie.name === "who"))
+            assert.deepStrictEqual(cookies.find((cookie) => cookie.name === "who")?.expires, Option.none())
+            assert.deepStrictEqual(cookies.find((cookie) => cookie.name === "lasting")?.expires, Option.some(target))
             assert.isTrue(cookies.some((cookie) => cookie.name === "" && Redacted.value(cookie.value) === "unnamed"))
             assert.include((yield* tab.evaluateInMainWorld(() => document.cookie)).split("; "), "unnamed")
             yield* context.cookies.remove({ name: "" })
+            yield* context.cookies.remove({ name: "lasting" })
             assert.deepStrictEqual((yield* context.cookies.list).map((cookie) => cookie.name), ["who"])
             yield* tab.evaluateInMainWorld(() => localStorage.setItem("kept", "yes"))
             assert.deepStrictEqual(yield* tab.localStorage.entries, [["kept", "yes"]])

@@ -38,6 +38,7 @@ import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Adapter from "../../../src/internal/adapter.ts"
 import * as BrowserImpl from "../../../src/internal/browser.ts"
+import * as BrowserClock from "../../../src/internal/browserClock.ts"
 import * as CdpAdapter from "../../../src/internal/cdpAdapter.ts"
 import * as ChromiumLauncher from "../../../src/internal/chromiumLauncher.ts"
 import * as DevToolsActivePort from "../../../src/internal/devToolsActivePort.ts"
@@ -50,6 +51,8 @@ import { json, makeRecorder, site } from "./harness.ts"
 
 const executable = chromium.executable
 const timeout = 60_000
+// Blink requires the button to be held for 150 ms before moving selected text on macOS.
+const holdForSelectedTextDrag = process.platform === "darwin" ? BrowserClock.sleep(200) : Effect.void
 
 describe("Chromium adapter, CDP only", () => {
   layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
@@ -143,6 +146,64 @@ describe("Chromium adapter, CDP only", () => {
             assert.strictEqual(yield* fs.readFileString(`${directory}/caller-owned`), "keep")
             const version = yield* BrowserCdp.getVersion().pipe(Protocol.on(cdp.browser))
             assertPinned("Chromium", version.product.split("/")[1]!, chromium.version)
+          }),
+        timeout
+      )
+
+      it.effect(
+        "reports ProcessExited with stderr when Chromium exits before the pipe handshake",
+        () =>
+          Effect.gen(function*() {
+            const fs = yield* FileSystem.FileSystem
+            // 1. An immediately-exiting executable
+            const badDir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-bad-chromium-" })
+            const badExecutable = `${badDir}/chromium`
+            yield* fs.writeFileString(badExecutable, "#!/bin/sh\necho \"bad chromium executable\" >&2\nexit 17\n")
+            yield* fs.chmod(badExecutable, 0o755)
+            const bad = yield* Layer.build(Chromium.layer({ executablePath: badExecutable })).pipe(
+              Effect.scoped,
+              Effect.flip
+            )
+
+            // 2. Real Chromium launched on a locked userDataDir
+            const lockedDir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-locked-profile-pipe-" })
+            const locked = yield* Effect.scoped(
+              Effect.gen(function*() {
+                const browser = yield* Browser.Browser
+                assertPinned("Chromium", browser.info.version, chromium.version)
+                return yield* Layer.build(
+                  Chromium.layer({ executablePath: executable, userDataDir: lockedDir })
+                ).pipe(Effect.scoped, Effect.flip)
+              }).pipe(Effect.provide(Chromium.layer({ executablePath: executable, userDataDir: lockedDir })))
+            )
+
+            // 3. Real Chromium launched on a read-only userDataDir
+            const readOnlyDir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-readonly-profile-" })
+            yield* fs.chmod(readOnlyDir, 0o555)
+            const readOnly = yield* Layer.build(
+              Chromium.layer({ executablePath: executable, userDataDir: readOnlyDir })
+            ).pipe(
+              Effect.scoped,
+              Effect.flip,
+              Effect.ensuring(fs.chmod(readOnlyDir, 0o755).pipe(Effect.ignore))
+            )
+
+            const summary = [
+              `bad: ${String(bad)}`,
+              `locked: ${String(locked)}`,
+              `readOnly: ${String(readOnly)}`
+            ].join("\n")
+            assert(bad._tag === "BrowserError" && bad.reason._tag === "ProcessExited", summary)
+            assert.deepStrictEqual(bad.reason.code, Option.some(17))
+            assert.include(bad.reason.stderrTail, "bad chromium executable")
+            assert(locked._tag === "BrowserError" && locked.reason._tag === "ProcessExited", summary)
+            assert(Option.isSome(locked.reason.code))
+            assert.notStrictEqual(locked.reason.code.value, 0)
+            assert.isAbove(locked.reason.stderrTail.trim().length, 0)
+            assert(readOnly._tag === "BrowserError" && readOnly.reason._tag === "ProcessExited", summary)
+            assert(Option.isSome(readOnly.reason.code))
+            assert.notStrictEqual(readOnly.reason.code.value, 0)
+            assert.isAbove(readOnly.reason.stderrTail.trim().length, 0)
           }),
         timeout
       )
@@ -1595,6 +1656,13 @@ describe("Chromium adapter, CDP only", () => {
                     droppedReleaseIds.add(wire.id)
                     releasedObjects.add(wire.params.objectId)
                   }
+                  // Keep the native dragTo gesture inside its existing deadline.
+                  if (
+                    wire.method === "Input.dispatchMouseEvent" &&
+                    wire.params.type === "mouseMoved" && wire.params.buttons === 1
+                  ) {
+                    yield* holdForSelectedTextDrag
+                  }
                   yield* transport.send(message)
                 }),
                 messages: transport.messages.pipe(
@@ -1988,6 +2056,9 @@ describe("Chromium adapter, CDP only", () => {
                   yield* page.mouse.move(point)
                   yield* Effect.scoped(Effect.gen(function*() {
                     const held = yield* page.mouse.hold("left")
+                    if (kind === "a text selection inside a closed shadow root") {
+                      yield* holdForSelectedTextDrag
+                    }
                     yield* page.locator("#target").hover()
                     const whileHeld = yield* page.evaluateInMainWorld(() => (window as any).log)
                     assert.strictEqual(whileHeld, "12", heldClosedShadowOrder.join(", "))

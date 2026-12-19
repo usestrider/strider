@@ -31,7 +31,8 @@ const cookiesOf = Effect.fnUntraced(function*(pages: ReadonlyArray<PageEntry>) {
         value: cookie.value,
         domain: cookie.domain,
         path: cookie.path,
-        expires: cookie.session || cookie.expires < 0 ? Option.none() : Option.some(cookie.expires),
+        // Page.getCookies reports milliseconds. Adapter.Cookie stores seconds.
+        expires: cookie.session || cookie.expires < 0 ? Option.none() : Option.some(cookie.expires / 1000),
         httpOnly: cookie.httpOnly,
         secure: cookie.secure,
         sameSite: Option.some(cookie.sameSite as "Strict" | "Lax" | "None"),
@@ -83,7 +84,8 @@ export const setCookiesAttached = Effect.fnUntraced(function*(
           value: cookie.value,
           domain: cookie.domain,
           path: cookie.path,
-          expires: Option.getOrElse(cookie.expires, () => -1),
+          // Page.setCookie takes milliseconds. Adapter.Cookie stores seconds.
+          expires: Option.match(cookie.expires, { onNone: () => 0, onSome: (seconds) => seconds * 1000 }),
           session: Option.isNone(cookie.expires),
           httpOnly: cookie.httpOnly,
           secure: cookie.secure,
@@ -128,6 +130,7 @@ export const setCookiesLaunched = Effect.fnUntraced(function*(
           value: cookie.value,
           domain: cookie.domain,
           path: cookie.path,
+          // Automation.addSingleCookie takes seconds, the unit used by Adapter.Cookie.
           expires: expires ?? 0,
           size: cookie.name.length + Redacted.value(cookie.value).length,
           httpOnly: cookie.httpOnly,

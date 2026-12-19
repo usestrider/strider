@@ -29,6 +29,7 @@ import * as Queue from "effect/Queue"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Deadline from "../Deadline.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import * as Subscription from "../Subscription.ts"
 import * as Target from "../Target.ts"
@@ -406,7 +407,7 @@ export interface Kind<A, B> {
    * What a `next` waits for, as its hint names it: the noun and what its filter asks of the event,
    * `'a request whose URL matches "**\/foo.css"'`. The noun when not given.
    */
-  readonly waitingFor?: string | undefined
+  readonly waitingFor?: Readonly<Record<Diagnostics.Preset, string>> | undefined
   /** The event a caller sees, made as it is delivered, and as `history` reads it. */
   readonly deliver: (value: A) => B
 }
@@ -417,12 +418,20 @@ export interface Kind<A, B> {
  */
 export interface Delivery<A, B, DE> {
   readonly deliver: (value: A) => Effect.Effect<B, DE>
-  readonly unfinished: (value: A) => string
+  readonly unfinished: (value: A, preset: Diagnostics.Preset) => string
 }
 
 /** An event as a hint names it: its noun, then what a filter asks of it, `"whose URL matches …"`. */
-export const describe = (noun: string, clauses: ReadonlyArray<string>): string =>
-  clauses.length === 0 ? noun : `${noun} ${clauses.join(", ")}`
+export const describe = (
+  noun: string,
+  clauses: (preset: Diagnostics.Preset) => ReadonlyArray<string>
+): Readonly<Record<Diagnostics.Preset, string>> => {
+  const format = (preset: Diagnostics.Preset) => {
+    const parts = clauses(preset)
+    return parts.length === 0 ? noun : `${noun} ${parts.join(", ")}`
+  }
+  return { strict: format("strict"), local: format("local") }
+}
 
 const immediate = <A, B>(kind: Kind<A, B>): Delivery<A, B, never> => ({
   deliver: (value) => Effect.succeed(kind.deliver(value)),
@@ -451,6 +460,7 @@ export const next = <A, B, PE, PR, DE = never>(
   Effect.gen(function*() {
     // The wait is an operation of its own, which outlives `next`: its deadline is the one in force now
     const record = yield* Operation.start(kind.operation)
+    const preset = yield* Diagnostics.CurrentPreset
     const context = yield* Effect.context<PR>()
     const since = channel.published
     const subscribed = now()
@@ -513,28 +523,33 @@ export const next = <A, B, PE, PR, DE = never>(
         }
       }
     )
-    const waited = `waited for ${kind.waitingFor ?? kind.noun}${
-      where === undefined ? "" : ", which a predicate also had to accept"
-    }`
+    const waited = (preset: Diagnostics.Preset) =>
+      `waited for ${kind.waitingFor?.[preset] ?? kind.noun}${
+        where === undefined ? "" : ", which a predicate also had to accept"
+      }`
     // What it waited for, then why it may not have seen it: an event it missed, or one still being delivered
-    const missed = (): Option.Option<string> => {
+    const missed = (): (preset: Diagnostics.Preset) => string => {
       if (Option.isSome(delivering)) {
-        const unfinished = delivery.unfinished(delivering.value)
-        return Option.some(
-          unfinished === "" ? waited : `${waited}; ${unfinished.charAt(0).toLowerCase()}${unfinished.slice(1)}`
-        )
+        const { value } = delivering
+        return (preset) => {
+          const unfinished = delivery.unfinished(value, preset)
+          return unfinished === ""
+            ? waited(preset)
+            : `${waited(preset)}; ${unfinished.charAt(0).toLowerCase()}${unfinished.slice(1)}`
+        }
       }
       const late = channel.entries.findLast((entry) => entry.sequence < since && accepts(entry))
-      if (late === undefined) return Option.some(waited)
+      if (late === undefined) return waited
       const before = `${Math.round((subscribed - late.at) / 1e6)} ms before ${kind.operation} subscribed`
       // The predicate never saw an event from before the wait, and running it at the deadline could take effects or
       // time of its own, so the hint claims only what the filter accepted
-      return Option.some(
+      return (preset) =>
         where === undefined
-          ? `${waited}; ${kind.noun} came ${before}; call ${kind.operation} before the action that causes it`
-          : `${waited}; ${kind.noun} the filter accepted, which the predicate wasn't checked against, came ${before}; ` +
+          ? `${waited(preset)}; ${kind.noun} came ${before}; call ${kind.operation} before the action that causes it`
+          : `${
+            waited(preset)
+          }; ${kind.noun} the filter accepted, which the predicate wasn't checked against, came ${before}; ` +
             `if it was the one waited for, call ${kind.operation} before the action that causes it`
-      )
     }
     const work = take.pipe(
       Effect.catch((failure): Effect.Effect<never, PE | DE | Target.TargetGone | Deadline.Timeout> => {
@@ -559,7 +574,10 @@ export const next = <A, B, PE, PR, DE = never>(
     }
     // Notify at the deadline, but leave this scope attached until the delivery worker exits.
     // Closing it here would detach it before its uninterruptible work has stopped.
-    yield* record.bound(Effect.never, missed, "waitingForEvent").pipe(
+    yield* record.bound(Effect.never, () => {
+      const format = missed()
+      return { preset, values: { strict: format("strict"), local: format("local") } }
+    }, "waitingForEvent").pipe(
       Effect.onExit((exit) => Effect.sync(() => commit(exit))),
       Effect.forkIn(lifetime)
     )
