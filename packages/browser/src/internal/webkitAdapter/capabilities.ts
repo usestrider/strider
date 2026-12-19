@@ -7,6 +7,8 @@ import * as Browser from "../../Browser.ts"
 import * as Adapter from "../adapter.ts"
 import { mediaCapabilities, webKitContrastLimit, webKitForcedColorsLimit } from "../mediaEmulation.ts"
 
+const popupConsoleLimit = "a popup that closes before the inspector enables its console can lose its messages"
+
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -83,7 +85,8 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "a service worker's script download is reported in its context alone, with no frame"
       ]),
       entry("pauseOnStart.popups", "unsupported", [
-        "a page the browser opens is found by reading the inspector's list"
+        "a page the browser opens is found by reading the inspector's list",
+        popupConsoleLimit
       ]),
       entry("initScripts.workers", "supported", ["dedicated workers started after the script was declared"]),
       entry("initScripts.reusedWindow", "supported"),
@@ -135,7 +138,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "a message names no frame (`console.frame`); one with only primitive arguments is attributed to the main " +
         "frame's realm"
       ]),
-      entry("console.arguments", "supported"),
+      entry("console.arguments", "supported", [
+        "a page's message has no arguments if it closes before the inspector reports its realm"
+      ]),
       entry("console.scriptIds", "supported"),
       entry("requests.cause", "partial", [
         "a `Parser` cause has no column, and no request's cause is `Preflight`, since WebKit reports neither"
@@ -379,7 +384,8 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     ]],
     "userContexts.proxy.socks4": ["supported", ["names are resolved at the proxy (SOCKS4a)"]],
     "pauseOnStart.popups": ["unsupported", [
-      "a page a page opens is found when the browser lists it, and isn't paused"
+      "a popup is found when the browser lists it, while it is already running",
+      popupConsoleLimit
     ]],
     "input.topLevelDesignMode": ["supported", []],
     "input.frameBoundaries": ["supported", []],
