@@ -246,10 +246,11 @@ sequence (`move` followed by one or more same-point, same-button, same-modifier 
 HTML drag interception enabled, `sendOrdered` writes the move and first press in order in one step and awaits their
 replies together. Each release waits for its press first, because a modal `mousedown` dialog can suspend the press while
 Chromium acknowledges and discards an already-queued release; each subsequent press/release pair runs sequentially after
-the prior release completes. Cleanup stays installed across the sequence: an interrupted or failed open press whose
-release hasn't been written forks a detached release; interruption between a completed release and an unwritten next
-press settles cleanly without an extra release; and once a release is written, cancellation abandons only its reply
-without sending a duplicate `mouseup`. Only the final pair's written release treats `SessionEnded` as terminal
+the prior release completes. Cleanup stays installed across the sequence: interruption before the first batch writes
+or between a completed release and an unwritten next press settles cleanly without an extra release; an interrupted or
+failed open press whose release hasn't been written forks a detached release; and once a release is written,
+cancellation abandons only its reply without sending a duplicate `mouseup`. In both unsettled cases, the handover
+carries that pair's owed release so later recovery retries its `clickCount`. Only the final pair's written release treats `SessionEnded` as terminal
 completion; an earlier pair's `SessionEnded` fails as `Gone`. Frame routing stays sequential after an acknowledged
 cross-site click failed to reach its target in a full integration run, and checking the whole page also covers
 coordinate clicks, whose target frame is unknown before dispatch.

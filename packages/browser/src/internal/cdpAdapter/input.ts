@@ -805,7 +805,7 @@ export const dispatchInput = Effect.fnUntraced(
       // once a release is written, cancellation must only abandon its reply, since another release would deliver
       // an extra mouseup to the page.
       yield* leaveSessions(state, page, sent.target, modifierBits(click.move.modifiers))
-      let openRelease: Extract<Adapter.InputEvent, { readonly _tag: "Mouse" }> | undefined = click.pairs[0]![1]
+      let openRelease: Extract<Adapter.InputEvent, { readonly _tag: "Mouse" }> | undefined = undefined
       let releaseWritten = false
       const sendRelease = (up: Extract<Adapter.InputEvent, { readonly _tag: "Mouse" }>, final: boolean) =>
         sent.target.session.sendOrdered([mouseCommand(up, sent)], () => {
@@ -828,29 +828,27 @@ export const dispatchInput = Effect.fnUntraced(
           const [down, up] = click.pairs[index]!
           const final = index === click.pairs.length - 1
           releaseWritten = false
-          if (index === 0) {
-            yield* protocol(sent.target.session)(
-              sent.target.session.sendOrdered([mouseCommand(click.move, sent), mouseCommand(down, sent)])
-            )
-          } else {
-            yield* protocol(sent.target.session)(
-              sent.target.session.sendOrdered([mouseCommand(down, sent)], () => {
+          yield* protocol(sent.target.session)(
+            sent.target.session.sendOrdered(
+              index === 0 ? [mouseCommand(click.move, sent), mouseCommand(down, sent)] : [mouseCommand(down, sent)],
+              () => {
                 openRelease = up
-              })
+              }
             )
-          }
+          )
           yield* sendRelease(up, final)
           openRelease = undefined
           releaseWritten = false
         }
       }).pipe(
         // An open press whose release hasn't been written gets a detached release, and the next gesture waits for
-        // it under its own deadline. Between a completed release and the next unwritten press, nothing is held and
-        // cleanup settles at once without sending another release. A release already written whose reply was lost
-        // or abandoned stays uncertain and isn't sent again here.
+        // it under its own deadline. Before the first batch writes, or between a completed release and the next
+        // unwritten press, nothing is held and cleanup settles at once without sending another release. A release
+        // already written whose reply was lost or abandoned stays uncertain with that pair's owed release and isn't
+        // sent again here.
         Effect.onError(() =>
           Effect.suspend(() => {
-            Gestures.handOver(events)
+            Gestures.handOver(events, openRelease === undefined ? undefined : Gestures.owing([openRelease]))
             if (releaseWritten) {
               Gestures.finished(events)
               return Effect.void

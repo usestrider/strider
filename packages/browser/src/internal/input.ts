@@ -246,6 +246,7 @@ export interface Handover {
   finished: boolean
   readonly done: Deferred.Deferred<void>
   readonly afterwards: Array<() => void>
+  readonly owed?: ReadonlyArray<Owed> | undefined
 }
 
 const handovers = new WeakMap<ReadonlyArray<Adapter.InputEvent>, Handover>()
@@ -267,10 +268,18 @@ export const isAcknowledged = (events: ReadonlyArray<Adapter.InputEvent>): boole
  * An adapter that owes the release of what a gesture's events pressed, because the dispatch failed or was cut short,
  * says so with the events array it was given, until it knows the outcome. Until `settled`, the release is
  * uncertain: the caller's accounting records it, and `settled` clears that record. This way a release that
- * finishes after the caller has accounted for the gesture is neither lost nor sent twice.
+ * finishes after the caller has accounted for the gesture is neither lost nor sent twice. When the adapter knows
+ * the exact releases still open (such as the current pair of a multi-click sequence), it passes `owed` so unsettled
+ * accounting records those rather than reconstructing from the full `events` array.
  */
-export const handOver = (events: ReadonlyArray<Adapter.InputEvent>): void => {
-  handovers.set(events, { settled: false, finished: false, done: Deferred.makeUnsafe<void>(), afterwards: [] })
+export const handOver = (events: ReadonlyArray<Adapter.InputEvent>, owed?: ReadonlyArray<Owed>): void => {
+  handovers.set(events, {
+    settled: false,
+    finished: false,
+    done: Deferred.makeUnsafe<void>(),
+    afterwards: [],
+    ...(owed === undefined ? {} : { owed })
+  })
 }
 
 /** The adapter's release of a gesture handed over has ended, whether or not it settled it. */
@@ -289,6 +298,19 @@ export const settled = (events: ReadonlyArray<Adapter.InputEvent>): void => {
   if (handover !== undefined) handover.settled = true
 }
 
+const recordUnsettled = (
+  state: State,
+  description: string,
+  events: ReadonlyArray<Adapter.InputEvent>,
+  handover: Handover | undefined
+): void => {
+  if (handover?.owed !== undefined) {
+    if (handover.owed.length > 0) owe(state, description, handover.owed)
+    return
+  }
+  record(state, description, events)
+}
+
 /**
  * After a gesture's dispatch failed: records the release of what it may have left pressed, the buttons and keys
  * its events press that weren't already held, so the next gesture sends it first. `buttons` and `keys` stay as
@@ -302,7 +324,7 @@ export const uncertain = (state: State, description: string, events: ReadonlyArr
   if (handover !== undefined && !handover.finished) {
     state.cleanups.push(handover)
     handover.afterwards.push(() => {
-      if (!handover.settled) record(state, description, events)
+      if (!handover.settled) recordUnsettled(state, description, events, handover)
     })
     return
   }
@@ -310,7 +332,7 @@ export const uncertain = (state: State, description: string, events: ReadonlyArr
     recordAcknowledged(state, description, events)
     return
   }
-  record(state, description, events)
+  recordUnsettled(state, description, events, handover)
 }
 
 const recordAcknowledged = (state: State, description: string, events: ReadonlyArray<Adapter.InputEvent>): void => {

@@ -6543,9 +6543,13 @@ describe("CdpAdapter headers of a document response", () => {
           const second: ProtocolClient.Session = {
             ...session,
             key: "S2" as Protocol.SessionKey,
-            sendOrdered: (_commands, onWritten) => {
-              if (onWritten === undefined) return Effect.void
-              return Effect.sync(onWritten).pipe(
+            sendOrdered: (commands, onWritten) => {
+              const terminal = commands.some((command) => {
+                const type = (command.params as { readonly type?: string }).type
+                return type === "mouseReleased" || type === "keyUp"
+              })
+              if (!terminal) return Effect.sync(() => onWritten?.())
+              return Effect.sync(() => onWritten?.()).pipe(
                 Effect.andThen(Deferred.succeed(written, undefined)),
                 Effect.andThen(Deferred.await(reply))
               )
@@ -6591,12 +6595,17 @@ describe("CdpAdapter headers of a document response", () => {
         const second: ProtocolClient.Session = {
           ...session,
           key: "S2" as Protocol.SessionKey,
-          sendOrdered: (_commands, onWritten) =>
-            onWritten === undefined
-              ? Effect.void
-              : Effect.sync(onWritten).pipe(
+          sendOrdered: (commands, onWritten) => {
+            const terminal = commands.some((command) => {
+              const type = (command.params as { readonly type?: string }).type
+              return type === "mouseReleased" || type === "keyUp"
+            })
+            return !terminal
+              ? Effect.sync(() => onWritten?.())
+              : Effect.sync(() => onWritten?.()).pipe(
                 Effect.andThen(Effect.fail(new Protocol.ProtocolError({ reason })))
               )
+          }
         }
         const state = { ...fixture.state, control: { ...control, session: () => second } }
         Targets.register(Kit.handlers<State.Event>()).apply("Target.attachedToTarget", {

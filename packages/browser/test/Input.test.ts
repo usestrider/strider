@@ -267,6 +267,23 @@ describe("Input handover settlement", () => {
     Input.finished(first)
     assert.deepStrictEqual(Option.getOrThrow(state.broken).release, [later])
   })
+
+  for (const finishedBefore of [false, true]) {
+    it(`records explicit handover owed releases when unsettled cleanup finishes ${finishedBefore ? "before" : "after"} accounting`, () => {
+      const state = Input.make()
+      const events = Input.click(state, { x: 3, y: 4 }, "left", 2)
+      const secondRelease = events[4]!
+      const owed = Input.owing([secondRelease])
+      Input.handOver(events, owed)
+      if (finishedBefore) Input.finished(events)
+      Input.uncertain(state, "dblclick", events)
+      if (!finishedBefore) Input.finished(events)
+      assert.deepStrictEqual(Option.getOrThrow(state.broken), {
+        description: "dblclick",
+        release: owed
+      })
+    })
+  }
 })
 
 it.effect("keeps an in-flight cleanup when a recovery waiter is interrupted", () =>
