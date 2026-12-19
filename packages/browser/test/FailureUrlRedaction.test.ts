@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Diagnostics, Frame, Page, PageNavigation, Target, Trace, Url } from "@usestrider/browser"
+import { Browser, Diagnostics, Frame, Locator, Page, PageNavigation, Target, Trace, Url } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Zip from "effect/encoding/Zip"
 import * as FileSystem from "effect/FileSystem"
@@ -12,6 +12,7 @@ import * as Stream from "effect/Stream"
 import { expect } from "vitest"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
+import * as Engine from "../src/internal/engine.ts"
 import * as Fake from "../src/internal/fake.ts"
 
 const fullUrl = "https://reader:example-password@example.test/resource?token=example-token#example-fragment"
@@ -72,6 +73,21 @@ const tagCases = [
   { tag: "ResourceFailed", field: "url", reply: failedTag },
   { tag: "RefusedByPolicy", field: "blocked", reply: refusedTag(fullUrl) }
 ] as const
+
+const traceEvents = Effect.fnUntraced(function*(archive: string) {
+  const fs = yield* FileSystem.FileSystem
+  const bytes = yield* fs.readFile(archive)
+  const entries = yield* Stream.make(bytes).pipe(
+    Stream.pipeThroughChannel(Zip.decode()),
+    Stream.mapEffect((entry) =>
+      Stream.mkString(Stream.decodeText(entry.body)).pipe(Effect.map((body) => [entry.header.path, body] as const))
+    ),
+    Stream.runCollect
+  )
+  const traceText = new Map(entries).get("trace.trace")
+  if (traceText === undefined) return assert.fail("Missing trace.trace")
+  return traceText.trim().split("\n").map((line) => JSON.parse(line))
+})
 
 describe("diagnostics for navigation and tag failures", () => {
   for (const preset of ["strict", "local"] as const) {
@@ -173,17 +189,7 @@ describe("diagnostics for navigation and tag failures", () => {
 
       const archive = path.join(directory, "failure.zip")
       yield* trace.exportTrace(archive).pipe(Diagnostics.withPreset("strict"))
-      const bytes = yield* fs.readFile(archive)
-      const entries = yield* Stream.make(bytes).pipe(
-        Stream.pipeThroughChannel(Zip.decode()),
-        Stream.mapEffect((entry) =>
-          Stream.mkString(Stream.decodeText(entry.body)).pipe(Effect.map((body) => [entry.header.path, body] as const))
-        ),
-        Stream.runCollect
-      )
-      const traceText = new Map(entries).get("trace.trace")
-      if (traceText === undefined) return assert.fail("Missing trace.trace")
-      const events = traceText.trim().split("\n").map((line) => JSON.parse(line))
+      const events = yield* traceEvents(archive)
       for (
         const { detail, operation, payload } of [
           { operation: "Page.goto", detail: "noop: javascriptNonString", payload: "private-script-payload" },
@@ -207,4 +213,78 @@ describe("diagnostics for navigation and tag failures", () => {
         ).pipe(Layer.provideMerge(NodeServices.layer))
       )
     ))
+
+  it.effect("locator diagnostics redact embedded URLs in live errors, trace parameters, and repeated selector text", () => {
+    const dataUrl = "data:text/plain,private data payload"
+    const scriptUrl = "javascript:void('private script payload')"
+    const selector = `a[href='${fullUrl}'], img[src='${dataUrl}'], a[href="${scriptUrl}"] [`
+    const strictSelector = `a[href='${strictUrl}'], img[src='data:REDACTED'], a[href="REDACTED"] [`
+    const description = (css: string) => `page.locator(${JSON.stringify(css)})`
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((fake): Adapter.AdapterConnection => ({
+        ...fake,
+        realm: () => Effect.succeed(Target.RealmId.make("locator-realm")),
+        evaluate: (_realm, call) =>
+          Effect.succeed({
+            _tag: "Value",
+            value: {
+              type: "string",
+              value: call.functionDeclaration === Engine.install ? "installed" : JSON.stringify({
+                _tag: "InvalidSelector",
+                selector,
+                message: `Invalid selector: ${selector}`
+              })
+            }
+          })
+      })))
+    )
+    return Effect.gen(function*() {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const page = yield* Browser.newPage()
+      const locator = page.locator(selector)
+      const strictError = yield* locator.readText.pipe(Diagnostics.withPreset("strict"), Effect.flip)
+      assert(Locator.isLocatorError(strictError) && strictError.reason._tag === "InvalidInput", strictError.message)
+      expect.soft(strictError.locator).toBe(description(strictSelector))
+      expect.soft(strictError.message).toContain(description(strictSelector))
+      expect.soft(strictError.reason.message).toContain(JSON.stringify(strictSelector))
+      expect.soft(strictError.reason.message).toContain(`Invalid selector: ${strictSelector}`)
+
+      const trace = yield* Trace.record(page).pipe(Diagnostics.withPreset("local"))
+      const localError = yield* locator.readText.pipe(Diagnostics.withPreset("local"), Effect.flip)
+      assert(Locator.isLocatorError(localError) && localError.reason._tag === "InvalidInput", localError.message)
+      assert.strictEqual(localError.locator, description(selector))
+      assert.include(localError.reason.message, JSON.stringify(selector))
+      assert.include(localError.reason.message, `Invalid selector: ${selector}`)
+      const target = page.locator(`[src='${dataUrl}']`)
+      yield* locator.dragTo(target).pipe(Diagnostics.withPreset("local"), Effect.flip)
+
+      for (const preset of ["strict", "local"] as const) {
+        const archive = path.join(directory, `${preset}.zip`)
+        yield* trace.exportTrace(archive).pipe(Diagnostics.withPreset(preset))
+        const events = yield* traceEvents(archive)
+        const read = events.find((event) => event.type === "before" && event.title === "Locator.readText")
+        const drag = events.find((event) => event.type === "before" && event.title === "Locator.dragTo")
+        const expected = preset === "strict" ? strictSelector : selector
+        const targetUrl = preset === "strict" ? "data:REDACTED" : dataUrl
+        expect.soft(read?.params["browser.locator"], preset).toBe(description(expected))
+        expect.soft(drag?.params["browser.locator"], preset).toBe(description(expected))
+        expect.soft(drag?.params["browser.locator.target"], preset).toBe(description(`[src='${targetUrl}']`))
+        const after = events.find((event) => event.type === "after" && event.callId === read?.callId)
+        expect.soft(after?.error?.message, preset).toBe(preset === "strict" ? strictError.message : localError.message)
+        if (preset === "strict") {
+          const output = JSON.stringify(events)
+          for (
+            const secret of ["example-password", "example-token", "example-fragment", "private data", "private script"]
+          ) {
+            expect.soft(output).not.toContain(secret)
+          }
+        }
+      }
+    }).pipe(Effect.scoped, Effect.provide(layer.pipe(Layer.provideMerge(NodeServices.layer))))
+  })
 })
