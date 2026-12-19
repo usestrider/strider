@@ -294,7 +294,8 @@ export interface CookieJar {
    *
    * A `Secure` cookie is sent to an `https:` or `wss:` URL, and, as browsers send it, to any URL on a local host, such
    * as plain http: `localhost`, a host under `localhost`, either written with a final dot (`localhost.`),
-   * 127.0.0.0/8 and `[::1]`.
+   * 127.0.0.0/8 and `[::1]`. A URL that doesn't parse fails with `InvalidInput`, formatted under
+   * `Diagnostics.CurrentPreset`.
    *
    * **Example** (Listing what a request would send)
    *

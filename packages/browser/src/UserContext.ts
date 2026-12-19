@@ -594,8 +594,9 @@ export interface UserContext extends ObservedUserContext {
    *
    * Removing one leaves the others in force, and a later `deny` of the same permission, for its origin or every
    * origin, overrides it while the denial lives. A name the browser doesn't know fails with `InvalidInput`
-   * naming it: Firefox's list is shorter than Chromium's. WebKit can't grant permissions, so there `grant` fails
-   * with `Unsupported` (`permissions`).
+   * naming it: Firefox's list is shorter than Chromium's. An invalid `origin` fails with `InvalidInput`, formatted
+   * under `Diagnostics.CurrentPreset`. WebKit can't grant permissions, so there `grant` fails with `Unsupported`
+   * (`permissions`).
    *
    * **Example** (Geolocation for one origin)
    *
@@ -625,7 +626,8 @@ export interface UserContext extends ObservedUserContext {
    * For each permission and origin, the latest grant or denial in force that covers it wins, whether it names that
    * origin or every origin. Removing a denial restores what the others say, or `prompt` when none is left: there is no separate
    * way to set a permission back to `prompt`. Only the permissions named are denied. A name the browser doesn't know
-   * fails with `InvalidInput` naming it. WebKit can't set permissions, so there `deny` fails with `Unsupported`
+   * fails with `InvalidInput` naming it, and an invalid `origin` fails with `InvalidInput`, formatted under
+   * `Diagnostics.CurrentPreset`. WebKit can't set permissions, so there `deny` fails with `Unsupported`
    * (`permissions`).
    *
    * **Example** (Notifications refused for one origin)
@@ -1031,7 +1033,7 @@ export interface Options {
    *   `http://localhost:3000/`, `"/api/**"` matches what `"http://localhost:3000/api/**"` would.
    * - A WebSocket route's pattern takes the base's scheme as `ws:` for `http:`, and `wss:` for `https:`.
    *
-   * A base that isn't an absolute URL fails with `InvalidInput`.
+   * A base that isn't an absolute URL fails with `InvalidInput`, formatted under `Diagnostics.CurrentPreset`.
    *
    * **Example** (Navigating and routing against a local server)
    *

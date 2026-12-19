@@ -112,7 +112,7 @@ export const Pattern = Schema.String.pipe(Schema.brand("~@usestrider/browser/Url
  * literal host means what it would in an absolute pattern: `"//%2A.example/a"` matches no other host. Userinfo before
  * the host, up to its last `@`, is kept as given: `"//user@EXAMPLE.com/a"` is `"http://user@example.com/a"`.
  *
- * An invalid pattern fails with `InvalidInput` at once.
+ * An invalid pattern fails with `InvalidInput` at once, formatted under `Diagnostics.CurrentPreset`.
  *
  * **Example** (Matching with a glob and a `URLPattern`)
  *
