@@ -182,8 +182,10 @@ export class DialogClose extends Schema.Class<DialogClose>("@usestrider/browser/
  */
 export interface Filter {
   /**
-   * Match dialogs of these kinds. On stock WebKit `alert`, `confirm`, and `prompt` dialogs arrive as `Unknown`
-   * (`prompts.kind`), and `beforeunload` prompts never open (on navigation, reload, or close).
+   * Match dialogs of these kinds. On launched stock WebKit `alert`, `confirm`, and `prompt` dialogs arrive as
+   * `Unknown` (`prompts.kind`), and `beforeunload` prompts never open (on navigation, reload, or close); on
+   * inspector-only attachment (`WebKit.layerAttach`), no Automation session runs (`prompts` is `Unsupported`) and
+   * dialogs block the page unreported.
    *
    * @default any kind
    */

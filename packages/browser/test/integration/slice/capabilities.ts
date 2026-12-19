@@ -49,8 +49,8 @@ export const reportsBlockedRequests: Readonly<Record<"Chromium" | "Firefox" | "W
 
 /**
  * The message each backend that opens `beforeunload` prompts and names a dialog's kind reports, which is the
- * browser's own text and not the page's: Chromium reports none, and Firefox a fixed one (stock WebKit answers leave
- * for every automated page, so no `beforeunload` prompt opens).
+ * browser's own text and not the page's: Chromium reports none, and Firefox a fixed one (launched stock WebKit answers
+ * leave for every automated page, so no `beforeunload` prompt opens).
  */
 export const beforeUnloadMessage: Readonly<Record<string, string>> = {
   Chromium: "",

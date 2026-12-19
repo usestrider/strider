@@ -405,7 +405,7 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
       "stock WebKit answers leave for every automated page, so beforeunload prompts never open on navigation, reload, or close"
     ]],
     "prompts.kind": ["unsupported", [
-      "every dialog is Unknown: stock WebKit's Automation says one is open, not which kind"
+      "every dialog that opens is Unknown: stock WebKit's Automation says an alert, confirm, or prompt is open, not which kind"
     ]],
     "close.runBeforeUnload": ["unsupported", [
       "stock WebKit answers leave for every automated page, so the beforeunload prompt never opens"

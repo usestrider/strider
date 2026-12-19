@@ -817,8 +817,9 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
         "reports a beforeunload dialog with the browser's message when goto leaves the page",
         () =>
           Effect.gen(function*() {
-            // A browser that doesn't name a dialog's kind reports no `BeforeUnload`, and stock WebKit also never
-            // opens `beforeunload` prompts, answering leave for every automated page on navigation, reload, and close
+            // A browser that doesn't name a dialog's kind reports no `BeforeUnload`, and launched stock WebKit also
+            // never opens `beforeunload` prompts, answering leave for every automated page on navigation, reload, and
+            // close
             if (!(yield* supports("prompts.kind"))) return
             const url = yield* fixture(
               `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "Unsaved changes" })</script>`
