@@ -416,8 +416,9 @@ const runPublicRetentionExperiment = async (server: FixtureServer): Promise<Publ
       try {
         yield* Effect.scoped(Effect.gen(function*() {
           const next = yield* NetworkResponse.next(page, { url: streamUrl, body: "stream" })
+          // Start consuming the fetch body while the server holds it open, as in a page reading a streamed response.
           yield* page.evaluateInMainWorld((url: string) => {
-            void fetch(url).catch(() => {})
+            void fetch(url).then((response) => response.text()).catch(() => {})
           }, streamUrl)
           const response = yield* next.pipe(Deadline.within("5 seconds"))
           const head = yield* Stream.runHead(response.body.pipe(Stream.filter((chunk) => chunk.length > 0))).pipe(
