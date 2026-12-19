@@ -378,10 +378,12 @@ describe("Trace.exportTrace", () => {
 
   it.effect("redacts unquoted data URLs whose media type has a spaced or quoted parameter", () =>
     Effect.gen(function*() {
-      // Both are valid data URLs, serialized unchanged: a parameter may follow `; ` and its value may be quoted
+      // A parameter may follow `; ` and its value may be quoted.
       const exceptions = [
         "data:text/html; charset=utf-8,<b>trace payload</b>",
-        "data:text/plain;charset=\"utf-8\",trace payload"
+        "data:text/plain;charset=\"utf-8\",trace payload",
+        "data:; charset = utf-8; base64,dHJhY2U=",
+        "data:text/plain; note=\"before, after\"; charset=utf-8,trace payload"
       ].map((url) => ({ name: "Error", message: `Not allowed to navigate top frame to data URL: ${url}` }))
       const { local, strict } = yield* exportedPageErrors(exceptions)
       assert.deepStrictEqual(local, exceptions)
