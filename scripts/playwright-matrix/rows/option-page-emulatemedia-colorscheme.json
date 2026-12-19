@@ -9,7 +9,7 @@
   ],
   "notes": "Set the scoped media emulation value; remove its registration to restore prior values.",
   "capabilities": [
-    "emulation.media"
+    "emulation.media.colorScheme"
   ],
   "id": "option-page-emulatemedia-colorscheme",
   "upstream": [

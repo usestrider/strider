@@ -53,6 +53,7 @@ import * as BidiWire from "./bidiWire.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Declarations from "./declarations.ts"
 import * as Launch from "./launch.ts"
+import { mediaCapabilities } from "./mediaEmulation.ts"
 import * as ProtocolClient from "./protocolClient.ts"
 import * as Proxy from "./proxy.ts"
 
@@ -290,6 +291,7 @@ export const capabilities = (
         "Firefox refuses network.provideResponse's body and status there as an unsupported operation"
       ]),
       entry("interception.fulfillCharset", "supported"),
+      entry("interception.fulfillSetCookie", "supported"),
       entry("interception.responseHeaders", "supported"),
       entry("interception.continueUrl", "partial", [Obligations.continueUrlLimit]),
       entry("interception.abortReason", "unsupported", ["WebDriver BiDi has one failure for every reason"]),
@@ -311,6 +313,9 @@ export const capabilities = (
       entry("emulation.geolocation", "supported"),
       entry("emulation.geolocation.unavailable", "unsupported", ["Firefox rejects an unavailable position"]),
       entry("emulation.media", "unsupported", ["Firefox doesn't implement emulation.setMediaFeaturesOverride"]),
+      ...mediaCapabilities.map((name) =>
+        entry(name, "unsupported", ["Firefox doesn't implement emulation.setMediaFeaturesOverride"])
+      ),
       entry("emulation.network.offline", "supported"),
       entry("emulation.network.throttling", "unsupported", ["WebDriver BiDi can only take a page offline"]),
       entry("emulation.cpuSlowdown", "unsupported", ["WebDriver BiDi has no CPU throttling"]),

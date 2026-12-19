@@ -2058,19 +2058,67 @@ export const declarations = (
           assert.strictEqual((yield* response).headers["bad header"], undefined)
         }), timeout)
 
-      it.effect("reports the Set-Cookie a route fulfills a response with in its response event", () =>
+      it.effect("reports Set-Cookie from a fulfilled navigation and fetch and stores it where supported", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
+          const storesCookies = yield* fullySupports("interception.fulfillSetCookie")
+          const expectedCookies = storesCookies ? ["doc=one", "fetched=two"] : []
           yield* Effect.scoped(Effect.gen(function*() {
-            // A context of its own: the browser stores the cookie
+            // Use a fresh context because the browser may store the cookies.
             const page = yield* Browser.newPage()
-            yield* page.route(`${origin}/fulfilled-cookie`, () =>
+            yield* page.route(`${origin}/fulfilled-doc`, () =>
               Route.fulfill(
-                HttpServerResponse.text("ok", { headers: Headers.fromInput({ "set-cookie": "a=b" }) })
+                HttpServerResponse.text("<!doctype html><title>fulfilled</title>", {
+                  contentType: "text/html",
+                  headers: Headers.fromInput({ "set-cookie": "doc=one; Path=/" })
+                })
               ))
-            const response = yield* NetworkResponse.next(page, { url: `${origin}/fulfilled-cookie` })
-            yield* run(page, origin, `return fetch('/fulfilled-cookie').then((r) => r.text())`)
-            assert.strictEqual((yield* response).headers["set-cookie"], "a=b")
+            yield* page.route(`${origin}/fulfilled-fetch`, () =>
+              Route.fulfill(
+                HttpServerResponse.text("ok", {
+                  headers: Headers.fromInput({ "set-cookie": "fetched=two; Path=/" })
+                })
+              ))
+            const navigationResponse = yield* NetworkResponse.next(page, { url: `${origin}/fulfilled-doc` })
+            yield* page.goto(`${origin}/fulfilled-doc`)
+            assert.strictEqual((yield* navigationResponse).headers["set-cookie"], "doc=one; Path=/")
+            const docCookieAfterNav = yield* page.evaluateInMainWorld(() =>
+              document.cookie
+            )
+            assert.strictEqual(docCookieAfterNav, storesCookies ? "doc=one" : "")
+
+            const fetchResponse = yield* NetworkResponse.next(page, { url: `${origin}/fulfilled-fetch` })
+            const fetchText = yield* page.evaluateInMainWorld(() =>
+              fetch("/fulfilled-fetch").then((r) =>
+                r.text()
+              )
+            )
+            assert.strictEqual(fetchText, "ok")
+            assert.strictEqual((yield* fetchResponse).headers["set-cookie"], "fetched=two; Path=/")
+            const docCookieAfterFetch = yield* page.evaluateInMainWorld(() =>
+              document.cookie
+            )
+            assert.deepStrictEqual(
+              docCookieAfterFetch.split("; ").filter(Boolean).sort(),
+              expectedCookies
+            )
+            const listed = (yield* page.context.cookies.list)
+              .map((cookie) =>
+                [String(cookie.name), Redacted.value(cookie.value)] as const
+              )
+              .sort((a, b) =>
+                a[0].localeCompare(b[0])
+              )
+            assert.deepStrictEqual(listed, storesCookies ? [["doc", "one"], ["fetched", "two"]] : [])
+            const headers = yield* page.evaluateInMainWorld(() =>
+              fetch("/headers").then((r) =>
+                r.json() as Promise<Record<string, string | undefined>>
+              )
+            )
+            assert.deepStrictEqual(
+              (headers.cookie ?? "").split("; ").filter(Boolean).sort(),
+              expectedCookies
+            )
           }))
         }), timeout)
 
@@ -3343,7 +3391,7 @@ export const declarations = (
             ...((yield* supports("emulation.userAgent")) ? { userAgent: "strider-oopif/1" } : {}),
             ...((yield* supports("emulation.locale")) ? { locale: "de-DE" } : {}),
             ...((yield* supports("emulation.timezone")) ? { timezone: "Europe/Berlin" } : {}),
-            ...((yield* supports("emulation.media")) ? { media: { colorScheme: "dark" as const } } : {}),
+            ...((yield* supports("emulation.media.colorScheme")) ? { media: { colorScheme: "dark" as const } } : {}),
             ...((yield* supports("emulation.geolocation")) ? { geolocation: { latitude: 52, longitude: 13 } } : {}),
             ...((yield* supports("emulation.cpuSlowdown")) ? { cpuSlowdown: 2 } : {}),
             ...((yield* supports("emulation.network.throttling"))
@@ -3898,7 +3946,9 @@ export const declarations = (
               viewport: yield* or("emulation.viewport", 640),
               userAgent: yield* or("emulation.userAgent", "Strider/1.0"),
               timezone: yield* or("emulation.timezone", "Asia/Tokyo"),
-              media: yield* or("emulation.media", true),
+              media: (yield* status("emulation.media")) === "unsupported"
+                ? "unsupported emulation.media"
+                : yield* or("emulation.media.colorScheme", true),
               throttling: yield* or("emulation.network.throttling", "applied"),
               cpu: yield* or("emulation.cpuSlowdown", "applied"),
               touch: yield* or("emulation.touch", 5),

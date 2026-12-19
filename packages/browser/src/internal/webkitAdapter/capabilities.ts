@@ -5,6 +5,7 @@
 import * as Option from "effect/Option"
 import * as Browser from "../../Browser.ts"
 import * as Adapter from "../adapter.ts"
+import { mediaCapabilities, webKitContrastLimit, webKitForcedColorsLimit } from "../mediaEmulation.ts"
 
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
 
@@ -113,6 +114,10 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "a fulfilled response's text decodes in the page's default encoding unless the body declares its own, as " +
         "with <meta charset>: WebKit's interception takes a MIME type with no parameters and ignores the charset in " +
         "Content-Type"
+      ]),
+      entry("interception.fulfillSetCookie", "unsupported", [
+        "WebKit exposes fulfilled Set-Cookie headers in response events and skips the cookie store, including during HAR replay",
+        "set cookies explicitly with page.context.cookies.set"
       ]),
       entry("interception.responseHeaders", "unsupported", [
         "WebKit's Network.getResponseBody has no content for a response paused there, so it can't send it on with " +
@@ -272,6 +277,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "emulation.geolocation",
         "emulation.geolocation.unavailable",
         "emulation.media",
+        ...mediaCapabilities,
         "emulation.network.offline",
         "emulation.network.throttling",
         "emulation.cpuSlowdown",
@@ -437,7 +443,12 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "emulation.javaScript.disabled": ["unsupported", [
       "with scripts off, stock WebKit gives the page no script context, so Strider can't read or act on it"
     ]],
-    "emulation.media": ["supported", []],
+    "emulation.media": ["partial", [webKitForcedColorsLimit, webKitContrastLimit]],
+    "emulation.media.type": ["supported", []],
+    "emulation.media.colorScheme": ["supported", []],
+    "emulation.media.reducedMotion": ["supported", []],
+    "emulation.media.forcedColors": ["unsupported", [webKitForcedColorsLimit]],
+    "emulation.media.contrast": ["partial", [webKitContrastLimit]],
     "emulation.extraHTTPHeaders": ["supported", []],
     "emulation.serviceWorkers": ["unsupported", [
       "a popup gets none of its context's init scripts, so it, and an opener borrowing its register, can register"
