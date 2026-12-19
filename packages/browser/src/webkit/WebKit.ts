@@ -131,7 +131,10 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  * - WebKitGTK has no headless mode: `headless: true` fails with `InvalidInput`. Give it a display, such as Xvfb's.
  * - Stock WebKit has no isolated worlds: `evaluate` fails with `Unsupported`, so use `evaluateInMainWorld`. The
  *   locator engine and init scripts run in the page's own world, where its scripts can see them.
- * - Every dialog is an `Unknown` one, with its message: stock WebKit doesn't say which kind it is.
+ * - `alert`, `confirm`, and `prompt` dialogs arrive as `Unknown`, with their message: stock WebKit's Automation
+ *   doesn't say which kind is open. `beforeunload` prompts never open on navigation, reload, or close (WebKit answers
+ *   leave for every automated page per WebDriver), and `close({ runBeforeUnload: true })` fails with `Unsupported`
+ *   (`close.runBeforeUnload`).
  * - A page another page opens has no opener, so `Popup.next` fails with `Unsupported`; find the page in the
  *   context's `pages`.
  * - A context's cookie list is the cookies its open pages are sent, and a host-only cookie is set as a domain

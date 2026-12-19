@@ -397,12 +397,16 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
       "WebKitGTK hands a started drag to GTK's drag and drop, which Automation's synthesized mouse doesn't drive"
     ]],
     "input.touch": ["unsupported", ["WebKitGTK builds its Automation without touch"]],
-    prompts: ["partial", ["a dialog's kind and default text aren't reported"]],
-    "prompts.kind": ["unsupported", [
-      "every dialog is Unknown: stock WebKit's Automation says one is open, not which kind"
+    // `WebPageProxy::runBeforeUnloadConfirmPanel` allows every automated page to unload on navigation, reload, or
+    // close, as WebDriver dismisses beforeunload prompts implicitly; this limits `prompts` and makes
+    // `close.runBeforeUnload` unsupported.
+    prompts: ["partial", [
+      "a dialog's kind and default text aren't reported",
+      "stock WebKit answers leave for every automated page, so beforeunload prompts never open on navigation, reload, or close"
     ]],
-    // `WebPageProxy::runBeforeUnloadConfirmPanel` allows every automated page to unload, as WebDriver dismisses
-    // beforeunload prompts implicitly
+    "prompts.kind": ["unsupported", [
+      "every dialog that opens is Unknown: stock WebKit's Automation says an alert, confirm, or prompt is open, not which kind"
+    ]],
     "close.runBeforeUnload": ["unsupported", [
       "stock WebKit answers leave for every automated page, so the beforeunload prompt never opens"
     ]],
