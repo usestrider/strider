@@ -19,8 +19,8 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "BrowserWorker",
   noun: "a worker",
-  describe: (filter) =>
-    Filters.described([Filters.describeUrl(filter?.url), Filters.describeAmong("of kind", filter?.kind)]),
+  describe: (filter, preset) =>
+    Filters.described([Filters.describeUrl(filter?.url, preset), Filters.describeAmong("of kind", filter?.kind)]),
   prepare: (target, filter, operation) => {
     const found = Handles.target(target)
     const runtime = found.behind.runtime

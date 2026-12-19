@@ -28,7 +28,7 @@ export const screenshot = Effect.fnUntraced(
     if (options.clipScale !== 1) {
       return yield* Effect.fail(Kit.unsupported("screenshot.clipScale", "WebDriver BiDi captures a clip at its size"))
     }
-    if (options.omitBackground) {
+    if (options.omitBackground && options.format !== "jpeg") {
       return yield* Effect.fail(
         Kit.unsupported("screenshot.omitBackground", "WebDriver BiDi has no background override")
       )

@@ -1,6 +1,6 @@
 /** Which cookies `CookieJar.listFor` says a request to a URL sends, and which `CookieJar.remove` removes. */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, CookieJar, Url } from "@usestrider/browser"
+import { Browser, CookieJar, Diagnostics, Url } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
@@ -36,6 +36,15 @@ describe("CookieJar.listFor", () => {
 })
 
 describe("CookieJar.set", () => {
+  it.effect("omits credentials from a rejected scope URL in the error message", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cookies } = yield* Browser.newContext()
+      const url = Url.Url.make("ftp://reader:example-password@example.test/app")
+      const error = yield* Effect.flip(cookies.set({ name: "session", value: "1", scope: { url } }))
+      assert.isTrue(CookieJar.isCookieJarError(error))
+      assert.notInclude(error.message, "example-password")
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
   it.effect("makes a cookie scoped by an https URL Secure when it doesn't say", () =>
     Effect.scoped(Effect.gen(function*() {
       const { cookies } = yield* Browser.newContext()
@@ -44,6 +53,146 @@ describe("CookieJar.set", () => {
       assert.isDefined(cookie)
       assert.isTrue(cookie.secure)
     })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  for (
+    const { expectedHint, omitted, url } of [
+      { url: "about:blank", expectedHint: `"about:blank" isn't one` },
+      { url: "about:srcdoc", expectedHint: `"about:srcdoc" isn't one` },
+      { url: "data:,Hello%2C%20World!", expectedHint: `"data:REDACTED" isn't one`, omitted: "Hello" },
+      { url: "data:///,", expectedHint: `"data:REDACTED" isn't one` },
+      { url: "file:///tmp/page.html", expectedHint: `"file:///tmp/page.html" isn't one` },
+      { url: "file://localhost/tmp/page.html", expectedHint: `"file:///tmp/page.html" isn't one` },
+      { url: "ftp://example.test/", expectedHint: `"ftp://example.test/" isn't one` },
+      { url: "ws://example.test/", expectedHint: `"ws://example.test/" isn't one` },
+      { url: "wss://example.test/", expectedHint: `"wss://example.test/" isn't one` },
+      { url: "/relative", expectedHint: "the URL doesn't parse", omitted: "/relative" }
+    ]
+  ) {
+    it.effect(`refuses a non-HTTP(S) or invalid scope URL (${url}) as InvalidInput`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { cookies } = yield* Browser.newContext()
+        const set = yield* Effect.result(cookies.set({ name: "session", value: "1", scope: { url } }))
+        assert.isTrue(Result.isFailure(set), `expected ${url} to fail`)
+        if (Result.isSuccess(set)) return
+        assert.isTrue(CookieJar.isCookieJarError(set.failure), String(set.failure))
+        if (!CookieJar.isCookieJarError(set.failure)) return
+        assert.strictEqual(set.failure.reason._tag, "InvalidInput")
+        if (set.failure.reason._tag !== "InvalidInput") return
+        assert.strictEqual(set.failure.reason.input, "scope")
+        assert.strictEqual(set.failure.reason.hint, expectedHint)
+        assert.include(set.failure.reason.message, expectedHint)
+        if (omitted !== undefined) assert.notInclude(set.failure.message, omitted)
+        assert.deepStrictEqual(yield* cookies.list, [])
+      })).pipe(Effect.provide(Browser.layerTest(""))))
+  }
+
+  for (
+    const { label, localHint, omitted, strictHint, url } of [
+      {
+        label: "authority URL with credentials, query, and fragment",
+        url: "ftp://reader:example-password@example.test/app?token=secret-token#frag-secret",
+        strictHint: `"ftp://example.test/app?token=REDACTED" isn't one`,
+        localHint: `${
+          JSON.stringify("ftp://reader:example-password@example.test/app?token=secret-token#frag-secret")
+        } isn't one`,
+        omitted: ["reader", "example-password", "secret-token", "frag-secret"]
+      },
+      {
+        label: "unparseable credentialed URL",
+        url: "http://reader:example-password@example.test:badport/app?token=secret-token",
+        strictHint: "the URL doesn't parse",
+        localHint: `${
+          JSON.stringify("http://reader:example-password@example.test:badport/app?token=secret-token")
+        } doesn't parse`,
+        omitted: ["reader", "example-password", "secret-token", "example.test", "badport"]
+      },
+      {
+        label: "schemeless credentials",
+        url: "user:example-password@example.test/app",
+        strictHint: "the URL isn't one",
+        localHint: `${JSON.stringify("user:example-password@example.test/app")} isn't one`,
+        omitted: ["user", "example-password", "example.test"]
+      },
+      {
+        label: "data URL payload",
+        url: "data:text/plain,example-password",
+        strictHint: `"data:REDACTED" isn't one`,
+        localHint: `${JSON.stringify("data:text/plain,example-password")} isn't one`,
+        omitted: ["text/plain", "example-password"]
+      },
+      {
+        label: "authority-form data URL payload",
+        url: "data:///,example-password",
+        strictHint: `"data:REDACTED" isn't one`,
+        localHint: `${JSON.stringify("data:///,example-password")} isn't one`,
+        omitted: ["example-password"]
+      },
+      {
+        label: "authority-form javascript URL",
+        url: "javascript://%0aalert('example-password')",
+        strictHint: "the URL isn't one",
+        localHint: `${JSON.stringify("javascript://%0aalert('example-password')")} isn't one`,
+        omitted: ["alert", "example-password"]
+      },
+      {
+        label: "authority-form about URL",
+        url: "about://blank/example-password",
+        strictHint: "the URL isn't one",
+        localHint: `${JSON.stringify("about://blank/example-password")} isn't one`,
+        omitted: ["blank", "example-password"]
+      },
+      {
+        label: "non-authority wrapped URL",
+        url: "blob:https://reader:example-password@example.test/uuid",
+        strictHint: "the URL isn't one",
+        localHint: `${JSON.stringify("blob:https://reader:example-password@example.test/uuid")} isn't one`,
+        omitted: ["reader", "example-password", "example.test", "uuid"]
+      }
+    ]
+  ) {
+    it.effect(`redacts ${label} under strict preset and shows raw URL under local preset`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { cookies } = yield* Browser.newContext()
+        const strictError = yield* Effect.flip(cookies.set({ name: "session", value: "1", scope: { url } }))
+        assert.isTrue(CookieJar.isCookieJarError(strictError), String(strictError))
+        if (!CookieJar.isCookieJarError(strictError)) return
+        assert.strictEqual(strictError.reason._tag, "InvalidInput")
+        if (strictError.reason._tag !== "InvalidInput") return
+        assert.strictEqual(strictError.reason.input, "scope")
+        assert.strictEqual(strictError.reason.hint, strictHint)
+        for (const secret of omitted) assert.notInclude(strictError.message, secret)
+
+        const localError = yield* Effect.flip(
+          cookies.set({ name: "session", value: "1", scope: { url } }).pipe(Diagnostics.withPreset("local"))
+        )
+        assert.isTrue(CookieJar.isCookieJarError(localError), String(localError))
+        if (!CookieJar.isCookieJarError(localError)) return
+        assert.strictEqual(localError.reason._tag, "InvalidInput")
+        if (localError.reason._tag !== "InvalidInput") return
+        assert.strictEqual(localError.reason.input, "scope")
+        assert.strictEqual(localError.reason.hint, localHint)
+        assert.include(localError.message, url)
+      })).pipe(Effect.provide(Browser.layerTest(""))))
+  }
+
+  for (
+    const { expectedSecure, url } of [
+      { url: "http://example.test/app/page", expectedSecure: false },
+      { url: "https://example.test/app/page", expectedSecure: true },
+      { url: "HTTPS://EXAMPLE.TEST/app/page", expectedSecure: true }
+    ]
+  ) {
+    it.effect(`accepts an HTTP(S) scope URL (${url}) with its host, default path, and secure default`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { cookies } = yield* Browser.newContext()
+        yield* cookies.set({ name: "session", value: "1", scope: { url } })
+        const [cookie] = yield* cookies.list
+        assert.isDefined(cookie)
+        assert.strictEqual(cookie.domain, "example.test")
+        assert.strictEqual(cookie.path, "/app")
+        assert.strictEqual(cookie.secure, expectedSecure)
+      })).pipe(Effect.provide(Browser.layerTest(""))))
+  }
 })
 
 /** The names left after `remove(match)`, from a jar of cookies on two hosts, two paths and two partitions. */

@@ -1752,15 +1752,20 @@ export interface Locator extends ReadonlyLocator {
    * - The gesture is guarded: the first of its pointer, mouse, touch, and click events must land in the element that
    *   receives the pointer for it: its nearest enclosing `button`, `[role=button]`, `a`, or `[role=link]`, found
    *   through shadow roots and slots, or else the element itself, which an `input`, `textarea`, `select`, or
-   *   editable element always is. If the page covered it between the checks and the input, the gesture is stopped before the page's handlers see
-   *   it, and the action checks again. With `receivesPointer` disabled the gesture isn't guarded, and lands on
-   *   whatever covers the element.
-   * - After the input, the click waits for the guard to report whether it stopped the gesture (on Chromium, through
-   *   its utility-world verdict event or the detached removal's reply, whichever arrives first). It doesn't wait for a
-   *   navigation it starts to finish, so a click on a link whose server is slow to answer returns once the gesture is
-   *   accepted. If a cross-document navigation is already pending in the target frame (or an ancestor) when an action
-   *   runs, the action waits for that navigation to end on every browser and acts on the resulting document, naming
-   *   the pending navigation on `Timeout`.
+   *   editable element always is. On pages with frames, other live, non-navigating documents on the page also carry
+   *   a lightweight stray-document guard so a gesture diverted into a sibling, parent, or child document when the page
+   *   shifts or covers an iframe after the last check is stopped before that document's handlers see it, and the
+   *   action checks again. If the page covered the element in its own document between the checks and the input, the
+   *   gesture is stopped there too, and the action checks again. With `receivesPointer` disabled the gesture isn't
+   *   guarded, and lands on whatever covers the element.
+   * - After the input, the click waits for the target guard and any non-navigating stray-document guards to report
+   *   whether they stopped the gesture (on Chromium, the target guard's utility-world verdict event takes precedence
+   *   once resolved over an inconclusive detached removal reply; stray removals still in flight on interruption hold
+   *   page input until they settle or their documents end). It doesn't wait for a navigation it starts to finish, so
+   *   a click on a link whose server is slow to answer returns once the gesture is accepted. If a cross-document
+   *   navigation is already pending in the target frame (or an ancestor) when an action runs, the action waits for
+   *   that navigation to end on every browser and acts on the resulting document, naming the pending navigation on
+   *   `Timeout`.
    * - `modifiers` are exactly the gesture's: held modifier keys it leaves out are released before the gesture and
    *   pressed again after, and the ones it lists are pressed before and released after. Without `modifiers`, the
    *   gesture carries the modifiers held. On a backend without `input.pointerModifiers`, an action whose gesture
@@ -3133,8 +3138,9 @@ const LocatorErrorTypeId = "~@usestrider/browser/Locator/LocatorError"
  * **Details**
  *
  * `operation` names what was attempted, such as `Locator.click`, and `locator` describes the query, or its
- * `describe` label. Ambiguity, a bad selector, and a stale ref fail at once; only waiting for checks to pass
- * uses the deadline.
+ * `describe` label. URLs in the description and selector hints follow the active diagnostics preset. Under
+ * `"strict"`, locator RegExp arguments and withheld URLs appear as `REDACTED`.
+ * Ambiguity, a bad selector, and a stale ref fail at once. Waiting for checks to pass uses the deadline.
  *
  * **Example** (Recovering from an ambiguous locator)
  *

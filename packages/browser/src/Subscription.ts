@@ -142,9 +142,9 @@ const SubscriptionErrorTypeId = "~@usestrider/browser/Subscription/SubscriptionE
  * **Details**
  *
  * It fails the call that took the filter (`next`, `stream`, or `history`), before any event, never the wait or
- * the stream that call returns. An invalid filter, such as a malformed URL pattern, is `InvalidInput`, and one
- * that asks for events the backend can't report is `Unsupported`, naming the capability. `operation` names the
- * call, such as `NetworkResponse.next`.
+ * the stream that call returns. An invalid filter, such as a malformed URL pattern, is `InvalidInput` (formatted
+ * under `Diagnostics.CurrentPreset`), and one that asks for events the backend can't report is `Unsupported`, naming
+ * the capability. `operation` names the call, such as `NetworkResponse.next`.
  *
  * **Example** (Skipping a download the browser can't report)
  *

@@ -262,9 +262,9 @@ export const take = (state: State): string | undefined => {
 }
 
 /**
- * The blank tab a page's close added, when a beforeunload prompt refused the close: the page stays, alone in its
- * window again once the tab closes. A reused window's blank tab, there before the close, stays. A page given the tab
- * as the browser's last is forgotten, its window not being Strider's.
+ * The blank tab a page's close added, when a beforeunload prompt or a refused/interrupted close keeps the page open:
+ * the page stays, alone in its window again once the tab closes. A reused window's blank tab, there before the close,
+ * stays. A page given the tab as the browser's last is forgotten, its window not being Strider's.
  */
 export const refused = (state: State, page: string): string | undefined => {
   const windows = of(state)

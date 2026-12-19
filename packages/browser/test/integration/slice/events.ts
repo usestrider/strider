@@ -105,15 +105,19 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
       it.effect("describes the download URL in an event wait timeout", () =>
         Effect.scoped(Effect.gen(function*() {
           const page = yield* SharedContext.newPage
+          const filter = { url: "https://example.test/report.csv?token=download-query-marker" }
           if (!(yield* supports("downloads"))) {
-            const error = yield* Effect.flip(Effect.asVoid(Download.next(page, { url: "**/report.csv" })))
+            const error = yield* Effect.flip(Effect.asVoid(Download.next(page, filter)))
             assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "downloads" })
             return
           }
-          const wait = yield* Download.next(page, { url: "**/report.csv" }).pipe(Deadline.within("20 millis"))
+          const wait = yield* Download.next(page, filter).pipe(Deadline.within("20 millis"))
           const error = yield* Effect.flip(wait)
           assert(Deadline.isTimeout(error), String(error))
-          assert.include(Option.getOrElse(error.hint, () => ""), "**/report.csv")
+          assert.strictEqual(
+            Option.getOrThrow(error.hint),
+            "waited for a download whose URL matches \"https://example.test/report.csv?token=REDACTED\""
+          )
         })), timeout)
 
       it.effect(
