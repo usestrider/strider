@@ -3,6 +3,7 @@ import { assert, describe, it } from "@effect/vitest"
 import {
   Browser,
   Deadline,
+  Diagnostics,
   Expect,
   Frame,
   Page,
@@ -381,6 +382,32 @@ describe("Navigation options validation", () => {
         for (const leaked of ["hunter2", "s3cr3t", "#frag"]) assert.notInclude(text, leaked)
       }
     })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  const marker = "private-option-marker"
+  const privateOptionCases = [
+    ["waitUntil", marker, "\"commit\" or \"domContentLoaded\" or \"load\"", "a string"],
+    ["referrerPolicy", Symbol(marker), "\"no-referrer\"", "a symbol"],
+    ["accept", [marker], "an array of \"download\" or \"noContent\"", "an array"]
+  ] as const
+  for (const [input, value, expected, shape] of privateOptionCases) {
+    it.effect(`invalid ${input} reports the received type or shape under both presets`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        for (const preset of ["strict", "local"] as const) {
+          const options = { [input]: value } as Page.GotoOptions
+          const error = yield* page.goto("https://example.test/", options).pipe(
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+          assert(Page.isPageError(error))
+          assert(error.reason._tag === "InvalidInput")
+          assert.strictEqual(error.reason.input, input)
+          assert.include(error.reason.expected, expected)
+          assert.notInclude(error.message, marker)
+          assert.strictEqual(error.reason.hint, `received ${shape}`)
+        }
+      })).pipe(Effect.provide(Browser.layerTest(""))))
+  }
 
   it.live("Expect.toHaveURL dies with an error naming waitUntil on unknown waitUntil", () =>
     Effect.scoped(Effect.gen(function*() {
