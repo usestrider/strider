@@ -13,6 +13,10 @@ export interface Entry {
   readonly limitations: ReadonlyArray<string>
 }
 
+/** Format the adapters' limitation clauses as sentences. */
+export const limitationSentences = (limitations: ReadonlyArray<string>): string =>
+  limitations.map((limitation) => limitation.charAt(0).toUpperCase() + limitation.slice(1) + ".").join(" ")
+
 export interface Backend {
   readonly id: "chromium" | "firefox" | "webkit"
   readonly label: string
@@ -120,7 +124,7 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "interception.responseHeaders": "Changing a response's status and headers",
       "interception.continueUrl": "Sending a request on to a new URL",
       "interception.abortReason": "Abort reasons other than `\"failed\"`",
-      "interception.redirects": "Pausing every redirect hop",
+      "interception.redirects": "Pausing every redirect hop and following fulfilled redirects",
       cookies: "Cookies",
       "cookies.partitioned": "Partitioned cookies",
       "cookies.nameless": "Cookies with an empty name",

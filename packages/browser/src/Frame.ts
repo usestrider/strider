@@ -151,7 +151,8 @@ export interface Frame extends ReadonlyFrame {
    * For a child frame, the page's own document stays where it is; the page's top frame, from `page.frameById(page.id)`, navigates the page. A frame removed before then fails the navigation with `TargetGone`.
    * On WebKit the frame navigates by script, and a child frame's `waitUntil` other than `"commit"` fails with
    * `Unsupported`, since WebKit doesn't report its readiness.
-   * A URL that isn't absolute resolves against the context's `baseURL`, as `Page.goto`'s does.
+   * A URL that isn't absolute resolves against the context's `baseURL`, as `Page.goto`'s does; invalid `url` and
+   * `options.referer` inputs fail with `InvalidInput`, formatted under `Diagnostics.CurrentPreset`.
    * On Chromium, a frame in any context but the browser's default one can't open `chrome://apps`,
    * `chrome://extensions`, `chrome://help`, `chrome://history`, `chrome://password-manager`, or `chrome://settings`,
    * however the URL is spelled: Chromium exits opening them there, so `goto` fails with `Unsupported` before anything

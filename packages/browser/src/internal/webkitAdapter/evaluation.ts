@@ -21,6 +21,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Groups from "../objectGroups.ts"
 import * as Operation from "../operation.ts"
 import * as Utility from "../webkitUtility.ts"
+import { waitFrameDiscovery } from "./frameDiscovery.ts"
 import {
   anchorGroup,
   anchorKey,
@@ -442,6 +443,7 @@ export const evaluate = Effect.fnUntraced(function*(
       const reply = yield* (parts === undefined
         ? send(undefined)
         : withStaged(state, realm, helper, parts, "unbounded", send))
+      yield* waitFrameDiscovery(state, realm.target)
       const document = realm.document
       const handleOf = (object: Runtime.RemoteObject): Adapter.RemoteValue => {
         const type = remoteType(object)
@@ -643,9 +645,16 @@ export const releaseNodes = (state: State, nodes: ReadonlyArray<Adapter.NodeBind
  * worker folds every event received before it.
  */
 export const settled = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId) {
-  const target = yield* Effect.option(Effect.flatMap(frameById(state, id), (frame) => targetOf(frame.page)))
+  const page = yield* Effect.option(Effect.map(frameById(state, id), (frame) => frame.page))
+  const target = Option.isSome(page) ? yield* Effect.option(targetOf(page.value)) : Option.none()
   if (Option.isSome(target)) {
     yield* Effect.ignore(Console.getLoggingChannels().pipe(Protocol.on(target.value.session)))
   }
   yield* state.buffer.run(() => {})
+  if (Option.isSome(target)) {
+    yield* waitFrameDiscovery(state, target.value)
+  }
+  if (Option.isSome(page) && page.value.target !== undefined && page.value.target !== Option.getOrUndefined(target)) {
+    yield* waitFrameDiscovery(state, page.value.target)
+  }
 })

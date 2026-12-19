@@ -50,9 +50,13 @@ const WebKitLive = WebKit.layerConfig({
 
 `SocketConnector` is provisional; Effect's own will replace it.
 
-Strider manages each process's profile directory, so a `--profile-dir` in `args` fails with
-[`InvalidInput`](/docs/errors#three-kinds-of-failure) before MiniBrowser starts. `userDataDir` names the default
-context's instead.
+Launched stock WebKit's MiniBrowser automation session is always ephemeral, so `userDataDir` fails with
+[`Unsupported`](/docs/errors#three-kinds-of-failure) before creating the directory or starting MiniBrowser, and
+`--profile-dir` in `args` fails with [`InvalidInput`](/docs/errors#three-kinds-of-failure) (MiniBrowser ignores it in
+automation mode). Clicking and typing require a launched MiniBrowser. Use
+[`StorageState`](/docs/pages/contexts#logging-in-once) to reuse cookies and storage between launches, and
+`temporaryDirectory` to choose where each process's temporary directories go. To inspect or navigate a persistent
+profile, use [`WebKit.layerAttach`](#attaching) with a MiniBrowser started outside Strider with `--profile-dir`.
 
 On a server or in CI, run the program under a virtual display:
 
@@ -60,7 +64,8 @@ On a server or in CI, run the program under a virtual display:
 WEBKIT_PATH=/usr/libexec/webkitgtk-6.0/MiniBrowser xvfb-run -a node checkout.ts
 ```
 
-Each context is a browser process with its own ephemeral profile, about 0.6 seconds to start. The default context
+Each context is a browser process with its own ephemeral automation profile, about 0.6 seconds to start
+(`temporaryDirectory` chooses where each process's temporary directories are created). The default context
 is the first tab's: it keeps a page among `args` as its first tab in place of `about:blank`, while each context
 created later runs its own process with those arguments too, so the page starts loading in that process's first window
 before `newContext` closes it. [Launch profiles](/docs/browsers/chromium#launching) don't apply to WebKit.
@@ -123,7 +128,8 @@ const menuShows = Effect.fn("menuShows")(
 - After a failed load, the error page is `about:blank`, as the failed navigation's document.
 - An `alert` stops the page, unreported, until a person dismisses it.
 - A program can't open a new page; the browser's own new pages appear in the list.
-- The `strider` CLI's [`--attach`](/docs/agents/cli#attaching) can't reach stock WebKit.
+- The `strider` CLI's [`--attach`](/docs/agents/cli#attaching) accepts the same WebKit inspector HTTP endpoint
+  and has the same limits.
 
 To press a button anyway, run the page's own script:
 
@@ -169,10 +175,17 @@ What changes when attached:
 fraction, so a click at a fractional point, such as an explicit `position` in a box at a half-pixel offset, lands
 less than a pixel above and to the left. The capability `input.fractionalPointer` is `partial` here.
 
-**Dialogs are `Dialog.Unknown`,** with their message: WebKit doesn't say which kind is open. `accept` answers as OK,
-a prompt with its default; `dismiss` as Cancel; `respond(text)` answers a prompt. So a
-[handler](/docs/events/kinds#dialogs-and-file-choosers)'s `Confirm` and `Prompt` branches never run here, but keep them, so the same handler
-serves Chromium and Firefox; its `Unknown` branch decides from the message:
+**On launched stock WebKit, dialogs are `Dialog.Unknown`,** with their message: WebKit's Automation session doesn't say
+whether an open dialog is an `alert`, `confirm`, or `prompt`. `accept` answers as OK, a prompt with its default;
+`dismiss` as Cancel; `respond(text)` answers a prompt. `beforeunload` prompts never open on launched stock WebKit on
+navigation, reload, or close, because WebKit answers leave for every automated page per WebDriver: no dialog is
+reported, neither `Dialog.next` nor a handler's `BeforeUnload` or `Unknown` branch sees one, and
+`page.close({ runBeforeUnload: true })` fails with `Unsupported` (`close.runBeforeUnload`). When attached through the
+inspector (`WebKit.layerAttach`), no Automation session runs: `Dialog` fails with `Unsupported`, and any dialog the page
+opens blocks it, unreported, until a person dismisses it. On a launched MiniBrowser, a
+[handler](/docs/events/kinds#dialogs-and-file-choosers)'s `Confirm`, `Prompt`, `Alert`, and `BeforeUnload` branches
+never run, so keep them so the same handler serves Chromium and Firefox and have its `Unknown` branch decide alerts,
+confirms, and prompts from the message:
 
 ```ts
 import { Dialog, Page } from "@usestrider/browser"
@@ -243,6 +256,16 @@ request that redirects or fails leaves it out too. Request bodies come as text. 
 since WebKit reports neither; a `Script` cause's stack starts with the native function the script called, such as
 `fetch`. The capability `requests.cause` is `partial` here.
 
+**Reloads and HTTP cache.** A plain [`reload`](/docs/api/browser/Page#Page.reload) refetches the main document
+without `If-Modified-Since` or `If-None-Match` in both launched and attached browsers. WebKit can reuse eligible
+subresources from its memory cache or revalidate them with those conditional headers. With
+[`bypassCache`](/docs/api/browser/Page#ReloadOptions.bypassCache) set to `true`, WebKit skips its memory cache and
+sends `Cache-Control: no-cache` for the main document and its own subresources. It also refetches child-frame
+subresources, even when their requests omit that header. The next plain reload still sends it for the document
+because WebKit copies the previous document request. A launched MiniBrowser runs in a private session with no HTTP
+disk cache, so neither documents nor `fetch()` responses can come from that cache. An attached browser with a
+persistent profile can use its HTTP disk cache for regular navigations and `fetch()` requests.
+
 **[Routes](/docs/events/routes) never see CORS preflights.** Stock WebKit never pauses an `OPTIONS` preflight at either
 the request or response phase: fulfilling a preflighted cross-origin request sends no preflight, while continuing it
 sends `OPTIONS` straight to the server unrouted.
@@ -258,6 +281,12 @@ the context sets `cancelChallenges: true`.
 **No files in IndexedDB.** In a launched MiniBrowser, a page can't store a `Blob` or `File` in IndexedDB: the `put`
 fails with `UnknownError`. WebKit refuses them in a private session, and automation always uses one
 ([WebKit bug 156347](https://bugs.webkit.org/show_bug.cgi?id=156347)). Strings and typed arrays store as usual.
+
+**`CacheStorage` clears on reload, and no OPFS.** MiniBrowser's automation session is always ephemeral, so
+`CacheStorage` entries do not survive a reload, and subsequent writes to the same cache name read back empty. The
+origin-private file system (`storageState.opfs`) is unavailable both because WebKitGTK disables `StorageAPI` and
+`FileSystem` by default (so `navigator.storage` is absent) and because ephemeral sessions reject
+`navigator.storage.getDirectory()`.
 
 For WebM files, [enable PNG-polled video explicitly](/docs/browsers/webkit-video). It uses a supplied writer and
 a caller-owned directory, independently of downloads.

@@ -242,8 +242,8 @@ const applyViewport = Effect.fnUntraced(function*<E>(
   }
   for (const page of state.navigables.values()) {
     if (
-      page.parent !== undefined || page.removed || page.closing !== undefined || page.context.removing ||
-      !Declarations.covers(scope, placement(page))
+      page.parent !== undefined || page.removed || page.closing !== undefined || page.closePreparing === true ||
+      page.context.removing || !Declarations.covers(scope, placement(page))
     ) continue
     const effective = state.registry.overrides(placement(page)).get("Viewport")
     // The user-context command already applied defaults. Only page overrides need restoring after it.
@@ -280,8 +280,8 @@ const applyScriptsSwitch = Effect.fnUntraced(function*(
   }
   for (const page of state.navigables.values()) {
     if (
-      page.parent !== undefined || page.removed || page.closing !== undefined || page.context.removing ||
-      !Declarations.covers(scope, placement(page))
+      page.parent !== undefined || page.removed || page.closing !== undefined || page.closePreparing === true ||
+      page.context.removing || !Declarations.covers(scope, placement(page))
     ) continue
     const enabled = !off(state.registry.overrides(placement(page)).get("JavaScriptEnabled"))
     const read = yield* SystemAccess.setTab(state, chrome, page.bidi, enabled)
@@ -301,6 +301,67 @@ export const recoverViewport = (state: State, scope: Adapter.DeclarationScope) =
       .pipe(Operation.detached, Effect.provideService(ProtocolClient.CommandDeadline, Option.none())),
     state.cleanupScope
   )
+
+/** Reconciles surviving pages' per-tab JavaScript switches after a close/removal failed. */
+export const recoverScripts = (state: State, scope: Adapter.DeclarationScope): Effect.Effect<void> => {
+  if (state.systemAccess._tag !== "Present") return Effect.void
+  const chrome = state.systemAccess.chrome
+  const off = (override: Adapter.Override | undefined) => override?._tag === "JavaScriptEnabled" && !override.enabled
+  return Cleanup.owned(
+    SystemAccess.serialized(
+      state,
+      Effect.gen(function*() {
+        if (scope._tag !== "Page") {
+          for (const context of state.contexts.values()) {
+            if (context.removing || (scope._tag === "UserContext" && scope.context !== context.id)) continue
+            const wanted = off(state.registry.overrides({ context: context.id }).get("JavaScriptEnabled"))
+            if (!wanted) continue
+            yield* Cleanup.report(
+              Cleanup.bounded(
+                SystemAccess.observe(state, chrome, context.bidi, true).pipe(
+                  Effect.flatMap((observing) =>
+                    observing === true
+                      ? Effect.void
+                      : Effect.die(
+                        new Error(
+                          `Firefox's browsing-context-attached observer for user context ${context.bidi} didn't take`
+                        )
+                      )
+                  )
+                )
+              ),
+              `BiDi scripts recovery could not restore observer for ${context.bidi}`
+            )
+          }
+        }
+        for (const page of state.navigables.values()) {
+          if (
+            page.parent !== undefined || page.removed || page.closing !== undefined || page.closePreparing === true ||
+            page.context.removing || !Declarations.covers(scope, placement(page))
+          ) continue
+          const enabled = !off(state.registry.overrides(placement(page)).get("JavaScriptEnabled"))
+          if (page.scriptsWritten === enabled) continue
+          if (page.scriptsWritten === undefined && page.confirmation === undefined && enabled) continue
+          yield* Cleanup.report(
+            Cleanup.bounded(
+              SystemAccess.setTab(state, chrome, page.bidi, enabled).pipe(
+                Effect.flatMap((read) => {
+                  if (read !== undefined && read !== enabled) {
+                    return Effect.die(new Error(`BrowsingContext.allowJavascript stayed ${read} on ${page.bidi}`))
+                  }
+                  if (read === enabled) page.scriptsWritten = enabled
+                  return Effect.void
+                })
+              )
+            ),
+            `BiDi scripts recovery could not restore ${page.bidi}`
+          )
+        }
+      })
+    ).pipe(Operation.detached, Effect.provideService(ProtocolClient.CommandDeadline, Option.none())),
+    state.cleanupScope
+  )
+}
 
 /** Sets or clears a kind at its scope; viewport precedence is resolved by the registry. */
 export const applyKind = (
