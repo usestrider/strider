@@ -5978,6 +5978,32 @@ describe("CDP click cleanup", () => {
       ])
     }).pipe(Effect.scoped))
 
+  it.effect("does not dispatch a release when interrupted before the first click batch writes", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const protocolSession = {
+        ...session,
+        sendOrdered: (
+          commands: ReadonlyArray<Protocol.Command<string, { type: string }, void>>,
+          onWritten?: () => void
+        ) =>
+          Effect.suspend(() => {
+            if (commands[0]?.params.type === "mouseMoved") return Effect.interrupt
+            sent.push(...commands.map((command) => command.params.type))
+            onWritten?.()
+            return Effect.void
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(protocolSession)
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+      const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+      assert(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))
+      Input.uncertain(input, "dblclick", events)
+      yield* Input.recover(input, (owed) => CdpInput.dispatchInput(state, page.id, owed))
+      assert.deepStrictEqual(sent, [])
+    }).pipe(Effect.scoped))
+
   it.effect("releases first press of a multi-click when interrupted before up(1) writes", () =>
     Effect.gen(function*() {
       const sent: Array<string> = []
