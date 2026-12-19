@@ -972,6 +972,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       if (credentials !== undefined) {
         yield* model.route(entry, {
           phase: "auth",
+          preset: yield* Diagnostics.CurrentPreset,
           matches: () => true,
           ask: (_obligation, paused) =>
             Effect.succeed({

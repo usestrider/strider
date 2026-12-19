@@ -218,7 +218,7 @@ Errors are Schemas, so they encode as data; the [`strider` CLI](/docs/agents/cli
 A failure's message ends up in logs, traces, and bug reports, so `Redacted` values, cookies, and typed passwords are
 left out of it, and of spans and logs. Under the default `strict` diagnostics preset, ordinary URLs
 (`url.full`, logs, and inspection) keep the origin and path, redact query values, and drop credentials and fragments.
-URL and pattern validation messages, navigation and tag insertion failures, route handler warnings, event-wait hints,
+URL and pattern validation messages, navigation and tag insertion failures, route warnings, event-wait hints,
 invalid CLI `--site` errors, and toolkit `control` mismatches also redact or withhold unparseable inputs,
 `javascript:` and unsafe `about:` URLs, non-authority URLs, and `data:` payloads. Opaque patterns, such as
 `RegExp` route patterns, are withheld in route diagnostics, including `RouteError.pattern` and
@@ -229,7 +229,9 @@ encoded reason fields show the same URL. Under `strict`, a withheld navigation U
 is `REDACTED`. CSP keywords such as `inline` stay visible. Chromium WebUI navigation refusals name the host
 under both presets.
 
-Route handler warnings use the preset at registration. Event-wait timeout hints use the preset at subscription.
+Route warnings use the preset at registration. The warning for a refused decision uses the deciding route's preset.
+If pending changes can't be applied, the warning uses the preset of the last route to update those changes.
+Event-wait timeout hints use the preset at subscription.
 Trace exports format recorded error messages, including event-wait timeouts, under the preset active at export.
 
 To see URLs and patterns whole while debugging on your own machine, apply `Diagnostics.withPreset("local")` where a
