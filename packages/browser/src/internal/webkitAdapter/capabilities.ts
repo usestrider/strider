@@ -241,7 +241,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("cookies.partitioned.crossSiteAncestor", "unsupported", ["WebKit doesn't report partitioned cookies"]),
       entry("cookies.nameless", "supported"),
       entry("storageState.opfs", "unsupported", [
-        "the MiniBrowser has no navigator.storage, so no origin-private file system"
+        "WebKitGTK disables StorageAPI and FileSystem by default (so navigator.storage is absent), and MiniBrowser's ephemeral automation session rejects navigator.storage.getDirectory(); Strider refuses OPFS restores on stock WebKit even when attached to a persistent session with StorageAPI and FileSystem enabled"
       ]),
       entry("storageState.closedFileHistory", "unsupported", [
         "file storage and file-top child partitions survive page closure; replacement refuses for the context lifetime"
