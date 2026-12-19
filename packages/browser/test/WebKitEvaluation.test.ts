@@ -22,6 +22,7 @@ import * as Utility from "../src/internal/webkitUtility.ts"
 import * as WebKitWire from "../src/internal/webkitWire.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import * as Target from "../src/Target.ts"
+import type * as Runtime from "../src/webkit-stock-protocol/Runtime.ts"
 import { makeBrowser } from "./utils/FakeBrowser.ts"
 
 const fixture = Effect.fnUntraced(function*(stage = "call", retireInReply = false) {
@@ -721,4 +722,54 @@ describe("WebKit background upload releases", () => {
         assert.strictEqual(completed, 3)
       }).pipe(Effect.scoped))
   }
+})
+
+describe("WebKit primitive remote objects", () => {
+  const cases: ReadonlyArray<readonly [string, Runtime.RemoteObject, Adapter.RemoteValue]> = [
+    ["-0 from description", { type: "number", value: 0, description: "-0" }, { type: "number", value: "-0" }],
+    ["+0", { type: "number", value: 0, description: "0" }, { type: "number", value: 0 }],
+    ["NaN", { type: "number", value: null, description: "NaN" }, { type: "number", value: "NaN" }],
+    ["Infinity", { type: "number", value: null, description: "Infinity" }, { type: "number", value: "Infinity" }],
+    ["-Infinity", { type: "number", value: null, description: "-Infinity" }, { type: "number", value: "-Infinity" }],
+    ["missing-description -0", { type: "number", value: -0 }, { type: "number", value: "-0" }]
+  ]
+
+  it.effect("preserves special numbers across handle, thrown, and consoleArguments paths", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      let reply!: { readonly result: Runtime.RemoteObject; readonly wasThrown?: boolean }
+      Object.assign(f.realm, {
+        session: {
+          send: () => Effect.sync(() => reply)
+        }
+      })
+
+      for (const [label, object, expected] of cases) {
+        reply = { result: object }
+        const held = yield* Evaluation.evaluate(f.state, f.id, {
+          functionDeclaration: "() => 0",
+          arguments: [],
+          result: "handle",
+          awaitPromise: false,
+          userActivation: false
+        })
+        assert.deepStrictEqual(held, { _tag: "Value", value: expected }, `handle: ${label}`)
+
+        reply = { wasThrown: true, result: object }
+        const thrown = yield* Evaluation.evaluate(f.state, f.id, {
+          functionDeclaration: "() => { throw 0 }",
+          arguments: [],
+          result: "value",
+          awaitPromise: false,
+          userActivation: false
+        })
+        assert.strictEqual(thrown._tag, "Exception", `thrown tag: ${label}`)
+        if (thrown._tag === "Exception") {
+          assert.deepStrictEqual(thrown.exception, expected, `thrown: ${label}`)
+        }
+      }
+
+      const args = Evaluation.consoleArguments(f.state, f.realm, cases.map(([, object]) => object))
+      assert.deepStrictEqual(args.values, cases.map(([, , expected]) => expected))
+    }).pipe(Effect.scoped))
 })
