@@ -2,7 +2,7 @@ import type { Page } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import type * as Playwright from "playwright-core"
 import { describe, expect, it } from "vitest"
-import { cases } from "../src/benchmarks/cases.ts"
+import { cases, queryMeasurementNames } from "../src/benchmarks/cases.ts"
 import { start } from "../src/site.ts"
 
 describe("query/read fixtures and case verification", () => {
@@ -71,4 +71,65 @@ describe("query/read fixtures and case verification", () => {
       }
     })
   }
+
+  it("checks evaluate-warm preparation, batch evaluation, verification, and queries group membership", async () => {
+    expect(queryMeasurementNames).toEqual([
+      "evaluate",
+      "evaluate-warm",
+      "locator-read",
+      "locator-values",
+      "read-snapshot-100",
+      "read-snapshot-1000"
+    ])
+    for (const name of queryMeasurementNames) {
+      expect(cases.some((entry) => entry.name === name)).toBe(true)
+    }
+    const entry = cases.find((item) => item.name === "evaluate-warm")!
+    expect(entry.prepareStrider).toBeDefined()
+    expect(entry.preparePlaywright).toBeDefined()
+    const striderCalls: Array<unknown> = []
+    const playwrightCalls: Array<unknown> = []
+    const page = {
+      evaluateInMainWorld: (fn: () => unknown) =>
+        Effect.sync(() => {
+          const result = fn()
+          striderCalls.push(result)
+          return result
+        }),
+      evaluate: async (fn: () => unknown) => {
+        const result = fn()
+        playwrightCalls.push(result)
+        return result
+      }
+    }
+    const striderWarm = await Effect.runPromise(
+      Effect.scoped(
+        entry.prepareStrider!(page as unknown as Page.Page) as Effect.Effect<
+          unknown,
+          unknown,
+          never
+        >
+      )
+    )
+    expect(striderWarm).toBe(0)
+    expect(striderCalls).toEqual([0])
+    const playwrightWarm = await entry.preparePlaywright!(page as unknown as Playwright.Page)
+    expect(playwrightWarm).toBe(0)
+    expect(playwrightCalls).toEqual([0])
+
+    const strider = await Effect.runPromise(
+      Effect.scoped(entry.strider(page as unknown as Page.Page, "http://127.0.0.1"))
+    )
+    entry.verify(strider)
+    const playwright = await entry.playwright(page as unknown as Playwright.Page, "http://127.0.0.1")
+    entry.verify(playwright)
+    expect(strider).toEqual(playwright)
+    expect(striderCalls).toHaveLength(21)
+    expect(playwrightCalls).toHaveLength(21)
+
+    const wrong = (strider as Array<{ answer: number }>).map((row) => ({ ...row }))
+    wrong[19] = { answer: 41 }
+    expect(() => entry.verify(wrong)).toThrow()
+    expect(() => entry.verify(wrong.slice(1))).toThrow()
+  })
 })
