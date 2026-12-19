@@ -94,6 +94,21 @@
             # Nor does it find a MIME database but on this path: WebKitGTK types a local file from its name's
             # extension through shared-mime-info's `mime.cache`, and without one a File set from a path has no type
             XDG_DATA_DIRS = "${pkgs.shared-mime-info}/share";
+            # Pinned software GL (Mesa llvmpipe): prevents host GPU leakage on NixOS and avoids WebGL hangs on
+            # machines without `/run/opengl-driver`. Chromium keeps its bundled SwiftShader Vulkan.
+            LIBGL_DRIVERS_PATH = "${pkgs.mesa}/lib/dri";
+            __EGL_VENDOR_LIBRARY_FILENAMES = "${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json";
+            GBM_BACKENDS_PATH = "${pkgs.mesa}/lib/gbm";
+            LIBGL_ALWAYS_SOFTWARE = "1";
+            GALLIUM_DRIVER = "llvmpipe";
+            # Minimal pinned GStreamer plugins for WebKitGTK audio/video playback; omit gst-plugins-bad
+            # (its OpenAL plugin stalls on PipeWire and its VA plugin probes host VA-API)
+            GST_PLUGIN_SYSTEM_PATH_1_0 = lib.makeSearchPath "lib/gstreamer-1.0" [
+              pkgs.gst_all_1.gstreamer.out
+              pkgs.gst_all_1.gst-plugins-base
+              pkgs.gst_all_1.gst-plugins-good
+              pkgs.gst_all_1.gst-libav
+            ];
             # No sound card: an ALSA configuration that defines no device, so the browsers reach no audio server
             # of the host's, as on a machine without one. Through the host's, Firefox's screencasts hung the
             # browser (QUIRKS.md, Q236)
