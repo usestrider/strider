@@ -42,7 +42,9 @@ const navigating = new Protocol.ProtocolError({
 })
 
 const popupViewport = (
-  windowSize: { readonly width: number; readonly height: number },
+  windowSize:
+    | { readonly width: number; readonly height: number }
+    | (() => { readonly width: number; readonly height: number }),
   evaluate: (params: Automation.EvaluateJavaScriptFunctionParams) => Effect.Effect<unknown, Protocol.ProtocolError>
 ) => {
   const ids = Kit.makeIds()
@@ -61,7 +63,9 @@ const popupViewport = (
           steps.push(command.method)
           switch (command.method) {
             case "Automation.getBrowsingContext":
-              return Effect.succeed({ context: { windowSize } })
+              return Effect.succeed({
+                context: { windowSize: typeof windowSize === "function" ? windowSize() : windowSize }
+              })
             case "Automation.evaluateJavaScriptFunction":
               return evaluate(command.params as Automation.EvaluateJavaScriptFunctionParams)
             case "Automation.setWindowFrameOfBrowsingContext":
@@ -114,6 +118,21 @@ describe("WebKit popup viewport setup", () => {
         assert.deepStrictEqual(frames, [{ handle, size: { width: 660, height: 560 } }])
       }))
   }
+
+  it.effect("gives a popup paired before its window is realized its own window back when its viewport is removed", () =>
+    Effect.gen(function*() {
+      // WebKitGTK maps a popup's window after the page exists: the first read finds it unrealized, later reads find
+      // the window it opened at
+      const natural = { width: 1024, height: 768 }
+      let reads = 0
+      const { frames, override, page, state } = popupViewport(
+        () => reads++ === 0 ? { width: 0, height: 0 } : natural,
+        () => Effect.succeed({ result: reads <= 1 ? "[0,0]" : "[1004,688]" })
+      )
+      yield* WebKitAutomation.resizeWindow(state, page, override)
+      yield* WebKitAutomation.resizeWindow(state, page, undefined)
+      assert.deepStrictEqual(frames.at(-1), { handle, size: natural })
+    }))
 
   for (const outcome of ["navigation", "mismatch"] as const) {
     it.effect(
