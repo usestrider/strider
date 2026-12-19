@@ -30,7 +30,7 @@ import * as RouteDecision from "../src/internal/routeDecision.ts"
 
 /** Observes the decisions sent by the real route fold to a deterministic adapter. */
 const routed = (
-  refuse: (decision: Adapter.Decision) => boolean = () => false,
+  refuse: (decision: Adapter.Decision) => string | undefined = () => undefined,
   headers: Headers.Input = { "x-one": "1", "x-two": "2" }
 ) => {
   let send!: Adapter.Sink
@@ -45,10 +45,11 @@ const routed = (
       ...adapter,
       resolve: (_obligation: Adapter.ObligationId, decision: Adapter.Decision) => {
         calls.push(decision)
-        return refuse(decision)
+        const hint = refuse(decision)
+        return hint !== undefined
           ? Effect.fail(
             new Adapter.AdapterError({
-              reason: { _tag: "Unsupported", capability: "interception.continueUrl", hint: "refused by test adapter" }
+              reason: { _tag: "Unsupported", capability: "interception.continueUrl", hint }
             })
           )
           : Deferred.succeed(done, undefined).pipe(Effect.asVoid)
@@ -302,10 +303,14 @@ describe("decision Effects", () => {
     it.effect(`preserves pending changes after a refusal, with pending changes refused: ${pendingRefused}`, () => {
       const requestUrl = "https://example.com/original?token=request-query-marker"
       const strictUrl = "https://example.com/original?token=REDACTED"
-      const reports: Array<string> = []
+      const refusalUrl = "https://example.com/refused?token=adapter-query-marker"
+      const strictRefusalUrl = "https://example.com/refused?token=REDACTED"
+      const reports: Array<unknown> = []
       const fixture = routed((decision) =>
         decision._tag === "Continue" && Option.isSome(decision.overrides) &&
-        (pendingRefused || decision.overrides.value.url !== undefined)
+          (pendingRefused || decision.overrides.value.url !== undefined)
+          ? `refused by test adapter for ${refusalUrl}`
+          : undefined
       )
       return Effect.scoped(Effect.gen(function*() {
         const page = yield* Browser.newPage()
@@ -314,6 +319,7 @@ describe("decision Effects", () => {
           requestUrl,
           () => Route.continueWith(HttpClientRequest.setUrl("https://example.com/changed"))
         ).pipe(Diagnostics.withPreset(pendingRefused ? "local" : "strict"))
+        const passed = yield* page.route(requestUrl, () => Route.fallthrough).pipe(Diagnostics.withPreset("local"))
         yield* page.route(
           requestUrl,
           () => Route.fallthroughWith(HttpClientRequest.setHeader("x-pending", "yes"))
@@ -326,24 +332,34 @@ describe("decision Effects", () => {
           headers: { "x-one": "1", "x-two": "2", "x-pending": "yes" }
         })
         if (pendingRefused) assert.deepStrictEqual(calls[2], { _tag: "Continue", overrides: Option.none() })
+        assert.strictEqual(yield* passed.hits, 1)
         assert.strictEqual(yield* missed.hits, 0)
         assert.strictEqual((yield* AutoResolution.history(page)).entries.length, 1)
 
-        const terminalWarning = reports.find((report) => report.includes("A route's decision for"))
-        assert.include(terminalWarning ?? "", pendingRefused ? requestUrl : strictUrl)
+        const warnings = reports.filter((report) =>
+          typeof report === "string" &&
+          (report.startsWith("A route's decision for") || report.startsWith("The changes routes made to"))
+        )
+        const refusal = (url: string) => `Unsupported: interception.continueUrl (refused by test adapter for ${url})`
+        const expected = [
+          `A route's decision for "${pendingRefused ? requestUrl : strictUrl}" couldn't be applied, so it continues: ${
+            refusal(pendingRefused ? refusalUrl : strictRefusalUrl)
+          }`
+        ]
         if (pendingRefused) {
-          const pendingWarning = reports.find((report) => report.includes("The changes routes made to"))
-          assert.include(pendingWarning ?? "", strictUrl)
-          assert.notInclude(pendingWarning ?? "", "request-query-marker")
-        } else {
-          assert.notInclude(terminalWarning ?? "", "request-query-marker")
+          expected.push(
+            `The changes routes made to "${strictUrl}" couldn't be applied, so it continues unchanged: ${
+              refusal(strictRefusalUrl)
+            }`
+          )
         }
+        assert.deepStrictEqual(warnings, expected)
       })).pipe(
         Effect.provide(fixture.connection),
         Diagnostics.withPreset("local"),
         Effect.provideService(
           Logger.CurrentLoggers,
-          new Set([Logger.make((entry) => reports.push(JSON.stringify(Logger.formatStructured.log(entry))))])
+          new Set([Logger.make((entry) => reports.push(Logger.formatStructured.log(entry).message))])
         )
       )
     })
