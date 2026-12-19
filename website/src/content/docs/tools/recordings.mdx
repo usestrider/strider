@@ -167,7 +167,7 @@ const apiFixture = Effect.fn("apiFixture")(function*(page: Page.Page) {
     content: "embed",
     url: "**/api/**",
     inFlightAtStop: "wait"
-  })
+  }).pipe(NetworkResponse.withBodyLimit("20 MiB"))
   yield* page.goto("https://shop.example.com")
   const added = yield* NetworkResponse.next(page, {
     url: "**/api/cart",
