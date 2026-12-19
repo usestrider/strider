@@ -254,17 +254,14 @@ export const launchWithPort = Effect.fnUntraced(function*(
       ? "the browser to write DevToolsActivePort"
       : `the browser to report listening on port ${callerPort}`
   )
+  const description = callerPort === undefined
+    ? "It didn't write DevToolsActivePort before the launch's deadline"
+    : `It didn't report listening on port ${callerPort}, which args set, before the launch's deadline`
   const endpoint = callerPort === undefined
     ? yield* activePortEndpoint(launched, userDataDir, previous, deadline)
-    : yield* listeningEndpoint(launched, deadline)
+    : yield* listeningEndpoint(launched, description, deadline)
   if (endpoint._tag === "None") {
-    return yield* Launch.notReady(
-      launched,
-      callerPort === undefined
-        ? "It didn't write DevToolsActivePort before the launch's deadline"
-        : `It didn't report listening on port ${callerPort}, which args set, before the launch's deadline`,
-      deadline
-    )
+    return yield* Launch.notReady(launched, description, deadline)
   }
   if (endpoint.value === undefined) {
     return yield* Launch.refused(
@@ -273,7 +270,15 @@ export const launchWithPort = Effect.fnUntraced(function*(
   }
   const transport = yield* Transport.webSocket(endpoint.value).pipe(
     Effect.catch((error) =>
-      Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint: error.message }), "connect")
+      Effect.flatMap(
+        // If the browser exited between reporting its endpoint and the WebSocket dial, report ProcessExited rather
+        // than ConnectionFailed; a still-running browser keeps the immediate refusal.
+        launched.handle.isRunning.pipe(Effect.orElseSucceed(() => true)),
+        (running) =>
+          running
+            ? Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint: error.message }), "connect")
+            : Launch.notReady(launched, error.message, deadline)
+      )
     )
   )
   yield* Launch.waiting("the browser to answer over its WebSocket")
@@ -302,11 +307,14 @@ const activePortEndpoint = (
  * `DevToolsActivePort`; `undefined` when Chromium reports it can't listen there, and `None` if it reports neither by
  * the deadline. Chromium listens on IPv6 loopback when IPv4's port is taken, and reports that endpoint.
  */
-const listeningEndpoint = (launched: Launch.Launched, deadline: MonotonicInstant.MonotonicInstant) =>
-  launched.stderrLine(/DevTools listening on (ws:\/\/\S+)|Cannot start http server for devtools/).pipe(
-    BrowserClock.timeoutOn(BrowserClock.live, BrowserClock.millisLeft(BrowserClock.live, deadline)),
-    Effect.map(Option.flatten),
-    Effect.map(Option.map((match): string | undefined => match[1])),
-    // The browser starts in real time, whatever clock the program's fiber has
-    BrowserClock.onLive
-  )
+const listeningEndpoint = (
+  launched: Launch.Launched,
+  description: string,
+  deadline: MonotonicInstant.MonotonicInstant
+) =>
+  Launch.awaitStderrLine(
+    launched,
+    /DevTools listening on (ws:\/\/\S+)|Cannot start http server for devtools/,
+    description,
+    deadline
+  ).pipe(Effect.map(Option.map((match): string | undefined => match[1])))

@@ -385,9 +385,15 @@ export interface ConnectOptions extends Adapter.ConnectOptions {
   /**
    * The launched process's exit. With it, a launched browser's connection closes the browser with
    * `browser.close` as its scope closes, and waits for the exit, so the browser writes its profile before anything
-   * signals it.
+   * signals it. Defaults to `launched.handle.exitCode` when `launched` is provided.
    */
   readonly exited?: Effect.Effect<unknown, unknown> | undefined
+  /**
+   * The launched browser process, when connecting to one Strider started. With it, a connection loss or process exit
+   * during the WebDriver BiDi handshake fails with `ProcessExited` (with its exit code and stderr) rather than
+   * `ConnectionFailed`, and its `handle.exitCode` supplies `exited` when `exited` isn't given separately.
+   */
+  readonly launched?: Launch.Launched | undefined
   /**
    * Whether the launch named `allowSystemAccess`, so Firefox's privileged channel is open and Strider may use it.
    * Only a launched browser's connection uses it.
@@ -473,6 +479,10 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
 
 /**
  * Connects the BiDi adapter over a transport. The connection lives as long as the scope.
+ *
+ * When `options.launched` is provided, a connection loss or process exit during the protocol handshake fails with
+ * `ProcessExited` (with its exit code and stderr) rather than `ConnectionFailed`, and `options.launched.handle.exitCode`
+ * supplies `exited` for graceful close when `options.exited` is omitted.
  */
 export const connect: (
   transport: Transport.Transport,
@@ -507,88 +517,95 @@ export const connect: (
         error,
         error.message.includes("Maximum number of active sessions")
           ? ": Firefox allows one WebDriver BiDi session at a time, and another client holds it; a session ends with session.end, not when its connection closes, or with the browser"
-          : ""
+          : "",
+        options.launched
       )
-    let product = "WebDriver BiDi"
-    let version = ""
-    if ((options.session ?? "new") === "new") {
-      const created = yield* Session.new_({
-        capabilities: {
-          alwaysMatch: {
-            // The session's setting is its default context's; a context it creates states its own
-            ...(options.acceptInsecureCerts === true ? { acceptInsecureCerts: true } : {}),
-            // The session's proxy is the whole browser's, which a launch gives its default context
-            ...(options.proxy === undefined ? {} : { proxy: Contexts.bidiProxy(options.proxy) }),
-            // A session's prompt settings are the whole browser's: an attached one leaves the user's file choosers
-            // alone
-            unhandledPromptBehavior: {
-              default: "ignore",
-              file: options.ownership === "launched" ? "dismiss" : "ignore"
+    const handshake = Effect.gen(function*() {
+      let product = "WebDriver BiDi"
+      let version = ""
+      if ((options.session ?? "new") === "new") {
+        const created = yield* Session.new_({
+          capabilities: {
+            alwaysMatch: {
+              // The session's setting is its default context's; a context it creates states its own
+              ...(options.acceptInsecureCerts === true ? { acceptInsecureCerts: true } : {}),
+              // The session's proxy is the whole browser's, which a launch gives its default context
+              ...(options.proxy === undefined ? {} : { proxy: Contexts.bidiProxy(options.proxy) }),
+              // A session's prompt settings are the whole browser's: an attached one leaves the user's file choosers
+              // alone
+              unhandledPromptBehavior: {
+                default: "ignore",
+                file: options.ownership === "launched" ? "dismiss" : "ignore"
+              }
             }
           }
-        }
-      }).pipe(on, Effect.catch(failConnect))
-      product = created.capabilities.browserName
-      version = created.capabilities.browserVersion
-      // Firefox keeps a session after its socket closes, and allows one: a session this connection started ends
-      // with it, or every later client is refused until the browser restarts
-      yield* Effect.addFinalizer(() =>
-        Session.end().pipe(on, Effect.timeoutOption("1 second"), Effect.ignore, BrowserClock.onLive)
-      )
-    }
-    const info = new Browser.Info({ product, version, protocol: "bidi", revision: version })
-    // The default context is mapped before subscribing: Firefox reports the contexts that exist as the subscription
-    // is answered, and a tab in `"default"` mapped before it would land in a context of its own
-    yield* buffer.run(() => buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true }))
-    yield* Session.subscribe({ events: ["browsingContext", "script", "network", "log", "input"] }).pipe(
-      on,
-      Effect.catch(failConnect)
-    )
-    if (options.proxy !== undefined) {
-      const entry = state.contexts.get(state.defaultContext)!
-      entry.proxy = options.proxy
-      // Firefox caches a proxy's credentials for the browser, so a context created for the same endpoint keeps them
-      state.proxyBindings.set(Proxy.endpoint(options.proxy), {
-        credentials: options.proxy.credentials,
-        pending: 0,
-        retained: true
-      })
-      if (options.proxy.credentials !== undefined) {
-        const { intercept } = yield* BidiNetwork.addIntercept({ phases: ["authRequired"] }).pipe(
-          on,
-          Effect.catch(failConnect)
+        }).pipe(on, Effect.catch(failConnect))
+        product = created.capabilities.browserName
+        version = created.capabilities.browserVersion
+        // Firefox keeps a session after its socket closes, and allows one: a session this connection started ends
+        // with it, or every later client is refused until the browser restarts
+        yield* Effect.addFinalizer(() =>
+          Session.end().pipe(on, Effect.timeoutOption("1 second"), Effect.ignore, BrowserClock.onLive)
         )
-        entry.proxyIntercept = intercept
-        entry.proxyAttempts = new Set()
       }
-    }
-    // An attached browser's contexts, empty ones too, are asked for alongside its tree: no event announces them, and
-    // a launched browser's fresh profile has none
-    const [{ blanks, tree }, userContexts] = yield* Effect.all([
-      snapshot(state),
-      options.ownership === "launched"
-        ? Effect.succeed(Option.none())
-        : BidiBrowser.getUserContexts().pipe(on, Effect.option)
-    ], { concurrency: "unbounded" }).pipe(Effect.catch(failConnect))
-    yield* buffer.run(() => {
-      if (Option.isSome(userContexts)) {
-        for (const { userContext } of userContexts.value.userContexts) Tree.contextFor(state, userContext)
+      const info = new Browser.Info({ product, version, protocol: "bidi", revision: version })
+      // The default context is mapped before subscribing: Firefox reports the contexts that exist as the subscription
+      // is answered, and a tab in `"default"` mapped before it would land in a context of its own
+      yield* buffer.run(() => buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true }))
+      yield* Session.subscribe({ events: ["browsingContext", "script", "network", "log", "input"] }).pipe(
+        on,
+        Effect.catch(failConnect)
+      )
+      if (options.proxy !== undefined) {
+        const entry = state.contexts.get(state.defaultContext)!
+        entry.proxy = options.proxy
+        // Firefox caches a proxy's credentials for the browser, so a context created for the same endpoint keeps them
+        state.proxyBindings.set(Proxy.endpoint(options.proxy), {
+          credentials: options.proxy.credentials,
+          pending: 0,
+          retained: true
+        })
+        if (options.proxy.credentials !== undefined) {
+          const { intercept } = yield* BidiNetwork.addIntercept({ phases: ["authRequired"] }).pipe(
+            on,
+            Effect.catch(failConnect)
+          )
+          entry.proxyIntercept = intercept
+          entry.proxyAttempts = new Set()
+        }
       }
-      Tree.reconcile(state, tree, blanks)
-      state.adopting = false
+      // An attached browser's contexts, empty ones too, are asked for alongside its tree: no event announces them, and
+      // a launched browser's fresh profile has none
+      const [{ blanks, tree }, userContexts] = yield* Effect.all([
+        snapshot(state),
+        options.ownership === "launched"
+          ? Effect.succeed(Option.none())
+          : BidiBrowser.getUserContexts().pipe(on, Effect.option)
+      ], { concurrency: "unbounded" }).pipe(Effect.catch(failConnect))
+      yield* buffer.run(() => {
+        if (Option.isSome(userContexts)) {
+          for (const { userContext } of userContexts.value.userContexts) Tree.contextFor(state, userContext)
+        }
+        Tree.reconcile(state, tree, blanks)
+        state.adopting = false
+      })
+      if (options.ownership === "launched" && options.allowSystemAccess === true) {
+        const access = yield* SystemAccess.check(state, version)
+        state.systemAccess = access.scripts
+        state.downloadAccess = access.downloads
+      }
+      return info
     })
-    if (options.ownership === "launched" && options.allowSystemAccess === true) {
-      const access = yield* SystemAccess.check(state, version)
-      state.systemAccess = access.scripts
-      state.downloadAccess = access.downloads
-    }
+    const info = yield* (options.launched === undefined
+      ? handshake
+      : Launch.duringHandshake(options.launched, "The browser exited during the WebDriver BiDi handshake", handshake))
     const capabilitySet = yield* SubscriptionRef.make(
       capabilities(info, options.ownership, { scripts: state.systemAccess, downloads: state.downloadAccess })
     )
     // Registered once connected, and last, so it runs first: `browser.close` ends the session itself, so it comes
     // before `session.end`, and the connection stays open until the process exits
-    if (options.ownership === "launched" && options.exited !== undefined) {
-      const exited = options.exited
+    const exited = options.exited ?? options.launched?.handle.exitCode
+    if (options.ownership === "launched" && exited !== undefined) {
       yield* Effect.addFinalizer(() =>
         Launch.closeGracefully(
           "Firefox.close",
@@ -618,7 +635,7 @@ export const connect: (
           state,
           // Firefox leaves an empty file of a screencast running as it exits, so each is stopped first
           Effect.andThen(Capture.stopScreencasts(state), BidiBrowser.close().pipe(on)),
-          options.ownership === "launched" && options.exited !== undefined ? options.exited : client.closed
+          options.ownership === "launched" && exited !== undefined ? exited : client.closed
         ),
       // Its `historyUpdated` is also what a `history.pushState` to the same URL sends
       reportsDocumentOpen: false,

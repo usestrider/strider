@@ -16,7 +16,6 @@ import * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
 import * as Browser from "../Browser.ts"
 import * as Transport from "../protocol/Transport.ts"
-import * as BrowserClock from "./browserClock.ts"
 import * as Launch from "./launch.ts"
 import * as Profiles from "./profiles.ts"
 
@@ -579,28 +578,33 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
   })
   const deadline = yield* Launch.deadlineOf(options.timeout)
   yield* Launch.waiting("Firefox to report its WebDriver BiDi endpoint")
-  const listening = yield* launched.stderrLine(/WebDriver BiDi listening on (ws:\/\/\S+)/).pipe(
-    BrowserClock.timeoutOn(BrowserClock.live, BrowserClock.millisLeft(BrowserClock.live, deadline)),
-    Effect.map(Option.flatten),
-    // The browser starts in real time, whatever clock the program's fiber has (QUIRKS.md, Q235)
-    BrowserClock.onLive
+  const port = debuggingPort(options.args ?? [])
+  const description = `It didn't report a WebDriver BiDi endpoint before the launch's deadline${
+    port === undefined || port === "0"
+      ? ""
+      : `; Firefox exits when it can't listen on port ${port}, the one its args select, as when another process listens there`
+  }`
+  const listening = yield* Launch.awaitStderrLine(
+    launched,
+    /WebDriver BiDi listening on (ws:\/\/\S+)/,
+    description,
+    deadline
   )
   if (Option.isNone(listening)) {
-    const port = debuggingPort(options.args ?? [])
-    return yield* Launch.notReady(
-      launched,
-      `It didn't report a WebDriver BiDi endpoint before the launch's deadline${
-        port === undefined || port === "0"
-          ? ""
-          : `; Firefox exits when it can't listen on port ${port}, the one its args select, as when another process listens there`
-      }`,
-      deadline
-    )
+    return yield* Launch.notReady(launched, description, deadline)
   }
   ready = true
   const transport = yield* Transport.webSocket(`${listening.value[1]}/session`).pipe(
     Effect.catch((error) =>
-      Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint: error.message }), "connect")
+      Effect.flatMap(
+        // If Firefox exited between printing its BiDi endpoint and the WebSocket dial, report ProcessExited rather
+        // than ConnectionFailed; a still-running browser keeps the immediate refusal.
+        launched.handle.isRunning.pipe(Effect.orElseSucceed(() => true)),
+        (running) =>
+          running
+            ? Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint: error.message }), "connect")
+            : Launch.notReady(launched, error.message, deadline)
+      )
     )
   )
   yield* Launch.waiting("Firefox to start its WebDriver BiDi session")
