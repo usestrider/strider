@@ -15,6 +15,7 @@ import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
+import * as Schema from "effect/Schema"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as Fake from "../src/internal/fake.ts"
@@ -107,6 +108,104 @@ const addChildFrame = Effect.fnUntraced(function*(
 })
 
 describe("Navigation options validation", () => {
+  it("exports schemas that round-trip supported load states and referrer policies", () => {
+    const decodeLoadState = Schema.decodeUnknownSync(PageNavigation.LoadState)
+    const encodeLoadState = Schema.encodeSync(PageNavigation.LoadState)
+    for (const state of ["commit", "domContentLoaded", "load"] as const) {
+      assert.strictEqual(encodeLoadState(decodeLoadState(state)), state)
+    }
+    assert.isTrue(Option.isNone(Schema.decodeUnknownOption(PageNavigation.LoadState)("networkidle2")))
+
+    const decodeReferrerPolicy = Schema.decodeUnknownSync(Page.ReferrerPolicy)
+    const encodeReferrerPolicy = Schema.encodeSync(Page.ReferrerPolicy)
+    for (const policy of ["no-referrer", "origin", "strict-origin-when-cross-origin", "unsafe-url"] as const) {
+      assert.strictEqual(encodeReferrerPolicy(decodeReferrerPolicy(policy)), policy)
+    }
+    assert.isTrue(Option.isNone(Schema.decodeUnknownOption(Page.ReferrerPolicy)("never")))
+  })
+
+  it.effect("page.goto rejects malformed load states, including circular values", () => {
+    const { counts, layer } = makeBackend()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const circular: { self?: unknown } = {}
+      circular.self = circular
+      for (const value of [null, 1, Symbol("load"), 1n, circular]) {
+        const waitUntil = value as unknown as PageNavigation.LoadState
+        const exit = yield* Effect.exit(page.goto("https://example.test/", { waitUntil }))
+        assertPageInvalidInput(exit, "waitUntil")
+      }
+      assertNoCalls(counts)
+    })).pipe(Effect.provide(layer))
+  })
+
+  it.effect("page and frame goto reject non-array accept and non-string referer", () => {
+    const { counts, layer } = makeBackend()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const frame = yield* page.frameById(page.id)
+      const url = "https://example.test/"
+      const malformed = [
+        ["accept", { accept: "download" }],
+        ["referer", { referer: new URL(url) }],
+        ["referer", { referer: Symbol("referer") }]
+      ] as const
+      for (const [input, options] of malformed) {
+        const supplied = options as unknown as Page.GotoOptions
+        assertPageInvalidInput(yield* Effect.exit(page.goto(url, supplied)), input)
+        assertFrameInvalidInput(yield* Effect.exit(frame.goto(url, supplied)), input)
+      }
+      assertFrameInvalidInput(yield* Effect.exit(frame.goto(url, { accept: invalidAccept })), "accept")
+      assertFrameInvalidInput(
+        yield* Effect.exit(frame.goto(url, { referrerPolicy: invalidReferrerPolicy })),
+        "referrerPolicy"
+      )
+      assertNoCalls(counts)
+    })).pipe(Effect.provide(layer))
+  })
+
+  it.effect("page and frame operations reject non-object options", () => {
+    const { counts, layer } = makeBackend()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const frame = yield* page.frameById(page.id)
+      const url = "https://example.test/"
+      for (const value of [null, 42, []]) {
+        const options = value as unknown as Page.GotoOptions
+        assertPageInvalidInput(yield* Effect.exit(page.goto(url, options)), "options")
+        assertPageInvalidInput(yield* Effect.exit(page.reload(options)), "options")
+        assertPageInvalidInput(yield* Effect.exit(page.back(options)), "options")
+        assertPageInvalidInput(yield* Effect.exit(page.forward(options)), "options")
+        assertPageInvalidInput(yield* Effect.exit(page.setContent("", options)), "options")
+        assertFrameInvalidInput(yield* Effect.exit(frame.goto(url, options)), "options")
+        const exit = yield* Effect.exit(Expect.toHaveURL(page, url, options))
+        assert(Exit.isFailure(exit) && Exit.hasDies(exit))
+        assert.instanceOf(Cause.squash(exit.cause), Error)
+        assert.include(String(Cause.squash(exit.cause)), "options")
+      }
+      assertNoCalls(counts)
+    })).pipe(Effect.provide(layer))
+  })
+
+  it.effect("PageNavigation.next reports malformed filters and load states through its effect", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const malformed = [
+        ["filter", null],
+        ["filter", []],
+        ["filter", 42],
+        ["filter.waitUntil", { waitUntil: Symbol("load") }],
+        ["filter.waitUntil", { waitUntil: 1n }]
+      ] as const
+      for (const [input, filter] of malformed) {
+        const exit = yield* Effect.exit(PageNavigation.next(page, filter as unknown as PageNavigation.NextFilter))
+        assert(Exit.isFailure(exit))
+        const error = Cause.squash(exit.cause)
+        assert(Subscription.isSubscriptionError(error))
+        assert.deepInclude(error.reason, { _tag: "InvalidInput", input })
+      }
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
   it.effect("page.goto rejects unknown waitUntil without calling the adapter", () => {
     const { counts, layer } = makeBackend()
     return Effect.scoped(Effect.gen(function*() {

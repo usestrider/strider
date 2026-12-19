@@ -62,6 +62,7 @@ import type * as LocatorOwner from "./locatorOwner.ts"
 import type * as Model from "./model.ts"
 import * as Navigated from "./navigated.ts"
 import * as Navigation from "./navigation.ts"
+import * as NavigationOptions from "./navigationOptions.ts"
 import * as Operation from "./operation.ts"
 import * as Routes from "./routes.ts"
 import * as Runtime from "./runtime.ts"
@@ -228,22 +229,17 @@ export interface Driven<E> {
     | undefined
 }
 
-/** What `goto`'s options ask of the adapter's navigation, or why its referer isn't one. */
-export const navigateOptions = (
-  options: Page.GotoOptions | undefined
-): Adapter.NavigateOptions | Reason.InvalidInput => {
-  const referer = options?.referer
-  if (referer !== undefined && !URL.canParse(referer)) {
-    return new Reason.InvalidInput({
-      input: "referer",
-      expected: "an absolute URL",
-      hint: `${JSON.stringify(referer)} doesn't parse as one`
-    })
-  }
-  return {
-    referrer: referer === undefined ? Option.none() : Option.some(new URL(referer).href),
-    referrerPolicy: Option.fromUndefinedOr(options?.referrerPolicy)
-  }
+/** Runs a page operation once its readiness options are valid. */
+const withWaitUntil = <A, E, R>(
+  operation: string,
+  options: { readonly waitUntil?: PageNavigation.LoadState | undefined } | undefined,
+  fallback: PageNavigation.LoadState,
+  run: (waitUntil: PageNavigation.LoadState) => Effect.Effect<A, E, R>
+): Effect.Effect<A, E | Page.PageError, R> => {
+  const waitUntil = NavigationOptions.readinessOptions(options, fallback)
+  return waitUntil instanceof Reason.InvalidInput
+    ? Effect.fail(pageError(operation, waitUntil, Operation.idNow()))
+    : run(waitUntil)
 }
 
 /**
@@ -258,7 +254,7 @@ export const navigateIn = <E>(
     id: Diagnostics.OperationId
   ) => Effect.Effect<Option.Option<PageNavigation.Id>, Target.TargetGone | E | Deadline.Timeout>,
   waitUntil: PageNavigation.LoadState,
-  accept: ReadonlyArray<"download" | "noContent"> = []
+  accept: ReadonlyArray<typeof NavigationOptions.GotoAccept.Type> = []
 ) => {
   const model = target.runtime.model
   return Effect.gen(function*() {
@@ -578,10 +574,11 @@ export const make = (owner: PageOwner): Page.Page => {
           Operation.idNow()
         ))
       }
-      const navigation = navigateOptions(options)
-      if (navigation instanceof Reason.InvalidInput) {
-        return Effect.fail(pageError("Page.goto", navigation, Operation.idNow()))
+      const validated = NavigationOptions.gotoOptions(options)
+      if (validated instanceof Reason.InvalidInput) {
+        return Effect.fail(pageError("Page.goto", validated, Operation.idNow()))
       }
+      const { accept, navigation, waitUntil } = validated
       return navigateIn(
         self,
         "Page.goto",
@@ -594,14 +591,17 @@ export const make = (owner: PageOwner): Page.Page => {
                 : failure("Page.goto", id, error)
             )
           ),
-        options?.waitUntil ?? "commit",
-        options?.accept ?? []
+        waitUntil,
+        accept
       ).pipe(Effect.map(Option.getOrThrow))
     },
-    setContent: (html, options) =>
-      Effect.gen(function*() {
+    setContent: (html, options) => {
+      const waitUntil = NavigationOptions.readinessOptions(options, "load")
+      if (waitUntil instanceof Reason.InvalidInput) {
+        return Effect.fail(pageError("Page.setContent", waitUntil, Operation.idNow()))
+      }
+      return Effect.gen(function*() {
         const record = yield* Operation.record
-        const waitUntil = options?.waitUntil ?? "load"
         const key = `__strider_setContent_${record.id}`
         // Where the protocol reports the write's `document.open()`, the replacement's readiness is the model's,
         // which needs no script in the page; where it doesn't, it is a listener's, registered and awaited from
@@ -642,9 +642,9 @@ export const make = (owner: PageOwner): Page.Page => {
             const generation = before.value.generation
             const ready = (state: Model.DocumentState) =>
               state.generation > generation &&
-              (waitUntil === "load"
-                ? state.readiness === "complete"
-                : state.readiness === "interactive" || state.readiness === "complete")
+              ((waitUntil === "load" && state.readiness === "complete") ||
+                (waitUntil === "domContentLoaded" &&
+                  (state.readiness === "interactive" || state.readiness === "complete")))
             // A document that ends first, as by a navigation, has nothing left to wait for
             const reached = yield* current.value.state.changes.pipe(
               Stream.filter(ready),
@@ -676,12 +676,13 @@ export const make = (owner: PageOwner): Page.Page => {
               })
             const args = yield* Evaluation.toLocal([html, waitUntil, key], realm)
             const keyed = yield* Evaluation.toLocal([key], realm)
+            const waitForEvent = waitUntil === "load" || waitUntil === "domContentLoaded"
             return yield* record.bound(
               Effect.gen(function*() {
                 yield* entry.input.withPermit(call(
                   (html: string, waitUntil: string, key: string) => {
                     document.open()
-                    if (waitUntil !== "commit") {
+                    if (waitUntil === "load" || waitUntil === "domContentLoaded") {
                       const target = waitUntil === "load" ? window : document
                       const event = waitUntil === "load" ? "load" : "DOMContentLoaded"
                       let finish!: () => void
@@ -700,12 +701,12 @@ export const make = (owner: PageOwner): Page.Page => {
                   args,
                   true
                 ))
-                if (waitUntil !== "commit") {
+                if (waitForEvent) {
                   // Await in the same realm: a later navigation cannot satisfy this replacement's readiness.
                   yield* call((key: string) => Reflect.get(globalThis, key).ready, keyed, false)
                 }
               }).pipe(Effect.ensuring(
-                waitUntil === "commit" ? Effect.void : Operation.detached(Effect.gen(function*() {
+                !waitForEvent ? Effect.void : Operation.detached(Effect.gen(function*() {
                   const at = yield* BrowserClock.after(1000)
                   const cleaned = yield* call(
                     (key: string) => {
@@ -729,51 +730,57 @@ export const make = (owner: PageOwner): Page.Page => {
               ))
             )
           })
-        return yield* write.pipe(Effect.mapError((failure) =>
-          failure._tag === "Timeout" ? failure : failure._tag === "Gone" ? failure.error : failure._tag === "Deadline"
-            ? record.timeout(
-              Option.some(
-                record.dispatch._tag === "MayHaveBeenSent"
-                  ? "The document did not finish replacement and readiness before the deadline; scripts and requests may still be running"
-                  : failure.hint ??
-                    "The document did not finish replacement and readiness before the deadline; scripts and requests may still be running"
+        return yield* write.pipe(
+          Effect.mapError((failure) =>
+            failure._tag === "Timeout" ? failure : failure._tag === "Gone" ? failure.error : failure._tag === "Deadline"
+              ? record.timeout(
+                Option.some(
+                  record.dispatch._tag === "MayHaveBeenSent"
+                    ? "The document did not finish replacement and readiness before the deadline; scripts and requests may still be running"
+                    : failure.hint ??
+                      "The document did not finish replacement and readiness before the deadline; scripts and requests may still be running"
+                )
               )
-            )
-            : pageError("Page.setContent", failure.reason, record.id)
-        ))
+              : pageError("Page.setContent", failure.reason, record.id)
+          )
+        )
       }).pipe(
         Effect.raceFirst(Runtime.pageEnded(entry)),
         Operation.named("Page.setContent", {
-          attributes: { "browser.page.id": entry.id, "browser.document.wait_until": options?.waitUntil ?? "load" }
+          attributes: { "browser.page.id": entry.id, "browser.document.wait_until": waitUntil }
         })
-      ),
+      )
+    },
     reload: (options) =>
-      navigateIn(
-        self,
-        "Page.reload",
-        Option.none(),
-        (id) =>
-          Effect.map(adapter.reload(entry.id, { ignoreCache: options?.bypassCache ?? false }), Option.some).pipe(
-            Effect.mapError((error) => failure("Page.reload", id, error))
-          ),
-        options?.waitUntil ?? "commit"
-      ).pipe(Effect.map(Option.getOrThrow)),
+      withWaitUntil("Page.reload", options, "commit", (waitUntil) =>
+        navigateIn(
+          self,
+          "Page.reload",
+          Option.none(),
+          (id) =>
+            Effect.map(adapter.reload(entry.id, { ignoreCache: options?.bypassCache ?? false }), Option.some).pipe(
+              Effect.mapError((error) => failure("Page.reload", id, error))
+            ),
+          waitUntil
+        ).pipe(Effect.map(Option.getOrThrow))),
     back: (options) =>
-      navigateIn(
-        self,
-        "Page.back",
-        Option.none(),
-        (id) => adapter.traverse(entry.id, -1).pipe(Effect.mapError((error) => failure("Page.back", id, error))),
-        options?.waitUntil ?? "commit"
-      ),
+      withWaitUntil("Page.back", options, "commit", (waitUntil) =>
+        navigateIn(
+          self,
+          "Page.back",
+          Option.none(),
+          (id) => adapter.traverse(entry.id, -1).pipe(Effect.mapError((error) => failure("Page.back", id, error))),
+          waitUntil
+        )),
     forward: (options) =>
-      navigateIn(
-        self,
-        "Page.forward",
-        Option.none(),
-        (id) => adapter.traverse(entry.id, 1).pipe(Effect.mapError((error) => failure("Page.forward", id, error))),
-        options?.waitUntil ?? "commit"
-      ),
+      withWaitUntil("Page.forward", options, "commit", (waitUntil) =>
+        navigateIn(
+          self,
+          "Page.forward",
+          Option.none(),
+          (id) => adapter.traverse(entry.id, 1).pipe(Effect.mapError((error) => failure("Page.forward", id, error))),
+          waitUntil
+        )),
     evaluateInMainWorld: <Args extends ReadonlyArray<unknown>, A>(
       fn: (...args: Args) => A | Promise<A>,
       ...args: Args

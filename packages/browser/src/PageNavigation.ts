@@ -19,6 +19,7 @@ import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
 import type * as Deadline from "./Deadline.ts"
+import * as NavigationOptions from "./internal/navigationOptions.ts"
 import * as PageNavigationImpl from "./internal/pageNavigation.ts"
 import * as NetworkResponse from "./NetworkResponse.ts"
 import type * as Page from "./Page.ts"
@@ -149,7 +150,7 @@ export const PageNavigation = Schema.Union([
 export type PageNavigation = typeof PageNavigation.Type
 
 /**
- * How far a navigation must get before the wait for it ends.
+ * Schema for how far a navigation must get before the wait for it ends.
  *
  * **Details**
  *
@@ -160,7 +161,16 @@ export type PageNavigation = typeof PageNavigation.Type
  * @category models
  * @since 0.1.0
  */
-export type LoadState = "commit" | "domContentLoaded" | "load"
+export const LoadState = NavigationOptions.LoadState
+
+/**
+ * The literals accepted by the {@link LoadState} schema.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export type LoadState = typeof LoadState.Type
 
 /**
  * Which navigations to match.
@@ -213,7 +223,8 @@ export interface NextFilter extends Filter {
  * The wait settles on the first matching navigation to end, as `goto` would. If that navigation succeeded,
  * the wait gives its `PageNavigation` once its document reaches `waitUntil`; if it didn't, the wait fails with the
  * `PageError` that `goto` would give, such as `NavigationFailed`. `url` matches where the page went, after any
- * redirects, or, for a navigation that failed, where it was going.
+ * redirects, or, for a navigation that failed, where it was going. An invalid load state fails the subscription
+ * with `InvalidInput` naming `filter.waitUntil`.
  *
  * With `frames: "all"`, a frame's navigation ends when the frame is removed, before or after it commits, and
  * the wait fails with `TargetGone` (`FrameDetached`), as `Frame.goto` does, rather than the failure the browser

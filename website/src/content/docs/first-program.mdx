@@ -46,7 +46,8 @@ the `Scope` from `Effect.scoped` ends: on success, failure, or interruption.
 succeeded or failed. `{ waitUntil: "load" }` waits for the load too. Actions and expectations wait for their
 elements, so the commit is enough for them. A read, such as `page.title`, never waits for a match or load (only for an
 already-pending cross-document navigation to end), so read after the load or
-after an expectation. A 404 still commits: `goto` returns the navigation, with its response.
+after an expectation. A 404 still commits: `goto` returns the navigation, with its response. An invalid `waitUntil`
+fails with `InvalidInput` before the browser is contacted.
 
 ## Locators and actions
 

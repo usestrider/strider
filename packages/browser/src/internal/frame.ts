@@ -22,6 +22,7 @@ import * as BaseUrl from "./baseUrl.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Evaluation from "./evaluation.ts"
 import type * as Model from "./model.ts"
+import * as NavigationOptions from "./navigationOptions.ts"
 import * as Operation from "./operation.ts"
 import * as PageImpl from "./page.ts"
 import type { Readable } from "./readable.ts"
@@ -257,12 +258,12 @@ export const make = (owner: Owner): Frame.Frame => {
         Operation.idNow()
       ))
     }
-    const navigation = PageImpl.navigateOptions(options)
-    if (navigation instanceof Reason.InvalidInput) {
-      return Effect.fail(frameError(operation, navigation, Operation.idNow()))
+    const validated = NavigationOptions.gotoOptions(options)
+    if (validated instanceof Reason.InvalidInput) {
+      return Effect.fail(frameError(operation, validated, Operation.idNow()))
     }
+    const { accept, navigation, waitUntil } = validated
     const href = parsed.href
-    const waitUntil = options?.waitUntil ?? "commit"
     // A child frame's readiness is only waited for where the browser reports it
     const ready = Effect.gen(function*() {
       if (frame !== entry.id && waitUntil !== "commit") {
@@ -298,7 +299,7 @@ export const make = (owner: Owner): Frame.Frame => {
           })
         ),
       waitUntil,
-      options?.accept ?? []
+      accept
     ).pipe(Effect.map(Option.getOrThrow))
   }
 

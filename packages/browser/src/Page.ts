@@ -36,6 +36,7 @@ import * as Dialog from "./Dialog.ts"
 import type * as Emulation from "./Emulation.ts"
 import type * as Frame from "./Frame.ts"
 import type * as InitScript from "./InitScript.ts"
+import * as NavigationOptions from "./internal/navigationOptions.ts"
 import * as ReasonCause from "./internal/reasonCause.ts"
 import type * as RoutePhaseDiagnostic from "./internal/routePhaseDiagnostic.ts"
 import type * as JSHandle from "./JSHandle.ts"
@@ -718,6 +719,10 @@ export interface PdfOptions {
 /**
  * Settings for `goto`.
  *
+ * **Details**
+ *
+ * Invalid `waitUntil`, `referer`, `referrerPolicy`, or `accept` values fail with `InvalidInput` before the browser is contacted.
+ *
  * **Gotchas**
  *
  * While the page's extra headers (`extraHTTPHeaders`, the page's or its context's) set `Referer`, they own it:
@@ -757,10 +762,10 @@ export interface GotoOptions {
    *
    * @default none
    */
-  readonly accept?: ReadonlyArray<"download" | "noContent"> | undefined
+  readonly accept?: ReadonlyArray<typeof NavigationOptions.GotoAccept.Type> | undefined
   /**
    * The absolute URL the navigation's request names as its `Referer`, which the new document reads as
-   * `document.referrer`; a URL that isn't absolute fails with `InvalidInput`. It applies whatever the policy of
+   * `document.referrer`; a value other than an absolute URL string fails with `InvalidInput`. It applies whatever the policy of
    * the page being left, and fails with `InvalidInput` while the page's extra headers set `Referer`.
    * `Unsupported` over WebDriver BiDi and on stock WebKit (`navigation.referrer`).
    *
@@ -778,7 +783,7 @@ export interface GotoOptions {
 }
 
 /**
- * A referrer policy, as the `Referrer-Policy` header spells it: how much of a referrer a request sends.
+ * Schema for referrer policies, using the spellings of the `Referrer-Policy` header.
  *
  * **When to use**
  *
@@ -805,15 +810,16 @@ export interface GotoOptions {
  * @category models
  * @since 0.1.0
  */
-export type ReferrerPolicy =
-  | "no-referrer"
-  | "no-referrer-when-downgrade"
-  | "origin"
-  | "origin-when-cross-origin"
-  | "same-origin"
-  | "strict-origin"
-  | "strict-origin-when-cross-origin"
-  | "unsafe-url"
+export const ReferrerPolicy = NavigationOptions.ReferrerPolicy
+
+/**
+ * The literals accepted by the {@link ReferrerPolicy} schema.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export type ReferrerPolicy = typeof ReferrerPolicy.Type
 
 /**
  * Settings for `reload`.
@@ -824,7 +830,7 @@ export type ReferrerPolicy =
  */
 export interface ReloadOptions {
   /**
-   * How far the navigation must get before the call returns.
+   * How far the navigation must get before the call returns. An invalid load state fails with `InvalidInput`.
    *
    * @default "commit"
    */
@@ -854,7 +860,7 @@ export interface ReloadOptions {
  */
 export interface TraverseOptions {
   /**
-   * How far the navigation must get before the call returns.
+   * How far the navigation must get before the call returns. An invalid load state fails with `InvalidInput`.
    *
    * @default "commit"
    */
@@ -1521,7 +1527,8 @@ export interface Page extends ReadonlyPage {
    *
    * `waitUntil` defaults to `"load"`, including child-frame and resource loading. `"domContentLoaded"` waits
    * for parsing and deferred scripts, while `"commit"` returns after writing and closing, without waiting for
-   * readiness. This does not perform a navigation or produce a `PageNavigation`.
+   * readiness. An invalid load state fails with `InvalidInput` before writing.
+   * This does not perform a navigation or produce a `PageNavigation`.
    *
    * The HTML write waits for exclusive page input access, so it cannot remove listeners protecting an
    * in-flight native action. Resource-readiness waiting releases that access.

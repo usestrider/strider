@@ -66,6 +66,7 @@ import * as ChromiumLauncher from "../chromiumLauncher.ts"
 import * as EndpointSource from "../endpointSource.ts"
 import * as EndpointUrl from "../endpointUrl.ts"
 import * as Handles from "../handles.ts"
+import * as NavigationOptions from "../navigationOptions.ts"
 import * as OperationImpl from "../operation.ts"
 import * as ProxyHttpClient from "../proxyHttpClient.ts"
 import * as Redaction from "../redaction.ts"
@@ -295,7 +296,7 @@ export const output = {
   json: Flag.Boolean("json").pipe(Flag.withDescription("Print the result as JSON"), Flag.withDefault(false))
 }
 /** How far page new and goto wait: the document committed, its HTML parsed (the default), or its resources loaded. */
-const waitUntilFlag = Flag.Literals("wait-until", ["commit", "domContentLoaded", "load"]).pipe(
+const waitUntilFlag = Flag.Literals("wait-until", NavigationOptions.LoadState.literals).pipe(
   Flag.withDescription(
     "Return when the document commits, when its HTML is parsed, or when it has loaded; domContentLoaded by default"
   ),
