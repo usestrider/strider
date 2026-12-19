@@ -242,7 +242,8 @@ be emulated.
 
 **Cookies.** [`context.cookies`](/docs/pages/contexts#cookies-and-storage) lists only the cookies its open pages are
 sent. You can set a named cookie for a host before navigating to it. Setting an empty-name cookie or removing
-one with a cookie match fails with `Unsupported` (`cookies.nameless`).
+one with a cookie match fails with `Unsupported` (`cookies.nameless`). Clearing the jar removes its listed cookies,
+including those with empty names.
 
 **Requests.** No `Cookie` header in request events, nor in
 [`headersSent`](/docs/events/network#sent-headers) except for a request a route continued that finishes; a routed

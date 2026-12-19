@@ -388,6 +388,10 @@ export interface CookieJar {
   /**
    * Removes every cookie in the context.
    *
+   * **Details**
+   *
+   * On stock WebKit, clears the cookies listed for the context's open pages, including cookies with empty names.
+   *
    * **Example** (Visiting an account page signed out)
    *
    * ```ts import.meta.vitest

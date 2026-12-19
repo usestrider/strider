@@ -530,6 +530,7 @@ const lastVisit = Effect.fn("lastVisit")(function*(page: Page.Page) {
   `set`, `newContext({ storageState })`, and `setStorageState` fail with `Unsupported` (`cookies.nameless`) if the input
   has one.
   On stock WebKit, `remove` fails with the same error before deleting any cookies if any match has an empty name.
+  `clear` removes the listed cookies, including those with empty names.
 - A cookie with `sameSite: "none"` must be Secure, as a cookie for an `https:` URL is unless it says
   `secure: false`. Browsers refuse one that isn't, so `set` fails with `InvalidInput` for it, and so do `newContext` and `setStorageState` for a saved state that holds one, before they
   change anything.
