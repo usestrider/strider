@@ -357,7 +357,7 @@ transport ─► dispatcher ─► per-session ordered fold ─► publisher ─
 interface BackendAdapter {
   readonly info: BackendInfo                                     // product, version, protocol revision
   readonly capabilities: SubscriptionRef<CapabilitySet>          // static profile, refined by probed evidence
-  connect(transport: Transport): Effect<AdapterConnection, BrowserError, Scope>   // ConnectionFailed, IncompatibleRevision
+  connect(transport: Transport): Effect<AdapterConnection, BrowserError, Scope>   // ConnectionFailed, ProcessExited, IncompatibleRevision
 }
 interface AdapterConnection {
   readonly model: ModelSink                                      // feeds the L1 fold: created/ended/changed facts with evidence
@@ -559,6 +559,7 @@ Adapter responsibilities:
     `DevTools listening on ws://…` line names the endpoint (on `[::1]` when IPv4's port is taken), and
     `Cannot start http server for devtools` fails the launch at once with `ConnectionFailed`, naming the port.
     Before spawning for port transport, the launcher snapshots the parsed endpoint; when it reads `DevToolsActivePort`, it waits for a complete endpoint with a different port or browser UUID; formatting changes do not establish readiness. A missing or partial initial file provides no prior endpoint; other snapshot read failures fail launch with `ProfileUnavailable` before spawning. Caller-owned profile files are never removed. The existing launch deadline and child-exit checks bound the wait, including when a profile is already in use. stderr is kept for `ProcessExited`.
+  - **Browser exit during launch.** A Chromium port or Firefox launch that gets a WebSocket refusal, or a launched Chromium or Firefox connection that drops during the protocol handshake, waits up to the launch deadline for confirmation that the browser exited. A confirmed exit fails with `ProcessExited`, including the exit code when available and the stderr collected by the deadline. If the exit is still unconfirmed at the deadline, the launch fails with `ConnectionFailed`, keeping the original refusal or handshake detail. Attached connections and other handshake errors fail with `ConnectionFailed` immediately. The launch also watches for exit while it waits for the browser's listening line or handshake reply, so it can report `ProcessExited` even if another process keeps stderr or the connection open.
 - **Tests:** a conformance suite of 23 tests (24 since history was added) written against the contract, with a local site (`test/integration/adapter/`), and 6 more for Chromium alone. They cover:
   - pages, frames, and out-of-process frames, orphans, and popups with init scripts before author script;
   - outcomes: commit, same-document, no content, failure, redirect hops;
