@@ -121,6 +121,27 @@ describe("CookieJar.set", () => {
         omitted: ["text/plain", "example-password"]
       },
       {
+        label: "authority-form data URL payload",
+        url: "data:///,example-password",
+        strictHint: `"data:REDACTED" isn't one`,
+        localHint: `${JSON.stringify("data:///,example-password")} isn't one`,
+        omitted: ["example-password"]
+      },
+      {
+        label: "authority-form javascript URL",
+        url: "javascript://%0aalert('example-password')",
+        strictHint: "the URL isn't one",
+        localHint: `${JSON.stringify("javascript://%0aalert('example-password')")} isn't one`,
+        omitted: ["alert", "example-password"]
+      },
+      {
+        label: "authority-form about URL",
+        url: "about://blank/example-password",
+        strictHint: "the URL isn't one",
+        localHint: `${JSON.stringify("about://blank/example-password")} isn't one`,
+        omitted: ["blank", "example-password"]
+      },
+      {
         label: "non-authority wrapped URL",
         url: "blob:https://reader:example-password@example.test/uuid",
         strictHint: "the URL isn't one",

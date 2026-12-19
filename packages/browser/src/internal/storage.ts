@@ -102,17 +102,21 @@ const defaultPath = (pathname: string) => {
 
 /**
  * How a rejected scope URL appears in an `InvalidInput` hint under `preset`: whole under `"local"`, and under
- * `"strict"` redacted via `Redaction.url` for authority URLs, `"about:blank"`/`"about:srcdoc"` or `"data:REDACTED"`
- * for those browser URLs, and `"the URL"` for unparseable or other non-authority inputs.
+ * `"strict"` `"data:REDACTED"` for every `data:` URL, `"about:blank"`/`"about:srcdoc"` for those non-authority
+ * `about:` URLs, `"the URL"` for any other `about:` URL, every `javascript:` URL, and unparseable or other
+ * non-authority inputs, and `Redaction.url` for other authority URLs.
  */
 const describeScopeUrl = (raw: string, parsed: URL | undefined, preset: Diagnostics.Preset): string => {
   if (preset === "local") return JSON.stringify(raw)
   if (parsed === undefined) return "the URL"
-  if (Redaction.hasAuthority(parsed)) return JSON.stringify(Redaction.url(raw, preset))
-  if (parsed.protocol === "about:" && (parsed.pathname === "blank" || parsed.pathname === "srcdoc")) {
-    return JSON.stringify(`${parsed.protocol}${parsed.pathname}`)
-  }
   if (parsed.protocol === "data:") return JSON.stringify("data:REDACTED")
+  if (parsed.protocol === "about:") {
+    return !Redaction.hasAuthority(parsed) && (parsed.pathname === "blank" || parsed.pathname === "srcdoc")
+      ? JSON.stringify(`${parsed.protocol}${parsed.pathname}`)
+      : "the URL"
+  }
+  if (parsed.protocol === "javascript:") return "the URL"
+  if (Redaction.hasAuthority(parsed)) return JSON.stringify(Redaction.url(raw, preset))
   return "the URL"
 }
 

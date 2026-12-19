@@ -319,8 +319,9 @@ export interface CookieJar {
    * A `{ url }` scope accepts only `http:` and `https:` URLs; any other scheme (such as `about:blank`, `data:`,
    * `file:`, `ftp:`, or `ws:`) or an unparseable URL fails with `InvalidInput` before reaching the browser. The
    * rejected URL in the error hint is redacted under `Diagnostics.CurrentPreset`: under `"strict"` (the default),
-   * authority URLs drop credentials, fragments, and query values, `data:` payloads are replaced with `data:REDACTED`,
-   * and unparseable or other non-authority URLs (besides `about:blank` and `about:srcdoc`) are omitted.
+   * every `data:` URL is replaced with `data:REDACTED`, only non-authority `about:blank` and `about:srcdoc` keep their
+   * names, other authority URLs (excluding `javascript:`) drop credentials, fragments, and query values, and
+   * `javascript:`, other `about:`, unparseable, and other non-authority URLs are omitted.
    *
    * A cookie with an empty name is set, and sent as its value alone, on Chromium and WebKit; Firefox refuses it as
    * `Unsupported` (`cookies.nameless`). A cookie whose name and value are both empty is `InvalidInput`, since a
