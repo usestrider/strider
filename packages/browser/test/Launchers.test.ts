@@ -1830,7 +1830,7 @@ describe("Chromium launcher", () => {
         assert.include(error.reason.hint, "port 9222")
       }))
 
-    it.effect("reports ProcessExited when WebSocket connect is refused after Chromium or Firefox has exited", () =>
+    it.effect("reports the WebSocket refusal at the launch deadline if the browser stays alive, or ProcessExited if it exits", () =>
       Effect.gen(function*() {
         const fs = yield* FileSystem.FileSystem
         const fakeFs: FileSystem.FileSystem = {
@@ -1922,7 +1922,7 @@ describe("Chromium launcher", () => {
         assert.deepStrictEqual(firefoxError.reason.code, Option.some(11))
         assert.include(firefoxError.reason.stderrTail, "firefox exited after listening")
 
-        // 3. Running process with WebSocket refusal keeps immediate ConnectionFailed
+        // 3. The live-process refusal must survive the operation deadline
         const liveStderr = Stream.make(
           new TextEncoder().encode("WebDriver BiDi listening on ws://127.0.0.1:9222\n")
         ).pipe(Stream.concat(Stream.never))
@@ -1941,88 +1941,105 @@ describe("Chromium launcher", () => {
             unref: Effect.succeed(Effect.void)
           }))
         )
-        const liveError = yield* FirefoxLauncher.launch({
-          executablePath: "/fake/firefox",
-          userDataDir: "/fake/profile"
+        const started = BrowserClock.live.now()
+        const liveError = yield* Effect.gen(function*() {
+          const record = yield* Operation.record
+          return yield* Launch.bound(
+            record,
+            FirefoxLauncher.launch({ executablePath: "/fake/firefox", userDataDir: "/fake/profile" })
+          )
         }).pipe(
+          Operation.named("Browser.launch"),
+          Deadline.within("120 millis"),
           Effect.provideService(FileSystem.FileSystem, fakeFs),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, liveSpawner),
           Effect.provideService(Socket.WebSocketConstructor, refusingSocket),
           Effect.scoped,
-          flipLaunch
+          Effect.flip
         )
-        assert(liveError.reason._tag === "ConnectionFailed", String(liveError))
+        assert.isAtLeast((BrowserClock.live.now() - started) / 1e6, 100)
+        assert(!Deadline.isTimeout(liveError) && liveError.reason._tag === "ConnectionFailed", String(liveError))
         assert.strictEqual(liveError.reason.stage, "refused")
+        assert.strictEqual(liveError.reason.hint, "Couldn't connect: ECONNREFUSED")
       }))
 
-    it.effect("reports ProcessExited when WebSocket connect is refused before Chromium's exit is reaped", () =>
-      Effect.gen(function*() {
-        const fs = yield* FileSystem.FileSystem
-        const fakeFs: FileSystem.FileSystem = {
-          ...fs,
-          exists: () => Effect.succeed(true),
-          makeDirectory: () => Effect.void,
-          readFileString: (path) =>
-            path.endsWith("/DevToolsActivePort")
-              ? Effect.fail(PlatformError.systemError({
-                _tag: "NotFound",
-                module: "FileSystem",
-                method: "readFileString",
-                pathOrDescriptor: path
-              }))
-              : Effect.succeed(""),
-          writeFileString: () => Effect.void
-        }
-        // The process has died, so the kernel has closed its listening socket and the dial is refused, but its exit
-        // is reaped (SIGCHLD) a moment after the refusal, as on POSIX when the two arrive in the same poll.
-        let running = true
-        let reap: (code: ChildProcessSpawner.ExitCode) => void = () => {}
-        const reaped = new Promise<ChildProcessSpawner.ExitCode>((resolve) => {
-          reap = resolve
-        })
-        const refusedBeforeReaping: Socket.WebSocketConstructor["Service"] = () => {
-          setTimeout(() => {
-            running = false
-            reap(ChildProcessSpawner.ExitCode(9))
-          }, 20)
-          throw new Error("ECONNREFUSED")
-        }
-        const stderr = Stream.make(
-          new TextEncoder().encode(
-            "DevTools listening on ws://127.0.0.1:9222/devtools/browser/abc\nexited after listening\n"
+    it.effect.each(["Chromium", "Firefox"] as const)(
+      "reports ProcessExited when WebSocket connect is refused before %s's exit is reaped",
+      (browser) =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const fakeFs: FileSystem.FileSystem = {
+            ...fs,
+            exists: () => Effect.succeed(true),
+            makeDirectory: () => Effect.void,
+            readFileString: (path) =>
+              path.endsWith("/DevToolsActivePort")
+                ? Effect.fail(PlatformError.systemError({
+                  _tag: "NotFound",
+                  module: "FileSystem",
+                  method: "readFileString",
+                  pathOrDescriptor: path
+                }))
+                : Effect.succeed(""),
+            writeFileString: () => Effect.void
+          }
+          // The process has died, so the kernel has closed its listening socket and the dial is refused, but its exit
+          // is reaped (SIGCHLD) a moment after the refusal, as on POSIX when the two arrive in the same poll.
+          let running = true
+          let reap: (code: ChildProcessSpawner.ExitCode) => void = () => {}
+          const reaped = new Promise<ChildProcessSpawner.ExitCode>((resolve) => {
+            reap = resolve
+          })
+          const refusedBeforeReaping: Socket.WebSocketConstructor["Service"] = () => {
+            setTimeout(() => {
+              running = false
+              reap(ChildProcessSpawner.ExitCode(9))
+            }, 20)
+            throw new Error("ECONNREFUSED")
+          }
+          const endpoint = browser === "Chromium"
+            ? "DevTools listening on ws://127.0.0.1:9222/devtools/browser/abc"
+            : "WebDriver BiDi listening on ws://127.0.0.1:9222"
+          const stderr = Stream.make(new TextEncoder().encode(`${endpoint}\nexited after listening\n`))
+          const spawner = ChildProcessSpawner.make(() =>
+            Effect.succeed(ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(9000019),
+              exitCode: Effect.promise(() => reaped),
+              isRunning: Effect.sync(() => running),
+              kill: () => Effect.void,
+              stdin: Sink.drain,
+              stdout: Stream.empty,
+              stderr,
+              all: stderr,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+              unref: Effect.succeed(Effect.void)
+            }))
           )
-        )
-        const spawner = ChildProcessSpawner.make(() =>
-          Effect.succeed(ChildProcessSpawner.makeHandle({
-            pid: ChildProcessSpawner.ProcessId(9000019),
-            exitCode: Effect.promise(() => reaped),
-            isRunning: Effect.sync(() => running),
-            kill: () => Effect.void,
-            stdin: Sink.drain,
-            stdout: Stream.empty,
-            stderr,
-            all: stderr,
-            getInputFd: () => Sink.drain,
-            getOutputFd: () => Stream.empty,
-            unref: Effect.succeed(Effect.void)
-          }))
-        )
-        const error = yield* ChromiumLauncher.launchWithPort({
-          startupWindow: false,
-          executablePath: "/fake/chromium",
-          userDataDir: "/fake/profile",
-          args: ["--remote-debugging-port=9222"]
-        }).pipe(
-          Effect.provideService(FileSystem.FileSystem, fakeFs),
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-          Effect.provideService(Socket.WebSocketConstructor, refusedBeforeReaping),
-          Effect.scoped,
-          flipLaunch
-        )
-        assert(error.reason._tag === "ProcessExited", String(error))
-        assert.deepStrictEqual(error.reason.code, Option.some(9))
-        assert.include(error.reason.stderrTail, "exited after listening")
-      }))
+          const options = {
+            executablePath: "/fake/browser",
+            userDataDir: "/fake/profile",
+            timeout: "500 millis" as const
+          }
+          const launch = browser === "Chromium"
+            ? ChromiumLauncher.launchWithPort({
+              ...options,
+              startupWindow: false,
+              args: ["--remote-debugging-port=9222"]
+            })
+            : FirefoxLauncher.launch(options)
+          const error = yield* launch.pipe(
+            Effect.provideService(FileSystem.FileSystem, fakeFs),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provideService(Socket.WebSocketConstructor, refusedBeforeReaping),
+            Effect.scoped,
+            flipLaunch
+          )
+          assert(error.reason._tag === "ProcessExited", String(error))
+          assert.deepStrictEqual(error.reason.code, Option.some(9))
+          assert.include(error.reason.stderrTail, "exited after listening")
+        })
+    )
 
     it.effect("interrupts an exited-process wait when inherited stderr stays open and cleans up the collector", () =>
       Effect.gen(function*() {
