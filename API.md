@@ -526,7 +526,9 @@ interface Page extends ReadonlyPage {
     // the prompt is decided as any dialog is; a handler's stay fails with CloseCanceled, the page usable;
     // browsers prompt only once the user has interacted with the page; reason rides on the page's
     // PageClosed{by: "command", reason}, whose message quotes it, so an operation failing with TargetGone{PageClosed},
-    // such as a pending expectation, says why
+    // such as a pending expectation, says why; closing an already-closed page succeeds without resending, and
+    // concurrent forced closes serialize per page so once one succeeds, later calls do not resend and keep its reason
+    // (while a forced close still preempts a runBeforeUnload close, and a queued forced close proceeds after a refusal)
 }
 
 // PageNavigation.LoadState = "commit" | "domContentLoaded" | "load": goto, reload, back and forward resolve at commit unless waitUntil asks for more

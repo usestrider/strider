@@ -348,10 +348,20 @@ describe("BidiAdapter viewports", () => {
       yield* declare(state, { _tag: "Page", page: target.id }, 640, lifetime)
       const sending = yield* Deferred.make<void>()
       const reply = yield* Deferred.make<void>()
-      session.rejects = (entry) => entry.method === "browsingContext.close"
+      const refused = new Protocol.ProtocolError({
+        reason: new Protocol.Rejected({
+          method: "browsingContext.close",
+          reason: "Unrecognized",
+          code: "unknown error",
+          description: "refused"
+        })
+      })
       session.around = (entry, next) =>
         entry.method === "browsingContext.close"
-          ? Deferred.succeed(sending, undefined).pipe(Effect.andThen(Deferred.await(reply)), Effect.andThen(next))
+          ? Deferred.succeed(sending, undefined).pipe(
+            Effect.andThen(Deferred.await(reply)),
+            Effect.andThen(Effect.fail(refused))
+          )
           : next
       const closing = yield* Contexts.closePage(state, target.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
       yield* Deferred.await(sending)
@@ -362,6 +372,30 @@ describe("BidiAdapter viewports", () => {
       assert.isTrue(Exit.isFailure(result))
       assert.strictEqual(target.closing, undefined)
       assert.deepStrictEqual(widthsFor(sent, (params) => params.context === "P1"), [null])
+    }))
+
+  it.effect("maps NoSuchFrame on close to Gone without viewport recovery", () =>
+    Effect.gen(function*() {
+      const { page, sent, session, state } = yield* make()
+      const target = page("P1")
+      const lifetime = yield* Scope.make()
+      yield* declare(state, { _tag: "Page", page: target.id }, 640, lifetime)
+      const sending = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<void>()
+      session.rejects = (entry) => entry.method === "browsingContext.close"
+      session.around = (entry, next) =>
+        entry.method === "browsingContext.close"
+          ? Deferred.succeed(sending, undefined).pipe(Effect.andThen(Deferred.await(reply)), Effect.andThen(next))
+          : next
+      const closing = yield* Contexts.closePage(state, target.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      yield* Deferred.await(sending)
+      yield* Scope.close(lifetime, Exit.void)
+      sent.length = 0
+      yield* Deferred.succeed(reply, undefined)
+      const error = yield* Fiber.join(closing).pipe(Effect.flip)
+      assert.strictEqual(error.reason._tag, "Gone")
+      assert.strictEqual(target.closing, undefined)
+      assert.deepStrictEqual(widthsFor(sent, (params) => params.context === "P1"), [])
     }))
 
   for (const prerequisite of ["browsingContext.getTree", "browsingContext.create"]) {
