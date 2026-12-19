@@ -50,11 +50,26 @@ it("prepares a fresh scenario working directory before constructing browser laye
   }
 })
 
-it("excludes the Chromium-only emulated-focus scenario from a Firefox run", () => {
+it("excludes the Chromium-only scenarios from a Firefox run", () => {
   // The runner's own selection, without launching either browser.
   const chosen = supportedOn(selectScenarios(scenarios, undefined, false), "firefox")
-  expect(chosen.map((scenario) => scenario.name)).toContain("many-pages")
-  expect(chosen.map((scenario) => scenario.name)).not.toContain("many-pages-emulated")
+  const names = chosen.map((scenario) => scenario.name)
+  expect(names).toContain("many-pages")
+  expect(names).not.toContain("many-pages-emulated")
+  expect(names).not.toContain("the-internet-drag")
+  for (
+    const expected of [
+      "saucedemo",
+      "books-toscrape",
+      "todomvc",
+      "the-internet-iframe",
+      "the-internet-scroll",
+      "the-internet-tables"
+    ]
+  ) {
+    expect(names).toContain(expected)
+  }
+  expect(supportedOn(selectScenarios(scenarios, "the-internet-drag", false), "firefox")).toEqual([])
 })
 
 it("applies the Firefox exclusion in the scenario runner", () => {
@@ -75,6 +90,7 @@ it("applies the Firefox exclusion in the scenario runner", () => {
   }) as ReadonlyArray<{ readonly name: string }>
   expect(chosen.map((scenario) => scenario.name)).toContain("many-pages")
   expect(chosen.map((scenario) => scenario.name)).not.toContain("many-pages-emulated")
+  expect(chosen.map((scenario) => scenario.name)).not.toContain("the-internet-drag")
 })
 
 it("copies the scenario comparison driver into a benchmark checkout", () => {
