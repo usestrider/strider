@@ -1,15 +1,22 @@
 /** Stock WebKit's navigation outcomes, from the inspector's events, without a browser. */
 import { assert, describe, it } from "@effect/vitest"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
+import type * as Scope from "effect/Scope"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as WebKitAdapter from "../src/internal/webkitAdapter.ts"
 import * as Navigation from "../src/internal/webkitAdapter/navigation.ts"
+import * as Network from "../src/internal/webkitAdapter/network.ts"
 import * as State from "../src/internal/webkitAdapter/state.ts"
+import * as Targets from "../src/internal/webkitAdapter/targets.ts"
 import * as Tree from "../src/internal/webkitAdapter/tree.ts"
 import * as WebKitWire from "../src/internal/webkitWire.ts"
+import * as Protocol from "../src/protocol/Protocol.ts"
+import * as L1Target from "../src/Target.ts"
 import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
 
 describe("WebKit navigation of a page attached while it loads", () => {
@@ -370,5 +377,984 @@ describe("WebKit worker sessions after document replacement", () => {
         seen.map((fact) => fact._tag).filter((tag) => tag === "RealmRemoved" || tag === "ConsoleMessage"),
         ["RealmRemoved"]
       )
+    }))
+})
+
+describe("WebKit provisional target load transfer", () => {
+  const makeCoopFixture = Effect.fnUntraced(function*(options?: {
+    readonly holdTreeFor?: ReadonlySet<string>
+    readonly bodies?: Readonly<Record<string, string>>
+  }) {
+    const browser = yield* makeBrowser
+    const fromTarget = (targetId: string, message: object) =>
+      browser.receive({
+        pageProxyId: "5",
+        method: "Target.dispatchMessageFromTarget",
+        params: { targetId, message: JSON.stringify(message) }
+      })
+    const resumed = yield* Queue.unbounded<string>()
+    const bodyReads: Array<{ readonly targetId: string; readonly requestId: string }> = []
+    const heldTrees = new Map<string, Deferred.Deferred<void>>()
+    for (const id of options?.holdTreeFor ?? []) heldTrees.set(id, Deferred.makeUnsafe())
+    const treeStarted = new Map<string, Deferred.Deferred<void>>()
+    for (const id of options?.holdTreeFor ?? []) treeStarted.set(id, Deferred.makeUnsafe())
+
+    const answer = (
+      sent: Sent,
+      reply: (message: object) => Effect.Effect<void>,
+      targetId?: string
+    ): Effect.Effect<void, never, Scope.Scope> => {
+      if (sent.method === "Target.sendMessageToTarget") {
+        const inner = JSON.parse(sent.params!.message as string) as Sent
+        const id = sent.params!.targetId as string
+        return answer(inner, (message) => fromTarget(id, message), id)
+      }
+      if (sent.method === "Target.resume") {
+        const id = sent.params!.targetId as string
+        return reply({ id: sent.id, result: {} }).pipe(Effect.andThen(Queue.offer(resumed, id)), Effect.asVoid)
+      }
+      if (sent.method === "Page.getResourceTree") {
+        const frame = targetId === "t1"
+          ? {
+            id: "0.1",
+            loaderId: "0.1",
+            url: "http://localhost/start",
+            securityOrigin: "http://localhost",
+            mimeType: "text/html"
+          }
+          : { id: "0.1", loaderId: "0.2", url: "", securityOrigin: "", mimeType: "text/html" }
+        const held = targetId === undefined ? undefined : heldTrees.get(targetId)
+        if (held !== undefined) {
+          return Effect.forkScoped(
+            Effect.gen(function*() {
+              yield* Deferred.succeed(treeStarted.get(targetId!)!, undefined)
+              yield* Deferred.await(held)
+              yield* reply({ id: sent.id, result: { frameTree: { frame, resources: [] } } })
+            })
+          ).pipe(Effect.asVoid)
+        }
+        return reply({ id: sent.id, result: { frameTree: { frame, resources: [] } } })
+      }
+      if (sent.method === "Runtime.evaluate") {
+        return reply({ id: sent.id, result: { result: { type: "string", value: "complete" } } })
+      }
+      if (sent.method === "Network.getResponseBody") {
+        const requestId = sent.params!.requestId as string
+        bodyReads.push({ targetId: targetId ?? "", requestId })
+        const body = options?.bodies?.[`${targetId}:${requestId}`] ?? "<title>coop</title>"
+        return reply({ id: sent.id, result: { body, base64Encoded: false } })
+      }
+      return reply({ id: sent.id, result: {} })
+    }
+
+    yield* browser.next.pipe(
+      Effect.flatMap((sent) =>
+        answer(
+          sent,
+          (message) => browser.receive("pageProxyId" in sent ? { pageProxyId: sent.pageProxyId, ...message } : message)
+        )
+      ),
+      Effect.forever,
+      Effect.forkScoped
+    )
+
+    const facts = yield* Queue.unbounded<Adapter.Fact>()
+    const seen: Array<Adapter.Fact> = []
+    const until = Effect.fnUntraced(function*<Tag extends Adapter.Fact["_tag"]>(tag: Tag) {
+      while (true) {
+        const fact = yield* Queue.take(facts)
+        seen.push(fact)
+        if (fact._tag === tag) return fact as Extract<Adapter.Fact, { _tag: Tag }>
+      }
+    })
+    const drain = Effect.gen(function*() {
+      yield* browser.delivered
+      for (let i = 0; i < 8; i++) yield* Effect.yieldNow
+      while (true) {
+        const next = yield* Queue.poll(facts)
+        if (Option.isNone(next)) break
+        seen.push(next.value)
+      }
+    })
+
+    const adapter = yield* WebKitAdapter.connect(browser.transport, {
+      ownership: "attached",
+      sink: (fact) => Queue.offer(facts, fact).pipe(Effect.asVoid)
+    })
+    yield* browser.receive({
+      method: "Envelope.pageProxyCreated",
+      params: { browserContextId: "default", pageProxyId: "5" }
+    })
+    yield* browser.receive({
+      pageProxyId: "5",
+      method: "Target.targetCreated",
+      params: { targetInfo: { targetId: "t1", type: "page" } }
+    })
+    const ready = yield* until("PageReady")
+    yield* drain
+    seen.length = 0
+
+    const createProvisional = Effect.fnUntraced(function*(targetId: string, waitForResume = true) {
+      yield* browser.receive({
+        pageProxyId: "5",
+        method: "Target.targetCreated",
+        params: { targetInfo: { targetId, type: "page", isProvisional: true, isPaused: true } }
+      })
+      if (waitForResume) {
+        let id = yield* Queue.take(resumed)
+        while (id !== targetId) id = yield* Queue.take(resumed)
+        yield* drain
+      }
+    })
+
+    const commitProvisional = (oldTargetId: string, newTargetId: string) =>
+      browser.receive({
+        pageProxyId: "5",
+        method: "Target.didCommitProvisionalTarget",
+        params: { oldTargetId, newTargetId }
+      })
+
+    const destroyTarget = (targetId: string) =>
+      browser.receive({
+        pageProxyId: "5",
+        method: "Target.targetDestroyed",
+        params: { targetId }
+      })
+
+    const requestWillBeSent = (
+      targetId: string,
+      opts: {
+        readonly requestId: string
+        readonly loaderId: string
+        readonly url: string
+        readonly type?: string
+        readonly method?: string
+        readonly headers?: Record<string, string>
+        readonly postData?: string
+        readonly redirectResponse?: Record<string, unknown>
+        readonly timestamp?: number
+        readonly walltime?: number
+      }
+    ) =>
+      fromTarget(targetId, {
+        method: "Network.requestWillBeSent",
+        params: {
+          requestId: opts.requestId,
+          frameId: "0.1",
+          loaderId: opts.loaderId,
+          documentURL: opts.url,
+          request: {
+            url: opts.url,
+            method: opts.method ?? "GET",
+            headers: opts.headers ?? { Accept: "text/html" },
+            ...(opts.postData === undefined ? {} : { postData: opts.postData })
+          },
+          timestamp: opts.timestamp ?? 1,
+          walltime: opts.walltime ?? 1_700_000_000,
+          initiator: { type: "other" },
+          type: opts.type ?? "Document",
+          ...(opts.redirectResponse === undefined ? {} : { redirectResponse: opts.redirectResponse })
+        }
+      })
+
+    const responseReceived = (
+      targetId: string,
+      opts: {
+        readonly requestId: string
+        readonly loaderId: string
+        readonly url: string
+        readonly status?: number
+        readonly headers?: Record<string, string>
+      }
+    ) =>
+      fromTarget(targetId, {
+        method: "Network.responseReceived",
+        params: {
+          requestId: opts.requestId,
+          frameId: "0.1",
+          loaderId: opts.loaderId,
+          timestamp: 1.1,
+          type: "Document",
+          response: {
+            url: opts.url,
+            status: opts.status ?? 200,
+            statusText: "OK",
+            headers: opts.headers ?? { "Content-Type": "text/html" },
+            mimeType: "text/html",
+            source: "network"
+          }
+        }
+      })
+
+    const loadingFailed = (
+      targetId: string,
+      opts: { readonly requestId: string; readonly errorText?: string; readonly canceled?: boolean }
+    ) =>
+      fromTarget(targetId, {
+        method: "Network.loadingFailed",
+        params: {
+          requestId: opts.requestId,
+          timestamp: 1.05,
+          errorText: opts.errorText ?? "Load request cancelled",
+          ...(opts.canceled === undefined ? {} : { canceled: opts.canceled })
+        }
+      })
+
+    const loadingFinished = (targetId: string, requestId: string, timestamp = 1.2) =>
+      fromTarget(targetId, {
+        method: "Network.loadingFinished",
+        params: { requestId, timestamp }
+      })
+
+    const frameNavigated = (targetId: string, loaderId: string, url: string) =>
+      fromTarget(targetId, {
+        method: "Page.frameNavigated",
+        params: {
+          frame: {
+            id: "0.1",
+            loaderId,
+            url,
+            securityOrigin: URL.parse(url)?.origin ?? "",
+            mimeType: "text/html"
+          }
+        }
+      })
+
+    return {
+      adapter,
+      browser,
+      pageId: ready.page,
+      seen,
+      until,
+      drain,
+      bodyReads,
+      heldTrees,
+      treeStarted,
+      fromTarget,
+      createProvisional,
+      commitProvisional,
+      destroyTarget,
+      requestWillBeSent,
+      responseReceived,
+      loadingFailed,
+      loadingFinished,
+      frameNavigated
+    }
+  })
+
+  it.effect("transfers a direct COOP document load to the provisional target and reads its body there", () =>
+    Effect.gen(function*() {
+      const coopUrl = "http://localhost/coop"
+      const f = yield* makeCoopFixture({ bodies: { "t2:0.9": "<title>coop-body</title>" } })
+      const navId = yield* f.adapter.navigate(f.pageId, coopUrl, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      yield* f.requestWillBeSent("t1", {
+        requestId: "0.12",
+        loaderId: "0.3",
+        url: coopUrl,
+        postData: "posted=1"
+      })
+      const started = yield* f.until("NavigationStarted")
+      const sent = yield* f.until("RequestSent")
+      assert.strictEqual(started.navigation, navId)
+
+      yield* f.createProvisional("t2")
+      yield* f.loadingFailed("t1", { requestId: "0.12", canceled: true })
+      yield* f.drain
+      assert.isFalse(f.seen.some((fact) => fact._tag === "RequestFailed" || fact._tag === "NavigationEnded"))
+
+      // Provisional target replays the transferred load under process-local ids
+      yield* f.requestWillBeSent("t2", {
+        requestId: "0.9",
+        loaderId: "0.3",
+        url: coopUrl,
+        headers: {}
+      })
+      yield* f.responseReceived("t2", {
+        requestId: "0.9",
+        loaderId: "0.3",
+        url: coopUrl,
+        headers: { "Content-Type": "text/html", "Cross-Origin-Opener-Policy": "same-origin" }
+      })
+      yield* f.commitProvisional("t1", "t2")
+      // Old target ends before loadingFinished: must not fail the transferred request's `finished`
+      yield* f.destroyTarget("t1")
+      yield* f.frameNavigated("t2", "0.3", coopUrl)
+      yield* f.loadingFinished("t2", "0.9")
+      yield* f.until("RequestFinished")
+      yield* f.drain
+
+      const navStarts = f.seen.filter((fact) => fact._tag === "NavigationStarted")
+      const reqSents = f.seen.filter((fact) => fact._tag === "RequestSent")
+      const reqFails = f.seen.filter((fact) => fact._tag === "RequestFailed")
+      const navEnds = f.seen.filter((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+        fact._tag === "NavigationEnded"
+      )
+      assert.strictEqual(navStarts.length, 1)
+      assert.strictEqual(reqSents.length, 1)
+      assert.strictEqual(reqFails.length, 0)
+      assert.strictEqual(navEnds.length, 1)
+      assert.strictEqual(navEnds[0]!.navigation, navId)
+      assert(navEnds[0]!.outcome._tag === "Committed")
+      assert.deepStrictEqual(navEnds[0]!.outcome.response, Option.some(sent.request.hop))
+
+      const body = yield* f.adapter.responseBody(sent.request.hop)
+      assert.strictEqual(new TextDecoder().decode(body), "<title>coop-body</title>")
+      assert.deepStrictEqual(f.bodyReads, [{ targetId: "t2", requestId: "0.9" }])
+
+      const sentBody = yield* f.adapter.requestBody(sent.request.hop)
+      assert(Option.isSome(sentBody))
+      assert.strictEqual(new TextDecoder().decode(sentBody.value), "posted=1")
+    }))
+
+  it.effect("preserves the redirect chain when a 302 redirects into a COOP process swap", () =>
+    Effect.gen(function*() {
+      const redirectUrl = "http://localhost/redirect"
+      const coopUrl = "http://localhost/coop"
+      const f = yield* makeCoopFixture({ bodies: { "t2:0.9": "<title>after-redirect</title>" } })
+      const navId = yield* f.adapter.navigate(f.pageId, redirectUrl, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      yield* f.requestWillBeSent("t1", { requestId: "0.12", loaderId: "0.3", url: redirectUrl })
+      yield* f.requestWillBeSent("t1", {
+        requestId: "0.12",
+        loaderId: "0.3",
+        url: coopUrl,
+        redirectResponse: {
+          url: redirectUrl,
+          status: 302,
+          statusText: "Found",
+          headers: { Location: "/coop" },
+          mimeType: "text/html",
+          source: "network"
+        }
+      })
+      yield* f.createProvisional("t2")
+      yield* f.loadingFailed("t1", { requestId: "0.12", canceled: true })
+      yield* f.requestWillBeSent("t2", { requestId: "0.9", loaderId: "0.3", url: coopUrl })
+      yield* f.responseReceived("t2", {
+        requestId: "0.9",
+        loaderId: "0.3",
+        url: coopUrl,
+        headers: { "Content-Type": "text/html", "Cross-Origin-Opener-Policy": "same-origin" }
+      })
+      yield* f.commitProvisional("t1", "t2")
+      yield* f.destroyTarget("t1")
+      yield* f.frameNavigated("t2", "0.3", coopUrl)
+      yield* f.loadingFinished("t2", "0.9")
+      yield* f.until("NavigationEnded")
+      yield* f.until("RequestFinished")
+      yield* f.drain
+
+      const sentHops = f.seen
+        .filter((fact): fact is Extract<Adapter.Fact, { _tag: "RequestSent" }> => fact._tag === "RequestSent")
+        .map((fact) => ({ hop: fact.request.hop, url: fact.request.url }))
+      const responses = f.seen
+        .filter((fact): fact is Extract<Adapter.Fact, { _tag: "ResponseReceived" }> => fact._tag === "ResponseReceived")
+        .map((fact) => ({ hop: fact.response.hop, status: fact.response.status, url: fact.response.url }))
+      assert.strictEqual(sentHops.length, 2)
+      assert.strictEqual(sentHops[0]!.url, redirectUrl)
+      assert.strictEqual(sentHops[1]!.url, coopUrl)
+      assert.strictEqual(sentHops[0]!.hop.replace(/\.0$/, ""), sentHops[1]!.hop.replace(/\.1$/, ""))
+      assert.deepStrictEqual(responses, [
+        { hop: sentHops[0]!.hop, status: 302, url: redirectUrl },
+        { hop: sentHops[1]!.hop, status: 200, url: coopUrl }
+      ])
+      assert.isFalse(f.seen.some((fact) => fact._tag === "RequestFailed"))
+      const navEnd = f.seen.find((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+        fact._tag === "NavigationEnded"
+      )!
+      assert.strictEqual(navEnd.navigation, navId)
+      assert(navEnd.outcome._tag === "Committed")
+      assert.deepStrictEqual(navEnd.outcome.response, Option.some(sentHops[1]!.hop))
+
+      const redirectBodyError = yield* f.adapter.responseBody(sentHops[0]!.hop).pipe(Effect.flip)
+      assert.strictEqual(redirectBodyError._tag, "AdapterError")
+      assert(redirectBodyError.reason._tag === "Unsupported")
+      assert.strictEqual(redirectBodyError.reason.capability, "body.redirect")
+
+      const body = yield* f.adapter.responseBody(sentHops[1]!.hop)
+      assert.strictEqual(new TextDecoder().decode(body), "<title>after-redirect</title>")
+    }))
+
+  it.effect("fails a parked load when the provisional target is destroyed before adopting it", () =>
+    Effect.gen(function*() {
+      const coopUrl = "http://localhost/coop"
+      const f = yield* makeCoopFixture()
+      const navId = yield* f.adapter.navigate(f.pageId, coopUrl, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      yield* f.requestWillBeSent("t1", { requestId: "0.12", loaderId: "0.3", url: coopUrl })
+      const sent = yield* f.until("RequestSent")
+      yield* f.createProvisional("t2")
+      yield* f.loadingFailed("t1", { requestId: "0.12", canceled: true })
+      yield* f.destroyTarget("t2")
+      yield* f.until("NavigationEnded")
+      yield* f.drain
+
+      const failed = f.seen.find((fact): fact is Extract<Adapter.Fact, { _tag: "RequestFailed" }> =>
+        fact._tag === "RequestFailed"
+      )
+      assert.isDefined(failed)
+      assert.strictEqual(failed.hop, sent.request.hop)
+      assert.strictEqual(failed.canceled, true)
+
+      const navEnd = f.seen.find((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+        fact._tag === "NavigationEnded"
+      )
+      assert.isDefined(navEnd)
+      assert.strictEqual(navEnd.navigation, navId)
+      assert.strictEqual(navEnd.outcome._tag, "Failed")
+
+      const bodyError = yield* f.adapter.responseBody(sent.request.hop).pipe(Effect.flip)
+      assert(bodyError.reason._tag === "Unsupported")
+      assert.strictEqual(bodyError.reason.capability, "body.failed")
+    }))
+
+  it.effect("fails the parked request and supersedes its navigation when the provisional target starts another URL", () =>
+    Effect.gen(function*() {
+      const coopUrl = "http://localhost/coop"
+      const otherUrl = "http://localhost/other"
+      const f = yield* makeCoopFixture()
+      const navId = yield* f.adapter.navigate(f.pageId, coopUrl, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      yield* f.requestWillBeSent("t1", { requestId: "0.12", loaderId: "0.3", url: coopUrl })
+      const firstSent = yield* f.until("RequestSent")
+      yield* f.createProvisional("t2")
+      yield* f.loadingFailed("t1", { requestId: "0.12", canceled: true })
+      yield* f.requestWillBeSent("t2", { requestId: "0.9", loaderId: "0.3", url: otherUrl })
+      yield* f.until("RequestSent")
+      yield* f.drain
+
+      const failed = f.seen.find((fact): fact is Extract<Adapter.Fact, { _tag: "RequestFailed" }> =>
+        fact._tag === "RequestFailed"
+      )
+      assert.isDefined(failed)
+      assert.strictEqual(failed.hop, firstSent.request.hop)
+
+      const navStarts = f.seen.filter((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationStarted" }> =>
+        fact._tag === "NavigationStarted"
+      )
+      assert.strictEqual(navStarts.length, 2)
+      assert.strictEqual(navStarts[1]!.url, otherUrl)
+
+      const navEnd = f.seen.find((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+        fact._tag === "NavigationEnded" && fact.navigation === navId
+      )
+      assert.isDefined(navEnd)
+      assert(navEnd.outcome._tag === "Superseded")
+      assert.strictEqual(navEnd.outcome.by, navStarts[1]!.navigation)
+
+      const sent = f.seen.filter((fact): fact is Extract<Adapter.Fact, { _tag: "RequestSent" }> =>
+        fact._tag === "RequestSent"
+      )
+      assert.strictEqual(sent.length, 2)
+      assert.strictEqual(sent[1]!.request.url, otherUrl)
+    }))
+
+  it.effect(
+    "settles requests, navigations, and paused-request obligations when an uncommitted provisional target ends without loadingFailed",
+    () =>
+      Effect.gen(function*() {
+        const coopUrl = "http://localhost/coop"
+        const f = yield* makeCoopFixture()
+        const navId = yield* f.adapter.navigate(f.pageId, coopUrl, {
+          referrer: Option.none(),
+          referrerPolicy: Option.none()
+        })
+        yield* f.requestWillBeSent("t1", { requestId: "0.12", loaderId: "0.3", url: coopUrl })
+        const sent = yield* f.until("RequestSent")
+        yield* f.createProvisional("t2")
+        yield* f.loadingFailed("t1", { requestId: "0.12", canceled: true })
+        // Provisional adopts the load, pauses a request, then is destroyed without Network.loadingFailed
+        yield* f.requestWillBeSent("t2", { requestId: "0.9", loaderId: "0.3", url: coopUrl })
+        yield* f.fromTarget("t2", {
+          method: "Network.requestIntercepted",
+          params: {
+            requestId: "0.9",
+            request: { url: coopUrl, method: "GET", headers: { Accept: "text/html" } }
+          }
+        })
+        const opened = yield* f.until("ObligationOpened")
+        yield* f.destroyTarget("t2")
+        yield* f.until("ObligationEnded")
+        yield* f.drain
+
+        const failed = f.seen.find((fact): fact is Extract<Adapter.Fact, { _tag: "RequestFailed" }> =>
+          fact._tag === "RequestFailed" && fact.hop === sent.request.hop
+        )
+        assert.isDefined(failed)
+        const navEnd = f.seen.find((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+          fact._tag === "NavigationEnded" && fact.navigation === navId
+        )
+        assert.isDefined(navEnd)
+        assert.strictEqual(navEnd.outcome._tag, "Failed")
+        const obligationEnded = f.seen.find((fact): fact is Extract<Adapter.Fact, { _tag: "ObligationEnded" }> =>
+          fact._tag === "ObligationEnded" && fact.obligation === opened.obligation
+        )
+        assert.isDefined(obligationEnded)
+        assert.strictEqual(obligationEnded.reason, "targetGone")
+      })
+  )
+
+  it.effect(
+    "supersedes an adopted provisional navigation when the provisional target ends with a replacement waiting",
+    () =>
+      Effect.gen(function*() {
+        const coopUrl = "http://localhost/coop"
+        const nextUrl = "http://localhost/next"
+        const f = yield* makeCoopFixture()
+        const navId = yield* f.adapter.navigate(f.pageId, coopUrl, {
+          referrer: Option.none(),
+          referrerPolicy: Option.none()
+        })
+        yield* f.requestWillBeSent("t1", { requestId: "0.12", loaderId: "0.3", url: coopUrl })
+        yield* f.until("RequestSent")
+        yield* f.createProvisional("t2")
+        yield* f.loadingFailed("t1", { requestId: "0.12", canceled: true })
+        yield* f.requestWillBeSent("t2", { requestId: "0.9", loaderId: "0.3", url: coopUrl })
+        yield* f.drain
+        const nextNav = yield* f.adapter.navigate(f.pageId, nextUrl, {
+          referrer: Option.none(),
+          referrerPolicy: Option.none()
+        })
+        yield* f.destroyTarget("t2")
+        const ended = yield* f.until("NavigationEnded")
+        assert.strictEqual(ended.navigation, navId)
+        assert(ended.outcome._tag === "Superseded")
+        assert.strictEqual(ended.outcome.by, nextNav)
+      })
+  )
+
+  it.effect("fails a parked navigation when the provisional target loads an error page without starting a new navigation", () =>
+    Effect.gen(function*() {
+      const coopUrl = "http://localhost/coop"
+      const f = yield* makeCoopFixture()
+      // An earlier non-canceled failure records `errorPageFor` for the main frame
+      yield* f.requestWillBeSent("t1", { requestId: "0.10", loaderId: "0.2", url: "http://localhost/earlier-err" })
+      yield* f.until("NavigationStarted")
+      yield* f.loadingFailed("t1", { requestId: "0.10", errorText: "Connection refused", canceled: false })
+      yield* f.until("NavigationEnded")
+      yield* f.drain
+      f.seen.length = 0
+
+      const navId = yield* f.adapter.navigate(f.pageId, coopUrl, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      yield* f.requestWillBeSent("t1", { requestId: "0.12", loaderId: "0.3", url: coopUrl })
+      const firstSent = yield* f.until("RequestSent")
+      yield* f.createProvisional("t2")
+      yield* f.loadingFailed("t1", { requestId: "0.12", canceled: true })
+      yield* f.drain
+
+      // about:blank consumes `errorPageFor`, so `startNavigation` does not run; the parked navigation must still fail
+      yield* f.requestWillBeSent("t2", { requestId: "0.9", loaderId: "0.4", url: "about:blank" })
+      const ended = yield* f.until("NavigationEnded")
+      yield* f.drain
+
+      const failedReq = f.seen.find((fact): fact is Extract<Adapter.Fact, { _tag: "RequestFailed" }> =>
+        fact._tag === "RequestFailed" && fact.hop === firstSent.request.hop
+      )
+      assert.isDefined(failedReq)
+      assert.strictEqual(ended.navigation, navId)
+      assert.strictEqual(ended.outcome._tag, "Failed")
+    }))
+
+  it.effect("lets a waiting replacement goto take precedence over parking on a provisional target", () =>
+    Effect.gen(function*() {
+      const firstUrl = "http://localhost/first"
+      const secondUrl = "http://localhost/second"
+      const f = yield* makeCoopFixture()
+      const firstNav = yield* f.adapter.navigate(f.pageId, firstUrl, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      yield* f.requestWillBeSent("t1", { requestId: "0.12", loaderId: "0.3", url: firstUrl })
+      const firstSent = yield* f.until("RequestSent")
+      yield* f.createProvisional("t2")
+      const secondNav = yield* f.adapter.navigate(f.pageId, secondUrl, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      yield* f.loadingFailed("t1", { requestId: "0.12", canceled: true })
+      yield* f.drain
+
+      const failed = f.seen.find((fact): fact is Extract<Adapter.Fact, { _tag: "RequestFailed" }> =>
+        fact._tag === "RequestFailed" && fact.hop === firstSent.request.hop
+      )
+      assert.isDefined(failed)
+      const navEnd = f.seen.find((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+        fact._tag === "NavigationEnded" && fact.navigation === firstNav
+      )
+      assert.isDefined(navEnd)
+      assert(navEnd.outcome._tag === "Superseded")
+      assert.strictEqual(navEnd.outcome.by, secondNav)
+
+      // The replacement navigation still starts normally on the provisional target
+      yield* f.requestWillBeSent("t2", { requestId: "0.9", loaderId: "0.4", url: secondUrl })
+      yield* f.drain
+      assert.isTrue(
+        f.seen.some((fact) => fact._tag === "NavigationStarted" && fact.navigation === secondNav)
+      )
+    }))
+
+  it.effect("does not park subresource, non-canceled, 204, or attachment failures while a provisional target exists", () =>
+    Effect.gen(function*() {
+      const f = yield* makeCoopFixture()
+      yield* f.createProvisional("t2")
+
+      // Subresource canceled failure
+      yield* f.requestWillBeSent("t1", {
+        requestId: "0.10",
+        loaderId: "0.1",
+        url: "http://localhost/app.js",
+        type: "Script"
+      })
+      const scriptSent = yield* f.until("RequestSent")
+      yield* f.loadingFailed("t1", { requestId: "0.10", canceled: true })
+      const scriptFailed = yield* f.until("RequestFailed")
+      assert.strictEqual(scriptFailed.hop, scriptSent.request.hop)
+
+      // Non-canceled main-frame document failure
+      yield* f.requestWillBeSent("t1", { requestId: "0.11", loaderId: "0.2", url: "http://localhost/neterr" })
+      const errNav = yield* f.until("NavigationStarted")
+      yield* f.loadingFailed("t1", { requestId: "0.11", errorText: "Connection refused", canceled: false })
+      const errEnd = yield* f.until("NavigationEnded")
+      assert.strictEqual(errEnd.navigation, errNav.navigation)
+      assert.strictEqual(errEnd.outcome._tag, "Failed")
+
+      // 204 No Content response followed by canceled loadingFailed
+      yield* f.requestWillBeSent("t1", { requestId: "0.12", loaderId: "0.3", url: "http://localhost/204" })
+      const noContentNav = yield* f.until("NavigationStarted")
+      yield* f.responseReceived("t1", { requestId: "0.12", loaderId: "0.3", url: "http://localhost/204", status: 204 })
+      yield* f.loadingFailed("t1", { requestId: "0.12", canceled: true })
+      const noContentEnd = yield* f.until("NavigationEnded")
+      assert.strictEqual(noContentEnd.navigation, noContentNav.navigation)
+      assert.strictEqual(noContentEnd.outcome._tag, "NoContent")
+
+      // Attachment response followed by canceled loadingFailed
+      yield* f.requestWillBeSent("t1", { requestId: "0.13", loaderId: "0.4", url: "http://localhost/dl" })
+      const dlNav = yield* f.until("NavigationStarted")
+      yield* f.responseReceived("t1", {
+        requestId: "0.13",
+        loaderId: "0.4",
+        url: "http://localhost/dl",
+        status: 200,
+        headers: { "Content-Disposition": "attachment; filename=x.bin" }
+      })
+      yield* f.loadingFailed("t1", { requestId: "0.13", canceled: true })
+      const dlEnd = yield* f.until("NavigationEnded")
+      assert.strictEqual(dlEnd.navigation, dlNav.navigation)
+      assert.strictEqual(dlEnd.outcome._tag, "Download")
+    }))
+
+  it.effect("keeps a stale provisional target's installTree from overwriting the main frame or committing about:blank", () =>
+    Effect.gen(function*() {
+      const f = yield* makeCoopFixture({ holdTreeFor: new Set(["p1"]) })
+      yield* f.createProvisional("p1", false)
+      yield* Deferred.await(f.treeStarted.get("p1")!)
+      // A newer provisional target supersedes p1 before p1's getResourceTree completes
+      yield* f.createProvisional("p2", true)
+      yield* Deferred.succeed(f.heldTrees.get("p1")!, undefined)
+      yield* f.drain
+
+      assert.isFalse(
+        f.seen.some((fact) => fact._tag === "DocumentCommitted"),
+        "stale provisional target must not commit its empty about:blank document"
+      )
+      // Destroying p1 must not break t1's main frame mapping
+      yield* f.destroyTarget("p1")
+      yield* f.requestWillBeSent("t1", { requestId: "0.20", loaderId: "0.5", url: "http://localhost/after" })
+      yield* f.frameNavigated("t1", "0.5", "http://localhost/after")
+      const committed = yield* f.until("DocumentCommitted")
+      assert.strictEqual(committed.url, "http://localhost/after")
+    }))
+
+  it.effect("re-anchors requestTiming to the provisional target's monotonic clock on transfer", () =>
+    Effect.gen(function*() {
+      const ids = Kit.makeIds()
+      const facts: Array<Adapter.Fact> = []
+      const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void facts.push(fact)))
+      const context = {
+        id: ids.userContext(),
+        browserContextId: "default",
+        isDefault: true,
+        removing: false,
+        requestTiming: new Map(),
+        requestSizes: new Map()
+      } as State.ContextEntry
+      const oldSession = { key: "[\"5\",\"t1\"]" } as unknown as State.TargetEntry["session"]
+      const newSession = { key: "[\"5\",\"t2\"]" } as unknown as State.TargetEntry["session"]
+      const page = {
+        id: ids.navigable(),
+        context,
+        retaining: new Set(),
+        ready: Deferred.makeUnsafe(),
+        ended: false
+      } as unknown as State.PageEntry
+      const frame = {
+        frameId: "",
+        id: page.id,
+        page,
+        parent: undefined,
+        children: new Set(),
+        document: undefined,
+        expected: Kit.makeExpectations(),
+        navigations: new Map(),
+        removed: false
+      } as unknown as State.FrameEntry
+      const oldTarget = {
+        targetId: "t1",
+        session: oldSession,
+        page,
+        provisional: false,
+        mainFrameId: undefined,
+        intercepts: [],
+        lastConsole: undefined,
+        ended: false
+      } as unknown as State.TargetEntry
+      const provisional = {
+        targetId: "t2",
+        session: newSession,
+        page,
+        provisional: true,
+        mainFrameId: undefined,
+        intercepts: [],
+        lastConsole: undefined,
+        ended: false
+      } as unknown as State.TargetEntry
+      oldTarget.mainFrameId = State.frameKey(oldTarget, "0.1")
+      provisional.mainFrameId = State.frameKey(provisional, "0.1")
+      frame.frameId = oldTarget.mainFrameId
+      Object.assign(page, { main: frame, target: oldTarget, provisional })
+      const requests = new Map<string, State.RequestEntry>()
+      const hops = new Map<string, State.RequestEntry>()
+      const state = {
+        ids,
+        buffer,
+        registry: { bodyLimit: () => Option.none() },
+        frames: new Map([
+          [oldTarget.mainFrameId, frame],
+          [provisional.mainFrameId, frame]
+        ]),
+        navigables: new Map([[frame.id, frame]]),
+        documents: new Map(),
+        navigations: new Map(),
+        requests,
+        hops,
+        retire: () => {},
+        workers: new Map(),
+        targets: new Map([
+          [oldSession, oldTarget],
+          [newSession, provisional]
+        ]),
+        pausedRequests: new Map(),
+        obligations: new Map(),
+        realms: new Map(),
+        webSocketUrls: new Map(),
+        errorLoaders: new Map(),
+        errorPageFor: new Map()
+      } as unknown as State.State
+
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const url = "http://localhost/coop"
+      // Old web process clock is at timestamp 100.0
+      handlers.apply("Network.requestWillBeSent", {
+        requestId: "0.12",
+        frameId: "0.1",
+        loaderId: "0.3",
+        documentURL: url,
+        request: { url, method: "GET", headers: {} },
+        timestamp: 100.0,
+        walltime: 1_700_000_000.0,
+        initiator: { type: "other" },
+        type: "Document"
+      }, { state, session: oldSession, target: oldTarget } as unknown as State.Event)
+      assert.strictEqual(context.requestTiming!.size, 1)
+      assert.strictEqual(context.requestSizes!.size, 1)
+
+      handlers.apply("Network.loadingFailed", {
+        requestId: "0.12",
+        timestamp: 100.05,
+        errorText: "Load request cancelled",
+        canceled: true
+      }, { state, session: oldSession, target: oldTarget } as unknown as State.Event)
+      assert.strictEqual(context.requestTiming!.size, 0)
+      assert.strictEqual(context.requestSizes!.size, 0)
+
+      // New web process clock starts near 0 (timestamp 0.5, walltime 1_700_000_000.2)
+      handlers.apply("Network.requestWillBeSent", {
+        requestId: "0.9",
+        frameId: "0.1",
+        loaderId: "0.3",
+        documentURL: url,
+        request: { url, method: "GET", headers: {} },
+        timestamp: 0.5,
+        walltime: 1_700_000_000.2,
+        initiator: { type: "other" },
+        type: "Document"
+      }, { state, session: newSession, target: provisional } as unknown as State.Event)
+      assert.strictEqual(context.requestTiming!.size, 1)
+      assert.strictEqual(context.requestSizes!.size, 1)
+
+      handlers.apply("Network.responseReceived", {
+        requestId: "0.9",
+        frameId: "0.1",
+        loaderId: "0.3",
+        timestamp: 0.52,
+        type: "Document",
+        response: {
+          url,
+          status: 200,
+          statusText: "OK",
+          headers: { "Content-Type": "text/html" },
+          mimeType: "text/html",
+          source: "network",
+          timing: { fetchStart: 0.45, requestStart: 10, responseStart: 25 }
+        }
+      }, { state, session: newSession, target: provisional } as unknown as State.Event)
+      handlers.apply("Network.loadingFinished", {
+        requestId: "0.9",
+        timestamp: 0.55
+      }, { state, session: newSession, target: provisional } as unknown as State.Event)
+      yield* buffer.flush
+
+      const timings = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "HopTiming" }> =>
+        fact._tag === "HopTiming"
+      )
+      assert.strictEqual(timings.length, 2)
+      const finished = timings[1]!.timing
+      assert(Option.isSome(finished.startTime))
+      assert.strictEqual(Math.round(finished.startTime.value), Math.round((1_700_000_000.2 + 0.45 - 0.5) * 1000))
+      assert(Option.isSome(finished.responseEnd))
+      assert.strictEqual(Math.round(finished.responseEnd.value), 100)
+    }))
+
+  it.effect("silently cleans up a parked transferred load when the page closes", () =>
+    Effect.gen(function*() {
+      const ids = Kit.makeIds()
+      const facts: Array<Adapter.Fact> = []
+      const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void facts.push(fact)))
+      const context = {
+        id: ids.userContext(),
+        browserContextId: "default",
+        isDefault: true,
+        removing: false
+      } as State.ContextEntry
+      const oldSession = { key: "[\"5\",\"t1\"]" } as unknown as State.TargetEntry["session"]
+      const newSession = { key: "[\"5\",\"t2\"]" } as unknown as State.TargetEntry["session"]
+      const page = {
+        id: ids.navigable(),
+        pageProxyId: "5",
+        context,
+        retaining: new Set(),
+        ready: Deferred.makeUnsafe(),
+        ended: false
+      } as unknown as State.PageEntry
+      const frame = {
+        frameId: "",
+        id: page.id,
+        page,
+        parent: undefined,
+        children: new Set(),
+        document: undefined,
+        expected: Kit.makeExpectations(),
+        navigations: new Map(),
+        removed: false
+      } as unknown as State.FrameEntry
+      const oldTarget = {
+        targetId: "t1",
+        session: oldSession,
+        page,
+        provisional: false,
+        mainFrameId: State.frameKey({ session: oldSession } as State.TargetEntry, "0.1"),
+        intercepts: [],
+        lastConsole: undefined,
+        ended: false
+      } as unknown as State.TargetEntry
+      const provisional = {
+        targetId: "t2",
+        session: newSession,
+        page,
+        provisional: true,
+        mainFrameId: State.frameKey({ session: newSession } as State.TargetEntry, "0.1"),
+        intercepts: [],
+        lastConsole: undefined,
+        ended: false
+      } as unknown as State.TargetEntry
+      frame.frameId = oldTarget.mainFrameId!
+      Object.assign(page, { main: frame, target: oldTarget, provisional })
+      const state = {
+        ids,
+        buffer,
+        pages: new Map([[page.id, page]]),
+        endedPages: new Map(),
+        pagesByProxy: new Map([["5", page]]),
+        frames: new Map([
+          [oldTarget.mainFrameId!, frame],
+          [provisional.mainFrameId!, frame]
+        ]),
+        navigables: new Map([[frame.id, frame]]),
+        documents: new Map(),
+        navigations: new Map(),
+        requests: new Map(),
+        hops: new Map(),
+        retire: () => {},
+        workers: new Map(),
+        targets: new Map([
+          [oldSession, oldTarget],
+          [newSession, provisional]
+        ]),
+        pausedRequests: new Map(),
+        obligations: new Map(),
+        realms: new Map(),
+        webSocketUrls: new Map(),
+        errorLoaders: new Map(),
+        errorPageFor: new Map()
+      } as unknown as State.State
+
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const url = "http://localhost/coop"
+      handlers.apply("Network.requestWillBeSent", {
+        requestId: "0.12",
+        frameId: "0.1",
+        loaderId: "0.3",
+        documentURL: url,
+        request: { url, method: "GET", headers: {} },
+        timestamp: 1,
+        walltime: 1_700_000_000,
+        initiator: { type: "other" },
+        type: "Document"
+      }, { state, session: oldSession, target: oldTarget } as unknown as State.Event)
+      handlers.apply("Network.loadingFailed", {
+        requestId: "0.12",
+        timestamp: 1.05,
+        errorText: "Load request cancelled",
+        canceled: true
+      }, { state, session: oldSession, target: oldTarget } as unknown as State.Event)
+      const parked = provisional.transferred!
+      assert.isDefined(parked)
+      yield* buffer.flush
+      facts.length = 0
+
+      Tree.endPage(state, page, new L1Target.PageClosed({ by: "script" }), "test")
+      Targets.endedEvent(
+        { state, handlers: Kit.handlers(), session: newSession, page, target: provisional, worker: undefined },
+        new Protocol.SessionEnded({ why: "targetDestroyed" })
+      )
+      yield* buffer.flush
+
+      assert.isUndefined(provisional.transferred)
+      assert.isTrue(Deferred.isDoneUnsafe(parked.request.finished))
+      assert.isTrue(parked.navigation.ended)
+      assert.strictEqual(state.navigations.size, 0)
+      assert.isFalse(facts.some((fact) => fact._tag === "RequestFailed" || fact._tag === "NavigationEnded"))
     }))
 })

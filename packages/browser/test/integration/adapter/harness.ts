@@ -605,9 +605,22 @@ export const tlsSite: Effect.Effect<{ readonly origin: string }, never, Scope.Sc
       "-addext",
       "subjectAltName=IP:127.0.0.1"
     ], { stdio: "ignore" })
-    const server = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (_, response) => {
-      html(response, "<title>secure</title><p>secure</p>")
-    })
+    const server = https.createServer(
+      { key: fs.readFileSync(key), cert: fs.readFileSync(cert) },
+      (request, response) => {
+        const url = new URL(request.url ?? "/", "https://site")
+        if (url.pathname === "/coop-coep") {
+          response.writeHead(200, {
+            "content-type": "text/html; charset=utf-8",
+            "cross-origin-opener-policy": "same-origin",
+            "cross-origin-embedder-policy": "require-corp"
+          })
+          response.end(url.searchParams.get("html") ?? "<title>coop-coep</title><p>isolated</p>")
+          return
+        }
+        html(response, "<title>secure</title><p>secure</p>")
+      }
+    )
     server.listen(0, "127.0.0.1", () => {
       const { port } = server.address() as net.AddressInfo
       resume(Effect.succeed({ server, directory, origin: `https://127.0.0.1:${port}` }))
