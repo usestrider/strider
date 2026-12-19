@@ -163,8 +163,12 @@ const deleteAccount = Effect.fn("deleteAccount")(function*(page: Page.Page) {
 - Every kind has a `message`. A `BeforeUnload`'s is the browser's own text, not the page's: empty on Chromium,
   and a fixed sentence on Firefox.
 - `Dialog.acceptAll` and [`Dialog.dismissAll`](/docs/api/browser/Dialog#dismissAll) are ready-made handlers.
-- On WebKit every dialog is `Unknown`, since WebKit doesn't say which kind is open: a handler meant for WebKit
-  [decides from the message](/docs/browsers/webkit#differences) in its `Unknown` branch.
+- On stock WebKit `alert`, `confirm`, and `prompt` dialogs arrive as `Unknown`, since WebKit doesn't say which
+  kind is open: a handler meant for WebKit [decides from the message](/docs/browsers/webkit#differences) in its
+  `Unknown` branch. `beforeunload` prompts never open on stock WebKit on navigation, reload, or close (WebKit
+  answers leave for every automated page per WebDriver), so no dialog is reported, neither `Dialog.next` nor a
+  handler's `BeforeUnload` or `Unknown` branch sees one, and `page.close({ runBeforeUnload: true })` fails with
+  `Unsupported` (`close.runBeforeUnload`).
 
 A dialog no handler decides goes to the context's
 [`dialogs` policy](/docs/pages/contexts#settings-for-a-contexts-life), `"dismiss"` by default, at once. Under

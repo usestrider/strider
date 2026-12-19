@@ -169,10 +169,14 @@ What changes when attached:
 fraction, so a click at a fractional point, such as an explicit `position` in a box at a half-pixel offset, lands
 less than a pixel above and to the left. The capability `input.fractionalPointer` is `partial` here.
 
-**Dialogs are `Dialog.Unknown`,** with their message: WebKit doesn't say which kind is open. `accept` answers as OK,
-a prompt with its default; `dismiss` as Cancel; `respond(text)` answers a prompt. So a
-[handler](/docs/events/kinds#dialogs-and-file-choosers)'s `Confirm` and `Prompt` branches never run here, but keep them, so the same handler
-serves Chromium and Firefox; its `Unknown` branch decides from the message:
+**Dialogs are `Dialog.Unknown`,** with their message: WebKit doesn't say whether an open dialog is an `alert`,
+`confirm`, or `prompt`. `accept` answers as OK, a prompt with its default; `dismiss` as Cancel; `respond(text)`
+answers a prompt. `beforeunload` prompts never open on stock WebKit on navigation, reload, or close, because WebKit
+answers leave for every automated page per WebDriver: no dialog is reported, neither `Dialog.next` nor a handler's
+`BeforeUnload` or `Unknown` branch sees one, and `page.close({ runBeforeUnload: true })` fails with `Unsupported`
+(`close.runBeforeUnload`). So a [handler](/docs/events/kinds#dialogs-and-file-choosers)'s `Confirm`, `Prompt`,
+`Alert`, and `BeforeUnload` branches never run here, but keep them so the same handler serves Chromium and Firefox;
+its `Unknown` branch decides alerts, confirms, and prompts from the message:
 
 ```ts
 import { Dialog, Page } from "@usestrider/browser"

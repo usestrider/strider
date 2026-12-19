@@ -4,8 +4,9 @@
  * A dialog blocks its page until something decides it. `next`, `stream`, and `history` report a `Dialog`, which is
  * data; `handle` registers a scoped handler that decides each one, given as `Pending` with only the decisions valid
  * for its kind. A dialog no handler decides is decided by the context's policy (`UserContext.Options.dialogs`) and
- * reported as an `AutoResolution`. On WebKit every dialog is `Unknown`, because WebKit doesn't say which kind is
- * open (`prompts.kind`).
+ * reported as an `AutoResolution`. On stock WebKit `beforeunload` prompts never open (on navigation, reload, or
+ * close), because WebKit answers leave for every automated page, while `alert`, `confirm`, and `prompt` dialogs
+ * arrive as `Unknown` (`prompts.kind`).
  *
  * @stability unstable
  * @since 0.1.0
@@ -89,9 +90,11 @@ export const Dialog = Schema.Union([
  *
  * It is data, so a history of dialogs can be encoded with `Subscription.History`. `id` is the `PromptId` that
  * `Page.Status` shows while the dialog is open. `Unknown` is a dialog whose kind the browser doesn't report, as
- * WebKit doesn't. A `BeforeUnload`'s `message` is the text the browser shows, which isn't the page's: Chromium
- * reports none, so it is empty, and Firefox reports its own fixed text. Seeing a dialog doesn't decide it; a
- * handler does, and receives it as a `Pending` dialog.
+ * stock WebKit doesn't for `alert`, `confirm`, and `prompt` (`prompts.kind`). A `BeforeUnload`'s `message` is the
+ * text the browser shows, which isn't the page's: Chromium reports none, so it is empty, and Firefox reports its own
+ * fixed text; on stock WebKit `beforeunload` prompts never open (on navigation, reload, or close), because WebKit
+ * answers leave for every automated page. Seeing a dialog doesn't decide it; a handler does, and receives it as a
+ * `Pending` dialog.
  *
  * @stability unstable
  * @category models
@@ -106,11 +109,12 @@ export type Dialog = typeof Dialog.Type
  *
  * - `Prompt`: `accept` answers with `defaultValue`, and `respond(text)` with other text.
  * - `BeforeUnload`: asks whether to `leave` the page or `stay` on it. Its `message` is the browser's text, not
- *   the page's: empty on Chromium.
- * - `Unknown`: a dialog whose kind the browser doesn't report, as WebKit doesn't. `accept` answers as its OK
- *   button would, a prompt with its default value; `dismiss` as its Cancel button. `respond(text)` answers a
- *   prompt with `text`; any other dialog refuses it, and the context's `dialogs` policy decides, as when a handler
- *   fails.
+ *   the page's: empty on Chromium. On stock WebKit `beforeunload` prompts never open (on navigation, reload, or
+ *   close), because WebKit answers leave for every automated page, so no handler sees one.
+ * - `Unknown`: a dialog whose kind the browser doesn't report, as stock WebKit doesn't for `alert`, `confirm`, and
+ *   `prompt` (`prompts.kind`). `accept` answers as its OK button would, a prompt with its default value; `dismiss`
+ *   as its Cancel button. `respond(text)` answers a prompt with `text`; any other dialog refuses it, and the
+ *   context's `dialogs` policy decides, as when a handler fails.
  *
  * Each decision is an Effect: return it directly from a handler, or use `return yield*` after other work in a
  * generator. Its result is the decision the handler machinery sends to the browser.
@@ -158,7 +162,8 @@ export type Kind = Dialog["_tag"]
  */
 export interface Filter {
   /**
-   * Match dialogs of these kinds. On WebKit every dialog is `Unknown`.
+   * Match dialogs of these kinds. On stock WebKit `alert`, `confirm`, and `prompt` dialogs arrive as `Unknown`
+   * (`prompts.kind`), and `beforeunload` prompts never open (on navigation, reload, or close).
    *
    * @default any kind
    */
