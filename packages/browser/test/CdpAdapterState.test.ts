@@ -6045,7 +6045,12 @@ describe("CDP events after a locally answered request", () => {
           phases: ["request"]
         }, state.ids.registration())
         const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-        const request = { ...sent(`${origin}/favicon.ico`), requestId: "R1", type: "Image", initiator: { type: "parser" } }
+        const request = {
+          ...sent(`${origin}/favicon.ico`),
+          requestId: "R1",
+          type: "Image",
+          initiator: { type: "parser" }
+        }
         const pause = (on: State.TargetEntry) =>
           handlers.apply("Fetch.requestPaused", {
             requestId: "F1",
