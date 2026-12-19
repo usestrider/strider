@@ -276,10 +276,10 @@ The capability `console.frame` is `unsupported` here.
 a closed shadow root, other than by a script's `click` or `showPicker`, is reported without its input, and files for it
 are refused. Attached, no chooser is reported.
 
-**Multipart forms with files set by path can crash the web process.** On launched WebKitGTK 2.54.x, submitting a
-native `multipart/form-data` form after selecting a file with `FileInput.local` or `FileInput.remote` can terminate the
-web process before the request reaches the server. WebKitGTK 2.55.1 fixes
-[WebKit bug 330664](https://bugs.webkit.org/show_bug.cgi?id=330664).
+**Multipart forms with files set by path can crash the web process.** When Strider launches a WebKitGTK or WPE
+2.54.x MiniBrowser, submitting a native `multipart/form-data` form after selecting a file with `FileInput.local`
+or `FileInput.remote` can terminate the web process before the request reaches the server. Both ports include the
+fix in 2.55.1 ([WebKit bug 330664](https://bugs.webkit.org/show_bug.cgi?id=330664)).
 
 Use [`FileInput.bytes`](/docs/api/browser/FileInput#bytes) when you need to exercise native form submission and
 can supply the file contents as bytes. If you can send the upload from page code, keep the path-based file and use
