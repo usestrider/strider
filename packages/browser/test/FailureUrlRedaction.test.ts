@@ -25,6 +25,7 @@ import * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as Engine from "../src/internal/engine.ts"
 import * as Fake from "../src/internal/fake.ts"
+import * as Redaction from "../src/internal/redaction.ts"
 
 const fullUrl = "https://reader:example-password@example.test/resource?token=example-token#example-fragment"
 const strictUrl = "https://example.test/resource?token=REDACTED"
@@ -344,5 +345,22 @@ describe("diagnostics for navigation and tag failures", () => {
         }
       }
     }).pipe(Effect.scoped, Effect.provide(invalidSelectorLayer(selector).pipe(Layer.provideMerge(NodeServices.layer))))
+  })
+
+  it("locator descriptions withhold non-authority URLs under strict, as other URL fields do", () => {
+    for (
+      const href of [
+        "mailto:alice@example.test?body=private-mail-payload",
+        "tel:+15550100;ext=private-tel-payload",
+        "sms:+15550100?body=private-sms-payload"
+      ]
+    ) {
+      const description = `page.locator(${JSON.stringify(`a[href="${href}"]`)})`
+      expect.soft(Redaction.urlValue(href, "strict"), href).toBeUndefined()
+      expect.soft(Redaction.attribute("browser.locator", description, "strict"), href).toBe(
+        `page.locator(${JSON.stringify(`a[href="REDACTED"]`)})`
+      )
+      expect.soft(Redaction.attribute("browser.locator", description, "local"), href).toBe(description)
+    }
   })
 })
