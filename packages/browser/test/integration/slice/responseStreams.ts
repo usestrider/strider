@@ -91,10 +91,12 @@ const site = Effect.gen(function*() {
       assert(write !== undefined)
       write(text)
     },
-    release: (path: string) => {
+    release: (path: string, required = true) => {
       const release = releases.get(path)
-      assert(release !== undefined, `${path} was requested`)
-      release()
+      if (required) assert(release !== undefined, `${path} was requested`)
+      releases.delete(path)
+      writes.delete(path)
+      release?.()
     }
   }
 })
@@ -120,6 +122,25 @@ const decode = (chunks: Iterable<Uint8Array>) => {
   for (const chunk of chunks) text += decoder.decode(chunk, { stream: true })
   return text + decoder.decode()
 }
+
+/** Keeps the server's last bytes held until a streaming backend has delivered the first bytes. */
+const streamHeld = Effect.fnUntraced(function*(page: Page.Page, served: Effect.Success<typeof site>) {
+  const next = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" })
+  yield* request(page, "/held")
+  const response = yield* next.pipe(Effect.timeout("5 seconds"))
+  if (yield* supports("network.bodyChunks")) {
+    const first = yield* Stream.runHead(response.body).pipe(Effect.timeout("5 seconds"))
+    assert.strictEqual(decode(Option.toArray(first)), "first")
+    served.release("/held")
+  } else {
+    const all = yield* Stream.runCollect(response.body).pipe(Effect.forkScoped)
+    served.release("/held")
+    const chunks = yield* Fiber.join(all)
+    assert.strictEqual(chunks.length, 1)
+    assert.strictEqual(decode(chunks), "firstlast")
+  }
+  assert.strictEqual(yield* read(page), "firstlast")
+})
 
 export const responseStreams = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} response streams`, () => {
@@ -196,22 +217,28 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
         () =>
           Effect.gen(function*() {
             const { page, served } = yield* open()
-            const next = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" })
-            yield* request(page, "/held")
-            // Delivered while the server still holds the rest of the body back
-            const response = yield* next.pipe(Effect.timeout("5 seconds"))
-            if (yield* supports("network.bodyChunks")) {
-              const first = yield* Stream.runHead(response.body).pipe(Effect.timeout("5 seconds"))
-              assert.strictEqual(decode(Option.toArray(first)), "first")
-              served.release("/held")
-            } else {
-              const all = yield* Stream.runCollect(response.body).pipe(Effect.forkScoped)
-              served.release("/held")
-              const chunks = yield* Fiber.join(all)
-              assert.strictEqual(chunks.length, 1)
-              assert.strictEqual(decode(chunks), "firstlast")
-            }
+            yield* streamHeld(page, served)
+          }),
+        timeout
+      )
+
+      it.effect(
+        "resumes incremental streaming after cancelling a decoded subscription mid-transfer",
+        () =>
+          Effect.gen(function*() {
+            const { page, served } = yield* open()
+            yield* Effect.scoped(Effect.gen(function*() {
+              const headers = yield* NetworkResponse.next(page, { url: "**/held" })
+              const decoded = yield* NetworkResponse.next(page, { url: "**/held", body: (message) => message.text })
+              const waiting = yield* decoded.pipe(Effect.forkChild({ startImmediately: true }))
+              yield* request(page, "/held")
+              assert.strictEqual((yield* headers).status, 200)
+              assert.isUndefined(waiting.pollUnsafe())
+              yield* Fiber.interrupt(waiting)
+            }))
+            served.release("/held")
             assert.strictEqual(yield* read(page), "firstlast")
+            yield* streamHeld(page, served)
           }),
         timeout
       )
@@ -435,7 +462,7 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
               document.body.append(frame)
             }, url)
             const response = yield* next
-            yield* Effect.addFinalizer(() => Effect.sync(() => served.release("/document-held")))
+            yield* Effect.addFinalizer(() => Effect.sync(() => served.release("/document-held", false)))
             const reading = yield* response.body.pipe(Stream.runCollect, Effect.exit, Effect.forkScoped)
             yield* page.evaluateInMainWorld(() => document.querySelector("iframe")!.remove())
             const exit = yield* Fiber.join(reading).pipe(Effect.timeout("5 seconds"))
@@ -453,7 +480,7 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
               document.body.append(frame)
             }, url)
             const response = yield* next
-            yield* Effect.addFinalizer(() => Effect.sync(() => served.release("/document-held")))
+            yield* Effect.addFinalizer(() => Effect.sync(() => served.release("/document-held", false)))
             const first = yield* Deferred.make<void>()
             const reading = yield* response.body.pipe(
               Stream.tap(() => Deferred.succeed(first, undefined)),
@@ -478,7 +505,7 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
               frame.src = url
               document.body.append(frame)
             }, url)
-            yield* Effect.addFinalizer(() => Effect.sync(() => served.release("/document-broken")))
+            yield* Effect.addFinalizer(() => Effect.sync(() => served.release("/document-broken", false)))
             // Reading the child document proves that it committed in its own process before the connection fails.
             yield* page.frame(page.locator("iframe")).locator("p").pipe(Expect.toHaveText("first"))
             served.release("/document-broken")

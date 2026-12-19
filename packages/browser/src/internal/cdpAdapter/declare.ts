@@ -848,27 +848,47 @@ export const carryIntercepts = (state: State, target: TargetEntry) =>
     ? Effect.void
     : withOverrides(target, applyIntercepts(state, target, target.page))
 
-// Chromium keeps a response's body on its own, until the page moves on: where bodies are collected, it keeps them in
-// the browser, past the next navigation (QUIRKS.md, Q160)
-const keepBodies = (
+const bodyCollectionLock = (target: TargetEntry) => target.bodyCollectionLock ??= Semaphore.makeUnsafe(1)
+
+type SendBodyCollection = (
+  command: ReturnType<typeof Network.configureDurableMessages>,
+  applied: () => void
+) => Effect.Effect<void, Protocol.ProtocolError>
+
+const sendBodyCollection = (on: Send): SendBodyCollection => (command, applied) =>
+  on(command).pipe(Effect.tap(() => Effect.sync(applied)))
+
+// Durable messages keep held bodies in the browser past the next navigation (QUIRKS.md, Q160). Disabling
+// them restores incremental streaming for subsequent responses in Chromium. Already buffered bodies can remain.
+const writeBodyCollection = Effect.fnUntraced(function*(
   state: State,
   target: TargetEntry,
   where: Declarations.Placement,
-  on: Send = liveRenderer(target)
-) => {
+  send: SendBodyCollection
+) {
   const owner = streamOwner(state, target)
   if (owner !== undefined) {
     if (state.registry.bodyStreams(where)) state.bodyStreams.add(owner)
     else state.bodyStreams.delete(owner)
   }
   const limit = state.registry.heldBodyLimit(where)
-  return Option.isNone(limit)
-    ? Effect.void
-    : Network.configureDurableMessages({
-      maxTotalBufferSize: 10 * limit.value,
-      maxResourceBufferSize: limit.value
-    }).pipe(on)
-}
+  const desired = Option.isSome(limit) ? limit.value : undefined
+  if (target.durableMessages === desired) return
+  target.durableMessages = "unknown"
+  const command = Network.configureDurableMessages(
+    desired === undefined ? {} : { maxTotalBufferSize: 10 * desired, maxResourceBufferSize: desired }
+  )
+  yield* send(command, () => {
+    target.durableMessages = desired
+  })
+})
+
+const keepBodies = (
+  state: State,
+  target: TargetEntry,
+  where: Declarations.Placement,
+  on: Send = liveRenderer(target)
+) => bodyCollectionLock(target).withPermits(1)(writeBodyCollection(state, target, where, sendBodyCollection(on)))
 
 // Read the registry only after acquiring the target's permit, and retain it across every command.
 // Release can then confirm restoration only after earlier configuration has finished writing.
@@ -1172,7 +1192,11 @@ export const configureTarget = Effect.fnUntraced(
       yield* writeScripts(state, target, page, setup)
     }
     yield* applyIntercepts(state, target, page, setup?.send)
-    yield* keepBodies(state, target, placement(page), setup?.send)
+    if (setup === undefined) yield* keepBodies(state, target, placement(page))
+    else {
+      yield* bodyCollectionLock(target).takeScoped(1)
+      yield* writeBodyCollection(state, target, placement(page), setup.send)
+    }
     // An out-of-process frame's chooser opens in its own target, which intercepts it as a page's does
     if (state.registry.fileChooser(placement(page)) && choosesFiles(target)) {
       const command = Page.setInterceptFileChooserDialog({ enabled: true })
@@ -1308,10 +1332,16 @@ export const reconcileTarget = Effect.fnUntraced(function*(state: State, target:
     }
     target.missedFileChooser = undefined
   }
-  if (target.missedBodyCollection) {
-    yield* keepBodies(state, target, placement(page))
+  const where = placement(page)
+  yield* bodyCollectionLock(target).withPermits(1)(Effect.gen(function*() {
+    if (target.durableMessages !== undefined || target.missedBodyCollection) {
+      target.durableMessages = "unknown"
+    } else if (Option.isNone(state.registry.heldBodyLimit(where)) && !state.registry.bodyStreams(where)) {
+      return
+    }
+    yield* writeBodyCollection(state, target, where, sendBodyCollection(liveRenderer(target)))
     target.missedBodyCollection = undefined
-  }
+  }))
 })
 
 /** A target whose documents open file choosers: a page, or an out-of-process frame. */
