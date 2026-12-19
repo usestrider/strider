@@ -53,6 +53,7 @@ export const verifyCdpReply = (method: string, reply: unknown): void => {
   assert.ok(reply !== null && typeof reply === "object", `Missing CDP reply for ${method}`)
   const error = (reply as { readonly error?: unknown }).error
   assert.equal(error, undefined, `CDP command ${method} failed: ${JSON.stringify(error)}`)
+  assert.ok(Object.hasOwn(reply, "result"), `CDP reply for ${method} is missing result`)
 }
 
 export const verifyTrace = (capture: TraceCapture): void => {
@@ -89,6 +90,16 @@ export const verifyTrace = (capture: TraceCapture): void => {
     return (record.args as { readonly sync_id?: unknown }).sync_id === traceClockSyncId
   })
   assert.ok(hasMarker, `${prefix}Missing valid clock_sync marker event in trace`)
+  const hasRecordedEvent = capture.events.some((event) => {
+    if (event === null || typeof event !== "object") return false
+    const record = event as { readonly name?: unknown; readonly cat?: unknown; readonly ts?: unknown }
+    return typeof record.name === "string" &&
+      record.name !== "clock_sync" &&
+      record.cat !== "__metadata" &&
+      typeof record.ts === "number" &&
+      Number.isFinite(record.ts)
+  })
+  assert.ok(hasRecordedEvent, `${prefix}Missing non-metadata trace event`)
 }
 
 export const profileOptions = (

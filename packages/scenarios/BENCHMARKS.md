@@ -527,8 +527,9 @@ Wire send/reply intervals include scheduling, transport and browser work and can
 Reply-to-next-send intervals include host continuation work, observers and scheduling; their residual is not an Effect cost.
 No renderer traces are required for this host/wire partition. Trace modes (`trace` and `boundary-trace`) now pass the
 identical `traceStartOptions` to both browsers, check `Tracing.start`/`Tracing.end` replies for errors, and validate
-via `verifyTrace` that `Tracing.tracingComplete` arrived with `dataLossOccurred: false`, non-empty events, valid
-clock-sync host bounds, and the matching `clock_sync` trace marker event before marking a report `completed`.
+via `verifyTrace` that `Tracing.tracingComplete` arrived with `dataLossOccurred: false`. A report is marked
+`completed` once each trace has valid clock-sync host bounds, the matching `clock_sync` marker, and at least one
+recorded event beyond the marker and `__metadata` events.
 
 In these captures Strider's send observer precedes transport enqueueing; Playwright's checked send
 observer precedes its pipe write. Send-to-reply comparisons therefore include different host transport

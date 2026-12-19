@@ -115,7 +115,12 @@ const instrument = (underlying: Transport.Transport): Transport.Transport => ({
         callbacks.get(value.id)?.(value)
         callbacks.delete(value.id)
       }
-      if (value.method === "Tracing.dataCollected") events.push(...value.params.value)
+      if (value.method === "Tracing.dataCollected") {
+        const chunk = value.params?.value
+        if (Array.isArray(chunk)) {
+          for (const event of chunk) events.push(event)
+        }
+      }
       if (value.method === "Tracing.tracingComplete") traceComplete(value.params)
     }
     return text
@@ -264,11 +269,15 @@ try {
   }
   if (trace && boundary) {
     pwSession = await browser.newBrowserCDPSession()
-    pwSession.on("Tracing.dataCollected", ({ value }) => pwEvents.push(...value))
+    pwSession.on("Tracing.dataCollected", ({ value }) => {
+      if (Array.isArray(value)) {
+        for (const event of value) pwEvents.push(event)
+      }
+    })
     pwSession.on("Tracing.tracingComplete", (params) => pwTraceComplete(params))
-    await pwSession.send("Tracing.start", traceStartOptions)
+    await bounded(pwSession.send("Tracing.start", traceStartOptions))
     const before = performance.now()
-    await pwSession.send("Tracing.recordClockSyncMarker", { syncId: traceClockSyncId })
+    await bounded(pwSession.send("Tracing.recordClockSyncMarker", { syncId: traceClockSyncId }))
     pwClockSync = { before, after: performance.now() }
   }
   if (trace) {
@@ -380,7 +389,7 @@ try {
     await send("Tracing.end")
     await bounded(completed)
     if (pwSession !== undefined) {
-      await pwSession.send("Tracing.end")
+      await bounded(pwSession.send("Tracing.end"))
       await bounded(pwCompleted)
     }
   }
