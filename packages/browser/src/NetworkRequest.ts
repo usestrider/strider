@@ -5,8 +5,8 @@
  * encoded for export. Header values that carry credentials, such as cookies and authorization, are redacted.
  *
  * A request is reported when it's sent, to the page and context that made it: a frame's requests reach its page,
- * and a worker's reach its page or context. Firefox and WebKit attribute a dedicated worker's requests to the
- * document that started the worker, as `initiator` shows, and `frame` reads the frame on every backend.
+ * and a worker's reach its page or context. Firefox attributes a dedicated worker's requests to the document that
+ * started the worker, as `initiator` shows, and `frame` reads the frame on every backend.
  *
  * `data:` and `blob:` URLs are never reported as requests, on any backend: the browser answers them without the
  * network. Nor is the request the browser makes on its own for a site's `/favicon.ico` after a page loads; a page's
