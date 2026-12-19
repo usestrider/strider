@@ -284,14 +284,18 @@ const strictLocatorReference = (raw: string, queryFragment: boolean): string => 
     path = reference.slice(authority[0].length)
   }
   const withoutFragment = host + path.split("#", 1)[0]!
-  // Substring and suffix matchers can start inside the query. A slash before the first "=" identifies a path.
-  const barePrefix = queryFragment ? /^(&*)[^&/?#=\s]+=/.exec(withoutFragment)?.[1] : undefined
+  // Substring and suffix matchers can start at "=" or in a value ending before the first "&".
+  // A slash before the first "=" still identifies a path.
+  const barePrefix = queryFragment ? /^(&*(?:[^&/?#=]+&+)?)[^&/?#=\s]*=/.exec(withoutFragment)?.[1] : undefined
   const query = withoutFragment.indexOf("?")
   if (barePrefix === undefined && query < 0) return withoutFragment
   const valuesStart = barePrefix?.length ?? query + 1
   const params = new URLSearchParams(withoutFragment.slice(valuesStart))
   redactQuery(params)
-  return withoutFragment.slice(0, valuesStart) + params.toString()
+  const prefix = barePrefix === undefined
+    ? withoutFragment.slice(0, valuesStart)
+    : barePrefix.replace(/[^&]+/, "REDACTED")
+  return prefix + params.toString()
 }
 
 // https://html.spec.whatwg.org/multipage/images.html#parsing-a-srcset-attribute
