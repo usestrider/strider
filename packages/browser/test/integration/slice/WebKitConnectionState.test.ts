@@ -19,6 +19,7 @@ connectionState(
     Layer.provide(Layer.mergeAll(NodeServices.layer, socketConnector, display))
   ),
   {
+    executable: webkitgtk.executable,
     start: Effect.map(
       startMiniBrowser("data:text/html,<title>Attached</title>"),
       ({ endpoint, process }) => ({ endpoint, process })

@@ -7,7 +7,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Target } from "@usestrider/browser"
+import { Browser, Ledger, Target } from "@usestrider/browser"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -34,6 +34,7 @@ export interface Started {
 
 /** How a backend's browser is started for attaching, and the layer that attaches to it. */
 export interface Startable {
+  readonly executable: string
   readonly start: Effect.Effect<
     Started,
     unknown,
@@ -46,6 +47,7 @@ export interface Startable {
 export const chromiumStartable = (
   attach: (endpoint: string) => Layer.Layer<Browser.Browser, unknown, Socket.WebSocketConstructor>
 ): Startable => ({
+  executable: chromium.executable,
   attach,
   start: Effect.gen(function*() {
     const fs = yield* FileSystem.FileSystem
@@ -65,6 +67,7 @@ export const chromiumStartable = (
 export const firefoxStartable = (
   attach: (endpoint: string) => Layer.Layer<Browser.Browser, unknown, Socket.WebSocketConstructor>
 ): Startable => ({
+  executable: firefox.executable,
   attach,
   start: Effect.gen(function*() {
     const fs = yield* FileSystem.FileSystem
@@ -101,6 +104,32 @@ export const connectionState = <E>(
     startable.attach(endpoint).pipe(Layer.provide(Layer.mergeAll(NodeSocket.layerWebSocketConstructor, provide)))
 
   describe(`connection state (${name})`, () => {
+    it.live("an externally killed launch reports a crash to the browser and its held context", () => {
+      const pids: Array<number> = []
+      const ledger: Ledger.Ledger = {
+        add: (item) =>
+          Effect.sync(() => {
+            if (item._tag === "Browser" && item.executable === startable.executable) pids.push(item.pid)
+          }),
+        remove: () => Effect.void
+      }
+      return Effect.gen(function*() {
+        const browser = yield* Browser.Browser
+        // This context shares the browser process on every backend, including stock WebKit.
+        const context = yield* browser.defaultContext.control
+        assert.lengthOf(pids, 1, "the launch recorded one owned browser process")
+        yield* Effect.sync(() => process.kill(pids[0]!, "SIGKILL"))
+        const reasons = yield* Effect.all({
+          browser: browser.closed,
+          context: context.closed
+        }, { concurrency: "unbounded" }).pipe(Effect.timeout("5 seconds"))
+        assert.deepStrictEqual(
+          { browser: reasons.browser._tag, context: reasons.context._tag },
+          { browser: "BrowserCrashed", context: "BrowserCrashed" }
+        )
+      }).pipe(Effect.scoped, Effect.provide(launched.pipe(Layer.provide(Layer.succeed(Ledger.CurrentLedger, ledger)))))
+    }, timeout)
+
     it.live("a browser whose process is killed reports the connection lost", () =>
       Effect.gen(function*() {
         const { endpoint, process } = yield* startable.start
