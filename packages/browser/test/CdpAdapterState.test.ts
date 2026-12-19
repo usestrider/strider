@@ -6188,6 +6188,56 @@ describe("CDP click cleanup", () => {
       ])
     }).pipe(Effect.scoped))
 
+  it.effect("retries the second release with its click count when a written up(2) loses its reply", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      let calls = 0
+      const protocolSession = {
+        ...session,
+        sendOrdered: (
+          commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+          onWritten?: () => void
+        ) =>
+          Effect.suspend(() => {
+            calls++
+            sent.push(...commands.map((command) => `${command.params.type}:${command.params.clickCount ?? 0}`))
+            onWritten?.()
+            if (calls === 4) {
+              return Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.NoReply({ method: commands[0]!.method, timeout: Duration.zero })
+                })
+              )
+            }
+            return Effect.void
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(protocolSession)
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+      const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+      assert(Exit.isFailure(exit))
+      assert.deepStrictEqual(sent, [
+        "mouseMoved:0",
+        "mousePressed:1",
+        "mouseReleased:1",
+        "mousePressed:2",
+        "mouseReleased:2"
+      ])
+      Input.uncertain(input, "dblclick", events)
+      assert.isTrue(Option.isSome(input.broken))
+      yield* Input.recover(input, (owed) => CdpInput.dispatchInput(state, page.id, owed))
+      assert.deepStrictEqual(sent, [
+        "mouseMoved:0",
+        "mousePressed:1",
+        "mouseReleased:1",
+        "mousePressed:2",
+        "mouseReleased:2",
+        "mouseReleased:2"
+      ])
+      assert.isTrue(Option.isNone(input.broken))
+    }).pipe(Effect.scoped))
+
   it.effect("fails with Gone on SessionEnded after written up(1) of a double click and succeeds after written up(2)", () =>
     Effect.gen(function*() {
       const ended = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
