@@ -286,6 +286,7 @@ const validateProcessSmaps = (entry: ProcessSmaps, expectedRole: ProcessSmaps["r
 const validateProcessTree = (tree: ProcessTreeSnapshot) => {
   validateProcessSmaps(tree.browser, "browser")
   validateProcessSmaps(tree.networkService, "networkService")
+  assert.ok(tree.renderers.length >= 1, "Expected at least one renderer process in snapshot")
   let rss = 0
   let pss = 0
   let anon = 0

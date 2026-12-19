@@ -226,8 +226,14 @@ const snapshotProcessTree = (): ProcessTreeSnapshot => {
     }`
   )
   const renderers = tree
-    .filter((entry) => entry.argv.some((arg) => arg === "--type=renderer"))
+    .filter((entry) => entry.argv.some((arg) => arg.includes("--type=renderer")))
     .map((entry) => readSmaps(entry, "renderer"))
+  assert.ok(
+    renderers.length >= 1,
+    `Expected at least 1 renderer process; tree=${
+      tree.map((entry) => `${entry.pid}:${entry.argv.slice(0, 4).join(" ")}`).join(" | ")
+    }`
+  )
   return {
     browser: readSmaps(main, "browser"),
     networkService: readSmaps(networkServices[0]!, "networkService"),

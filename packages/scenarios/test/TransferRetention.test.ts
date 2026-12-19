@@ -296,6 +296,29 @@ describe("transfer retention diagnostic model", () => {
       })
     ).toThrow("getBodyError")
 
+    const noRenderers = makeValidReport()
+    expect(() =>
+      validateTransferRetentionReport({
+        ...noRenderers,
+        publicRetention: {
+          ...noRenderers.publicRetention!,
+          checkpoints: {
+            ...noRenderers.publicRetention!.checkpoints,
+            baseline: {
+              ...noRenderers.publicRetention!.checkpoints.baseline,
+              processes: {
+                ...noRenderers.publicRetention!.checkpoints.baseline.processes,
+                renderers: [],
+                totalRendererRssBytes: 0,
+                totalRendererPssBytes: 0,
+                totalRendererAnonymousBytes: 0
+              }
+            }
+          }
+        }
+      })
+    ).toThrow("renderer process")
+
     const badControl = makeValidReport()
     expect(() =>
       classifyReclamationBoundary({
