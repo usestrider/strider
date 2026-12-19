@@ -224,8 +224,14 @@ const openHelp = Effect.fn("openHelp")(function*(page: Page.Page) {
 Strider applies context headers, routes, and init scripts as soon as the inspector discovers a popup. The browser
 starts it without pausing, so those settings reach the initial URL load on a best-effort basis. An opener calling
 `window.open("about:blank")` gets its first document synchronously, before context init scripts can run. On
-WebKitGTK, the opener can also read a size of 0 by 0 while the native window opens. Strider applies a declared
-viewport once it discovers the popup and attempts to confirm the size before operations on the popup proceed.
+WebKitGTK, the opener can also read a size of 0 by 0 while the native window opens.
+
+Before first resizing a popup, Strider checks its native window size every 50 ms for up to five seconds. Once both
+dimensions are positive, Strider saves the original size so it can restore it later. If the wait expires, Strider
+skips an inherited viewport with a warning and reports an error for an explicit popup viewport change. After resizing,
+Strider separately checks the CSS viewport size for up to five seconds by default, subject to any operation deadline.
+For an inherited viewport, confirmation runs before operations on the popup proceed and logs a warning if it fails.
+An explicit viewport change reports confirmation failures to the caller.
 
 **No [`back`](/docs/api/browser/Page#Page.back) or [`forward`](/docs/api/browser/Page#Page.forward):** WebKit
 misreports them.
