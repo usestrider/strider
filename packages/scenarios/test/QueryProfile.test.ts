@@ -265,6 +265,10 @@ describe("trace integrity", () => {
     expect(() => verifyTrace(validTrace())).not.toThrow()
   })
 
+  it("rejects CDP tracing control replies missing a result", () => {
+    expect(() => verifyCdpReply("Tracing.start", { id: -1 })).toThrow(/Tracing\.start.*result/)
+  })
+
   it("rejects missing completion, dataLossOccurred: true, and missing or non-boolean dataLossOccurred", () => {
     expect(() => verifyTrace({ ...validTrace(), completion: undefined })).toThrow("tracingComplete")
     expect(() => verifyTrace({ ...validTrace(), completion: { dataLossOccurred: true } })).toThrow("dataLossOccurred")
@@ -280,6 +284,18 @@ describe("trace integrity", () => {
 
   it("rejects empty trace events", () => {
     expect(() => verifyTrace({ ...validTrace(), events: [] })).toThrow("events")
+  })
+
+  it("rejects traces containing only the clock-sync marker and metadata", () => {
+    const trace = validTrace()
+    const [marker] = trace.events
+    expect(() =>
+      verifyTrace({
+        ...trace,
+        events: [marker, { name: "process_name", cat: "__metadata", ph: "M", ts: 123_500 }]
+      })
+    ).toThrow("non-metadata")
+    expect(() => verifyTrace({ ...trace, events: [marker] })).toThrow("non-metadata")
   })
 
   it("rejects missing or invalid clock-sync metadata and missing clock_sync trace markers", () => {
