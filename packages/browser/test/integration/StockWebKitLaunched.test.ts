@@ -5,7 +5,17 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
-import { AutoResolution, Browser, Deadline, Dialog, Expect, FileChooser, FileInput, Page, Route } from "@usestrider/browser"
+import {
+  AutoResolution,
+  Browser,
+  Deadline,
+  Dialog,
+  Expect,
+  FileChooser,
+  FileInput,
+  Page,
+  Route
+} from "@usestrider/browser"
 import { SocketConnector } from "@usestrider/browser/protocol"
 import { WebKit } from "@usestrider/browser/webkit"
 import * as Cause from "effect/Cause"
