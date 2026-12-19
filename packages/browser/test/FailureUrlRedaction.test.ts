@@ -328,9 +328,23 @@ describe("diagnostics for navigation and tag failures", () => {
       const locator = page.locator(selector)
       const strictError = yield* Expect.toBeVisible(locator).pipe(Diagnostics.withPreset("strict"), Effect.flip)
       for (const secret of secrets) expect.soft(String(strictError), secret).not.toContain(secret)
+      assert(Expect.isExpectationFailed(strictError))
+      expect.soft(JSON.stringify(strictError.last)).toContain("data:REDACTED")
+      for (const secret of secrets) expect.soft(JSON.stringify(strictError.history), secret).not.toContain(secret)
 
       const trace = yield* Trace.record(page).pipe(Diagnostics.withPreset("local"))
-      yield* Expect.toBeVisible(locator).pipe(Diagnostics.withPreset("local"), Effect.flip)
+      const local = yield* Expect.toBeVisible(locator).pipe(Diagnostics.withPreset("local"), Effect.flip)
+      assert(Expect.isExpectationFailed(local))
+      expect.soft(JSON.stringify(local.last)).toContain(fullUrl)
+      const capture = (preset: Diagnostics.Preset) =>
+        page.screenshot({ area: { element: locator }, checks: { visible: false, stable: false } }).pipe(
+          Diagnostics.withPreset(preset),
+          Effect.flip
+        )
+      const strictCapture = yield* capture("strict")
+      const localCapture = yield* capture("local")
+      expect.soft(strictCapture.message).toContain(description(strictSelector))
+      expect.soft(localCapture.message).toContain(description(selector))
       for (const preset of ["strict", "local"] as const) {
         const archive = path.join(directory, `${preset}.zip`)
         yield* trace.exportTrace(archive).pipe(Diagnostics.withPreset(preset))
@@ -339,12 +353,35 @@ describe("diagnostics for navigation and tag failures", () => {
         expect.soft(before?.params["browser.subject"], preset).toBe(
           description(preset === "strict" ? strictSelector : selector)
         )
+        const screenshot = events.find((event) => event.type === "before" && event.title === "Page.screenshot")
+        const captureFailure = events.find((event) => event.type === "after" && event.callId === screenshot?.callId)
+        expect.soft(captureFailure?.error?.message).toBe(
+          preset === "strict" ? strictCapture.message : localCapture.message
+        )
         if (preset === "strict") {
           const output = JSON.stringify(events)
           for (const secret of secrets) expect.soft(output, secret).not.toContain(secret)
         }
       }
     }).pipe(Effect.scoped, Effect.provide(invalidSelectorLayer(selector).pipe(Layer.provideMerge(NodeServices.layer))))
+  })
+
+  it.effect("strict diagnostics hide structured RegExp arguments and preserve CSS pseudo-classes", () => {
+    const pattern = /https:\/\/example\.test\/\?token=private-pattern/i
+    const css = "a:hover:not(:focus)"
+    return Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const locator = page.locator(css).getByRole("link", { name: pattern }).filter({ hasText: /private-filter/ })
+      for (const preset of ["strict", "local"] as const) {
+        const error = yield* locator.readText.pipe(Diagnostics.withPreset(preset), Effect.flip)
+        assert(Locator.isLocatorError(error))
+        expect.soft(error.locator).toBe(
+          preset === "strict"
+            ? `page.locator("${css}").getByRole("link", { name: REDACTED }).filter({ hasText: REDACTED })`
+            : `page.locator("${css}").getByRole("link", { name: ${pattern} }).filter({ hasText: /private-filter/ })`
+        )
+      }
+    }).pipe(Effect.scoped, Effect.provide(invalidSelectorLayer(css)))
   })
 
   it("locator descriptions withhold non-authority URLs under strict, as other URL fields do", () => {
