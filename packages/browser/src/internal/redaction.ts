@@ -203,17 +203,18 @@ export const errorMessage = (error: unknown, fallback: string, preset: Diagnosti
   return text(fallback, preset)
 }
 
-/** Carries a reason's frozen messages through an operation error that prefixes the reason with its operation. */
+/** Carries a reason's frozen messages through its operation error and applies text redaction to the prefix. */
 export const withReasonMessage = <
   E extends {
     readonly operation: string
     readonly reason: { readonly message: string }
     readonly message: string
   }
->(error: E): E => {
-  const { operation, reason } = error
-  const frozen = errorMessages.get(reason)
-  return frozen === undefined ? error : withErrorMessage(error, (preset) => `${operation}: ${frozen[preset]}`)
+>(error: E, prefix = error.operation): E => {
+  const frozen = errorMessages.get(error.reason)
+  return frozen === undefined
+    ? error
+    : withErrorMessage(error, (preset) => `${text(prefix, preset)}: ${frozen[preset]}`)
 }
 
 /**
