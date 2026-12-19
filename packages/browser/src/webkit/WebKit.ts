@@ -136,6 +136,9 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  *   context's `pages`.
  * - A context's cookie list is the cookies its open pages are sent, and a host-only cookie is set as a domain
  *   cookie.
+ * - A plain `page.reload()` refetches the main document without conditional headers (`If-Modified-Since` or
+ *   `If-None-Match`), and launched automation sessions have no HTTP disk cache for documents or `fetch()`. In-memory
+ *   cached subresources still reuse or revalidate unless `bypassCache: true` is set.
  * - Each new context starts a browser process, which takes about 0.6 seconds.
  * - History traversal, the locale, the time zone, the user agent, a mobile viewport, touch, keyboard layouts,
  *   permissions, downloads, screencasts, PDFs, and JPEG screenshots fail with `Unsupported`.
@@ -316,6 +319,8 @@ export const layerConfig = (
  * - `goto` navigates by setting `location.href`, and fails with `Unsupported` for a fragment of the current
  *   document. Stock WebKit reports no same-document navigation, so `page.url` doesn't follow `history.pushState`
  *   either.
+ * - A plain `page.reload()` refetches the main document without conditional headers (`If-Modified-Since` or
+ *   `If-None-Match`), while in-memory cached subresources still reuse or revalidate unless `bypassCache: true` is set.
  * - After a failed load, the failed navigation's document is the browser's error page, at `about:blank`.
  * - `screenshot` writes PNG, and JPEG or WebP re-encoded from it in the page by WebKit's own encoder.
  * - An `alert` the page opens stops its scripts, unreported, until a person dismisses it.
