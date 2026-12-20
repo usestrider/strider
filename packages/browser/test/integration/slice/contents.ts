@@ -5336,34 +5336,70 @@ register(function (self, n) {
               emulation: { viewport: { width: 400, height: 300, deviceScaleFactor, mobile: false } }
             })
             const page = yield* context.newPage
-            // Green and taller than the viewport, so the page scrolls and a full-page capture differs
+            // The blue band is visible only after scrolling. The scrollbar track has its own color.
             yield* page.goto(
               fixtureUrl(
                 origin,
-                `<!DOCTYPE html><style>body{margin:0}</style>` +
-                  `<div style="height:1200px;background:rgb(30,170,90)"></div>`
+                `<!DOCTYPE html><style>` +
+                  `html{scrollbar-color:rgb(90,40,100) rgb(230,180,70)}` +
+                  `body{margin:0;height:1200px;background:rgb(30,170,90)}` +
+                  `div{position:absolute;inset:400px 0 auto;height:100px;background:rgb(20,70,180)}` +
+                  `</style><div></div>`
               ),
               { waitUntil: "load" }
             )
-            const ratio = yield* page.evaluateInMainWorld(() =>
-              devicePixelRatio
-            )
+            const before = yield* page.evaluateInMainWorld(() => {
+              scrollTo(0, 300)
+              return {
+                scrollY,
+                ratio: devicePixelRatio,
+                width: innerWidth,
+                clientWidth: document.documentElement.clientWidth
+              }
+            })
+            const { ratio } = before
             assert.strictEqual(ratio, deviceScaleFactor)
+            assert.strictEqual(before.scrollY, 300)
             const areas = [
               { name: "viewport", area: "viewport" },
               { name: "clip", area: { clip: cssRect({ x: 10, y: 20, width: 50, height: 40 }) } },
               { name: "fullPage", area: "fullPage" }
             ] as const
             for (const { area, name } of areas) {
-              const device = pngSize(yield* page.screenshot({ area }))
+              const device = yield* page.screenshot({ area })
+              const deviceSize = pngSize(device)
               const css = yield* Effect.exit(page.screenshot({ area, scale: "css" }))
               if (yield* supports("screenshot.cssScale")) {
                 assert(Exit.isSuccess(css), `${name}: ${String(css)}`)
                 assert.deepStrictEqual(
                   pngSize(css.value),
-                  { width: device.width / ratio, height: device.height / ratio },
+                  { width: deviceSize.width / ratio, height: deviceSize.height / ratio },
                   name
                 )
+                if (area === "viewport") {
+                  const sample = (image: Uint8Array, x: number, y: number) =>
+                    pngRegion(image, { x, y, width: 1, height: 1 })[0]
+                  const x = before.clientWidth - 2
+                  assert.deepStrictEqual(sample(device, x * ratio, 125 * ratio), [20, 70, 180, 255], "device band")
+                  assert.deepStrictEqual(sample(css.value, x, 125), [20, 70, 180, 255], "CSS band")
+                  if (before.clientWidth < before.width) {
+                    const track = Math.floor((before.clientWidth + before.width) / 2)
+                    assert.deepStrictEqual(
+                      sample(device, track * ratio, 240 * ratio),
+                      [230, 180, 70, 255],
+                      "device track"
+                    )
+                    assert.deepStrictEqual(sample(css.value, track, 240), [230, 180, 70, 255], "CSS track")
+                  }
+                  const after = yield* page.evaluateInMainWorld(() => ({
+                    scrollY,
+                    ratio: devicePixelRatio,
+                    width: innerWidth,
+                    clientWidth: document.documentElement.clientWidth
+                  }))
+                  assert.deepStrictEqual(after, before, "viewport geometry after capture")
+                  continue
+                }
                 // It draws the page: its middle is the page's green
                 const size = pngSize(css.value)
                 const middle = pngRegion(css.value, {
@@ -6003,7 +6039,9 @@ register(function (self, n) {
             )
             yield* Fiber.interrupt(second)
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() => getComputedStyle(document.querySelector("input")!).caretColor),
+              yield* page.evaluateInMainWorld(() =>
+                getComputedStyle(document.querySelector("input")!).caretColor
+              ),
               "rgb(255, 0, 0)"
             )
             assert.strictEqual(during, "rgba(0, 0, 0, 0)")
