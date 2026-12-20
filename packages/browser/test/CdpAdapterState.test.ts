@@ -6597,6 +6597,84 @@ const sent = (
   })
 })
 
+describe("CDP history traversal correlation", () => {
+  for (const terminal of ["restore", "replacement commit", "traversal abort", "frame detach"] as const) {
+    it.effect(`settles a requestless traversal across a new navigation start on ${terminal}`, () =>
+      Effect.gen(function*() {
+        const { facts, state, target } = yield* withPage()
+        const frame = Tree.addFrame(state, "C1", state.frames.get("T1")!, target)
+        const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
+        const apply = (method: string, params: object) => handlers.apply(method, params, { state, target, received: 0 })
+        const historyUrl = `${origin}/history`
+        const replacementUrl = `${origin}/replacement`
+        const commit = (loaderId: string, url: string, type = "Navigation") =>
+          apply("Page.frameNavigated", {
+            frame: { id: frame.frameId, loaderId, url, securityOrigin: origin, mimeType: "text/html" },
+            type
+          })
+        commit("cached", historyUrl)
+        commit("active", `${origin}/active`)
+        const expected = Kit.expect(state.ids, frame.expected, historyUrl)
+        apply("Page.frameStartedNavigating", {
+          frameId: frame.frameId,
+          loaderId: "traversal",
+          url: historyUrl,
+          navigationType: "historyDifferentDocument"
+        })
+        apply("Page.frameStartedNavigating", {
+          frameId: frame.frameId,
+          loaderId: "replacement",
+          url: replacementUrl,
+          navigationType: "differentDocument"
+        })
+        const replacement = frame.navigations.get("replacement")!
+        const outcomes = () =>
+          facts.flatMap((fact) => fact._tag === "NavigationEnded" && fact.navigation === expected ? [fact.outcome] : [])
+        yield* state.buffer.flush
+        assert.deepStrictEqual(outcomes(), [])
+        assert.strictEqual(state.navigations.get("traversal")?.id, expected)
+        const abort = () =>
+          apply("Network.loadingFailed", {
+            requestId: "traversal",
+            timestamp: 0,
+            type: "Document",
+            errorText: "net::ERR_ABORTED"
+          })
+        if (terminal === "restore") {
+          commit("cached", historyUrl, "BackForwardCacheRestore")
+          yield* state.buffer.flush
+          assert.deepStrictEqual(outcomes().map((outcome) => outcome._tag), ["Restored"])
+          assert.strictEqual(state.navigations.get("replacement"), replacement)
+        }
+        if (terminal === "traversal abort") {
+          abort()
+          yield* state.buffer.flush
+          assert.deepStrictEqual(outcomes(), [{ _tag: "Superseded", by: replacement.id }])
+        }
+        if (terminal === "frame detach") {
+          apply("Page.frameDetached", { frameId: frame.frameId, reason: "remove" })
+        } else {
+          commit("replacement", replacementUrl)
+        }
+        abort()
+        yield* state.buffer.flush
+        assert.deepStrictEqual(
+          outcomes().map((outcome) => outcome._tag),
+          terminal === "restore"
+            ? ["Restored"]
+            : terminal === "frame detach"
+            ? []
+            : ["Superseded"]
+        )
+        if (terminal === "replacement commit") {
+          assert.deepStrictEqual(outcomes(), [{ _tag: "Superseded", by: replacement.id }])
+        }
+        assert.isEmpty(frame.navigations)
+        assert.isEmpty(state.navigations)
+      }).pipe(Effect.scoped))
+  }
+})
+
 describe("CDP navigation failures without a request record", () => {
   it.effect("ignores a failure from another session with the navigation's loader id", () =>
     Effect.gen(function*() {
