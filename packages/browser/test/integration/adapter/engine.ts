@@ -3758,6 +3758,27 @@ export const engine = (backend: Backend) =>
             )
           }), timeout)
 
+        it.effect("skips the direct text of an inline fieldset, whose box is atomic", () =>
+          Effect.gen(function*() {
+            // A fieldset displayed inline lays out as an inline block, though Chromium and Firefox compute its display
+            // as inline, so its contents are skipped; stock WebKit lays it out as a non-atomic inline box and renders
+            // them.
+            const { adapter, send } = yield* open(
+              backend,
+              `<fieldset style="display:inline; content-visibility:hidden">Fieldset text</fieldset>`
+            )
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const texts = snapshot.root.children.map((group) =>
+              group.children.map((child) =>
+                child.name
+              )
+            )
+            assert.deepStrictEqual(texts, [
+              adapter.info.protocol === "webkit" ? [{ _tag: "Accessible", value: "Fieldset text" }] : []
+            ])
+          }), timeout)
+
         it.effect("keeps a hidden select's explicitly visible option out of snapshots", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
