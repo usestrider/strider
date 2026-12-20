@@ -174,6 +174,13 @@ export const workerFetchesBypassCache: Readonly<Record<"Chromium" | "Firefox" | 
   WebKit: true
 }
 
+/** Whether dedicated-worker requests name the worker's realm. Firefox reports the starting document. */
+export const attributesDedicatedWorkerRequests: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: false,
+  WebKit: true
+}
+
 /**
  * Whether the browser reports the end of a navigation the page starts to a URL whose scheme it can't load: Firefox
  * reports the navigation's start and never its end, so no outcome comes for it.

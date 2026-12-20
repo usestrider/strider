@@ -29,8 +29,23 @@ import {
 
 // ── Ending things ─────────────────────────────────────────────────────────────────────────────────────────
 
+const deleteOwnedCollectors = (context: ContextEntry, owner: string) => {
+  if (context.requestTiming !== undefined) {
+    for (const [hop, timing] of context.requestTiming) {
+      if (timing.owner === owner) context.requestTiming.delete(hop)
+    }
+  }
+  if (context.requestSizes !== undefined) {
+    for (const [hop, sizes] of context.requestSizes) {
+      if (sizes.owner === owner) context.requestSizes.delete(hop)
+    }
+  }
+}
+
 export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason) =>
   Kit.removeRealm(state.buffer, realm, reason, (realm) => {
+    // A worker realm owns its requests' timing and size collectors, so ending it drops any still in flight
+    if (realm.document === undefined) deleteOwnedCollectors(realm.target.page.context, realm.id)
     state.realms.delete(realm.id)
     if (realm.contextId !== undefined) state.realmsByContext.delete(contextKey(realm.target, realm.contextId))
     realm.document?.realms.delete(realm)
@@ -72,16 +87,7 @@ const dropDocument = (state: State, document: DocumentEntry, reason: L1Target.Cl
 /** Ends a frame and everything below it, deepest first. */
 export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.CloseReason, evidence: string) =>
   Kit.removeNavigable(state.buffer, frame, reason, evidence, (frame, reason) => {
-    if (frame.page.context.requestTiming !== undefined) {
-      for (const [hop, timing] of frame.page.context.requestTiming) {
-        if (timing.owner === frame.id) frame.page.context.requestTiming.delete(hop)
-      }
-    }
-    if (frame.page.context.requestSizes !== undefined) {
-      for (const [hop, timing] of frame.page.context.requestSizes) {
-        if (timing.owner === frame.id) frame.page.context.requestSizes.delete(hop)
-      }
-    }
+    deleteOwnedCollectors(frame.page.context, frame.id)
     state.errorPageFor.delete(frame)
     if (state.frames.get(frame.frameId) === frame) state.frames.delete(frame.frameId)
     state.navigables.delete(frame.id)

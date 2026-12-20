@@ -7345,34 +7345,56 @@ describe("CDP events after a locally answered request", () => {
       assert.strictEqual(state.obligations.size, 0)
     }).pipe(Effect.scoped))
 
-  it.effect("releases an undecided favicon pause when its Network event is lost", () =>
-    Effect.gen(function*() {
-      const { state, target: pageTarget } = yield* withPage()
-      // Pageless targets resynchronize without a frame snapshot. A dropped Network event cannot be replayed.
-      const target = { ...pageTarget, kind: "service_worker" as const }
-      state.targets.set(session, target)
-      const syncs: Array<Effect.Effect<ProtocolClient.Synced, unknown>> = []
-      Object.assign(state, {
-        control: {
-          ...control,
-          sync: (_session: ProtocolClient.Session, sync: Effect.Effect<ProtocolClient.Synced, unknown>) =>
-            syncs.push(sync)
+  for (const lossBeforePause of [false, true]) {
+    it.effect(`releases an undecided favicon pause when Network events are lost ${lossBeforePause ? "before" : "after"} the pause`, () =>
+      Effect.gen(function*() {
+        const { facts, page, state, target: pageTarget } = yield* withPage()
+        // Pageless targets resynchronize without a frame snapshot. A dropped Network event cannot be replayed.
+        const target = { ...pageTarget, kind: "service_worker" as const }
+        state.targets.set(session, target)
+        const healthy = {
+          ...pageTarget,
+          page,
+          session: { ...session, key: "healthy" as Protocol.SessionKey }
         }
-      })
-      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-      handlers.apply("Fetch.requestPaused", {
-        requestId: "F1",
-        networkId: "R1",
-        resourceType: "Fetch",
-        request: sent(`${origin}/favicon.ico`).request
-      }, { state, target, received: 0 })
-      assert.strictEqual(state.undecidedPauses.size, 1)
-      // Ingestion drops queued events on overflow and calls this hook before resynchronizing the session.
-      Targets.lost(state, session)
-      for (const sync of syncs) yield* (yield* sync).apply
-      yield* state.buffer.flush
-      assert.strictEqual(state.undecidedPauses.size, 0)
-    }).pipe(Effect.scoped))
+        state.targets.set(healthy.session, healthy)
+        state.registry.add({ _tag: "Page", page: page.id }, {
+          _tag: "Intercept",
+          patterns: ["*"],
+          phases: ["request"]
+        }, state.ids.registration())
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const request = {
+          ...sent(`${origin}/favicon.ico`),
+          requestId: "R1",
+          type: "Image",
+          initiator: { type: "parser" }
+        }
+        const pause = (on: State.TargetEntry) =>
+          handlers.apply("Fetch.requestPaused", {
+            requestId: "F1",
+            networkId: request.requestId,
+            frameId: "T1",
+            resourceType: "Other",
+            request: request.request
+          }, { state, target: on, received: 0 })
+        pause(healthy)
+        if (lossBeforePause) Targets.lost(state, session)
+        pause(target)
+        if (!lossBeforePause) {
+          assert.strictEqual(state.undecidedPauses.size, 2)
+          Targets.lost(state, session)
+        }
+        yield* state.buffer.flush
+        const opened = () => facts.filter((fact) => fact._tag === "ObligationOpened")
+        assert.lengthOf(opened(), 1)
+        assert.deepStrictEqual([...state.undecidedPauses.keys()], [State.requestKey(healthy, request.requestId)])
+        handlers.apply("Network.requestWillBeSent", request, { state, target: healthy, received: 0 })
+        yield* state.buffer.flush
+        assert.lengthOf(opened(), 2)
+        assert.strictEqual(state.undecidedPauses.size, 0)
+      }).pipe(Effect.scoped))
+  }
 
   for (
     const [whose, type, initiator] of [
@@ -7638,6 +7660,198 @@ describe("CdpAdapter handles", () => {
 })
 
 describe("CDP request attribution snapshots", () => {
+  for (
+    const order of [
+      "pause first",
+      "network first",
+      "worker session event loss",
+      "worker session event loss before the pause",
+      "matching Network event after earlier loss",
+      "an already-running worker attached during connect",
+      "last worker detach",
+      "sibling worker can still report",
+      "icon wait after last worker detach",
+      "missing network id"
+    ] as const
+  ) {
+    it.effect(`publishes the first dedicated-worker route snapshot with ${order}`, () =>
+      Effect.gen(function*() {
+        const { state, target, page, facts } = yield* withPage()
+        Object.assign(target, { page })
+        state.targets.set(target.session, target)
+        const handlers = Targets.register(Obligations.register(Network.register(Kit.handlers<State.Event>())))
+        const running = order === "an already-running worker attached during connect"
+        state.attachedAtConnect = running
+        const attachWorker = (id: string) => {
+          const workerSession = { ...session, key: id as Protocol.SessionKey }
+          Object.assign(state, { control: { ...control, session: () => workerSession } })
+          handlers.apply("Target.attachedToTarget", {
+            sessionId: id,
+            targetInfo: {
+              targetId: id,
+              type: "worker",
+              title: "",
+              url: `${origin}/worker.js`,
+              attached: true,
+              canAccessOpener: false,
+              parentFrameId: "T1"
+            },
+            waitingForDebugger: !running
+          }, { state, target, received: 0 })
+          const worker = state.targets.get(workerSession)!
+          const realm = worker.realm = Tree.addRealm(state, {
+            uniqueId: id,
+            contextId: 1,
+            target: worker,
+            frame: undefined,
+            world: { _tag: "Main" },
+            origin
+          })
+          return { worker, realm }
+        }
+        const { realm, worker } = attachWorker("worker")
+        const sibling = order === "sibling worker can still report" ? attachWorker("sibling").worker : undefined
+        state.registry.add({ _tag: "Page", page: page.id }, {
+          _tag: "Intercept",
+          patterns: ["*"],
+          phases: ["request"]
+        }, state.ids.registration())
+        const icon = order === "icon wait after last worker detach"
+        const request = {
+          ...sent(`${origin}/${icon ? "favicon.ico" : "data"}`),
+          loaderId: "",
+          frameId: icon ? "T1" : undefined,
+          requestId: "38910.4"
+        }
+        const network = () =>
+          handlers.apply("Network.requestWillBeSent", request, { state, target: icon ? target : worker, received: 0 })
+        if (order === "network first") network()
+        if (order === "matching Network event after earlier loss") {
+          Targets.lost(state, worker.session)
+          network()
+        }
+        // The worker's request event was among the events its session discarded; the page's pause arrives after the
+        // loss, and no event will identify it.
+        if (order === "worker session event loss before the pause") {
+          Targets.lost(state, worker.session)
+          handlers.apply("Network.requestWillBeSent", { ...request, requestId: "38910.5" }, {
+            state,
+            target: worker,
+            received: 0
+          })
+        }
+        // Dedicated-worker sync does not include its deferred gate. Connect can expose the page while the
+        // gate's Network.enable is still pending, so activate interception before running the gate.
+        // Chromium pauses on the page with its frameId and reports the same Network id on the worker without a frameId.
+        handlers.apply("Fetch.requestPaused", {
+          requestId: "interception-job-18.0",
+          ...(order === "missing network id" ? {} : { networkId: request.requestId }),
+          frameId: "T1",
+          resourceType: "XHR",
+          request: request.request
+        }, { state, target, received: 0 })
+        yield* state.buffer.flush
+        const snapshots = () =>
+          facts.flatMap((fact) =>
+            fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" ? [fact.subject.request] : []
+          )
+        const detach = (worker: State.TargetEntry) =>
+          Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "detached" }))
+        if (order === "worker session event loss") {
+          // An independent worker fetch of the same URL does not identify the paused request.
+          handlers.apply("Network.requestWillBeSent", { ...request, requestId: "38910.5" }, {
+            state,
+            target: worker,
+            received: 0
+          })
+          yield* state.buffer.flush
+          assert.lengthOf(snapshots(), 0)
+          Targets.lost(state, worker.session)
+        }
+        if (order === "last worker detach" || icon) detach(worker)
+        if (sibling !== undefined) {
+          detach(sibling)
+          yield* state.buffer.flush
+          assert.lengthOf(snapshots(), 0, "the remaining worker can report the matching event")
+        }
+        if (icon) {
+          yield* state.buffer.flush
+          assert.lengthOf(snapshots(), 0, "the icon pause still needs its Network event")
+        }
+        if (order === "pause first" || sibling !== undefined || icon) network()
+        yield* state.buffer.flush
+        const published = facts.find((fact) => fact._tag === "RequestSent")
+        const matching = order === "pause first" || order === "network first" ||
+          order === "matching Network event after earlier loss" || sibling !== undefined
+        assert.lengthOf(snapshots(), 1)
+        assert.deepStrictEqual(
+          snapshots()[0]!.initiator,
+          matching
+            ? { _tag: "Worker", realm: realm.id, navigable: Option.some(page.id) }
+            : { _tag: "Document", navigable: page.id, navigation: Option.none() }
+        )
+        if (matching) assert.strictEqual(snapshots()[0]!.hop, published?.request.hop)
+        assert.strictEqual(state.undecidedPauses.size, 0)
+        if (order.startsWith("worker session event loss") || running) network()
+        detach(worker)
+        yield* state.buffer.flush
+        assert.lengthOf(snapshots(), 1, "later Network events and detach cannot publish the pause again")
+      }).pipe(onTestClock, Effect.scoped))
+  }
+
+  it.effect("publishes a dedicated worker's route snapshot as its worker when the Network event comes late", () =>
+    Effect.gen(function*() {
+      const { state, target: initialTarget, page, facts } = yield* withPage()
+      const target: State.TargetEntry = { ...initialTarget, page }
+      const worker: State.TargetEntry = {
+        ...target,
+        kind: "worker",
+        attachedBy: target,
+        ownerFrameId: "T1",
+        session: { ...session, key: "worker" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      worker.realm = Tree.addRealm(state, {
+        uniqueId: "worker-realm",
+        contextId: 1,
+        target: worker,
+        frame: undefined,
+        world: { _tag: "Main" },
+        origin
+      })
+      state.registry.add({ _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: ["*"],
+        phases: ["request"]
+      }, state.ids.registration())
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const request = { ...sent(`${origin}/data`), loaderId: "", frameId: undefined, requestId: "38910.4" }
+      // Chromium orders no event across sessions: the worker's Network event can follow the page's pause by any time.
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "interception-job-18.0",
+        networkId: request.requestId,
+        frameId: "T1",
+        resourceType: "XHR",
+        request: request.request
+      }, { state, target, received: 0 })
+      yield* state.buffer.flush
+      yield* TestClock.adjust("60 millis")
+      handlers.apply("Network.requestWillBeSent", request, { state, target: worker, received: 0 })
+      yield* state.buffer.flush
+      const snapshots = facts.flatMap((fact) =>
+        fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" ? [fact.subject.request] : []
+      )
+      const published = facts.find((fact) => fact._tag === "RequestSent")
+      assert.lengthOf(snapshots, 1)
+      assert.deepStrictEqual(published?.request.initiator, {
+        _tag: "Worker",
+        realm: worker.realm.id,
+        navigable: Option.some(page.id)
+      })
+      assert.deepStrictEqual(snapshots[0]!.initiator, published?.request.initiator)
+      assert.strictEqual(snapshots[0]!.hop, published?.request.hop)
+    }).pipe(onTestClock, Effect.scoped))
+
   for (const order of ["pause first", "network first"] as const) {
     it.effect(`keeps the reported cause after ${order}, including authentication`, () =>
       Effect.gen(function*() {
@@ -8389,6 +8603,7 @@ describe("CdpAdapter redirect headers", () => {
         // Chromium reports the redirect's network headers under the prefetch ID. The later navigation reuses
         // the redirect response, then fetches the destination again after that site's cookies change.
         const { facts, state, target } = yield* withPage()
+        state.targets.set(target.session, target)
         const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
         const apply = (method: string, params: unknown) =>
           handlers.apply(method, params, { state, target, received: 0 })
@@ -8478,8 +8693,13 @@ describe("CdpAdapter redirect headers", () => {
         if (scenario === "after load end" || scenario === "lost") {
           yield* state.buffer.flush
           assert.isFalse(facts.some((fact) => fact._tag === "DocumentCommitted"))
-          if (scenario === "lost") Targets.lost(state, target.session)
-          else finalHeaders()
+          if (scenario === "lost") {
+            assert.strictEqual(target.prefetchRedirects?.size, 1)
+            Targets.lost(state, target.session)
+            assert.strictEqual(target.prefetchRedirects?.size, 0)
+          } else {
+            finalHeaders()
+          }
         }
         yield* state.buffer.flush
         assert.isTrue(facts.some((fact) => fact._tag === "DocumentCommitted"))

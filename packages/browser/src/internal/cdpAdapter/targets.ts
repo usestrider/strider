@@ -63,12 +63,13 @@ import {
   endObligations,
   type Event,
   type FrameEntry,
+  markRequestEventGap,
   type PageEntry,
   pageless,
   placement,
   rendererGone,
   requestScope,
-  settleUndecided,
+  settleWithoutWorkers,
   type State,
   type TargetEntry,
   type WindowSize,
@@ -239,6 +240,9 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       if (kind === "worker" && params.waitingForDebugger) target.scriptLoaded = Deferred.makeUnsafe<void>()
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
+      // Connect does not await dedicated-worker gates. A page can start intercepting before an already-running
+      // worker enables Network, and enabling it cannot replay request starts that have already happened.
+      if (kind === "worker" && !params.waitingForDebugger) markRequestEventGap(state, target)
       const context = target.page?.context ?? (info.browserContextId === undefined
         ? undefined
         : state.contextsByCdp.get(info.browserContextId))
@@ -550,6 +554,7 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
   state.targets.delete(session)
   if (state.targetsById.get(target.targetId) === target) state.targetsById.delete(target.targetId)
+  if (target.kind === "worker") settleWithoutWorkers(state, target)
   // A service worker Strider let go of runs until Chromium ends it, which `Target.targetDestroyed` reports
   if (target.released === true && reason.why === "detached") {
     state.releasedWorkers.set(target.targetId, target)
@@ -601,8 +606,9 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
     const sizes = request.frame?.page.context.requestSizes?.get(request.hop)
     if (sizes !== undefined) sizes.decoded = undefined
   }
-  // A pause waiting for a request event that may have been discarded goes on as the page's request
-  settleUndecided(state, session)
+  const target = state.targets.get(session)
+  // Overflow does not identify the discarded requests, and a frame-tree resync cannot replay their events.
+  if (target !== undefined) markRequestEventGap(state, target)
   // Nor can it say whether a held response's `ExtraInfo` or end was among what it discarded, so they go now
   releaseHeld(
     state,
@@ -619,7 +625,6 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
       mayMissExtraInfo(state, request)
     }
   }
-  const target = state.targets.get(session)
   target?.prefetchRedirects?.clear()
   if (target?.kind === "page" && target.page !== undefined) {
     state.control.sync(session, snapshot(state, target, target.page, false, false).pipe(Effect.scoped), crash)

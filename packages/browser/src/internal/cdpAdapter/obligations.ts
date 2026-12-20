@@ -33,6 +33,7 @@ import {
   endObligations,
   type Event,
   frameOf,
+  hasDedicatedWorkers,
   type ObligationEntry,
   pendingHop,
   placementOf,
@@ -177,8 +178,9 @@ const onlyForWorkerScripts = (state: State, target: TargetEntry, params: Fetch.R
  * Handles a pause. Whether a request is the browser's own ask for the site's icon (`Urls.siteIcon`) only its `Network`
  * event says, with its type and initiator: a pause names no initiator, and its resource type differs from the
  * event's, as a page's `<embed>` of an image is `Other` here and `Image` there. A pause of a request that event left
- * unreported goes on unseen, and one for the icon's path that came before its event waits for it
- * (`State.undecidedPauses`), unless it is that wait's resumption, `decided`.
+ * unreported goes on unseen. An icon-path pause without its Network event waits for it. A routed page or frame pause
+ * also waits when a dedicated worker could report the matching hop on its own session. Both waits require intact
+ * observation of request events. A pause resumed from a wait (`decided`) uses the attribution available then.
  */
 const paused = (
   state: State,
@@ -211,10 +213,14 @@ const paused = (
   }
   const fromCatchAll = widened || hasCatchAll(state, target) ||
     (params.redirectedRequestId !== undefined && target.unroutedAuthPauses?.has(params.redirectedRequestId) === true)
-  const known = params.networkId === undefined ? undefined : requestOfPause(state, target, params.networkId)
-  if (!decided && known === undefined && params.networkId !== undefined && Urls.iconPath(params.request.url)) {
-    state.undecidedPauses.set(requestKey(target, params.networkId), {
+  const networkId = params.networkId
+  const known = networkId === undefined ? undefined : requestOfPause(state, target, networkId)
+  const key = networkId === undefined ? undefined : requestKey(target, networkId)
+  const canWait = !decided && target.requestEventGap !== true
+  if (canWait && key !== undefined && known === undefined && Urls.iconPath(params.request.url)) {
+    state.undecidedPauses.set(key, {
       target,
+      reason: "icon",
       resume: () => paused(state, target, params, true, fromCatchAll)
     })
     return
@@ -226,7 +232,6 @@ const paused = (
       target.proxyAuth.set(params.requestId, { networkId: params.networkId, attempted: false })
     }
   }
-  const key = params.networkId === undefined ? undefined : requestKey(target, params.networkId)
   let queue = key === undefined ? undefined : state.pendingAttribution.get(key)
   const queuedPredecessor = params.redirectedRequestId !== undefined &&
     queue?.some((entry) => entry.fetchId === params.redirectedRequestId) === true
@@ -247,6 +252,28 @@ const paused = (
   const phase = params.responseStatusCode !== undefined || params.responseErrorReason !== undefined
     ? "response"
     : "request"
+  // Authentication intercepts every request so the browser asks about its challenges; a request no intercept
+  // of this phase wants goes on at once.
+  const where = placementOf(state, target)
+  const intercepts = where === undefined ? undefined : state.registry.intercepts(where)
+  const wanted = intercepts === undefined ||
+    (phase === "request" ? intercepts.request : intercepts.response).some((pattern) =>
+      Declarations.glob(pattern).test(params.request.url)
+    )
+  // A page or frame's Fetch pause can name its own frame even for a worker's request. Only a matching Network
+  // event in the shared request scope can establish the worker. The two sessions can deliver it in either order.
+  if (
+    canWait && wanted && request === undefined && key !== undefined &&
+    (target.kind === "page" || target.kind === "iframe") &&
+    hasDedicatedWorkers(state, target)
+  ) {
+    state.undecidedPauses.set(key, {
+      target,
+      reason: "worker",
+      resume: () => paused(state, target, params, true, fromCatchAll)
+    })
+    return
+  }
   if (phase === "response") target.unroutedAuthPauses?.delete(params.requestId)
   else if (
     fromCatchAll &&
@@ -276,14 +303,6 @@ const paused = (
     attribution.fetchId = params.requestId
     attribution.pausedOn = target
   }
-  // Authentication intercepts every request so the browser asks about its challenges; a request no intercept
-  // of this phase wants goes on at once
-  const where = placementOf(state, target)
-  const intercepts = where === undefined ? undefined : state.registry.intercepts(where)
-  const wanted = intercepts === undefined ||
-    (phase === "request" ? intercepts.request : intercepts.response).some((pattern) =>
-      Declarations.glob(pattern).test(params.request.url)
-    )
   // A later hop of a chain whose headers a continue changed carries the change, applied to the headers the
   // browser gives this hop
   const carriedEntry = phase === "request" && params.networkId !== undefined

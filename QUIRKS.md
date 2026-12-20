@@ -408,10 +408,10 @@ An entry with no marker is open.
 - *Reconsider:* when Firefox can evaluate in workers or name their context.
 - **Kept**: the *We* line is the decision.
 
-**Q38. A worker's requests are attributed to its page on Firefox and WebKit** (Browser). Chromium names the worker as the initiator; Firefox and WebKit name the page's document. WebKit also types a worker's script load as `xhr`, and sends it on the page's target before `workerCreated`.
-- *Seen:* WebKit probe findings.
-- *We:* report what each says.
-- *Reconsider:* correlating by URL, which would be a guess.
+**Q38. A worker's requests are attributed to its page on Firefox** (Browser). Chromium and stock WebKit name the worker as the initiator (stock WebKit sends `targetId` alongside `frameId` on `Network.requestWillBeSent`, so its adapter reports a `Worker` initiator with that frame as `navigable`); Firefox names the page's document. WebKit also types a worker's script load as `xhr`, and sends it on the page's target before `workerCreated`, so the script load itself is attributed to the starting document.
+- *Seen:* BiDi and stock WebKit probe findings.
+- *We:* report what each says (on stock WebKit, attributing requests carrying a known target-scoped `targetId` to that worker's realm).
+- *Reconsider:* correlating on Firefox by URL, which would be a guess.
 - **Kept**: the *We* line is the decision.
 
 **Q121. Chromium's exception text ends with the stack** (Browser). An evaluation that throws `TypeError("boom")` is described as `TypeError: boom\n    at <anonymous>:2:12`; Firefox and WebKit give the message alone.

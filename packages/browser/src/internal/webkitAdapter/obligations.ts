@@ -16,7 +16,7 @@ import * as StatusPhrases from "../statusPhrases.ts"
 import * as Urls from "../urls.ts"
 import { automationOf, knownPageHandleOf, processOfContext } from "./automation.ts"
 import { isConnectedLaunched, setInputFilesLaunched } from "./input.ts"
-import { bodyOf, servedBy } from "./network.ts"
+import { bodyOf, requestInitiator, servedBy } from "./network.ts"
 import { type Event, type PageEntry, type RequestEntry, requestKey, type State, type TargetEntry } from "./state.ts"
 
 // ── Paused requests ───────────────────────────────────────────────────────────────────────────────────────
@@ -33,9 +33,7 @@ const pausedRequest = (
     url: Urls.reportedSent(request.url),
     ...HeaderFields.of(HeaderFields.fieldsOfJoined(request.headers)),
     resourceType: entry?.resourceType ?? "other",
-    initiator: entry?.frame !== undefined
-      ? { _tag: "Document", navigable: entry.frame.id, navigation: Option.fromUndefinedOr(entry.navigation?.id) }
-      : { _tag: "Document", navigable: target.page.id, navigation: Option.none() },
+    initiator: requestInitiator(entry, { _tag: "Document", navigable: target.page.id, navigation: Option.none() }),
     cause: entry?.cause ?? Option.none(),
     wallTime: entry?.wallTime ?? Date.now(),
     at: Adapter.now()

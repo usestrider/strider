@@ -123,6 +123,11 @@ export interface TargetEntry {
    */
   readonly attachedBy?: TargetEntry | undefined
   /**
+   * A matching request event may have gone unobserved on this session or one of its dedicated workers.
+   * The missing IDs are unknown, so this lasts for the target session.
+   */
+  requestEventGap?: true | undefined
+  /**
    * For a page or frame target: done with the crash event's receive sequence once the browser reports its renderer
    * gone, as by a crash. Made on first use, and cleared when a crashed frame reloads (`reloaded` in targets.ts). A
    * sync waiting on the renderer's replies stops then (`snapshot` in targets.ts).
@@ -851,14 +856,15 @@ export interface State extends Kit.Ending {
    */
   readonly unreported: Map<string, Set<string>>
   /**
-   * Pauses that came before their request's `Network` event, for a URL the browser may be asking for on its own
-   * (`Urls.iconPath`), by the request key that event will have. A pause doesn't say whose request it is, so each waits
-   * for that event (`resumeUndecided`), and goes on as it says. When events on the session that would carry it are
-   * lost (`settleUndecided`), each pause waiting on that session, or held under the key of the target a dedicated
-   * worker was attached through, leaves the wait once and goes on as a pause whose request event is missing does: as
-   * the page's request, routed if an intercept matches or continued otherwise, since only the event's mark hides one.
+   * Pauses waiting for the matching `Network` event, keyed as that event will be. The event distinguishes the
+   * browser's own site icon request and identifies a dedicated worker's request paused on its page or frame.
+   * If request end or event loss makes the wait unnecessary, the pause uses the available frame attribution.
+   * When the last worker detaches, only pauses waiting for worker attribution resume.
    */
-  readonly undecidedPauses: Map<string, { readonly target: TargetEntry; readonly resume: () => void }>
+  readonly undecidedPauses: Map<
+    string,
+    { readonly target: TargetEntry; readonly reason: "icon" | "worker"; readonly resume: () => void }
+  >
   /** Requests a route failed, by their `Network` key: an abort a route made has nothing after it to end it. */
   readonly routeFailed: Set<string>
   /**
@@ -1082,6 +1088,14 @@ export const requestScope = (target: TargetEntry): TargetEntry => {
   return scope
 }
 
+/** Whether a live dedicated worker can send a Network event in this page or frame's request scope. */
+export const hasDedicatedWorkers = (state: State, scope: TargetEntry): boolean => {
+  for (const target of state.targets.values()) {
+    if (target.kind === "worker" && !target.ended && requestScope(target) === scope) return true
+  }
+  return false
+}
+
 /** A request's key: its `Network` id, in the space of ids its target shares (`requestScope`). */
 export const requestKey = (target: TargetEntry, requestId: string) =>
   `${requestScope(target).session.key ?? ""}|${requestId}`
@@ -1269,15 +1283,31 @@ export const resumeUndecided = (state: State, target: TargetEntry, networkId: st
 }
 
 /**
- * Resumes, as undecided, every pause waiting for a `Network` event that events lost on `session` may have carried:
- * those paused on it, and, when it is a dedicated worker's, those held under the key of the target it was attached
- * through (`requestScope`). Each goes on as the page's request, since no event says otherwise.
+ * Records that request events may have gone unobserved, including for pauses that have yet to arrive. A dedicated
+ * worker's request can pause on its own session or on the target that owns its request scope. A later event can
+ * identify its own request, but cannot establish that another request's event was observed.
  */
-export const settleUndecided = (state: State, session: ProtocolClient.Session) => {
-  const lost = state.targets.get(session)
-  const pausedOn = lost?.kind === "worker" ? requestScope(lost) : undefined
+export const markRequestEventGap = (state: State, target: TargetEntry) => {
+  const scope = requestScope(target)
+  target.requestEventGap = true
+  scope.requestEventGap = true
   for (const [key, undecided] of state.undecidedPauses) {
-    if (undecided.target.session !== session && (pausedOn === undefined || undecided.target !== pausedOn)) continue
+    if (undecided.target !== target && undecided.target !== scope) continue
+    state.undecidedPauses.delete(key)
+    undecided.resume()
+  }
+}
+
+/** Resumes pauses held for worker attribution when the last worker in their scope detaches. */
+export const settleWithoutWorkers = (state: State, worker: TargetEntry) => {
+  const scope = requestScope(worker)
+  if (
+    scope === worker || scope.ended || scope.page?.ended || rendererGone(scope) || hasDedicatedWorkers(state, scope)
+  ) {
+    return
+  }
+  for (const [key, undecided] of state.undecidedPauses) {
+    if (undecided.target !== scope || undecided.reason !== "worker") continue
     state.undecidedPauses.delete(key)
     undecided.resume()
   }

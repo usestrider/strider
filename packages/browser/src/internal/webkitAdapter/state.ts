@@ -230,8 +230,8 @@ export interface RequestEntry {
   url: string
   readonly frame: FrameEntry | undefined
   /**
-   * The context its sizes and timing are kept in: its frame's, or for a frameless request (such as a service worker's
-   * script download or a vanished iframe's request), its target's page's.
+   * The context that stores the request's size and timing collectors. It comes from the frame when known and from
+   * the target's page otherwise, including for a service worker's script download or a vanished frame's request.
    */
   readonly context: ContextEntry | undefined
   /** Whether this request is a service worker's script download (attributed to its context alone, never a page). */
