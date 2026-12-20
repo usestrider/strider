@@ -462,8 +462,11 @@ export const connect: (
         }
       })
       yield* Declare.applyDownloads(state, defaultEntry).pipe(Effect.ignore)
-      // Reports when Chromium ends a service worker Strider has let go of (`Targets.ended`); no other target
-      yield* Target.setDiscoverTargets({ discover: true, filter: [{ type: "service_worker" }, { exclude: true }] })
+      // The native targets of released service workers and cached dedicated workers can outlive their sessions.
+      yield* Target.setDiscoverTargets({
+        discover: true,
+        filter: [{ type: "service_worker" }, { type: "worker" }, { exclude: true }]
+      })
         .pipe(
           Protocol.on(root),
           Effect.catch(failConnect)

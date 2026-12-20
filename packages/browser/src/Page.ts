@@ -1004,6 +1004,11 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
   /**
    * The page's dedicated workers, including those its dedicated workers start.
    *
+   * **Details**
+   *
+   * On Chromium, a back/forward cache restore lists the restored document's surviving workers with fresh handles
+   * by the time the traversal returns. Handles from before the page left stay closed.
+   *
    * **Example** (Listing the page's workers)
    *
    * ```ts import.meta.vitest
@@ -1515,6 +1520,14 @@ export interface Page extends ReadonlyPage {
   screenshot(
     options?: ControlScreenshotOptions | undefined
   ): Effect.Effect<Uint8Array, PageError | Target.TargetGone | Deadline.Timeout>
+  /**
+   * The page's dedicated workers, including those its dedicated workers start.
+   *
+   * **Details**
+   *
+   * On Chromium, a back/forward cache restore lists the restored document's surviving workers with fresh handles
+   * by the time the traversal returns. Handles from before the page left stay closed.
+   */
   readonly workers: Watchable.Watchable<ReadonlyArray<BrowserWorker.BrowserWorker>>
   readonly localStorage: OriginStorage.OriginStorage
   readonly sessionStorage: OriginStorage.OriginStorage

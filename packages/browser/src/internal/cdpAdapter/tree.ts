@@ -58,16 +58,26 @@ export const endNavigation = (
   state: State,
   navigation: NavigationEntry,
   outcome: Adapter.NavigationOutcome,
-  evidence: string
+  evidence: string,
+  beforeReport?: Effect.Effect<void>
 ) => {
   if (navigation.ended) return
-  Kit.endNavigation(state.buffer, navigation, outcome, evidence, (navigation) => {
-    // A download's response leaves the frame, which can't wait for its headers
-    holdForDocument(state, navigation, outcome._tag === "Download")
-    navigation.frame.navigations.delete(navigation.loaderId)
-    // A later commit under the same loader id, such as a restore, mustn't find this one
-    if (state.navigations.get(navigation.loaderId) === navigation) state.navigations.delete(navigation.loaderId)
-  })
+  Kit.endNavigation(
+    state.buffer,
+    navigation,
+    outcome,
+    evidence,
+    (navigation) => {
+      // A download's response leaves the frame, which can't wait for its headers
+      holdForDocument(state, navigation, outcome._tag === "Download")
+      navigation.frame.navigations.delete(navigation.loaderId)
+      // A later commit under the same loader id, such as a restore, mustn't find this one
+      if (state.navigations.get(navigation.loaderId) === navigation) state.navigations.delete(navigation.loaderId)
+    },
+    beforeReport === undefined
+      ? undefined
+      : (fact) => state.buffer.later(beforeReport.pipe(Effect.andThen(state.buffer.run(() => state.buffer.emit(fact)))))
+  )
   // Realms held for a document the traversal didn't produce belong to the one that stayed
   const frame = navigation.frame
   if (frame.document !== undefined) adoptPending(state, frame, frame.document)
