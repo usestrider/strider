@@ -166,30 +166,41 @@ export const screenshot = Effect.fnUntraced(
                 )
               })
             )
-            if ((options.fullPage && clip === undefined) || options.scale === "css") {
-              if (options.fullPage && clip === undefined) {
-                clip = { x: 0, y: 0, width: metrics.cssContentSize.width, height: metrics.cssContentSize.height }
-              }
-              if (options.scale === "css") {
-                // A CSS pixel each: the capture scaled by the device pixel ratio's inverse. The layout metrics don't say the
-                // ratio, so the page is asked, without side effects
-                const ratio = yield* Kit.protocol(
-                  Runtime.evaluate({ expression: "window.devicePixelRatio", returnByValue: true }).pipe(on)
-                )
-                scale *= 1 / (typeof ratio.result.value === "number" && ratio.result.value > 0 ? ratio.result.value : 1)
-                clip ??= {
-                  x: metrics.cssVisualViewport.pageX,
-                  y: metrics.cssVisualViewport.pageY,
-                  width: metrics.cssVisualViewport.clientWidth,
-                  height: metrics.cssVisualViewport.clientHeight
+            const viewport = metrics.cssVisualViewport
+            const cssViewport = options.scale === "css" && !options.fullPage && clip === undefined
+            if (options.fullPage && clip === undefined) {
+              clip = { x: 0, y: 0, width: metrics.cssContentSize.width, height: metrics.cssContentSize.height }
+            }
+            if (options.scale === "css") {
+              const { result } = yield* Kit.protocol(
+                Runtime.evaluate({
+                  expression: cssViewport
+                    ? "[window.devicePixelRatio, window.innerWidth, window.innerHeight]"
+                    : "window.devicePixelRatio",
+                  returnByValue: true
+                }).pipe(on)
+              )
+              const [ratio, innerWidth, innerHeight] = Array.isArray(result.value) ? result.value : [result.value]
+              scale *= 1 / (typeof ratio === "number" && ratio > 0 ? ratio : 1)
+              if (cssViewport) {
+                // CDP's visual viewport excludes classic scrollbars. Add their layout-space gutters in visual
+                // viewport coordinates, keeping the visual viewport's origin and bounds under page scaling.
+                const layout = metrics.cssLayoutViewport
+                const gutter = (inner: unknown, client: number) =>
+                  typeof inner === "number" && Number.isFinite(inner) ? Math.max(0, inner - client) / viewport.scale : 0
+                clip = {
+                  x: viewport.pageX,
+                  y: viewport.pageY,
+                  width: viewport.clientWidth + gutter(innerWidth, layout.clientWidth),
+                  height: viewport.clientHeight + gutter(innerHeight, layout.clientHeight)
                 }
               }
             }
-            const viewport = metrics.cssVisualViewport
-            const fitsViewport = clip !== undefined &&
-              clip.x >= viewport.pageX && clip.y >= viewport.pageY &&
-              clip.x + clip.width <= viewport.pageX + viewport.clientWidth &&
-              clip.y + clip.height <= viewport.pageY + viewport.clientHeight
+            // The viewport clip already fits the surface. Capturing beyond it would hide scrollbars and reflow the page.
+            const fitsViewport = cssViewport || clip !== undefined &&
+                clip.x >= viewport.pageX && clip.y >= viewport.pageY &&
+                clip.x + clip.width <= viewport.pageX + viewport.clientWidth &&
+                clip.y + clip.height <= viewport.pageY + viewport.clientHeight
             if (options.omitBackground && options.format !== "jpeg") {
               overridden = true
               yield* Kit.protocol(

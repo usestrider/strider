@@ -80,6 +80,22 @@ an empty screenshot before the compositor frame sink or first frame is ready). C
 same comma-separated list, and a feature in the effective disabled list stays disabled even if enabled. A custom
 profile's own arguments replace the named preset's arguments; attached browsers are unchanged.
 
+## Viewport screenshots
+
+`page.screenshot({ scale: "css" })` captures the visible viewport at its current scroll position, including any visible
+scrollbars. It uses one image pixel per CSS pixel. By default, `page.screenshot()` captures the same area in device pixels.
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const viewportInCssPixels = Effect.fn("viewportInCssPixels")(
+  function*(page: Page.ReadonlyPage) {
+    return yield* page.screenshot({ scale: "css" })
+  }
+)
+```
+
 ## Pages as tabs
 
 A context Strider creates on Chromium emulates focus by default
