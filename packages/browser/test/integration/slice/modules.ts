@@ -1608,6 +1608,43 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             })),
           timeout
         )
+
+        it.effect(
+          "reports both restores when persisted pageshow traverses to an entry with the same URL",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { origin } = yield* site
+              const url = `${origin}/empty.html?same`
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.evaluateInMainWorld(() => {
+                addEventListener("pageshow", (event) => {
+                  if (event.persisted) history.go(2)
+                })
+              })
+              yield* page.goto(`${origin}/empty.html?middle`, { waitUntil: "load" })
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.evaluateInMainWorld(() => {
+                document.title = "second entry"
+              })
+              yield* page.back()
+
+              let restores = 0
+              const second = yield* PageNavigation.next(page, { url }, (navigation) =>
+                Effect.sync(() =>
+                  navigation._tag === "Restored" && ++restores === 2
+                ))
+              const first = Option.getOrThrow(yield* page.back())
+              const next = yield* second
+              const { entries } = yield* PageNavigation.history(page)
+              assert.strictEqual(first._tag, "Restored")
+              assert.strictEqual(next._tag, "Restored")
+              assert.notStrictEqual(first.id, next.id)
+              assert.deepStrictEqual(entries.slice(-2).map(({ id }) => id), [first.id, next.id])
+              assert.strictEqual(yield* page.title, "second entry")
+            })),
+          timeout
+        )
       }
 
       for (const direction of ["back", "forward"] as const) {
