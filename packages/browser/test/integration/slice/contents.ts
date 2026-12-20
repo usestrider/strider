@@ -5485,8 +5485,7 @@ register(function (self, n) {
 
       it.effect("captures a subpixel CSS clip at the viewport edge at device scale one", () =>
         Effect.gen(function*() {
-          // The partial native CSS-scale path truncates clips with a minimum side of one CSS pixel.
-          if ((yield* status("screenshot.cssScale")) !== "partial" || !(yield* fullySupports("emulation.viewport"))) {
+          if (!(yield* supports("screenshot.cssScale")) || !(yield* fullySupports("emulation.viewport"))) {
             return
           }
           yield* Effect.scoped(Effect.gen(function*() {
