@@ -2211,8 +2211,9 @@ export interface Locator extends ReadonlyLocator {
    * **Details**
    *
    * Accepts a string or a `Redacted` string; any other value fails with `InvalidInput` before contacting the browser.
-   * `\n` is Enter and `\t` is Tab; `delay` waits between keys. A `Redacted` text is never shown in spans, traces, or
-   * errors.
+   * `\n` is Enter and `\t` is Tab. `delay` waits between keys and must be a non-negative duration that fits in finite
+   * milliseconds. An invalid delay fails with `InvalidInput` before the locator resolves. A `Redacted` text is never
+   * shown in spans, traces, or errors.
    *
    * The step that focuses it runs as a user gesture, which the page sees as user activation that may outlast it.
    * When another element then has the focus, as when this one can't take it or its focus handler moved it, the action

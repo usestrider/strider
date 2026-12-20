@@ -152,7 +152,7 @@ export interface PressOptions {
  */
 export interface TypeOptions {
   /**
-   * The pause between keys.
+   * The pause between keys, as a non-negative duration that fits in finite milliseconds.
    *
    * @default 0
    */
@@ -226,6 +226,10 @@ export interface Keyboard {
   ): Effect.Effect<void, KeyboardError | Target.TargetGone | Deadline.Timeout>
   /**
    * Types text one key at a time, with key events for each character.
+   *
+   * **Details**
+   *
+   * An invalid `delay` fails with `KeyboardError` and `InvalidInput` before any key is sent.
    *
    * **Example** (Typing a PIN slowly)
    *

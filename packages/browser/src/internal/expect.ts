@@ -25,6 +25,7 @@ import * as AriaPatterns from "./ariaPattern.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as ConditionImpl from "./condition.ts"
 import { deepEqual } from "./deepEqual.ts"
+import * as DurationInput from "./durationInput.ts"
 import type * as Engine from "./engine.ts"
 import type * as Execution from "./execution.ts"
 import * as Sources from "./expectSource.ts"
@@ -447,17 +448,19 @@ export const watching = <A>(
     )
   }).pipe(Operation.named(`Expect.${matcherName}`, { attributes: { ...attributes, "browser.subject": description } }))
 
-/** When an expectation checks again, as `Expect.withChecks` sets it, the one way it is set: every 100 ms unless set. */
-export const CheckCadence = Context.Reference<Expect.Checks>("@usestrider/browser/Expect/CheckCadence", {
-  defaultValue: () => ({ _tag: "Interval", interval: "100 millis" })
+type CheckCadence =
+  | Exclude<Expect.Checks, { readonly _tag: "Interval" }>
+  | { readonly _tag: "Interval"; readonly interval: number }
+
+/** When an expectation checks again, with an interval already validated and stored in milliseconds. */
+export const CheckCadence = Context.Reference<CheckCadence>("@usestrider/browser/Expect/CheckCadence", {
+  defaultValue: () => ({ _tag: "Interval", interval: 100 })
 })
 
 /** An interval's milliseconds when it is positive and finite, the only intervals a check can wait. */
 export const intervalMillis = (input: Duration.Input): number | undefined => {
-  const decoded = Duration.fromInput(input)
-  if (Option.isNone(decoded)) return undefined
-  const millis = Duration.toMillis(decoded.value)
-  return Number.isFinite(millis) && millis > 0 ? millis : undefined
+  const millis = DurationInput.toFiniteMillis(input)
+  return Option.isSome(millis) && millis.value > 0 ? millis.value : undefined
 }
 
 /** An interval as a failure names it. */
@@ -492,15 +495,12 @@ interface Rechecks {
 }
 
 const rechecks = (
-  checks: Expect.Checks,
+  checks: CheckCadence,
   record: Operation.Record,
   onDeadline?: (hint: string) => void
 ): Rechecks => {
   if (checks._tag === "Interval") {
-    const interval = intervalMillis(checks.interval)
-    if (interval === undefined) {
-      throw new Error(`Expect.withChecks: the interval ${showInterval(checks.interval)} isn't positive and finite`)
-    }
+    const interval = checks.interval
     // On the browser's clock: Effect's would stop under TestClock (QUIRKS.md, Q235)
     return {
       arm: Effect.void,

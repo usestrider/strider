@@ -257,6 +257,10 @@ export interface Media {
 export interface NetworkConditions {
   readonly download: number
   readonly upload: number
+  /**
+   * The simulated network latency, as a non-negative duration that fits in finite milliseconds. An invalid latency
+   * fails with `InvalidInput` before the network conditions are applied.
+   */
   readonly latency: Duration.Input
 }
 

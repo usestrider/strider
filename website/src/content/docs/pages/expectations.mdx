@@ -413,6 +413,9 @@ const resultsLoaded = Effect.fn("resultsLoaded")(function*(page: Page.Page) {
 })
 ```
 
+A polling interval must be positive and fit in finite milliseconds. An invalid interval fails with
+`InvalidInput` before the expectation reads its subject.
+
 A [`Watchable`](#watchables) such as `page.url` re-checks on each change; any other effect re-runs every
 100 ms, or as `Expect.withChecks` sets. `Expect.Checks.animationFrame(page)` re-runs it after each of the page's
 animation frames, and `Expect.Checks.mutation(page)` after each change to its DOM and only then, which suits a page

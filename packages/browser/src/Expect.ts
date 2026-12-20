@@ -1492,8 +1492,9 @@ export const Checks: {
    *
    * **Details**
    *
-   * The interval must be positive and finite; `withChecks` fails with `InvalidInput` when the expectation runs
-   * otherwise. A state that appears and disappears between two checks isn't seen.
+   * The interval must be a positive duration with finite components that fits in finite milliseconds.
+   * `withChecks` fails with `InvalidInput` before the first check if the interval is invalid. A state that appears
+   * and disappears between two checks isn't seen.
    *
    * **Example** (Polling saved state less often)
    *
@@ -1553,7 +1554,9 @@ export const withChecks: {
   2,
   <A, E, R>(self: Effect.Effect<A, E, R>, checks: Checks): Effect.Effect<A, E | ExpectError, R> =>
     Effect.suspend((): Effect.Effect<A, E | ExpectError, R> => {
-      if (checks._tag === "Interval" && ExpectImpl.intervalMillis(checks.interval) === undefined) {
+      if (checks._tag !== "Interval") return Effect.provideService(self, ExpectImpl.CheckCadence, checks)
+      const interval = ExpectImpl.intervalMillis(checks.interval)
+      if (interval === undefined) {
         return Effect.fail(
           new ExpectError({
             operation: "Expect.withChecks",
@@ -1566,7 +1569,7 @@ export const withChecks: {
           })
         )
       }
-      return Effect.provideService(self, ExpectImpl.CheckCadence, checks)
+      return Effect.provideService(self, ExpectImpl.CheckCadence, { _tag: "Interval", interval })
     })
 )
 

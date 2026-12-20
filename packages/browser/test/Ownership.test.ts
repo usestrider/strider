@@ -5,7 +5,7 @@
  * waited for.
  */
 import { assert, describe, it } from "@effect/vitest"
-import { Deadline } from "@usestrider/browser"
+import { Deadline, type Reason } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -44,9 +44,9 @@ const openContext = Effect.fnUntraced(function*(pages: ReadonlyArray<string>) {
  * Runs what `run` asks of ownership over an adapter of only `adapter`'s methods, on the test clock, collecting the
  * warnings logged; the test drives it with `TestClock.adjust`.
  */
-const running = Effect.fnUntraced(function*(
+const running = Effect.fnUntraced(function*<E>(
   adapter: Partial<Adapter.AdapterConnection>,
-  run: (ownership: Ownership.Ownership) => Effect.Effect<void>
+  run: (ownership: Ownership.Ownership) => Effect.Effect<void, E>
 ) {
   const warnings: Array<string> = []
   const logger = Logger.make((options) => {
@@ -62,7 +62,7 @@ const running = Effect.fnUntraced(function*(
   return { fiber, warnings }
 })
 
-type Wrap = (effect: Effect.Effect<void>) => Effect.Effect<void>
+type Wrap = (effect: Effect.Effect<void>) => Effect.Effect<void, Reason.InvalidInput>
 
 /** Releases a page through an adapter whose `closePage` is `closePage`. */
 const releasing = Effect.fnUntraced(function*(

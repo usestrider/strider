@@ -20,7 +20,6 @@
  */
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
-import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Equal from "effect/Equal"
 import * as Exit from "effect/Exit"
@@ -49,6 +48,7 @@ import * as Access from "./access.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Devices from "./devices.ts"
+import * as DurationInput from "./durationInput.ts"
 import * as Engine from "./engine.ts"
 import * as Evaluation from "./evaluation.ts"
 import type * as Execution from "./execution.ts"
@@ -1183,10 +1183,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     })
   }
   pressSequentially(text: string | Redacted.Redacted<string>, options?: Locator.TypeOptions) {
+    const operation = "Locator.pressSequentially"
     const value = Redacted.isRedacted(text) ? Redacted.value(text) : text
     if (typeof value !== "string") {
       return Effect.fail(this.error(
-        "Locator.pressSequentially",
+        operation,
         new Reason.InvalidInput({
           input: "text",
           expected: "a string or Redacted string",
@@ -1195,10 +1196,21 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         Operation.idNow()
       ))
     }
+    const delay = options?.delay === undefined ? Option.some(0) : DurationInput.toNonNegativeMillis(options.delay)
+    if (Option.isNone(delay)) {
+      return Effect.fail(this.error(
+        operation,
+        new Reason.InvalidInput({
+          input: "delay",
+          expected: "a finite, non-negative duration",
+          hint: "The delay between keys must fit in milliseconds"
+        }),
+        Operation.idNow()
+      ))
+    }
     const characters = Array.from(value)
-    const delay = options?.delay === undefined ? Duration.zero : Duration.fromInputUnsafe(options.delay)
     return this.act(
-      "Locator.pressSequentially",
+      operation,
       options,
       focusChecks,
       { _tag: "Focus", recipient: true, forTyping: true },
@@ -1207,8 +1219,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           Effect.forEach(characters, (character, index) =>
             Effect.andThen(
               // On the deadline's clock, the browser's: Effect's would stop under TestClock (QUIRKS.md, Q235)
-              index > 0 && Duration.isGreaterThan(delay, Duration.zero)
-                ? record.clock.sleep(Duration.toMillis(delay))
+              index > 0 && delay.value > 0
+                ? record.clock.sleep(delay.value)
                 : Effect.void,
               io.send(
                 Input.type(

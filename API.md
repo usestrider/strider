@@ -300,11 +300,11 @@ declare const newPage: (options?: UserContext.Options | undefined) => Effect<Pag
 declare const newContext: (options?: UserContext.Options | undefined) => Effect<UserContext.UserContext, UserContext.UserContextError, Browser | Scope>
 
 // Deadline: dual combinators over any effect
-declare const within: Dual<Duration.Input>              // one deadline for everything inside, shared; nesting can only shorten it
-declare const withDefaultBudget: Dual<Duration.Input>   // what an operation gets when no deadline encloses it; 30 seconds unless set
+declare const within: Dual<Duration.Input, Reason.InvalidInput>              // one deadline for everything inside, shared; nesting can only shorten it
+declare const withDefaultBudget: Dual<Duration.Input, Reason.InvalidInput>   // what an operation gets when no deadline encloses it; 30 seconds unless set
 declare const remaining: Effect<Option<Duration>>       // time left before the enclosing deadline
 declare const CurrentDeadline: Context.Reference<Option<MonotonicInstant>>   // read freely; set only through within
-declare const DefaultBudget: Context.Reference<Duration>   // withDefaultBudget is Effect.provideService on this reference
+declare const DefaultBudget: Context.Reference<Duration>   // withDefaultBudget provides this reference after validating its input
 
 // Operation: a program's own operations, kept as the library's are
 declare const named: {                                  // the primitive, as Effect.withSpan; dual
@@ -321,7 +321,7 @@ interface Options { readonly attributes?: Readonly<Record<string, unknown>> | un
 // Diagnostics
 declare const withPreset: Dual<"local" | "strict">      // how Redactable values, span URLs, and a Timeout's url render inside; "strict" unless set
 declare const CurrentPreset: Context.Reference<"local" | "strict">
-// Dual<X> = { (x: X): <A, E, R>(self: Effect<A, E, R>) => Effect<A, E, R>; <A, E, R>(self: Effect<A, E, R>, x: X): Effect<A, E, R> }
+// Dual<X, Failure = never> = { (x: X): <A, E, R>(self: Effect<A, E, R>) => Effect<A, E | Failure, R>; <A, E, R>(self: Effect<A, E, R>, x: X): Effect<A, E | Failure, R> }
 
 // UserContext
 interface ObservedUserContext {                         // a context we don't control, e.g. the default context when attached
@@ -393,13 +393,14 @@ interface Emulation {
   readonly timezone?: TimeZoneId | string | undefined   // an IANA name (tzdata 2026c, links too) or a UTC offset, +10:00 or GMT+10:00
   readonly geolocation?: Geolocation | "unavailable" | undefined
   readonly media?: Media | undefined                    // type, colorScheme, reducedMotion, forcedColors, contrast
-  readonly network?: NetworkConditions | "offline" | undefined   // bytes per second, plus latency
+  readonly network?: NetworkConditions | "offline" | undefined   // bytes per second, plus finite, non-negative latency or InvalidInput
   readonly cpuSlowdown?: number | undefined             // a factor; CDP only
   readonly javaScript?: "enabled" | "disabled" | undefined
   readonly touch?: boolean | undefined
 }
 ```
 
+- **Deadline budgets.** Both combinators accept zero and non-negative durations that fit in finite nanoseconds. Pass `Infinity`, `"Infinity"`, or `Duration.infinity` for an unlimited budget. An enclosing deadline still applies. An invalid budget fails with `Reason.InvalidInput` before the wrapped effect runs.
 - **A program's own operations are kept as the library's are.** `Operation.fn("checkout")` makes each call one operation: it reads the deadline in force once, opens a span named `checkout` (through `Browser.SpanNameGenerator` and `TracerDisabledWhen`, as every library span), and keeps a record. Every library operation inside it, and every operation of the program's, is a step of it: when the step ends, it joins the record's steps, and the record's dispatch moves as far as the step's went, a step that sent and succeeded counting as acknowledged. An event wait awaited inside it is a step too. A `Timeout` that leaves it is its own (Errors as users see them). `markSent`, `observe`, and `bound` write the record, and compile only where `Operation.Current` is provided: inside `fn` or `named`, or in a helper that says so in its requirements. A handler's decision runs as an operation of its own, under its budget, never as a step of the operation that registered it. `Browser.Operation` is something else: what `SpanNameGenerator` is given, naming a span's operation.
 - **What a connection controls.** A page it created, or a page in a context it created, is controlled for its life. Any other page is observed: a launched browser's own first tab (Firefox's and stock WebKit's, and Chromium's when launched with `startupWindow: true`; a Chromium launch opens no page by default), an attached browser's tabs, and their popups. `browser.pages` lists every page, as `Page`s or observed pages, and `browser.defaultContext` has `pages`, `workers`, and `control`. `browser.contexts` lists every context, the default first: a context the connection created as its `UserContext`, any other observed, with `control`. `inspect` and `control` gain access for the caller's scope; when it closes, what they gave fails with `TargetGone{AccessReleased}`, every member alike (QUIRKS.md, Q143), the declarations made through them are removed, and the page stays open. Controlling a context controls its pages for the same scope; a page's `context`, when its context isn't controlled, refuses with `NotPermitted`. A context the connection didn't create has no dialog policy, so its dialogs wait for a handler or the user. The one exception is a launch's `defaultContext`: the launch layer applies those options to the default context for the connection's life, as `newContext` applies its own, so the startup page, where there is one, and every page opened in the default context are controlled, under the dialog policy and downloads the options give. The context stays the browser's: closing the layer releases what the options set and never removes it. Options only creating a context sets are refused before the browser starts (`clientCertificates`, `requestTiming`, and `requestSizes` as `Unsupported`, `storageStateTracking` as `InvalidInput`), except `acceptInsecureCerts`, which every launch sets for the default context alone, and `proxy`, which every launch sets as the whole browser's: Chromium's `--proxy-server` and `--proxy-bypass-list`, the Firefox session's `proxy` capability, and stock WebKit's first process's environment. A launch refuses a proxy as the backend's `newContext` does, and the default context answers the proxy's challenges with its credentials. Connecting and attaching take no such option. A launch layer's error is therefore `BrowserError | UserContextError | Deadline.Timeout`.
 - **One concept, two lifetimes.** Creation options are declarations held for the context's whole life, made before its first page; `emulate` and `grant` are the same declarations, scoped. So viewport, locale, and timezone live in `Emulation`, not as separate options. `focus: "emulated"` is the focus override, which Firefox lacks; launched WebKit gives each page the system's focus, which every page keeps only on a display with no window manager, such as Xvfb, and fails with `Unsupported` where a window manager took focus from the browser's other emulated pages, in any context: creating the page, or for a popup, every operation on it but closing it and answering its dialogs.
@@ -730,7 +731,7 @@ interface Locator extends ReadonlyLocator {             // queries, chainers and
   scrollIntoView(options?: ActionOptions | undefined): Effect<void, LocatorError>    // the toolkit's scroll
   fill(value: string | Redacted<string>, options?: ActionOptions | undefined): Effect<void, LocatorError>
   press(key: Keyboard.Key | string, options?: PressOptions | undefined): Effect<void, LocatorError>   // modifiers
-  pressSequentially(text: string | Redacted<string>, options?: TypeOptions | undefined): Effect<void, LocatorError>   // delay default 0
+  pressSequentially(text: string | Redacted<string>, options?: TypeOptions | undefined): Effect<void, LocatorError>   // finite, non-negative delay, default 0, or InvalidInput
   dispatchEvent(type: string, options?: DispatchEventOptions | undefined): Effect<void, LocatorError> // untrusted native event; explicit eventClass (default Event), init by value
   selectOption(choice: SelectOption | ReadonlyArray<SelectOption>, options?: ActionOptions | undefined): Effect<ReadonlyArray<string>, LocatorError>   // { value } | { label } | { index }: exactly one, always stated; succeeds with the values of the chosen options selected after it, in document order
   setInputFiles(files: FileInput.FileInput | ReadonlyArray<FileInput.FileInput>, options?: ActionOptions | undefined): Effect<void, LocatorError>
@@ -857,7 +858,7 @@ Focus or selection handlers can change the resulting selection. The action does 
 // Keyboard: keys to whatever has focus; input to one page is serialized
 interface Keyboard {
   press(key: Key | string, options?: PressOptions | undefined): Effect<void, KeyboardError>   // modifiers
-  pressSequentially(text: string | Redacted<string>, options?: TypeOptions | undefined): Effect<void, KeyboardError>   // delay default 0
+  pressSequentially(text: string | Redacted<string>, options?: TypeOptions | undefined): Effect<void, KeyboardError>   // finite, non-negative delay, default 0, or InvalidInput
   insertText(text: string | Redacted<string>): Effect<void, KeyboardError>   // no key events, as an input method
   hold(key: Key | string): Effect<HeldKey, KeyboardError, Scope>
 }
