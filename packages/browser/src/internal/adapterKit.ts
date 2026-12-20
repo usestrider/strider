@@ -94,7 +94,7 @@ export interface Ending {
   closes?: number | undefined
 }
 
-/** Why targets end when the connection does: the browser's reason once it is closing, else `ConnectionLost`. */
+/** Gives the reason for an explicit or scope close first, then the observed process reason, and finally `ConnectionLost`. */
 export const closed = (ending: Ending): Target.CloseReason =>
   ending.browserEnd ?? ending.processEnd ?? new Target.ConnectionLost({})
 
