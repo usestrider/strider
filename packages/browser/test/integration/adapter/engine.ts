@@ -3653,6 +3653,81 @@ export const engine = (backend: Backend) =>
             )
           }), timeout)
 
+        it.effect("omits skipped direct text and pseudo-elements from names and snapshots", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>
+.skip { content-visibility: hidden }
+.generated::before { content: "Before " }
+.generated::after { content: " After" }
+</style>
+<button class="skip generated">Button</button>
+<div class="skip generated">Block</div>
+<button><span class="skip generated">Inline</span></button>
+<button class="skip generated" style="display:contents">Contents</button>
+<select><option class="skip">Option</option></select>`
+            )
+            const option = role("option", text("Option", true))
+            const query = (step: ReturnType<typeof role>) =>
+              send({ op: "count", steps: [step] }).pipe(Effect.map(count))
+            const namedOption = yield* query(option)
+            const hiddenOption = yield* query({ ...option, includeHidden: true })
+            const hiddenButton = yield* query(role("button", text("Before Button After", true), true))
+            const snapshots = yield* Effect.forEach([false, true], (interactivity) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+                assert(snapshot._tag === "Snapshot")
+                const summarize = (node: typeof snapshot.root): unknown => [
+                  node.role._tag === "Aria" ? node.role.role : node.role._tag,
+                  node.name._tag === "None" ? null : node.name.value,
+                  node.children.map(summarize)
+                ]
+                return snapshot.root.children.map(summarize)
+              }))
+            const children = [
+              ["button", null, []],
+              ["button", "Before Inline After", []],
+              ["button", "Before Contents After", []],
+              ["combobox", null, [["option", null, []]]]
+            ]
+            assert.deepStrictEqual(
+              { namedOption, hiddenOption, hiddenButton, snapshots },
+              { namedOption: 0, hiddenOption: 1, hiddenButton: 1, snapshots: [children, children] }
+            )
+          }), timeout)
+
+        it.effect("retains hidden references and visible owned content when rendering is skipped", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>.skip { content-visibility: hidden }</style>
+<div id="shown" class="skip">Skipped label</div>
+<div class="skip"><div id="hidden" class="skip">Hidden <span>label</span></div></div>
+<button data-t aria-labelledby="shown" aria-label="Fallback"></button>
+<button data-t aria-labelledby="hidden"></button>
+<button data-t id="owner" class="skip" aria-owns="owned">Skipped owner text</button>
+<strong id="owned">Owned text</strong>`
+            )
+            const names = namesOf(yield* send(marked))
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "#owner" }],
+              interactivity: false,
+              depth: null
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(
+              [
+                names,
+                snapshot.root.children.map((child) =>
+                  child.role
+                )
+              ],
+              [["Fallback", "Hidden label", "Owned text"], [{ _tag: "Aria", role: "strong" }]]
+            )
+          }), timeout)
+
         it.effect("keeps a hidden select's explicitly visible option out of snapshots", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
