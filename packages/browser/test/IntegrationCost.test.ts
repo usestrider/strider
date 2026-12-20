@@ -132,6 +132,90 @@ describe("integration cost", () => {
       assert.deepStrictEqual(targets, [{ ...cases[0]!, kind: "changed" }])
     })
 
+    it("keeps integration selection complete with an unrelated generated-title unit edit", () => {
+      const integrationFile = "test/integration/Firefox.test.ts"
+      const unitFile = "test/Replay.test.ts"
+      const sources = new Map([
+        [integrationFile, "it(\"clicks\", () => changed())"],
+        [unitFile, "it(replay.name, () => changed())"]
+      ])
+      const diff = new Map<string, Array<[number, number]>>([[integrationFile, [[1, 1]]], [unitFile, [[1, 1]]]])
+      const entry: Listed = { job: "firefox", file: integrationFile, name: "clicks" }
+
+      assert.deepStrictEqual(selection(diff, (file) => sources.get(file), [entry], [entry]), {
+        targets: [{ ...entry, kind: "changed" }],
+        removed: [],
+        notes: [],
+        complete: true
+      })
+    })
+
+    it("reports incomplete selection for a generated-title edit in a transitive integration import", () => {
+      const integrationFile = "test/integration/Firefox.test.ts"
+      const sharedFile = "test/sharedReplay.ts"
+      const sources = new Map([
+        [integrationFile, "import { register } from \"./slice.ts\"\nregister(\"replays clicks\")"],
+        ["test/integration/slice.ts", "export { register } from \"../sharedReplay.ts\""],
+        [sharedFile, "export const register = (name: string) => it(name, () => changed())"]
+      ])
+      const diff = new Map<string, Array<[number, number]>>([[sharedFile, [[1, 1]]]])
+      const entry: Listed = { job: "firefox", file: integrationFile, name: "replays clicks" }
+
+      assert.deepStrictEqual(selection(diff, (file) => sources.get(file), [entry], [entry]), {
+        targets: [],
+        removed: [],
+        notes: [`A changed case at \`${sharedFile}:1\` has no literal title to select it by.`],
+        complete: false
+      })
+    })
+
+    it("selects changed cases and reports generated titles through a dynamic integration import", () => {
+      const integrationFile = "test/integration/Firefox.test.ts"
+      const sharedFile = "test/integration/cases.ts"
+      const sources = new Map([
+        [integrationFile, "const { register } = await import(\"./cases.ts\")\nregister()"],
+        [
+          sharedFile,
+          [
+            "export const register = (name = \"replays clicks\") => {",
+            "  it(name, () => changed())",
+            "  it(\"scrolls\", () => changed())",
+            "}"
+          ].join("\n")
+        ]
+      ])
+      const diff = new Map<string, Array<[number, number]>>([[sharedFile, [[2, 3]]]])
+      const scrolling: Listed = { job: "firefox", file: integrationFile, name: "scrolls" }
+      const cases: Array<Listed> = [{ ...scrolling, name: "replays clicks" }, scrolling]
+
+      assert.deepStrictEqual(selection(diff, (file) => sources.get(file), cases, cases), {
+        targets: [{ ...scrolling, kind: "changed" }],
+        removed: [],
+        notes: [`A changed case at \`${sharedFile}:2\` has no literal title to select it by.`],
+        complete: false
+      })
+    })
+
+    it("reports parse failures reachable from a newly listed file", () => {
+      const integrationFile = "test/integration/FirefoxNew.test.ts"
+      const sharedFile = "test/shared.ts"
+      const unitFile = "test/Unrelated.test.ts"
+      const sources = new Map([
+        [integrationFile, "import \"../shared.ts\""],
+        [sharedFile, "it("],
+        [unitFile, "it("]
+      ])
+      const diff = new Map<string, Array<[number, number]>>([[sharedFile, [[1, 1]]], [unitFile, [[1, 1]]]])
+      const entry: Listed = { job: "firefox", file: integrationFile, name: "clicks" }
+
+      assert.deepStrictEqual(selection(diff, (file) => sources.get(file), [entry], []), {
+        targets: [{ job: "firefox", file: integrationFile, kind: "new" }],
+        removed: [],
+        notes: [`\`${sharedFile}\` couldn't be parsed, so the cases it changes weren't selected.`],
+        complete: false
+      })
+    })
+
     it("keeps the enclosing suite when two changed-call candidates share a title", () => {
       const source = [
         "describe(\"first\", () => {",

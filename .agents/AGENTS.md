@@ -169,14 +169,17 @@ A dispatched run (not the nightly) also measures what the branch adds, with `scr
 `cost`, on by default): it lists the cases with `vitest list` at the head and at the merge base with the open pull
 request's base (or the `cost_base` input), and runs, `cost_runs` times (a positive integer, 5 by default) in each Linux job that has any,
 the new files whole and the new and changed cases by their exact full names, a file at a time, reading the timing
-reporter's snapshots. A case is changed when the diff touches its `it`/`test` call (curried ones such as `it.skipIf(…)(…)`
-and `it.each(…)(…)` included), found in the file's TypeScript syntax tree, in its file or in a module the file imports
-directly or through others, such as a shared slice; the call's title and those of the suites it's registered in select
-it, so a same-named case in another suite isn't. A suite without a literal title may add any names, and so may the
-suites of a file that imports the module; placeholders match anything only in `each` and `for` titles. A touched call
-whose own title isn't a literal, or a file that can't be parsed, is listed as not measured. A deleted file's cases count as
-removed. It writes one comment on the pull request, marked `<!-- integration-cost -->`, which later runs edit (and
-reduce to one line once nothing changes), and the same report to the job summary. When the plan couldn't be made or
+reporter's snapshots. The planner checks changed lines under `packages/browser/test` for touched calls in files listed
+at the head, including newly listed files, and in modules reached directly or transitively through relative static
+imports, re-exports and dynamic `import()` calls with string literals. A case is changed when the diff touches its
+`it`/`test` call (curried ones such as `it.skipIf(…)(…)` and `it.each(…)(…)` included). The planner finds the call
+in the file's TypeScript syntax tree and selects it by its title and the titles of the suites it is registered in.
+Fixed suite titles distinguish same-named cases in different suites in the case's own file. A suite without a literal
+title may add any names, and so may the suites of a file that imports the module. Placeholders match anything only
+in `each` and `for` titles. A touched call with a generated title or a parse failure in a changed, reachable file makes
+selection incomplete. A deleted file's cases count as removed. It writes one comment on the pull request, marked
+`<!-- integration-cost -->`, which later runs edit (and reduce to one line once nothing changes), and the same report
+to the job summary. When the plan couldn't be made or
 read, or it found nothing to measure but couldn't list a job's cases at both commits or select every touched case, the
 comment says the cost is unavailable and why, rather than that nothing changed. The table gives each case's or file's median
 and range in seconds per job, how its runs ended (only passed runs are timed), and a changed case's time in the last

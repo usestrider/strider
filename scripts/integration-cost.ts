@@ -4,6 +4,8 @@
  *
  * - `plan [--base <ref>] [--out <file>]`: the cases the branch adds, changes or removes against the merge base with its
  *   pull request's base (or `--base`), listed per Linux job with `vitest list` at both commits.
+ *   Touched calls are checked in files listed at the head and in modules reached through relative static imports,
+ *   re-exports and dynamic `import()` calls with string literals.
  * - `measure --plan <file> --job <job> [--runs <n>] [--out <dir>]`: runs one job's new files whole, and its new and
  *   changed cases by exact full name a file at a time, `n` times (a positive integer, defaulting to 5), keeping the
  *   timing reporter's snapshot of each run.
@@ -28,12 +30,14 @@ import { tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import type { parseAst as ParseAst } from "rolldown/parseAst"
+import type { Visitor as AstVisitor } from "rolldown/utils"
 import { fetchEvidence, jobs, type Snapshot, summarize } from "./integration-budget.ts"
 
+const require = createRequire(import.meta.url)
 let cachedParseAst: typeof ParseAst | undefined
 const loadParseAst = (): typeof ParseAst => {
   if (cachedParseAst === undefined) {
-    cachedParseAst = (createRequire(import.meta.url)("rolldown/parseAst") as { parseAst: typeof ParseAst }).parseAst
+    cachedParseAst = (require("rolldown/parseAst") as { parseAst: typeof ParseAst }).parseAst
   }
   return cachedParseAst
 }
@@ -64,8 +68,9 @@ export interface Plan {
   removed: Array<Listed>
   notes: Array<string>
   /**
-   * Whether every job was listed at both commits and every touched file and call was selected (no unparsed files or
-   * touched calls without a literal title): an empty plan that isn't complete is no evidence of no changes.
+   * Whether every job was listed at both commits and touched-call analysis of files reachable from the head listings
+   * reported no parse failures or missing literal titles. An empty plan with incomplete selection leaves the cost
+   * unavailable.
    */
   complete: boolean
 }
@@ -209,7 +214,7 @@ export function testCalls(source: string): Array<TestCall> {
   return calls.sort((a, b) => a.span[0] - b.span[0] || b.span[1] - a.span[1])
 }
 
-/** The relative imports and re-exports of a module, resolved against its file. */
+/** Relative paths from static imports, re-exports and string literals in dynamic imports, resolved against the file. */
 export function imports(file: string, source: string): Array<string> {
   if (source === "") return []
   const parseAst = loadParseAst()
@@ -219,13 +224,20 @@ export function imports(file: string, source: string): Array<string> {
   } catch {
     return []
   }
-  return ast.body.flatMap((statement) =>
-    (statement.type === "ImportDeclaration" || statement.type === "ExportAllDeclaration" ||
-        statement.type === "ExportNamedDeclaration") &&
-      typeof statement.source?.value === "string" && /^\.{1,2}\//.test(statement.source.value)
-      ? [join(dirname(file), statement.source.value)]
-      : []
-  )
+  const paths: Array<string> = []
+  const add = (source: Node | null | undefined) => {
+    if (source?.type === "Literal" && typeof source.value === "string" && /^\.{1,2}\//.test(source.value)) {
+      paths.push(join(dirname(file), source.value))
+    }
+  }
+  const { Visitor } = require("rolldown/utils") as { Visitor: typeof AstVisitor }
+  new Visitor({
+    ImportDeclaration: (node) => add(node.source),
+    ExportAllDeclaration: (node) => add(node.source),
+    ExportNamedDeclaration: (node) => add(node.source),
+    ImportExpression: (node) => add(node.source)
+  }).visit(ast)
+  return paths
 }
 
 // Room for the suites of a file that imports the module, which the module can't see
@@ -274,6 +286,12 @@ export function touchedCalls(
   return { titles, untitled, unparsed }
 }
 
+const reachableFiles = (roots: Iterable<string>, importsOf: (file: string) => Array<string>): Set<string> => {
+  const seen = new Set(roots)
+  for (const file of seen) for (const imported of importsOf(file)) seen.add(imported)
+  return seen
+}
+
 /**
  * The plan's targets and removed cases: a file the base doesn't list is measured whole, a case it doesn't list is new,
  * and a case whose full name matches a touched test call in its own file, or in any module the file imports, directly
@@ -294,13 +312,11 @@ export function select(
   const patterns = new Map<string, Array<RegExp>>()
   const patternsOf = (file: string) => {
     if (!patterns.has(file)) {
-      const seen = new Set([file])
-      for (const module of seen) for (const next of importsOf(module)) seen.add(next)
       // Only a module the file imports can be registered in suites outside it, so the file's own patterns lose the
       // names they allow before its suites
       patterns.set(
         file,
-        Array.from(seen).flatMap((module) =>
+        Array.from(reachableFiles([file], importsOf)).flatMap((module) =>
           (touched.get(module) ?? []).map((pattern) =>
             module === file && pattern.source.startsWith(outside)
               ? new RegExp(`^${pattern.source.slice(outside.length)}`, pattern.flags)
@@ -323,8 +339,7 @@ export function select(
 
 /**
  * The plan's selection from the jobs' listings: its targets and removed cases, the notes on what it couldn't select,
- * and whether it selected every touched case, which a touched call without a literal title or a file that couldn't be
- * parsed prevents.
+ * and whether touched-call analysis of the head's listed files and their dependencies completed without diagnostics.
  */
 export function selection(
   diff: Map<string, Array<[number, number]>>,
@@ -332,12 +347,22 @@ export function selection(
   head: Array<Listed>,
   base: Array<Listed>
 ): Pick<Plan, "targets" | "removed" | "notes" | "complete"> {
-  const { titles, unparsed, untitled } = touchedCalls(diff, read)
+  const dependencies = new Map<string, Array<string>>()
+  const importsOf = (file: string) => {
+    const cached = dependencies.get(file)
+    if (cached !== undefined) return cached
+    const imported = imports(file, read(file) ?? "")
+    dependencies.set(file, imported)
+    return imported
+  }
+  const reachable = reachableFiles(head.map((c) => c.file), importsOf)
+  const reachableDiff = new Map(Array.from(diff).filter(([file]) => reachable.has(file)))
+  const { titles, unparsed, untitled } = touchedCalls(reachableDiff, read)
   const notes = [
     ...untitled.map((at) => `A changed case at \`${at}\` has no literal title to select it by.`),
     ...unparsed.map((file) => `\`${file}\` couldn't be parsed, so the cases it changes weren't selected.`)
   ]
-  const { removed, targets } = select(head, base, titles, (file) => imports(file, read(file) ?? ""))
+  const { removed, targets } = select(head, base, titles, importsOf)
   return { targets, removed, notes, complete: notes.length === 0 }
 }
 
