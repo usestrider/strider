@@ -286,9 +286,13 @@ export interface ScreenshotChecks {
  * `ControlScreenshotOptions`' `caret: "initial"`.
  *
  * A clip or an element is captured beyond the viewport unless `beyondViewport` is `false`, which cuts it to the
- * part the viewport shows. The clip's coordinates stay relative to the page. At CSS scale, Chromium and Firefox
- * expand any intersecting side shorter than one CSS pixel to one pixel and move the clip inward at the edge.
- * A clip's `scale` multiplies the image's pixels after `scale: "css"` or `"device"` sets them.
+ * part the viewport shows. The clip's coordinates stay relative to the page. A clip's `scale` multiplies the
+ * image's pixels after `scale: "css"` or `"device"` sets them.
+ *
+ * Chromium expands a clip side that overlaps the capture area but would round to zero image pixels at the
+ * requested scale. It moves that side inward when needed to keep a pixel at the edge. A clip that fits the
+ * viewport can include visible scrollbars. Clips beyond the viewport use the scrollable document's bounds.
+ * Firefox expands a positive intersection shorter than one CSS pixel and moves it inward at CSS scale.
  *
  * **Gotchas**
  *
@@ -340,8 +344,9 @@ export type ScreenshotOptions = ScreenshotFormat & {
    * unless `beyondViewport` is `false`, never by scrolling. The element is measured once it is visible and its box
    * stable, as `checks` says. A clip without a positive width and height fails the capture with `InvalidInput`, and
    * so does an element's box with `checks` that don't wait for it to be visible. Firefox can't capture an image wider or taller than 65535 pixels: a
-   * larger area fails the capture with `InvalidInput` naming `area`, with Firefox's message. At CSS scale,
-   * both Chromium and Firefox refuse a clip wholly outside the capture area.
+   * larger area fails the capture with `InvalidInput` naming `area`, with Firefox's message. Chromium refuses a
+   * clip that misses the capture area with `InvalidInput` naming `area`. Firefox reports a clip wholly outside its
+   * document capture area as `BackendFailure` with kind `Rejected`.
    *
    * @default "viewport"
    */
@@ -384,7 +389,8 @@ export type ScreenshotOptions = ScreenshotFormat & {
    */
   readonly omitBackground?: boolean | undefined
   /**
-   * Whether a clip or an element is captured beyond the viewport: `false` cuts it to the part the viewport shows.
+   * Whether a clip or an element is captured beyond the viewport. `false` cuts it to the visible content,
+   * excluding scrollbars.
    * An area wholly out of view then fails the capture with `InvalidInput`, and so does `"fullPage"`. It changes
    * nothing on `"viewport"`.
    *

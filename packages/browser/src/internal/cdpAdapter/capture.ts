@@ -115,30 +115,43 @@ export const guard = <A, E, R>(
 const layoutMetrics = (session: ProtocolClient.Session) =>
   Kit.protocol(Page.getLayoutMetrics().pipe(Protocol.on(session)))
 
-const inViewport = (viewport: Page.VisualViewport, clip: DOM.Rect): boolean =>
-  clip.x >= viewport.pageX && clip.y >= viewport.pageY &&
-  clip.x + clip.width <= viewport.pageX + viewport.clientWidth &&
-  clip.y + clip.height <= viewport.pageY + viewport.clientHeight
+const contains = (area: DOM.Rect, clip: DOM.Rect): boolean =>
+  clip.x >= area.x && clip.y >= area.y &&
+  clip.x + clip.width <= area.x + area.width && clip.y + clip.height <= area.y + area.height
 
-/** Chromium can leave a CSS-scale capture of less than one pixel on either axis unanswered. */
-const cssClip = (clip: DOM.Rect, area: DOM.Rect): DOM.Rect | undefined => {
-  const right = area.x + area.width
-  const bottom = area.y + area.height
-  const x = Math.max(area.x, clip.x)
-  const y = Math.max(area.y, clip.y)
-  const width = Math.min(right, clip.x + clip.width) - x
-  const height = Math.min(bottom, clip.y + clip.height) - y
-  if (!(width > 0 && height > 0)) return undefined
-  if (width >= 1 && height >= 1) return clip
-  const wholeWidth = Math.max(1, width)
-  const wholeHeight = Math.max(1, height)
-  // Move an enlarged side inward so the capture still ends within the area it intersects.
-  return {
-    x: Math.min(x, right - wholeWidth),
-    y: Math.min(y, bottom - wholeHeight),
-    width: wholeWidth,
-    height: wholeHeight
-  }
+const visualBounds = (viewport: Page.VisualViewport): DOM.Rect => ({
+  x: viewport.pageX,
+  y: viewport.pageY,
+  width: viewport.clientWidth,
+  height: viewport.clientHeight
+})
+
+/** Chromium can leave a capture unanswered when the scaled surface rounds to zero on either axis. */
+const captureAxis = (
+  start: number,
+  size: number,
+  areaStart: number,
+  areaSize: number,
+  pixelsPerCssPixel: number
+): readonly [start: number, size: number] | undefined => {
+  const areaEnd = areaStart + areaSize
+  const inside = Math.max(start, areaStart)
+  const overlap = Math.min(start + size, areaEnd) - inside
+  if (!(overlap > 0)) return undefined
+  if (Math.round(overlap * pixelsPerCssPixel) >= 1) return [start, size]
+  // Expand to one output pixel and move inward at the far edge.
+  const expanded = Math.min(1 / pixelsPerCssPixel, areaSize)
+  if (Math.round(expanded * pixelsPerCssPixel) < 1) return undefined
+  return [Math.min(inside, areaEnd - expanded), expanded]
+}
+
+const captureClip = (clip: DOM.Rect, area: DOM.Rect, pixelsPerCssPixel: number): DOM.Rect | undefined => {
+  const horizontal = captureAxis(clip.x, clip.width, area.x, area.width, pixelsPerCssPixel)
+  const vertical = captureAxis(clip.y, clip.height, area.y, area.height, pixelsPerCssPixel)
+  if (horizontal === undefined || vertical === undefined) return undefined
+  const [x, width] = horizontal
+  const [y, height] = vertical
+  return { x, y, width, height }
 }
 
 export const screenshot = Effect.fnUntraced(
@@ -194,28 +207,9 @@ export const screenshot = Effect.fnUntraced(
               })
             )
             const viewport = metrics.cssVisualViewport
-            const cssViewport = options.scale === "css" && !options.fullPage && clip === undefined
-            if (options.scale === "css" && clip !== undefined) {
-              const area = inViewport(viewport, clip)
-                ? { x: viewport.pageX, y: viewport.pageY, width: viewport.clientWidth, height: viewport.clientHeight }
-                : metrics.cssContentSize
-              clip = cssClip(clip, area)
-              if (clip === undefined) {
-                return yield* Effect.fail(
-                  new Adapter.AdapterError({
-                    reason: new Reason.InvalidInput({
-                      input: "area",
-                      expected: "a clip with a positive intersection with the capture area",
-                      hint: "the clip has no area within the page"
-                    })
-                  })
-                )
-              }
-            }
-            if (options.fullPage && clip === undefined) {
-              clip = { x: 0, y: 0, width: metrics.cssContentSize.width, height: metrics.cssContentSize.height }
-            }
-            if (options.scale === "css") {
+            const css = options.scale === "css"
+            let viewportBounds: DOM.Rect | undefined
+            if (css || clip !== undefined) {
               const document = state.navigables.get(id)?.document
               if (document === undefined) return yield* Effect.fail(Kit.ended({ _tag: "Page", id }))
               const realm = yield* Evaluation.ensureRealm(state, document.id, {
@@ -241,22 +235,47 @@ export const screenshot = Effect.fnUntraced(
                   Kit.undecodable("Runtime.callFunctionOn", "the viewport size and pixel ratio")
                 )
               }
-              scale /= ratio
-              if (cssViewport) {
+              if (css) scale /= ratio
+              if (!options.fullPage || clip !== undefined) {
                 // CDP's visual viewport excludes classic scrollbars. Add their layout-space gutters in visual
                 // viewport coordinates, keeping the visual viewport's origin and bounds under page scaling.
                 const layout = metrics.cssLayoutViewport
+                const visual = visualBounds(viewport)
                 const gutter = (inner: number, client: number) => Math.max(0, inner - client) / viewport.scale
-                clip = {
-                  x: viewport.pageX,
-                  y: viewport.pageY,
-                  width: viewport.clientWidth + gutter(innerWidth, layout.clientWidth),
-                  height: viewport.clientHeight + gutter(innerHeight, layout.clientHeight)
+                viewportBounds = {
+                  ...visual,
+                  width: visual.width + gutter(innerWidth, layout.clientWidth),
+                  height: visual.height + gutter(innerHeight, layout.clientHeight)
+                }
+                if (clip === undefined) {
+                  clip = viewportBounds
+                } else {
+                  const area = options.clipToViewport === true
+                    ? visual
+                    : contains(viewportBounds, clip)
+                    ? viewportBounds
+                    : metrics.cssContentSize
+                  const pixelsPerCssPixel = options.clipScale * (css ? 1 : ratio)
+                  clip = captureClip(clip, area, pixelsPerCssPixel)
+                  if (clip === undefined) {
+                    return yield* Effect.fail(
+                      new Adapter.AdapterError({
+                        reason: new Reason.InvalidInput({
+                          input: "area",
+                          expected: "a clip with a capturable intersection",
+                          hint: "the clip and capture area do not share enough space for one image pixel on each axis"
+                        })
+                      })
+                    )
+                  }
                 }
               }
             }
-            // The viewport clip already fits the surface. Capturing beyond it would hide scrollbars and reflow the page.
-            const fitsViewport = cssViewport || clip !== undefined && inViewport(viewport, clip)
+            if (options.fullPage && clip === undefined) {
+              clip = { x: 0, y: 0, width: metrics.cssContentSize.width, height: metrics.cssContentSize.height }
+            }
+            // Capturing beyond the viewport would hide scrollbars and reflow the page.
+            const fitsViewport = clip !== undefined && contains(viewportBounds ?? visualBounds(viewport), clip)
             if (options.omitBackground && options.format !== "jpeg") {
               overridden = true
               yield* Kit.protocol(

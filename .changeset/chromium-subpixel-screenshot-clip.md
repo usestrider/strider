@@ -2,5 +2,5 @@
 "@usestrider/browser": patch
 ---
 
-On Chromium, CSS-scale screenshots expand a positive subpixel clip side to one CSS pixel and shift it inward at the
-edge of the capture area. A clip that overlaps the last pixel can now capture it without timing out.
+Chromium screenshots at CSS and device scale now expand a clip side that would round to zero image pixels. The clip
+moves inward as needed to capture a pixel at the edge, and clips inside the viewport can include its scrollbars.
