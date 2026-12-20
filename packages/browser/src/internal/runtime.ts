@@ -1339,6 +1339,10 @@ const stepsFilterVisibility = (steps: ReadonlyArray<Engine.Step>): boolean =>
     }
   })
 
+/** Matchers that use the routed visibility themselves. Viewport intersection comes from the browser's observer. */
+const matcherUsesEmbeddingVisibility = (expectation: Engine.Expectation): boolean =>
+  expectation._tag === "Visible" || expectation._tag === "Hidden"
+
 /** Whether `expectation` requires at least one matching element to pass. */
 const positiveExpectation = (expectation: Engine.Expectation): boolean => {
   switch (expectation._tag) {
@@ -1478,7 +1482,7 @@ const sendRoutedImpl = (
         const blockingIndex = route._tag === "Entered" ? blockingHopIndex(request, last, routed.hops) : undefined
         const watchEmbedding = route._tag === "Entered" && shown.frameShown !== undefined &&
             request.op === "expect" && request.cap > 0 && blockingIndex === undefined &&
-            ((request.expectation._tag === "Hidden" && shown.frameShown === "visible") ||
+            ((shown.frameShown === "visible" && matcherUsesEmbeddingVisibility(request.expectation)) ||
               stepsFilterVisibility(last) || routed.hops.some((hop) => stepsFilterVisibility(hop.steps)))
           ? Deferred.makeUnsafe<number>()
           : undefined

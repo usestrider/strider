@@ -114,6 +114,8 @@ export const toBeDetached: Matcher<Locator.ReadonlyLocator> = (locator) => Expec
  * **Details**
  *
  * An element with `opacity: 0` on itself or any ancestor counts as hidden, so this waits for it to become visible.
+ * Inside a frame, the match and every iframe along its path must be visible. The wait responds to changes in
+ * those iframes, including across origins.
  *
  * **Example** (Waiting for a welcome message)
  *

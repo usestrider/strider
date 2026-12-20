@@ -4,7 +4,9 @@
  */
 import { assert } from "@effect/vitest"
 import { Deadline, Expect } from "@usestrider/browser"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as BrowserClock from "../../../src/internal/browserClock.ts"
 import * as Engine from "../../../src/internal/engine.ts"
@@ -344,6 +346,82 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
           `assertion completed and timing was read ${timing.afterHide} ms after the iframe hid during a ${timing.cap} ms child round`
         )
       }
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a visible expectation pending when its cross-site iframe hides before the target shows", () =>
+    Effect.gen(function*() {
+      const { crossSite, origin } = yield* site
+      const page = yield* newPage
+      const child = fixtureUrl(
+        crossSite,
+        `<button hidden>Add</button>
+<script>
+  addEventListener("message", ({ data }) => {
+    if (data !== "show-button") return;
+    const button = document.querySelector("button");
+    button.hidden = false;
+    button.dataset.shown = "true";
+  });
+</script>`
+      )
+      yield* page.goto(
+        fixtureUrl(
+          origin,
+          `<iframe src="${child}"></iframe>
+<script>
+  addEventListener("message", ({ data, source }) => {
+    if (data !== "waiting-for-visible") return;
+    document.querySelector("iframe").style.visibility = "hidden";
+    source.postMessage("show-button", ${JSON.stringify(crossSite)});
+  });
+</script>`
+        ),
+        { waitUntil: "load" }
+      )
+
+      const iframe = page.locator("iframe")
+      const button = page.frame(iframe).locator("button")
+      assert(iframe instanceof LocatorImpl)
+      const adapter = iframe.owner.runtime.model.adapter
+      const evaluate = adapter.evaluate
+      const blocked = yield* Deferred.make<void>()
+      let started = false
+      const evaluateDuringWait: typeof evaluate = (realm, call) => {
+        const argument = call.arguments[0]
+        const request = call.functionDeclaration === Engine.run && argument?._tag === "Value" &&
+            argument.value.type === "string"
+          ? JSON.parse(argument.value.value) as Engine.Request
+          : undefined
+        if (request?.op === "frameVisibility" && request.current === "hidden") {
+          return Deferred.succeed(blocked, undefined).pipe(Effect.andThen(evaluate(realm, call)))
+        }
+        if (started || request?.op !== "expect" || request.expectation._tag !== "Visible" || request.cap <= 0) {
+          return evaluate(realm, call)
+        }
+        started = true
+        return evaluate(realm, {
+          ...call,
+          functionDeclaration: `function(request) {
+            const pending = (${Engine.run})(request);
+            top.postMessage("waiting-for-visible", ${JSON.stringify(origin)});
+            return pending;
+          }`
+        })
+      }
+      yield* Effect.acquireRelease(
+        Effect.sync(() => Object.assign(adapter, { evaluate: evaluateDuringWait })),
+        () => Effect.sync(() => Object.assign(adapter, { evaluate }))
+      )
+
+      const visible = yield* button.pipe(Expect.toBeVisible, Deadline.within("3 seconds"), Effect.forkChild)
+      yield* Effect.raceFirst(
+        Deferred.await(blocked),
+        Fiber.join(visible).pipe(Effect.map(() => assert.fail("toBeVisible passed while its iframe was hidden")))
+      )
+      yield* button.pipe(Expect.toHaveAttribute("data-shown", "true"), Deadline.within("1 second"))
+      assert.isUndefined(visible.pollUnsafe())
+      yield* page.evaluateInMainWorld(() => document.querySelector("iframe")!.removeAttribute("style"))
+      yield* Fiber.join(visible)
     }).pipe(Effect.scoped))
 
   it.effect("wakes waiting toBeVisible and click promptly when an outer document unhides an iframe", () =>

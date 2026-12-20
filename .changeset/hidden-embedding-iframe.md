@@ -2,4 +2,4 @@
 "@usestrider/browser": patch
 ---
 
-Wake pending `Expect.toBeHidden` checks and expectations on visibility-filtered locators when an embedding iframe changes visibility, including across origins. Both `visible: true` and `visible: false` filters respond to iframe changes, including inside composed locators. Changes inside the locator's own frame still wake the wait directly.
+Refresh pending `Expect.toBeVisible`, `Expect.toBeHidden`, and visibility-filtered locator checks when an embedding iframe changes visibility, including across origins. `toBeVisible` keeps waiting if an iframe hides before the target appears. Both `visible: true` and `visible: false` filters respond to iframe changes, including in composed locators and when selecting an iframe.
