@@ -113,6 +113,9 @@ const berlinPhone = Effect.fn("berlinPhone")(function*() {
 }, Effect.scoped)
 ```
 
+On Chromium, `cpuSlowdown` accepts finite factors of at least `1`, including fractional factors. A factor of `1`
+means full speed. An invalid factor fails with `InvalidInput` before any emulation settings are applied.
+
 `page.viewportSize` reads the configured width and height, returning `None` when no viewport is declared.
 It follows page, context, and browser declaration precedence, and release restores the next setting.
 It does not measure the window or document layout, and is available with inspect access.

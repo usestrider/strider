@@ -168,9 +168,10 @@ describe("Page.emulate", () => {
       declare: (_scope, declaration) =>
         Effect.sync(() => {
           declared.push(declaration)
-          return "network-override" as Adapter.RegistrationId
+          return "emulation-override" as Adapter.RegistrationId
         })
     })
+
   const invalidNetwork = [
     ...invalidFiniteDurations.map(([label, latency]) =>
       [
@@ -207,6 +208,37 @@ describe("Page.emulate", () => {
         assert.deepStrictEqual(declared, [{
           _tag: "Override",
           override: { _tag: "NetworkConditions", ...network },
+          retiring: undefined
+        }])
+      }).pipe(Effect.scoped, Effect.provide(recordDeclarations(declared)))
+    })
+  }
+
+  it.effect("rejects Infinity as a CPU slowdown factor before declaring an override", () => {
+    const declared: Array<Adapter.Declaration> = []
+    return Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const result = yield* page.emulate({ cpuSlowdown: Infinity }).pipe(Effect.result)
+      assert(Result.isFailure(result), inspect({ result, declared }, { depth: 3 }))
+      assert(result.failure._tag === "DeclarationError", inspect(result.failure))
+      assert.deepInclude(result.failure.reason, {
+        _tag: "InvalidInput",
+        input: "cpuSlowdown",
+        expected: "a finite factor of at least 1"
+      })
+      assert.deepStrictEqual(declared, [])
+    }).pipe(Effect.scoped, Effect.provide(recordDeclarations(declared)))
+  })
+
+  for (const cpuSlowdown of [1, 1.5]) {
+    it.effect(`passes through a CPU slowdown factor of ${cpuSlowdown}`, () => {
+      const declared: Array<Adapter.Declaration> = []
+      return Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* page.emulate({ cpuSlowdown })
+        assert.deepStrictEqual(declared, [{
+          _tag: "Override",
+          override: { _tag: "CpuThrottling", rate: cpuSlowdown },
           retiring: undefined
         }])
       }).pipe(Effect.scoped, Effect.provide(recordDeclarations(declared)))
