@@ -99,7 +99,7 @@ Browser-reported URLs that cannot be parsed become `about:blank` rather than end
 
 A page is open from its first commit. `createPage` replies once the page is ready, so `PageReady` adds nothing for a page added unheld. For one added held, it is what publishes the page.
 
-The end of a browser connection closes the lifetimes still open on it. Closing the browser's scope gives `BrowserClosed` to any still-open target once the browser has closed. An explicit `browser.close` takes precedence once sent. If the browser refuses, that reason is taken back unless another close is pending or the scope is closing. Stopping the wait leaves the close request pending.
+The end of a browser connection closes the lifetimes still open on it. Closing the browser's scope gives `BrowserClosed` to any still-open target once the browser has closed. Once `browser.close` is sent, `BrowserClosed` takes precedence over the process's exit status for the connection and every target it ends. If the caller stops waiting, `BrowserClosed` still applies. If the browser refuses the close, that reason is taken back unless another close is pending or the scope is closing.
 
 On unexpected connection loss for a process Strider launched, the adapter uses a known exit status immediately or waits up to 50 ms for one before disconnect cleanup can signal the process. An exit code gives `BrowserClosed`, a confirmed signal gives `BrowserCrashed`, and expiry with unknown status gives `ConnectionLost`. An attached client reports unexpected loss immediately as `ConnectionLost`. On stock WebKit, an independent context's MiniBrowser has its own connection. Losing it unexpectedly applies the same classification to that context and its held targets while the main browser stays connected.
 
