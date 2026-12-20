@@ -5426,6 +5426,17 @@ register(function (self, n) {
                 })
               }
             }
+            if (yield* supports("screenshot.cssScale")) {
+              // The viewport's size is the browser's: a page's own script can replace `innerWidth` and `innerHeight`
+              yield* page.evaluateInMainWorld(() => {
+                Object.defineProperties(window, { innerWidth: { value: 2000 }, innerHeight: { value: 2000 } })
+              })
+              assert.deepStrictEqual(
+                pngSize(yield* page.screenshot({ scale: "css" })),
+                { width: 400, height: 300 },
+                "viewport after the page replaces innerWidth and innerHeight"
+              )
+            }
           }))
         }), timeout)
 
