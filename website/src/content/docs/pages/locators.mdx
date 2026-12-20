@@ -53,7 +53,8 @@ inputs are a `textbox`.
 
 When `content-visibility: hidden` applies to a button, `getByRole("button")` can still find it. Its skipped text
 and pseudo-elements are omitted from its accessible name unless the query sets `includeHidden` or the name
-traverses a hidden label reference.
+traverses a hidden label reference. With this property, Chromium renders table caption contents, and Firefox
+and stock WebKit render table cell contents. Those rendered contents still contribute to accessible names.
 
 CSS searches open shadow roots, and its combinators cross into them: a shadow root's top-level elements are its
 host's children, so `my-host > .child` and `section .child` find `.child` in the shadow tree of a `my-host` inside a

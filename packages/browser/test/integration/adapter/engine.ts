@@ -70,10 +70,7 @@ const open = Effect.fnUntraced(function*(
     const prepared = yield* call(beforeInstall, [])
     assert(prepared._tag === "Value", prepared._tag === "Exception" ? prepared.text : "")
   }
-  const installed = yield* call(Engine.install, [{
-    _tag: "Value",
-    value: { type: "boolean", value: adapter.info.protocol === "webkit" }
-  }])
+  const installed = yield* call(Engine.install, Engine.installArguments(adapter.info))
   assert(installed._tag === "Value", installed._tag === "Exception" ? installed.text : "")
   const send = Effect.fnUntraced(function*(request: Engine.Request) {
     const result = yield* call(Engine.run, [string(JSON.stringify(request))])

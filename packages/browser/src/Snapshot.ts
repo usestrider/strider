@@ -21,7 +21,8 @@
  * of its own that isn't `display: inline`, and `<br>`, adds a space on each side, and a `display: contents` element
  * adds none of its own. Only rendered text is read: hidden elements add none, a closed `details` gives only its
  * summary, and a textarea's text is its value, so its textbox has no children. Where `content-visibility: hidden`
- * applies, the element can still have a node and its skipped text and pseudo-elements are omitted. A name a
+ * applies, the element can still have a node and its skipped text and pseudo-elements are omitted. Table cells
+ * and captions contribute the contents the browser renders. A name a
  * snapshot infers from an element's text, or from the element just before it, reads text the same way.
  *
  * An element another names in `aria-owns` appears under its owner, after the owner's own children, and not where

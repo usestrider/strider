@@ -312,7 +312,8 @@ export interface Queries<L> {
    * `includeHidden` is set. What a closed `<select>` holds, its options and their content, is in the tree while the
    * select is, unless its own styles hide it or the select or an ancestor hides or skips its content.
    * Where `content-visibility: hidden` applies, the element stays eligible for a role match and its skipped
-   * contents, including text and pseudo-elements, are omitted from its name. Names computed with
+   * contents, including text and pseudo-elements, are omitted from its name. Table cells and captions contribute
+   * the contents the browser renders. Names computed with
    * `includeHidden` or from a hidden reference can use hidden descendants and skipped contents. An element is inert
    * when it or an ancestor has the `inert` attribute, or, while a modal dialog opened with `showModal()` is open,
    * when it is outside the topmost one. The topmost modal dialog isn't inert because of its ancestors, so it and its

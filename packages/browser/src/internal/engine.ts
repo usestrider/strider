@@ -47,6 +47,8 @@
  */
 
 import * as Schema from "effect/Schema"
+import type * as Browser from "../Browser.ts"
+import type * as Adapter from "./adapter.ts"
 
 /**
  * How a query matches text. An expectation's string compares without case when it has `ignoreCase`; a regular
@@ -990,8 +992,10 @@ export const keepWindow = (early: boolean): string =>
     : `Object.defineProperty(globalThis, key, { value: Object.freeze({ early: false, closed, defaultPrevented, observe: () => {} }) }) `) +
   `} catch {} })();`
 
+type RenderedTableBox = "table-cell" | "table-caption" | null
+
 /** The engine. Self-contained: its source is evaluated in the page, with `renderText`'s. */
-export function engine(render: (root: SnapNode) => string, webkit: boolean) {
+export function engine(render: (root: SnapNode) => string, webkit: boolean, renderedTableBox: RenderedTableBox) {
   // Constructors
   // Each one the engine calls with `new`, taken once as the engine loads and shadowing the global of its name, so a
   // page that deletes or replaces one afterward changes nothing here. Where the engine shares the page's world, the
@@ -2346,8 +2350,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean) {
   }
 
   /**
-   * Whether accessibility skips an element's contents. CSS Containment Level 2 limits content-visibility to boxes
-   * that support layout containment, including inline-block boxes and table cells.
+   * Whether accessibility skips an element's contents. Content-visibility needs layout containment. For table cells
+   * and captions, use the browser's rendering behavior, including when all the content is text or pseudo-elements.
    */
   const skipsContent = (element: Element, style = getComputedStyle(element)): boolean => {
     if (style.contentVisibility !== "hidden") return false
@@ -2372,6 +2376,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean) {
     "table-column",
     "table-column-group"
   ])
+  if (renderedTableBox) NO_LAYOUT_CONTAINMENT.add(renderedTableBox)
 
   /**
    * Whether a `display: contents` element shows what it holds. It has no box of its own, so it's judged by its
@@ -8007,13 +8012,35 @@ export const installKey = "@usestrider/browser/engine/1"
 /** Drops the indentation of function source, which no line of it depends on, to stay within inspector packet limits. */
 const compact = (source: string): string => source.replace(/^[ \t]+/gm, "")
 
-/** Installs the engine in a realm once. Its `evaluate` function declaration takes a boolean for stock WebKit. */
-export const install = `function(webkit) {
+/** Arguments for installing the engine with the rendering behavior known from the browser connection. */
+export const installArguments = (info: Browser.Info): ReadonlyArray<Adapter.LocalValue> => {
+  const webkit = info.protocol === "webkit"
+  const product = info.product.toLowerCase()
+  const chromium = info.protocol === "cdp" || (info.protocol === "bidi" &&
+    ["chrome", "chromium", "msedge", "microsoftedge"].includes(product))
+  // Computed styles and geometry can be identical for shown and skipped pseudo-elements. Use the connection's
+  // browser identity once per install so reading names and snapshots requires no extra layout or DOM reads.
+  const renderedTableBox: RenderedTableBox = chromium
+    ? "table-caption"
+    : webkit || product === "firefox"
+    ? "table-cell"
+    : null
+  return [
+    { _tag: "Value", value: { type: "boolean", value: webkit } },
+    {
+      _tag: "Value",
+      value: renderedTableBox === null ? { type: "null" } : { type: "string", value: renderedTableBox }
+    }
+  ]
+}
+
+/** Installs the engine once. Its declaration takes the stock WebKit flag and the table box that renders its contents. */
+export const install = `function(webkit, renderedTableBox) {
   const key = Symbol.for(${JSON.stringify(installKey)});
   if (globalThis[key] === undefined) {
     Object.defineProperty(globalThis, key, { value: (${compact(engine.toString())})(${
   compact(renderText.toString())
-}, webkit), enumerable: false });
+}, webkit, renderedTableBox), enumerable: false });
   }
   return "installed";
 }`
