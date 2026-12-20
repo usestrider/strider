@@ -3765,8 +3765,14 @@ export const engine = (backend: Backend) =>
             // them.
             const { adapter, send } = yield* open(
               backend,
-              `<fieldset style="display:inline; content-visibility:hidden">Fieldset text</fieldset>`
+              `<style>
+fieldset { display: inline; content-visibility: hidden }
+fieldset[data-t]::before { content: "Before " }
+</style>
+<fieldset>Fieldset text</fieldset>
+<fieldset data-t><legend>Legend</legend>Named fieldset text</fieldset>`
             )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Legend"])
             const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
             assert(snapshot._tag === "Snapshot")
             const texts = snapshot.root.children.map((group) =>
@@ -3774,9 +3780,44 @@ export const engine = (backend: Backend) =>
                 child.name
               )
             )
-            assert.deepStrictEqual(texts, [
-              adapter.info.protocol === "webkit" ? [{ _tag: "Accessible", value: "Fieldset text" }] : []
-            ])
+            assert.deepStrictEqual(
+              texts,
+              adapter.info.protocol === "webkit"
+                ? [
+                  [{ _tag: "Accessible", value: "Fieldset text" }],
+                  [{ _tag: "Accessible", value: "Before Legend Named fieldset text" }]
+                ]
+                : [[], []]
+            )
+          }), timeout)
+
+        it.effect("skips inline replaced contents while preserving rendered object fallback", () =>
+          Effect.gen(function*() {
+            const { adapter, send } = yield* open(
+              backend,
+              `<style>canvas, object { display: inline; content-visibility: hidden }</style>
+<div data-t role="heading" aria-level="1"><canvas>Canvas fallback</canvas></div>
+<div data-t role="heading" aria-level="1"><object>Object fallback</object></div>`
+            )
+            assert.deepStrictEqual(
+              namesOf(yield* send(marked)),
+              ["", adapter.info.protocol === "webkit" ? "" : "Object fallback"]
+            )
+          }), timeout)
+
+        it.effect("skips the inline rendered legend's content while retaining an ordinary legend", () =>
+          Effect.gen(function*() {
+            const { adapter, send } = yield* open(
+              backend,
+              `<style>legend { display: inline; content-visibility: hidden }</style>
+<fieldset data-t><legend title="Rendered legend title">Rendered legend text</legend></fieldset>
+<fieldset><legend>First legend</legend><legend data-t role="heading" aria-level="1">Second legend</legend></fieldset>`
+            )
+            // Chromium and stock WebKit compute both legends' display to block. Firefox leaves them inline.
+            assert.deepStrictEqual(
+              namesOf(yield* send(marked)),
+              ["Rendered legend title", adapter.info.protocol === "bidi" ? "Second legend" : ""]
+            )
           }), timeout)
 
         it.effect("keeps a hidden select's explicitly visible option out of snapshots", () =>
