@@ -1,7 +1,7 @@
 /**
  * Storage export of origins no document has open: a state imported into a new context, an origin a page navigated
- * away from, a closed page's origin, and a removed cross-site frame's partition, each in a context of its own; and an
- * origin that holds nothing, which is left out.
+ * away from, a closed page's origin, a removed cross-site frame's partition, and storage below a cross-site
+ * ancestor. An origin that holds nothing is left out.
  */
 import { assert, describe, layer } from "@effect/vitest"
 import { Browser, Expect, StorageState, Url } from "@usestrider/browser"
@@ -215,14 +215,35 @@ export const storageExport = (name: string, backend: Layer.Layer<Browser.Browser
       it.effect("exports storage below a cross-site ancestor back on the top-level site", () =>
         Effect.scoped(Effect.gen(function*() {
           const { origin, crossSite } = yield* site
-          const context = yield* Browser.newContext()
-          const page = yield* context.newPage
-          const leaf = fixture(
-            origin,
-            "<pre id=\"out\"></pre><script>localStorage.setItem(\"nested\", \"retained\"); document.querySelector(\"#out\").textContent = \"stored\"</script>"
+          const context = yield* (yield* Browser.Browser).defaultContext.control
+          const nestedFixture = (script: string) => {
+            const leaf = fixture(origin, `<pre id="out"></pre><script>${script}</script>`)
+            const middle = fixture(crossSite, `<iframe src="${leaf}"></iframe>`)
+            return fixture(origin, `<iframe src="${middle}"></iframe>`)
+          }
+          // Reopen the same partition for cleanup after the source page has closed.
+          yield* Effect.addFinalizer(() =>
+            Effect.scoped(
+              Effect.gen(function*() {
+                const cleanup = yield* context.newPage
+                yield* cleanup.goto(
+                  nestedFixture(
+                    "localStorage.removeItem(\"nested\"); document.querySelector(\"#out\").textContent = String(localStorage.getItem(\"nested\"))"
+                  ),
+                  { waitUntil: "load" }
+                )
+                const frame = cleanup.frame(cleanup.locator("iframe"))
+                yield* frame.frame(frame.locator("iframe")).locator("#out").pipe(Expect.toHaveText("null"))
+              }).pipe(Effect.orDie)
+            )
           )
-          const middle = fixture(crossSite, `<iframe src="${leaf}"></iframe>`)
-          yield* page.goto(fixture(origin, `<iframe src="${middle}"></iframe>`), { waitUntil: "load" })
+          const page = yield* context.newPage
+          yield* page.goto(
+            nestedFixture(
+              "localStorage.setItem(\"nested\", \"retained\"); document.querySelector(\"#out\").textContent = \"stored\""
+            ),
+            { waitUntil: "load" }
+          )
           const frame = page.frame(page.locator("iframe"))
           yield* frame.frame(frame.locator("iframe")).locator("#out").pipe(Expect.toHaveText("stored"))
           yield* page.close()
@@ -235,15 +256,9 @@ export const storageExport = (name: string, backend: Layer.Layer<Browser.Browser
           // Restored, it is read where it was written
           const restored = yield* Browser.newContext({ storageState: state })
           const again = yield* restored.newPage
-          const read = fixture(
-            origin,
-            "<pre id=\"out\"></pre><script>document.querySelector(\"#out\").textContent = String(localStorage.getItem(\"nested\"))</script>"
-          )
           yield* again.goto(
-            fixture(origin, `<iframe src="${fixture(crossSite, `<iframe src="${read}"></iframe>`)}"></iframe>`),
-            {
-              waitUntil: "load"
-            }
+            nestedFixture("document.querySelector(\"#out\").textContent = String(localStorage.getItem(\"nested\"))"),
+            { waitUntil: "load" }
           )
           const outer = again.frame(again.locator("iframe"))
           yield* outer.frame(outer.locator("iframe")).locator("#out").pipe(Expect.toHaveText("retained"))
