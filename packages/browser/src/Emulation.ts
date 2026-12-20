@@ -455,7 +455,8 @@ export interface Emulation {
    */
   readonly network?: NetworkConditions | "offline" | undefined
   /**
-   * A CPU slowdown factor, 1 or more; CDP only.
+   * A finite CPU slowdown factor of at least 1, supported on Chromium.
+   * Invalid factors fail with `InvalidInput` before any emulation settings are applied.
    */
   readonly cpuSlowdown?: number | undefined
   /**

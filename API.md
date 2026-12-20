@@ -394,7 +394,7 @@ interface Emulation {
   readonly geolocation?: Geolocation | "unavailable" | undefined
   readonly media?: Media | undefined                    // type, colorScheme, reducedMotion, forcedColors, contrast
   readonly network?: NetworkConditions | "offline" | undefined   // finite, non-negative download and upload rates in bytes per second, plus finite, non-negative latency. Invalid values fail with InvalidInput.
-  readonly cpuSlowdown?: number | undefined             // a factor; CDP only
+  readonly cpuSlowdown?: number | undefined             // a finite factor of at least 1, Chromium only. Invalid factors fail with InvalidInput.
   readonly javaScript?: "enabled" | "disabled" | undefined
   readonly touch?: boolean | undefined
 }

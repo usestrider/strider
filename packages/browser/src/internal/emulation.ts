@@ -220,11 +220,12 @@ export const fields = (settings: Emulation.Emulation, fresh = false): ReadonlyAr
       })
     }
   }
-  if (settings.cpuSlowdown !== undefined) {
-    if (!(settings.cpuSlowdown >= 1)) {
-      return invalid("cpuSlowdown", "a factor of 1 or more", `${settings.cpuSlowdown} isn't one`)
+  const { cpuSlowdown } = settings
+  if (cpuSlowdown !== undefined) {
+    if (!Number.isFinite(cpuSlowdown) || cpuSlowdown < 1) {
+      return invalid("cpuSlowdown", "a finite factor of at least 1", `Received ${cpuSlowdown}`)
     }
-    list.push({ capability: "emulation.cpuSlowdown", override: { _tag: "CpuThrottling", rate: settings.cpuSlowdown } })
+    list.push({ capability: "emulation.cpuSlowdown", override: { _tag: "CpuThrottling", rate: cpuSlowdown } })
   }
   if (settings.javaScript !== undefined) {
     list.push({
