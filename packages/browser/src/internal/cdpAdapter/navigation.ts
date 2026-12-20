@@ -27,21 +27,22 @@ import { addFrame, commit, endNavigation, removeFrame, startNavigation } from ".
 
 const restoredTraversal = (frame: FrameEntry, url: string, mainContextUniqueId: string | undefined) => {
   const traversals = Array.from(frame.navigations.values()).filter(canRestore)
+  const normalized = Kit.normalize(url)
+  // A context can be reported after a competing start, so it can only distinguish traversals to the restored URL.
+  // A sole traversal that never had a competitor may have started at a different URL.
+  const candidates = traversals.length === 1 && traversals[0]?.replacement === undefined
+    ? traversals
+    : traversals.filter((pending) => Kit.normalize(pending.url) === normalized)
   const observed = mainContextUniqueId === undefined
     ? []
-    : traversals.filter((pending) => pending.incomingMainContext === mainContextUniqueId)
+    : candidates.filter((pending) => pending.incomingMainContext === mainContextUniqueId)
   if (observed.length > 0) return observed.length === 1 ? observed[0] : undefined
 
   // A session can lack the old document or the context announcement. A URL can then identify only a unique match.
-  const normalized = Kit.normalize(url)
-  const matches = traversals.filter((pending) => Kit.normalize(pending.url) === normalized)
-  const [only] = traversals
-  const fallback = matches.length === 1
-    ? matches[0]
-    : traversals.length === 1 && only?.replacement === undefined
-    ? only
+  const [fallback] = candidates
+  return candidates.length === 1 && (mainContextUniqueId === undefined || fallback?.incomingMainContext === undefined)
+    ? fallback
     : undefined
-  return mainContextUniqueId === undefined || fallback?.incomingMainContext === undefined ? fallback : undefined
 }
 
 export const register = (handlers: Kit.Handlers<Event>) =>
