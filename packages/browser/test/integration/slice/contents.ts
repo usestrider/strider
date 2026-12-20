@@ -5341,9 +5341,11 @@ register(function (self, n) {
               fixtureUrl(
                 origin,
                 `<!DOCTYPE html><style>` +
-                  `html{scrollbar-color:rgb(90,40,100) rgb(230,180,70)}` +
+                  `html::-webkit-scrollbar{width:16px}` +
+                  `html::-webkit-scrollbar-track{background:rgb(230,180,70)}` +
+                  `html::-webkit-scrollbar-thumb{background:rgb(90,40,100)}` +
                   `body{margin:0;height:1200px;background:rgb(30,170,90)}` +
-                  `div{position:absolute;inset:400px 0 auto;height:100px;background:rgb(20,70,180)}` +
+                  `div{position:absolute;inset:400px 0 auto auto;width:8px;height:100px;background:rgb(20,70,180)}` +
                   `</style><div></div>`
               ),
               { waitUntil: "load" }
@@ -5365,16 +5367,16 @@ register(function (self, n) {
               { name: "clip", area: { clip: cssRect({ x: 10, y: 20, width: 50, height: 40 }) } },
               { name: "fullPage", area: "fullPage" }
             ] as const
-            for (const { area, name } of areas) {
+            for (const { area, name: areaName } of areas) {
               const device = yield* page.screenshot({ area })
               const deviceSize = pngSize(device)
               const css = yield* Effect.exit(page.screenshot({ area, scale: "css" }))
               if (yield* supports("screenshot.cssScale")) {
-                assert(Exit.isSuccess(css), `${name}: ${String(css)}`)
+                assert(Exit.isSuccess(css), `${areaName}: ${String(css)}`)
                 assert.deepStrictEqual(
                   pngSize(css.value),
                   { width: deviceSize.width / ratio, height: deviceSize.height / ratio },
-                  name
+                  areaName
                 )
                 if (area === "viewport") {
                   const sample = (image: Uint8Array, x: number, y: number) =>
@@ -5382,7 +5384,8 @@ register(function (self, n) {
                   const x = before.clientWidth - 2
                   assert.deepStrictEqual(sample(device, x * ratio, 125 * ratio), [20, 70, 180, 255], "device band")
                   assert.deepStrictEqual(sample(css.value, x, 125), [20, 70, 180, 255], "CSS band")
-                  if (before.clientWidth < before.width) {
+                  if (name === "Chromium") {
+                    assert.isBelow(before.clientWidth, before.width, "classic scrollbar gutter")
                     const track = Math.floor((before.clientWidth + before.width) / 2)
                     assert.deepStrictEqual(
                       sample(device, track * ratio, 240 * ratio),
@@ -5390,6 +5393,13 @@ register(function (self, n) {
                       "device track"
                     )
                     assert.deepStrictEqual(sample(css.value, track, 240), [230, 180, 70, 255], "CSS track")
+                  } else {
+                    const edge = deviceSize.width / ratio - 2
+                    assert.deepStrictEqual(
+                      sample(css.value, edge, 240),
+                      sample(device, edge * ratio, 240),
+                      "viewport edge"
+                    )
                   }
                   const after = yield* page.evaluateInMainWorld(() => ({
                     scrollY,
@@ -5408,7 +5418,7 @@ register(function (self, n) {
                   width: 1,
                   height: 1
                 })
-                assert.deepStrictEqual(middle[0], [30, 170, 90, 255], name)
+                assert.deepStrictEqual(middle[0], [30, 170, 90, 255], areaName)
               } else {
                 assert.deepInclude((reasonOf(css) as unknown as Page.PageError).reason, {
                   _tag: "Unsupported",
