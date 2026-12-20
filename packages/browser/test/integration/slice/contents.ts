@@ -5673,7 +5673,24 @@ register(function (self, n) {
             const clip = cssRect({ x: 390, y: 240, width: 5, height: 10 })
             const device = yield* page.screenshot({ area: { clip } })
             const css = yield* page.screenshot({ area: { clip }, scale: "css" })
-            assert.deepStrictEqual(pngSize(css), pngSize(device))
+            assert.deepStrictEqual(pngSize(device), { width: 5, height: 10 })
+            assert.deepStrictEqual(pngSize(css), { width: 5, height: 10 })
+            if (name === "Chromium") {
+              const sample = { x: 2, y: 5, width: 1, height: 1 }
+              assert.deepStrictEqual(pngRegion(device, sample), [[230, 180, 70, 255]], "device track")
+              assert.deepStrictEqual(pngRegion(css, sample), [[230, 180, 70, 255]], "CSS track")
+              const visible = yield* page.screenshot({
+                area: { clip: cssRect({ x: 399.75 - gutter, y: 240, width: 2, height: 10 }) },
+                beyondViewport: false,
+                scale: "css"
+              })
+              assert.deepStrictEqual(pngSize(visible), { width: 1, height: 10 })
+              assert.deepStrictEqual(
+                pngRegion(visible, { x: 0, y: 5, width: 1, height: 1 }),
+                [[30, 170, 90, 255]],
+                "visible content next to the scrollbar"
+              )
+            }
           }))
         }), timeout)
 
