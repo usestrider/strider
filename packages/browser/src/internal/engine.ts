@@ -2374,9 +2374,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     "table-header-group",
     "table-footer-group",
     "table-column",
-    "table-column-group"
+    "table-column-group",
+    ...(renderedTableBox ? [renderedTableBox] : [])
   ])
-  if (renderedTableBox) NO_LAYOUT_CONTAINMENT.add(renderedTableBox)
 
   /**
    * Whether a `display: contents` element shows what it holds. It has no box of its own, so it's judged by its
