@@ -124,7 +124,7 @@ export type TraceOptions =
      * after each page-associated expectation. @default "perAction"
      */
     readonly screenshots?: Trace.CaptureOptions["screenshots"]
-    /** Frames rendered by the browser, or polled screenshots. @default "off" */
+    /** Frames rendered by the browser, or screenshots polled at a finite, positive interval. @default "off" */
     readonly screencast?: Trace.CaptureOptions["screencast"]
     /** Directory for failed attempts; created recursively when an archive is exported. */
     readonly directory: string

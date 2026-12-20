@@ -121,6 +121,9 @@ Page captures are opt-in:
 | `includeScriptBodies: true`  | with `network: true`, the bodies of the scripts the page loads, such as a `<script src>`'s; JavaScript fetched with `fetch` keeps its body without it |
 | `domSnapshots: true`         | each frame's DOM before, at the input of, and after every action, and before and after each navigation and `Page.screenshot`, which the viewer renders; needs `network` |
 
+The `screencast.polled` interval must be finite and greater than zero. An invalid interval fails with
+`TraceError` with reason `InvalidInput` before the recording starts.
+
 Script bodies only add size, since the viewer never runs a page's scripts. To see the exact script the browser
 received, ask for them beside the network:
 

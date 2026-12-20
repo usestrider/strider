@@ -10,6 +10,7 @@
  */
 import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
 import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
@@ -18,6 +19,7 @@ import type * as Declaration from "./Declaration.ts"
 import * as Diagnostics from "./Diagnostics.ts"
 import type * as FilePath from "./FilePath.ts"
 import * as Access from "./internal/access.ts"
+import * as DurationInput from "./internal/durationInput.ts"
 import * as Filters from "./internal/filters.ts"
 import * as Handles from "./internal/handles.ts"
 import * as HarImpl from "./internal/har.ts"
@@ -38,6 +40,8 @@ import type * as UserContext from "./UserContext.ts"
  * DOM snapshots render with the recorded network, so `domSnapshots: true` needs `network: true` beside it, and
  * options with one but not the other don't compile. Options built from a computed flag choose a branch:
  * `flag ? { domSnapshots: true, network: true } : {}`.
+ * A polled screencast needs a finite, positive interval. `record` fails with `InvalidInput` before starting
+ * the recording if the interval is invalid.
  *
  * @stability experimental
  * @category models
@@ -63,8 +67,8 @@ export interface CaptureOptions {
    */
   readonly screenshots?: "perAction" | "off" | undefined
   /**
-   * Frames as the browser renders them, or polled screenshots at an interval. Where video is supported, `"native"` is the
-   * video of each page (`Capability.Video`).
+   * Frames as the browser renders them, or screenshots polled at a finite, positive interval. Where video is
+   * supported, `"native"` is the video of each page (`Capability.Video`).
    *
    * @default "off"
    */
@@ -174,7 +178,7 @@ export interface Recording extends Declaration.Registration {
  *   independent of the operation's deadline. A failed or timed-out capture is omitted without changing the
  *   operation's result.
  * - `screencast` adds frames: the page's video where `Capability.Video` is supported, native frames otherwise
- *   (`Capability.Screencast`), or polled screenshots.
+ *   (`Capability.Screencast`), or screenshots polled at a finite, positive interval.
  * - `network` adds the requests a `Har` would record, with their bodies, and each WebSocket's messages: as the
  *   browser reports them, or on Firefox, whose WebDriver BiDi reports none, as a page script reports them while
  *   `observeWebSockets` is in place, where the handshake's entry carries `_observedBy: "script"`; when a page opens
@@ -284,7 +288,23 @@ export const record = (
     const { id } = yield* Operation.record
     const fail = (reason: TraceErrorReason) => new TraceError({ reason, diagnostics: Operation.diagnostics(id) })
     yield* Access.check(grant)
-    const screencast = options?.screencast ?? "off"
+    const requestedScreencast = options?.screencast ?? "off"
+    let screencast: TraceImpl.Settings["screencast"]
+    if (typeof requestedScreencast === "object") {
+      const interval = DurationInput.toFiniteMillis(requestedScreencast.polled)
+      if (Option.isNone(interval) || interval.value <= 0) {
+        return yield* Effect.fail(fail(
+          new Reason.InvalidInput({
+            input: "screencast.polled",
+            expected: "a finite positive duration",
+            hint: "Set the delay between screenshots, for example \"250 millis\""
+          })
+        ))
+      }
+      screencast = interval.value
+    } else {
+      screencast = requestedScreencast
+    }
     if (screencast === "native" && !(yield* Filters.supported(runtime, "capability.video"))) {
       yield* Filters.requires(runtime, "Trace.record", "capability.screencast").pipe(
         Effect.mapError((error) => fail(error.reason as TraceErrorReason))

@@ -71,7 +71,8 @@ export const scriptResources: ReadonlyArray<NetworkRequest.ResourceType> = ["scr
 /** What a recording asks for. */
 export interface Settings {
   readonly screenshots: "perAction" | "off"
-  readonly screencast: "native" | { readonly polled: Duration.Input } | "off"
+  /** For polling, the validated interval in milliseconds. */
+  readonly screencast: "native" | number | "off"
   /** The response body limit captured at startup, or undefined when network recording is off. */
   readonly responseBodyLimit: ByteSize.ByteSize | undefined
   /** Whether the network keeps the bodies of the scripts a page loads, which the viewer never runs. */
@@ -747,7 +748,7 @@ export const start = Effect.fnUntraced(function*(
             ? { ...png, format: "jpeg", quality: Option.some(50) }
             : png
           while (true) {
-            yield* BrowserClock.sleep(Duration.toMillis(Duration.fromInputUnsafe(screencast.polled)))
+            yield* BrowserClock.sleep(screencast)
             const shot = yield* runtime.model.adapter.screenshot(page.id, options)
             const size = format === "jpeg" ? Adapter.jpegSize(shot) : Adapter.pngSize(shot)
             frames.push({ page: page.id, at: Adapter.now(), ...size, image: shot, format })
