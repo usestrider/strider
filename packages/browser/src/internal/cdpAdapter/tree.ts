@@ -54,6 +54,12 @@ const forgetHandles = (state: State, realm: RealmEntry) => {
   }
 }
 
+const forgetNavigation = (state: State, navigation: NavigationEntry) => {
+  const { frame, loaderId } = navigation
+  if (frame.navigations.get(loaderId) === navigation) frame.navigations.delete(loaderId)
+  if (state.navigations.get(loaderId) === navigation) state.navigations.delete(loaderId)
+}
+
 export const endNavigation = (
   state: State,
   navigation: NavigationEntry,
@@ -62,6 +68,14 @@ export const endNavigation = (
   beforeReport?: Effect.Effect<void>
 ) => {
   if (navigation.ended) return
+  const frame = navigation.frame
+  if (outcome._tag !== "Superseded") {
+    for (const pending of frame.navigations.values()) {
+      if (pending.replacement?.latest === navigation.id) {
+        endNavigation(state, pending, { _tag: "Superseded", by: pending.replacement.first }, evidence)
+      }
+    }
+  }
   Kit.endNavigation(
     state.buffer,
     navigation,
@@ -70,17 +84,16 @@ export const endNavigation = (
     (navigation) => {
       // A download's response leaves the frame, which can't wait for its headers
       holdForDocument(state, navigation, outcome._tag === "Download")
-      navigation.frame.navigations.delete(navigation.loaderId)
-      // A later commit under the same loader id, such as a restore, mustn't find this one
-      if (state.navigations.get(navigation.loaderId) === navigation) state.navigations.delete(navigation.loaderId)
+      forgetNavigation(state, navigation)
     },
     beforeReport === undefined
       ? undefined
       : (fact) => state.buffer.later(beforeReport.pipe(Effect.andThen(state.buffer.run(() => state.buffer.emit(fact)))))
   )
   // Realms held for a document the traversal didn't produce belong to the one that stayed
-  const frame = navigation.frame
-  if (frame.document !== undefined) adoptPending(state, frame, frame.document)
+  if (frame.document !== undefined && !Array.from(frame.navigations.values()).some((pending) => pending.traversal)) {
+    adoptPending(state, frame, frame.document)
+  }
 }
 
 /** Reports the realms held for a frame's next document as the given document's, then what they logged. */
@@ -117,6 +130,11 @@ export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.Cl
     }
     state.frames.delete(frame.frameId)
     state.navigables.delete(frame.id)
+    for (const navigation of frame.navigations.values()) {
+      navigation.ended = true
+      forgetNavigation(state, navigation)
+    }
+    for (const realm of frame.pendingRealms.splice(0)) removeRealm(state, realm, reason)
     // A document response the frame held back goes with the headers it has, and the facts behind it with it
     releaseHeld(state, (_, held) => held === frame)
     // A held mouse kept by a frame that is gone goes back to the page, and the frame starts no drag
@@ -282,6 +300,7 @@ export const startNavigation = (
     url,
     sameDocument,
     traversal: type === "traversal",
+    replacement: undefined,
     documentHop: undefined,
     status: undefined,
     responded: false,
@@ -290,10 +309,19 @@ export const startNavigation = (
     ended: false
   }
   if (!sameDocument && started) {
-    // A frame has one cross-document navigation at a time: a new one replaces the one in flight
     for (const pending of frame.navigations.values()) {
-      if (!pending.sameDocument) {
-        endNavigation(state, pending, { _tag: "Superseded", by: navigation.id }, "cdp:Page.frameStartedNavigating")
+      if (pending.sameDocument) continue
+      // A cached document's pageshow can start another navigation before CDP reports the restore commit.
+      // Keep a requestless traversal eligible for that commit until the competing navigation settles.
+      if (pending.traversal && !pending.announced && pending.failed === undefined && pending.loaderId !== loaderId) {
+        pending.replacement = { first: pending.replacement?.first ?? navigation.id, latest: navigation.id }
+      } else {
+        endNavigation(
+          state,
+          pending,
+          { _tag: "Superseded", by: pending.replacement?.first ?? navigation.id },
+          "cdp:Page.frameStartedNavigating"
+        )
       }
     }
   }

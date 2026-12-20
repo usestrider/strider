@@ -416,6 +416,8 @@ export interface NavigationEntry extends Kit.NavigationNode {
   readonly sameDocument: boolean
   /** A move through history, which may restore a document from the back/forward cache. */
   readonly traversal: boolean
+  /** Competing starts observed while a cache restore can still commit. */
+  replacement: { readonly first: NavigationEntry["id"]; readonly latest: NavigationEntry["id"] } | undefined
   documentHop: NetworkRequest.HopId | undefined
   status: number | undefined
   /** Whether the document request's latest hop has had its response; a redirect starts a hop with none. */

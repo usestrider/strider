@@ -6598,15 +6598,24 @@ const sent = (
 })
 
 describe("CDP history traversal correlation", () => {
-  for (const terminal of ["restore", "replacement commit", "traversal abort", "frame detach"] as const) {
+  for (
+    const terminal of [
+      "restore",
+      "replacement commit",
+      "two competing starts",
+      "traversal abort",
+      "download",
+      "frame detach"
+    ] as const
+  ) {
     it.effect(`settles a requestless traversal across a new navigation start on ${terminal}`, () =>
       Effect.gen(function*() {
         const { facts, state, target } = yield* withPage()
         const frame = Tree.addFrame(state, "C1", state.frames.get("T1")!, target)
-        const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
+        const handlers = Navigation.register(Network.register(Contexts.register(Kit.handlers<State.Event>())))
         const apply = (method: string, params: object) => handlers.apply(method, params, { state, target, received: 0 })
         const historyUrl = `${origin}/history`
-        const replacementUrl = `${origin}/replacement`
+        const replacementUrl = terminal === "download" ? historyUrl : `${origin}/replacement`
         const commit = (loaderId: string, url: string, type = "Navigation") =>
           apply("Page.frameNavigated", {
             frame: { id: frame.frameId, loaderId, url, securityOrigin: origin, mimeType: "text/html" },
@@ -6653,6 +6662,24 @@ describe("CDP history traversal correlation", () => {
         }
         if (terminal === "frame detach") {
           apply("Page.frameDetached", { frameId: frame.frameId, reason: "remove" })
+        } else if (terminal === "download") {
+          apply("Browser.downloadWillBegin", {
+            frameId: frame.frameId,
+            guid: "replacement-download",
+            url: replacementUrl,
+            suggestedFilename: "file"
+          })
+        } else if (terminal === "two competing starts") {
+          const url = `${origin}/final`
+          apply("Page.frameStartedNavigating", {
+            frameId: frame.frameId,
+            loaderId: "final",
+            url,
+            navigationType: "differentDocument"
+          })
+          yield* state.buffer.flush
+          assert.deepStrictEqual(outcomes(), [])
+          commit("final", url)
         } else {
           commit("replacement", replacementUrl)
         }
@@ -6666,8 +6693,19 @@ describe("CDP history traversal correlation", () => {
             ? []
             : ["Superseded"]
         )
-        if (terminal === "replacement commit") {
+        if (terminal !== "restore" && terminal !== "frame detach") {
           assert.deepStrictEqual(outcomes(), [{ _tag: "Superseded", by: replacement.id }])
+        }
+        if (terminal === "download") {
+          assert.deepStrictEqual(
+            facts.flatMap((fact) =>
+              fact._tag === "NavigationEnded" && fact.navigation === replacement.id ? [fact.outcome._tag] : []
+            ),
+            ["Download"]
+          )
+        }
+        if (terminal === "frame detach") {
+          assert.isTrue(facts.some((fact) => fact._tag === "NavigableRemoved" && fact.navigable === frame.id))
         }
         assert.isEmpty(frame.navigations)
         assert.isEmpty(state.navigations)

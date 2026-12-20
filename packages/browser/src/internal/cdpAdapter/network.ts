@@ -359,6 +359,13 @@ const failNavigation = (state: State, navigation: NavigationEntry, errorText: st
       status: navigation.status,
       response: Option.fromUndefinedOr(navigation.documentHop)
     }, "cdp:Network.loadingFailed")
+  } else if (errorText === "net::ERR_ABORTED" && !routed && navigation.replacement !== undefined) {
+    endNavigation(
+      state,
+      navigation,
+      { _tag: "Superseded", by: navigation.replacement.first },
+      "cdp:Network.loadingFailed"
+    )
   } else if (
     (errorText !== "net::ERR_ABORTED" || routed) && !emptyErrorStatus(navigation)
   ) {

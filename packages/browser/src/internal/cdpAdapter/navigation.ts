@@ -19,11 +19,20 @@ import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import { frameUrl, initiatedAs, isSameDocument } from "./mapping.ts"
 import { emptyErrorStatus, endLeftDocument } from "./network.ts"
-import { type Event, frameById, frameOf, pageOf, placement, type State } from "./state.ts"
+import { type Event, frameById, type FrameEntry, frameOf, pageOf, placement, type State } from "./state.ts"
 import { restoreWorkers } from "./targets.ts"
 import { addFrame, commit, endNavigation, removeFrame, startNavigation } from "./tree.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
+
+const restoredTraversal = (frame: FrameEntry, url: string) => {
+  const traversals = Array.from(frame.navigations.values()).filter((pending) =>
+    pending.traversal && !pending.sameDocument && !pending.announced && pending.failed === undefined
+  )
+  const normalized = Kit.normalize(url)
+  return traversals.find((pending) => Kit.normalize(pending.url) === normalized) ??
+    (traversals.length === 1 && traversals[0]?.replacement === undefined ? traversals[0] : undefined)
+}
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
@@ -110,7 +119,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // seen, such as a tab's startup navigation that started before the frame tree was read, is no evidence that it
       // replaced the navigations in flight, nor that it is a command's
       const navigation = state.navigations.get(f.loaderId) ??
-        (restored ? [...frame.navigations.values()].find((pending) => pending.traversal) : undefined) ??
+        (restored ? restoredTraversal(frame, url) : undefined) ??
         startNavigation(state, frame, f.loaderId, url, "crossDocument", false, false)
       const previous = state.documentsByLoader.get(f.loaderId)
       // Chromium shows an error status with no body as an error page, where Firefox and WebKit commit the empty
