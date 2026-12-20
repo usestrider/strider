@@ -3797,11 +3797,12 @@ fieldset[data-t]::before { content: "Before " }
               backend,
               `<style>canvas, object { display: inline; content-visibility: hidden }</style>
 <div data-t role="heading" aria-level="1"><canvas>Canvas fallback</canvas></div>
-<div data-t role="heading" aria-level="1"><object>Object fallback</object></div>`
+<div data-t role="heading" aria-level="1"><object>Object fallback</object></div>
+<div data-t role="heading" aria-level="1"><object data="about:blank">Object with a document</object></div>`
             )
             assert.deepStrictEqual(
               namesOf(yield* send(marked)),
-              ["", adapter.info.protocol === "webkit" ? "" : "Object fallback"]
+              ["", adapter.info.protocol === "webkit" ? "" : "Object fallback", ""]
             )
           }), timeout)
 
