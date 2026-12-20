@@ -5567,6 +5567,89 @@ register(function (self, n) {
           }))
         }), timeout)
 
+      it.effect("captures a subpixel clip at the viewport edge at device scale", () =>
+        Effect.gen(function*() {
+          if (!(yield* fullySupports("emulation.viewport"))) {
+            return
+          }
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({
+              emulation: { viewport: { width: 400, height: 300, deviceScaleFactor: 1, mobile: false } }
+            })
+            const page = yield* context.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><style>html { scrollbar-width: none } body { margin: 0; background: white }
+                  div { position: absolute; right: 0; top: 20px; width: 1px; height: 10px; background: rgb(20,70,180) }
+                </style><div></div>`
+              ),
+              { waitUntil: "load" }
+            )
+            // At a device scale of 1 a device pixel is a CSS pixel, so the clip covers what the CSS-scale case does
+            const image = yield* page.screenshot({
+              area: { clip: cssRect({ x: 399.75, y: 20, width: 0.25, height: 10 }) }
+            })
+            assert.deepStrictEqual(Array.from(image.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10])
+            assert.deepStrictEqual(pngSize(image), { width: 1, height: 10 })
+            assert.deepStrictEqual(
+              pngRegion(image, { x: 0, y: 0, width: 1, height: 10 }),
+              Array.from({ length: 10 }, () => [20, 70, 180, 255])
+            )
+          }))
+        }), timeout)
+
+      it.effect("captures a CSS-scale clip over the viewport's scrollbar", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("screenshot.cssScale")) || !(yield* fullySupports("emulation.viewport"))) {
+            return
+          }
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({
+              emulation: { viewport: { width: 400, height: 300, deviceScaleFactor: 1, mobile: false } }
+            })
+            const page = yield* context.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><style>` +
+                  `html::-webkit-scrollbar{width:16px}` +
+                  `html::-webkit-scrollbar-track{background:rgb(230,180,70)}` +
+                  `html::-webkit-scrollbar-thumb{background:rgb(90,40,100)}` +
+                  `body{margin:0;height:1200px;background:rgb(30,170,90)}` +
+                  `</style>`
+              ),
+              { waitUntil: "load" }
+            )
+            const gutter = yield* page.evaluateInMainWorld(() =>
+              innerWidth - document.documentElement.clientWidth
+            )
+            if (name === "Chromium") {
+              assert.strictEqual(gutter, 16, "classic scrollbar gutter")
+            }
+            // The viewport capture at CSS scale includes the scrollbar, so a clip over it is inside the viewport
+            const edge = yield* page.screenshot({
+              area: { clip: cssRect({ x: 399.75, y: 240, width: 0.25, height: 10 }) },
+              scale: "css"
+            })
+            assert.deepStrictEqual(pngSize(edge), { width: 1, height: 10 })
+            if (name === "Chromium") {
+              assert.deepStrictEqual(
+                pngRegion(edge, { x: 0, y: 0, width: 1, height: 10 }),
+                Array.from({ length: 10 }, () => [230, 180, 70, 255]),
+                "scrollbar track"
+              )
+            }
+            // A whole-pixel clip there has the same size at either scale, as it did before subpixel clips were widened
+            const clip = cssRect({ x: 390, y: 240, width: 5, height: 10 })
+            const device = yield* page.screenshot({ area: { clip } })
+            const css = yield* page.screenshot({ area: { clip }, scale: "css" })
+            assert.deepStrictEqual(pngSize(css), pngSize(device))
+          }))
+        }), timeout)
+
       it.effect("keeps CSS screenshot dimensions when the device scale is below one", () =>
         Effect.gen(function*() {
           if (!(yield* supports("screenshot.cssScale")) || !(yield* fullySupports("emulation.viewport"))) {
