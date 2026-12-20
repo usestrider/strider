@@ -2400,6 +2400,10 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Gotchas**
    *
+   * - On macOS Chromium, Blink requires at least 150 ms between pressing on selected text and moving the held
+   *   pointer (`kTextDragDelay`). `dragTo` can move sooner and extend the selection instead of dragging it. To drag
+   *   selected text, hold the button with `page.mouse.hold`, wait 200 ms, and move to the drop target. Closing the
+   *   scope releases the button at the target.
    * - On Chromium, a native HTML drag between a page and a cross-site iframe is incomplete. The document it leaves
    *   fires no `dragleave` or `dragend`. From the page into the iframe, the drag doesn't start with one move (the
    *   default `steps`), and with more the iframe fires no `dragenter`, `dragover`, or `drop`. From the iframe onto
@@ -2419,6 +2423,26 @@ export interface Locator extends ReadonlyLocator {
    * const markShipped = Effect.fn("markShipped")(function*(page: Page.Page) {
    *   const card = page.getByRole("listitem").filter({ hasText: "Order 1042" })
    *   yield* card.dragTo(page.getByRole("list", { name: "Shipped" }))
+   * })
+   * ```
+   *
+   * **Example** (Dragging selected text on macOS Chromium)
+   *
+   * ```ts import.meta.vitest
+   * import { Mouse, Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const dragSelectedText = Effect.fn("dragSelectedText")(function*(
+   *   page: Page.Page,
+   *   selectedText: Mouse.Point,
+   *   dropTarget: Mouse.Point
+   * ) {
+   *   yield* Effect.scoped(Effect.gen(function*() {
+   *     yield* page.mouse.move(selectedText)
+   *     yield* page.mouse.hold("left")
+   *     yield* Effect.sleep("200 millis")
+   *     yield* page.mouse.move(dropTarget)
+   *   }))
    * })
    * ```
    *
