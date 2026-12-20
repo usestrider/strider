@@ -6713,6 +6713,47 @@ describe("CDP history traversal correlation", () => {
   }
 })
 
+describe("CDP history traversals to one URL", () => {
+  it.effect("restores the newer traversal when it replaced an older one to the same URL before its commit", () =>
+    Effect.gen(function*() {
+      const { facts, state, target } = yield* withPage()
+      const frame = Tree.addFrame(state, "C1", state.frames.get("T1")!, target)
+      const handlers = Navigation.register(Network.register(Contexts.register(Kit.handlers<State.Event>())))
+      const apply = (method: string, params: object) => handlers.apply(method, params, { state, target, received: 0 })
+      const url = `${origin}/same`
+      const commit = (loaderId: string, at: string, type = "Navigation") =>
+        apply("Page.frameNavigated", {
+          frame: { id: frame.frameId, loaderId, url: at, securityOrigin: origin, mimeType: "text/html" },
+          type
+        })
+      const start = (loaderId: string) =>
+        apply("Page.frameStartedNavigating", {
+          frameId: frame.frameId,
+          loaderId,
+          url,
+          navigationType: "historyDifferentDocument"
+        })
+      // History holds two documents at one URL with another between them, and the frame is back on the middle one
+      commit("first", url)
+      commit("middle", `${origin}/middle`)
+      commit("second", url)
+      commit("middle", `${origin}/middle`, "BackForwardCacheRestore")
+      // Going back toward the first document starts, then going forward toward the second replaces it before
+      // either commits, and only the second document is restored
+      const back = Kit.expect(state.ids, frame.expected, url)
+      start("back")
+      const forward = Kit.expect(state.ids, frame.expected, url)
+      start("forward")
+      commit("second", url, "BackForwardCacheRestore")
+      yield* state.buffer.flush
+      const outcomes = (navigation: unknown) =>
+        facts.flatMap((fact) => fact._tag === "NavigationEnded" && fact.navigation === navigation ? [fact.outcome] : [])
+      assert.deepStrictEqual(outcomes(back), [{ _tag: "Superseded", by: forward }])
+      assert.deepStrictEqual(outcomes(forward), [{ _tag: "Restored", document: frame.document!.id }])
+      assert.isEmpty(frame.navigations)
+    }).pipe(Effect.scoped))
+})
+
 describe("CDP navigation failures without a request record", () => {
   it.effect("ignores a failure from another session with the navigation's loader id", () =>
     Effect.gen(function*() {
