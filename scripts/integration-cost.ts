@@ -4,7 +4,8 @@
  *
  * - `plan [--base <ref>] [--out <file>]`: the cases the branch adds, changes or removes against the merge base with its
  *   pull request's base (or `--base`), listed per Linux job with `vitest list` at both commits.
- *   Touched calls are checked in files listed at the head and their transitive relative imports and re-exports.
+ *   Touched calls are checked in files listed at the head and in modules reached through relative static imports,
+ *   re-exports and dynamic `import()` calls with string literals.
  * - `measure --plan <file> --job <job> [--runs <n>] [--out <dir>]`: runs one job's new files whole, and its new and
  *   changed cases by exact full name a file at a time, `n` times (a positive integer, defaulting to 5), keeping the
  *   timing reporter's snapshot of each run.
@@ -29,12 +30,14 @@ import { tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import type { parseAst as ParseAst } from "rolldown/parseAst"
+import type { Visitor as AstVisitor } from "rolldown/utils"
 import { fetchEvidence, jobs, type Snapshot, summarize } from "./integration-budget.ts"
 
+const require = createRequire(import.meta.url)
 let cachedParseAst: typeof ParseAst | undefined
 const loadParseAst = (): typeof ParseAst => {
   if (cachedParseAst === undefined) {
-    cachedParseAst = (createRequire(import.meta.url)("rolldown/parseAst") as { parseAst: typeof ParseAst }).parseAst
+    cachedParseAst = (require("rolldown/parseAst") as { parseAst: typeof ParseAst }).parseAst
   }
   return cachedParseAst
 }
@@ -66,7 +69,8 @@ export interface Plan {
   notes: Array<string>
   /**
    * Whether every job was listed at both commits and touched-call analysis of files reachable from the head listings
-   * reported no parse failures or missing literal titles.
+   * reported no parse failures or missing literal titles. An empty plan with incomplete selection leaves the cost
+   * unavailable.
    */
   complete: boolean
 }
@@ -210,7 +214,7 @@ export function testCalls(source: string): Array<TestCall> {
   return calls.sort((a, b) => a.span[0] - b.span[0] || b.span[1] - a.span[1])
 }
 
-/** The relative imports and re-exports of a module, resolved against its file. */
+/** Relative paths from static imports, re-exports and string literals in dynamic imports, resolved against the file. */
 export function imports(file: string, source: string): Array<string> {
   if (source === "") return []
   const parseAst = loadParseAst()
@@ -220,13 +224,20 @@ export function imports(file: string, source: string): Array<string> {
   } catch {
     return []
   }
-  return ast.body.flatMap((statement) =>
-    (statement.type === "ImportDeclaration" || statement.type === "ExportAllDeclaration" ||
-        statement.type === "ExportNamedDeclaration") &&
-      typeof statement.source?.value === "string" && /^\.{1,2}\//.test(statement.source.value)
-      ? [join(dirname(file), statement.source.value)]
-      : []
-  )
+  const paths: Array<string> = []
+  const add = (source: Node | null | undefined) => {
+    if (source?.type === "Literal" && typeof source.value === "string" && /^\.{1,2}\//.test(source.value)) {
+      paths.push(join(dirname(file), source.value))
+    }
+  }
+  const { Visitor } = require("rolldown/utils") as { Visitor: typeof AstVisitor }
+  new Visitor({
+    ImportDeclaration: (node) => add(node.source),
+    ExportAllDeclaration: (node) => add(node.source),
+    ExportNamedDeclaration: (node) => add(node.source),
+    ImportExpression: (node) => add(node.source)
+  }).visit(ast)
+  return paths
 }
 
 // Room for the suites of a file that imports the module, which the module can't see
