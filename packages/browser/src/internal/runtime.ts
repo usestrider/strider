@@ -1322,6 +1322,23 @@ const stepsRequireVisibleFrame = (steps: ReadonlyArray<Engine.Step>): boolean =>
   return required
 }
 
+/** Whether a match can change when its embedding visibility changes, including in either operand of a composition. */
+const stepsFilterVisibility = (steps: ReadonlyArray<Engine.Step>): boolean =>
+  steps.some((step) => {
+    switch (step._tag) {
+      case "Filter":
+        return step.visible !== null || (step.has !== null && stepsFilterVisibility(step.has)) ||
+          (step.hasNot !== null && stepsFilterVisibility(step.hasNot))
+      case "And":
+      case "Or":
+        return stepsFilterVisibility(step.other)
+      case "Chain":
+        return stepsFilterVisibility(step.steps)
+      default:
+        return false
+    }
+  })
+
 /** Whether `expectation` requires at least one matching element to pass. */
 const positiveExpectation = (expectation: Engine.Expectation): boolean => {
   switch (expectation._tag) {
@@ -1455,18 +1472,20 @@ const sendRoutedImpl = (
         const clip = prepared.clip
         const frameOrigin = prepared.frameOrigin
         const shown = frameShown(routed.hops)
-        const watchEmbedding = route._tag === "Entered" && shown.frameShown === "visible" &&
-            request.op === "expect" && request.expectation._tag === "Hidden" && request.cap > 0
+        // Plain title reads need the same isolated world and replay rules, but none of the query engine.
+        // Backends without isolated worlds retain the existing shared-world engine path.
+        const directTitle = request.op === "title" && !(yield* makesNoWorlds(runtime))
+        const blockingIndex = route._tag === "Entered" ? blockingHopIndex(request, last, routed.hops) : undefined
+        const watchEmbedding = route._tag === "Entered" && shown.frameShown !== undefined &&
+            request.op === "expect" && request.cap > 0 && blockingIndex === undefined &&
+            ((request.expectation._tag === "Hidden" && shown.frameShown === "visible") ||
+              stepsFilterVisibility(last) || routed.hops.some((hop) => stepsFilterVisibility(hop.steps)))
           ? Deferred.makeUnsafe<number>()
           : undefined
         const token =
           (request.op === "expect" && request.expectation._tag === "Viewport") || watchEmbedding !== undefined
             ? crypto.randomUUID()
             : undefined
-        // Plain title reads need the same isolated world and replay rules, but none of the query engine.
-        // Backends without isolated worlds retain the existing shared-world engine path.
-        const directTitle = request.op === "title" && !(yield* makesNoWorlds(runtime))
-        const blockingIndex = route._tag === "Entered" ? blockingHopIndex(request, last, routed.hops) : undefined
         const diagnosingBlockedFrame = request.op === "act" && blockingIndex !== undefined && request.cap > 0
         const applying = request.op === "act" && request.apply && !diagnosingBlockedFrame &&
           Engine.appliesInRound(request.action)

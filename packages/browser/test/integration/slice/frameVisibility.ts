@@ -263,7 +263,7 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
       yield* target.click()
     }).pipe(Deadline.within("5 seconds"), Effect.scoped))
 
-  it.effect("wakes toBeHidden promptly when an outer iframe hides during a child round", () =>
+  it.effect("wakes hidden and visibility-filtered expectations when an outer iframe hides during a child round", () =>
     Effect.gen(function*() {
       const { crossSite, origin } = yield* site
       const page = yield* newPage
@@ -275,12 +275,12 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
           `<iframe id="outer" src="${outer}"></iframe>
 <script>
   addEventListener("message", ({ data }) => {
-    if (data?.type !== "waiting-for-hidden") return;
+    if (data?.type !== "waiting-for-iframe-hide") return;
     const outer = document.getElementById("outer");
     outer.style.visibility = "hidden";
     outer.dataset.hideTime = String(performance.now());
     outer.dataset.cap = String(data.cap);
-  }, { once: true });
+  });
 </script>`
         ),
         { waitUntil: "load" }
@@ -299,7 +299,7 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
             argument.value.type === "string"
           ? JSON.parse(argument.value.value) as Engine.Request
           : undefined
-        if (request?.op !== "expect" || request.expectation._tag !== "Hidden" || ++rounds !== 2) {
+        if (request?.op !== "expect" || ++rounds !== 2) {
           return evaluate(realm, call)
         }
         // Signal the outer page after the child samples visibility and starts its first wait.
@@ -308,7 +308,7 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
           functionDeclaration: `function(request) {
             const pending = (${Engine.run})(request);
             top.postMessage({
-              type: "waiting-for-hidden",
+              type: "waiting-for-iframe-hide",
               cap: JSON.parse(request).cap
             }, ${JSON.stringify(origin)});
             return pending;
@@ -319,17 +319,31 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
         Effect.sync(() => Object.assign(adapter, { evaluate: evaluateAndHide })),
         () => Effect.sync(() => Object.assign(adapter, { evaluate }))
       )
-      yield* button.pipe(Expect.toBeHidden, Deadline.within("3 seconds"))
-      const timing = yield* page.evaluateInMainWorld(() => {
-        const { cap, hideTime } = document.getElementById("outer")!.dataset
-        return { cap: Number(cap), afterHide: performance.now() - Number(hideTime) }
-      })
-      assert.isFinite(timing.afterHide, "the parent must hide the iframe after the child starts its second round")
-      assert.isBelow(
-        timing.afterHide,
-        500,
-        `assertion completed and timing was read ${timing.afterHide} ms after the iframe hid during a ${timing.cap} ms child round`
-      )
+      for (
+        const expectation of [
+          button.pipe(Expect.toBeHidden),
+          button.filter({ visible: true }).pipe(Expect.toHaveCount(0))
+        ]
+      ) {
+        yield* page.evaluateInMainWorld(() => {
+          const outer = document.getElementById("outer")!
+          outer.style.visibility = "visible"
+          delete outer.dataset.hideTime
+          delete outer.dataset.cap
+        })
+        rounds = 0
+        yield* expectation.pipe(Deadline.within("3 seconds"))
+        const timing = yield* page.evaluateInMainWorld(() => {
+          const { cap, hideTime } = document.getElementById("outer")!.dataset
+          return { cap: Number(cap), afterHide: performance.now() - Number(hideTime) }
+        })
+        assert.isAbove(timing.cap, 500, "the parent must hide the iframe during a waiting child round")
+        assert.isBelow(
+          timing.afterHide,
+          500,
+          `assertion completed and timing was read ${timing.afterHide} ms after the iframe hid during a ${timing.cap} ms child round`
+        )
+      }
     }).pipe(Effect.scoped))
 
   it.effect("wakes waiting toBeVisible and click promptly when an outer document unhides an iframe", () =>

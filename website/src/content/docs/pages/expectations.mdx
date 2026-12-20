@@ -92,7 +92,9 @@ const waitForRemoval = Effect.fn("waitForRemoval")(function*(page: Page.Readonly
 
 An element with `opacity: 0` on itself or any ancestor counts as hidden: `toBeVisible` waits for it to
 become visible, and `toBeHidden` passes. Actions can accept transparent elements; see [action checks](/docs/pages/actions#checks).
-Inside a frame, `toBeHidden` also responds when any iframe along the path becomes hidden, including across origins.
+Inside a frame, `toBeHidden` also responds when an embedding iframe becomes hidden, including across origins.
+Expectations on locators with `filter({ visible: true })` or `filter({ visible: false })` also recheck when an
+embedding iframe changes visibility. For example, a count of visible buttons can reach zero when their iframe hides.
 
 Use `toBeInViewport` when an element can exist outside the visible area. It waits for an intersection without scrolling the page:
 
