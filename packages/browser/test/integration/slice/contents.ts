@@ -5526,7 +5526,7 @@ register(function (self, n) {
               scale: "css"
             })
             const documentCorner = yield* page.screenshot({
-              area: { clip: cssRect({ x: 399.75, y: 599.75, width: 2, height: 2 }) },
+              area: { clip: cssRect({ x: 399.75, y: 599.75, width: 0.25, height: 0.25 }) },
               scale: "css"
             })
             assert.deepStrictEqual(pngSize(viewportCorner), { width: 1, height: 1 })
@@ -5542,7 +5542,7 @@ register(function (self, n) {
             const invalidClips = [
               { x: 399.75, y: 20, width: 0, height: 10 },
               { x: 399.75, y: 20, width: 0.25, height: -1 },
-              { x: 400, y: 20, width: 0.25, height: 10 }
+              { x: 400, y: 20, width: 10, height: 10 }
             ]
             for (const clip of invalidClips) {
               const error = yield* Effect.flip(page.screenshot({
@@ -5607,7 +5607,7 @@ register(function (self, n) {
 
                   // The other axis keeps its full size where a clip partially overlaps the document.
                   const partial = yield* page.screenshot({
-                    area: { clip: cssRect({ x: 399.875, y: 298, width: 0.125, height: 5 }) }
+                    area: { clip: cssRect({ x: 399.875, y: 299.875, width: 0.125, height: 5 }) }
                   })
                   assert.deepStrictEqual(pngSize(partial), { width: 1, height: 10 })
                   const ordinary = yield* page.screenshot({
@@ -5616,7 +5616,7 @@ register(function (self, n) {
                   assert.deepStrictEqual(pngSize(ordinary), { width: 10, height: 10 })
 
                   const outside = yield* Effect.flip(page.screenshot({
-                    area: { clip: cssRect({ x: 400, y: 20, width: 1, height: 10 }) }
+                    area: { clip: cssRect({ x: 399.875, y: 300, width: 0.125, height: 10 }) }
                   }))
                   assert(outside._tag === "PageError")
                   assert.deepInclude(outside.reason, { _tag: "InvalidInput", input: "area" })
@@ -5653,6 +5653,11 @@ register(function (self, n) {
                 width: 5,
                 height: 10
               }, "CSS scale")
+              const outside = yield* page.screenshot({
+                area: { clip: cssRect({ x: 1000, y: 1000, width: 10, height: 10 }) }
+              })
+              assert.deepStrictEqual(Array.from(outside.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10])
+              assert.deepStrictEqual(pngSize(outside), { width: 10, height: 10 })
               yield* page.goto(
                 fixtureUrl(
                   origin,
