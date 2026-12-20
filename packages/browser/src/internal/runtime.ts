@@ -1378,6 +1378,48 @@ const blockingHopIndex = (
   return index === -1 ? undefined : index
 }
 
+const stopExpectationRound = (
+  runtime: Runtime,
+  document: Target.DocumentId,
+  token: string,
+  id: Diagnostics.OperationId
+) =>
+  releaseInDocument(runtime, document, { op: "expectStop", token }, id).pipe(
+    Operation.detached,
+    Effect.catchCause((cause) => Effect.logWarning("Expectation round cleanup failed", cause)),
+    Effect.forkIn(runtime.model.scope, { startImmediately: true })
+  )
+
+/** A change in any embedding document invalidates the visibility passed to the child. */
+const embeddingChanged = (
+  runtime: Runtime,
+  page: Model.PageEntry,
+  hops: ReadonlyArray<Hop>,
+  token: string,
+  cap: number,
+  id: Diagnostics.OperationId
+) =>
+  Effect.raceAllFirst(hops.map((hop, index) =>
+    sendToDocument(runtime, page, hop.document, {
+      op: "frameVisibility",
+      steps: hop.steps,
+      identity: hop.identity,
+      current: hop.shown,
+      cap,
+      token,
+      ...shownAt(hops, index)
+    }, id).pipe(
+      Effect.onExit((exit) =>
+        Exit.isSuccess(exit) ? Effect.void : stopExpectationRound(runtime, hop.document, token, id)
+      ),
+      Effect.flatMap((answer) =>
+        Option.isNone(answer) || (answer.value._tag === "FrameVisibility" && answer.value.changed)
+          ? Effect.succeed({ _tag: "EmbeddingChanged" as const })
+          : Effect.never
+      )
+    )
+  ))
+
 const sendRoutedImpl = (
   runtime: Runtime,
   page: Model.PageEntry,
@@ -1412,9 +1454,15 @@ const sendRoutedImpl = (
         }
         const clip = prepared.clip
         const frameOrigin = prepared.frameOrigin
-        const token = request.op === "expect" && request.expectation._tag === "Viewport"
-          ? crypto.randomUUID()
+        const shown = frameShown(routed.hops)
+        const watchEmbedding = route._tag === "Entered" && shown.frameShown === "visible" &&
+            request.op === "expect" && request.expectation._tag === "Hidden" && request.cap > 0
+          ? Deferred.makeUnsafe<number>()
           : undefined
+        const token =
+          (request.op === "expect" && request.expectation._tag === "Viewport") || watchEmbedding !== undefined
+            ? crypto.randomUUID()
+            : undefined
         // Plain title reads need the same isolated world and replay rules, but none of the query engine.
         // Backends without isolated worlds retain the existing shared-world engine path.
         const directTitle = request.op === "title" && !(yield* makesNoWorlds(runtime))
@@ -1463,6 +1511,7 @@ const sendRoutedImpl = (
                 : 0
               const blockedWait = blockingIndex !== undefined && computedCap > 0
               waitCap = blockedWait ? computedCap : 0
+              if (watchEmbedding !== undefined) yield* Deferred.succeed(watchEmbedding, computedCap)
               const current: Engine.Request = request.op === "expect"
                 ? {
                   ...request,
@@ -1484,7 +1533,7 @@ const sendRoutedImpl = (
                   last,
                   route._tag === "Missing"
                 ),
-                ...frameShown(routed.hops)
+                ...shown
               })
             }),
             id,
@@ -1499,13 +1548,7 @@ const sendRoutedImpl = (
         const owned = token !== undefined
           ? pending.pipe(
             Effect.onExit((exit) =>
-              Exit.isSuccess(exit)
-                ? Effect.void
-                : releaseInDocument(runtime, routed.document, { op: "expectStop", token }, id).pipe(
-                  Operation.detached,
-                  Effect.catchCause((cause) => Effect.logWarning("Viewport observation cleanup failed", cause)),
-                  Effect.forkIn(runtime.model.scope, { startImmediately: true })
-                )
+              Exit.isSuccess(exit) ? Effect.void : stopExpectationRound(runtime, routed.document, token, id)
             )
           )
           : guardedPoint !== undefined
@@ -1521,15 +1564,26 @@ const sendRoutedImpl = (
             )
           )
           : pending
-        const interruptOnNavigation = !applying
-        const settled = interruptOnNavigation
+        const child = Effect.map(owned, (value) => ({ _tag: "Value" as const, value }))
+        const round = watchEmbedding !== undefined && token !== undefined
           ? Effect.raceFirst(
-            Effect.map(owned, (value) => ({ _tag: "Value" as const, value })),
+            child,
+            Deferred.await(watchEmbedding).pipe(
+              Effect.flatMap((cap) =>
+                cap > 0 ? embeddingChanged(runtime, page, routed.hops, token, cap, id) : Effect.never
+              )
+            )
+          )
+          : child
+        const settled = !applying
+          ? Effect.raceFirst(
+            round,
             Effect.as(navigationPending(page, targetFrame), { _tag: "Navigating" as const })
           )
-          : Effect.map(owned, (value) => ({ _tag: "Value" as const, value }))
+          : round
         return yield* settled.pipe(
           Effect.flatMap((outcome) => {
+            if (outcome._tag === "EmbeddingChanged") return Effect.succeedNone
             if (outcome._tag === "Navigating") {
               return waitForNavigation
                 ? Effect.succeedNone

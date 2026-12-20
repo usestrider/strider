@@ -187,6 +187,11 @@ export const toBeInViewport: DualMatcher<Locator.ReadonlyLocator, [
 /**
  * Expects no match to be visible: passes when every match is hidden, or when nothing matches.
  *
+ * **Details**
+ *
+ * For a locator inside a frame, the wait also responds when any iframe along the path becomes hidden,
+ * including across origins.
+ *
  * **Example** (Waiting for a spinner to go)
  *
  * ```ts import.meta.vitest

@@ -1035,113 +1035,211 @@ describe("cooperative runtime", () => {
       }).pipe(Effect.scoped, Effect.provide(layer))
     }))
 
-  it.effect("wakes toBeHidden before its child round expires when the embedding iframe hides", () =>
-    Effect.gen(function*() {
-      const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
-      const waiting = yield* Deferred.make<void>()
-      const hidden = yield* Deferred.make<void>()
-      const frame = Target.NavigableId.make("child-frame")
-      const document = Target.DocumentId.make("child-document")
-      const timeline: Array<string> = []
-      let iframeShown: Engine.FrameShown = "visible"
-      let childRounds = 0
-      const started = clock.now()
-      const elapsed = () => (clock.now() - started) / 1e6
-      const answer = (response: Engine.Response) =>
-        Effect.succeed({ _tag: "Value", value: { type: "string", value: JSON.stringify(response) } } as const)
-      const layer = BrowserImpl.layer((sink) =>
-        Fake.connect([], {
-          info: new Browser.Info(Fake.info),
-          capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
-        })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
-          ...adapter,
-          createPage: (context) =>
-            adapter.createPage(context).pipe(
-              Effect.tap((page) =>
-                sink({ _tag: "FrameAdded", frame, parent: page, page }).pipe(
-                  Effect.andThen(sink({
-                    _tag: "DocumentCommitted",
-                    document,
-                    navigable: frame,
-                    url: Urls.reported("https://child.test/"),
-                    origin: "https://child.test",
-                    name: Option.none(),
-                    createdBy: { _tag: "InitialBlank" },
-                    replaced: Option.none(),
-                    evidence: "test: child frame"
-                  }))
+  for (
+    const scenario of [
+      "outer iframe hides",
+      "inner iframe hides",
+      "child alone hides",
+      "interrupted",
+      "already hidden",
+      "top-level child alone hides"
+    ] as const
+  ) {
+    it.effect(`scopes toBeHidden watches when ${scenario}`, () =>
+      Effect.gen(function*() {
+        const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+        const waiting = yield* Deferred.make<void>()
+        const watchesReady = yield* Deferred.make<void>()
+        const outerHidden = yield* Deferred.make<void>()
+        const innerHidden = yield* Deferred.make<void>()
+        const childHidden = yield* Deferred.make<void>()
+        const outerFrame = Target.NavigableId.make("outer-frame")
+        const innerFrame = Target.NavigableId.make("inner-frame")
+        const outerDoc = Target.DocumentId.make("outer-document")
+        const innerDoc = Target.DocumentId.make("inner-document")
+        const outer = { shown: scenario === "already hidden" ? "hidden" : "visible", hidden: outerHidden }
+        const inner = { shown: "visible", hidden: innerHidden }
+        const topLevel = scenario === "top-level child alone hides"
+        let mainRealm: Target.RealmId
+        let buttonHidden = false
+        const checks: Array<{ readonly cap: number; readonly shown?: Engine.FrameShown | undefined }> = []
+        const watches: Array<{ readonly realm: Target.RealmId; readonly cap: number }> = []
+        const stops: Array<Target.RealmId> = []
+        const active = new Map<Target.RealmId, string>()
+        const started = clock.now()
+        const elapsed = () => (clock.now() - started) / 1e6
+        const answer = (response: Engine.Response) =>
+          Effect.succeed({ _tag: "Value", value: { type: "string", value: JSON.stringify(response) } } as const)
+        const layer = BrowserImpl.layer((sink) =>
+          Fake.connect([], {
+            info: new Browser.Info(Fake.info),
+            capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+          })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+            ...adapter,
+            createPage: (context) =>
+              adapter.createPage(context).pipe(
+                Effect.tap((page) =>
+                  Effect.forEach(
+                    [
+                      { _tag: "FrameAdded", frame: outerFrame, parent: page, page },
+                      {
+                        _tag: "DocumentCommitted",
+                        document: outerDoc,
+                        navigable: outerFrame,
+                        url: Urls.reported("https://outer.test/"),
+                        origin: "https://outer.test",
+                        name: Option.none(),
+                        createdBy: { _tag: "InitialBlank" },
+                        replaced: Option.none(),
+                        evidence: "test: outer frame"
+                      },
+                      { _tag: "FrameAdded", frame: innerFrame, parent: outerFrame, page },
+                      {
+                        _tag: "DocumentCommitted",
+                        document: innerDoc,
+                        navigable: innerFrame,
+                        url: Urls.reported("https://inner.test/"),
+                        origin: "https://inner.test",
+                        name: Option.none(),
+                        createdBy: { _tag: "InitialBlank" },
+                        replaced: Option.none(),
+                        evidence: "test: inner frame"
+                      }
+                    ] as const,
+                    sink
+                  )
                 )
-              )
-            ),
-          realm: (document) => Effect.succeed(Target.RealmId.make(document)),
-          contentFrame: () => Effect.succeedSome(frame),
-          evaluate: Effect.fnUntraced(function*(realm, call) {
-            if (call.functionDeclaration === Engine.install) {
-              return { _tag: "Value", value: { type: "string", value: "installed" } } as const
-            }
-            if (call.functionDeclaration === Engine.element) {
-              return {
-                _tag: "Value",
-                value: {
-                  type: "array",
-                  value: [
-                    { type: "node", node: { document: Target.DocumentId.make(realm), binding: "iframe" } },
-                    { type: "string", value: "iframe-id" },
-                    { type: "string", value: iframeShown }
-                  ]
+              ),
+            realm: (document) => Effect.succeed(Target.RealmId.make(document)),
+            contentFrame: (node) => Effect.succeedSome(node.document === outerDoc ? innerFrame : outerFrame),
+            evaluate: Effect.fnUntraced(function*(realm, call) {
+              if (call.functionDeclaration === Engine.install) {
+                if (realm !== Target.RealmId.make(outerDoc) && realm !== Target.RealmId.make(innerDoc)) {
+                  mainRealm = realm
                 }
-              } as const
-            }
-            const arg = call.arguments[0]
-            assert(arg?._tag === "Value" && arg.value.type === "string")
-            const request = JSON.parse(arg.value.value) as Engine.Request & { frameShown?: Engine.FrameShown }
-            if (request.op === "frameVisibility") {
-              timeline.push(`${elapsed()} ms: parent visibility watch (cap ${request.cap})`)
-              const changed = yield* BrowserClock.timeoutOption(request.cap)(Deferred.await(hidden))
-              return yield* answer({ _tag: "FrameVisibility", changed: Option.isSome(changed) })
-            }
-            assert(request.op === "expect" && request.expectation._tag === "Hidden")
-            assert.strictEqual(realm, Target.RealmId.make(document))
-            timeline.push(`${elapsed()} ms: child expects hidden (${request.frameShown}, cap ${request.cap})`)
-            if (++childRounds === 2) yield* Deferred.succeed(waiting, undefined)
-            const passed = request.frameShown === "hidden"
-            if (!passed && request.cap > 0) {
-              yield* BrowserClock.sleep(request.cap)
-              timeline.push(`${elapsed()} ms: child round expired`)
-            }
-            return yield* answer({
-              _tag: "Expected",
-              passed,
-              observed: { matches: 1, visible: passed ? 0 : 1 },
-              changed: request.cap > 0
+                return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+              }
+              const iframe = realm === mainRealm ? outer : inner
+              if (call.functionDeclaration === Engine.element) {
+                return {
+                  _tag: "Value",
+                  value: {
+                    type: "array",
+                    value: [
+                      { type: "node", node: { document: Target.DocumentId.make(realm), binding: "iframe" } },
+                      { type: "string", value: `iframe-in-${realm}` },
+                      { type: "string", value: iframe.shown }
+                    ]
+                  }
+                } as const
+              }
+              const arg = call.arguments[0]
+              assert(arg?._tag === "Value" && arg.value.type === "string")
+              const request = JSON.parse(arg.value.value) as Engine.Request & { frameShown?: Engine.FrameShown }
+              if (request.op === "expectStop") {
+                assert.strictEqual(active.get(realm), request.token)
+                active.delete(realm)
+                stops.push(realm)
+                return yield* answer({ _tag: "Expected", passed: false, observed: null, changed: false })
+              }
+              if (request.op === "frameVisibility") {
+                assert.strictEqual(request.identity, `iframe-in-${realm}`)
+                assert.strictEqual(request.current, "visible")
+                assert.strictEqual(request.frameShown, realm === mainRealm ? undefined : "visible")
+                assert.isString(request.token)
+                active.set(realm, request.token!)
+                watches.push({ realm, cap: request.cap })
+                if (watches.length === 2) yield* Deferred.succeed(watchesReady, undefined)
+                const changed = yield* BrowserClock.timeoutOption(request.cap)(Deferred.await(iframe.hidden))
+                active.delete(realm)
+                return yield* answer({ _tag: "FrameVisibility", changed: Option.isSome(changed) })
+              }
+              assert(request.op === "expect" && request.expectation._tag === "Hidden")
+              assert.strictEqual(realm, topLevel ? mainRealm : Target.RealmId.make(innerDoc))
+              checks.push({ cap: request.cap, shown: request.frameShown })
+              let passed = buttonHidden || request.frameShown === "hidden"
+              if (!passed && request.cap > 0) {
+                if (request.token !== undefined) active.set(realm, request.token)
+                yield* Deferred.succeed(waiting, undefined)
+                const changed = yield* BrowserClock.timeoutOption(request.cap)(Deferred.await(childHidden))
+                active.delete(realm)
+                passed = Option.isSome(changed)
+              }
+              return yield* answer({
+                _tag: "Expected",
+                passed,
+                observed: { matches: 1, visible: passed ? 0 : 1 },
+                changed: request.cap > 0
+              })
             })
-          })
-        })))
-      )
+          })))
+        )
 
-      yield* Effect.gen(function*() {
-        const page = yield* Browser.newPage()
-        const button = page.frame(page.locator("iframe")).locator("button")
-        const expectation = yield* button.pipe(
-          Expect.toBeHidden,
-          Deadline.within("3 seconds"),
-          Effect.map(elapsed),
-          Effect.forkChild
-        )
-        yield* Effect.raceFirst(
-          Deferred.await(waiting),
-          Fiber.join(expectation).pipe(Effect.map(() => assert.fail("assertion passed before the iframe hid")))
-        )
-        yield* TestClock.adjust("20 millis")
-        iframeShown = "hidden"
-        timeline.push(`${elapsed()} ms: parent hides iframe`)
-        yield* Deferred.succeed(hidden, undefined)
-        yield* TestClock.adjust("3 seconds")
-        const completed = yield* Fiber.join(expectation)
-        timeline.push(`${completed} ms: assertion passed`)
-        assert.isBelow(completed, 100, timeline.join("\n"))
-      }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
-    }))
+        yield* Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const framed = page.frame(page.locator("iframe"))
+          const button = topLevel ? page.locator("button") : page.frame(framed.locator("iframe")).locator("button")
+          const expectation = yield* button.pipe(
+            Expect.toBeHidden,
+            Deadline.within("3 seconds"),
+            Effect.map(elapsed),
+            Effect.forkChild
+          )
+          if (scenario === "already hidden") {
+            assert.strictEqual(yield* Fiber.join(expectation), 0)
+            assert.deepStrictEqual(checks, [{ cap: 0, shown: "hidden" }])
+            assert.deepStrictEqual(watches, [])
+            assert.deepStrictEqual(stops, [])
+            return
+          }
+          yield* Effect.raceFirst(
+            Deferred.await(waiting),
+            Fiber.join(expectation).pipe(Effect.map(() => assert.fail("assertion passed before anything hid")))
+          )
+          yield* TestClock.adjust("20 millis")
+          if (scenario === "interrupted") {
+            assert.isTrue(yield* Deferred.isDone(watchesReady))
+            yield* Fiber.interrupt(expectation)
+          } else {
+            if (scenario === "outer iframe hides" || scenario === "inner iframe hides") {
+              const iframe = scenario === "outer iframe hides" ? outer : inner
+              iframe.shown = "hidden"
+              yield* Deferred.succeed(iframe.hidden, undefined)
+            } else {
+              buttonHidden = true
+              yield* Deferred.succeed(childHidden, undefined)
+            }
+            yield* TestClock.adjust("3 seconds")
+            assert.strictEqual(yield* Fiber.join(expectation), 20)
+          }
+
+          const parentRealm = Target.RealmId.make(outerDoc)
+          const childRealm = Target.RealmId.make(innerDoc)
+          const shown = topLevel ? undefined : "visible"
+          const expectedChecks: typeof checks = [{ cap: 0, shown }, { cap: 1000, shown }]
+          if (scenario === "outer iframe hides" || scenario === "inner iframe hides") {
+            expectedChecks.push({ cap: 1000, shown: "hidden" })
+          }
+          assert.deepStrictEqual(checks, expectedChecks)
+          assert.sameDeepMembers(
+            watches,
+            topLevel ? [] : [
+              { realm: mainRealm, cap: 1000 },
+              { realm: parentRealm, cap: 1000 }
+            ]
+          )
+          const expectedStops = {
+            "outer iframe hides": [parentRealm, childRealm],
+            "inner iframe hides": [mainRealm, childRealm],
+            "child alone hides": [mainRealm, parentRealm],
+            "interrupted": [mainRealm, parentRealm, childRealm],
+            "top-level child alone hides": []
+          }
+          assert.sameMembers(stops, expectedStops[scenario])
+          assert.strictEqual(active.size, 0)
+        }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+      }))
+  }
 
   it.effect("watches the outermost blocking ancestor hop via frameVisibility instead of waiting inside a hidden iframe", () =>
     Effect.gen(function*() {
