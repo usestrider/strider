@@ -991,7 +991,7 @@ export const keepWindow = (early: boolean): string =>
   `} catch {} })();`
 
 /** The engine. Self-contained: its source is evaluated in the page, with `renderText`'s. */
-export function engine(render: (root: SnapNode) => string) {
+export function engine(render: (root: SnapNode) => string, webkit: boolean) {
   // Constructors
   // Each one the engine calls with `new`, taken once as the engine loads and shadowing the global of its name, so a
   // page that deletes or replaces one afterward changes nothing here. Where the engine shares the page's world, the
@@ -2308,13 +2308,20 @@ export function engine(render: (root: SnapNode) => string) {
    * Whether accessibility skips an element's contents. CSS Containment Level 2 limits content-visibility to boxes
    * that support layout containment, including inline-block boxes and table cells.
    */
-  const skipsContent = (style: CSSStyleDeclaration): boolean =>
-    style.contentVisibility === "hidden" && !NO_LAYOUT_CONTAINMENT.has(style.display)
+  const skipsContent = (element: Element, style = getComputedStyle(element)): boolean => {
+    if (style.contentVisibility !== "hidden") return false
+    const display = style.display
+    if (display === "inline" || display === "inline list-item") {
+      // Button and select layout can be atomic with a computed inline display. Stock WebKit reports inline-block
+      // for the native widgets and still renders their contents when styled inline with appearance: none.
+      return !webkit && (element instanceof HTMLButtonElement || element instanceof HTMLSelectElement)
+    }
+    return !NO_LAYOUT_CONTAINMENT.has(display)
+  }
 
   const NO_LAYOUT_CONTAINMENT = new Set([
     "none",
     "contents",
-    "inline",
     "ruby",
     "inline ruby",
     "ruby-base",
@@ -2353,7 +2360,7 @@ export function engine(render: (root: SnapNode) => string) {
         continue
       }
       // Actionability checks the boxed ancestor's content-visibility alongside its native visibility.
-      const skips = options === undefined ? skipsContent(style) : style.contentVisibility === "hidden"
+      const skips = options === undefined ? skipsContent(current, style) : style.contentVisibility === "hidden"
       return !skips && dom.checkVisibility(current, {
         contentVisibilityAuto: options?.contentVisibilityAuto ?? false,
         opacityProperty
@@ -2407,7 +2414,7 @@ export function engine(render: (root: SnapNode) => string) {
       if (parent === null) break
       if (!rendersChild(parent, current)) return "absent"
       const parentStyle = getComputedStyle(parent)
-      if (skipsContent(parentStyle)) return "absent"
+      if (skipsContent(parent, parentStyle)) return "absent"
       current = parent
       currentStyle = parentStyle
     }
@@ -2853,7 +2860,7 @@ export function engine(render: (root: SnapNode) => string) {
    */
   const contentOf = (element: Element, child: NameContext): string => {
     const hidden = child.includeHidden || child.hiddenReference
-    const renders = hidden || !skipsContent(getComputedStyle(element))
+    const renders = hidden || !skipsContent(element)
     let content = renders ? cssContent(element, "::before") ?? "" : ""
     const own = renders ? cssContent(element) : undefined
     if (own !== undefined) {
@@ -6814,7 +6821,7 @@ export function engine(render: (root: SnapNode) => string) {
         for (const child of renderedChildNodes(parent)) visit(child, shown)
         return
       }
-      if (!skipsContent(getComputedStyle(parent))) {
+      if (!skipsContent(parent)) {
         if (shown) reader.text(cssContent(parent, "::before") ?? "", parent)
         for (const child of renderedChildNodes(parent)) visit(child, shown)
         if (shown) reader.text(cssContent(parent, "::after") ?? "", parent)
@@ -6921,7 +6928,7 @@ export function engine(render: (root: SnapNode) => string) {
     if (known !== undefined) return known
     // An aria-owns cycle reads as no text
     walk.texts.set(element, false)
-    const holds = (!skipsContent(getComputedStyle(element)) &&
+    const holds = (!skipsContent(element) &&
       (showsText(cssContent(element, "::before")) || showsText(cssContent(element, "::after")) ||
         renderedChildNodes(element).some((child) => textIn(child, true, walk, false)))) ||
       (walk.owns.get(element) ?? []).some((owned) => !hiddenFromAccessibility(owned) && textIn(owned, true, walk, true))
@@ -6937,7 +6944,7 @@ export function engine(render: (root: SnapNode) => string) {
     const present = presence(node)
     if (present === "absent" || present === "inert") return false
     if (present === "hidden") {
-      return (!skipsContent(getComputedStyle(node)) &&
+      return (!skipsContent(node) &&
         renderedChildNodes(node).some((child) => textIn(child, false, walk, false))) ||
         (walk.owns.get(node) ?? []).some((child) => !hiddenFromAccessibility(child) && textIn(child, true, walk, true))
     }
@@ -7964,12 +7971,12 @@ export const installKey = "@usestrider/browser/engine/1"
 const compact = (source: string): string => source.replace(/^[ \t]+/gm, "")
 
 /** Installs the engine in a realm, once: a function declaration for `evaluate`. */
-export const install = `function() {
+export const install = `function(webkit) {
   const key = Symbol.for(${JSON.stringify(installKey)});
   if (globalThis[key] === undefined) {
     Object.defineProperty(globalThis, key, { value: (${compact(engine.toString())})(${
   compact(renderText.toString())
-}), enumerable: false });
+}, webkit), enumerable: false });
   }
   return "installed";
 }`

@@ -153,8 +153,8 @@ export const instrument = (source: string, id: string) => {
       1
     )
     replace(
-      "export const install = `function() {",
-      `export const install = \`function() { const __start = ${pageClock};`,
+      "export const install = `function(webkit) {",
+      `export const install = \`function(webkit) { const __start = ${pageClock};`,
       1
     )
     replace(
