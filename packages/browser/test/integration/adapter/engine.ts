@@ -3662,6 +3662,7 @@ export const engine = (backend: Backend) =>
 .generated::before { content: "Before " }
 .generated::after { content: " After" }
 </style>
+<div class="skip generated" tabindex="0">Focusable</div>
 <button class="skip generated">Button</button>
 <div class="skip generated">Block</div>
 <button><span class="skip generated">Inline</span></button>
@@ -3693,7 +3694,12 @@ export const engine = (backend: Backend) =>
             ]
             assert.deepStrictEqual(
               { namedOption, hiddenOption, hiddenButton, snapshots },
-              { namedOption: 0, hiddenOption: 1, hiddenButton: 1, snapshots: [children, children] }
+              {
+                namedOption: 0,
+                hiddenOption: 1,
+                hiddenButton: 1,
+                snapshots: [children, [["Inferred", null, []], ...children]]
+              }
             )
           }), timeout)
 
