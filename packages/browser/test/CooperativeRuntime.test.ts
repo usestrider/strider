@@ -1,6 +1,6 @@
 /** Cooperative dispatch owns its request lifetime, while ordinary dispatch never enters that protocol. */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline, Target } from "@usestrider/browser"
+import { Browser, Deadline, Expect, Target } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -1033,6 +1033,114 @@ describe("cooperative runtime", () => {
           { kind: "run", awaitPromise: true }
         ])
       }).pipe(Effect.scoped, Effect.provide(layer))
+    }))
+
+  it.effect("wakes toBeHidden before its child round expires when the embedding iframe hides", () =>
+    Effect.gen(function*() {
+      const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+      const waiting = yield* Deferred.make<void>()
+      const hidden = yield* Deferred.make<void>()
+      const frame = Target.NavigableId.make("child-frame")
+      const document = Target.DocumentId.make("child-document")
+      const timeline: Array<string> = []
+      let iframeShown: Engine.FrameShown = "visible"
+      let childRounds = 0
+      const started = clock.now()
+      const elapsed = () => (clock.now() - started) / 1e6
+      const answer = (response: Engine.Response) =>
+        Effect.succeed({ _tag: "Value", value: { type: "string", value: JSON.stringify(response) } } as const)
+      const layer = BrowserImpl.layer((sink) =>
+        Fake.connect([], {
+          info: new Browser.Info(Fake.info),
+          capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+        })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+          ...adapter,
+          createPage: (context) =>
+            adapter.createPage(context).pipe(
+              Effect.tap((page) =>
+                sink({ _tag: "FrameAdded", frame, parent: page, page }).pipe(
+                  Effect.andThen(sink({
+                    _tag: "DocumentCommitted",
+                    document,
+                    navigable: frame,
+                    url: Urls.reported("https://child.test/"),
+                    origin: "https://child.test",
+                    name: Option.none(),
+                    createdBy: { _tag: "InitialBlank" },
+                    replaced: Option.none(),
+                    evidence: "test: child frame"
+                  }))
+                )
+              )
+            ),
+          realm: (document) => Effect.succeed(Target.RealmId.make(document)),
+          contentFrame: () => Effect.succeedSome(frame),
+          evaluate: Effect.fnUntraced(function*(realm, call) {
+            if (call.functionDeclaration === Engine.install) {
+              return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+            }
+            if (call.functionDeclaration === Engine.element) {
+              return {
+                _tag: "Value",
+                value: {
+                  type: "array",
+                  value: [
+                    { type: "node", node: { document: Target.DocumentId.make(realm), binding: "iframe" } },
+                    { type: "string", value: "iframe-id" },
+                    { type: "string", value: iframeShown }
+                  ]
+                }
+              } as const
+            }
+            const arg = call.arguments[0]
+            assert(arg?._tag === "Value" && arg.value.type === "string")
+            const request = JSON.parse(arg.value.value) as Engine.Request & { frameShown?: Engine.FrameShown }
+            if (request.op === "frameVisibility") {
+              timeline.push(`${elapsed()} ms: parent visibility watch (cap ${request.cap})`)
+              const changed = yield* BrowserClock.timeoutOption(request.cap)(Deferred.await(hidden))
+              return yield* answer({ _tag: "FrameVisibility", changed: Option.isSome(changed) })
+            }
+            assert(request.op === "expect" && request.expectation._tag === "Hidden")
+            assert.strictEqual(realm, Target.RealmId.make(document))
+            timeline.push(`${elapsed()} ms: child expects hidden (${request.frameShown}, cap ${request.cap})`)
+            if (++childRounds === 2) yield* Deferred.succeed(waiting, undefined)
+            const passed = request.frameShown === "hidden"
+            if (!passed && request.cap > 0) {
+              yield* BrowserClock.sleep(request.cap)
+              timeline.push(`${elapsed()} ms: child round expired`)
+            }
+            return yield* answer({
+              _tag: "Expected",
+              passed,
+              observed: { matches: 1, visible: passed ? 0 : 1 },
+              changed: request.cap > 0
+            })
+          })
+        })))
+      )
+
+      yield* Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const button = page.frame(page.locator("iframe")).locator("button")
+        const expectation = yield* button.pipe(
+          Expect.toBeHidden,
+          Deadline.within("3 seconds"),
+          Effect.map(elapsed),
+          Effect.forkChild
+        )
+        yield* Effect.raceFirst(
+          Deferred.await(waiting),
+          Fiber.join(expectation).pipe(Effect.map(() => assert.fail("assertion passed before the iframe hid")))
+        )
+        yield* TestClock.adjust("20 millis")
+        iframeShown = "hidden"
+        timeline.push(`${elapsed()} ms: parent hides iframe`)
+        yield* Deferred.succeed(hidden, undefined)
+        yield* TestClock.adjust("3 seconds")
+        const completed = yield* Fiber.join(expectation)
+        timeline.push(`${completed} ms: assertion passed`)
+        assert.isBelow(completed, 100, timeline.join("\n"))
+      }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
     }))
 
   it.effect("watches the outermost blocking ancestor hop via frameVisibility instead of waiting inside a hidden iframe", () =>

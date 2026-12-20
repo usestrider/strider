@@ -263,6 +263,75 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
       yield* target.click()
     }).pipe(Deadline.within("5 seconds"), Effect.scoped))
 
+  it.effect("wakes toBeHidden promptly when an outer iframe hides during a child round", () =>
+    Effect.gen(function*() {
+      const { crossSite, origin } = yield* site
+      const page = yield* newPage
+      const inner = fixtureUrl(crossSite, "<button>Add</button>")
+      const outer = fixtureUrl(origin, `<iframe src="${inner}"></iframe>`)
+      yield* page.goto(
+        fixtureUrl(
+          origin,
+          `<iframe id="outer" src="${outer}"></iframe>
+<script>
+  addEventListener("message", ({ data }) => {
+    if (data?.type !== "waiting-for-hidden") return;
+    const outer = document.getElementById("outer");
+    outer.style.visibility = "hidden";
+    outer.dataset.hideTime = String(performance.now());
+    outer.dataset.cap = String(data.cap);
+  }, { once: true });
+</script>`
+        ),
+        { waitUntil: "load" }
+      )
+      const embedding = page.locator("#outer")
+      const frame = page.frame(embedding)
+      const button = page.frame(frame.locator("iframe")).locator("button")
+      assert.isTrue(yield* button.isVisible)
+      assert(embedding instanceof LocatorImpl)
+      const adapter = embedding.owner.runtime.model.adapter
+      const evaluate = adapter.evaluate
+      let rounds = 0
+      const evaluateAndHide: typeof evaluate = (realm, call) => {
+        const argument = call.arguments[0]
+        const request = call.functionDeclaration === Engine.run && argument?._tag === "Value" &&
+            argument.value.type === "string"
+          ? JSON.parse(argument.value.value) as Engine.Request
+          : undefined
+        if (request?.op !== "expect" || request.expectation._tag !== "Hidden" || ++rounds !== 2) {
+          return evaluate(realm, call)
+        }
+        // Signal the outer page after the child samples visibility and starts its first wait.
+        return evaluate(realm, {
+          ...call,
+          functionDeclaration: `function(request) {
+            const pending = (${Engine.run})(request);
+            top.postMessage({
+              type: "waiting-for-hidden",
+              cap: JSON.parse(request).cap
+            }, ${JSON.stringify(origin)});
+            return pending;
+          }`
+        })
+      }
+      yield* Effect.acquireRelease(
+        Effect.sync(() => Object.assign(adapter, { evaluate: evaluateAndHide })),
+        () => Effect.sync(() => Object.assign(adapter, { evaluate }))
+      )
+      yield* button.pipe(Expect.toBeHidden, Deadline.within("3 seconds"))
+      const timing = yield* page.evaluateInMainWorld(() => {
+        const { cap, hideTime } = document.getElementById("outer")!.dataset
+        return { cap: Number(cap), afterHide: performance.now() - Number(hideTime) }
+      })
+      assert.isFinite(timing.afterHide, "the parent must hide the iframe after the child starts its second round")
+      assert.isBelow(
+        timing.afterHide,
+        500,
+        `assertion completed and timing was read ${timing.afterHide} ms after the iframe hid during a ${timing.cap} ms child round`
+      )
+    }).pipe(Effect.scoped))
+
   it.effect("wakes waiting toBeVisible and click promptly when an outer document unhides an iframe", () =>
     Effect.gen(function*() {
       const { origin } = yield* site
