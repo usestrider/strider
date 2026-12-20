@@ -342,6 +342,13 @@ export interface DocumentEntry {
   generation: number
   /** How far the document has loaded, as its lifecycle events reported; `document.open()` starts it over. */
   readiness: "interactive" | "complete" | undefined
+  /** Responses still awaiting received headers when each lifecycle event arrived. */
+  pendingReadiness?:
+    | Array<{
+      readonly readiness: NonNullable<DocumentEntry["readiness"]>
+      readonly responses: Set<RequestEntry>
+    }>
+    | undefined
   /** The frame's initial `about:blank`, which a page opened to load a URL shows until that URL commits. */
   readonly initialBlank: boolean
   readonly realms: Set<RealmEntry>
@@ -582,6 +589,8 @@ export interface RequestEntry {
   wallTime: number
   url: string
   readonly frame: FrameEntry | undefined
+  /** The frame's document that started a subresource request, including a load started before commit. */
+  readonly document?: { readonly loaderId: string; readonly generation: number } | undefined
   readonly navigation: NavigationEntry | undefined
   /**
    * The dedicated worker that sent it, when its events come on its page's session instead: Chromium reports a

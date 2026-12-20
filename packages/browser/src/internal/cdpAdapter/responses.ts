@@ -19,7 +19,7 @@ import * as HeaderFields from "../headerFields.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
 import { fetchHeaders } from "./mapping.ts"
-import type { FrameEntry, NavigationEntry, RequestEntry, State } from "./state.ts"
+import type { DocumentEntry, FrameEntry, NavigationEntry, RequestEntry, State } from "./state.ts"
 
 /** What answered, from the response's flags and what came before it. */
 export const servedBy = (request: RequestEntry, response: Network.Response): NetworkResponse.ServedBy =>
@@ -85,10 +85,32 @@ export const emitResponse = (state: State, request: RequestEntry, response: Netw
   })
 }
 
-/** Reports a held response, then what came after it. */
-export const release = (state: State, request: RequestEntry) => {
+/** Reports readiness after publishing the document's subresource responses already reported by CDP. */
+export const reportReadiness = (
+  state: State,
+  document: DocumentEntry,
+  readiness: NonNullable<DocumentEntry["readiness"]>
+) => {
+  const responses = new Set<RequestEntry>()
+  for (const request of state.held) {
+    const owner = request.document
+    if (
+      request.frame === document.frame && owner !== undefined && owner.loaderId === document.loaderId &&
+      owner.generation === document.generation
+    ) responses.add(request)
+  }
+  if (responses.size === 0) {
+    state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
+  } else {
+    const pending = document.pendingReadiness ??= []
+    pending.push({ readiness, responses })
+  }
+}
+
+/** Reports a held response and its end before any readiness waiting on them. */
+export const release = (state: State, request: RequestEntry, afterResponse?: () => void) => {
   const held = request.held
-  if (held === undefined) return
+  if (held === undefined) return afterResponse?.()
   request.held = undefined
   state.held.delete(request)
   const report = () => {
@@ -97,23 +119,43 @@ export const release = (state: State, request: RequestEntry) => {
   }
   if (held.place !== undefined) held.place.fill(report)
   else report()
+  afterResponse?.()
+  const document = request.frame?.document
+  const pending = document?.pendingReadiness
+  if (document === undefined || pending === undefined) return
+  const page = document.frame.page
+  if (page.ended || page.target.ended) return
+  for (const { responses } of pending) responses.delete(request)
+  // A later readiness can have additional responses to wait for.
+  while (pending[0]?.responses.size === 0) {
+    state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness: pending.shift()!.readiness })
+  }
+  if (pending.length === 0) document.pendingReadiness = undefined
 }
 
 /**
  * Reports, with the headers they have, the held responses whose wait `ends` says is over: their frame or session
- * has ended, so their `ExtraInfo` won't come, and a document's would otherwise hold every later fact.
+ * has ended, so their `ExtraInfo` won't come.
  */
 export const releaseHeld = (state: State, ends: (request: RequestEntry, frame: FrameEntry | undefined) => boolean) => {
   for (const request of state.held) {
-    if (ends(request, request.held?.place?.frame)) release(state, request)
+    if (ends(request, request.held?.place?.frame ?? request.frame)) release(state, request)
   }
 }
 
+/** Once a request ends, releases its response if its promised headers may have been lost. */
+export const releaseIfExtraInfoMayBeMissing = (state: State, request: RequestEntry) => {
+  if (
+    request.held !== undefined && request.extraInfoUnsure === true &&
+    (request.held.place !== undefined || request.document !== undefined) && Deferred.isDoneUnsafe(request.finished)
+  ) release(state, request)
+}
+
 /**
- * Marks a request whose promised `ExtraInfo` may never come, though its response says it will follow: a document's
- * response then waits for it no longer than its load, and goes now if that has finished, as every fact after the
- * commit waits with it. Chromium sends every other document's, at times after `Network.loadingFinished`, as the two
- * come from different processes. There are three such requests:
+ * Marks a request whose promised `ExtraInfo` may never come. A document's response can block its commit, and a
+ * subresource's can block its document's readiness, so either goes with the headers it has when the request ends.
+ * Chromium can send other requests' headers after `Network.loadingFinished`, as the two come from different
+ * processes. There are three cases where the headers can be lost:
  *
  * - One that moved to another session (`handOver`): Chromium sends `ExtraInfo` to the session the frame has then, and
  *   drops it where that session hasn't enabled `Network` yet.
@@ -124,7 +166,7 @@ export const releaseHeld = (state: State, ends: (request: RequestEntry, frame: F
  */
 export const mayMissExtraInfo = (state: State, request: RequestEntry) => {
   request.extraInfoUnsure = true
-  if (request.held?.place !== undefined && Deferred.isDoneUnsafe(request.finished)) release(state, request)
+  releaseIfExtraInfoMayBeMissing(state, request)
 }
 
 /**

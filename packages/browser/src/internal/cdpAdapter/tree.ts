@@ -137,7 +137,8 @@ export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.Cl
       forgetNavigation(state, navigation)
     }
     for (const realm of frame.pendingRealms.splice(0)) removeRealm(state, realm, reason)
-    // A document response the frame held back goes with the headers it has, and the facts behind it with it
+    if (frame.document !== undefined) frame.document.pendingReadiness = undefined
+    // Held responses go with the headers they have when the frame ends
     releaseHeld(state, (_, held) => held === frame)
     // A held mouse kept by a frame that is gone goes back to the page, and the frame starts no drag
     const pressed = state.pressedIn.get(frame.page.id)
@@ -178,7 +179,6 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   if (page.ended) return
   page.ended = true
   state.endedPages.set(page.id, reason)
-  // A document's response its page held back goes with the headers it has, and the facts behind it with it
   releaseHeld(state, (_, held) => held?.page === page)
   const main = state.frames.get(page.targetId)
   if (main !== undefined) removeFrame(state, main, reason, evidence)
@@ -269,6 +269,7 @@ export const commit = (
     evidence
   })
   if (old !== undefined) {
+    old.pendingReadiness = undefined
     state.documents.delete(old.id)
     // A realm that survived the commit hosts the new document: the initial about:blank's (probe 2)
     for (const realm of old.realms) {

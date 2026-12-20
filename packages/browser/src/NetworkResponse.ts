@@ -657,6 +657,8 @@ export const stream: {
  *
  * An operation returns only after the events the browser sent before answering it have been handled, so what
  * it caused is here once it returns, as far as the browser reported it by then and the log still keeps it.
+ * On Chromium, when navigation waits for document readiness, subresource responses Chromium reported for
+ * that document before the readiness event are published first, with received headers where available.
  * The exception is a target whose state is still being read, as when it has just attached or its events
  * overflowed: its events reach the log once that read completes.
  *
