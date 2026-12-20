@@ -234,7 +234,12 @@ export interface Media {
 }
 
 /**
- * Emulated network conditions: throughput in bytes per second, and added latency.
+ * Emulated download and upload rates in bytes per second and the added network latency.
+ *
+ * **Details**
+ *
+ * Both rates can be zero. A negative rate or `NaN` fails with `InvalidInput` before the network conditions
+ * are applied.
  *
  * **Example** (Loading over a slow connection)
  *
