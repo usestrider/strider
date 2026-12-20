@@ -5626,6 +5626,51 @@ register(function (self, n) {
           }), timeout)
       }
 
+      if (name === "Chromium") {
+        it.effect("keeps a whole-pixel clip's size where it extends past the viewport", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const context = yield* Browser.newContext({
+                emulation: { viewport: { width: 400, height: 300, deviceScaleFactor: 1, mobile: false } }
+              })
+              const page = yield* context.newPage
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<!DOCTYPE html><style>html { scrollbar-width: none } body { margin: 0; background: white }</style>`
+                ),
+                { waitUntil: "load" }
+              )
+              // Only a quarter pixel of this clip is on the page, but the clip itself is 5 pixels wide, which
+              // Chromium captures as it is
+              const edge = cssRect({ x: 399.75, y: 20, width: 5, height: 10 })
+              assert.deepStrictEqual(pngSize(yield* page.screenshot({ area: { clip: edge } })), {
+                width: 5,
+                height: 10
+              }, "device scale")
+              assert.deepStrictEqual(pngSize(yield* page.screenshot({ area: { clip: edge }, scale: "css" })), {
+                width: 5,
+                height: 10
+              }, "CSS scale")
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<!DOCTYPE html><style>html::-webkit-scrollbar{width:16px}` +
+                    `body{margin:0;height:1200px;background:rgb(30,170,90)}</style>`
+                ),
+                { waitUntil: "load" }
+              )
+              // Over the scrollbar and past the viewport, outside the document's 384-pixel width
+              const gutter = cssRect({ x: 390, y: 20, width: 20, height: 10 })
+              assert.deepStrictEqual(pngSize(yield* page.screenshot({ area: { clip: gutter } })), {
+                width: 20,
+                height: 10
+              }, "over the scrollbar")
+            }))
+          }), timeout)
+      }
+
       it.effect("captures a CSS-scale clip over the viewport's scrollbar", () =>
         Effect.gen(function*() {
           if (!(yield* supports("screenshot.cssScale")) || !(yield* fullySupports("emulation.viewport"))) {
