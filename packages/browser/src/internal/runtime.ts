@@ -1441,6 +1441,37 @@ const embeddingChanged = (
     )
   ))
 
+/** Re-read the route after a passing child round, including the frame-selection steps and their filters. */
+const expectationRouteStillCurrent = Effect.fnUntraced(function*(
+  runtime: Runtime,
+  page: Model.PageEntry,
+  steps: ReadonlyArray<Engine.Step>,
+  routed: Routed,
+  id: Diagnostics.OperationId,
+  at: MonotonicInstant.MonotonicInstant
+): Effect.fn.Return<boolean, SendFailure> {
+  if ((yield* BrowserClock.left(at)) <= 0) return false
+  const top = page.state.getUnsafe().status
+  if (top._tag !== "Open") return false
+  const again = yield* route(runtime, page, top.document.id, split(steps).frames, false, id, at, steps, false).pipe(
+    BrowserClock.until(at),
+    Effect.map(Option.flatten)
+  )
+  if (Option.isNone(again) || again.value._tag !== "Entered") return false
+  const current = again.value.routed
+  const state = page.state.getUnsafe()
+  const target = state.frames.find((frame) => frame.id === routed.hops.at(-1)?.frame)
+  return state.status._tag === "Open" && state.status.document.id === top.document.id &&
+    target !== undefined && Option.contains(target.document, routed.document) &&
+    pendingNavigation(state, page.id, target.id) === undefined &&
+    current.document === routed.document && current.hops.length === routed.hops.length &&
+    current.hops.every((hop, index) => {
+      const prior = routed.hops[index]!
+      return hop.document === prior.document && hop.frame === prior.frame && hop.identity === prior.identity &&
+        hop.shown === prior.shown
+    })
+})
+
 const sendRoutedImpl = (
   runtime: Runtime,
   page: Model.PageEntry,
@@ -1480,10 +1511,13 @@ const sendRoutedImpl = (
         // Backends without isolated worlds retain the existing shared-world engine path.
         const directTitle = request.op === "title" && !(yield* makesNoWorlds(runtime))
         const blockingIndex = route._tag === "Entered" ? blockingHopIndex(request, last, routed.hops) : undefined
-        const watchEmbedding = route._tag === "Entered" && shown.frameShown !== undefined &&
-            request.op === "expect" && request.cap > 0 && blockingIndex === undefined &&
-            ((shown.frameShown === "visible" && matcherUsesEmbeddingVisibility(request.expectation)) ||
-              stepsFilterVisibility(last) || routed.hops.some((hop) => stepsFilterVisibility(hop.steps)))
+        const filteredByVisibility = request.op === "expect" && shown.frameShown !== undefined &&
+          (stepsFilterVisibility(last) || routed.hops.some((hop) => stepsFilterVisibility(hop.steps)))
+        const matcherUsesVisibility = request.op === "expect" && matcherUsesEmbeddingVisibility(request.expectation)
+        const pendingChild = route._tag === "Entered" && shown.frameShown !== undefined &&
+          request.op === "expect" && request.cap > 0
+        const watchEmbedding = pendingChild && blockingIndex === undefined &&
+            (filteredByVisibility || (shown.frameShown === "visible" && matcherUsesVisibility))
           ? Deferred.makeUnsafe<number>()
           : undefined
         const token =
@@ -1622,6 +1656,14 @@ const sendRoutedImpl = (
                   ? Effect.flatMap(
                     decode(value.value),
                     Effect.fnUntraced(function*(response) {
+                      // A child reply can win the race before an ancestor watch reports the same change.
+                      if (
+                        pendingChild && (filteredByVisibility || matcherUsesVisibility) &&
+                        response._tag === "Expected" && response.passed &&
+                        !(yield* expectationRouteStillCurrent(runtime, page, stepsOf(request), routed, id, at))
+                      ) {
+                        return Option.none<Answer | Navigating>()
+                      }
                       if (
                         blockingIndex !== undefined &&
                         waitCap > 0 &&
