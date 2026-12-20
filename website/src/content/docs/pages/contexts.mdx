@@ -306,8 +306,9 @@ const nearestStore = Effect.fn("nearestStore")(function*(page: Page.Page) {
 ```
 
 When emulating [network conditions](/docs/api/browser/Emulation#NetworkConditions), download and upload rates
-are measured in bytes per second and can be zero. Latency must be non-negative and fit in finite milliseconds.
-A negative rate, a rate of `NaN`, or an invalid latency fails with `InvalidInput` before the settings apply.
+must be finite and non-negative, and are measured in bytes per second. Zero is a valid rate. Latency must be
+non-negative and fit in finite milliseconds. An invalid rate or latency fails with `InvalidInput` before the
+settings apply.
 
 `deny` refuses the permissions it names for its scope, as a visitor who said no would. For each permission and
 origin, the latest grant or denial that covers it wins, whether it names that origin or every origin, so a denial

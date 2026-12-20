@@ -238,8 +238,8 @@ export interface Media {
  *
  * **Details**
  *
- * Both rates can be zero. A negative rate or `NaN` fails with `InvalidInput` before the network conditions
- * are applied.
+ * Both rates must be finite and non-negative. Zero is valid. An invalid rate fails with `InvalidInput`
+ * before the network conditions are applied.
  *
  * **Example** (Loading over a slow connection)
  *

@@ -202,10 +202,10 @@ export const fields = (settings: Emulation.Emulation, fresh = false): ReadonlyAr
         return invalid("network.latency", "a finite, non-negative duration", "Latency must fit in milliseconds")
       }
       const { download, upload } = network
-      if (!(download >= 0 && upload >= 0)) {
+      if (!Number.isFinite(download) || download < 0 || !Number.isFinite(upload) || upload < 0) {
         return invalid(
           "network",
-          "non-negative download and upload rates in bytes per second",
+          "finite, non-negative download and upload rates in bytes per second",
           `Received download ${download} and upload ${upload}`
         )
       }
