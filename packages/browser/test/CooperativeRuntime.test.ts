@@ -1262,6 +1262,132 @@ describe("cooperative runtime", () => {
       }))
   }
 
+  it.effect("keeps toBeVisible waiting when its iframe hides before the element inside it shows", () =>
+    Effect.gen(function*() {
+      const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+      const waiting = yield* Deferred.make<void>()
+      const iframeHidden = yield* Deferred.make<void>()
+      const buttonShown = yield* Deferred.make<void>()
+      const frame = Target.NavigableId.make("visible-frame")
+      const frameDoc = Target.DocumentId.make("visible-frame-document")
+      let iframeShown: Engine.FrameShown = "visible"
+      let shownInChild = false
+      const answer = (response: Engine.Response) =>
+        Effect.succeed({ _tag: "Value", value: { type: "string", value: JSON.stringify(response) } } as const)
+      const layer = BrowserImpl.layer((sink) =>
+        Fake.connect([], {
+          info: new Browser.Info(Fake.info),
+          capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+        })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+          ...adapter,
+          createPage: (context) =>
+            adapter.createPage(context).pipe(
+              Effect.tap((page) =>
+                Effect.forEach(
+                  [
+                    { _tag: "FrameAdded", frame, parent: page, page },
+                    {
+                      _tag: "DocumentCommitted",
+                      document: frameDoc,
+                      navigable: frame,
+                      url: Urls.reported("https://frame.test/"),
+                      origin: "https://frame.test",
+                      name: Option.none(),
+                      createdBy: { _tag: "InitialBlank" },
+                      replaced: Option.none(),
+                      evidence: "test: frame"
+                    }
+                  ] as const,
+                  sink
+                )
+              )
+            ),
+          realm: (document) => Effect.succeed(Target.RealmId.make(document)),
+          contentFrame: () => Effect.succeedSome(frame),
+          evaluate: Effect.fnUntraced(function*(realm, call) {
+            if (call.functionDeclaration === Engine.install) {
+              return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+            }
+            if (call.functionDeclaration === Engine.element) {
+              return {
+                _tag: "Value",
+                value: {
+                  type: "array",
+                  value: [
+                    { type: "node", node: { document: Target.DocumentId.make(realm), binding: "iframe" } },
+                    { type: "string", value: "the-iframe" },
+                    { type: "string", value: iframeShown }
+                  ]
+                }
+              } as const
+            }
+            const arg = call.arguments[0]
+            assert(arg?._tag === "Value" && arg.value.type === "string")
+            const request = JSON.parse(arg.value.value) as Engine.Request & { frameShown?: Engine.FrameShown }
+            if (request.op === "expectStop") {
+              return yield* answer({ _tag: "Expected", passed: false, observed: null, changed: false })
+            }
+            if (request.op === "frameVisibility") {
+              // The parent document's watch reports the iframe's visibility as the page has it.
+              if (request.current !== iframeShown) return yield* answer({ _tag: "FrameVisibility", changed: true })
+              if (request.current === "visible") {
+                const changed = yield* BrowserClock.timeoutOption(request.cap)(Deferred.await(iframeHidden))
+                return yield* answer({ _tag: "FrameVisibility", changed: Option.isSome(changed) })
+              }
+              yield* BrowserClock.sleep(request.cap)
+              return yield* answer({ _tag: "FrameVisibility", changed: false })
+            }
+            if (request.op === "explain") {
+              return yield* answer({
+                _tag: "Explained",
+                matched: true,
+                nearest: null,
+                suggestions: [],
+                prefix: request.steps.length
+              })
+            }
+            assert(request.op === "expect" && request.expectation._tag === "Visible")
+            // As the child's engine does, the button is judged with the embedding visibility the request carries.
+            let shown = shownInChild
+            if (!shown && request.cap > 0) {
+              yield* Deferred.succeed(waiting, undefined)
+              shown = Option.isSome(yield* BrowserClock.timeoutOption(request.cap)(Deferred.await(buttonShown)))
+            }
+            const passed = shown && request.frameShown === "visible"
+            return yield* answer({
+              _tag: "Expected",
+              passed,
+              observed: { matches: 1, visible: passed ? 1 : 0 },
+              changed: request.cap > 0
+            })
+          })
+        })))
+      )
+
+      yield* Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const expectation = yield* page.frame(page.locator("iframe")).locator("button").pipe(
+          Expect.toBeVisible,
+          Deadline.within("3 seconds"),
+          Effect.match({ onFailure: (error) => error._tag, onSuccess: () => "passed" }),
+          Effect.forkChild
+        )
+        yield* Deferred.await(waiting)
+        yield* TestClock.adjust("20 millis")
+        iframeShown = "hidden"
+        yield* Deferred.succeed(iframeHidden, undefined)
+        yield* TestClock.adjust("20 millis")
+        shownInChild = true
+        yield* Deferred.succeed(buttonShown, undefined)
+        yield* TestClock.adjust("5 seconds")
+        assert.notStrictEqual(
+          yield* Fiber.join(expectation),
+          "passed",
+          "toBeVisible passed while its iframe was hidden"
+        )
+      }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+    }))
+
   it.effect("watches the outermost blocking ancestor hop via frameVisibility instead of waiting inside a hidden iframe", () =>
     Effect.gen(function*() {
       const outerFrame = Target.NavigableId.make("frame-outer")
