@@ -6749,11 +6749,11 @@ describe("CDP history traversals to one URL", () => {
         context: { id, origin, name: "", uniqueId, auxData: { frameId: frame.frameId, isDefault: true } }
       })
     }
-    const start = (loaderId: string) => {
+    const start = (loaderId: string, at = url) => {
       apply("Page.frameStartedNavigating", {
         frameId: frame.frameId,
         loaderId,
-        url,
+        url: at,
         navigationType: "historyDifferentDocument"
       })
       return frame.navigations.get(loaderId)!.id
@@ -6768,6 +6768,7 @@ describe("CDP history traversals to one URL", () => {
     context("middle-realm", 3)
     commit("second", url)
     context("second-realm", 4)
+    start("back-to-middle", middle)
     context("middle-realm", 3)
     commit("middle", middle, "BackForwardCacheRestore")
     const back = Option.getOrThrow(yield* Navigation.traverse(state, page.id, -1))

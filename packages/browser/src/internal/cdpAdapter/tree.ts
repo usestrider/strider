@@ -14,6 +14,7 @@ import * as HostBridge from "./hostBridge.ts"
 import { endRemovedDocument } from "./network.ts"
 import { holdForDocument, releaseHeld } from "./responses.ts"
 import {
+  canRestore,
   ContextEntry,
   contextKey,
   type DocumentEntry,
@@ -101,6 +102,7 @@ export const adoptPending = (state: State, frame: FrameEntry, document: Document
   for (const realm of frame.pendingRealms.splice(0)) {
     if (realm.ended) continue
     document.realms.add(realm)
+    document.mainContextUniqueId ??= realm.uniqueId
     state.buffer.announce(realm, {
       _tag: "RealmAdded",
       realm: realm.id,
@@ -243,7 +245,8 @@ export const commit = (
     generation: 0,
     readiness: undefined,
     initialBlank: cause._tag === "InitialBlank",
-    realms: new Set()
+    realms: new Set(),
+    mainContextUniqueId: undefined
   }
   state.documents.set(document.id, document)
   state.documentsByLoader.set(snapshot.loaderId, document)
@@ -301,6 +304,7 @@ export const startNavigation = (
     sameDocument,
     traversal: type === "traversal",
     replacement: undefined,
+    incomingMainContext: undefined,
     documentHop: undefined,
     status: undefined,
     responded: false,
@@ -313,7 +317,7 @@ export const startNavigation = (
       if (pending.sameDocument) continue
       // A cached document's pageshow can start another navigation before CDP reports the restore commit.
       // Keep a requestless traversal eligible for that commit until the competing navigation settles.
-      if (pending.traversal && !pending.announced && pending.failed === undefined && pending.loaderId !== loaderId) {
+      if (canRestore(pending) && pending.loaderId !== loaderId) {
         pending.replacement = { first: pending.replacement?.first ?? navigation.id, latest: navigation.id }
       } else {
         endNavigation(
