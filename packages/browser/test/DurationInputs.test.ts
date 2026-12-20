@@ -163,6 +163,14 @@ describe("Expect.withChecks", () => {
 
 describe("Page.emulate", () => {
   const validNetwork = { download: 1000, upload: 1000, latency: 10 }
+  const recordDeclarations = (declared: Array<Adapter.Declaration>) =>
+    testBrowser({
+      declare: (_scope, declaration) =>
+        Effect.sync(() => {
+          declared.push(declaration)
+          return "network-override" as Adapter.RegistrationId
+        })
+    })
   const invalidNetwork = [
     ...invalidFiniteDurations.map(([label, latency]) =>
       [
@@ -177,19 +185,28 @@ describe("Page.emulate", () => {
   for (const [label, network] of invalidNetwork) {
     it.effect(`rejects ${label}`, () => {
       const declared: Array<Adapter.Declaration> = []
-      const layer = testBrowser({
-        declare: (_scope, declaration) =>
-          Effect.sync(() => {
-            declared.push(declaration)
-            return "network-override" as Adapter.RegistrationId
-          })
-      })
       return Effect.gen(function*() {
         const page = yield* Browser.newPage()
         const result = yield* page.emulate({ network }).pipe(Effect.result)
         assertInvalidInput(result, { outcome: result._tag, declared })
         assert.deepStrictEqual(declared, [])
-      }).pipe(Effect.scoped, Effect.provide(layer))
+      }).pipe(Effect.scoped, Effect.provide(recordDeclarations(declared)))
+    })
+  }
+
+  for (const field of ["download", "upload"] as const) {
+    it.effect(`passes through network throughput with zero ${field}`, () => {
+      const declared: Array<Adapter.Declaration> = []
+      const network = { ...validNetwork, [field]: 0 }
+      return Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* page.emulate({ network })
+        assert.deepStrictEqual(declared, [{
+          _tag: "Override",
+          override: { _tag: "NetworkConditions", ...network },
+          retiring: undefined
+        }])
+      }).pipe(Effect.scoped, Effect.provide(recordDeclarations(declared)))
     })
   }
 })
