@@ -23,7 +23,7 @@ import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import { carryIntercepts } from "./declare.ts"
 import { postData, resourceTypes } from "./mapping.ts"
-import { emitResponse, mayMissExtraInfo, release, servedBy } from "./responses.ts"
+import { emitResponse, mayMissExtraInfo, release, releaseIfExtraInfoMayBeMissing, servedBy } from "./responses.ts"
 import {
   credentialsScope,
   dropPending,
@@ -331,16 +331,16 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
       !request.owed.some((entry) => entry.hop === request.hop && entry.phase === phase)
     )
   )
-  release(state, request)
-  state.buffer.emit({
-    _tag: "RequestFailed",
-    hop: request.hop,
-    error: errorText,
-    // Chromium's sizes count a response's headers only as its load finishes, and never a request's
-    ...Sizes.noHeaders,
-    canceled,
-    at: Adapter.now()
-  })
+  release(state, request, () =>
+    state.buffer.emit({
+      _tag: "RequestFailed",
+      hop: request.hop,
+      error: errorText,
+      // Chromium's sizes count a response's headers only as its load finishes, and never a request's
+      ...Sizes.noHeaders,
+      canceled,
+      at: Adapter.now()
+    }))
   Deferred.doneUnsafe(request.finished, Effect.fail(errorText))
   endCommitWait(state, request)
   state.retire(requestKey(request.target, requestId))
@@ -469,7 +469,7 @@ const redirect = (
   if (ended.hasExtraInfo) {
     expectExtraInfo(state, request, ["request", "response"])
     // An unrecognized prefetch reuse can still take a later hop's ExtraInfo.
-    mayMissExtraInfo(state, request)
+    if (request.resourceType === "document") mayMissExtraInfo(state, request)
   } else noExtraInfo(state, request)
   const timing = request.frame?.page.context.requestTiming?.get(request.hop)
   timing?.response(ended.response.timing)
@@ -701,6 +701,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
           redirect: false
         })
         const frame = params.frameId !== undefined ? frameOf(state, params.frameId) : precedes?.frame
+        const current = frame?.document
         const worker = precedes === undefined
           ? undefined
           : precedes.worker ??
@@ -724,6 +725,12 @@ export const register = (handlers: Kit.Handlers<Event>) => {
           wallTime: Kit.wallTime(params.wallTime * 1000),
           url: params.request.url,
           frame,
+          document: params.type !== "Document" && params.loaderId !== "" && frame !== undefined
+            ? {
+              loaderId: params.loaderId,
+              generation: current?.loaderId === params.loaderId ? current.generation : 0
+            }
+            : undefined,
           navigation,
           worker,
           finished: Deferred.makeUnsafe(),
@@ -888,9 +895,9 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       }
       if (request.held !== undefined) request.held.after.push(finish)
       else finish()
-      // A document's response still waits for its `ExtraInfo`, which can come after this, unless it may never come
-      if (request.held?.place !== undefined && request.extraInfoUnsure === true) release(state, request)
       Deferred.doneUnsafe(request.finished, Effect.void)
+      // ExtraInfo can still come after this, except where we already have evidence it may have been lost.
+      releaseIfExtraInfoMayBeMissing(state, request)
       endCommitWait(state, request)
       state.retire(requestKey(request.target, params.requestId))
     })

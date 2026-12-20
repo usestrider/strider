@@ -117,8 +117,15 @@ export const adoptPending = (state: State, frame: FrameEntry, document: Document
   }
 }
 
+/** Drops readiness throughout the subtree before removing any frames and releasing their responses. */
+const discardReadiness = (frame: FrameEntry) => {
+  if (frame.document !== undefined) frame.document.pendingReadiness = undefined
+  for (const child of frame.children) discardReadiness(child)
+}
+
 /** Ends a frame and everything below it, deepest first. */
-export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.CloseReason, evidence: string) =>
+export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.CloseReason, evidence: string) => {
+  discardReadiness(frame)
   Kit.removeNavigable(state.buffer, frame, reason, evidence, (frame, reason) => {
     if (frame.page.context.requestTiming !== undefined) {
       for (const [hop, timing] of frame.page.context.requestTiming) {
@@ -137,7 +144,7 @@ export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.Cl
       forgetNavigation(state, navigation)
     }
     for (const realm of frame.pendingRealms.splice(0)) removeRealm(state, realm, reason)
-    // A document response the frame held back goes with the headers it has, and the facts behind it with it
+    // Held responses go with the headers they have when the frame ends
     releaseHeld(state, (_, held) => held === frame)
     // A held mouse kept by a frame that is gone goes back to the page, and the frame starts no drag
     const pressed = state.pressedIn.get(frame.page.id)
@@ -162,6 +169,7 @@ export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.Cl
       if (frame.document.loaderId !== undefined) state.documentsByLoader.delete(frame.document.loaderId)
     }
   })
+}
 
 /** Ends a page: its frames, its obligations, its input state, and a wait for it to be ready. */
 /** Releases the ids an ended popup held for an opener that never attached; safe to run again. */
@@ -178,7 +186,6 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   if (page.ended) return
   page.ended = true
   state.endedPages.set(page.id, reason)
-  // A document's response its page held back goes with the headers it has, and the facts behind it with it
   releaseHeld(state, (_, held) => held?.page === page)
   const main = state.frames.get(page.targetId)
   if (main !== undefined) removeFrame(state, main, reason, evidence)
@@ -231,11 +238,13 @@ export const commit = (
   evidence: string
 ): DocumentEntry => {
   holdForDocument(state, navigation)
+  const old = frame.document
+  // Releasing descendant responses during removal must not publish readiness for the document being replaced.
+  if (old !== undefined) old.pendingReadiness = undefined
   // Children of the document being replaced end with it: CDP doesn't say so (probe 8)
   for (const child of Array.from(frame.children)) {
     removeFrame(state, child, new L1Target.FrameDetached({}), "cdp: the parent's document was replaced")
   }
-  const old = frame.document
   const cause = createdBy(navigation)
   const document: DocumentEntry = {
     id: state.ids.document(),

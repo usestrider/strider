@@ -8360,6 +8360,483 @@ describe("CDP popup window size confirmation", () => {
     ))
 })
 
+describe("CDP readiness with a stylesheet awaiting received headers", () => {
+  const navigations = ["goto(load)", "reload(domContentLoaded)", "goto(load) with missing headers"] as const
+  const checkReadiness = (navigation: typeof navigations[number]) =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const navigate = yield* Deferred.make<Sent>()
+        const ready = yield* Queue.unbounded<void>()
+        const reload = navigation === "reload(domContentLoaded)"
+        const missing = navigation === "goto(load) with missing headers"
+        const status = reload ? 200 : 304
+        const statusText = reload ? "OK" : "Not Modified"
+        const origin = "http://127.0.0.1"
+        const url = origin + "/cached-page"
+        const stylesheet = origin + "/cached.css"
+        const frame = (loaderId: string, url: string, id = "T1") => ({
+          id,
+          loaderId,
+          url,
+          securityOrigin: origin,
+          mimeType: "text/html"
+        })
+        const reply = (command: Sent, result: object) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        const send = (method: string, params: object) => browser.receive({ sessionId: "S1", method, params })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.method === (reload ? "Page.reload" : "Page.navigate")) {
+              yield* Deferred.succeed(navigate, command)
+              continue
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Page.getFrameTree"
+              ? {
+                frameTree: {
+                  frame: command.sessionId === "S2" ? frame("other", origin, "T2") : frame("previous", url)
+                }
+              }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        const services = yield* Layer.build(BrowserImpl.layer((sink) =>
+          CdpAdapter.connect(browser.transport, {
+            ownership: "attached",
+            sink: Effect.fnUntraced(function*(fact) {
+              yield* sink(fact)
+              if (fact._tag === "PageReady") yield* Queue.offer(ready, undefined)
+            })
+          })
+        ))
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: { targetId: "T1", type: "page", title: "", url, attached: true },
+            waitingForDebugger: false
+          }
+        })
+        yield* Queue.take(ready)
+        const service = Context.get(services, Browser.Browser)
+        const observed = (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!
+        const page = yield* observed.control
+        const atReadiness = yield* (reload
+          ? page.reload({ waitUntil: "domContentLoaded" })
+          : page.goto(url, { waitUntil: "load" })).pipe(
+            Effect.andThen(NetworkResponse.history(page, { url: stylesheet })),
+            Deadline.within("1 second"),
+            Effect.exit,
+            Effect.forkScoped
+          )
+
+        const command = yield* Deferred.await(navigate)
+        yield* send("Page.frameStartedNavigating", {
+          frameId: "T1",
+          url,
+          loaderId: "L1",
+          navigationType: reload ? "reload" : "differentDocument"
+        })
+        yield* reply(command, reload ? {} : { frameId: "T1", loaderId: "L1", isDownload: false })
+        yield* send("Page.frameNavigated", { frame: frame("L1", url), type: "Navigation" })
+
+        // Chromium 155 can report the stylesheet's response and finish before load, followed by its ExtraInfo.
+        const requestId = "1.10"
+        yield* send("Network.requestWillBeSent", {
+          requestId,
+          loaderId: "L1",
+          documentURL: url,
+          request: {
+            url: stylesheet,
+            method: "GET",
+            headers: {},
+            initialPriority: "VeryHigh",
+            referrerPolicy: "strict-origin-when-cross-origin"
+          },
+          timestamp: 1,
+          wallTime: 1797774230,
+          initiator: { type: "parser", url },
+          type: "Stylesheet",
+          frameId: "T1",
+          redirectHasExtraInfo: false,
+          renderBlockingBehavior: "Blocking"
+        })
+        yield* send("Network.responseReceived", {
+          requestId,
+          loaderId: "L1",
+          timestamp: 1.02,
+          type: "Stylesheet",
+          response: {
+            url: stylesheet,
+            status,
+            statusText,
+            headers: { "x-test-reply": "3", "content-type": "text/css" },
+            mimeType: "text/css",
+            charset: "",
+            connectionReused: true,
+            connectionId: 1,
+            fromDiskCache: false,
+            fromServiceWorker: false,
+            encodedDataLength: 251,
+            protocol: "http/1.1",
+            securityState: "secure"
+          },
+          hasExtraInfo: true,
+          frameId: "T1"
+        })
+        if (!missing) {
+          yield* send("Network.loadingFinished", { requestId, timestamp: 1.01, encodedDataLength: 251 })
+        }
+        if (!reload) yield* send("Page.loadEventFired", { timestamp: 1.03 })
+        yield* send("Page.lifecycleEvent", {
+          frameId: "T1",
+          loaderId: "L1",
+          name: reload ? "DOMContentLoaded" : "load",
+          timestamp: 1.03
+        })
+        if (!reload) yield* send("Page.frameStoppedLoading", { frameId: "T1" })
+        // Let the navigation and its immediate history read run as far as they can before the headers arrive.
+        yield* drain
+        assert.isUndefined(atReadiness.pollUnsafe())
+        const requests = (yield* NetworkRequest.history(page, { url: stylesheet })).entries
+        assert.lengthOf(requests, 1)
+        assert.isEmpty((yield* NetworkResponse.history(page, { url: stylesheet })).entries)
+
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S2",
+            targetInfo: { targetId: "T2", type: "page", title: "", url: origin, attached: true },
+            waitingForDebugger: false
+          }
+        })
+        yield* Queue.take(ready)
+        const other = (yield* service.pages.waitFor((pages) => pages.length === 2)).find((other) =>
+          other.id !== observed.id
+        )!
+        yield* browser.receive({
+          sessionId: "S2",
+          method: "Page.frameNavigated",
+          params: { frame: frame("other-load", origin + "/other", "T2"), type: "Navigation" }
+        })
+        yield* browser.receive({
+          sessionId: "S2",
+          method: "Page.lifecycleEvent",
+          params: { frameId: "T2", loaderId: "other-load", name: "load", timestamp: 1.04 }
+        })
+        yield* browser.delivered
+        yield* drain
+        const otherStatus = yield* other.status
+        assert.strictEqual(otherStatus._tag === "Open" && otherStatus.document.readiness, "complete")
+        assert.isUndefined(atReadiness.pollUnsafe(), "the other page can become ready while the headers are pending")
+
+        if (missing) {
+          yield* TestClock.adjust("1 second")
+          const error = Option.getOrThrow(Exit.findErrorOption(yield* Fiber.join(atReadiness)))
+          assert.isTrue(Deadline.isTimeout(error), "the navigation's deadline still applies")
+          yield* send("Network.loadingFailed", {
+            requestId,
+            timestamp: 1.05,
+            type: "Stylesheet",
+            errorText: "net::ERR_ABORTED",
+            canceled: true
+          })
+          yield* page.status.waitFor((status) => status._tag === "Open" && status.document.readiness === "complete")
+          const responses = (yield* NetworkResponse.history(page, { url: stylesheet })).entries
+          assert.deepStrictEqual(responses.map(({ hop, status }) => [hop, status]), [[requests[0]!.hop, status]])
+          const entry = Option.getOrThrow(Handles.page(page).runtime.model.hop(requests[0]!.hop))
+          assert.isTrue(Deferred.isDoneUnsafe(entry.end), "the hop has already failed when readiness is published")
+          return
+        }
+
+        yield* send("Network.requestWillBeSentExtraInfo", {
+          requestId,
+          associatedCookies: [],
+          headers: { "If-Modified-Since": "Wed, 21 Oct 2015 07:28:00 GMT" }
+        })
+        yield* send("Network.responseReceivedExtraInfo", {
+          requestId,
+          blockedCookies: [],
+          headers: { "x-test-reply": "3", "content-type": "text/css" },
+          headersText: `HTTP/1.1 ${status} ${statusText}\r\ncontent-type: text/css\r\nx-test-reply: 3\r\n\r\n`,
+          resourceIPAddressSpace: "Loopback",
+          statusCode: status
+        })
+        const result = yield* Fiber.join(atReadiness)
+        if (Exit.isFailure(result)) return yield* Effect.failCause(result.cause)
+        const responses = result.value.entries
+        assert.deepStrictEqual(
+          responses.map((response) => ({
+            hop: response.hop,
+            status: response.status,
+            servedBy: response.servedBy,
+            headerFields: response.headerFields.map(({ name, value }) => [name, value])
+          })),
+          [{
+            hop: requests[0]!.hop,
+            status,
+            servedBy: "network",
+            headerFields: [["content-type", "text/css"], ["x-test-reply", "3"]]
+          }],
+          "stylesheet responses when navigation returns"
+        )
+        yield* drain
+        const later = (yield* NetworkResponse.history(page, { url: stylesheet })).entries
+        assert.deepStrictEqual(later, responses, "the late headers must not publish a duplicate response")
+      })
+    ).pipe(onTestClock)
+  it.effect.each(navigations)("orders document readiness and stylesheet history for %s", checkReadiness)
+})
+
+describe("CDP readiness with a child frame's stylesheet awaiting received headers", () => {
+  const scenarios = ["child", "nested", "detach", "replace", "reopen child", "domContentLoaded"] as const
+  const checkReadiness = (scenario: typeof scenarios[number]) =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const navigate = yield* Deferred.make<Sent>()
+        const ready = yield* Deferred.make<void>()
+        const origin = "http://127.0.0.1"
+        const url = origin + "/cached-page"
+        const child = origin + "/child-frame"
+        const stylesheet = origin + "/cached.css"
+        const loaded: Array<string> = []
+        const frame = (loaderId: string, url: string) => ({
+          id: "T1",
+          loaderId,
+          url,
+          securityOrigin: origin,
+          mimeType: "text/html"
+        })
+        const reply = (command: Sent, result: object) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        const send = (method: string, params: object) => browser.receive({ sessionId: "S1", method, params })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.method === "Page.navigate") {
+              yield* Deferred.succeed(navigate, command)
+              continue
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Page.getFrameTree"
+              ? { frameTree: { frame: frame("previous", url) } }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        const services = yield* Layer.build(BrowserImpl.layer((sink) =>
+          CdpAdapter.connect(browser.transport, {
+            ownership: "attached",
+            sink: Effect.fnUntraced(function*(fact) {
+              yield* sink(fact)
+              if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
+              if (fact._tag === "DocumentReadiness" && fact.readiness === "complete") loaded.push(fact.document)
+            })
+          })
+        ))
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: { targetId: "T1", type: "page", title: "", url, attached: true },
+            waitingForDebugger: false
+          }
+        })
+        yield* Deferred.await(ready)
+        const service = Context.get(services, Browser.Browser)
+        const observed = (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!
+        const page = yield* observed.control
+        const interactive = scenario === "domContentLoaded"
+        const atReadiness = yield* page.goto(url, { waitUntil: interactive ? "domContentLoaded" : "load" }).pipe(
+          Effect.andThen(NetworkResponse.history(page, { url: stylesheet })),
+          Effect.forkScoped
+        )
+
+        const command = yield* Deferred.await(navigate)
+        yield* send("Page.frameStartedNavigating", {
+          frameId: "T1",
+          url,
+          loaderId: "L1",
+          navigationType: "differentDocument"
+        })
+        yield* reply(command, { frameId: "T1", loaderId: "L1", isDownload: false })
+        yield* send("Page.frameNavigated", { frame: frame("L1", url), type: "Navigation" })
+        yield* send("Page.frameAttached", { frameId: "C1", parentFrameId: "T1" })
+        yield* send("Page.frameNavigated", {
+          frame: { ...frame("CL1", child), id: "C1", parentId: "T1" },
+          type: "Navigation"
+        })
+        const nested = scenario === "nested" || scenario === "detach" || scenario === "replace"
+        const requestFrame = nested ? "C2" : "C1"
+        const requestLoader = nested ? "CL2" : "CL1"
+        const requestPage = nested ? origin + "/nested-frame" : child
+        if (nested) {
+          yield* send("Page.frameAttached", { frameId: requestFrame, parentFrameId: "C1" })
+          yield* send("Page.frameNavigated", {
+            frame: { ...frame(requestLoader, requestPage), id: requestFrame, parentId: "C1" },
+            type: "Navigation"
+          })
+        }
+
+        // Chromium 155 can report the stylesheet's response and finish before load, followed by its ExtraInfo.
+        const requestId = "1.10"
+        yield* send("Network.requestWillBeSent", {
+          requestId,
+          loaderId: requestLoader,
+          documentURL: requestPage,
+          request: {
+            url: stylesheet,
+            method: "GET",
+            headers: {},
+            initialPriority: "VeryHigh",
+            referrerPolicy: "strict-origin-when-cross-origin"
+          },
+          timestamp: 1,
+          wallTime: 1797774230,
+          initiator: { type: "parser", url: requestPage },
+          type: "Stylesheet",
+          frameId: requestFrame,
+          redirectHasExtraInfo: false,
+          renderBlockingBehavior: "Blocking"
+        })
+        yield* send("Network.responseReceived", {
+          requestId,
+          loaderId: requestLoader,
+          timestamp: 1.02,
+          type: "Stylesheet",
+          response: {
+            url: stylesheet,
+            status: 304,
+            statusText: "Not Modified",
+            headers: { "x-test-reply": "3", "content-type": "text/css" },
+            mimeType: "text/css",
+            charset: "",
+            connectionReused: true,
+            connectionId: 1,
+            fromDiskCache: false,
+            fromServiceWorker: false,
+            encodedDataLength: 251,
+            protocol: "http/1.1",
+            securityState: "secure"
+          },
+          hasExtraInfo: true,
+          frameId: requestFrame
+        })
+        yield* send("Network.loadingFinished", { requestId, timestamp: 1.01, encodedDataLength: 251 })
+        if (nested) {
+          yield* send("Page.lifecycleEvent", {
+            frameId: requestFrame,
+            loaderId: requestLoader,
+            name: "load",
+            timestamp: 1.024
+          })
+        }
+        yield* send("Page.lifecycleEvent", { frameId: "C1", loaderId: "CL1", name: "load", timestamp: 1.025 })
+        yield* send("Page.frameStoppedLoading", { frameId: "C1" })
+        if (scenario === "reopen child") {
+          yield* send("Page.documentOpened", { frame: { ...frame("CL1", child), id: "C1", parentId: "T1" } })
+        }
+        if (!interactive) yield* send("Page.loadEventFired", { timestamp: 1.03 })
+        yield* send("Page.lifecycleEvent", {
+          frameId: "T1",
+          loaderId: "L1",
+          name: interactive ? "DOMContentLoaded" : "load",
+          timestamp: 1.03
+        })
+        if (!interactive) yield* send("Page.frameStoppedLoading", { frameId: "T1" })
+        // Let goto and its immediate history read run as far as they can before delivering the received headers.
+        yield* drain
+        const requests = (yield* NetworkRequest.history(page, { url: stylesheet })).entries
+        assert.lengthOf(requests, 1)
+
+        if (interactive || scenario === "reopen child") {
+          assert.isDefined(atReadiness.pollUnsafe(), "readiness has no dependency on the held response")
+          assert.isEmpty((yield* Fiber.join(atReadiness)).entries)
+          assert.lengthOf(loaded, interactive ? 0 : 1)
+          return
+        }
+        assert.isUndefined(atReadiness.pollUnsafe(), "parent load waits for headers")
+        if (scenario === "detach" || scenario === "replace") {
+          if (scenario === "detach") {
+            yield* send("Page.frameDetached", { frameId: "C1", reason: "remove" })
+          } else {
+            yield* send("Page.frameNavigated", { frame: frame("L2", origin + "/replacement"), type: "Navigation" })
+          }
+          yield* browser.delivered
+          yield* drain
+          if (scenario === "replace") {
+            assert.isEmpty(loaded, "releasing the child response cannot publish the old parent's load")
+          } else {
+            assert.isDefined(atReadiness.pollUnsafe(), "removing the frame must release the parent's load")
+            assert.lengthOf(loaded, 1, "only the surviving parent can publish load")
+          }
+          const responses = (yield* NetworkResponse.history(page, { url: stylesheet })).entries
+          assert.deepStrictEqual(responses.map(({ hop, status }) => [hop, status]), [[requests[0]!.hop, 304]])
+          return
+        }
+
+        yield* send("Network.requestWillBeSentExtraInfo", {
+          requestId,
+          associatedCookies: [],
+          headers: { "If-Modified-Since": "Wed, 21 Oct 2015 07:28:00 GMT" }
+        })
+        yield* send("Network.responseReceivedExtraInfo", {
+          requestId,
+          blockedCookies: [],
+          headers: { "x-test-reply": "3", "content-type": "text/css" },
+          headersText: "HTTP/1.1 304 Not Modified\r\ncontent-type: text/css\r\nx-test-reply: 3\r\n\r\n",
+          resourceIPAddressSpace: "Loopback",
+          statusCode: 304
+        })
+        const responses = (yield* Fiber.join(atReadiness)).entries
+        assert.deepStrictEqual(
+          responses.map((response) => ({
+            hop: response.hop,
+            status: response.status,
+            servedBy: response.servedBy,
+            headerFields: response.headerFields.map(({ name, value }) => [name, value])
+          })),
+          [{
+            hop: requests[0]!.hop,
+            status: 304,
+            servedBy: "network",
+            headerFields: [["content-type", "text/css"], ["x-test-reply", "3"]]
+          }],
+          "stylesheet responses at goto(load) return"
+        )
+        yield* drain
+        const later = (yield* NetworkResponse.history(page, { url: stylesheet })).entries
+        assert.deepStrictEqual(later, responses, "the late headers must not publish a duplicate response")
+        assert.lengthOf(loaded, nested ? 3 : 2)
+      })
+    )
+  it.effect("includes a child frame's revalidated stylesheet in response history when goto(load) returns", () =>
+    checkReadiness("child"))
+  it.effect.each(scenarios.slice(1))("handles a held descendant stylesheet with %s", checkReadiness)
+})
+
 describe("CDP evaluation returning while a document response waits for ExtraInfo", () => {
   // Chromium sends Network.responseReceivedExtraInfo from the network service over an independent pipe, so a
   // same-site child frame's ExtraInfo can arrive after Page.frameNavigated, Network.loadingFinished, and the

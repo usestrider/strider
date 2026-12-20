@@ -19,6 +19,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import { frameUrl, initiatedAs, isSameDocument } from "./mapping.ts"
 import { emptyErrorStatus, endLeftDocument } from "./network.ts"
+import { reportReadiness } from "./responses.ts"
 import { canRestore, type Event, frameById, type FrameEntry, frameOf, pageOf, placement, type State } from "./state.ts"
 import { restoreWorkers } from "./targets.ts"
 import { addFrame, commit, endNavigation, removeFrame, startNavigation } from "./tree.ts"
@@ -202,6 +203,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       document.generation++
       // `document.open()` starts the document loading again, and it reports its lifecycle anew
       document.readiness = undefined
+      document.pendingReadiness = undefined
       state.buffer.emit({ _tag: "DocumentOpened", document: document.id, generation: document.generation })
     })
     .on(Page.lifecycleEvent, (params, { state }) => {
@@ -223,7 +225,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // document's `DOMContentLoaded` again: a fact that doesn't move the document forward is dropped
       if (readiness === undefined || document.readiness === "complete" || document.readiness === readiness) return
       document.readiness = readiness
-      state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
+      reportReadiness(state, document, readiness)
     })
 
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────
