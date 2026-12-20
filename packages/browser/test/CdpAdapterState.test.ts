@@ -6811,6 +6811,67 @@ describe("CDP history traversals to one URL", () => {
     }).pipe(Effect.scoped))
 })
 
+describe("CDP history restores whose context names another traversal", () => {
+  it.effect("restores the traversal to the restored URL when its context is reported after a newer start", () =>
+    Effect.gen(function*() {
+      const { facts, page, state, target } = yield* withPage()
+      const frame = state.navigables.get(page.id)!
+      const handlers = Navigation.register(Evaluation.register(Kit.handlers<State.Event>()))
+      const apply = (method: string, params: object) => handlers.apply(method, params, { state, target, received: 0 })
+      const [one, middle, two] = [`${origin}/one`, `${origin}/middle`, `${origin}/two`]
+      const commit = (loaderId: string, at: string, type = "Navigation") =>
+        apply("Page.frameNavigated", {
+          frame: { id: frame.frameId, loaderId, url: at, securityOrigin: origin, mimeType: "text/html" },
+          type
+        })
+      const context = (uniqueId: string, id: number) => {
+        apply("Runtime.executionContextsCleared", {})
+        apply("Runtime.executionContextCreated", {
+          context: { id, origin, name: "", uniqueId, auxData: { frameId: frame.frameId, isDefault: true } }
+        })
+      }
+      const start = (loaderId: string, at: string) =>
+        apply("Page.frameStartedNavigating", {
+          frameId: frame.frameId,
+          loaderId,
+          url: at,
+          navigationType: "historyDifferentDocument"
+        })
+      const outcomes = (navigation: unknown) =>
+        facts.flatMap((fact) => fact._tag === "NavigationEnded" && fact.navigation === navigation ? [fact.outcome] : [])
+      commit("one", one)
+      context("one-realm", 2)
+      commit("middle", middle)
+      context("middle-realm", 3)
+      commit("two", two)
+      context("two-realm", 4)
+      start("back-to-middle", middle)
+      context("middle-realm", 3)
+      commit("middle", middle, "BackForwardCacheRestore")
+      // Going back to the first URL starts, then going forward to the second starts before CDP reports the first
+      // document's returning context and its restore
+      const back = Kit.expect(state.ids, frame.expected, one)
+      start("back", one)
+      const forward = Kit.expect(state.ids, frame.expected, two)
+      start("forward", two)
+      context("one-realm", 2)
+      commit("one", one, "BackForwardCacheRestore")
+      const restoredOne = frame.document!.id
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(back), [{ _tag: "Restored", document: restoredOne }])
+      assert.deepStrictEqual(outcomes(forward), [])
+      context("two-realm", 4)
+      commit("two", two, "BackForwardCacheRestore")
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(forward), [{ _tag: "Restored", document: frame.document!.id }])
+      const realmDocuments = facts.flatMap((fact) =>
+        fact._tag === "RealmAdded" && fact.kind._tag === "Window" ? [fact.kind.document] : []
+      )
+      assert.deepStrictEqual(realmDocuments.slice(-2), [restoredOne, frame.document!.id])
+      assert.isEmpty(frame.navigations)
+    }).pipe(Effect.scoped))
+})
+
 describe("CDP navigation failures without a request record", () => {
   it.effect("ignores a failure from another session with the navigation's loader id", () =>
     Effect.gen(function*() {
