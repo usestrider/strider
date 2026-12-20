@@ -3300,6 +3300,49 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         )
       }
 
+      if (name === "Chromium") {
+        it.effect(
+          "lists the dedicated worker of a page restored from the back/forward cache",
+          () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const script =
+                "self.onmessage = ({ data }) => { self.count += data; self.postMessage(self.count) }; self.count = 0"
+              const workerUrl = `/script?js=${encodeURIComponent(script)}`
+              const page = yield* SharedContext.newPage
+              const started = yield* BrowserWorker.next(page)
+              yield* page.goto(
+                fixtureUrl(origin, `<script>window.worker = new Worker(${JSON.stringify(workerUrl)})</script>`)
+              )
+              const worker = yield* started
+              const count = yield* page.evaluateInMainWorld(() => {
+                const worker = Reflect.get(window, "worker") as Worker
+                return new Promise<number>((resolve) => {
+                  worker.addEventListener("message", (event: MessageEvent<number>) => resolve(event.data), {
+                    once: true
+                  })
+                  worker.postMessage(42)
+                })
+              })
+              assert.strictEqual(count, 42)
+              yield* page.goto(`${origin}/empty.html`)
+              const closed = yield* worker.closed
+
+              const back = yield* page.back()
+              assert.strictEqual(Option.getOrThrow(back)._tag, "Restored")
+              assert.deepStrictEqual(yield* worker.closed, closed)
+              const gone = yield* Effect.flip(worker.evaluate(() => Reflect.get(self, "count")))
+              assert.strictEqual(gone._tag, "TargetGone", String(gone))
+              const workers = yield* page.workers
+              assert.lengthOf(workers, 1, "the restored page lists its dedicated worker")
+              const restored = workers[0]!
+              assert.notStrictEqual(restored.realm, worker.realm)
+              assert.strictEqual(yield* restored.evaluate(() => Reflect.get(self, "count")), 42)
+            }),
+          timeout
+        )
+      }
+
       it.effect(
         "ends a cross-site frame's dedicated worker when the frame is removed",
         () =>
