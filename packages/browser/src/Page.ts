@@ -289,9 +289,11 @@ export interface ScreenshotChecks {
  * part the viewport shows. The clip's coordinates stay relative to the page. A clip's `scale` multiplies the
  * image's pixels after `scale: "css"` or `"device"` sets them.
  *
- * Chromium expands a clip side that overlaps the capture area but would round to zero image pixels at the
- * requested scale. It moves that side inward when needed to keep a pixel at the edge. A clip that fits the
- * viewport can include visible scrollbars. Clips beyond the viewport use the scrollable document's bounds.
+ * Chromium checks whether each clip side's size rounds to zero image pixels at the requested scale. For a clip
+ * that overlaps the capture area, it expands each such side and moves it inward when needed to keep a pixel at
+ * the edge. Each side that already yields a pixel keeps its position and size. A clip that fits the viewport can
+ * include visible scrollbars. For clips that extend beyond the viewport, the scrollable document sets the bounds
+ * for expansion. A clip whose sides both yield pixels can be captured entirely outside the page.
  * Firefox expands a positive intersection shorter than one CSS pixel and moves it inward at CSS scale.
  *
  * **Gotchas**
@@ -344,8 +346,9 @@ export type ScreenshotOptions = ScreenshotFormat & {
    * unless `beyondViewport` is `false`, never by scrolling. The element is measured once it is visible and its box
    * stable, as `checks` says. A clip without a positive width and height fails the capture with `InvalidInput`, and
    * so does an element's box with `checks` that don't wait for it to be visible. Firefox can't capture an image wider or taller than 65535 pixels: a
-   * larger area fails the capture with `InvalidInput` naming `area`, with Firefox's message. Chromium refuses a
-   * clip that misses the capture area with `InvalidInput` naming `area`. Firefox reports a clip wholly outside its
+   * larger area fails the capture with `InvalidInput` naming `area`, with Firefox's message. Chromium fails a clip
+   * that needs expansion with `InvalidInput` naming `area` if the clip is wholly outside the capture area or the
+   * area is too small to fit a pixel on a side that needs expansion. Firefox reports a clip wholly outside its
    * document capture area as `BackendFailure` with kind `Rejected`.
    *
    * @default "viewport"

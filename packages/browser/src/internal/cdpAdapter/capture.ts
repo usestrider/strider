@@ -126,28 +126,32 @@ const visualBounds = (viewport: Page.VisualViewport): DOM.Rect => ({
   height: viewport.clientHeight
 })
 
-/** Chromium can leave a capture unanswered when the scaled surface rounds to zero on either axis. */
 const captureAxis = (
   start: number,
   size: number,
   areaStart: number,
   areaSize: number,
-  pixelsPerCssPixel: number
+  pixelsPerCssPixel: number,
+  needsExpansion: boolean
 ): readonly [start: number, size: number] | undefined => {
   const areaEnd = areaStart + areaSize
   const inside = Math.max(start, areaStart)
-  const overlap = Math.min(start + size, areaEnd) - inside
-  if (!(overlap > 0)) return undefined
-  if (Math.round(overlap * pixelsPerCssPixel) >= 1) return [start, size]
+  if (!(Math.min(start + size, areaEnd) > inside)) return undefined
+  if (!needsExpansion) return [start, size]
   // Expand to one output pixel and move inward at the far edge.
   const expanded = Math.min(1 / pixelsPerCssPixel, areaSize)
   if (Math.round(expanded * pixelsPerCssPixel) < 1) return undefined
   return [Math.min(inside, areaEnd - expanded), expanded]
 }
 
+/** Chromium can leave a capture unanswered when a requested side rounds to zero image pixels. */
 const captureClip = (clip: DOM.Rect, area: DOM.Rect, pixelsPerCssPixel: number): DOM.Rect | undefined => {
-  const horizontal = captureAxis(clip.x, clip.width, area.x, area.width, pixelsPerCssPixel)
-  const vertical = captureAxis(clip.y, clip.height, area.y, area.height, pixelsPerCssPixel)
+  const expandWidth = Math.round(clip.width * pixelsPerCssPixel) < 1
+  const expandHeight = Math.round(clip.height * pixelsPerCssPixel) < 1
+  if (!expandWidth && !expandHeight) return clip
+  // A clip needing expansion must intersect the capture area on both axes.
+  const horizontal = captureAxis(clip.x, clip.width, area.x, area.width, pixelsPerCssPixel, expandWidth)
+  const vertical = captureAxis(clip.y, clip.height, area.y, area.height, pixelsPerCssPixel, expandHeight)
   if (horizontal === undefined || vertical === undefined) return undefined
   const [x, width] = horizontal
   const [y, height] = vertical
@@ -263,7 +267,7 @@ export const screenshot = Effect.fnUntraced(
                         reason: new Reason.InvalidInput({
                           input: "area",
                           expected: "a clip with a capturable intersection",
-                          hint: "the clip and capture area do not share enough space for one image pixel on each axis"
+                          hint: "the clip must overlap the capture area, which must fit a pixel on each expanded axis"
                         })
                       })
                     )
