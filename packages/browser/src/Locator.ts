@@ -544,6 +544,8 @@ export interface FilterOptions {
    *
    * An element with `opacity: 0` on itself or any ancestor counts as hidden: `visible: true` excludes it,
    * and `visible: false` includes it.
+   * Inside a frame, expectations using this filter recheck when an embedding iframe changes visibility,
+   * including across origins.
    */
   readonly visible?: boolean | undefined
 }

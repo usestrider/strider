@@ -605,6 +605,7 @@ export type Request =
     readonly identity: string
     readonly current: FrameShown
     readonly cap: number
+    readonly token?: string | undefined
   }
   /**
    * The accessibility tree of the document, or of the one match's subtree, with inferred
@@ -6167,8 +6168,17 @@ export function engine(render: (root: SnapNode) => string) {
     }
   }
 
-  // Allocated only while a viewport expectation owns observations in this document.
-  let viewportRounds: Map<string, () => void> | undefined
+  // Only rounds with a host-owned token need an entry for explicit cancellation.
+  let roundStops: Map<string, () => void> | undefined
+  const registerRound = (token: string | undefined, stop: () => void) => {
+    if (token !== undefined) (roundStops ??= new Map()).set(token, stop)
+  }
+  const unregisterRound = (token: string | undefined) => {
+    if (token !== undefined) {
+      roundStops?.delete(token)
+      if (roundStops?.size === 0) roundStops = undefined
+    }
+  }
 
   // One native sample; its caller owns retries, cancellation and provisional evidence.
   const sampleViewport = (
@@ -6264,10 +6274,7 @@ export function engine(render: (root: SnapNode) => string) {
         cancelObservation?.()
         if (frame !== undefined) cancelFrame(frame)
         if (timer !== undefined) clearTimer(timer)
-        if (request.token !== undefined) {
-          viewportRounds?.delete(request.token)
-          if (viewportRounds?.size === 0) viewportRounds = undefined
-        }
+        unregisterRound(request.token)
       }
       const finish = (error?: unknown) => {
         if (done) return
@@ -6296,11 +6303,7 @@ export function engine(render: (root: SnapNode) => string) {
         })
       }
       setUp(() => {
-        if (request.token !== undefined) {
-          const rounds = viewportRounds ?? new Map<string, () => void>()
-          rounds.set(request.token, finish)
-          viewportRounds = rounds
-        }
+        registerRound(request.token, finish)
         timer = setTimer(finish, Math.max(0, request.cap))
         sample()
       }, release)
@@ -6331,6 +6334,7 @@ export function engine(render: (root: SnapNode) => string) {
       const end = now() + request.cap
       const stop = () => {
         done = true
+        unregisterRound(request.token)
         observer?.disconnect()
         if (frame !== undefined) cancelFrame(frame)
         if (timer !== undefined) clearTimer(timer)
@@ -6364,6 +6368,7 @@ export function engine(render: (root: SnapNode) => string) {
         else frame = onFrame(tick)
       }
       setUp(() => {
+        registerRound(request.token, () => finish(false))
         observer = new MutationObserver(recheck)
         observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
         for (const type of EVENTS) listen(type, recheck, true)
@@ -7551,6 +7556,7 @@ export function engine(render: (root: SnapNode) => string) {
       const end = now() + request.cap
       const stop = () => {
         done = true
+        unregisterRound(request.token)
         observer?.disconnect()
         if (frame !== undefined) cancelFrame(frame)
         if (timer !== undefined) clearTimer(timer)
@@ -7574,6 +7580,7 @@ export function engine(render: (root: SnapNode) => string) {
         else frame = onFrame(tick)
       }
       setUp(() => {
+        registerRound(request.token, () => finish(false))
         observer = new MutationObserver(recheck)
         observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
         for (const type of EVENTS) listen(type, recheck, true)
@@ -7828,7 +7835,7 @@ export function engine(render: (root: SnapNode) => string) {
         case "normalize":
           return JSON.stringify(normalize(request))
         case "expectStop":
-          viewportRounds?.get(request.token)?.()
+          roundStops?.get(request.token)?.()
           return JSON.stringify({ _tag: "Expected", passed: false, observed: null, changed: false } satisfies Response)
         case "expect":
           return JSON.stringify(await expect(request))
