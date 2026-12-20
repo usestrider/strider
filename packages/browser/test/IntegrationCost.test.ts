@@ -169,6 +169,26 @@ describe("integration cost", () => {
       })
     })
 
+    it("reports parse failures reachable from a newly listed file", () => {
+      const integrationFile = "test/integration/FirefoxNew.test.ts"
+      const sharedFile = "test/shared.ts"
+      const unitFile = "test/Unrelated.test.ts"
+      const sources = new Map([
+        [integrationFile, "import \"../shared.ts\""],
+        [sharedFile, "it("],
+        [unitFile, "it("]
+      ])
+      const diff = new Map<string, Array<[number, number]>>([[sharedFile, [[1, 1]]], [unitFile, [[1, 1]]]])
+      const entry: Listed = { job: "firefox", file: integrationFile, name: "clicks" }
+
+      assert.deepStrictEqual(selection(diff, (file) => sources.get(file), [entry], []), {
+        targets: [{ job: "firefox", file: integrationFile, kind: "new" }],
+        removed: [],
+        notes: [`\`${sharedFile}\` couldn't be parsed, so the cases it changes weren't selected.`],
+        complete: false
+      })
+    })
+
     it("keeps the enclosing suite when two changed-call candidates share a title", () => {
       const source = [
         "describe(\"first\", () => {",
