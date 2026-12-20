@@ -29,7 +29,7 @@ const invalidFiniteDurations = [
 ] as const satisfies ReadonlyArray<readonly [string, Duration.Input]>
 
 const assertInvalidInput = (result: Result.Result<unknown, unknown>, observed: unknown) => {
-  assert(Result.isFailure(result), inspect(observed))
+  assert(Result.isFailure(result), inspect(observed, { depth: 3 }))
   const error = result.failure
   const reason = Predicate.hasProperty(error, "reason") ? error.reason : error
   assert.instanceOf(reason, Reason.InvalidInput, inspect({ error: String(error), observed }))
@@ -162,21 +162,31 @@ describe("Expect.withChecks", () => {
 })
 
 describe("Page.emulate", () => {
-  for (const [label, latency] of invalidFiniteDurations) {
-    it.effect(`rejects ${label} as network latency`, () => {
-      const declared: Array<number> = []
+  const validNetwork = { download: 1000, upload: 1000, latency: 10 }
+  const invalidNetwork = [
+    ...invalidFiniteDurations.map(([label, latency]) =>
+      [
+        `${label} as network latency`,
+        { ...validNetwork, latency }
+      ] as const
+    ),
+    ["NaN as network download throughput", { ...validNetwork, download: Number.NaN }],
+    ["NaN as network upload throughput", { ...validNetwork, upload: Number.NaN }]
+  ] as const
+
+  for (const [label, network] of invalidNetwork) {
+    it.effect(`rejects ${label}`, () => {
+      const declared: Array<Adapter.Declaration> = []
       const layer = testBrowser({
         declare: (_scope, declaration) =>
           Effect.sync(() => {
-            if (declaration._tag === "Override" && declaration.override._tag === "NetworkConditions") {
-              declared.push(declaration.override.latency)
-            }
+            declared.push(declaration)
             return "network-override" as Adapter.RegistrationId
           })
       })
       return Effect.gen(function*() {
         const page = yield* Browser.newPage()
-        const result = yield* page.emulate({ network: { download: 1000, upload: 1000, latency } }).pipe(Effect.result)
+        const result = yield* page.emulate({ network }).pipe(Effect.result)
         assertInvalidInput(result, { outcome: result._tag, declared })
         assert.deepStrictEqual(declared, [])
       }).pipe(Effect.scoped, Effect.provide(layer))
