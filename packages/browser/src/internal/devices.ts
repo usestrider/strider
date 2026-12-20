@@ -4,7 +4,6 @@
  * its input permit, as actions do, and hold keys and buttons as scoped acquisitions, released in the scope's
  * finalizer, so a failed step never leaves Shift held down.
  */
-import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
@@ -17,6 +16,7 @@ import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as DurationInput from "./durationInput.ts"
 import * as Input from "./input.ts"
 import * as Keys from "./keys.ts"
 import type * as Model from "./model.ts"
@@ -271,22 +271,34 @@ export const keyboard = (owner: Owner): Keyboard.Keyboard => ({
     )
   }),
   pressSequentially: (text, options) => {
+    const operation = "Keyboard.pressSequentially"
+    const delay = options?.delay === undefined ? Option.some(0) : DurationInput.toNonNegativeMillis(options.delay)
+    if (Option.isNone(delay)) {
+      return keyboardRefusal(
+        owner.page.id,
+        operation,
+        new Reason.InvalidInput({
+          input: "delay",
+          expected: "a finite, non-negative duration",
+          hint: "The delay between keys must fit in milliseconds"
+        })
+      )
+    }
     const characters = Array.from(Redacted.isRedacted(text) ? Redacted.value(text) : text)
-    const delay = options?.delay === undefined ? Duration.zero : Duration.fromInputUnsafe(options.delay)
     return Effect.forEach(characters, (character, index) =>
       Effect.andThen(
         // On the browser's clock: Effect's would stop under TestClock (QUIRKS.md, Q235)
-        index > 0 && Duration.isGreaterThan(delay, Duration.zero)
-          ? BrowserClock.sleep(Duration.toMillis(delay))
+        index > 0 && delay.value > 0
+          ? BrowserClock.sleep(delay.value)
           : Effect.void,
         sending(
           owner,
-          "Keyboard.pressSequentially",
-          keyboardError("Keyboard.pressSequentially"),
+          operation,
+          keyboardError(operation),
           (state) => Input.type(state, character, layoutOf(owner.runtime, owner.page))!
         )
       ), { discard: true }).pipe(
-        Operation.named("Keyboard.pressSequentially", {
+        Operation.named(operation, {
           attributes: { "browser.page.id": owner.page.id, "browser.action.redacted": Redacted.isRedacted(text) }
         })
       )

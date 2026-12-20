@@ -529,6 +529,7 @@ describe("BidiAdapter viewports", () => {
         yield* Deferred.await(returned)
         assert.deepStrictEqual(order, ["caller"])
         const error = Option.getOrThrow(Exit.findErrorOption(yield* Fiber.join(removal)))
+        assert(error._tag === "AdapterError", String(error))
         assert.strictEqual(error.reason._tag, "Protocol")
         yield* TestClock.adjust("5 seconds")
         assert.deepStrictEqual(order, ["caller", "recovery"])

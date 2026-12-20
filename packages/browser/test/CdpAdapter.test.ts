@@ -3249,7 +3249,13 @@ describe("Chromium public sent-header waiting", () => {
         Effect.gen(function*() {
           const timeout = yield* NetworkRequest.headersSent(page, request).pipe(
             Deadline.within("100 millis"),
-            Effect.match({ onFailure: Option.some, onSuccess: () => Option.none() })
+            Effect.match({
+              onFailure: (error) => {
+                assert(Deadline.isTimeout(error), String(error))
+                return Option.some(error)
+              },
+              onSuccess: () => Option.none()
+            })
           )
           yield* Deferred.succeed(observed, timeout)
           return yield* Route.continue

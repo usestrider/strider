@@ -22,6 +22,7 @@ import * as Reason from "../Reason.ts"
 import * as Target from "../Target.ts"
 import { AdapterError, now } from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as DurationInput from "./durationInput.ts"
 import type * as Observations from "./observations.ts"
 import * as OperationKey from "./operationKey.ts"
 import * as ProtocolClient from "./protocolClient.ts"
@@ -57,7 +58,7 @@ export const budget: Effect.Effect<Budget> = Effect.gen(function*() {
     return { at: enclosing.value, budget: Duration.millis(Math.max(0, (enclosing.value - start) / 1e6)) }
   }
   const budget = yield* Effect.service(Deadline.DefaultBudget)
-  return { at: (start + Duration.toMillis(budget) * 1e6) as MonotonicInstant.MonotonicInstant, budget }
+  return { at: (start + DurationInput.deadlineNanos(budget)) as MonotonicInstant.MonotonicInstant, budget }
 })
 
 /** Runs `self` under an operation's deadline, so the operations inside share it. */

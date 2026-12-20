@@ -2,7 +2,7 @@
  * The claims the acceptance scenarios make about their channels: an ordinary call site sees only Browser and
  * Scope, reads require nothing, and errors stay small and named.
  */
-import type { Browser, Deadline, Locator, Page, Subscription, Target } from "@usestrider/browser"
+import type { Browser, Deadline, Locator, Page, Reason, Subscription, Target } from "@usestrider/browser"
 import type { Effect, Scope } from "effect"
 import { describe, expect, it } from "tstyche"
 import type * as Acceptance from "../scenarios/acceptance.ts"
@@ -40,9 +40,9 @@ describe("errors", () => {
     >()
   })
 
-  it("an operation of your own fails with its steps' errors, and Timeout", () => {
+  it("a deadline-wrapped operation includes its steps' errors, Timeout, and InvalidInput", () => {
     expect<Effect.Error<ReturnType<typeof Acceptance.ownOperation>>>().type.toBe<
-      Locator.LocatorError | Target.TargetGone | Deadline.Timeout
+      Locator.LocatorError | Target.TargetGone | Deadline.Timeout | Reason.InvalidInput
     >()
   })
 })

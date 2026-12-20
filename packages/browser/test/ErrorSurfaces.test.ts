@@ -217,6 +217,7 @@ describe("a public operation's watched data stays out of printed timeouts", () =
             return yield* Strider.Operation.bound(Effect.never)
           }, Deadline.within("10 millis"))()
         )
+        assert(Deadline.isTimeout(error), String(error))
         assert.deepStrictEqual(Option.map(error.last, ({ value }) => value), Option.some(observed))
         const { failure, printed } = surfaces(error)
         assert.strictEqual(failure.message, "Test.watch timed out while waitingForCondition")

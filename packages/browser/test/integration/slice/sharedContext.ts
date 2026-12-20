@@ -169,6 +169,7 @@ const readPage = Effect.fnUntraced(
   // A read that didn't finish leaves its partitions pending, so the context is replaced after the case
   Effect.orElseSucceed((): ReadonlyArray<string> => []),
   Deadline.within("5 seconds"),
+  Effect.catchTag("InvalidInput", Effect.die),
   Operation.detached
 )
 

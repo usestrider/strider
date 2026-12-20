@@ -152,7 +152,7 @@ describe("Operation", () => {
           return yield* record.bound(Effect.never, () => Option.some("covered"))
         }).pipe(Internal.named("Test.operation"), Deadline.within("200 millis"), Effect.flip)
         const elapsed = performance.now() - started
-        assert.isTrue(Deadline.isTimeout(timeout))
+        assert(Deadline.isTimeout(timeout), String(timeout))
         assert.strictEqual(timeout.phase, "waitingForCondition")
         assert.deepStrictEqual(timeout.hint, Option.some("covered"))
         assert.isTrue(elapsed >= 150 && elapsed < 5000, `${elapsed} ms`)
@@ -187,6 +187,7 @@ describe("Operation", () => {
           yield* stuck
         }, Deadline.within("100 millis"))
         const timeout = yield* Effect.flip(outer())
+        assert(Deadline.isTimeout(timeout), String(timeout))
         assert.strictEqual(timeout.operation, "Test.outer")
         assert.strictEqual(timeout.phase, "resolving")
         assert.deepStrictEqual(timeout.hint, Option.some("never found"))
@@ -248,6 +249,7 @@ describe("Operation", () => {
       Effect.gen(function*() {
         const timeout = yield* loads({ "url.full": url })
         const redacted = "https://shop.example.com/cart?session=REDACTED&item=REDACTED"
+        assert(Deadline.isTimeout(timeout), String(timeout))
         assert.deepStrictEqual(timeout.url, Option.some(redacted))
         assert.strictEqual(
           timeout.message,
@@ -260,6 +262,7 @@ describe("Operation", () => {
     it.effect("is whole under local", () =>
       Effect.gen(function*() {
         const timeout = yield* loads({ "url.full": url }).pipe(Diagnostics.withPreset("local"))
+        assert(Deadline.isTimeout(timeout), String(timeout))
         assert.deepStrictEqual(timeout.url, Option.some(url))
         assert.include(timeout.message, `navigating to "${url}"`)
       }))
@@ -267,6 +270,7 @@ describe("Operation", () => {
     it.effect("is None for an operation that names none, whose message is unchanged", () =>
       Effect.gen(function*() {
         const timeout = yield* loads({})
+        assert(Deadline.isTimeout(timeout), String(timeout))
         assert.deepStrictEqual(timeout.url, Option.none())
         assert.strictEqual(timeout.message, "Test.goto timed out while dispatchedUnconfirmed: the page never loaded")
       }))
@@ -283,6 +287,7 @@ describe("Operation", () => {
           Deadline.within("100 millis"),
           Effect.flip
         )
+        assert(Deadline.isTimeout(own), String(own))
         assert.strictEqual(own.operation, "Test.outer")
         assert.deepStrictEqual(own.url, Option.some("https://shop.example.com/outer"))
         const step = yield* stuck({ "url.full": "https://shop.example.com/step" }).pipe(
@@ -290,6 +295,7 @@ describe("Operation", () => {
           Deadline.within("100 millis"),
           Effect.flip
         )
+        assert(Deadline.isTimeout(step), String(step))
         assert.strictEqual(step.operation, "Test.outer")
         assert.deepStrictEqual(step.url, Option.some("https://shop.example.com/step"))
       }))
@@ -304,6 +310,7 @@ describe("Operation", () => {
             return yield* Operation.bound(Effect.never)
           }, Deadline.within("100 millis"))()
         )
+        assert(Deadline.isTimeout(timeout), String(timeout))
         assert.strictEqual(timeout.operation, "Test.pay")
         assert.strictEqual(timeout.phase, "postcondition")
       }))
@@ -316,6 +323,7 @@ describe("Operation", () => {
             return yield* Operation.bound(Effect.never)
           }, Deadline.within("100 millis"))()
         )
+        assert(Deadline.isTimeout(timeout), String(timeout))
         assert.strictEqual(timeout.phase, "dispatchedUnconfirmed")
         assert.deepStrictEqual(timeout.diagnostics.dispatch, { _tag: "MayHaveBeenSent" })
       }))
@@ -330,6 +338,7 @@ describe("Operation", () => {
             return yield* Operation.bound(Effect.never)
           }, Deadline.within("100 millis"))()
         )
+        assert(Deadline.isTimeout(timeout), String(timeout))
         assert.strictEqual(timeout.phase, "waitingForCondition")
         assert.deepStrictEqual(timeout.history.map((each) => each.value), ["processing", "packed"])
       }))

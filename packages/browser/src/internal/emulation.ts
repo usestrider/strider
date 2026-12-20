@@ -2,7 +2,6 @@
  * Emulation: one registration per call, one override per field, each a capability
  * named for its public field. A field the backend can't apply fails the call before anything is applied.
  */
-import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
@@ -16,6 +15,7 @@ import * as Emulation from "../Emulation.ts"
 import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
+import * as DurationInput from "./durationInput.ts"
 import { featureCapability, mediaOverride, refuseWebKitMedia } from "./mediaEmulation.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
@@ -197,8 +197,11 @@ export const fields = (settings: Emulation.Emulation, fresh = false): ReadonlyAr
     if (network === "offline") {
       list.push({ capability: "emulation.network.offline", override: { _tag: "Offline", offline: true } })
     } else {
-      const latency = Duration.fromInput(network.latency)
-      if (Option.isNone(latency) || network.download < 0 || network.upload < 0) {
+      const latency = DurationInput.toNonNegativeMillis(network.latency)
+      if (Option.isNone(latency)) {
+        return invalid("network.latency", "a finite, non-negative duration", "Latency must fit in milliseconds")
+      }
+      if (network.download < 0 || network.upload < 0) {
         return invalid("network", "throughput in bytes per second, and a latency", "Throughput can't be negative")
       }
       list.push({
@@ -207,7 +210,7 @@ export const fields = (settings: Emulation.Emulation, fresh = false): ReadonlyAr
           _tag: "NetworkConditions",
           download: network.download,
           upload: network.upload,
-          latency: Duration.toMillis(latency.value)
+          latency: latency.value
         }
       })
     }

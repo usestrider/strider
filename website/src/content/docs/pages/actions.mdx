@@ -326,7 +326,8 @@ A trial that passes succeeds; one whose checks never pass times out, like the ac
 - `fill` inserts text as pasting would: the page sees input events, not key presses. A date, color, or range input
   has its value set, and a value it refuses fails with [`InvalidInput`](/docs/errors#three-kinds-of-failure).
 - `pressSequentially` sends a key per character, for fields that react to each keystroke. `delay` spaces them, for
-  a field that drops keys typed faster than it handles them.
+  a field that drops keys typed faster than it handles them. The delay can be zero and must fit in finite
+  milliseconds. A negative or otherwise invalid delay fails with `InvalidInput` before the locator resolves.
 - `press` and `pressSequentially` type at the caret. An `<input>` that wasn't focused gets its caret at the start of
   its value first; a focused input, a textarea, and editable content keep their caret and selection. On Firefox, a
   `number`, `email`, or other input without a selection API keeps its caret where it last was.

@@ -2,7 +2,7 @@
  * An operation's record can be written only inside an operation: `markSent`, `observe` and `bound` require
  * `Operation.Current`, which only `Operation.fn` and `Operation.named` provide.
  */
-import { Deadline, Operation } from "@usestrider/browser"
+import { Deadline, Operation, type Reason } from "@usestrider/browser"
 import { Effect } from "effect"
 import { describe, expect, it } from "tstyche"
 
@@ -36,6 +36,11 @@ describe("an operation", () => {
       Deadline.within("5 seconds"),
       (effect, amount) => Effect.map(effect, (paid) => paid === amount)
     )
-    expect(pay).type.toBe<(amount: number) => Effect.Effect<boolean>>()
+    expect(pay).type.toBe<(amount: number) => Effect.Effect<boolean, Reason.InvalidInput>>()
+  })
+
+  it("keeps the effect's errors when setting the default budget", () => {
+    const budgeted = Deadline.withDefaultBudget(Effect.fail("unavailable" as const), "5 seconds")
+    expect<Effect.Error<typeof budgeted>>().type.toBe<"unavailable" | Reason.InvalidInput>()
   })
 })

@@ -499,7 +499,7 @@ describe("Expect.withChecks", () => {
   it.effect("checks again every 100 ms unless set", () =>
     Effect.gen(function*() {
       const cadence = yield* Effect.service(ExpectImpl.CheckCadence)
-      assert.deepStrictEqual(cadence, { _tag: "Interval", interval: "100 millis" })
+      assert.deepStrictEqual(cadence, { _tag: "Interval", interval: 100 })
     }))
 
   for (const interval of [0, -5, Number.POSITIVE_INFINITY, Number.NaN]) {

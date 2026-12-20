@@ -20,8 +20,25 @@ import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 import * as Diagnostics from "./Diagnostics.ts"
 import * as BrowserClock from "./internal/browserClock.ts"
+import * as DurationInput from "./internal/durationInput.ts"
 import * as Observations from "./internal/observations.ts"
 import type * as MonotonicInstant from "./MonotonicInstant.ts"
+import * as Reason from "./Reason.ts"
+
+const readBudget = (input: Duration.Input) =>
+  Effect.suspend(() =>
+    Option.match(DurationInput.toDeadlineBudget(input), {
+      onNone: () =>
+        Effect.fail(
+          new Reason.InvalidInput({
+            input: "deadline budget",
+            expected: "a non-negative duration representable in nanoseconds, or positive infinity",
+            hint: "Use Infinity, \"Infinity\", or Duration.infinity for an unlimited budget"
+          })
+        ),
+      onSome: Effect.succeed
+    })
+  )
 
 /**
  * Sets one deadline for everything inside an effect.
@@ -31,6 +48,9 @@ import type * as MonotonicInstant from "./MonotonicInstant.ts"
  * The deadline is the earlier of the enclosing one and `now + duration`, captured when the effect starts.
  * Every operation inside shares it: three clicks under `within("5 seconds")` have five seconds between them,
  * not five each.
+ * Zero sets an immediate deadline. `Infinity`, `"Infinity"`, and `Duration.infinity` leave the enclosing deadline
+ * in force and allow unlimited time when there is none. An invalid budget fails with `InvalidInput` before the
+ * effect runs, including a negative duration, a non-finite component, or a finite duration that overflows nanoseconds.
  *
  * **Gotchas**
  *
@@ -56,18 +76,22 @@ import type * as MonotonicInstant from "./MonotonicInstant.ts"
  * @since 0.1.0
  */
 export const within: {
-  (duration: Duration.Input): <A, E, R>(self: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
-  <A, E, R>(self: Effect.Effect<A, E, R>, duration: Duration.Input): Effect.Effect<A, E, R>
+  (duration: Duration.Input): <A, E, R>(self: Effect.Effect<A, E, R>) => Effect.Effect<A, E | Reason.InvalidInput, R>
+  <A, E, R>(self: Effect.Effect<A, E, R>, duration: Duration.Input): Effect.Effect<A, E | Reason.InvalidInput, R>
 } = dual(
   2,
-  <A, E, R>(self: Effect.Effect<A, E, R>, duration: Duration.Input): Effect.Effect<A, E, R> =>
-    Effect.flatMap(Effect.all([CurrentDeadlineEffect, BrowserClockEffect]), ([enclosing, clock]) => {
-      // A duration without end has no nanoseconds: its deadline never comes
-      const nanos = Option.match(Duration.toNanos(duration), { onNone: () => Infinity, onSome: Number })
-      const own = (clock.now() + nanos) as MonotonicInstant.MonotonicInstant
-      const deadline = Option.match(enclosing, { onNone: () => own, onSome: (at) => Math.min(at, own) })
-      return Effect.provideService(self, CurrentDeadline, Option.some(deadline as MonotonicInstant.MonotonicInstant))
-    })
+  Effect.fnUntraced(function*<A, E, R>(self: Effect.Effect<A, E, R>, duration: Duration.Input) {
+    const { nanos } = yield* readBudget(duration)
+    const enclosing = yield* CurrentDeadlineEffect
+    const clock = yield* BrowserClockEffect
+    const own = clock.now() + nanos
+    const deadline = Option.match(enclosing, { onNone: () => own, onSome: (at) => Math.min(at, own) })
+    return yield* Effect.provideService(
+      self,
+      CurrentDeadline,
+      Option.some(deadline as MonotonicInstant.MonotonicInstant)
+    )
+  })
 )
 
 /**
@@ -77,6 +101,9 @@ export const within: {
  *
  * Each operation gets the whole budget, counted from when it starts. The default is 30 seconds. A deadline from
  * `within` always wins over this budget, whether it's shorter or longer.
+ * Zero gives each operation an immediate deadline. `Infinity`, `"Infinity"`, and `Duration.infinity` give it
+ * unlimited time unless a deadline encloses it. The budget follows the same validation as `within` and fails with
+ * `InvalidInput` before the effect runs.
  *
  * **Example** (More time for each step of a slow report)
  *
@@ -97,12 +124,12 @@ export const within: {
  * @since 0.1.0
  */
 export const withDefaultBudget: {
-  (duration: Duration.Input): <A, E, R>(self: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
-  <A, E, R>(self: Effect.Effect<A, E, R>, duration: Duration.Input): Effect.Effect<A, E, R>
+  (duration: Duration.Input): <A, E, R>(self: Effect.Effect<A, E, R>) => Effect.Effect<A, E | Reason.InvalidInput, R>
+  <A, E, R>(self: Effect.Effect<A, E, R>, duration: Duration.Input): Effect.Effect<A, E | Reason.InvalidInput, R>
 } = dual(
   2,
-  <A, E, R>(self: Effect.Effect<A, E, R>, duration: Duration.Input): Effect.Effect<A, E, R> =>
-    Effect.provideService(self, DefaultBudget, Duration.fromInputUnsafe(duration))
+  <A, E, R>(self: Effect.Effect<A, E, R>, duration: Duration.Input) =>
+    Effect.flatMap(readBudget(duration), ({ duration }) => Effect.provideService(self, DefaultBudget, duration))
 )
 
 /**
