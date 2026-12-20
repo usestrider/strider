@@ -132,6 +132,43 @@ describe("integration cost", () => {
       assert.deepStrictEqual(targets, [{ ...cases[0]!, kind: "changed" }])
     })
 
+    it("keeps integration selection complete with an unrelated generated-title unit edit", () => {
+      const integrationFile = "test/integration/Firefox.test.ts"
+      const unitFile = "test/Replay.test.ts"
+      const sources = new Map([
+        [integrationFile, "it(\"clicks\", () => changed())"],
+        [unitFile, "it(replay.name, () => changed())"]
+      ])
+      const diff = new Map<string, Array<[number, number]>>([[integrationFile, [[1, 1]]], [unitFile, [[1, 1]]]])
+      const entry: Listed = { job: "firefox", file: integrationFile, name: "clicks" }
+
+      assert.deepStrictEqual(selection(diff, (file) => sources.get(file), [entry], [entry]), {
+        targets: [{ ...entry, kind: "changed" }],
+        removed: [],
+        notes: [],
+        complete: true
+      })
+    })
+
+    it("reports incomplete selection for a generated-title edit in a transitive integration import", () => {
+      const integrationFile = "test/integration/Firefox.test.ts"
+      const sharedFile = "test/sharedReplay.ts"
+      const sources = new Map([
+        [integrationFile, "import { register } from \"./slice.ts\"\nregister(\"replays clicks\")"],
+        ["test/integration/slice.ts", "export { register } from \"../sharedReplay.ts\""],
+        [sharedFile, "export const register = (name: string) => it(name, () => changed())"]
+      ])
+      const diff = new Map<string, Array<[number, number]>>([[sharedFile, [[1, 1]]]])
+      const entry: Listed = { job: "firefox", file: integrationFile, name: "replays clicks" }
+
+      assert.deepStrictEqual(selection(diff, (file) => sources.get(file), [entry], [entry]), {
+        targets: [],
+        removed: [],
+        notes: [`A changed case at \`${sharedFile}:1\` has no literal title to select it by.`],
+        complete: false
+      })
+    })
+
     it("keeps the enclosing suite when two changed-call candidates share a title", () => {
       const source = [
         "describe(\"first\", () => {",
