@@ -5336,12 +5336,11 @@ register(function (self, n) {
               emulation: { viewport: { width: 400, height: 300, deviceScaleFactor, mobile: false } }
             })
             const page = yield* context.newPage
-            // Green, taller than the viewport, so a full page differs from it, and without a scrollbar, which
-            // Chromium's device-pixel viewport includes and its CSS-pixel one leaves out
+            // Green and taller than the viewport, so the page scrolls and a full-page capture differs
             yield* page.goto(
               fixtureUrl(
                 origin,
-                `<!DOCTYPE html><style>html{scrollbar-width:none}body{margin:0}</style>` +
+                `<!DOCTYPE html><style>body{margin:0}</style>` +
                   `<div style="height:1200px;background:rgb(30,170,90)"></div>`
               ),
               { waitUntil: "load" }
