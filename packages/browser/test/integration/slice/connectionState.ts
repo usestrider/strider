@@ -104,7 +104,7 @@ export const connectionState = <E>(
     startable.attach(endpoint).pipe(Layer.provide(Layer.mergeAll(NodeSocket.layerWebSocketConstructor, provide)))
 
   describe(`connection state (${name})`, () => {
-    it.live("an externally killed launch reports a crash to the browser and its held context", () => {
+    it.live("an externally killed launch reports a crash to the browser and its held context and page", () => {
       const pids: Array<number> = []
       const ledger: Ledger.Ledger = {
         add: (item) =>
@@ -117,15 +117,17 @@ export const connectionState = <E>(
         const browser = yield* Browser.Browser
         // This context shares the browser process on every backend, including stock WebKit.
         const context = yield* browser.defaultContext.control
+        const page = yield* context.newPage
         assert.lengthOf(pids, 1, "the launch recorded one owned browser process")
         yield* Effect.sync(() => process.kill(pids[0]!, "SIGKILL"))
         const reasons = yield* Effect.all({
           browser: browser.closed,
-          context: context.closed
+          context: context.closed,
+          page: page.closed
         }, { concurrency: "unbounded" }).pipe(Effect.timeout("5 seconds"))
         assert.deepStrictEqual(
-          { browser: reasons.browser._tag, context: reasons.context._tag },
-          { browser: "BrowserCrashed", context: "BrowserCrashed" }
+          [reasons.browser._tag, reasons.context._tag, reasons.page._tag],
+          ["BrowserCrashed", "BrowserCrashed", "BrowserCrashed"]
         )
       }).pipe(Effect.scoped, Effect.provide(launched.pipe(Layer.provide(Layer.succeed(Ledger.CurrentLedger, ledger)))))
     }, timeout)
