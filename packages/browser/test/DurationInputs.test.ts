@@ -29,7 +29,7 @@ const invalidFiniteDurations = [
 ] as const satisfies ReadonlyArray<readonly [string, Duration.Input]>
 
 const assertInvalidInput = (result: Result.Result<unknown, unknown>, observed: unknown) => {
-  assert(Result.isFailure(result), inspect(observed))
+  assert(Result.isFailure(result), inspect(observed, { depth: 3 }))
   const error = result.failure
   const reason = Predicate.hasProperty(error, "reason") ? error.reason : error
   assert.instanceOf(reason, Reason.InvalidInput, inspect({ error: String(error), observed }))
@@ -162,24 +162,54 @@ describe("Expect.withChecks", () => {
 })
 
 describe("Page.emulate", () => {
-  for (const [label, latency] of invalidFiniteDurations) {
-    it.effect(`rejects ${label} as network latency`, () => {
-      const declared: Array<number> = []
-      const layer = testBrowser({
-        declare: (_scope, declaration) =>
-          Effect.sync(() => {
-            if (declaration._tag === "Override" && declaration.override._tag === "NetworkConditions") {
-              declared.push(declaration.override.latency)
-            }
-            return "network-override" as Adapter.RegistrationId
-          })
-      })
+  const validNetwork = { download: 1000, upload: 1000, latency: 10 }
+  const recordDeclarations = (declared: Array<Adapter.Declaration>) =>
+    testBrowser({
+      declare: (_scope, declaration) =>
+        Effect.sync(() => {
+          declared.push(declaration)
+          return "network-override" as Adapter.RegistrationId
+        })
+    })
+  const invalidNetwork = [
+    ...invalidFiniteDurations.map(([label, latency]) =>
+      [
+        `${label} as network latency`,
+        { ...validNetwork, latency }
+      ] as const
+    ),
+    ["NaN as network download throughput", { ...validNetwork, download: Number.NaN }],
+    ["NaN as network upload throughput", { ...validNetwork, upload: Number.NaN }],
+    // JSON has no infinite number: CDP's encoder would send the rate as null
+    ["Infinity as network download throughput", { ...validNetwork, download: Number.POSITIVE_INFINITY }],
+    ["Infinity as network upload throughput", { ...validNetwork, upload: Number.POSITIVE_INFINITY }]
+  ] as const
+
+  for (const [label, network] of invalidNetwork) {
+    it.effect(`rejects ${label}`, () => {
+      const declared: Array<Adapter.Declaration> = []
       return Effect.gen(function*() {
         const page = yield* Browser.newPage()
-        const result = yield* page.emulate({ network: { download: 1000, upload: 1000, latency } }).pipe(Effect.result)
+        const result = yield* page.emulate({ network }).pipe(Effect.result)
         assertInvalidInput(result, { outcome: result._tag, declared })
         assert.deepStrictEqual(declared, [])
-      }).pipe(Effect.scoped, Effect.provide(layer))
+      }).pipe(Effect.scoped, Effect.provide(recordDeclarations(declared)))
+    })
+  }
+
+  for (const field of ["download", "upload"] as const) {
+    it.effect(`passes through network throughput with zero ${field}`, () => {
+      const declared: Array<Adapter.Declaration> = []
+      const network = { ...validNetwork, [field]: 0 }
+      return Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* page.emulate({ network })
+        assert.deepStrictEqual(declared, [{
+          _tag: "Override",
+          override: { _tag: "NetworkConditions", ...network },
+          retiring: undefined
+        }])
+      }).pipe(Effect.scoped, Effect.provide(recordDeclarations(declared)))
     })
   }
 })

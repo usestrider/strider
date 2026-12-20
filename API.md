@@ -393,7 +393,7 @@ interface Emulation {
   readonly timezone?: TimeZoneId | string | undefined   // an IANA name (tzdata 2026c, links too) or a UTC offset, +10:00 or GMT+10:00
   readonly geolocation?: Geolocation | "unavailable" | undefined
   readonly media?: Media | undefined                    // type, colorScheme, reducedMotion, forcedColors, contrast
-  readonly network?: NetworkConditions | "offline" | undefined   // bytes per second, plus finite, non-negative latency or InvalidInput
+  readonly network?: NetworkConditions | "offline" | undefined   // finite, non-negative download and upload rates in bytes per second, plus finite, non-negative latency. Invalid values fail with InvalidInput.
   readonly cpuSlowdown?: number | undefined             // a factor; CDP only
   readonly javaScript?: "enabled" | "disabled" | undefined
   readonly touch?: boolean | undefined

@@ -201,15 +201,20 @@ export const fields = (settings: Emulation.Emulation, fresh = false): ReadonlyAr
       if (Option.isNone(latency)) {
         return invalid("network.latency", "a finite, non-negative duration", "Latency must fit in milliseconds")
       }
-      if (network.download < 0 || network.upload < 0) {
-        return invalid("network", "throughput in bytes per second, and a latency", "Throughput can't be negative")
+      const { download, upload } = network
+      if (!Number.isFinite(download) || download < 0 || !Number.isFinite(upload) || upload < 0) {
+        return invalid(
+          "network",
+          "finite, non-negative download and upload rates in bytes per second",
+          `Received download ${download} and upload ${upload}`
+        )
       }
       list.push({
         capability: "emulation.network.throttling",
         override: {
           _tag: "NetworkConditions",
-          download: network.download,
-          upload: network.upload,
+          download,
+          upload,
           latency: latency.value
         }
       })
