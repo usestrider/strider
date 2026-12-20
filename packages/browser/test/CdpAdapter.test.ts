@@ -2819,6 +2819,7 @@ const sentHeaders = Effect.fnUntraced(
         }
         if (
           command.method === "Page.getLayoutMetrics" || command.method === "Page.createIsolatedWorld" ||
+          (command.method === "Runtime.callFunctionOn" && command.params?.uniqueContextId === "capture-utility") ||
           (command.method === "Emulation.setDefaultBackgroundColorOverride" && command.params?.color === undefined)
         ) {
           yield* Queue.offer(preparation, command)
@@ -4370,6 +4371,41 @@ describe("Chromium empty screenshot errors", () => {
   }
 })
 
+const replyScreenshotGeometry = Effect.fnUntraced(function*(h: Effect.Success<ReturnType<typeof sentHeaders>>) {
+  const world = yield* Queue.take(h.preparation)
+  assert.strictEqual(world.method, "Page.createIsolatedWorld")
+  assert.strictEqual(world.params?.frameId, "76F3487A52CF4F79FE4AD28961E44D32")
+  const name = world.params?.worldName
+  assert(typeof name === "string" && name.startsWith("__strider_utility__"))
+  yield* h.browser.receive({
+    method: "Runtime.executionContextCreated",
+    sessionId: world.sessionId,
+    params: {
+      context: {
+        id: 7,
+        origin: "null",
+        name,
+        uniqueId: "capture-utility",
+        auxData: { isDefault: false, type: "isolated", frameId: world.params?.frameId }
+      }
+    }
+  })
+  yield* h.browser.receive({ id: world.id, sessionId: world.sessionId, result: { executionContextId: 7 } })
+  const read = yield* Queue.take(h.preparation)
+  assert.strictEqual(read.method, "Runtime.callFunctionOn")
+  yield* h.browser.receive({
+    id: read.id,
+    sessionId: read.sessionId,
+    result: {
+      result: {
+        type: "object",
+        subtype: "array",
+        deepSerializedValue: { type: "array", value: [2, 800, 600].map((value) => ({ type: "number", value })) }
+      }
+    }
+  })
+})
+
 describe("Chromium screenshot viewport containment", () => {
   it.effect("multiplies a clip scale by the CSS pixel scale", () =>
     Effect.gen(function*() {
@@ -4385,6 +4421,7 @@ describe("Chromium screenshot viewport containment", () => {
         clipScale: 3,
         clip: Option.some({ x: 10, y: 20, width: 40, height: 30 })
       }))
+      yield* replyScreenshotGeometry(h)
       const capture = yield* Queue.take(h.captures)
       // The peer reports devicePixelRatio 2: three output pixels per CSS pixel means native scale 1.5.
       assert.deepStrictEqual(capture.params?.clip, { x: 10, y: 20, width: 40, height: 30, scale: 1.5 })
@@ -4443,6 +4480,7 @@ describe("Chromium screenshot viewport containment", () => {
           clipScale: 1,
           clip: Option.none()
         }))
+        if (scale === "css") yield* replyScreenshotGeometry(h)
         const capture = yield* Queue.take(h.captures)
         assert.deepStrictEqual(capture.params?.clip, clip)
         assert.strictEqual(capture.params?.captureBeyondViewport, beyond)
@@ -4573,6 +4611,7 @@ describe("Chromium screenshot renderer readiness", () => {
         const readiness = yield* Queue.take(h.preparation)
         assert.strictEqual(readiness.method, "Page.getLayoutMetrics")
         yield* replyMetrics(h.browser, readiness)
+        if (sizing === "css" || sizing === "fullPageCss") yield* replyScreenshotGeometry(h)
         const capture = yield* Queue.take(h.captures)
         const clip = sizing === "viewport" ? undefined : sizing === "css"
           ? { x: 10, y: 20, width: 800, height: 600, scale: 0.5 }
