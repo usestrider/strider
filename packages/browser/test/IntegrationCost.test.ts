@@ -169,6 +169,33 @@ describe("integration cost", () => {
       })
     })
 
+    it("selects changed cases and reports generated titles through a dynamic integration import", () => {
+      const integrationFile = "test/integration/Firefox.test.ts"
+      const sharedFile = "test/integration/cases.ts"
+      const sources = new Map([
+        [integrationFile, "const { register } = await import(\"./cases.ts\")\nregister()"],
+        [
+          sharedFile,
+          [
+            "export const register = (name = \"replays clicks\") => {",
+            "  it(name, () => changed())",
+            "  it(\"scrolls\", () => changed())",
+            "}"
+          ].join("\n")
+        ]
+      ])
+      const diff = new Map<string, Array<[number, number]>>([[sharedFile, [[2, 3]]]])
+      const scrolling: Listed = { job: "firefox", file: integrationFile, name: "scrolls" }
+      const cases: Array<Listed> = [{ ...scrolling, name: "replays clicks" }, scrolling]
+
+      assert.deepStrictEqual(selection(diff, (file) => sources.get(file), cases, cases), {
+        targets: [{ ...scrolling, kind: "changed" }],
+        removed: [],
+        notes: [`A changed case at \`${sharedFile}:2\` has no literal title to select it by.`],
+        complete: false
+      })
+    })
+
     it("reports parse failures reachable from a newly listed file", () => {
       const integrationFile = "test/integration/FirefoxNew.test.ts"
       const sharedFile = "test/shared.ts"
