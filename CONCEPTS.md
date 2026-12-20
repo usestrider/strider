@@ -449,7 +449,8 @@ contexts must not be enabled by a host until expiry cleanup is available.
   - **Accepted outcomes** (built): `goto({ accept })` returns a download as `BecameDownload{id, url}` and a 204 or 205 as `NoContent{id, url, response}`, variants of `PageNavigation` that nothing else returns.
   - **`waitUntil`:** a navigation resolves at commit. `domContentLoaded` or `load`, when asked for, waits on the resulting document and generation within the same deadline.
     On Chromium, the document's subresource responses reported before its readiness event are published before
-    that readiness, so they are visible to an immediate history read when the navigation returns.
+    that readiness, so they are visible to an immediate history read when the navigation returns. `load` also
+    includes responses from the current documents in descendant frames.
 
 ## 5. Input and obligations
 

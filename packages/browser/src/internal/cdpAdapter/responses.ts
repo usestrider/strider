@@ -85,7 +85,7 @@ export const emitResponse = (state: State, request: RequestEntry, response: Netw
   })
 }
 
-/** Reports readiness after publishing the document's subresource responses already reported by CDP. */
+/** Reports readiness after publishing the relevant subresource responses already reported by CDP. */
 export const reportReadiness = (
   state: State,
   document: DocumentEntry,
@@ -94,10 +94,22 @@ export const reportReadiness = (
   const responses = new Set<RequestEntry>()
   for (const request of state.held) {
     const owner = request.document
+    const current = request.frame?.document
     if (
-      request.frame === document.frame && owner !== undefined && owner.loaderId === document.loaderId &&
-      owner.generation === document.generation
-    ) responses.add(request)
+      owner === undefined || current === undefined || owner.loaderId !== current.loaderId ||
+      owner.generation !== current.generation
+    ) continue
+    if (readiness === "interactive") {
+      if (current === document) responses.add(request)
+      continue
+    }
+    // Load includes the current documents in descendant frames.
+    for (let frame = request.frame; frame !== undefined; frame = frame.parent) {
+      if (frame === document.frame) {
+        responses.add(request)
+        break
+      }
+    }
   }
   if (responses.size === 0) {
     state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
@@ -120,17 +132,21 @@ export const release = (state: State, request: RequestEntry, afterResponse?: () 
   if (held.place !== undefined) held.place.fill(report)
   else report()
   afterResponse?.()
-  const document = request.frame?.document
-  const pending = document?.pendingReadiness
-  if (document === undefined || pending === undefined) return
-  const page = document.frame.page
-  if (page.ended || page.target.ended) return
-  for (const { responses } of pending) responses.delete(request)
-  // A later readiness can have additional responses to wait for.
-  while (pending[0]?.responses.size === 0) {
-    state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness: pending.shift()!.readiness })
+  if (request.document === undefined) return
+  const page = request.frame?.page
+  if (page === undefined || page.ended || page.target.ended) return
+  // A hold belongs to the readiness snapshot that took it, even if the request's frame has since detached.
+  for (let frame = request.frame; frame !== undefined; frame = frame.parent) {
+    const document = frame.document
+    const pending = document?.pendingReadiness
+    if (document === undefined || pending === undefined) continue
+    for (const { responses } of pending) responses.delete(request)
+    // A later readiness can have additional responses to wait for.
+    while (pending[0]?.responses.size === 0) {
+      state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness: pending.shift()!.readiness })
+    }
+    if (pending.length === 0) document.pendingReadiness = undefined
   }
-  if (pending.length === 0) document.pendingReadiness = undefined
 }
 
 /**

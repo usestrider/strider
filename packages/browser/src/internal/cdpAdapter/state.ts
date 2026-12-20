@@ -342,7 +342,7 @@ export interface DocumentEntry {
   generation: number
   /** How far the document has loaded, as its lifecycle events reported; `document.open()` starts it over. */
   readiness: "interactive" | "complete" | undefined
-  /** Responses still awaiting received headers when each lifecycle event arrived. */
+  /** Subresource responses still awaiting headers at each milestone, including descendants for load. */
   pendingReadiness?:
     | Array<{
       readonly readiness: NonNullable<DocumentEntry["readiness"]>
