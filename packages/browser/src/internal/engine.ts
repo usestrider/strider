@@ -2304,6 +2304,47 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean) {
   }
 
   // Hidden, visible
+  /** A fieldset lays out its first eligible legend as a block, even when its computed display stays inline. */
+  const renderedLegend = (element: HTMLLegendElement, style: CSSStyleDeclaration): boolean => {
+    const fieldset = dom.parentElement(element)
+    if (!(fieldset instanceof HTMLFieldSetElement) || getComputedStyle(fieldset).display === "contents") return false
+    const eligible = (style: CSSStyleDeclaration): boolean =>
+      style.display !== "none" && style.display !== "contents" && style.cssFloat === "none" &&
+      style.position !== "absolute" && style.position !== "fixed"
+    if (!eligible(style)) return false
+    for (
+      let sibling = dom.previousElementSibling(element);
+      sibling !== null;
+      sibling = dom.previousElementSibling(sibling)
+    ) {
+      if (sibling instanceof HTMLLegendElement && eligible(getComputedStyle(sibling))) return false
+    }
+    return true
+  }
+
+  /** HTML rendering can give an element an atomic inline box without changing its computed display. */
+  const atomicInline = (element: Element, style: CSSStyleDeclaration): boolean => {
+    // Stock WebKit reports inline-block for native buttons and selects. It keeps the contents of inline
+    // fieldsets and of buttons and selects styled inline with appearance: none.
+    if (
+      element instanceof HTMLButtonElement || element instanceof HTMLFieldSetElement ||
+      element instanceof HTMLSelectElement
+    ) return !webkit
+    if (element instanceof HTMLLegendElement) return renderedLegend(element, style)
+    if (
+      element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ||
+      element instanceof HTMLMeterElement || element instanceof HTMLProgressElement
+    ) return style.appearance !== "none"
+    // Replaced content can skip rendering even when the element reports inline. A broken image can fall back
+    // to non-replaced phrasing content. Chromium and Firefox render an inline object's fallback when it has
+    // no resource. A child window identifies an embedded document; there is no equivalent for an object image.
+    // Stock WebKit applies containment to the inline object's fallback too.
+    return element instanceof HTMLCanvasElement || element instanceof HTMLMediaElement ||
+      element instanceof HTMLIFrameElement || element instanceof HTMLEmbedElement ||
+      (element instanceof HTMLImageElement && element.naturalWidth > 0) ||
+      (element instanceof HTMLObjectElement && (webkit || element.contentWindow !== null))
+  }
+
   /**
    * Whether accessibility skips an element's contents. CSS Containment Level 2 limits content-visibility to boxes
    * that support layout containment, including inline-block boxes and table cells.
@@ -2311,11 +2352,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean) {
   const skipsContent = (element: Element, style = getComputedStyle(element)): boolean => {
     if (style.contentVisibility !== "hidden") return false
     const display = style.display
-    if (display === "inline" || display === "inline list-item") {
-      // Button and select layout can be atomic with a computed inline display. Stock WebKit reports inline-block
-      // for the native widgets and still renders their contents when styled inline with appearance: none.
-      return !webkit && (element instanceof HTMLButtonElement || element instanceof HTMLSelectElement)
-    }
+    if (display === "inline" || display === "inline list-item") return atomicInline(element, style)
     return !NO_LAYOUT_CONTAINMENT.has(display)
   }
 
@@ -7970,7 +8007,7 @@ export const installKey = "@usestrider/browser/engine/1"
 /** Drops the indentation of function source, which no line of it depends on, to stay within inspector packet limits. */
 const compact = (source: string): string => source.replace(/^[ \t]+/gm, "")
 
-/** Installs the engine in a realm, once: a function declaration for `evaluate`. */
+/** Installs the engine in a realm once. Its `evaluate` function declaration takes a boolean for stock WebKit. */
 export const install = `function(webkit) {
   const key = Symbol.for(${JSON.stringify(installKey)});
   if (globalThis[key] === undefined) {
