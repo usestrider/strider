@@ -2664,7 +2664,7 @@ export const conformance = (backend: Backend) =>
             assert.deepStrictEqual(removed.reason, new Target.PageClosed({ by: "script" }))
           }), timeout)
 
-        it.effect("ends everything with ConnectionLost when the browser dies", () =>
+        it.effect("ends held navigables when the browser dies", () =>
           Effect.gen(function*() {
             const world = yield* setup(backend)
             const { page } = yield* newPage(world)
@@ -2677,7 +2677,10 @@ export const conformance = (backend: Backend) =>
             for (const navigable of [page, frame.frame]) {
               const removed = yield* world.facts.when("NavigableRemoved", (fact) =>
                 fact.navigable === navigable)
-              assert.deepStrictEqual(removed.reason, new Target.ConnectionLost({}))
+              assert.deepStrictEqual(
+                removed.reason,
+                backend.observesProcessExit ? new Target.BrowserCrashed({}) : new Target.ConnectionLost({})
+              )
             }
             const late = yield* world.adapter.createPage(world.adapter.defaultContext).pipe(Effect.flip)
             assert.strictEqual(late._tag, "AdapterError")

@@ -239,7 +239,12 @@ export type Fact =
     readonly requestTiming?: boolean | undefined
     readonly requestSizes?: boolean | undefined
   }
-  | { readonly _tag: "UserContextRemoved"; readonly context: UserContext.Id }
+  | {
+    readonly _tag: "UserContextRemoved"
+    readonly context: UserContext.Id
+    /** The reason an independent context ended, when its process or connection was lost. */
+    readonly reason?: Target.CloseReason | undefined
+  }
   /**
    * The connection no longer creates the context, which stays open: a failed creation whose removal couldn't be
    * confirmed. It is listed as a context the connection observes.
@@ -1263,6 +1268,8 @@ export interface AdapterConnection {
   readonly defaultContext: UserContext.Id
   /** Waits as long as the connection lives. */
   readonly closed: Effect.Effect<Transport.ConnectionLost>
+  /** The classified reason for a launched connection, available once it ends. */
+  readonly processEnd?: (() => Target.CloseReason | undefined) | undefined
   /**
    * Records that the browser is closing, for `reason`. The browser's layer calls it before the adapter's scope
    * closes. It sends nothing and waits for nothing. Afterwards, a page, a realm, a pending call or the connection

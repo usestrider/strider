@@ -561,7 +561,8 @@ export const createUserContextLaunched = Effect.fnUntraced(
       id,
       browserContextId: process.key,
       isDefault: false,
-      removing: false
+      removing: false,
+      processEnd: process.contextEnd
     }
     state.contexts.set(entry.id, entry)
     state.contextsByWk.set(process.key, entry)
@@ -576,6 +577,14 @@ export const createUserContextLaunched = Effect.fnUntraced(
         ...(options.requestSizes ? { requestSizes: true } : {})
       })
     )
+    state.buffer.start(process.closed.pipe(
+      Effect.andThen(Effect.suspend(() => {
+        const reason = process.contextEnd()
+        if (reason === undefined || entry.removing || state.browserEnd !== undefined) return Effect.void
+        entry.removing = true
+        return finishContext(state, entry, reason).pipe(Effect.andThen(process.close))
+      }))
+    ))
     return entry.id
   }
 )
@@ -591,17 +600,22 @@ export const removeUserContextLaunched = Effect.fnUntraced(function*(state: Stat
   if (context.removing) return
   const process = yield* processOfContext(state, context)
   context.removing = true
-  const inContext = [...state.pages.values()].filter((page) => page.context === context)
   yield* process.close
-  // Its pages' sessions end as the process's connection does. The context ends after they have, which L1 waits for
-  // under a budget of its own (`Model.remove`)
-  state.buffer.start(Effect.gen(function*() {
-    yield* Effect.forEach(inContext, (page) => page.session.ended, { discard: true })
-    releaseContextRequests(state, (request) => request.context === context)
-    state.contexts.delete(id)
-    if (context.browserContextId !== undefined) state.contextsByWk.delete(context.browserContextId)
-    yield* state.buffer.run(() => state.buffer.emit({ _tag: "UserContextRemoved", context: id }))
-  }))
+  state.buffer.start(finishContext(state, context))
+})
+
+const finishContext = Effect.fnUntraced(function*(
+  state: State,
+  context: ContextEntry,
+  reason?: L1Target.CloseReason
+) {
+  const inContext = [...state.pages.values()].filter((page) => page.context === context)
+  // Its pages' sessions end as the process's connection does. The context ends after they have.
+  yield* Effect.forEach(inContext, (page) => page.session.ended, { discard: true })
+  releaseContextRequests(state, (request) => request.context === context)
+  state.contexts.delete(context.id)
+  if (context.browserContextId !== undefined) state.contextsByWk.delete(context.browserContextId)
+  yield* state.buffer.run(() => state.buffer.emit({ _tag: "UserContextRemoved", context: context.id, reason }))
 })
 
 /**

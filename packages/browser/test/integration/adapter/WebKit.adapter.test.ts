@@ -21,6 +21,7 @@ const made = (method: string) => method.startsWith("Envelope.")
 
 const backend: Backend = {
   name: "WebKit (stock)",
+  observesProcessExit: true,
   connect: Effect.fnUntraced(function*(sink) {
     yield* useXvfb().pipe(Effect.orDie)
     const group = yield* WebKitAutomation.start({

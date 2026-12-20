@@ -148,7 +148,12 @@ export const connect: (
       { capacity: Evaluation.madeCapacity, timeToLive: Evaluation.keepMade }
     )
     const pairing = yield* Semaphore.make(1)
+    const first = options.automation?.first
+    let connected = false
     const client = yield* ProtocolClient.make(transport, WebKitWire.wire, {
+      beforeRemoteLoss: first === undefined ?
+        undefined :
+        () => connected ? Launch.observeDisconnect(state, first.classifyDisconnect) : Effect.void,
       fold: (control) => {
         buffer.connect(control)
         state = State.make({
@@ -176,6 +181,7 @@ export const connect: (
     )
     yield* root.drainObserved
     state.attachedAtConnect = false
+    connected = true
 
     const attached = {
       ownership: "attached" as const,
@@ -264,6 +270,7 @@ export const connect: (
     return {
       ...attached,
       ownership: "launched",
+      processEnd: () => state.processEnd,
       createUserContext: (options) => Automation.createUserContextLaunched(state, options),
       removeUserContext: (id) => Automation.removeUserContextLaunched(state, id),
       createPage: (id) => Automation.createPageLaunched(state, id),

@@ -174,7 +174,9 @@ export const endedEvent = (
       removeRealm(
         state,
         worker.realm,
-        reason.why === "connectionLost" ? Kit.closed(state) : state.browserEnd ?? new L1Target.RealmDestroyed({})
+        reason.why === "connectionLost"
+          ? Kit.closed(state)
+          : worker.target.page.context.processEnd?.() ?? state.browserEnd ?? new L1Target.RealmDestroyed({})
       )
     }
     return
@@ -222,8 +224,7 @@ export const endedEvent = (
     }
     // A closing page's target takes its realms with the page, for the page's reason; one that ends as the page
     // swaps processes destroys them
-    const closing = page.closing ??
-      (page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
+    const closing = closingReason(state, page)
     for (const realm of Array.from(state.realms.values())) {
       if (realm.target === target) {
         removeRealm(

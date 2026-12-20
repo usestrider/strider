@@ -46,6 +46,7 @@ export interface ContextEntry {
   browserContextId: string | undefined
   readonly isDefault: boolean
   removing: boolean
+  readonly processEnd?: (() => L1Target.CloseReason | undefined) | undefined
 }
 
 export interface PageEntry {
@@ -190,6 +191,7 @@ export const closingOf = (state: State, realm: RealmEntry) => (): L1Target.Close
 /** Why a page is closing, as far as the adapter knows: by command, with its context, or with the browser. */
 export const closingReason = (state: State, page: PageEntry): L1Target.CloseReason | undefined =>
   page.closing ??
+    page.context.processEnd?.() ??
     (page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
 
 /** Serializes forced closes of `page` so concurrent calls do not clobber `closing` or send duplicate closes. */

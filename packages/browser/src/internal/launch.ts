@@ -19,7 +19,9 @@ import * as Ledger from "../Ledger.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import type * as Protocol from "../protocol/Protocol.ts"
 import * as Reason from "../Reason.ts"
+import * as Target from "../Target.ts"
 import { now } from "./adapter.ts"
+import type * as Kit from "./adapterKit.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as EndpointSource from "./endpointSource.ts"
 import * as Operation from "./operation.ts"
@@ -727,6 +729,45 @@ export const unanswered = (description: string): Effect.Effect<never, LaunchErro
 /** Reads a process's exit code as an `Option`, so signal exits and read failures yield `None` without swallowing interrupts. */
 const exitCodeOf = (launched: Launched): Effect.Effect<Option.Option<number>> =>
   launched.handle.exitCode.pipe(Effect.map((code) => code as number), Effect.option)
+
+/** Classifies an owned process before disconnect cleanup can signal it. */
+export const disconnectReason = Effect.fnUntraced(function*(
+  handle: Pick<ChildProcessSpawner.ChildProcessHandle, "exitCode" | "isRunning">
+) {
+  const status = handle.exitCode.pipe(
+    Effect.map(() => new Target.BrowserClosed({})),
+    Effect.catch((error) => {
+      const reason = error.reason
+      // The spawner can also fail exitCode on a write to the child's input. Only its signal-exit error confirms a crash.
+      return Effect.succeed(
+        reason._tag === "Unknown" && reason.module === "ChildProcess" && reason.method === "exitCode" &&
+          reason.cause instanceof Error &&
+          /^Process interrupted due to receipt of signal: 'SIG[A-Z0-9]+'$/.test(reason.cause.message)
+          ? new Target.BrowserCrashed({})
+          : undefined
+      )
+    })
+  )
+  if (!(yield* handle.isRunning.pipe(Effect.orElseSucceed(() => true)))) {
+    return (yield* status) ?? new Target.ConnectionLost({})
+  }
+  const observed = yield* status.pipe(
+    Effect.flatMap((reason) => reason === undefined ? Effect.never : Effect.succeed(reason)),
+    BrowserClock.timeoutOn(BrowserClock.live, 50)
+  )
+  return Option.getOrElse(observed, () => new Target.ConnectionLost({}))
+})
+
+/** Stores the reason before the protocol client ends its sessions, unless Strider is already closing the browser. */
+export const observeDisconnect = (
+  ending: Kit.Ending,
+  classify: Effect.Effect<Target.CloseReason>
+): Effect.Effect<void> =>
+  Effect.suspend(() =>
+    ending.browserEnd !== undefined ? Effect.void : Effect.map(classify, (reason) => {
+      ending.processEnd = reason
+    })
+  )
 
 /** Builds the lazy `ProcessExited` failure for `launched`, reading its current `stderrTail` when evaluated. */
 const processExited = (

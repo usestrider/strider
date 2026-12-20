@@ -699,6 +699,8 @@ export const makeRecorder = (): Recorder => {
 
 export interface Backend {
   readonly name: string
+  /** This fixture gives the adapter the process whose transport it drives. */
+  readonly observesProcessExit?: boolean | undefined
   /** Launches the browser and connects the adapter, for the scope; `kill` kills the browser outright. */
   readonly connect: (
     sink: Adapter.Sink

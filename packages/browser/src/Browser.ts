@@ -254,13 +254,18 @@ export interface Browser {
    */
   readonly contexts: Watchable.Watchable<ReadonlyArray<UserContext.ObservedUserContext>>
   /**
-   * Waits as long as the connection to the browser lives, then says why it ended: `BrowserClosed` when the browser
-   * was closed, by `close` or by the layer's scope closing, and `ConnectionLost` when the connection ended
-   * otherwise, as when the browser's process exits or is killed.
+   * Waits for the browser's connection to end, then gives its close reason.
    *
    * **Details**
    *
-   * Every page and context of the browser ends with it, and their own `closed` gives the same reason.
+   * An explicit close or the layer's scope closing gives `BrowserClosed` without waiting to classify the exit.
+   * Attached clients report an unexpected disconnect immediately as `ConnectionLost`. If Strider launched the
+   * browser and its connection breaks unexpectedly, Strider uses an exit status it already knows or waits up to
+   * 50 ms for one before disconnect cleanup signals the process. An exit code gives `BrowserClosed`, a confirmed
+   * signal gives `BrowserCrashed`, and an unknown status at expiry gives `ConnectionLost`.
+   *
+   * The browser's held targets end with the same reason. On launched stock WebKit, a disconnect in an independent
+   * context's MiniBrowser ends that context and its held targets while the main browser stays connected.
    *
    * **Example** (Logging why the browser went away)
    *
