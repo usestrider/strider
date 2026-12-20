@@ -4,6 +4,7 @@
  *
  * - `plan [--base <ref>] [--out <file>]`: the cases the branch adds, changes or removes against the merge base with its
  *   pull request's base (or `--base`), listed per Linux job with `vitest list` at both commits.
+ *   Touched calls are checked in files listed at the head and their transitive relative imports and re-exports.
  * - `measure --plan <file> --job <job> [--runs <n>] [--out <dir>]`: runs one job's new files whole, and its new and
  *   changed cases by exact full name a file at a time, `n` times (a positive integer, defaulting to 5), keeping the
  *   timing reporter's snapshot of each run.
@@ -64,8 +65,8 @@ export interface Plan {
   removed: Array<Listed>
   notes: Array<string>
   /**
-   * Whether every job was listed at both commits and every touched file and call was selected (no unparsed files or
-   * touched calls without a literal title): an empty plan that isn't complete is no evidence of no changes.
+   * Whether every job was listed at both commits and touched-call analysis of files reachable from the head listings
+   * reported no parse failures or missing literal titles.
    */
   complete: boolean
 }
@@ -274,6 +275,12 @@ export function touchedCalls(
   return { titles, untitled, unparsed }
 }
 
+const reachableFiles = (roots: Iterable<string>, importsOf: (file: string) => Array<string>): Set<string> => {
+  const seen = new Set(roots)
+  for (const file of seen) for (const imported of importsOf(file)) seen.add(imported)
+  return seen
+}
+
 /**
  * The plan's targets and removed cases: a file the base doesn't list is measured whole, a case it doesn't list is new,
  * and a case whose full name matches a touched test call in its own file, or in any module the file imports, directly
@@ -294,13 +301,11 @@ export function select(
   const patterns = new Map<string, Array<RegExp>>()
   const patternsOf = (file: string) => {
     if (!patterns.has(file)) {
-      const seen = new Set([file])
-      for (const module of seen) for (const next of importsOf(module)) seen.add(next)
       // Only a module the file imports can be registered in suites outside it, so the file's own patterns lose the
       // names they allow before its suites
       patterns.set(
         file,
-        Array.from(seen).flatMap((module) =>
+        Array.from(reachableFiles([file], importsOf)).flatMap((module) =>
           (touched.get(module) ?? []).map((pattern) =>
             module === file && pattern.source.startsWith(outside)
               ? new RegExp(`^${pattern.source.slice(outside.length)}`, pattern.flags)
@@ -323,8 +328,7 @@ export function select(
 
 /**
  * The plan's selection from the jobs' listings: its targets and removed cases, the notes on what it couldn't select,
- * and whether it selected every touched case, which a touched call without a literal title or a file that couldn't be
- * parsed prevents.
+ * and whether touched-call analysis of the head's listed files and their dependencies completed without diagnostics.
  */
 export function selection(
   diff: Map<string, Array<[number, number]>>,
@@ -332,12 +336,22 @@ export function selection(
   head: Array<Listed>,
   base: Array<Listed>
 ): Pick<Plan, "targets" | "removed" | "notes" | "complete"> {
-  const { titles, unparsed, untitled } = touchedCalls(diff, read)
+  const dependencies = new Map<string, Array<string>>()
+  const importsOf = (file: string) => {
+    const cached = dependencies.get(file)
+    if (cached !== undefined) return cached
+    const imported = imports(file, read(file) ?? "")
+    dependencies.set(file, imported)
+    return imported
+  }
+  const reachable = reachableFiles(head.map((c) => c.file), importsOf)
+  const reachableDiff = new Map(Array.from(diff).filter(([file]) => reachable.has(file)))
+  const { titles, unparsed, untitled } = touchedCalls(reachableDiff, read)
   const notes = [
     ...untitled.map((at) => `A changed case at \`${at}\` has no literal title to select it by.`),
     ...unparsed.map((file) => `\`${file}\` couldn't be parsed, so the cases it changes weren't selected.`)
   ]
-  const { removed, targets } = select(head, base, titles, (file) => imports(file, read(file) ?? ""))
+  const { removed, targets } = select(head, base, titles, importsOf)
   return { targets, removed, notes, complete: notes.length === 0 }
 }
 
