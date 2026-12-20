@@ -567,12 +567,13 @@ export const endNavigation = <N extends NavigationNode>(
   navigation: N,
   outcome: Adapter.NavigationOutcome,
   evidence: string,
-  remove: (navigation: N) => void
+  remove: (navigation: N) => void,
+  report: (fact: Extract<Adapter.Fact, { _tag: "NavigationEnded" }>) => void = buffer.emit
 ): void => {
   if (navigation.ended) return
   navigation.ended = true
   remove(navigation)
-  buffer.emit({ _tag: "NavigationEnded", navigation: navigation.id, outcome, evidence })
+  report({ _tag: "NavigationEnded", navigation: navigation.id, outcome, evidence })
 }
 
 /**

@@ -58,6 +58,7 @@ import {
   credentialsScope,
   type DispatchContext,
   dispatchContext,
+  type DocumentEntry,
   dropPendingWhere,
   dropUnroutedAuthPauses,
   endObligations,
@@ -140,7 +141,8 @@ const reserveId = (state: State, targetId: string, popup: L1Target.NavigableId):
 }
 
 const attached = (state: State, parent: TargetEntry | undefined, params: Target.AttachedToTargetParams) => {
-  const session = state.control.session(params.sessionId as string as Protocol.SessionKey)
+  const key = params.sessionId as string as Protocol.SessionKey
+  const session = state.control.session(key)
   if (session === undefined) return
   const info = params.targetInfo
   const kind = targetKind(info.type)
@@ -205,7 +207,7 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       const created = newTarget(state, kind, info, session, known?.page ?? parentFrame?.page ?? parentPage, known)
       const frame = known ??
         (parentFrame === undefined ? undefined : addFrame(state, info.targetId, parentFrame, created))
-      const target = frame === known ? created : { ...created, frame }
+      const target = { ...created, frame, attachedBy: parent }
       target.event.target = target
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
@@ -219,6 +221,25 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
     case "worker":
     case "service_worker":
     case "shared_worker": {
+      if (kind === "worker" && parent !== undefined && parentPage !== undefined) {
+        const loaderId = state.navigables.get(parentPage.id)?.document?.loaderId
+        const owner = state.workerOwners.get(info.targetId)
+        // A target may also auto-attach while a restore is recovering it. Keep one session, belonging to the
+        // document that started the worker, even if another traversal superseded the attachment command.
+        if (
+          state.targetsById.has(info.targetId) ||
+          (owner !== undefined && (owner.page !== parentPage.id || owner.loaderId !== loaderId))
+        ) {
+          state.buffer.later(Target.detachFromTarget({ sessionId: params.sessionId }).pipe(Protocol.on(parent.session)))
+          return
+        }
+        if (
+          owner === undefined && loaderId !== undefined && (parent.kind === "page" || parent.kind === "iframe") &&
+          state.control.received(key) === session
+        ) {
+          state.workerOwners.set(info.targetId, { page: parentPage.id, loaderId, parentId: parent.targetId })
+        }
+      }
       const target: TargetEntry = {
         ...newTarget(state, kind, info, session, kind === "worker" ? parentPage : undefined, undefined),
         ownerFrameId: kind === "worker" ? info.parentFrameId : undefined,
@@ -242,7 +263,10 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       state.targetsById.set(info.targetId, target)
       // Connect does not await dedicated-worker gates. A page can start intercepting before an already-running
       // worker enables Network, and enabling it cannot replay request starts that have already happened.
-      if (kind === "worker" && !params.waitingForDebugger) markRequestEventGap(state, target)
+      if (kind === "worker" && !params.waitingForDebugger) {
+        target.workerReady = Deferred.makeUnsafe()
+        markRequestEventGap(state, target)
+      }
       const context = target.page?.context ?? (info.browserContextId === undefined
         ? undefined
         : state.contextsByCdp.get(info.browserContextId))
@@ -265,7 +289,10 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
             Cause.hasInterruptsOnly(cause)
               ? Effect.void
               : Effect.sync(() => state.control.end(session, "modelUnavailable"))
-          )
+          ),
+          Effect.ensuring(Effect.sync(() => {
+            if (target.workerReady !== undefined) Deferred.doneUnsafe(target.workerReady, Effect.void)
+          }))
         )
         state.control.sync(
           session,
@@ -547,6 +574,7 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   const session = target.session
   if (target.ended) return
   target.ended = true
+  if (target.workerReady !== undefined) Deferred.doneUnsafe(target.workerReady, Effect.void)
   Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
   release(target)
   interceptsWritten(target)
@@ -700,6 +728,54 @@ const autoAttach = Target.setAutoAttach({
   flatten: true,
   filter: [{ type: "service_worker", exclude: true }, { type: "shared_worker", exclude: true }, {}]
 })
+
+/** Reattach the restored document's workers without picking up workers of other cached documents in the same tab. */
+export const restoreWorkers = (
+  state: State,
+  target: TargetEntry,
+  document: DocumentEntry
+): Effect.Effect<void> | undefined => {
+  const frame = document.frame
+  if (frame.parent !== undefined) return undefined
+  const byParent = new Map<string, Array<Target.TargetID>>()
+  for (const [id, owner] of state.workerOwners) {
+    if (owner.page !== frame.page.id || owner.loaderId !== document.loaderId) continue
+    const children = byParent.get(owner.parentId)
+    if (children === undefined) byParent.set(owner.parentId, [id])
+    else children.push(id)
+  }
+  if (byParent.size === 0) return undefined
+  const left = () => frame.removed || frame.document !== document
+  const visit = (target: TargetEntry): Effect.Effect<void> =>
+    Effect.gen(function*() {
+      if (left() || target.ended) return
+      if (target.kind === "worker") {
+        if (target.workerReady === undefined) return
+        // Runtime.enable replays the context and the worker's auto-attach reports any nested workers.
+        yield* Deferred.await(target.workerReady)
+      } else {
+        yield* state.control.settled(target.session)
+        if (left() || target.ended) return
+        // Reissuing auto-attach on a page also reattaches workers of other cached documents. Attach the
+        // remembered targets through their original parent instead. A worker can close during the restore.
+        yield* Effect.forEach(byParent.get(target.targetId) ?? [], (targetId) =>
+          Effect.suspend(() =>
+            left() || state.targetsById.has(targetId) || !state.workerOwners.has(targetId)
+              ? Effect.void
+              : Target.attachToTarget({ targetId, flatten: true }).pipe(Protocol.on(target.session), Effect.ignore)
+          ), { concurrency: "unbounded", discard: true })
+      }
+      yield* target.session.drainObserved
+      if (left() || target.ended) {
+        return
+      }
+      const children = Array.from(state.targets.values()).filter((child) =>
+        child.attachedBy === target
+      )
+      yield* Effect.forEach(children, visit, { concurrency: "unbounded", discard: true })
+    })
+  return Effect.raceFirst(visit(target), state.buffer.waitFor(() => left() ? true : undefined)).pipe(Effect.asVoid)
+}
 
 const snapshot = Effect.fnUntraced(function*(
   state: State,
@@ -1234,9 +1310,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     // The session's own end, delivered by `ended`, carries everything
     .on(Target.detachedFromTarget, () => {})
-    // Discovery reports only service workers: one Strider let go of has ended. One destroyed before its detach
-    // reached Strider ends with its session.
+    // Discovery also ends native targets whose sessions ended earlier.
     .on(Target.targetDestroyed, (params, { state }) => {
+      state.workerOwners.delete(params.targetId)
       const released = state.releasedWorkers.get(params.targetId)
       if (released !== undefined) {
         workerDestroyed(state, released, state.browserEnd ?? new L1Target.RealmDestroyed({}))
