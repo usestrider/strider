@@ -1072,6 +1072,8 @@ describe("cooperative runtime", () => {
         const inner = { shown: "visible", changed: innerChanged }
         let mainRealm: Target.RealmId
         let buttonHidden = false
+        let lookups = 0
+        let bindings = 0
         const checks: Array<{ readonly cap: number; readonly shown?: Engine.FrameShown | undefined }> = []
         const watches: Array<{ readonly realm: Target.RealmId; readonly cap: number }> = []
         const stops: Array<Target.RealmId> = []
@@ -1121,7 +1123,11 @@ describe("cooperative runtime", () => {
                 )
               ),
             realm: (document) => Effect.succeed(Target.RealmId.make(document)),
-            contentFrame: (node) => Effect.succeedSome(node.document === outerDoc ? innerFrame : outerFrame),
+            contentFrame: (node) =>
+              Effect.sync(() => {
+                bindings++
+                return Option.some(node.document === outerDoc ? innerFrame : outerFrame)
+              }),
             evaluate: Effect.fnUntraced(function*(realm, call) {
               if (call.functionDeclaration === Engine.install) {
                 if (realm !== Target.RealmId.make(outerDoc) && realm !== Target.RealmId.make(innerDoc)) {
@@ -1133,6 +1139,7 @@ describe("cooperative runtime", () => {
               const arg = call.arguments[0]
               assert(arg?._tag === "Value" && arg.value.type === "string")
               if (call.functionDeclaration === Engine.element) {
+                lookups++
                 if (filteredFrame && realm === Target.RealmId.make(outerDoc)) {
                   const lookup = JSON.parse(arg.value.value) as {
                     steps: ReadonlyArray<Engine.Step>
@@ -1277,144 +1284,182 @@ describe("cooperative runtime", () => {
           }
           assert.sameMembers(stops, expectedStops[scenario])
           assert.strictEqual(active.size, 0)
+          if (plainCount) {
+            assert.strictEqual(lookups, 4)
+            assert.strictEqual(bindings, 4)
+          }
         }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
       }))
   }
 
-  it.effect("keeps toBeVisible waiting when its iframe hides before the element inside it shows", () =>
-    Effect.gen(function*() {
-      const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
-      const waiting = yield* Deferred.make<void>()
-      const iframeHidden = yield* Deferred.make<void>()
-      const iframeVisibleAgain = yield* Deferred.make<void>()
-      const buttonShown = yield* Deferred.make<void>()
-      const frame = Target.NavigableId.make("visible-frame")
-      const frameDoc = Target.DocumentId.make("visible-frame-document")
-      let iframeShown: Engine.FrameShown = "visible"
-      let shownInChild = false
-      const checked: Array<{ cap: number; shown: Engine.FrameShown | undefined }> = []
-      const watched: Array<{ current: Engine.FrameShown; owned: boolean }> = []
-      const stopped: Array<string> = []
-      let childToken: string | undefined
-      const answer = (response: Engine.Response) =>
-        Effect.succeed({ _tag: "Value", value: { type: "string", value: JSON.stringify(response) } } as const)
-      const layer = BrowserImpl.layer((sink) =>
-        Fake.connect([], {
-          info: new Browser.Info(Fake.info),
-          capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
-        })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
-          ...adapter,
-          createPage: (context) =>
-            adapter.createPage(context).pipe(
-              Effect.tap((page) =>
-                Effect.forEach(
-                  [
-                    { _tag: "FrameAdded", frame, parent: page, page },
-                    {
-                      _tag: "DocumentCommitted",
-                      document: frameDoc,
-                      navigable: frame,
-                      url: Urls.reported("https://frame.test/"),
-                      origin: "https://frame.test",
-                      name: Option.none(),
-                      createdBy: { _tag: "InitialBlank" },
-                      replaced: Option.none(),
-                      evidence: "test: frame"
-                    }
-                  ] as const,
-                  sink
-                )
-              )
-            ),
-          realm: (document) => Effect.succeed(Target.RealmId.make(document)),
-          contentFrame: () => Effect.succeedSome(frame),
-          evaluate: Effect.fnUntraced(function*(realm, call) {
-            if (call.functionDeclaration === Engine.install) {
-              return { _tag: "Value", value: { type: "string", value: "installed" } } as const
-            }
-            if (call.functionDeclaration === Engine.element) {
-              return {
-                _tag: "Value",
-                value: {
-                  type: "array",
-                  value: [
-                    { type: "node", node: { document: Target.DocumentId.make(realm), binding: "iframe" } },
-                    { type: "string", value: "the-iframe" },
-                    { type: "string", value: iframeShown }
-                  ]
+  for (const childRepliesFirst of [false, true]) {
+    it.effect(
+      childRepliesFirst
+        ? "rejects a passing visibility-filtered count before the iframe watch replies"
+        : "keeps toBeVisible waiting when its iframe hides before the element inside it shows",
+      () =>
+        Effect.gen(function*() {
+          const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+          const waiting = yield* Deferred.make<void>()
+          const watching = yield* Deferred.make<void>()
+          const iframeHidden = yield* Deferred.make<void>()
+          const iframeVisibleAgain = yield* Deferred.make<void>()
+          const buttonShown = yield* Deferred.make<void>()
+          const frame = Target.NavigableId.make("visible-frame")
+          const frameDoc = Target.DocumentId.make("visible-frame-document")
+          let iframeShown: Engine.FrameShown = "visible"
+          let shownInChild = false
+          const checked: Array<{ cap: number; shown: Engine.FrameShown | undefined }> = []
+          const watched: Array<{ current: Engine.FrameShown; owned: boolean }> = []
+          const stopped: Array<string> = []
+          const active = new Map<Target.RealmId, string>()
+          let lookups = 0
+          let bindings = 0
+          const answer = (response: Engine.Response) =>
+            Effect.succeed({ _tag: "Value", value: { type: "string", value: JSON.stringify(response) } } as const)
+          const layer = BrowserImpl.layer((sink) =>
+            Fake.connect([], {
+              info: new Browser.Info(Fake.info),
+              capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+            })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+              ...adapter,
+              createPage: (context) =>
+                adapter.createPage(context).pipe(
+                  Effect.tap((page) =>
+                    Effect.forEach(
+                      [
+                        { _tag: "FrameAdded", frame, parent: page, page },
+                        {
+                          _tag: "DocumentCommitted",
+                          document: frameDoc,
+                          navigable: frame,
+                          url: Urls.reported("https://frame.test/"),
+                          origin: "https://frame.test",
+                          name: Option.none(),
+                          createdBy: { _tag: "InitialBlank" },
+                          replaced: Option.none(),
+                          evidence: "test: frame"
+                        }
+                      ] as const,
+                      sink
+                    )
+                  )
+                ),
+              realm: (document) => Effect.succeed(Target.RealmId.make(document)),
+              contentFrame: () =>
+                Effect.sync(() => {
+                  bindings++
+                  return Option.some(frame)
+                }),
+              evaluate: Effect.fnUntraced(function*(realm, call) {
+                if (call.functionDeclaration === Engine.install) {
+                  return { _tag: "Value", value: { type: "string", value: "installed" } } as const
                 }
-              } as const
-            }
-            const arg = call.arguments[0]
-            assert(arg?._tag === "Value" && arg.value.type === "string")
-            const request = JSON.parse(arg.value.value) as Engine.Request & { frameShown?: Engine.FrameShown }
-            if (request.op === "expectStop") {
-              assert.strictEqual(realm, Target.RealmId.make(frameDoc))
-              stopped.push(request.token)
-              return yield* answer({ _tag: "Expected", passed: false, observed: null, changed: false })
-            }
-            if (request.op === "frameVisibility") {
-              watched.push({ current: request.current, owned: request.token !== undefined })
-              // The parent document's watch reports the iframe's visibility as the page has it.
-              if (request.current !== iframeShown) return yield* answer({ _tag: "FrameVisibility", changed: true })
-              const changed = yield* BrowserClock.timeoutOption(request.cap)(
-                Deferred.await(request.current === "visible" ? iframeHidden : iframeVisibleAgain)
-              )
-              return yield* answer({ _tag: "FrameVisibility", changed: Option.isSome(changed) })
-            }
-            assert(request.op === "expect" && request.expectation._tag === "Visible")
-            checked.push({ cap: request.cap, shown: request.frameShown })
-            // As the child's engine does, the button is judged with the embedding visibility the request carries.
-            let shown = shownInChild
-            if (!shown && request.frameShown === "visible" && request.cap > 0) {
-              childToken = request.token
-              yield* Deferred.succeed(waiting, undefined)
-              shown = Option.isSome(yield* BrowserClock.timeoutOption(request.cap)(Deferred.await(buttonShown)))
-            }
-            const passed = shown && request.frameShown === "visible"
-            return yield* answer({
-              _tag: "Expected",
-              passed,
-              observed: { matches: 1, visible: passed ? 1 : 0 },
-              changed: request.cap > 0
-            })
-          })
-        })))
-      )
+                if (call.functionDeclaration === Engine.element) {
+                  lookups++
+                  return {
+                    _tag: "Value",
+                    value: {
+                      type: "array",
+                      value: [
+                        { type: "node", node: { document: Target.DocumentId.make(realm), binding: "iframe" } },
+                        { type: "string", value: "the-iframe" },
+                        { type: "string", value: iframeShown }
+                      ]
+                    }
+                  } as const
+                }
+                const arg = call.arguments[0]
+                assert(arg?._tag === "Value" && arg.value.type === "string")
+                const request = JSON.parse(arg.value.value) as Engine.Request & { frameShown?: Engine.FrameShown }
+                if (request.op === "expectStop") {
+                  assert.strictEqual(active.get(realm), request.token)
+                  active.delete(realm)
+                  stopped.push(realm === Target.RealmId.make(frameDoc) ? "child" : "iframe")
+                  return yield* answer({ _tag: "Expected", passed: false, observed: null, changed: false })
+                }
+                if (request.op === "frameVisibility") {
+                  watched.push({ current: request.current, owned: request.token !== undefined })
+                  // The parent document's watch reports the iframe's visibility as the page has it.
+                  if (request.current !== iframeShown) return yield* answer({ _tag: "FrameVisibility", changed: true })
+                  if (request.token !== undefined) {
+                    active.set(realm, request.token)
+                    yield* Deferred.succeed(watching, undefined)
+                  }
+                  const changed = yield* BrowserClock.timeoutOption(request.cap)(
+                    Deferred.await(request.current === "visible" ? iframeHidden : iframeVisibleAgain)
+                  )
+                  active.delete(realm)
+                  return yield* answer({ _tag: "FrameVisibility", changed: Option.isSome(changed) })
+                }
+                assert(
+                  request.op === "expect" && request.expectation._tag === (childRepliesFirst ? "Count" : "Visible")
+                )
+                if (request.expectation._tag === "Count") {
+                  assert.strictEqual(request.expectation.count, 1)
+                  assert.isTrue(request.steps.some((step) => step._tag === "Filter" && step.visible === true))
+                }
+                checked.push({ cap: request.cap, shown: request.frameShown })
+                // As the child's engine does, the button is judged with the embedding visibility the request carries.
+                let shown = shownInChild
+                if (!shown && request.frameShown === "visible" && request.cap > 0) {
+                  active.set(realm, request.token!)
+                  yield* Deferred.succeed(waiting, undefined)
+                  shown = Option.isSome(yield* BrowserClock.timeoutOption(request.cap)(Deferred.await(buttonShown)))
+                  active.delete(realm)
+                }
+                const passed = shown && request.frameShown === "visible"
+                return yield* answer({
+                  _tag: "Expected",
+                  passed,
+                  observed: { matches: 1, visible: passed ? 1 : 0 },
+                  changed: request.cap > 0
+                })
+              })
+            })))
+          )
 
-      yield* Effect.gen(function*() {
-        const page = yield* Browser.newPage()
-        const started = clock.now()
-        const expectation = yield* page.frame(page.locator("iframe")).locator("button").pipe(
-          Expect.toBeVisible,
-          Deadline.within("3 seconds"),
-          Effect.map(() => (clock.now() - started) / 1e6),
-          Effect.forkChild
-        )
-        yield* Deferred.await(waiting)
-        yield* TestClock.adjust("20 millis")
-        iframeShown = "hidden"
-        yield* Deferred.succeed(iframeHidden, undefined)
-        yield* TestClock.adjust("20 millis")
-        shownInChild = true
-        yield* Deferred.succeed(buttonShown, undefined)
-        yield* TestClock.adjust("20 millis")
-        assert.isUndefined(expectation.pollUnsafe(), "toBeVisible passed while its iframe was hidden")
-        assert.deepStrictEqual(checked, [
-          { cap: 0, shown: "visible" },
-          { cap: 1000, shown: "visible" },
-          { cap: 0, shown: "hidden" }
-        ])
-        assert.deepStrictEqual(watched, [{ current: "visible", owned: true }, { current: "hidden", owned: false }])
-        assert.isString(childToken)
-        assert.deepStrictEqual(stopped, [childToken])
-        iframeShown = "visible"
-        yield* Deferred.succeed(iframeVisibleAgain, undefined)
-        yield* TestClock.adjust("3 seconds")
-        assert.strictEqual(yield* Fiber.join(expectation), 60)
-        assert.deepStrictEqual(checked.at(-1), { cap: 1000, shown: "visible" })
-      }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
-    }))
+          yield* Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const started = clock.now()
+            const button = page.frame(page.locator("iframe")).locator("button")
+            const check = childRepliesFirst
+              ? button.filter({ visible: true }).pipe(Expect.toHaveCount(1))
+              : button.pipe(Expect.toBeVisible)
+            const expectation = yield* check.pipe(
+              Deadline.within("3 seconds"),
+              Effect.map(() => (clock.now() - started) / 1e6),
+              Effect.forkChild
+            )
+            yield* Deferred.await(waiting)
+            yield* Deferred.await(watching)
+            yield* TestClock.adjust("20 millis")
+            iframeShown = "hidden"
+            if (!childRepliesFirst) yield* Deferred.succeed(iframeHidden, undefined)
+            yield* TestClock.adjust("20 millis")
+            shownInChild = true
+            yield* Deferred.succeed(buttonShown, undefined)
+            yield* TestClock.adjust("20 millis")
+            assert.isUndefined(expectation.pollUnsafe(), "the assertion passed while its iframe was hidden")
+            assert.deepStrictEqual(checked, [
+              { cap: 0, shown: "visible" },
+              { cap: 1000, shown: "visible" },
+              { cap: 0, shown: "hidden" }
+            ])
+            assert.deepStrictEqual(watched, [{ current: "visible", owned: true }, { current: "hidden", owned: false }])
+            assert.deepStrictEqual(stopped, [childRepliesFirst ? "iframe" : "child"])
+            iframeShown = "visible"
+            yield* Deferred.succeed(iframeVisibleAgain, undefined)
+            yield* TestClock.adjust("3 seconds")
+            assert.strictEqual(yield* Fiber.join(expectation), 60)
+            assert.deepStrictEqual(checked.at(-1), { cap: 1000, shown: "visible" })
+            assert.strictEqual(active.size, 0)
+            assert.strictEqual(lookups, childRepliesFirst ? 6 : 5)
+            assert.strictEqual(bindings, lookups)
+          }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+        })
+    )
+  }
 
   it.effect("watches the outermost blocking ancestor hop via frameVisibility instead of waiting inside a hidden iframe", () =>
     Effect.gen(function*() {
