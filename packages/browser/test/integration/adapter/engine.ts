@@ -3738,13 +3738,21 @@ export const engine = (backend: Backend) =>
           Effect.gen(function*() {
             // A button is an atomic inline box even when its computed display stays inline, so its contents are
             // skipped; an inline list item is a non-atomic inline box, so its contents render.
-            const { send } = yield* open(
+            const { adapter, send } = yield* open(
               backend,
               `<style>.skip { content-visibility: hidden }</style>
-<button data-t class="skip" style="display:inline">Inline <b>button</b></button>
-<button data-t><span class="skip" style="display:inline list-item">List <b>item</b></span></button>`
+<button data-t class="skip" style="display:inline">Inline button</button>
+<button data-t><span class="skip" style="display:inline list-item">List item</span></button>
+<button data-t class="skip" style="display:inline; appearance:none">Styled button</button>
+<select class="skip" style="display:inline"><option>Inline select option</option></select>`
             )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", "List item"])
+            assert.deepStrictEqual(
+              [
+                namesOf(yield* send(marked)),
+                count(yield* send({ op: "count", steps: [role("option", text("Inline select option"))] }))
+              ],
+              [["", "List item", adapter.info.protocol === "webkit" ? "Styled button" : ""], 0]
+            )
           }), timeout)
 
         it.effect("keeps a hidden select's explicitly visible option out of snapshots", () =>
