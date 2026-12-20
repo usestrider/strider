@@ -8601,7 +8601,8 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
 })
 
 describe("CDP readiness with a child frame's stylesheet awaiting received headers", () => {
-  it.effect("includes a child frame's revalidated stylesheet in response history when goto(load) returns", () =>
+  const scenarios = ["child", "nested", "detach", "replace", "reopen child", "domContentLoaded"] as const
+  const checkReadiness = (scenario: typeof scenarios[number]) =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
         const browser = yield* makeBrowser
@@ -8611,6 +8612,7 @@ describe("CDP readiness with a child frame's stylesheet awaiting received header
         const url = origin + "/cached-page"
         const child = origin + "/child-frame"
         const stylesheet = origin + "/cached.css"
+        const loaded: Array<string> = []
         const frame = (loaderId: string, url: string) => ({
           id: "T1",
           loaderId,
@@ -8650,6 +8652,7 @@ describe("CDP readiness with a child frame's stylesheet awaiting received header
             sink: Effect.fnUntraced(function*(fact) {
               yield* sink(fact)
               if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
+              if (fact._tag === "DocumentReadiness" && fact.readiness === "complete") loaded.push(fact.document)
             })
           })
         ))
@@ -8665,7 +8668,8 @@ describe("CDP readiness with a child frame's stylesheet awaiting received header
         const service = Context.get(services, Browser.Browser)
         const observed = (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!
         const page = yield* observed.control
-        const atLoad = yield* page.goto(url, { waitUntil: "load" }).pipe(
+        const interactive = scenario === "domContentLoaded"
+        const atReadiness = yield* page.goto(url, { waitUntil: interactive ? "domContentLoaded" : "load" }).pipe(
           Effect.andThen(NetworkResponse.history(page, { url: stylesheet })),
           Effect.forkScoped
         )
@@ -8684,13 +8688,24 @@ describe("CDP readiness with a child frame's stylesheet awaiting received header
           frame: { ...frame("CL1", child), id: "C1", parentId: "T1" },
           type: "Navigation"
         })
+        const nested = scenario === "nested" || scenario === "detach" || scenario === "replace"
+        const requestFrame = nested ? "C2" : "C1"
+        const requestLoader = nested ? "CL2" : "CL1"
+        const requestPage = nested ? origin + "/nested-frame" : child
+        if (nested) {
+          yield* send("Page.frameAttached", { frameId: requestFrame, parentFrameId: "C1" })
+          yield* send("Page.frameNavigated", {
+            frame: { ...frame(requestLoader, requestPage), id: requestFrame, parentId: "C1" },
+            type: "Navigation"
+          })
+        }
 
         // Chromium 155 can report the stylesheet's response and finish before load, followed by its ExtraInfo.
         const requestId = "1.10"
         yield* send("Network.requestWillBeSent", {
           requestId,
-          loaderId: "CL1",
-          documentURL: child,
+          loaderId: requestLoader,
+          documentURL: requestPage,
           request: {
             url: stylesheet,
             method: "GET",
@@ -8700,15 +8715,15 @@ describe("CDP readiness with a child frame's stylesheet awaiting received header
           },
           timestamp: 1,
           wallTime: 1797774230,
-          initiator: { type: "parser", url: child },
+          initiator: { type: "parser", url: requestPage },
           type: "Stylesheet",
-          frameId: "C1",
+          frameId: requestFrame,
           redirectHasExtraInfo: false,
           renderBlockingBehavior: "Blocking"
         })
         yield* send("Network.responseReceived", {
           requestId,
-          loaderId: "CL1",
+          loaderId: requestLoader,
           timestamp: 1.02,
           type: "Stylesheet",
           response: {
@@ -8727,18 +8742,60 @@ describe("CDP readiness with a child frame's stylesheet awaiting received header
             securityState: "secure"
           },
           hasExtraInfo: true,
-          frameId: "C1"
+          frameId: requestFrame
         })
         yield* send("Network.loadingFinished", { requestId, timestamp: 1.01, encodedDataLength: 251 })
+        if (nested) {
+          yield* send("Page.lifecycleEvent", {
+            frameId: requestFrame,
+            loaderId: requestLoader,
+            name: "load",
+            timestamp: 1.024
+          })
+        }
         yield* send("Page.lifecycleEvent", { frameId: "C1", loaderId: "CL1", name: "load", timestamp: 1.025 })
         yield* send("Page.frameStoppedLoading", { frameId: "C1" })
-        yield* send("Page.loadEventFired", { timestamp: 1.03 })
-        yield* send("Page.lifecycleEvent", { frameId: "T1", loaderId: "L1", name: "load", timestamp: 1.03 })
-        yield* send("Page.frameStoppedLoading", { frameId: "T1" })
+        if (scenario === "reopen child") {
+          yield* send("Page.documentOpened", { frame: { ...frame("CL1", child), id: "C1", parentId: "T1" } })
+        }
+        if (!interactive) yield* send("Page.loadEventFired", { timestamp: 1.03 })
+        yield* send("Page.lifecycleEvent", {
+          frameId: "T1",
+          loaderId: "L1",
+          name: interactive ? "DOMContentLoaded" : "load",
+          timestamp: 1.03
+        })
+        if (!interactive) yield* send("Page.frameStoppedLoading", { frameId: "T1" })
         // Let goto and its immediate history read run as far as they can before delivering the received headers.
         yield* drain
         const requests = (yield* NetworkRequest.history(page, { url: stylesheet })).entries
         assert.lengthOf(requests, 1)
+
+        if (interactive || scenario === "reopen child") {
+          assert.isDefined(atReadiness.pollUnsafe(), "readiness has no dependency on the held response")
+          assert.isEmpty((yield* Fiber.join(atReadiness)).entries)
+          assert.lengthOf(loaded, interactive ? 0 : 1)
+          return
+        }
+        assert.isUndefined(atReadiness.pollUnsafe(), "parent load waits for headers")
+        if (scenario === "detach" || scenario === "replace") {
+          if (scenario === "detach") {
+            yield* send("Page.frameDetached", { frameId: "C1", reason: "remove" })
+          } else {
+            yield* send("Page.frameNavigated", { frame: frame("L2", origin + "/replacement"), type: "Navigation" })
+          }
+          yield* browser.delivered
+          yield* drain
+          if (scenario === "replace") {
+            assert.isEmpty(loaded, "releasing the child response cannot publish the old parent's load")
+          } else {
+            assert.isDefined(atReadiness.pollUnsafe(), "removing the frame must release the parent's load")
+            assert.lengthOf(loaded, 1, "only the surviving parent can publish load")
+          }
+          const responses = (yield* NetworkResponse.history(page, { url: stylesheet })).entries
+          assert.deepStrictEqual(responses.map(({ hop, status }) => [hop, status]), [[requests[0]!.hop, 304]])
+          return
+        }
 
         yield* send("Network.requestWillBeSentExtraInfo", {
           requestId,
@@ -8753,7 +8810,7 @@ describe("CDP readiness with a child frame's stylesheet awaiting received header
           resourceIPAddressSpace: "Loopback",
           statusCode: 304
         })
-        const responses = (yield* Fiber.join(atLoad)).entries
+        const responses = (yield* Fiber.join(atReadiness)).entries
         assert.deepStrictEqual(
           responses.map((response) => ({
             hop: response.hop,
@@ -8772,8 +8829,12 @@ describe("CDP readiness with a child frame's stylesheet awaiting received header
         yield* drain
         const later = (yield* NetworkResponse.history(page, { url: stylesheet })).entries
         assert.deepStrictEqual(later, responses, "the late headers must not publish a duplicate response")
+        assert.lengthOf(loaded, nested ? 3 : 2)
       })
-    ))
+    )
+  it.effect("includes a child frame's revalidated stylesheet in response history when goto(load) returns", () =>
+    checkReadiness("child"))
+  it.effect.each(scenarios.slice(1))("handles a held descendant stylesheet with %s", checkReadiness)
 })
 
 describe("CDP evaluation returning while a document response waits for ExtraInfo", () => {
