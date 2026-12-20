@@ -179,7 +179,10 @@ describe("Page.emulate", () => {
       ] as const
     ),
     ["NaN as network download throughput", { ...validNetwork, download: Number.NaN }],
-    ["NaN as network upload throughput", { ...validNetwork, upload: Number.NaN }]
+    ["NaN as network upload throughput", { ...validNetwork, upload: Number.NaN }],
+    // JSON has no infinite number: CDP's encoder would send the rate as null
+    ["Infinity as network download throughput", { ...validNetwork, download: Number.POSITIVE_INFINITY }],
+    ["Infinity as network upload throughput", { ...validNetwork, upload: Number.POSITIVE_INFINITY }]
   ] as const
 
   for (const [label, network] of invalidNetwork) {
