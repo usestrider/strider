@@ -1042,7 +1042,8 @@ describe("cooperative runtime", () => {
       "child alone hides",
       "interrupted",
       "already hidden",
-      "top-level child alone hides"
+      "top-level child alone hides",
+      "outer iframe hides under a visible filter's toHaveCount(0)"
     ] as const
   ) {
     it.effect(`scopes toBeHidden watches when ${scenario}`, () =>
@@ -1060,6 +1061,7 @@ describe("cooperative runtime", () => {
         const outer = { shown: scenario === "already hidden" ? "hidden" : "visible", hidden: outerHidden }
         const inner = { shown: "visible", hidden: innerHidden }
         const topLevel = scenario === "top-level child alone hides"
+        const filtered = scenario === "outer iframe hides under a visible filter's toHaveCount(0)"
         let mainRealm: Target.RealmId
         let buttonHidden = false
         const checks: Array<{ readonly cap: number; readonly shown?: Engine.FrameShown | undefined }> = []
@@ -1154,7 +1156,7 @@ describe("cooperative runtime", () => {
                 active.delete(realm)
                 return yield* answer({ _tag: "FrameVisibility", changed: Option.isSome(changed) })
               }
-              assert(request.op === "expect" && request.expectation._tag === "Hidden")
+              assert(request.op === "expect" && request.expectation._tag === (filtered ? "Count" : "Hidden"))
               assert.strictEqual(realm, topLevel ? mainRealm : Target.RealmId.make(innerDoc))
               checks.push({ cap: request.cap, shown: request.frameShown })
               let passed = buttonHidden || request.frameShown === "hidden"
@@ -1179,12 +1181,13 @@ describe("cooperative runtime", () => {
           const page = yield* Browser.newPage()
           const framed = page.frame(page.locator("iframe"))
           const button = topLevel ? page.locator("button") : page.frame(framed.locator("iframe")).locator("button")
-          const expectation = yield* button.pipe(
-            Expect.toBeHidden,
-            Deadline.within("3 seconds"),
-            Effect.map(elapsed),
-            Effect.forkChild
-          )
+          const expectation = yield* (filtered
+            ? button.filter({ visible: true }).pipe(Expect.toHaveCount(0))
+            : button.pipe(Expect.toBeHidden)).pipe(
+              Deadline.within("3 seconds"),
+              Effect.map(elapsed),
+              Effect.forkChild
+            )
           if (scenario === "already hidden") {
             assert.strictEqual(yield* Fiber.join(expectation), 0)
             assert.deepStrictEqual(checks, [{ cap: 0, shown: "hidden" }])
@@ -1201,8 +1204,8 @@ describe("cooperative runtime", () => {
             assert.isTrue(yield* Deferred.isDone(watchesReady))
             yield* Fiber.interrupt(expectation)
           } else {
-            if (scenario === "outer iframe hides" || scenario === "inner iframe hides") {
-              const iframe = scenario === "outer iframe hides" ? outer : inner
+            if (filtered || scenario === "outer iframe hides" || scenario === "inner iframe hides") {
+              const iframe = scenario === "inner iframe hides" ? inner : outer
               iframe.shown = "hidden"
               yield* Deferred.succeed(iframe.hidden, undefined)
             } else {
@@ -1217,7 +1220,7 @@ describe("cooperative runtime", () => {
           const childRealm = Target.RealmId.make(innerDoc)
           const shown = topLevel ? undefined : "visible"
           const expectedChecks: typeof checks = [{ cap: 0, shown }, { cap: 1000, shown }]
-          if (scenario === "outer iframe hides" || scenario === "inner iframe hides") {
+          if (filtered || scenario === "outer iframe hides" || scenario === "inner iframe hides") {
             expectedChecks.push({ cap: 1000, shown: "hidden" })
           }
           assert.deepStrictEqual(checks, expectedChecks)
@@ -1233,7 +1236,8 @@ describe("cooperative runtime", () => {
             "inner iframe hides": [mainRealm, childRealm],
             "child alone hides": [mainRealm, parentRealm],
             "interrupted": [mainRealm, parentRealm, childRealm],
-            "top-level child alone hides": []
+            "top-level child alone hides": [],
+            "outer iframe hides under a visible filter's toHaveCount(0)": [parentRealm, childRealm]
           }
           assert.sameMembers(stops, expectedStops[scenario])
           assert.strictEqual(active.size, 0)
