@@ -32,6 +32,7 @@ import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
 import * as Responses from "./responses.ts"
 import {
+  canRestore,
   closingOf,
   contextKey,
   documentOf,
@@ -253,11 +254,20 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, { 
     frame,
     world: name === undefined ? { _tag: "Main" } : { _tag: "Isolated", name }
   })
-  // During a traversal, Chromium creates a restored document's realm before its commit
-  if (realm.world._tag === "Main" && [...frame.navigations.values()].some((pending) => pending.traversal)) {
-    realm.pending = true
-    frame.pendingRealms.push(realm)
-    return
+  if (realm.world._tag === "Main") {
+    const pending = Array.from(frame.navigations.values())
+    // Chromium reannounces the restored main context before its pageshow can start another traversal.
+    // The later frameNavigated confirms the context belongs to the cached document under its old loader.
+    const latest = pending.findLast((navigation) => !navigation.sameDocument)
+    if (latest !== undefined && canRestore(latest) && context.uniqueId !== undefined) {
+      latest.incomingMainContext = context.uniqueId
+    }
+    if (pending.some((navigation) => navigation.traversal)) {
+      realm.pending = true
+      frame.pendingRealms.push(realm)
+      return
+    }
+    document.mainContextUniqueId = context.uniqueId
   }
   document.realms.add(realm)
   state.buffer.emit({

@@ -19,11 +19,31 @@ import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import { frameUrl, initiatedAs, isSameDocument } from "./mapping.ts"
 import { emptyErrorStatus, endLeftDocument } from "./network.ts"
-import { type Event, frameById, frameOf, pageOf, placement, type State } from "./state.ts"
+import { canRestore, type Event, frameById, type FrameEntry, frameOf, pageOf, placement, type State } from "./state.ts"
 import { restoreWorkers } from "./targets.ts"
 import { addFrame, commit, endNavigation, removeFrame, startNavigation } from "./tree.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
+
+const restoredTraversal = (frame: FrameEntry, url: string, mainContextUniqueId: string | undefined) => {
+  const traversals = Array.from(frame.navigations.values()).filter(canRestore)
+  const normalized = Kit.normalize(url)
+  // A context can be reported after a competing start, so it can only distinguish traversals to the restored URL.
+  // A sole traversal that never had a competitor may have started at a different URL.
+  const candidates = traversals.length === 1 && traversals[0]?.replacement === undefined
+    ? traversals
+    : traversals.filter((pending) => Kit.normalize(pending.url) === normalized)
+  const observed = mainContextUniqueId === undefined
+    ? []
+    : candidates.filter((pending) => pending.incomingMainContext === mainContextUniqueId)
+  if (observed.length > 0) return observed.length === 1 ? observed[0] : undefined
+
+  // A session can lack the old document or the context announcement. A URL can then identify only a unique match.
+  const [fallback] = candidates
+  return candidates.length === 1 && (mainContextUniqueId === undefined || fallback?.incomingMainContext === undefined)
+    ? fallback
+    : undefined
+}
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
@@ -106,13 +126,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         return
       }
       const restored = params.type === "BackForwardCacheRestore"
+      const previous = state.documentsByLoader.get(f.loaderId)
+      const mainContextUniqueId = previous?.frame === frame ? previous.mainContextUniqueId : undefined
       // A restore commits under the restored document's loader id, not the traversal's. A commit with no start
       // seen, such as a tab's startup navigation that started before the frame tree was read, is no evidence that it
       // replaced the navigations in flight, nor that it is a command's
       const navigation = state.navigations.get(f.loaderId) ??
-        (restored ? [...frame.navigations.values()].find((pending) => pending.traversal) : undefined) ??
+        (restored ? restoredTraversal(frame, url, mainContextUniqueId) : undefined) ??
         startNavigation(state, frame, f.loaderId, url, "crossDocument", false, false)
-      const previous = state.documentsByLoader.get(f.loaderId)
       // Chromium shows an error status with no body as an error page, where Firefox and WebKit commit the empty
       // body: it is the response's document. It keeps the error page's URL, whose opaque origin is the one the
       // document has, so nothing reads the response's origin's storage in it

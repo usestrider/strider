@@ -1579,6 +1579,74 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         timeout
       )
 
+      if (name === "Chromium") {
+        it.effect(
+          "reports back as restored when persisted pageshow starts another navigation",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { origin, url } = yield* fixture(() =>
+                `<script>addEventListener("pageshow", (event) => {
+                if (event.persisted) location.href = "/empty.html?after";
+              })</script>`
+              )
+              const after = `${origin}/empty.html?after`
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.goto(`${origin}/empty.html?away`)
+              const next = yield* PageNavigation.next(page, { url: after })
+              const back = yield* Effect.exit(page.back())
+              yield* next
+
+              const { entries } = yield* PageNavigation.history(page)
+              assert.deepStrictEqual(entries.slice(-2).map(({ _tag, url }) => [_tag, url]), [
+                ["Restored", url],
+                ["Committed", after]
+              ])
+              const restored = Option.getOrThrow(yield* back)
+              assert.strictEqual(restored._tag, "Restored")
+              assert.strictEqual(restored.id, entries.at(-2)?.id)
+            })),
+          timeout
+        )
+
+        it.effect(
+          "reports both restores when persisted pageshow traverses to an entry with the same URL",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { origin } = yield* site
+              const url = `${origin}/empty.html?same`
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.evaluateInMainWorld(() => {
+                addEventListener("pageshow", (event) => {
+                  if (event.persisted) history.go(2)
+                })
+              })
+              yield* page.goto(`${origin}/empty.html?middle`, { waitUntil: "load" })
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.evaluateInMainWorld(() => {
+                document.title = "second entry"
+              })
+              yield* page.back()
+
+              let restores = 0
+              const second = yield* PageNavigation.next(page, { url }, (navigation) =>
+                Effect.sync(() =>
+                  navigation._tag === "Restored" && ++restores === 2
+                ))
+              const first = Option.getOrThrow(yield* page.back())
+              const next = yield* second
+              const { entries } = yield* PageNavigation.history(page)
+              assert.strictEqual(first._tag, "Restored")
+              assert.strictEqual(next._tag, "Restored")
+              assert.notStrictEqual(first.id, next.id)
+              assert.deepStrictEqual(entries.slice(-2).map(({ id }) => id), [first.id, next.id])
+              assert.strictEqual(yield* page.title, "second entry")
+            })),
+          timeout
+        )
+      }
+
       for (const direction of ["back", "forward"] as const) {
         it.effect(`traverses ${direction} through a pushState entry`, () =>
           Effect.gen(function*() {

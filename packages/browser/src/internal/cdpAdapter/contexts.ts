@@ -78,7 +78,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       })
       // A navigation in flight on that frame, to that URL, became this download
       for (const navigation of frame.navigations.values()) {
-        if (!navigation.sameDocument && Kit.normalize(navigation.url) === Kit.normalize(params.url)) {
+        if (
+          !navigation.sameDocument && navigation.replacement === undefined &&
+          Kit.normalize(navigation.url) === Kit.normalize(params.url)
+        ) {
           endNavigation(
             state,
             navigation,

@@ -345,6 +345,8 @@ export interface DocumentEntry {
   /** The frame's initial `about:blank`, which a page opened to load a URL shows until that URL commits. */
   readonly initialBlank: boolean
   readonly realms: Set<RealmEntry>
+  /** The main-world context Chromium reannounces if it restores this document. */
+  mainContextUniqueId: string | undefined
 }
 
 export interface RealmEntry extends Kit.RealmNode {
@@ -416,6 +418,10 @@ export interface NavigationEntry extends Kit.NavigationNode {
   readonly sameDocument: boolean
   /** A move through history, which may restore a document from the back/forward cache. */
   readonly traversal: boolean
+  /** Competing starts observed while a cache restore can still commit. */
+  replacement: { readonly first: NavigationEntry["id"]; readonly latest: NavigationEntry["id"] } | undefined
+  /** A default context announced after this start, before the browser reports the commit. */
+  incomingMainContext: string | undefined
   documentHop: NetworkRequest.HopId | undefined
   status: number | undefined
   /** Whether the document request's latest hop has had its response; a redirect starts a hop with none. */
@@ -424,6 +430,9 @@ export interface NavigationEntry extends Kit.NavigationNode {
   announced: boolean
   failed: string | undefined
 }
+
+export const canRestore = (navigation: NavigationEntry): boolean =>
+  navigation.traversal && !navigation.sameDocument && !navigation.announced && navigation.failed === undefined
 
 /** A hop's headers as the network sent or received them, from an `ExtraInfo` event. */
 export interface ExtraInfo {
