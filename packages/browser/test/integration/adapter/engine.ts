@@ -3737,6 +3737,60 @@ export const engine = (backend: Backend) =>
             )
           }), timeout)
 
+        it.effect("reads the table cell and caption contents that the browser renders", () =>
+          Effect.gen(function*() {
+            const { adapter, send } = yield* open(
+              backend,
+              `<style>
+caption, td { content-visibility: hidden }
+.generated caption::before { content: "Generated caption" }
+.generated td::after { content: "Generated cell" }
+</style>
+<table data-t>
+  <caption>Direct caption</caption>
+  <tr><td data-t>Direct cell</td><td aria-label="Labelled cell">Direct snapshot text</td></tr>
+</table>
+<table data-t class="generated">
+  <caption></caption>
+  <tr><td data-t></td><td aria-label="Labelled cell"></td></tr>
+</table>`
+            )
+            const chromium = adapter.info.protocol === "cdp"
+            const caption = (value: string) =>
+              chromium ? value : ""
+            const cell = (value: string) =>
+              chromium ? "" : value
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const entries = (node: typeof snapshot.root): Array<readonly [string, string]> => {
+              const children = node.children.flatMap(entries)
+              if (node.role._tag !== "Aria" || !["table", "caption", "cell", "text"].includes(node.role.role)) {
+                return children
+              }
+              return [[node.role.role, node.name._tag === "None" ? "" : node.name.value], ...children]
+            }
+            assert.deepStrictEqual(
+              [namesOf(yield* send(marked)), entries(snapshot.root)],
+              [
+                [caption("Direct caption"), cell("Direct cell"), caption("Generated caption"), cell("Generated cell")],
+                [
+                  ["table", caption("Direct caption")],
+                  ["caption", ""],
+                  ...(chromium ? [["text", "Direct caption"]] : []),
+                  ["cell", cell("Direct cell")],
+                  ["cell", "Labelled cell"],
+                  ...(chromium ? [] : [["text", "Direct snapshot text"]]),
+                  ["table", caption("Generated caption")],
+                  ["caption", ""],
+                  ...(chromium ? [["text", "Generated caption"]] : []),
+                  ["cell", cell("Generated cell")],
+                  ["cell", "Labelled cell"],
+                  ...(chromium ? [] : [["text", "Generated cell"]])
+                ]
+              ]
+            )
+          }), timeout)
+
         it.effect("reads skipped content by whether the box is atomic, not by its computed display alone", () =>
           Effect.gen(function*() {
             // A button is an atomic inline box even when its computed display stays inline, so its contents are
