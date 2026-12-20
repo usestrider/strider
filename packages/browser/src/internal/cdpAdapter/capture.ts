@@ -33,6 +33,7 @@ import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Video from "../video.ts"
 import * as VideoOptions from "../videoOptions.ts"
+import * as Evaluation from "./evaluation.ts"
 import { type CaptureGuard, downloadDirectory, pageOf, type State, type TargetEntry } from "./state.ts"
 
 interface Guard {
@@ -172,22 +173,37 @@ export const screenshot = Effect.fnUntraced(
               clip = { x: 0, y: 0, width: metrics.cssContentSize.width, height: metrics.cssContentSize.height }
             }
             if (options.scale === "css") {
-              const { result } = yield* Kit.protocol(
-                Runtime.evaluate({
-                  expression: cssViewport
-                    ? "[window.devicePixelRatio, window.innerWidth, window.innerHeight]"
-                    : "window.devicePixelRatio",
-                  returnByValue: true
-                }).pipe(on)
-              )
-              const [ratio, innerWidth, innerHeight] = Array.isArray(result.value) ? result.value : [result.value]
-              scale *= 1 / (typeof ratio === "number" && ratio > 0 ? ratio : 1)
+              const document = state.navigables.get(id)?.document
+              if (document === undefined) return yield* Effect.fail(Kit.ended({ _tag: "Page", id }))
+              const realm = yield* Evaluation.ensureRealm(state, document.id, {
+                _tag: "Isolated",
+                name: "__strider_utility__"
+              })
+              const result = yield* Evaluation.evaluateNow(state, realm, {
+                functionDeclaration: "function(){return [devicePixelRatio, innerWidth, innerHeight]}",
+                arguments: [],
+                awaitPromise: false,
+                result: "value",
+                userActivation: false
+              })
+              const [ratio, innerWidth, innerHeight] = result._tag === "Value" && result.value.type === "array"
+                ? (result.value.value ?? []).map((entry) => entry.type === "number" ? entry.value : undefined)
+                : []
+              if (
+                typeof ratio !== "number" || !Number.isFinite(ratio) || ratio <= 0 ||
+                typeof innerWidth !== "number" || !Number.isFinite(innerWidth) ||
+                typeof innerHeight !== "number" || !Number.isFinite(innerHeight)
+              ) {
+                return yield* Effect.fail(
+                  Kit.undecodable("Runtime.callFunctionOn", "the viewport size and pixel ratio")
+                )
+              }
+              scale /= ratio
               if (cssViewport) {
                 // CDP's visual viewport excludes classic scrollbars. Add their layout-space gutters in visual
                 // viewport coordinates, keeping the visual viewport's origin and bounds under page scaling.
                 const layout = metrics.cssLayoutViewport
-                const gutter = (inner: unknown, client: number) =>
-                  typeof inner === "number" && Number.isFinite(inner) ? Math.max(0, inner - client) / viewport.scale : 0
+                const gutter = (inner: number, client: number) => Math.max(0, inner - client) / viewport.scale
                 clip = {
                   x: viewport.pageX,
                   y: viewport.pageY,

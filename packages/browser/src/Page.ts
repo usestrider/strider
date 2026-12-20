@@ -367,8 +367,8 @@ export type ScreenshotOptions = ScreenshotFormat & {
     | undefined
   /**
    * One image pixel per CSS pixel, or per device pixel.
-   * On Chromium, either scale captures the same visible viewport at its current scroll position,
-   * including its visible scrollbars.
+   * The scale changes the image resolution. A viewport capture covers the same area at either scale,
+   * including any visible scrollbars.
    *
    * @default "device"
    */
