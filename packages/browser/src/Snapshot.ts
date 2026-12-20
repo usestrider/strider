@@ -20,8 +20,9 @@
  * gives its text to its parent, it is separated from its neighbours' as in an accessible name: an element with a box
  * of its own that isn't `display: inline`, and `<br>`, adds a space on each side, and a `display: contents` element
  * adds none of its own. Only rendered text is read: hidden elements add none, a closed `details` gives only its
- * summary, and a textarea's text is its value, so its textbox has no children. A name a snapshot infers from an
- * element's text, or from the element just before it, reads text the same way.
+ * summary, and a textarea's text is its value, so its textbox has no children. Where `content-visibility: hidden`
+ * applies, the element can still have a node and its skipped text and pseudo-elements are omitted. A name a
+ * snapshot infers from an element's text, or from the element just before it, reads text the same way.
  *
  * An element another names in `aria-owns` appears under its owner, after the owner's own children, and not where
  * it is in the document. When several elements name it, the first in the document owns it. An id names an element

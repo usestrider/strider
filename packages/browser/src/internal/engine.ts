@@ -2305,6 +2305,31 @@ export function engine(render: (root: SnapNode) => string) {
 
   // Hidden, visible
   /**
+   * Whether accessibility skips an element's contents. CSS Containment Level 2 limits content-visibility to boxes
+   * that support layout containment, including inline-block boxes and table cells.
+   */
+  const skipsContent = (style: CSSStyleDeclaration): boolean =>
+    style.contentVisibility === "hidden" && !NO_LAYOUT_CONTAINMENT.has(style.display)
+
+  const NO_LAYOUT_CONTAINMENT = new Set([
+    "none",
+    "contents",
+    "inline",
+    "ruby",
+    "inline ruby",
+    "ruby-base",
+    "ruby-text",
+    "ruby-base-container",
+    "ruby-text-container",
+    "table-row",
+    "table-row-group",
+    "table-header-group",
+    "table-footer-group",
+    "table-column",
+    "table-column-group"
+  ])
+
+  /**
    * Whether a `display: contents` element shows what it holds. It has no box of its own, so it's judged by its
    * computed `visibility` and by its nearest flat-tree ancestor with a box: that one must not be `display: none`,
    * inside one, or skipping its content (`content-visibility: hidden`, or `auto` off screen with
@@ -2327,7 +2352,9 @@ export function engine(render: (root: SnapNode) => string) {
         if (opacityProperty && style.opacity === "0") return false
         continue
       }
-      return style.contentVisibility !== "hidden" && dom.checkVisibility(current, {
+      // Actionability checks the boxed ancestor's content-visibility alongside its native visibility.
+      const skips = options === undefined ? skipsContent(style) : style.contentVisibility === "hidden"
+      return !skips && dom.checkVisibility(current, {
         contentVisibilityAuto: options?.contentVisibilityAuto ?? false,
         opacityProperty
       })
@@ -2366,8 +2393,7 @@ export function engine(render: (root: SnapNode) => string) {
   /**
    * Presence of an element inside a select: `absent` (pruning its subtree immediately) when the select itself is
    * hidden from accessibility, when the element or an ancestor below the select is `display: none`, or when an
-   * ancestor up to and including the select doesn't render its child or has a box (`display !== "contents"`) and skips
-   * its content (`content-visibility: hidden`, excluding its descendants rather than the ancestor itself); otherwise
+   * ancestor up to and including the select doesn't render its child or skips its content; otherwise
    * `shown` when the element's own computed `visibility` is `visible` and `hidden` when not, so a `visibility: hidden`
    * container inside a shown select still lets a walk reach a visible descendant.
    */
@@ -2381,7 +2407,7 @@ export function engine(render: (root: SnapNode) => string) {
       if (parent === null) break
       if (!rendersChild(parent, current)) return "absent"
       const parentStyle = getComputedStyle(parent)
-      if (parentStyle.display !== "contents" && parentStyle.contentVisibility === "hidden") return "absent"
+      if (skipsContent(parentStyle)) return "absent"
       current = parent
       currentStyle = parentStyle
     }
@@ -2391,8 +2417,7 @@ export function engine(render: (root: SnapNode) => string) {
   /**
    * Whether an element inside a select is hidden: the select itself is hidden from accessibility, the element or an
    * ancestor below the select is `display: none`, an ancestor up to and including the select doesn't render its child
-   * or has a box (`display !== "contents"`) and skips its content (`content-visibility: hidden`, excluding its
-   * descendants rather than the ancestor itself), or the element's own computed `visibility` isn't `visible`.
+   * or skips its content, or the element's own computed `visibility` isn't `visible`.
    */
   const hiddenInSelect = (element: Element, select: Element): boolean => selectPresence(element, select) !== "shown"
 
@@ -2827,16 +2852,20 @@ export function engine(render: (root: SnapNode) => string) {
    * the context its children are read in.
    */
   const contentOf = (element: Element, child: NameContext): string => {
-    let content = cssContent(element, "::before") ?? ""
-    const own = cssContent(element)
+    const hidden = child.includeHidden || child.hiddenReference
+    const renders = hidden || !skipsContent(getComputedStyle(element))
+    let content = renders ? cssContent(element, "::before") ?? "" : ""
+    const own = renders ? cssContent(element) : undefined
     if (own !== undefined) {
       // Content on the element itself replaces its children.
       content += own
     } else {
-      for (const node of renderedChildNodes(element, child.includeHidden || child.hiddenReference)) {
-        if (node instanceof Element && SKIPPED.has(dom.localName(node))) continue
-        const name = nameOfNode(node, child)
-        content += runsInline(node) ? name : ` ${name} `
+      if (renders) {
+        for (const node of renderedChildNodes(element, hidden)) {
+          if (node instanceof Element && SKIPPED.has(dom.localName(node))) continue
+          const name = nameOfNode(node, child)
+          content += runsInline(node) ? name : ` ${name} `
+        }
       }
       // Elements it owns through aria-owns follow its children
       for (const target of referencedElements(element, "aria-owns")) {
@@ -2844,7 +2873,7 @@ export function engine(render: (root: SnapNode) => string) {
         content += runsInline(target) ? name : ` ${name} `
       }
     }
-    return content + (cssContent(element, "::after") ?? "")
+    return content + (renders ? cssContent(element, "::after") ?? "" : "")
   }
 
   const nameOfElementValue = (element: Element, context: NameContext): string => {
@@ -6777,25 +6806,22 @@ export function engine(render: (root: SnapNode) => string) {
       // As in a name, only an inline element's text runs into its neighbours'
       const separator = runsInline(node) ? "" : " "
       reader.text(separator, node)
-      if (shown) reader.text(cssContent(node, "::before") ?? "", node)
-      for (const child of renderedChildNodes(node)) visit(child, shown)
-      if (shown) reader.text(cssContent(node, "::after") ?? "", node)
-      visitOwned(node)
+      contents(node, shown)
       reader.text(separator, node)
     }
-    // The elements an element owns through aria-owns follow its children, unless where they are hides them
-    const visitOwned = (owner: Element) => {
-      for (const owned of reader.owns(owner)) {
-        if (!hiddenFromAccessibility(owned)) visit(owned, true, true)
+    const contents = (parent: Node, shown = true): void => {
+      if (!(parent instanceof Element)) {
+        for (const child of renderedChildNodes(parent)) visit(child, shown)
+        return
       }
-    }
-    const contents = (parent: Node): void => {
-      // Pseudo-element content is part of the text, as it is of a name
-      if (parent instanceof Element) reader.text(cssContent(parent, "::before") ?? "", parent)
-      for (const child of renderedChildNodes(parent)) visit(child, true)
-      if (parent instanceof Element) {
-        reader.text(cssContent(parent, "::after") ?? "", parent)
-        visitOwned(parent)
+      if (!skipsContent(getComputedStyle(parent))) {
+        if (shown) reader.text(cssContent(parent, "::before") ?? "", parent)
+        for (const child of renderedChildNodes(parent)) visit(child, shown)
+        if (shown) reader.text(cssContent(parent, "::after") ?? "", parent)
+      }
+      // Owned elements follow the parent's contents and are judged where they render.
+      for (const owned of reader.owns(parent)) {
+        if (!hiddenFromAccessibility(owned)) visit(owned, true, true)
       }
     }
     return { visit, contents }
@@ -6865,8 +6891,7 @@ export function engine(render: (root: SnapNode) => string) {
   /**
    * How the walk reads an element: `absent` when it and its subtree add nothing (including inside a select when the
    * select is hidden from accessibility, the element or an ancestor below the select is `display: none`, or an
-   * ancestor up to and including the select doesn't render its child or has a box (`display !== "contents"`) and skips
-   * its content with `content-visibility: hidden`, excluding its descendants rather than the ancestor itself),
+   * ancestor up to and including the select doesn't render its child or skips its content),
    * `inert` when it is inert, and otherwise whether it is shown or only holds what may be (`visibility: hidden`, a
    * `display: contents` element).
    */
@@ -6876,10 +6901,8 @@ export function engine(render: (root: SnapNode) => string) {
     const display = getComputedStyle(element).display
     if (display === "none") return "absent"
     // Nothing inside a closed select has a box, so selectPresence decides it from the select's hiddenness, display:
-    // none on the element or an ancestor below the select, child rendering and skipped content (content-visibility:
-    // hidden on a non-display: contents ancestor, excluding its descendants rather than the ancestor itself) up to and
-    // including the select, and the element's own visibility, as hiddenFromAccessibility does, pruning absent subtrees
-    // immediately
+    // none on the element or an ancestor below the select, child rendering and skipped content up to and including
+    // the select, and the element's own visibility, as hiddenFromAccessibility does.
     const select = selectOf(element)
     if (select !== null) return selectPresence(element, select)
     if (display !== "contents" && !dom.checkVisibility(element)) return "absent"
@@ -6898,8 +6921,9 @@ export function engine(render: (root: SnapNode) => string) {
     if (known !== undefined) return known
     // An aria-owns cycle reads as no text
     walk.texts.set(element, false)
-    const holds = showsText(cssContent(element, "::before")) || showsText(cssContent(element, "::after")) ||
-      renderedChildNodes(element).some((child) => textIn(child, true, walk, false)) ||
+    const holds = (!skipsContent(getComputedStyle(element)) &&
+      (showsText(cssContent(element, "::before")) || showsText(cssContent(element, "::after")) ||
+        renderedChildNodes(element).some((child) => textIn(child, true, walk, false)))) ||
       (walk.owns.get(element) ?? []).some((owned) => !hiddenFromAccessibility(owned) && textIn(owned, true, walk, true))
     walk.texts.set(element, holds)
     return holds
@@ -6913,7 +6937,8 @@ export function engine(render: (root: SnapNode) => string) {
     const present = presence(node)
     if (present === "absent" || present === "inert") return false
     if (present === "hidden") {
-      return renderedChildNodes(node).some((child) => textIn(child, false, walk, false)) ||
+      return (!skipsContent(getComputedStyle(node)) &&
+        renderedChildNodes(node).some((child) => textIn(child, false, walk, false))) ||
         (walk.owns.get(node) ?? []).some((child) => !hiddenFromAccessibility(child) && textIn(child, true, walk, true))
     }
     return !isNode(node, walk) && holdsText(node, walk)
