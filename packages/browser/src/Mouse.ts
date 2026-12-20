@@ -225,6 +225,8 @@ export interface Mouse {
    * On Firefox, while a button pressed in a cross-site frame is held, a move outside that frame isn't sent: the
    * frame sees no moves there, and the release is sent at the pointer's last point inside the frame.
    *
+   * On macOS Chromium, wait at least 150 ms after pressing on selected text before the first held move to drag it.
+   *
    * **Example** (Drawing a line on a canvas)
    *
    * ```ts import.meta.vitest
