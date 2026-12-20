@@ -500,6 +500,29 @@ const moveToDone = Effect.fn("moveToDone")(function*(page: Page.Page, title: str
 })
 ```
 
+On macOS Chromium, Blink requires at least 150 ms between pressing on selected text and the first move with the
+button held. `dragTo` can move sooner and extend the selection. To drag the selected text, move onto it, press with
+`page.mouse.hold("left")`, wait 200 ms, then move to the drop target. Closing the scope releases the button at the
+target. Both points are in CSS pixels relative to the main frame's viewport.
+
+```ts
+import { Mouse, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const dragSelectedText = Effect.fn("dragSelectedText")(function*(
+  page: Page.Page,
+  selectedText: Mouse.Point,
+  dropTarget: Mouse.Point
+) {
+  yield* Effect.scoped(Effect.gen(function*() {
+    yield* page.mouse.move(selectedText)
+    yield* page.mouse.hold("left")
+    yield* Effect.sleep("200 millis")
+    yield* page.mouse.move(dropTarget)
+  }))
+})
+```
+
 `drop` drops files or data onto an element, as a drop from outside the page arrives, for upload zones and
 editors. The page dispatches `dragenter` and `dragover` there, with a `DataTransfer` holding the files and the
 data, then `drop` if a `dragover` handler accepted it. If none did, the element gets `dragleave` and `drop` fails
