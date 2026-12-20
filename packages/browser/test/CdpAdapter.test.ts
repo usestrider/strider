@@ -8360,18 +8360,23 @@ describe("CDP popup window size confirmation", () => {
     ))
 })
 
-describe("CDP navigation with a revalidated stylesheet", () => {
-  it.effect("includes a revalidated stylesheet once in response history when goto(load) returns", () =>
+describe("CDP readiness with a stylesheet awaiting received headers", () => {
+  const navigations = ["goto(load)", "reload(domContentLoaded)", "goto(load) with missing headers"] as const
+  const checkReadiness = (navigation: typeof navigations[number]) =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
         const browser = yield* makeBrowser
         const navigate = yield* Deferred.make<Sent>()
-        const ready = yield* Deferred.make<void>()
+        const ready = yield* Queue.unbounded<void>()
+        const reload = navigation === "reload(domContentLoaded)"
+        const missing = navigation === "goto(load) with missing headers"
+        const status = reload ? 200 : 304
+        const statusText = reload ? "OK" : "Not Modified"
         const origin = "http://127.0.0.1"
         const url = origin + "/cached-page"
         const stylesheet = origin + "/cached.css"
-        const frame = (loaderId: string, url: string) => ({
-          id: "T1",
+        const frame = (loaderId: string, url: string, id = "T1") => ({
+          id,
           loaderId,
           url,
           securityOrigin: origin,
@@ -8383,7 +8388,7 @@ describe("CDP navigation with a revalidated stylesheet", () => {
         yield* Effect.gen(function*() {
           while (true) {
             const command = yield* browser.next
-            if (command.method === "Page.navigate") {
+            if (command.method === (reload ? "Page.reload" : "Page.navigate")) {
               yield* Deferred.succeed(navigate, command)
               continue
             }
@@ -8398,7 +8403,11 @@ describe("CDP navigation with a revalidated stylesheet", () => {
               : command.method === "Target.getBrowserContexts"
               ? { browserContextIds: [] }
               : command.method === "Page.getFrameTree"
-              ? { frameTree: { frame: frame("previous", url) } }
+              ? {
+                frameTree: {
+                  frame: command.sessionId === "S2" ? frame("other", origin, "T2") : frame("previous", url)
+                }
+              }
               : {}
             yield* reply(command, result)
           }
@@ -8408,7 +8417,7 @@ describe("CDP navigation with a revalidated stylesheet", () => {
             ownership: "attached",
             sink: Effect.fnUntraced(function*(fact) {
               yield* sink(fact)
-              if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
+              if (fact._tag === "PageReady") yield* Queue.offer(ready, undefined)
             })
           })
         ))
@@ -8420,23 +8429,27 @@ describe("CDP navigation with a revalidated stylesheet", () => {
             waitingForDebugger: false
           }
         })
-        yield* Deferred.await(ready)
+        yield* Queue.take(ready)
         const service = Context.get(services, Browser.Browser)
         const observed = (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!
         const page = yield* observed.control
-        const atLoad = yield* page.goto(url, { waitUntil: "load" }).pipe(
-          Effect.andThen(NetworkResponse.history(page, { url: stylesheet })),
-          Effect.forkScoped
-        )
+        const atReadiness = yield* (reload
+          ? page.reload({ waitUntil: "domContentLoaded" })
+          : page.goto(url, { waitUntil: "load" })).pipe(
+            Effect.andThen(NetworkResponse.history(page, { url: stylesheet })),
+            Deadline.within("1 second"),
+            Effect.exit,
+            Effect.forkScoped
+          )
 
         const command = yield* Deferred.await(navigate)
         yield* send("Page.frameStartedNavigating", {
           frameId: "T1",
           url,
           loaderId: "L1",
-          navigationType: "differentDocument"
+          navigationType: reload ? "reload" : "differentDocument"
         })
-        yield* reply(command, { frameId: "T1", loaderId: "L1", isDownload: false })
+        yield* reply(command, reload ? {} : { frameId: "T1", loaderId: "L1", isDownload: false })
         yield* send("Page.frameNavigated", { frame: frame("L1", url), type: "Navigation" })
 
         // Chromium 155 can report the stylesheet's response and finish before load, followed by its ExtraInfo.
@@ -8467,8 +8480,8 @@ describe("CDP navigation with a revalidated stylesheet", () => {
           type: "Stylesheet",
           response: {
             url: stylesheet,
-            status: 304,
-            statusText: "Not Modified",
+            status,
+            statusText,
             headers: { "x-test-reply": "3", "content-type": "text/css" },
             mimeType: "text/css",
             charset: "",
@@ -8483,14 +8496,70 @@ describe("CDP navigation with a revalidated stylesheet", () => {
           hasExtraInfo: true,
           frameId: "T1"
         })
-        yield* send("Network.loadingFinished", { requestId, timestamp: 1.01, encodedDataLength: 251 })
-        yield* send("Page.loadEventFired", { timestamp: 1.03 })
-        yield* send("Page.lifecycleEvent", { frameId: "T1", loaderId: "L1", name: "load", timestamp: 1.03 })
-        yield* send("Page.frameStoppedLoading", { frameId: "T1" })
-        // Let goto and its immediate history read run as far as they can before delivering the received headers.
+        if (!missing) {
+          yield* send("Network.loadingFinished", { requestId, timestamp: 1.01, encodedDataLength: 251 })
+        }
+        if (!reload) yield* send("Page.loadEventFired", { timestamp: 1.03 })
+        yield* send("Page.lifecycleEvent", {
+          frameId: "T1",
+          loaderId: "L1",
+          name: reload ? "DOMContentLoaded" : "load",
+          timestamp: 1.03
+        })
+        if (!reload) yield* send("Page.frameStoppedLoading", { frameId: "T1" })
+        // Let the navigation and its immediate history read run as far as they can before the headers arrive.
         yield* drain
+        assert.isUndefined(atReadiness.pollUnsafe())
         const requests = (yield* NetworkRequest.history(page, { url: stylesheet })).entries
         assert.lengthOf(requests, 1)
+        assert.isEmpty((yield* NetworkResponse.history(page, { url: stylesheet })).entries)
+
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S2",
+            targetInfo: { targetId: "T2", type: "page", title: "", url: origin, attached: true },
+            waitingForDebugger: false
+          }
+        })
+        yield* Queue.take(ready)
+        const other = (yield* service.pages.waitFor((pages) => pages.length === 2)).find((other) =>
+          other.id !== observed.id
+        )!
+        yield* browser.receive({
+          sessionId: "S2",
+          method: "Page.frameNavigated",
+          params: { frame: frame("other-load", origin + "/other", "T2"), type: "Navigation" }
+        })
+        yield* browser.receive({
+          sessionId: "S2",
+          method: "Page.lifecycleEvent",
+          params: { frameId: "T2", loaderId: "other-load", name: "load", timestamp: 1.04 }
+        })
+        yield* browser.delivered
+        yield* drain
+        const otherStatus = yield* other.status
+        assert.strictEqual(otherStatus._tag === "Open" && otherStatus.document.readiness, "complete")
+        assert.isUndefined(atReadiness.pollUnsafe(), "the other page can become ready while the headers are pending")
+
+        if (missing) {
+          yield* TestClock.adjust("1 second")
+          const error = Option.getOrThrow(Exit.findErrorOption(yield* Fiber.join(atReadiness)))
+          assert.isTrue(Deadline.isTimeout(error), "the navigation's deadline still applies")
+          yield* send("Network.loadingFailed", {
+            requestId,
+            timestamp: 1.05,
+            type: "Stylesheet",
+            errorText: "net::ERR_ABORTED",
+            canceled: true
+          })
+          yield* page.status.waitFor((status) => status._tag === "Open" && status.document.readiness === "complete")
+          const responses = (yield* NetworkResponse.history(page, { url: stylesheet })).entries
+          assert.deepStrictEqual(responses.map(({ hop, status }) => [hop, status]), [[requests[0]!.hop, status]])
+          const entry = Option.getOrThrow(Handles.page(page).runtime.model.hop(requests[0]!.hop))
+          assert.isTrue(Deferred.isDoneUnsafe(entry.end), "the hop has already failed when readiness is published")
+          return
+        }
 
         yield* send("Network.requestWillBeSentExtraInfo", {
           requestId,
@@ -8501,11 +8570,13 @@ describe("CDP navigation with a revalidated stylesheet", () => {
           requestId,
           blockedCookies: [],
           headers: { "x-test-reply": "3", "content-type": "text/css" },
-          headersText: "HTTP/1.1 304 Not Modified\r\ncontent-type: text/css\r\nx-test-reply: 3\r\n\r\n",
+          headersText: `HTTP/1.1 ${status} ${statusText}\r\ncontent-type: text/css\r\nx-test-reply: 3\r\n\r\n`,
           resourceIPAddressSpace: "Loopback",
-          statusCode: 304
+          statusCode: status
         })
-        const responses = (yield* Fiber.join(atLoad)).entries
+        const result = yield* Fiber.join(atReadiness)
+        if (Exit.isFailure(result)) return yield* Effect.failCause(result.cause)
+        const responses = result.value.entries
         assert.deepStrictEqual(
           responses.map((response) => ({
             hop: response.hop,
@@ -8515,17 +8586,18 @@ describe("CDP navigation with a revalidated stylesheet", () => {
           })),
           [{
             hop: requests[0]!.hop,
-            status: 304,
+            status,
             servedBy: "network",
             headerFields: [["content-type", "text/css"], ["x-test-reply", "3"]]
           }],
-          "stylesheet responses at goto(load) return"
+          "stylesheet responses when navigation returns"
         )
         yield* drain
         const later = (yield* NetworkResponse.history(page, { url: stylesheet })).entries
         assert.deepStrictEqual(later, responses, "the late headers must not publish a duplicate response")
       })
-    ))
+    ).pipe(onTestClock)
+  it.effect.each(navigations)("orders document readiness and stylesheet history for %s", checkReadiness)
 })
 
 describe("CDP evaluation returning while a document response waits for ExtraInfo", () => {
