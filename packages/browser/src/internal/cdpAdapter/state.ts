@@ -14,6 +14,7 @@ import * as Semaphore from "effect/Semaphore"
 import type * as Fetch from "../../cdp/Fetch.ts"
 import type * as Input from "../../cdp/Input.ts"
 import type * as Network from "../../cdp/Network.ts"
+import type * as Target from "../../cdp/Target.ts"
 import type * as Dialog from "../../Dialog.ts"
 import type * as Download from "../../Download.ts"
 import type * as NetworkConnection from "../../NetworkConnection.ts"
@@ -118,10 +119,11 @@ export interface TargetEntry {
   /** For a dedicated worker: the frame whose document started it, as its target's `parentFrameId` names it. */
   readonly ownerFrameId?: string | undefined
   /**
-   * For a dedicated worker: the target whose session it was attached through, its page's or an out-of-process
-   * frame's, which is the session Chromium pauses its requests on.
+   * For an out-of-process frame or dedicated worker: the target whose session attached it.
    */
   readonly attachedBy?: TargetEntry | undefined
+  /** For an already-running dedicated worker: its session setup has finished or the session has ended. */
+  workerReady?: Deferred.Deferred<void> | undefined
   /**
    * A matching request event may have gone unobserved on this session or one of its dedicated workers.
    * The missing IDs are unknown, so this lasts for the target session.
@@ -788,6 +790,11 @@ export interface State extends Kit.Ending {
   readonly contextsByCdp: Map<string, ContextEntry>
   readonly targets: Map<ProtocolClient.Session, TargetEntry>
   readonly targetsById: Map<string, TargetEntry>
+  /** The page loader and parent target of each direct dedicated worker, until Chromium destroys the target. */
+  readonly workerOwners: Map<
+    Target.TargetID,
+    { readonly page: L1Target.NavigableId; readonly loaderId: string; readonly parentId: string }
+  >
   /**
    * Page ids given out before their page is known: an attached browser can list a popup before its opener, so the
    * popup names the opener by the id its opener then takes.
@@ -982,6 +989,7 @@ export const make = (options: {
     contextsByCdp: new Map(),
     targets: new Map(),
     targetsById: new Map(),
+    workerOwners: new Map(),
     reservedIds: new Map(),
     pages: new Map(),
     endedPages: new Map(),

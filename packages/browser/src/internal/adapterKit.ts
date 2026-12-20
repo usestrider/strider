@@ -86,14 +86,17 @@ export const unsupported = (capability: string, hint: string): Adapter.AdapterEr
 /** What a connection's state knows of its browser's end: the reason, once the browser is closing. */
 export interface Ending {
   browserEnd?: Target.CloseReason | undefined
+  /** The owned process's reason, classified before the connection's sessions end. */
+  processEnd?: Target.CloseReason | undefined
   /** Whether `closing` has marked it: the browser's layer is closing it, which nothing takes back. */
   released?: boolean | undefined
   /** The explicit closes sent and not refused. */
   closes?: number | undefined
 }
 
-/** Why targets end when the connection does: the browser's reason once it is closing, else `ConnectionLost`. */
-export const closed = (ending: Ending): Target.CloseReason => ending.browserEnd ?? new Target.ConnectionLost({})
+/** Gives the reason for an explicit or scope close first, then the observed process reason, and finally `ConnectionLost`. */
+export const closed = (ending: Ending): Target.CloseReason =>
+  ending.browserEnd ?? ending.processEnd ?? new Target.ConnectionLost({})
 
 /**
  * The page-end reason carried by a wire `SessionEnded` failure when the connection, model, or renderer ended before
@@ -567,12 +570,13 @@ export const endNavigation = <N extends NavigationNode>(
   navigation: N,
   outcome: Adapter.NavigationOutcome,
   evidence: string,
-  remove: (navigation: N) => void
+  remove: (navigation: N) => void,
+  report: (fact: Extract<Adapter.Fact, { _tag: "NavigationEnded" }>) => void = buffer.emit
 ): void => {
   if (navigation.ended) return
   navigation.ended = true
   remove(navigation)
-  buffer.emit({ _tag: "NavigationEnded", navigation: navigation.id, outcome, evidence })
+  report({ _tag: "NavigationEnded", navigation: navigation.id, outcome, evidence })
 }
 
 /**

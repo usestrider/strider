@@ -1660,6 +1660,17 @@ was writing for a close that ends at once and leaves no process behind. Rejected
 such close takes ten seconds and leaks processes; turning the handler off, since the switch that does also stops pages
 from loading; and finding the handler by name, which would end other browsers'.
 
+## Owned process exit classification has a 50 ms window
+
+On unexpected transport loss for a process Strider launched, use an exit status already known or wait up to 50
+ms on the live browser clock before disconnect cleanup can signal the child. An exit code gives `BrowserClosed`,
+a confirmed signal gives `BrowserCrashed`, and expiry with unknown status gives `ConnectionLost`. Explicit close
+and attached clients skip the wait. The same rule ends an independent stock WebKit MiniBrowser's context and its
+targets while the main connection stays open. Classifying immediately would miss exits when the pipe or socket
+closes before the child exit notification. Waiting indefinitely could leave those lifetimes open forever when
+the connection breaks and the process survives. A PID liveness probe can still see a dying child as alive at
+transport loss and cannot supply its exit code or signal.
+
 ## Only an explicit close ends an attached browser
 
 Closing the scope of a layer that connected to a running browser disconnects from it and never closes it, while

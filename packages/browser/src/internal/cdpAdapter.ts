@@ -387,7 +387,12 @@ export const connect: (
     const buffer = yield* Kit.makeFactBuffer(options.sink)
     let state!: State.State
     let root!: ProtocolClient.Session
+    let connected = false
+    const launched = options.ownership === "launched" ? options.launched : undefined
     const client = yield* ProtocolClient.make(transport, CdpWire.wire, {
+      beforeRemoteLoss: launched === undefined ?
+        undefined :
+        () => connected ? Launch.observeDisconnect(state, Launch.disconnectReason(launched.handle)) : Effect.void,
       fold: (control) => {
         buffer.connect(control)
         state = State.make({
@@ -405,7 +410,6 @@ export const connect: (
     })
     // Register before adapter cleanup, but enable only after the handshake succeeds.
     // The protocol client and transport must remain alive until the owned process exits.
-    let connected = false
     const exited = options.exited ?? options.launched?.handle.exitCode
     if (options.ownership === "launched" && exited !== undefined) {
       yield* Effect.addFinalizer(() =>
@@ -462,8 +466,11 @@ export const connect: (
         }
       })
       yield* Declare.applyDownloads(state, defaultEntry).pipe(Effect.ignore)
-      // Reports when Chromium ends a service worker Strider has let go of (`Targets.ended`); no other target
-      yield* Target.setDiscoverTargets({ discover: true, filter: [{ type: "service_worker" }, { exclude: true }] })
+      // The native targets of released service workers and cached dedicated workers can outlive their sessions.
+      yield* Target.setDiscoverTargets({
+        discover: true,
+        filter: [{ type: "service_worker" }, { type: "worker" }, { exclude: true }]
+      })
         .pipe(
           Protocol.on(root),
           Effect.catch(failConnect)
@@ -524,6 +531,7 @@ export const connect: (
       writesJpeg: true,
       defaultContext: state.defaultContext,
       closed: client.closed,
+      processEnd: launched === undefined ? undefined : () => state.processEnd,
       createUserContext: (options) => Contexts.createUserContext(state, options),
       removeUserContext: (id) => Contexts.removeUserContext(state, id),
       createPage: (id) => Contexts.createPage(state, id),

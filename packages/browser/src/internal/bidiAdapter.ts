@@ -498,7 +498,12 @@ export const connect: (
     const cleanupScope = yield* Effect.scope
     let state!: State.State
     let root!: ProtocolClient.Session
+    let connected = false
+    const launched = options.ownership === "launched" ? options.launched : undefined
     const client = yield* ProtocolClient.make(transport, BidiWire.wire, {
+      beforeRemoteLoss: launched === undefined ?
+        undefined :
+        () => connected ? Launch.observeDisconnect(state, Launch.disconnectReason(launched.handle)) : Effect.void,
       fold: (control) => {
         buffer.connect(control)
         state = State.make({
@@ -604,6 +609,7 @@ export const connect: (
     const info = yield* (options.launched === undefined
       ? handshake
       : Launch.duringHandshake(options.launched, "The browser exited during the WebDriver BiDi handshake", handshake))
+    connected = true
     const capabilitySet = yield* SubscriptionRef.make(
       capabilities(info, options.ownership, { scripts: state.systemAccess, downloads: state.downloadAccess })
     )
@@ -647,6 +653,7 @@ export const connect: (
       writesJpeg: true,
       defaultContext: state.defaultContext,
       closed: client.closed,
+      processEnd: launched === undefined ? undefined : () => state.processEnd,
       createUserContext: (options) => Contexts.createUserContext(state, options),
       removeUserContext: (id) => Contexts.removeUserContext(state, id),
       createPage: (id) => Contexts.createPage(state, id),

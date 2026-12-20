@@ -832,6 +832,7 @@ describe("WebKit focus confirmation", () => {
           first: {
             browserName: "MiniBrowser",
             browserVersion: "2.54.1",
+            classifyDisconnect: Effect.succeed(new L1Target.ConnectionLost({})),
             automation: { subscribe: () => Effect.succeed(Stream.empty) }
           }
         } as unknown as WebKitAutomation.Group

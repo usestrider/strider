@@ -20,6 +20,7 @@ import * as Urls from "../urls.ts"
 import { frameUrl, initiatedAs, isSameDocument } from "./mapping.ts"
 import { emptyErrorStatus, endLeftDocument } from "./network.ts"
 import { type Event, frameById, frameOf, pageOf, placement, type State } from "./state.ts"
+import { restoreWorkers } from "./targets.ts"
 import { addFrame, commit, endNavigation, removeFrame, startNavigation } from "./tree.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -137,7 +138,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           : restored
           ? { _tag: "Restored", document: document.id }
           : { _tag: "Committed", document: document.id, response: Option.fromUndefinedOr(navigation.documentHop) },
-        "cdp:Page.frameNavigated"
+        "cdp:Page.frameNavigated",
+        restored ? restoreWorkers(state, target, document) : undefined
       )
     })
     .on(Page.navigatedWithinDocument, (params, { state }) => {

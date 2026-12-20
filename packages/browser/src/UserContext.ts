@@ -117,6 +117,14 @@ export interface ObservedUserContext extends Pipeable.Pipeable, Equal.Equal, Ins
   /**
    * Waits as long as the context lives, then gives the reason it ended.
    *
+   * **Details**
+   *
+   * On launched stock WebKit, when an independent context's MiniBrowser loses its connection unexpectedly,
+   * Strider uses a known exit status or waits up to 50 ms for one before disconnect cleanup signals the process.
+   * An exit code gives `BrowserClosed`, a confirmed signal gives `BrowserCrashed`, and an unknown status at
+   * expiry gives `ConnectionLost`. Held targets in the context end with the same reason, and the main browser
+   * stays connected.
+   *
    * **Example** (Logging why a context ended)
    *
    * ```ts import.meta.vitest
