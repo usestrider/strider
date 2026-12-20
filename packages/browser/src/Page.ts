@@ -286,8 +286,9 @@ export interface ScreenshotChecks {
  * `ControlScreenshotOptions`' `caret: "initial"`.
  *
  * A clip or an element is captured beyond the viewport unless `beyondViewport` is `false`, which cuts it to the
- * part the viewport shows: the image covers that part alone, and the clip's coordinates stay the page's. A clip's
- * `scale` multiplies the image's pixels, after `scale: "css"` or `"device"` sets them.
+ * part the viewport shows. The clip's coordinates stay relative to the page. At CSS scale, Chromium and Firefox
+ * expand any intersecting side shorter than one CSS pixel to one pixel and move the clip inward at the edge.
+ * A clip's `scale` multiplies the image's pixels after `scale: "css"` or `"device"` sets them.
  *
  * **Gotchas**
  *
@@ -335,11 +336,12 @@ export type ScreenshotOptions = ScreenshotFormat & {
    * What to capture: `"viewport"`, `"fullPage"`, `{ clip }`, a rectangle of the page in CSS pixels, or
    * `{ element }`, the one element a locator matches: the smallest rectangle of whole CSS pixels that holds its box
    * to within a thousandth of a pixel, at least one pixel on each side, so an element with fractional edges keeps its
-   * last row and column. A clip is captured as given. A clip or an element is captured beyond the viewport if needed,
+   * last row and column. A clip or an element is captured beyond the viewport if needed,
    * unless `beyondViewport` is `false`, never by scrolling. The element is measured once it is visible and its box
    * stable, as `checks` says. A clip without a positive width and height fails the capture with `InvalidInput`, and
    * so does an element's box with `checks` that don't wait for it to be visible. Firefox can't capture an image wider or taller than 65535 pixels: a
-   * larger area fails the capture with `InvalidInput` naming `area`, with Firefox's message.
+   * larger area fails the capture with `InvalidInput` naming `area`, with Firefox's message. At CSS scale,
+   * both Chromium and Firefox refuse a clip wholly outside the capture area.
    *
    * @default "viewport"
    */

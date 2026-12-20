@@ -115,6 +115,32 @@ export const guard = <A, E, R>(
 const layoutMetrics = (session: ProtocolClient.Session) =>
   Kit.protocol(Page.getLayoutMetrics().pipe(Protocol.on(session)))
 
+const inViewport = (viewport: Page.VisualViewport, clip: DOM.Rect): boolean =>
+  clip.x >= viewport.pageX && clip.y >= viewport.pageY &&
+  clip.x + clip.width <= viewport.pageX + viewport.clientWidth &&
+  clip.y + clip.height <= viewport.pageY + viewport.clientHeight
+
+/** Chromium can leave a CSS-scale capture of less than one pixel on either axis unanswered. */
+const cssClip = (clip: DOM.Rect, area: DOM.Rect): DOM.Rect | undefined => {
+  const right = area.x + area.width
+  const bottom = area.y + area.height
+  const x = Math.max(area.x, clip.x)
+  const y = Math.max(area.y, clip.y)
+  const width = Math.min(right, clip.x + clip.width) - x
+  const height = Math.min(bottom, clip.y + clip.height) - y
+  if (!(width > 0 && height > 0)) return undefined
+  if (width >= 1 && height >= 1) return clip
+  const wholeWidth = Math.max(1, width)
+  const wholeHeight = Math.max(1, height)
+  // Move an enlarged side inward so the capture still ends within the area it intersects.
+  return {
+    x: Math.min(x, right - wholeWidth),
+    y: Math.min(y, bottom - wholeHeight),
+    width: wholeWidth,
+    height: wholeHeight
+  }
+}
+
 export const screenshot = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ScreenshotOptions) {
     const page = yield* pageOf(state, id)
@@ -169,6 +195,23 @@ export const screenshot = Effect.fnUntraced(
             )
             const viewport = metrics.cssVisualViewport
             const cssViewport = options.scale === "css" && !options.fullPage && clip === undefined
+            if (options.scale === "css" && clip !== undefined) {
+              const area = inViewport(viewport, clip)
+                ? { x: viewport.pageX, y: viewport.pageY, width: viewport.clientWidth, height: viewport.clientHeight }
+                : metrics.cssContentSize
+              clip = cssClip(clip, area)
+              if (clip === undefined) {
+                return yield* Effect.fail(
+                  new Adapter.AdapterError({
+                    reason: new Reason.InvalidInput({
+                      input: "area",
+                      expected: "a clip with a positive intersection with the capture area",
+                      hint: "the clip has no area within the page"
+                    })
+                  })
+                )
+              }
+            }
             if (options.fullPage && clip === undefined) {
               clip = { x: 0, y: 0, width: metrics.cssContentSize.width, height: metrics.cssContentSize.height }
             }
@@ -213,10 +256,7 @@ export const screenshot = Effect.fnUntraced(
               }
             }
             // The viewport clip already fits the surface. Capturing beyond it would hide scrollbars and reflow the page.
-            const fitsViewport = cssViewport || clip !== undefined &&
-                clip.x >= viewport.pageX && clip.y >= viewport.pageY &&
-                clip.x + clip.width <= viewport.pageX + viewport.clientWidth &&
-                clip.y + clip.height <= viewport.pageY + viewport.clientHeight
+            const fitsViewport = cssViewport || clip !== undefined && inViewport(viewport, clip)
             if (options.omitBackground && options.format !== "jpeg") {
               overridden = true
               yield* Kit.protocol(
