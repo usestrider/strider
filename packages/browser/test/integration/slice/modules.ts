@@ -1579,6 +1579,37 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         timeout
       )
 
+      if (name === "Chromium") {
+        it.effect(
+          "reports back as restored when persisted pageshow starts another navigation",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { origin, url } = yield* fixture(() =>
+                `<script>addEventListener("pageshow", (event) => {
+                if (event.persisted) location.href = "/empty.html?after";
+              })</script>`
+              )
+              const after = `${origin}/empty.html?after`
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.goto(`${origin}/empty.html?away`)
+              const next = yield* PageNavigation.next(page, { url: after })
+              const back = yield* Effect.exit(page.back())
+              yield* next
+
+              const { entries } = yield* PageNavigation.history(page)
+              assert.deepStrictEqual(entries.slice(-2).map(({ _tag, url }) => [_tag, url]), [
+                ["Restored", url],
+                ["Committed", after]
+              ])
+              const restored = Option.getOrThrow(yield* back)
+              assert.strictEqual(restored._tag, "Restored")
+              assert.strictEqual(restored.id, entries.at(-2)?.id)
+            })),
+          timeout
+        )
+      }
+
       for (const direction of ["back", "forward"] as const) {
         it.effect(`traverses ${direction} through a pushState entry`, () =>
           Effect.gen(function*() {
