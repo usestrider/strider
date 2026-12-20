@@ -43,6 +43,7 @@ import * as Protocol from "../protocol/Protocol.ts"
 import * as SocketConnector from "../protocol/SocketConnector.ts"
 import * as Transport from "../protocol/Transport.ts"
 import * as Reason from "../Reason.ts"
+import type * as Target from "../Target.ts"
 import type * as UserContext from "../UserContext.ts"
 import * as Automation from "../webkit-automation-protocol/Automation.ts"
 import type * as Adapter from "./adapter.ts"
@@ -190,6 +191,10 @@ export const refuseDefault = (options: UserContext.Options): Reason.Unsupported 
 export interface Process {
   /** Why its connection ended, once it has, and what it sent before is delivered. */
   readonly closed: Effect.Effect<Transport.ConnectionLost>
+  /** Reads the owned process's status on remote inspector loss. */
+  readonly classifyDisconnect: Effect.Effect<Target.CloseReason>
+  /** The classified reason for an independent context, before its pages are destroyed. */
+  readonly contextEnd: () => Target.CloseReason | undefined
   /** The context's id in the envelope: `default` for the first process. */
   readonly key: string
   /** The device scale it was launched at (`launchScale`), which nothing changes after. */
@@ -569,7 +574,8 @@ const startProcess = Effect.fnUntraced(function*(
   index: number,
   options: ProcessOptions,
   pages: Envelope.Endpoint,
-  startup: Startup
+  startup: Startup,
+  isClosing: () => boolean
 ) {
   // One deadline for the process to start, the operation's that starts it (the launch's, or `newContext`'s), on the
   // live clock: a starved machine's browser is slow at each step
@@ -650,6 +656,8 @@ const startProcess = Effect.fnUntraced(function*(
 
   // What the socket received, in order, then its loss, after its messages: the Automation session's end, and its
   // pages'. The default context's process is the connection's, whose pages end with it
+  const classifyDisconnect = Launch.disconnectReason(launched.handle)
+  let contextEnd: Target.CloseReason | undefined
   const lose = (reason: Transport.ConnectionLost) =>
     Effect.sync(() => {
       automationLink.lose(reason)
@@ -658,6 +666,15 @@ const startProcess = Effect.fnUntraced(function*(
       else for (const pageProxyId of announced.values()) pages.destroyed(pageProxyId)
       announced.clear()
     }).pipe(Effect.andThen(Deferred.succeed(ended, reason)))
+  // For an independent context, classify the process before announcing its pages' ends or allowing cleanup to kill it.
+  const inspectorEnded = (reason: Transport.ConnectionLost) =>
+    Effect.suspend(() =>
+      index !== 0 && reason.initiator === "remote" && !isClosing()
+        ? Effect.map(classifyDisconnect, (how) => {
+          if (!isClosing()) contextEnd = how
+        })
+        : Effect.void
+    ).pipe(Effect.andThen(lose(reason)))
   yield* socket.messages.pipe(
     Stream.runForEach((message) =>
       Effect.gen(function*() {
@@ -679,7 +696,7 @@ const startProcess = Effect.fnUntraced(function*(
         }
       })
     ),
-    Effect.matchEffect({ onFailure: (error) => lose(lossOf(error)), onSuccess: () => lose(scopeClosed()) }),
+    Effect.matchEffect({ onFailure: (error) => inspectorEnded(lossOf(error)), onSuccess: () => lose(scopeClosed()) }),
     Effect.onInterrupt(() => lose(scopeClosed())),
     Effect.forkScoped
   )
@@ -765,6 +782,8 @@ const startProcess = Effect.fnUntraced(function*(
     deviceScaleFactor: launchScale(options),
     kill: launched.handle.kill({ killSignal: "SIGKILL" }).pipe(Effect.ignore),
     closed: Deferred.await(ended),
+    classifyDisconnect,
+    contextEnd: () => contextEnd,
     browserName: browser.browserName,
     browserVersion: browser.browserVersion,
     automation: client.root,
@@ -821,11 +840,21 @@ export const start: (
   const pages = yield* Envelope.makeEndpoint(Effect.void)
   const processes = new Map<string, Process>()
   let next = 0
+  let released = false
   const launch = Effect.fnUntraced(function*(options: ProcessOptions, key?: string) {
     const index = next++
     const own = yield* Scope.fork(scope)
     const startup = new Startup(Option.getOrUndefined(yield* Operation.current))
-    const started = yield* startProcess(settings, key ?? `context-${index}`, index, options, pages, startup).pipe(
+    let closing = false
+    const started = yield* startProcess(
+      settings,
+      key ?? `context-${index}`,
+      index,
+      options,
+      pages,
+      startup,
+      () => released || closing
+    ).pipe(
       Effect.mapError((error) => startup.failure(error)),
       Scope.provide(own),
       Effect.provide(context),
@@ -834,6 +863,7 @@ export const start: (
     const process: Process = {
       ...started,
       close: Effect.suspend(() => {
+        closing = true
         processes.delete(started.key)
         return Scope.close(own, Exit.void)
       })
@@ -843,7 +873,12 @@ export const start: (
   })
   // The connection lives as long as the default context's browser
   const first = yield* launch(defaultProcess ?? {}, "default")
-  yield* Effect.addFinalizer(() => Effect.sync(() => pages.lose(scopeClosed())))
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      released = true
+      pages.lose(scopeClosed())
+    })
+  )
   return {
     transport: pages.transport,
     first,

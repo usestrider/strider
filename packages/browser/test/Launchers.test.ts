@@ -5,7 +5,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it, layer } from "@effect/vitest"
-import { Browser, Deadline } from "@usestrider/browser"
+import { Browser, Deadline, Target } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import { Firefox } from "@usestrider/browser/firefox"
 import { WebKit } from "@usestrider/browser/webkit"
@@ -4346,6 +4346,44 @@ describe("WebKit launcher", () => {
         })
     )
   })
+})
+
+describe("Owned browser disconnects", () => {
+  it.live("uses an exit code already known at disconnect", () =>
+    Effect.gen(function*() {
+      const launched = yield* Launch.spawn(process.execPath, ["-e", "process.exit(17)"], "/tmp", {})
+      assert.strictEqual(yield* launched.handle.exitCode, 17)
+      assert.isFalse(yield* launched.handle.isRunning)
+      assert.strictEqual((yield* Launch.disconnectReason(launched.handle))._tag, "BrowserClosed")
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)))
+
+  it.live("uses an exit code supplied after disconnect", () =>
+    Effect.gen(function*() {
+      const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>()
+      const classifying = yield* Deferred.make<void>()
+      const reason = yield* Launch.disconnectReason({
+        isRunning: Effect.succeed(true),
+        exitCode: Deferred.succeed(classifying, undefined).pipe(Effect.andThen(Deferred.await(exit)))
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(classifying)
+      yield* Deferred.succeed(exit, ChildProcessSpawner.ExitCode(17))
+      assert.strictEqual((yield* Fiber.join(reason))._tag, "BrowserClosed")
+    }))
+
+  it.live("expires the exit window while the child is still running", () =>
+    Effect.gen(function*() {
+      const launched = yield* Launch.spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], "/tmp", {})
+      const start = performance.now()
+      assert.strictEqual((yield* Launch.disconnectReason(launched.handle))._tag, "ConnectionLost")
+      assert.isAtLeast(performance.now() - start, 40)
+      assert.isTrue(yield* launched.handle.isRunning)
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)))
+
+  it.effect("skips exit observation when the browser has been explicitly closed", () =>
+    Launch.observeDisconnect(
+      { browserEnd: new Target.BrowserClosed({}) },
+      Effect.die("an explicit close must not wait for exit status")
+    ))
 })
 
 describe("Core dumps", () => {

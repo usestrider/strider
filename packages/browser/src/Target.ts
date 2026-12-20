@@ -75,7 +75,7 @@ export type RealmId = typeof RealmId.Type
 const hinted = (hint: string) => Schema.String.pipe(Schema.withConstructorDefault(Effect.succeed(hint)))
 
 /**
- * Reason for a target that ended because the browser closed.
+ * Reason for a target that ended because the browser closed or its launched process exited with a code.
  *
  * @stability unstable
  * @category reasons
@@ -91,7 +91,7 @@ export class BrowserClosed extends Schema.Error<BrowserClosed>("@usestrider/brow
 }
 
 /**
- * Reason for a target that ended because the browser crashed.
+ * Reason for a target that ended after its launched browser process was confirmed to have exited by signal.
  *
  * @stability unstable
  * @category reasons

@@ -666,10 +666,7 @@ export interface Model {
   readonly scope: Scope.Scope
   /** The adapter, its calls bounded by the operation they run in (`boundedAdapter.ts`). */
   readonly adapter: BoundedAdapter.Bounded
-  /**
-   * Why the connection ended, once it has: `BrowserClosed` when the browser was closed, by `closeBrowser` or by its
-   * layer's scope, and `ConnectionLost` when the connection ended otherwise, as when the browser's process exits.
-   */
+  /** Why the connection ended, using the reason for an explicit close or an observed process exit when available. */
   readonly ended: Effect.Effect<Target.CloseReason>
   /** Whether the connection hasn't ended. */
   readonly isConnected: Effect.Effect<boolean>
@@ -818,9 +815,9 @@ export const make = Effect.fnUntraced(function*() {
       })
       yield* ownership.attach(connected, bounded.claims)
       yield* connected.closed.pipe(
-        // A browser closing ends what is still open with it, as `BrowserClosed`; otherwise the connection was lost
+        // An explicit close keeps its reason. A launched adapter classifies its process before reporting the loss.
         Effect.andThen(Effect.suspend(() => {
-          const reason = Kit.closed(ending)
+          const reason = ending.browserEnd ?? connected.processEnd?.() ?? new Target.ConnectionLost({})
           return Deferred.succeed(ended, reason).pipe(Effect.andThen(fold.loseConnection(reason)))
         })),
         Effect.forkScoped

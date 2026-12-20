@@ -855,9 +855,11 @@ export const make = Effect.fnUntraced(function*(options: {
           if (context === undefined) return
           contexts.delete(fact.context)
           for (const page of Array.from(pages.values())) {
-            if (page.context === fact.context) yield* endPage(page, new Target.PageClosed({ by: "userContextRemoved" }))
+            if (page.context === fact.context) {
+              yield* endPage(page, fact.reason ?? new Target.PageClosed({ by: "userContextRemoved" }))
+            }
           }
-          yield* endContext(context, new Target.UserContextRemoved({}))
+          yield* endContext(context, fact.reason ?? new Target.UserContextRemoved({}))
           return
         }
         case "PageAdded": {

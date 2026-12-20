@@ -281,6 +281,8 @@ export interface Fold {
 
 /** Settings for a client. */
 export interface Options {
+  /** Runs on remote transport loss before the client ends its sessions. */
+  readonly beforeRemoteLoss?: (() => Effect.Effect<void>) | undefined
   /** Internal timer seam: omitted clients retain the live browser clock and timers. */
   readonly replyClock?: Clock.Clock | undefined
   /**
@@ -1004,28 +1006,31 @@ export const make: (
     Effect.forkScoped
   )
 
+  const transportEnded = (reason: ConnectionLost) =>
+    Effect.suspend(() =>
+      lost === undefined && reason.initiator === "remote" && options?.beforeRemoteLoss !== undefined
+        ? options.beforeRemoteLoss()
+        : Effect.void
+    ).pipe(Effect.ensuring(Effect.sync(() => loseConnection(reason))))
+
   yield* transport.messages.pipe(
     Stream.runForEach((message) => Effect.sync(() => dispatch(message))),
     // Whatever stops the reader, even a defect, ends the connection: nothing may wait on a reader that's gone.
     Effect.matchCauseEffect({
-      onFailure: (cause) =>
-        Effect.sync(() => {
-          const error = Cause.squash(cause)
-          loseConnection(
-            Transport.isTransportError(error)
-              ? error.reason._tag === "ConnectionLost"
-                ? error.reason
-                : new ConnectionLost({ initiator: "remote", description: error.reason.description })
-              : new ConnectionLost({
-                initiator: "local",
-                description: because("The reader failed", error instanceof Error ? error.message : String(error))
-              })
-          )
-        }),
-      onSuccess: () =>
-        Effect.sync(() =>
-          loseConnection(new ConnectionLost({ initiator: "remote", description: "The messages ended" }))
+      onFailure: (cause) => {
+        const error = Cause.squash(cause)
+        return transportEnded(
+          Transport.isTransportError(error)
+            ? error.reason._tag === "ConnectionLost"
+              ? error.reason
+              : new ConnectionLost({ initiator: "remote", description: error.reason.description })
+            : new ConnectionLost({
+              initiator: "local",
+              description: because("The reader failed", error instanceof Error ? error.message : String(error))
+            })
         )
+      },
+      onSuccess: () => transportEnded(new ConnectionLost({ initiator: "remote", description: "The messages ended" }))
     }),
     Effect.forkScoped
   )
