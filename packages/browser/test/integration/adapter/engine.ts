@@ -3734,6 +3734,19 @@ export const engine = (backend: Backend) =>
             )
           }), timeout)
 
+        it.effect("reads skipped content by whether the box is atomic, not by its computed display alone", () =>
+          Effect.gen(function*() {
+            // A button is an atomic inline box even when its computed display stays inline, so its contents are
+            // skipped; an inline list item is a non-atomic inline box, so its contents render.
+            const { send } = yield* open(
+              backend,
+              `<style>.skip { content-visibility: hidden }</style>
+<button data-t class="skip" style="display:inline">Inline <b>button</b></button>
+<button data-t><span class="skip" style="display:inline list-item">List <b>item</b></span></button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", "List item"])
+          }), timeout)
+
         it.effect("keeps a hidden select's explicitly visible option out of snapshots", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
