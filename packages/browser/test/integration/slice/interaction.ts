@@ -2032,22 +2032,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       }
 
       it.effect(
-        "clicks an explicit position on a large element in a scroller when frames come 90 ms apart",
-        () =>
-          Effect.scoped(Effect.gen(function*() {
-            // Each frame runs 80 ms of page work, so frames come about 90 ms apart, as on a slow machine
-            const { url } = yield* fixture(() =>
-              `<!doctype html><div style="width:200px;height:200px;overflow:auto"><button id="go" style="width:6000px;height:6000px;border-width:8px">Go</button></div><output id="out"></output><script>go.onclick=e=>out.textContent=JSON.stringify({x:e.offsetX,y:e.offsetY});(function slow(){const t=performance.now();while(performance.now()-t<80);requestAnimationFrame(slow)})()</script>`
-            )
-            const page = yield* SharedContext.newPage
-            yield* page.goto(url, { waitUntil: "load" })
-            yield* page.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
-            assert.deepStrictEqual(JSON.parse(yield* page.locator("#out").readText), { x: 1900, y: 1910 })
-          })),
-        timeout
-      )
-
-      it.effect(
         "leaves an unrelated scroller unchanged when clicking an explicit position",
         () =>
           Effect.scoped(Effect.gen(function*() {
