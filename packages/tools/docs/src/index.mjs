@@ -71,6 +71,19 @@ export const index = (root) => {
       : []
     return `${base}${tag ? ` "${tag.text}"` : ""} { ${names.join(", ")} }`
   }
+  // A parameter's inline options that carry a tag of their own, such as `options.trace` marked experimental, listed
+  // as members; untagged options are read in the signature
+  const optionLines = (sf, parameters, moduleStability) =>
+    parameters.flatMap((p) => {
+      const types = p.type === undefined ? [] : ts.isUnionTypeNode(p.type) ? p.type.types : [p.type]
+      return types.filter((t) => ts.isTypeLiteralNode(t)).flatMap((t) =>
+        t.members.flatMap((m) => {
+          const tagged = notes(m, moduleStability, true)
+          const text = cut(squash(m.getText(sf)).replace(/;$/, ""), 160)
+          return tagged === "" ? [] : [`${p.name.getText(sf)}.${text}\`${tagged}`]
+        })
+      )
+    })
   const memberLines = (sf, members, moduleStability) =>
     members.map((m) => cut(squash(m.getText(sf)).replace(/;$/, ""), 160) + "`" + notes(m, moduleStability, true))
 
@@ -138,7 +151,7 @@ export const index = (root) => {
             out.push({
               ...meta,
               line: `const ${name}: ${generics}(${params}) => ${squash(fn.type.getText(sf))}`,
-              members: []
+              members: optionLines(sf, fn.parameters, moduleStability)
             })
           } else if (d.initializer) {
             out.push({ ...meta, line: `const ${name} = ${cut(squash(d.initializer.getText(sf)), 200)}`, members: [] })

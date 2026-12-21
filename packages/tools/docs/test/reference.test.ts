@@ -101,5 +101,4 @@ describe("release labels in the generated reference", () => {
     expect(details).toContain("readOutcome")
     expect(details).toContain("effect/FileSystem")
   })
-
 })
