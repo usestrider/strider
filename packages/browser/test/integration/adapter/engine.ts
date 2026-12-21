@@ -4176,18 +4176,20 @@ object:empty::before, b::before { content: "Generated" }
               backend,
               `<style>
 #zero { display: inline; width: 0; height: 0 }
-#ambiguous { display: block; width: 100px; height: 40px }
+#ambiguous, #matching { display: block; width: 100px; height: 40px }
 #zero::before { content: "Unpainted"; perspective-origin: 3px 7px }
 #ambiguous::after { content: "Generated"; perspective-origin: 3px 7px; transform-origin: 4px 6px }
+#matching i { display: contents }
+#matching i::before { content: "Matching"; perspective-origin: 3px 7px; transform-origin: 3px 7px }
 </style>
 <h1 data-t><object id="zero" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'">Plain <b>bold</b></object></h1>
-<h1 data-t><object id="ambiguous" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'">Plain <b>bold</b></object></h1>`
+<h1 data-t><object id="ambiguous" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'">Plain <b>bold</b></object></h1>
+<h1 data-t><object id="matching" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'">Suppressed <i role="button" aria-label="Suppressed label"></i></object></h1>`
             )
             const loaded = yield* call(
               `() => {
                 const zero = document.getElementById("zero")
-                const ambiguous = document.getElementById("ambiguous")
-                return zero.dataset.loaded === "true" && ambiguous.dataset.loaded === "true" &&
+                return Array.from(document.querySelectorAll("object")).every((object) => object.dataset.loaded === "true") &&
                   zero.clientWidth === 0 && zero.clientHeight === 0 &&
                   Array.from(document.querySelectorAll("b")).every((bold) => bold.getClientRects().length === 0)
               }`,
@@ -4195,7 +4197,10 @@ object:empty::before, b::before { content: "Generated" }
             )
             assert(loaded._tag === "Value" && loaded.value.type === "boolean" && loaded.value.value)
             const names = namesOf(yield* send(marked))
-            const texts = yield* Effect.forEach(["#zero", "#ambiguous"], (selector) =>
+            const suppressed = count(
+              yield* send({ op: "count", steps: [role("button", text("Suppressed label", true))] })
+            )
+            const texts = yield* Effect.forEach(["#zero", "#ambiguous", "#matching"], (selector) =>
               Effect.gen(function*() {
                 const snapshot = yield* send({
                   op: "snapshot",
@@ -4208,9 +4213,10 @@ object:empty::before, b::before { content: "Generated" }
                   child.name
                 )
               }))
-            assert.deepStrictEqual({ names, texts }, {
-              names: ["", "Generated"],
-              texts: [[], [{ _tag: "Accessible", value: "Generated" }]]
+            assert.deepStrictEqual({ names, suppressed, texts }, {
+              names: ["", "Generated", "Matching"],
+              suppressed: 0,
+              texts: [[], [{ _tag: "Accessible", value: "Generated" }], [{ _tag: "Accessible", value: "Matching" }]]
             })
           }), timeout)
 
