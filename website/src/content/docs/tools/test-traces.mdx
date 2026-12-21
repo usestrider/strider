@@ -98,6 +98,12 @@ recording after cleanup. Recording, export, and attachment failures log warnings
 result. Hard process termination cannot complete export. Vitest timeouts must leave enough time for cleanup;
 [set the test timeout](/docs/tools/testing#writing-a-test) for the operations your test runs.
 
+The adapter loads Browser's `Trace` module when it first records a context, and only on the `@usestrider/browser`
+versions it was tested with: the same major and minor as the version it was built with, and not lower. On another
+version, or where the module is missing or fails to load, it logs one warning per process,
+`VitestBrowser: failure tracing is unavailable`, with the reason, and the tests run untraced with their usual
+result, identity, and attachments. Tests that don't trace never load the module.
+
 Automatic tracing is off when `trace` is omitted, and creates no recordings without `withTest(context)`.
 It covers contexts created through the configured layer's ordinary `Browser.newContext` and `Browser.newPage`.
 Existing, default, and reclaimed contexts need explicit [`Trace.record`](/docs/tools/recordings#traces).

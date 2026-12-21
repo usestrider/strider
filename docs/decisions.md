@@ -1986,8 +1986,13 @@ captured test identity. The shared backend never owns a callback's recorder, so 
 their own metadata and attachments. Adapter recordings default to per-action screenshots, DOM snapshots and
 network capture, with screencast off; explicit settings can reduce capture, and disabling network requires
 disabling snapshots. These defaults make failed-test traces useful without changing direct `Trace.record` calls.
-Rejected: changing the general recording defaults, which adds capture cost outside tests, and owning recordings
-in the memoized browser layer, which shares one callback's identity with later callbacks.
+The adapter's stable parts don't depend on the experimental `Trace` module: `TraceOptions` spells out its own fields,
+and Trace is imported dynamically when a context is first enrolled, once per process, only on a Browser version
+with the major and minor the adapter was built with, and not lower. Otherwise one warning says why and tests run
+untraced with their usual result and attachments, so a change to Trace reaches only tests that trace.
+Rejected: changing the general recording defaults, which adds capture cost outside tests; owning recordings
+in the memoized browser layer, which shares one callback's identity with later callbacks; and importing Trace
+statically, which would stop every test, traced or not, from loading or type-checking when Trace changes.
 
 A trace captures an action in Playwright's three phases: before it, as it writes its first input, and after it, each
 with a screenshot under `screenshots: "perAction"` and DOM snapshots under `domSnapshots`, the target marked in the
