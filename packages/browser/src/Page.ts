@@ -1672,6 +1672,11 @@ export interface Page extends ReadonlyPage {
   /**
    * Goes back one history entry; `None` when there is none.
    *
+   * **Details**
+   *
+   * On Chromium, dismissing a `beforeunload` prompt that holds the traversal fails with
+   * `NavigationCanceled` and `why: "beforeunload"`. The current history entry and document stay active.
+   *
    * **Example** (Going back to the cart)
    *
    * ```ts import.meta.vitest
@@ -1691,6 +1696,11 @@ export interface Page extends ReadonlyPage {
   ): Effect.Effect<Option.Option<PageNavigation.PageNavigation>, PageError | Target.TargetGone | Deadline.Timeout>
   /**
    * Goes forward one history entry; `None` when there is none.
+   *
+   * **Details**
+   *
+   * On Chromium, dismissing a `beforeunload` prompt that holds the traversal fails with
+   * `NavigationCanceled` and `why: "beforeunload"`. The current history entry and document stay active.
    *
    * **Example** (Returning after going back)
    *

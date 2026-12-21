@@ -449,6 +449,8 @@ export interface NavigationEntry extends Kit.NavigationNode {
   failed: string | undefined
   /** The prompt's refusal and the frame's loading stop can arrive in either order. */
   beforeUnload: "open" | "stopped" | "dismissed" | undefined
+  /** Closes held for the outcome of an accepted prompt this navigation shared. */
+  pendingCloses?: ReadonlyArray<PageCloseRequest> | undefined
 }
 
 export const canRestore = (navigation: NavigationEntry): boolean =>
@@ -459,7 +461,7 @@ export interface BeforeUnloadAttempt {
   readonly source: FrameEntry | undefined
   readonly renderer: TargetEntry | undefined
   readonly confirmation: Deferred.Deferred<void, Adapter.AdapterError>
-  /** Requests already dispatched when the dialog closes. */
+  /** Closes carried from the previous prompt, or requests dispatched by the time this prompt is dismissed. */
   closes: ReadonlyArray<PageCloseRequest>
   navigation: NavigationEntry | undefined
   dismissedAt: number | undefined

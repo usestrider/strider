@@ -26,6 +26,7 @@ import {
   type FrameEntry,
   keepEndedFramesIfDeclared,
   type NavigationEntry,
+  type PageCloseRequest,
   pageCredentialsScope,
   type PageEntry,
   type RealmEntry,
@@ -132,17 +133,25 @@ export const finishBeforeUnload = (state: State, attempt: BeforeUnloadAttempt, t
     if (navigation.beforeUnload === "stopped") endRefusedNavigation(state, navigation)
     else navigation.beforeUnload = "dismissed"
   }
-  const page = initiator.page
-  for (const request of attempt.closes) {
+  refuseCloseRequests(state, initiator.page, attempt.closes, confirmedAt)
+  attempt.settled = true
+  state.buffer.onDelivered(() => Deferred.doneUnsafe(attempt.confirmation, Effect.void))
+}
+
+const refuseCloseRequests = (
+  state: State,
+  page: PageEntry,
+  requests: ReadonlyArray<PageCloseRequest>,
+  through: number
+): void => {
+  for (const request of requests) {
     if (
-      request.acknowledged === undefined || request.acknowledged > confirmedAt || !page.closeRequests?.includes(request)
+      request.acknowledged === undefined || request.acknowledged > through || !page.closeRequests?.includes(request)
     ) continue
     removeCloseRequest(page, request)
     const refusal = request.refusal
     if (refusal !== undefined) state.buffer.onDelivered(() => Deferred.doneUnsafe(refusal, Effect.void))
   }
-  attempt.settled = true
-  state.buffer.onDelivered(() => Deferred.doneUnsafe(attempt.confirmation, Effect.void))
 }
 
 /** A renderer can confirm its refusal before the frame's loss is folded, even if the reply's fiber is still waiting. */
@@ -328,6 +337,9 @@ export const commit = (
   evidence: string,
   received?: number | undefined
 ): DocumentEntry => {
+  if (navigation?.pendingCloses !== undefined && received !== undefined) {
+    refuseCloseRequests(state, frame.page, navigation.pendingCloses, received)
+  }
   holdForDocument(state, navigation)
   const old = frame.document
   // Releasing descendant responses during removal must not publish readiness for the document being replaced.
