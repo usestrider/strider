@@ -47,6 +47,8 @@
  */
 
 import * as Schema from "effect/Schema"
+import type * as Browser from "../Browser.ts"
+import type * as Adapter from "./adapter.ts"
 
 /**
  * How a query matches text. An expectation's string compares without case when it has `ignoreCase`; a regular
@@ -990,8 +992,10 @@ export const keepWindow = (early: boolean): string =>
     : `Object.defineProperty(globalThis, key, { value: Object.freeze({ early: false, closed, defaultPrevented, observe: () => {} }) }) `) +
   `} catch {} })();`
 
+type RenderedTableBox = "table-cell" | "table-caption" | null
+
 /** The engine. Self-contained: its source is evaluated in the page, with `renderText`'s. */
-export function engine(render: (root: SnapNode) => string) {
+export function engine(render: (root: SnapNode) => string, webkit: boolean, renderedTableBox: RenderedTableBox) {
   // Constructors
   // Each one the engine calls with `new`, taken once as the engine loads and shadowing the global of its name, so a
   // page that deletes or replaces one afterward changes nothing here. Where the engine shares the page's world, the
@@ -2304,6 +2308,76 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   // Hidden, visible
+  /** A fieldset lays out its first eligible legend as a block, even when its computed display stays inline. */
+  const renderedLegend = (element: HTMLLegendElement, style: CSSStyleDeclaration): boolean => {
+    const fieldset = dom.parentElement(element)
+    if (!(fieldset instanceof HTMLFieldSetElement) || getComputedStyle(fieldset).display === "contents") return false
+    const eligible = (style: CSSStyleDeclaration): boolean =>
+      style.display !== "none" && style.display !== "contents" && style.cssFloat === "none" &&
+      style.position !== "absolute" && style.position !== "fixed"
+    if (!eligible(style)) return false
+    for (
+      let sibling = dom.previousElementSibling(element);
+      sibling !== null;
+      sibling = dom.previousElementSibling(sibling)
+    ) {
+      if (sibling instanceof HTMLLegendElement && eligible(getComputedStyle(sibling))) return false
+    }
+    return true
+  }
+
+  /** HTML rendering can give an element an atomic inline box without changing its computed display. */
+  const atomicInline = (element: Element, style: CSSStyleDeclaration): boolean => {
+    // Stock WebKit reports inline-block for native buttons and selects. It keeps the contents of inline
+    // fieldsets and of buttons and selects styled inline with appearance: none.
+    if (
+      element instanceof HTMLButtonElement || element instanceof HTMLFieldSetElement ||
+      element instanceof HTMLSelectElement
+    ) return !webkit
+    if (element instanceof HTMLLegendElement) return renderedLegend(element, style)
+    if (
+      element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ||
+      element instanceof HTMLMeterElement || element instanceof HTMLProgressElement
+    ) return style.appearance !== "none"
+    // Replaced content can skip rendering even when the element reports inline. A broken image can fall back
+    // to non-replaced phrasing content. Chromium and Firefox render an inline object's fallback when it has
+    // no resource. A child window identifies an embedded document; there is no equivalent for an object image.
+    // Stock WebKit applies containment to the inline object's fallback too.
+    return element instanceof HTMLCanvasElement || element instanceof HTMLMediaElement ||
+      element instanceof HTMLIFrameElement || element instanceof HTMLEmbedElement ||
+      (element instanceof HTMLImageElement && element.naturalWidth > 0) ||
+      (element instanceof HTMLObjectElement && (webkit || element.contentWindow !== null))
+  }
+
+  /**
+   * Whether accessibility skips an element's contents. Content-visibility needs layout containment. For table cells
+   * and captions, use the browser's rendering behavior, including when all the content is text or pseudo-elements.
+   */
+  const skipsContent = (element: Element, style = getComputedStyle(element)): boolean => {
+    if (style.contentVisibility !== "hidden") return false
+    const display = style.display
+    if (display === "inline" || display === "inline list-item") return atomicInline(element, style)
+    return !NO_LAYOUT_CONTAINMENT.has(display)
+  }
+
+  const NO_LAYOUT_CONTAINMENT = new Set([
+    "none",
+    "contents",
+    "ruby",
+    "inline ruby",
+    "ruby-base",
+    "ruby-text",
+    "ruby-base-container",
+    "ruby-text-container",
+    "table-row",
+    "table-row-group",
+    "table-header-group",
+    "table-footer-group",
+    "table-column",
+    "table-column-group",
+    ...(renderedTableBox ? [renderedTableBox] : [])
+  ])
+
   /**
    * Whether a `display: contents` element shows what it holds. It has no box of its own, so it's judged by its
    * computed `visibility` and by its nearest flat-tree ancestor with a box: that one must not be `display: none`,
@@ -2327,7 +2401,9 @@ export function engine(render: (root: SnapNode) => string) {
         if (opacityProperty && style.opacity === "0") return false
         continue
       }
-      return style.contentVisibility !== "hidden" && dom.checkVisibility(current, {
+      // Actionability checks the boxed ancestor's content-visibility alongside its native visibility.
+      const skips = options === undefined ? skipsContent(current, style) : style.contentVisibility === "hidden"
+      return !skips && dom.checkVisibility(current, {
         contentVisibilityAuto: options?.contentVisibilityAuto ?? false,
         opacityProperty
       })
@@ -2366,8 +2442,7 @@ export function engine(render: (root: SnapNode) => string) {
   /**
    * Presence of an element inside a select: `absent` (pruning its subtree immediately) when the select itself is
    * hidden from accessibility, when the element or an ancestor below the select is `display: none`, or when an
-   * ancestor up to and including the select doesn't render its child or has a box (`display !== "contents"`) and skips
-   * its content (`content-visibility: hidden`, excluding its descendants rather than the ancestor itself); otherwise
+   * ancestor up to and including the select doesn't render its child or skips its content; otherwise
    * `shown` when the element's own computed `visibility` is `visible` and `hidden` when not, so a `visibility: hidden`
    * container inside a shown select still lets a walk reach a visible descendant.
    */
@@ -2381,7 +2456,7 @@ export function engine(render: (root: SnapNode) => string) {
       if (parent === null) break
       if (!rendersChild(parent, current)) return "absent"
       const parentStyle = getComputedStyle(parent)
-      if (parentStyle.display !== "contents" && parentStyle.contentVisibility === "hidden") return "absent"
+      if (skipsContent(parent, parentStyle)) return "absent"
       current = parent
       currentStyle = parentStyle
     }
@@ -2391,8 +2466,7 @@ export function engine(render: (root: SnapNode) => string) {
   /**
    * Whether an element inside a select is hidden: the select itself is hidden from accessibility, the element or an
    * ancestor below the select is `display: none`, an ancestor up to and including the select doesn't render its child
-   * or has a box (`display !== "contents"`) and skips its content (`content-visibility: hidden`, excluding its
-   * descendants rather than the ancestor itself), or the element's own computed `visibility` isn't `visible`.
+   * or skips its content, or the element's own computed `visibility` isn't `visible`.
    */
   const hiddenInSelect = (element: Element, select: Element): boolean => selectPresence(element, select) !== "shown"
 
@@ -2827,16 +2901,20 @@ export function engine(render: (root: SnapNode) => string) {
    * the context its children are read in.
    */
   const contentOf = (element: Element, child: NameContext): string => {
-    let content = cssContent(element, "::before") ?? ""
-    const own = cssContent(element)
+    const hidden = child.includeHidden || child.hiddenReference
+    const renders = hidden || !skipsContent(element)
+    let content = renders ? cssContent(element, "::before") ?? "" : ""
+    const own = renders ? cssContent(element) : undefined
     if (own !== undefined) {
       // Content on the element itself replaces its children.
       content += own
     } else {
-      for (const node of renderedChildNodes(element, child.includeHidden || child.hiddenReference)) {
-        if (node instanceof Element && SKIPPED.has(dom.localName(node))) continue
-        const name = nameOfNode(node, child)
-        content += runsInline(node) ? name : ` ${name} `
+      if (renders) {
+        for (const node of renderedChildNodes(element, hidden)) {
+          if (node instanceof Element && SKIPPED.has(dom.localName(node))) continue
+          const name = nameOfNode(node, child)
+          content += runsInline(node) ? name : ` ${name} `
+        }
       }
       // Elements it owns through aria-owns follow its children
       for (const target of referencedElements(element, "aria-owns")) {
@@ -2844,7 +2922,7 @@ export function engine(render: (root: SnapNode) => string) {
         content += runsInline(target) ? name : ` ${name} `
       }
     }
-    return content + (cssContent(element, "::after") ?? "")
+    return content + (renders ? cssContent(element, "::after") ?? "" : "")
   }
 
   const nameOfElementValue = (element: Element, context: NameContext): string => {
@@ -6777,25 +6855,22 @@ export function engine(render: (root: SnapNode) => string) {
       // As in a name, only an inline element's text runs into its neighbours'
       const separator = runsInline(node) ? "" : " "
       reader.text(separator, node)
-      if (shown) reader.text(cssContent(node, "::before") ?? "", node)
-      for (const child of renderedChildNodes(node)) visit(child, shown)
-      if (shown) reader.text(cssContent(node, "::after") ?? "", node)
-      visitOwned(node)
+      contents(node, shown)
       reader.text(separator, node)
     }
-    // The elements an element owns through aria-owns follow its children, unless where they are hides them
-    const visitOwned = (owner: Element) => {
-      for (const owned of reader.owns(owner)) {
-        if (!hiddenFromAccessibility(owned)) visit(owned, true, true)
+    const contents = (parent: Node, shown = true): void => {
+      if (!(parent instanceof Element)) {
+        for (const child of renderedChildNodes(parent)) visit(child, shown)
+        return
       }
-    }
-    const contents = (parent: Node): void => {
-      // Pseudo-element content is part of the text, as it is of a name
-      if (parent instanceof Element) reader.text(cssContent(parent, "::before") ?? "", parent)
-      for (const child of renderedChildNodes(parent)) visit(child, true)
-      if (parent instanceof Element) {
-        reader.text(cssContent(parent, "::after") ?? "", parent)
-        visitOwned(parent)
+      if (!skipsContent(parent)) {
+        if (shown) reader.text(cssContent(parent, "::before") ?? "", parent)
+        for (const child of renderedChildNodes(parent)) visit(child, shown)
+        if (shown) reader.text(cssContent(parent, "::after") ?? "", parent)
+      }
+      // Owned elements follow the parent's contents and are judged where they render.
+      for (const owned of reader.owns(parent)) {
+        if (!hiddenFromAccessibility(owned)) visit(owned, true, true)
       }
     }
     return { visit, contents }
@@ -6865,8 +6940,7 @@ export function engine(render: (root: SnapNode) => string) {
   /**
    * How the walk reads an element: `absent` when it and its subtree add nothing (including inside a select when the
    * select is hidden from accessibility, the element or an ancestor below the select is `display: none`, or an
-   * ancestor up to and including the select doesn't render its child or has a box (`display !== "contents"`) and skips
-   * its content with `content-visibility: hidden`, excluding its descendants rather than the ancestor itself),
+   * ancestor up to and including the select doesn't render its child or skips its content),
    * `inert` when it is inert, and otherwise whether it is shown or only holds what may be (`visibility: hidden`, a
    * `display: contents` element).
    */
@@ -6876,10 +6950,8 @@ export function engine(render: (root: SnapNode) => string) {
     const display = getComputedStyle(element).display
     if (display === "none") return "absent"
     // Nothing inside a closed select has a box, so selectPresence decides it from the select's hiddenness, display:
-    // none on the element or an ancestor below the select, child rendering and skipped content (content-visibility:
-    // hidden on a non-display: contents ancestor, excluding its descendants rather than the ancestor itself) up to and
-    // including the select, and the element's own visibility, as hiddenFromAccessibility does, pruning absent subtrees
-    // immediately
+    // none on the element or an ancestor below the select, child rendering and skipped content up to and including
+    // the select, and the element's own visibility, as hiddenFromAccessibility does.
     const select = selectOf(element)
     if (select !== null) return selectPresence(element, select)
     if (display !== "contents" && !dom.checkVisibility(element)) return "absent"
@@ -6898,8 +6970,9 @@ export function engine(render: (root: SnapNode) => string) {
     if (known !== undefined) return known
     // An aria-owns cycle reads as no text
     walk.texts.set(element, false)
-    const holds = showsText(cssContent(element, "::before")) || showsText(cssContent(element, "::after")) ||
-      renderedChildNodes(element).some((child) => textIn(child, true, walk, false)) ||
+    const holds = (!skipsContent(element) &&
+      (showsText(cssContent(element, "::before")) || showsText(cssContent(element, "::after")) ||
+        renderedChildNodes(element).some((child) => textIn(child, true, walk, false)))) ||
       (walk.owns.get(element) ?? []).some((owned) => !hiddenFromAccessibility(owned) && textIn(owned, true, walk, true))
     walk.texts.set(element, holds)
     return holds
@@ -6913,7 +6986,8 @@ export function engine(render: (root: SnapNode) => string) {
     const present = presence(node)
     if (present === "absent" || present === "inert") return false
     if (present === "hidden") {
-      return renderedChildNodes(node).some((child) => textIn(child, false, walk, false)) ||
+      return (!skipsContent(node) &&
+        renderedChildNodes(node).some((child) => textIn(child, false, walk, false))) ||
         (walk.owns.get(node) ?? []).some((child) => !hiddenFromAccessibility(child) && textIn(child, true, walk, true))
     }
     return !isNode(node, walk) && holdsText(node, walk)
@@ -7938,13 +8012,35 @@ export const installKey = "@usestrider/browser/engine/1"
 /** Drops the indentation of function source, which no line of it depends on, to stay within inspector packet limits. */
 const compact = (source: string): string => source.replace(/^[ \t]+/gm, "")
 
-/** Installs the engine in a realm, once: a function declaration for `evaluate`. */
-export const install = `function() {
+/** Arguments for installing the engine with the rendering behavior known from the browser connection. */
+export const installArguments = (info: Browser.Info): ReadonlyArray<Adapter.LocalValue> => {
+  const webkit = info.protocol === "webkit"
+  const product = info.product.toLowerCase()
+  const chromium = info.protocol === "cdp" || (info.protocol === "bidi" &&
+    ["chrome", "chromium", "msedge", "microsoftedge"].includes(product))
+  // Computed styles and geometry can be identical for shown and skipped pseudo-elements. Use the connection's
+  // browser identity once per install so reading names and snapshots requires no extra layout or DOM reads.
+  const renderedTableBox: RenderedTableBox = chromium
+    ? "table-caption"
+    : webkit || product === "firefox"
+    ? "table-cell"
+    : null
+  return [
+    { _tag: "Value", value: { type: "boolean", value: webkit } },
+    {
+      _tag: "Value",
+      value: renderedTableBox === null ? { type: "null" } : { type: "string", value: renderedTableBox }
+    }
+  ]
+}
+
+/** Installs the engine once. Its declaration takes the stock WebKit flag and the table box that renders its contents. */
+export const install = `function(webkit, renderedTableBox) {
   const key = Symbol.for(${JSON.stringify(installKey)});
   if (globalThis[key] === undefined) {
     Object.defineProperty(globalThis, key, { value: (${compact(engine.toString())})(${
   compact(renderText.toString())
-}), enumerable: false });
+}, webkit, renderedTableBox), enumerable: false });
   }
   return "installed";
 }`

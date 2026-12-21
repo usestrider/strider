@@ -70,7 +70,7 @@ const open = Effect.fnUntraced(function*(
     const prepared = yield* call(beforeInstall, [])
     assert(prepared._tag === "Value", prepared._tag === "Exception" ? prepared.text : "")
   }
-  const installed = yield* call(Engine.install, [])
+  const installed = yield* call(Engine.install, Engine.installArguments(adapter.info))
   assert(installed._tag === "Value", installed._tag === "Exception" ? installed.text : "")
   const send = Effect.fnUntraced(function*(request: Engine.Request) {
     const result = yield* call(Engine.run, [string(JSON.stringify(request))])
@@ -3650,6 +3650,225 @@ export const engine = (backend: Backend) =>
                 [{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Nested" }],
                 [{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Revealed" }]
               ]
+            )
+          }), timeout)
+
+        it.effect("omits skipped direct text and pseudo-elements from names and snapshots", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>
+.skip { content-visibility: hidden }
+.generated::before { content: "Before " }
+.generated::after { content: " After" }
+</style>
+<div class="skip generated" tabindex="0">Focusable</div>
+<button class="skip generated">Button</button>
+<div class="skip generated">Block</div>
+<button><span class="skip generated">Inline</span></button>
+<button class="skip generated" style="display:contents">Contents</button>
+<select><option class="skip">Option</option></select>`
+            )
+            const option = role("option", text("Option", true))
+            const query = (step: ReturnType<typeof role>) =>
+              send({ op: "count", steps: [step] }).pipe(Effect.map(count))
+            const namedOption = yield* query(option)
+            const hiddenOption = yield* query({ ...option, includeHidden: true })
+            const hiddenButton = yield* query(role("button", text("Before Button After", true), true))
+            const snapshots = yield* Effect.forEach([false, true], (interactivity) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+                assert(snapshot._tag === "Snapshot")
+                const summarize = (node: typeof snapshot.root): unknown => [
+                  node.role._tag === "Aria" ? node.role.role : node.role._tag,
+                  node.name._tag === "None" ? null : node.name.value,
+                  node.children.map(summarize)
+                ]
+                return snapshot.root.children.map(summarize)
+              }))
+            const children = [
+              ["button", null, []],
+              ["button", "Before Inline After", []],
+              ["button", "Before Contents After", []],
+              ["combobox", null, [["option", null, []]]]
+            ]
+            assert.deepStrictEqual(
+              { namedOption, hiddenOption, hiddenButton, snapshots },
+              {
+                namedOption: 0,
+                hiddenOption: 1,
+                hiddenButton: 1,
+                snapshots: [children, [["Inferred", null, []], ...children]]
+              }
+            )
+          }), timeout)
+
+        it.effect("retains hidden references and visible owned content when rendering is skipped", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>.skip { content-visibility: hidden }</style>
+<div id="shown" class="skip">Skipped label</div>
+<div class="skip"><div id="hidden" class="skip">Hidden <span>label</span></div></div>
+<button data-t aria-labelledby="shown" aria-label="Fallback"></button>
+<button data-t aria-labelledby="hidden"></button>
+<button data-t id="owner" class="skip" aria-owns="owned">Skipped owner text</button>
+<strong id="owned">Owned text</strong>`
+            )
+            const names = namesOf(yield* send(marked))
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "#owner" }],
+              interactivity: false,
+              depth: null
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(
+              [
+                names,
+                snapshot.root.children.map((child) =>
+                  child.role
+                )
+              ],
+              [["Fallback", "Hidden label", "Owned text"], [{ _tag: "Aria", role: "strong" }]]
+            )
+          }), timeout)
+
+        it.effect("reads the table cell and caption contents that the browser renders", () =>
+          Effect.gen(function*() {
+            const { adapter, send } = yield* open(
+              backend,
+              `<style>
+caption, td { content-visibility: hidden }
+.generated caption::before { content: "Generated caption" }
+.generated td::after { content: "Generated cell" }
+</style>
+<table data-t>
+  <caption>Direct caption</caption>
+  <tr><td data-t>Direct cell</td><td aria-label="Labelled cell">Direct snapshot text</td></tr>
+</table>
+<table data-t class="generated">
+  <caption></caption>
+  <tr><td data-t></td><td aria-label="Labelled cell"></td></tr>
+</table>`
+            )
+            const chromium = adapter.info.protocol === "cdp"
+            const caption = (value: string) =>
+              chromium ? value : ""
+            const cell = (value: string) =>
+              chromium ? "" : value
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const entries = (node: typeof snapshot.root): Array<readonly [string, string]> => {
+              const children = node.children.flatMap(entries)
+              if (node.role._tag !== "Aria" || !["table", "caption", "cell", "text"].includes(node.role.role)) {
+                return children
+              }
+              return [[node.role.role, node.name._tag === "None" ? "" : node.name.value], ...children]
+            }
+            assert.deepStrictEqual(
+              [namesOf(yield* send(marked)), entries(snapshot.root)],
+              [
+                [caption("Direct caption"), cell("Direct cell"), caption("Generated caption"), cell("Generated cell")],
+                [
+                  ["table", caption("Direct caption")],
+                  ["caption", ""],
+                  ...(chromium ? [["text", "Direct caption"]] : []),
+                  ["cell", cell("Direct cell")],
+                  ["cell", "Labelled cell"],
+                  ...(chromium ? [] : [["text", "Direct snapshot text"]]),
+                  ["table", caption("Generated caption")],
+                  ["caption", ""],
+                  ...(chromium ? [["text", "Generated caption"]] : []),
+                  ["cell", cell("Generated cell")],
+                  ["cell", "Labelled cell"],
+                  ...(chromium ? [] : [["text", "Generated cell"]])
+                ]
+              ]
+            )
+          }), timeout)
+
+        it.effect("reads skipped content by whether the box is atomic, not by its computed display alone", () =>
+          Effect.gen(function*() {
+            // A button is an atomic inline box even when its computed display stays inline, so its contents are
+            // skipped; an inline list item is a non-atomic inline box, so its contents render.
+            const { adapter, send } = yield* open(
+              backend,
+              `<style>.skip { content-visibility: hidden }</style>
+<button data-t class="skip" style="display:inline">Inline button</button>
+<button data-t><span class="skip" style="display:inline list-item">List item</span></button>
+<button data-t class="skip" style="display:inline; appearance:none">Styled button</button>
+<select class="skip" style="display:inline"><option>Inline select option</option></select>`
+            )
+            assert.deepStrictEqual(
+              [
+                namesOf(yield* send(marked)),
+                count(yield* send({ op: "count", steps: [role("option", text("Inline select option"))] }))
+              ],
+              [["", "List item", adapter.info.protocol === "webkit" ? "Styled button" : ""], 0]
+            )
+          }), timeout)
+
+        it.effect("skips the direct text of an inline fieldset, whose box is atomic", () =>
+          Effect.gen(function*() {
+            // A fieldset displayed inline lays out as an inline block, though Chromium and Firefox compute its display
+            // as inline, so its contents are skipped; stock WebKit lays it out as a non-atomic inline box and renders
+            // them.
+            const { adapter, send } = yield* open(
+              backend,
+              `<style>
+fieldset { display: inline; content-visibility: hidden }
+fieldset[data-t]::before { content: "Before " }
+</style>
+<fieldset>Fieldset text</fieldset>
+<fieldset data-t><legend>Legend</legend>Named fieldset text</fieldset>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Legend"])
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const texts = snapshot.root.children.map((group) =>
+              group.children.map((child) =>
+                child.name
+              )
+            )
+            assert.deepStrictEqual(
+              texts,
+              adapter.info.protocol === "webkit"
+                ? [
+                  [{ _tag: "Accessible", value: "Fieldset text" }],
+                  [{ _tag: "Accessible", value: "Before Legend Named fieldset text" }]
+                ]
+                : [[], []]
+            )
+          }), timeout)
+
+        it.effect("skips inline replaced contents while preserving rendered object fallback", () =>
+          Effect.gen(function*() {
+            const { adapter, send } = yield* open(
+              backend,
+              `<style>canvas, object { display: inline; content-visibility: hidden }</style>
+<div data-t role="heading" aria-level="1"><canvas>Canvas fallback</canvas></div>
+<div data-t role="heading" aria-level="1"><object>Object fallback</object></div>
+<div data-t role="heading" aria-level="1"><object data="about:blank">Object with a document</object></div>`
+            )
+            assert.deepStrictEqual(
+              namesOf(yield* send(marked)),
+              ["", adapter.info.protocol === "webkit" ? "" : "Object fallback", ""]
+            )
+          }), timeout)
+
+        it.effect("skips the inline rendered legend's content while retaining an ordinary legend", () =>
+          Effect.gen(function*() {
+            const { adapter, send } = yield* open(
+              backend,
+              `<style>legend { display: inline; content-visibility: hidden }</style>
+<fieldset data-t><legend title="Rendered legend title">Rendered legend text</legend></fieldset>
+<fieldset><legend>First legend</legend><legend data-t role="heading" aria-level="1">Second legend</legend></fieldset>`
+            )
+            // Chromium and stock WebKit compute both legends' display to block. Firefox leaves them inline.
+            assert.deepStrictEqual(
+              namesOf(yield* send(marked)),
+              ["Rendered legend title", adapter.info.protocol === "bidi" ? "Second legend" : ""]
             )
           }), timeout)
 

@@ -356,7 +356,7 @@ export const makeEngineRealms = (model: Model.Model): Effect.Effect<EngineRealms
       const realm = yield* model.adapter.realm(document, yield* engineWorld({ model }))
       const installed = yield* model.adapter.evaluate(realm, {
         functionDeclaration: Engine.install,
-        arguments: [],
+        arguments: Engine.installArguments(model.adapter.info),
         awaitPromise: false,
         result: "value",
         userActivation: false
