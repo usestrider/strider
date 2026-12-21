@@ -28,6 +28,16 @@ console.log(JSON.stringify(failed))
 `
 
 describe("Modules", () => {
+  it("loads the network response implementation before its public module", () => {
+    const entry = new URL("src/internal/networkResponse.ts", root).href
+    const output = execFileSync(
+      process.execPath,
+      ["--input-type=module", "--no-warnings", "--eval", loader, JSON.stringify([entry])],
+      { encoding: "utf8" }
+    )
+    assert.deepStrictEqual(JSON.parse(output), [])
+  })
+
   it("loads every entry point in Node", () => {
     assert.include(entryPoints, new URL("src/index.ts", root).href)
     assert.include(entryPoints, new URL("src/chromium/index.ts", root).href)
