@@ -11,6 +11,7 @@ import { sections } from "../../../../features/reference/sections.ts"
 import type { Entry } from "../../../../features/reference/view.ts"
 import { kindLetter, moduleView } from "../../../../features/reference/view.ts"
 import DocShell from "../../../../layouts/DocShell.astro"
+import { versioningPage } from "../../../../../../packages/tools/docs/src/labels.ts"
 
 export const getStaticPaths = async () =>
   (await getCollection("reference")).map((entry) => ({
@@ -47,7 +48,7 @@ const section = sections[entry.data.section as SectionKey]
   <h1 class="mt-2 font-display text-[3rem] leading-tight font-normal">{view.name}</h1>
   <p class="mt-1 mb-6 flex flex-wrap items-center gap-x-4 gap-y-2 font-sans text-[0.85rem] text-labels">
     <span class="font-mono text-[0.8rem] text-ink">{view.module}</span>
-    {view.stability !== undefined && view.stability !== "stable" && <span class="tag">{view.stability}</span>}
+    <a class="tag" href={`${versioningPage}#stability`} title="Stability">{view.stability}</a>
     <span>{view.count} exports</span>
     {view.since !== undefined && <span>Since {view.since}</span>}
   </p>
