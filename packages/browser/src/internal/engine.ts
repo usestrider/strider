@@ -1148,7 +1148,6 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     offsetHeight: getter(HTMLElement.prototype, "offsetHeight"),
     tabIndex: getter(HTMLElement.prototype, "tabIndex"),
     innerText: getter(HTMLElement.prototype, "innerText"),
-    objectContentWindow: getter(HTMLObjectElement.prototype, "contentWindow"),
     activeElement: getter(Document.prototype, "activeElement"),
     setSelectionRange: method(HTMLInputElement.prototype, "setSelectionRange"),
     modifySelection: method(Selection.prototype, "modify"),
@@ -1732,20 +1731,16 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const objectFallback = new Map<HTMLObjectElement, boolean>()
 
   /**
-   * An object with a child window displays an embedded document. For other objects, look for laid-out fallback
-   * children, or an inline box whose width or height stays automatic. A replaced inline object reports used
-   * dimensions. This also recognizes inline fallback made entirely of pseudo-elements, which have no DOM boxes
-   * to inspect and report authored styles even when absent. With neither signal, omit the fallback.
+   * DOM fallback is laid out when a flat-tree child has a box, or when an inline object's dimension stays
+   * automatic. Its client size alone is inconclusive, since a replaced image can have zero size. A child window
+   * can outlive an embedded document's display in WebKit. Generated text is checked separately.
    */
   const rendersObjectFallback = (object: HTMLObjectElement): boolean => {
     const known = objectFallback.get(object)
     if (known !== undefined) return known
-    let renders = false
-    if (dom.objectContentWindow(object) === null) {
-      const style = getComputedStyle(object)
-      renders = (style.display === "inline" && (style.width === "auto" || style.height === "auto") &&
-        dom.checkVisibility(object)) || flatChildNodes(object).some(hasFallbackBox)
-    }
+    const style = getComputedStyle(object)
+    const renders = (style.display === "inline" && (style.width === "auto" || style.height === "auto") &&
+      dom.checkVisibility(object)) || flatChildNodes(object).some(hasFallbackBox)
     objectFallback.set(object, renders)
     return renders
   }
@@ -2885,6 +2880,15 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   }
 
   /**
+   * A replaced inline object can have a nonzero client size. Otherwise the pseudo-element's origins supply
+   * evidence: an unresolved percentage means it has no layout box. Both origins can also be authored in pixels,
+   * so in that case keep the generated string without treating it as evidence for any DOM children.
+   */
+  const readsObjectPseudo = (object: HTMLObjectElement, style: CSSStyleDeclaration): boolean =>
+    !(getComputedStyle(object).display === "inline" && (dom.clientWidth(object) > 0 || dom.clientHeight(object) > 0)) &&
+    !style.perspectiveOrigin.includes("%") && !style.transformOrigin.includes("%")
+
+  /**
    * The CSS content an element or one of its pseudo-elements contributes to a name, or `undefined` for none. A
    * `display: none` or `visibility: hidden` pseudo-element contributes nothing, and one that isn't inline is
    * separated by spaces.
@@ -2892,7 +2896,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const cssContent = (
     element: Element,
     pseudo?: "::before" | "::after",
-    hidden = false
+    hidden = false,
+    object = element instanceof HTMLObjectElement ? element : undefined
   ): string | undefined => {
     const style = getComputedStyle(element, pseudo)
     const value = style.content
@@ -2900,8 +2905,31 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (style.display === "none" || style.visibility === "hidden") return undefined
     const content = parseCssContent(element, value, pseudo !== undefined)
     if (content === undefined || pseudo === undefined) return content
-    if (!hidden && element instanceof HTMLObjectElement && !rendersObjectFallback(element)) return undefined
+    if (!hidden && object !== undefined && !rendersObjectFallback(object) && !readsObjectPseudo(object, style)) {
+      return undefined
+    }
     return style.display === "inline" || style.display === "" ? content : ` ${content} `
+  }
+
+  /** With no DOM fallback boxes, only generated strings on boxless children can contribute. */
+  const generatedObjectChildren = (element: Element): string => {
+    if (!(element instanceof HTMLObjectElement) || rendersObjectFallback(element)) return ""
+    const read = (parent: Element): string => {
+      let value = ""
+      for (const child of flatChildNodes(parent)) {
+        if (
+          !(child instanceof Element) || getComputedStyle(child).display !== "contents" ||
+          SKIPPED.has(dom.localName(child)) || dom.getAttribute(child, "aria-hidden") === "true" || inert(child)
+        ) {
+          continue
+        }
+        value += cssContent(child, "::before", false, element) ?? ""
+        value += read(child)
+        value += cssContent(child, "::after", false, element) ?? ""
+      }
+      return value
+    }
+    return read(element)
   }
 
   const nameOfNode = (node: Node, context: NameContext): string => {
@@ -2955,6 +2983,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       content += own
     } else {
       if (renders) {
+        if (!hidden) content += generatedObjectChildren(element)
         for (const node of renderedChildNodes(element, hidden)) {
           if (node instanceof Element && SKIPPED.has(dom.localName(node))) continue
           const name = nameOfNode(node, child)
@@ -6910,7 +6939,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         return
       }
       if (!skipsContent(parent)) {
-        if (shown) reader.text(cssContent(parent, "::before") ?? "", parent)
+        if (shown) {
+          reader.text(cssContent(parent, "::before") ?? "", parent)
+          reader.text(generatedObjectChildren(parent), parent)
+        }
         for (const child of renderedChildNodes(parent)) visit(child, shown)
         if (shown) reader.text(cssContent(parent, "::after") ?? "", parent)
       }
@@ -7018,6 +7050,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     walk.texts.set(element, false)
     const holds = (!skipsContent(element) &&
       (showsText(cssContent(element, "::before")) || showsText(cssContent(element, "::after")) ||
+        showsText(generatedObjectChildren(element)) ||
         renderedChildNodes(element).some((child) => textIn(child, true, walk, false)))) ||
       (walk.owns.get(element) ?? []).some((owned) => !hiddenFromAccessibility(owned) && textIn(owned, true, walk, true))
     walk.texts.set(element, holds)
