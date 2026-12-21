@@ -179,13 +179,13 @@ importers:
         specifier: ^0.87.5
         version: 0.87.5
       '@effect/platform-node':
-        specifier: ^4.2.1
+        specifier: ~4.2.1
         version: 4.2.1(effect@4.2.1)(redis@6.3.0)
       '@effect/tsgo':
         specifier: ^0.77.1
         version: 0.77.1
       '@effect/vitest':
-        specifier: ^4.2.1
+        specifier: ~4.2.1
         version: 4.2.1(effect@4.2.1)(vitest@5.0.5(@types/node@26.6.5)(vite@8.3.4(@types/node@26.6.5)(jiti@2.7.0)(yaml@2.9.1)))
       '@types/node':
         specifier: ^26.6.5
@@ -206,7 +206,7 @@ importers:
         specifier: ^0.64.0
         version: 0.64.0
       effect:
-        specifier: ^4.2.1
+        specifier: ~4.2.1
         version: 4.2.1
       oxlint:
         specifier: ^1.89.0
@@ -227,13 +227,13 @@ importers:
   packages/browser:
     devDependencies:
       '@effect/platform-node':
-        specifier: ^4.2.1
+        specifier: ~4.2.1
         version: 4.2.1(effect@4.2.1)(redis@6.3.0)
       '@usestrider/utils':
         specifier: workspace:^
         version: link:../tools/utils
       effect:
-        specifier: ^4.2.1
+        specifier: ~4.2.1
         version: 4.2.1
       typescript-js-api:
         specifier: npm:typescript@~6.0.3
@@ -242,19 +242,19 @@ importers:
   packages/cli:
     dependencies:
       '@effect/platform-node':
-        specifier: ^4.2.1
+        specifier: ~4.2.1
         version: 4.2.1(effect@4.2.1)(redis@6.3.0)
       '@usestrider/browser':
         specifier: workspace:^
         version: link:../browser
       effect:
-        specifier: ^4.2.1
+        specifier: ~4.2.1
         version: 4.2.1
 
   packages/scenarios:
     devDependencies:
       '@effect/platform-node':
-        specifier: ^4.2.1
+        specifier: ~4.2.1
         version: 4.2.1(effect@4.2.1)(redis@6.3.0)
       '@types/node':
         specifier: ^26.6.5
@@ -266,7 +266,7 @@ importers:
         specifier: 7.4.2
         version: 7.4.2(@astrojs/markdown-remark@7.3.4)(@types/node@26.6.5)(jiti@2.7.0)(yaml@2.9.1)
       effect:
-        specifier: ^4.2.1
+        specifier: ~4.2.1
         version: 4.2.1
       playwright-core:
         specifier: 1.64.1
@@ -281,10 +281,10 @@ importers:
   packages/tools/codegen:
     dependencies:
       '@effect/platform-node':
-        specifier: ^4.2.1
+        specifier: ~4.2.1
         version: 4.2.1(effect@4.2.1)(redis@6.3.0)
       effect:
-        specifier: ^4.2.1
+        specifier: ~4.2.1
         version: 4.2.1
       typescript:
         specifier: ~6.0.3
@@ -293,7 +293,7 @@ importers:
   packages/tools/docs:
     dependencies:
       effect:
-        specifier: ^4.2.1
+        specifier: ~4.2.1
         version: 4.2.1
       glob:
         specifier: ^13.0.6
@@ -328,7 +328,7 @@ importers:
         specifier: workspace:^
         version: link:../tools/utils
       effect:
-        specifier: ^4.2.1
+        specifier: ~4.2.1
         version: 4.2.1
       vitest:
         specifier: ^5.0.5
@@ -398,7 +398,7 @@ importers:
         specifier: 2.0.0-beta.85
         version: 2.0.0-beta.85(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.3.0))(@types/node@26.6.5)(alchemy@2.0.0-beta.85(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.3.0))(effect@4.2.1)(vite@8.3.4(@types/node@26.6.5)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.4))(effect@4.2.1)(typescript@6.0.3)(vite@8.3.4(@types/node@26.6.5)(jiti@2.7.0)(yaml@2.9.1))
       '@effect/platform-node':
-        specifier: ^4.2.1
+        specifier: ~4.2.1
         version: 4.2.1(effect@4.2.1)(redis@6.3.0)
       '@types/hast':
         specifier: ^3.0.5
@@ -416,7 +416,7 @@ importers:
         specifier: 2.0.0-beta.85
         version: 2.0.0-beta.85(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.3.0))(effect@4.2.1)(vite@8.3.4(@types/node@26.6.5)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.4)
       effect:
-        specifier: ^4.2.1
+        specifier: ~4.2.1
         version: 4.2.1
 
 packages:

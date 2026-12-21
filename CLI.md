@@ -34,16 +34,19 @@ interface SessionSpec {                                   // what `strider start
 type Handle = PageHandle | WaitHandle | DownloadHandle | RegistrationHandle   // p1, w1, d1, r1: per session, printed on acquisition
                                                           // a page takes its --name instead of p1 when given one
 
-interface CommandResult {                                 // a Schema: text by default; --json is its encoding, NDJSON (effect/encoding) for streams
-  readonly page: Option<PageHandle>                       // every line names its page
+interface CommandResult {                                 // text by default; --json prints it as one line of JSON
+  readonly page?: PageHandle                              // the page the command names; absent for one that names none
   readonly outcome:
-    | { readonly _tag: "Ok"; readonly value: string }
-    | { readonly _tag: "Failed"; readonly tag: string; readonly hint: string; readonly dispatch: Diagnostics.DispatchState }
-  readonly elapsed: Duration
-  readonly acquired: ReadonlyArray<Handle>
-  readonly sinceLast: ReadonlyArray<DigestEntry>          // navigations, popups, dialogs and who decided them, downloads,
+    | { readonly _tag: "Ok"; readonly value: unknown }    // the tool's outcome
+    | { readonly _tag: "Failed"                           // the failure's own fields, spread beside the tag
+        readonly error: string                            // the error's tag
+        readonly reason?: string                          // its reason's tag, when it has one
+        readonly message: string                          // with the hint
+        readonly sinceLast?: ReadonlyArray<string> }      // what happened since the previous call, when the failure left some of it unreported
+  readonly elapsed: string                                // "412 ms"
+  readonly sinceLast?: ReadonlyArray<string>              // Ok only: navigations, popups, dialogs and who decided them, downloads,
                                                           // uncaught exceptions, console errors, failed requests, validation observed during clicks, crashes, latched waits
-  readonly files: ReadonlyArray<FilePath.Local>           // screenshots, snapshots, traces: written to artifacts/, only the path printed
+  readonly files?: ReadonlyArray<FilePath.Local>          // Ok only, possibly empty: the paths of the artifacts the command wrote, such as screenshots, snapshots, and traces
 }
 
 // CurrentSession, from "@usestrider/browser/cli"
@@ -283,7 +286,7 @@ A page the segment opens itself belongs to the segment's scope, and closes with 
 - **It runs in its own scope, like a script.** Its routes, handlers, and waits end with it. Handles it returns are named into the session; a page it opened itself closes with the segment unless it keeps it with `CurrentSession.keep`, which is the explicit transfer CONCEPTS.md §3 defines (Q173).
 - **Results are printed.** Plain output is `ran /tmp/x.ts → {"status":200}`; a direct page is `→ p2`. A value preview longer than 4,096 characters ends with a truncation notice. `--json` prints `{ "file": "…", "value": …, "handles": { "p2": { "type": "page", "id": "…" } }, "durationMs": … }` without truncation. Pages nested in returned data become their session names. Values follow evaluation's serialization rules: ordinary JSON stays ordinary; `undefined`, bigint, non-finite numbers, negative zero, dates, regular expressions, maps, and sets use evaluation-style `{ "type": …, "value": … }` tags (`undefined` has no `value`). Functions and symbols in objects, maps, and sets are omitted; array positions become tagged `undefined`. A cycle, unsupported value, or top-level function or symbol fails with `NotSerializable` and its path. Read a `JSHandle` inside the segment before returning it.
 - **Capture applies before output.** Named secrets become their placeholders and `Redacted` stays masked. With `--capture strict`, arbitrary return data is replaced with `•••`, since it no longer identifies the field it came from; direct page handles and the handles table remain available. Strict capture also masks failure messages and hints.
-- **Failures retain context.** JSON failures go to stderr with `file`, `error`, optional `reason` and `hint`, `phase` (`load`, `arguments`, `execute`, or `serialize`), the failed browser `step` when known, and `durationMs`. Plain failures include the same context. An arbitrary JavaScript statement has no browser operation name; its phase is reported without inventing a step. Completed actions are not rolled back.
+- **Failures retain context.** JSON failures go to stderr with `file`, `error`, optional `reason`, `message`, optional `hint`, `phase` (`load`, `arguments`, `execute`, or `serialize`), the failed browser `step` when known, and `durationMs`. Plain failures include the same context. An arbitrary JavaScript statement has no browser operation name; its phase is reported without inventing a step. Completed actions are not rolled back.
 - **Imports resolve from the segment file.** Keep it inside the project that installs the same Strider and Effect versions as the daemon. A file in `/tmp` does not inherit the daemon's `node_modules`; move it into that project or make those dependencies resolvable from its directory.
 - **Segments use locators, not refs.** A ref only means something inside its session.
 
@@ -293,6 +296,41 @@ A page the segment opens itself belongs to the segment's scope, and closes with 
 **Client**
 - **`strider` forwards argv to the daemon as an `effect/rpc` call.** Every caller, the command, `strider mcp`, `strider sessions`, and `start --fork`, uses one RPC client, so the protocol is one typed group and Ctrl-C is the call's interruption. The daemon parses the command and holds the model. A forwarded command loads only the client, about 175 ms a command where the Effect-free client of revision 5.25 took about 45 ms (docs/decisions.md, Agents).
 - **Packaging** is the `@usestrider/browser/cli` subpath plus a `bin`, not a separate package (revision 5.10).
+
+## Compatibility from 1.0
+
+Until 1.0 the command is `unstable`, as `.changeset/README.md` says: a breaking change ships in a minor release. From
+1.0 the documented `strider` command is stable, whether it runs through `@usestrider/cli`'s launcher or
+`@usestrider/browser`'s own bin, and a breaking change to it is a major release of both packages, after the
+deprecation notice the [release policy](.changeset/README.md#deprecation-and-removal) sets. A flag, command, or format
+being deprecated says so in help and in this document; a warning, if any, goes to stderr, never into machine-readable
+output or the exit code.
+
+**Covered**
+- **Invocation.** Command names, positional arguments, aliases, flag names, their meanings and defaults, and the
+  environment it reads: `start`, `browsers`, `sessions`, `prune`, `agent instructions`, `mcp`, and the session
+  commands (`pages`, `snapshot`, `find`, `screenshot`, `goto`, `back`, `click`, `fill`, `press`, `select`, `scroll`,
+  `next`, `await`, `expect`, `history`, `route`, `dialog handle`, `remove`, `page new`, `page name`, `page viewport`,
+  `tabs`, `control`, `release`, `eval`, `run`, `state save`, `video start`, `video stop`, `export test`, and `stop`),
+  with `-s`/`--session`, `STRIDER_SESSION`, and `-p`/`--page`.
+- **Results.** What goes to stdout and to stderr, the fields and tags of `--json` output, what each exit
+  status means, the documented structure of text output, the meaning of session, page, wait, download, and
+  registration handles, and the MCP tools' names and input and result schemas. Help, agent instructions, and
+  messages for people may be reworded. The machine-readable shapes a script can rely on are `CommandResult`, under
+  Top data models, for the commands the toolkit's tools run, and the result and failure of `run` and `eval`, under Contracts (Segments) and
+  Browser evaluation; the MCP tools' schemas are the toolkit's, which `strider mcp` lists.
+- **Saved inputs and outputs.** Files `state save` writes stay readable through `--state`; `--fork` keeps its
+  documented behavior; documented session and artifact paths and formats, the capture policy, and session cleanup
+  hold. Programs `export test` writes and scripts `run` runs use the public API, whose own compatibility applies.
+  Videos and traces keep the documented command behavior and container. The records inside a trace follow the
+  library's `Trace` module, which is `experimental`, so they may change in a minor release.
+- **Upgrading.** A new release can manage sessions a supported earlier one started. When a major can't, its release
+  notes give a drain and restart path that stops the old sessions with the old binary before upgrading.
+
+**Not covered**
+- The daemon's private RPC methods, its `__daemon` entry, the encoding of its lock and socket files, and its process
+  bookkeeping. They may change in any release, and nothing outside Strider should call or read them.
+- Undocumented output, such as diagnostic text the documentation never describes.
 
 ## Built
 
