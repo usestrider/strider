@@ -6,11 +6,12 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, type Page } from "@usestrider/browser"
+import { Browser, Deadline, Expect, type Page } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import { site } from "../adapter/harness.ts"
 import { chromiumStartable } from "./connectionState.ts"
 
@@ -74,6 +75,30 @@ describe("Chromium connected frames", () => {
           { inspect: expected, control: expected },
           "the client that connected"
         )
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    timeout
+  )
+
+  it.live(
+    "commits a 404 response on the first reload of an attached error document",
+    () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const { endpoint } = yield* startable.start
+        const first = yield* connect(endpoint)
+        const loaded = yield* first.newPage()
+        yield* loaded.goto(`${origin}/empty-status?status=404`)
+        const errorUrl = "chrome-error://chromewebdata/"
+        yield* loaded.pipe(Expect.toHaveURL(errorUrl), Deadline.within("5 seconds"))
+
+        const second = yield* connect(endpoint)
+        const pages = yield* second.pages
+        const tabs = yield* Effect.filter(pages, (page) => Effect.map(page.url, (url) => url === errorUrl))
+        assert.strictEqual(tabs.length, 1, "the connecting client lists the error page once")
+        const page = yield* tabs[0]!.control
+        const reloaded = yield* page.reload().pipe(Deadline.within("2 seconds"))
+        assert(reloaded._tag === "Committed" && Option.isSome(reloaded.response), String(reloaded))
+        assert.strictEqual(reloaded.response.value.status, 404)
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     timeout
   )
