@@ -566,7 +566,7 @@ export const next: {
     Subscription.SubscriptionError,
     Scope.Scope | PR
   >
-} = CallTime.atCallTime(3, () => NetworkResponseImpl.next) as typeof next
+} = CallTime.atCallTime("next", 3, () => NetworkResponseImpl.next) as typeof next
 
 /**
  * Subscribes to responses and emits every match from now on, with bodies when `body` is given.
@@ -648,7 +648,7 @@ export const stream: {
     Subscription.SubscriptionError,
     Scope.Scope | PR
   >
-} = CallTime.atCallTime(3, () => NetworkResponseImpl.stream) as typeof stream
+} = CallTime.atCallTime("stream", 3, () => NetworkResponseImpl.stream) as typeof stream
 
 /**
  * Reads the responses the target's event log kept (`UserContext.Options.eventLog`), without their bodies; never

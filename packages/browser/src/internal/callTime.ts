@@ -5,8 +5,11 @@
  */
 
 /**
- * A function that calls `get()`'s function with the arguments exactly as it was called, and reports `length` as its
- * arity, as the implementation's does, so that `dual` and other readers of `length` see what they would have.
+ * A function that calls `get()`'s function with the arguments exactly as it was called, and reports `name` and
+ * `length` as the implementation's, so that `dual` and other readers of them see what they would have.
  */
-export const atCallTime = <F extends (...args: Array<any>) => any>(length: number, get: () => F): F =>
-  Object.defineProperty((...args: Array<unknown>) => get()(...args), "length", { value: length }) as unknown as F
+export const atCallTime = <F extends (...args: Array<any>) => any>(name: string, length: number, get: () => F): F =>
+  Object.defineProperties((...args: Array<unknown>) => get()(...args), {
+    name: { value: name, configurable: true },
+    length: { value: length, configurable: true }
+  }) as unknown as F

@@ -445,7 +445,7 @@ export const next: {
     Subscription.SubscriptionError,
     Scope.Scope | PR
   >
-} = CallTime.atCallTime(3, () => NetworkRequestImpl.next) as typeof next
+} = CallTime.atCallTime("next", 3, () => NetworkRequestImpl.next) as typeof next
 
 /**
  * Subscribes to requests and emits every match from now on, decoding bodies when requested.
@@ -500,7 +500,7 @@ export const stream: {
     Subscription.SubscriptionError,
     Scope.Scope | PR
   >
-} = CallTime.atCallTime(3, () => NetworkRequestImpl.stream) as typeof stream
+} = CallTime.atCallTime("stream", 3, () => NetworkRequestImpl.stream) as typeof stream
 
 /**
  * Reads the requests the target's event log kept (`UserContext.Options.eventLog`); never waits.
