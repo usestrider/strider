@@ -13,7 +13,8 @@ Documentation-only changes, tests and refactors that preserve public behavior do
 
 ### Before 1.0
 
-Follow [Effect's stability policy](https://github.com/Effect-TS/effect/blob/main/.agents/skills/changesets/authoring.md):
+Follow
+[Effect's stability policy](https://github.com/Effect-TS/effect/blob/main/.agents/skills/changesets/authoring.md):
 
 - `stable`, or no stability classification: compatible fixes are `patch`, compatible additions are `minor`, and
   breaking changes are `major`.
@@ -74,8 +75,8 @@ included, keep working, and encoded formats and their decoders keep their guaran
 
 #### Effect versions
 
-`@usestrider/browser`'s `effect` peer and optional `@effect/platform-node` peer, `@usestrider/vitest`'s `effect`
-peer, and `@usestrider/cli`'s dependencies on both are bounded to the Effect minors Strider is tested on, as `~4.2.1`. Some
+`@usestrider/browser`'s `effect` peer and optional `@effect/platform-node` peer, `@usestrider/vitest`'s `effect` peer,
+and `@usestrider/cli`'s dependencies on both are bounded to the Effect minors Strider is tested on, as `~4.2.1`. Some
 stable signatures use Effect types that Effect marks unstable, which Effect may change in a minor.
 
 - A Strider `minor` may admit a newer Effect minor once every combination the peers allow is tested. Prefer widening
@@ -96,8 +97,9 @@ stable signatures use Effect types that Effect marks unstable, which Effect may 
 - Each release supports the browser builds it was tested on, published per backend and platform. A `minor` may move
   to newer builds or raise the oldest supported one, with a release note naming the old and new builds. A `patch`
   keeps every build its minor line supports. Ending support for a backend or platform is a `major`.
-- Raising the minimum Vitest, Node, or TypeScript version, dropping a supported version of one, or narrowing the `@usestrider/browser` peer of a stable
-  `@usestrider/vitest`, is a `major`. Widening one to a newly verified version is a `minor`.
+- Raising the minimum Vitest, Node, or TypeScript version, dropping a supported version of one, or narrowing the
+  `@usestrider/browser` peer of a stable `@usestrider/vitest`, is a `major`. Widening one to a newly verified version is
+  a `minor`.
 
 #### Telemetry
 
@@ -121,9 +123,9 @@ are not part of it.
 1. Deprecate a stable API in a generally available `minor`, and keep it working. Mark it `@deprecated` in JSDoc, or
    with the equivalent label in CLI help and format docs. A CLI warning goes to stderr, never into a machine-readable
    stream or the exit code.
-2. The changelog and release notes, the reference or CLI guide, and an upgrade guide name the exact import, member, flag, command, or
-   format; the release that deprecated it; why; and the earliest release that may remove it. They give the
-   replacement with an example, or what to do instead; for saved data, the conversion steps, what the conversion
+2. The changelog and release notes, the reference or CLI guide, and an upgrade guide name the exact import, member,
+   flag, command, or format; the release that deprecated it; why; and the earliest release that may remove it. They give
+   the replacement with an example, or what to do instead; for saved data, the conversion steps, what the conversion
    preserves, and how to check the result before switching.
 3. Remove or change it only in a later `major`, at least 180 days after the first generally available release that
    carries both the notice and a migration path. A 0.x release, a prerelease, or an issue does not start that clock.
@@ -150,14 +152,14 @@ fixes come from a supported major.
 
 #### Release candidates
 
-Release candidates, such as version `1.0.0-rc.1`, publish under a prerelease dist-tag such as `next`, never
-`latest`. The first candidate freezes the stable API and the support requirements published before it, verified as
-above. Between candidates, ship compatible fixes and documentation corrections; changing a frozen contract, a
-minimum, or an experimental signature needs a release-blocking reason and the maintainer's approval, and a new
-candidate that publishes the changed contracts, the migration steps, and the compatible package pairings. Every fix
-ships in a candidate before general availability, never first in it. General availability comes at least 21 days after the first candidate, or after the
-latest one that changed a frozen contract, whichever is later. A prerelease starts no deprecation clock and enters no
-ordinary peer range.
+Release candidates, such as version `1.0.0-rc.1`, publish under a prerelease dist-tag such as `next`, never `latest`.
+The first candidate freezes the stable API and the support requirements published before it, verified as above. Between
+candidates, ship compatible fixes and documentation corrections; changing a frozen contract, a minimum, or an
+experimental signature needs a release-blocking reason and the maintainer's approval, and a new candidate that publishes
+the changed contracts, the migration steps, and the compatible package pairings. Every fix ships in a candidate before
+general availability, never first in it. General availability comes at least 21 days after the first candidate, or after
+the latest one that changed a frozen contract, whichever is later. A prerelease starts no deprecation clock and enters
+no ordinary peer range.
 
 ## Versioning
 
