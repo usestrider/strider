@@ -22,6 +22,9 @@ const sections = [
 ] as const
 const companionLabel = (c: DeclarationView) =>
   c.category === "schemas" ? "Schema" : c.category === "tags" ? "Tag" : c.kind
+// The companion's tags beside the type's: its stability only where it differs, its deprecation and labels always
+const companionTags = (c: DeclarationView): DeclarationView =>
+  c.stability === d.stability ? { ...c, stability: undefined } : c
 // The companion's summary as a line of text, for its folded summary
 const firstLine = (c: DeclarationView) => {
   const html = c.description.summary.find((block) => block._tag === "Html")
@@ -79,7 +82,7 @@ const firstLine = (c: DeclarationView) => {
         <summary class="flex cursor-pointer items-baseline gap-3 font-sans text-[0.9rem]">
           <span class="label">{companionLabel(d.companion)}</span>
           <span class="font-mono text-[0.82rem] whitespace-nowrap">{d.companion.kind} {d.companion.name}</span>
-          <ReleaseTags declaration={d.companion} />
+          <ReleaseTags declaration={companionTags(d.companion)} />
           <span class="min-w-0 truncate text-labels">{firstLine(d.companion)}</span>
         </summary>
         {d.companion.signatures.map((signature) => <Fragment set:html={signature} />)}
