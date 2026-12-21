@@ -781,14 +781,16 @@ export const declarations = (
           )
           assert.strictEqual(received, path)
           // A body fulfilled with a content coding is the encoded content, and the page reads it decoded with the
-          // headers as given; one that doesn't decode fails the page's load
+          // headers as given, all of it though it is longer than the encoded Content-Length; one that doesn't
+          // decode fails the page's load
+          const long = "gzip ".repeat(1000)
           const encoded = (body: Uint8Array) =>
             HttpServerResponse.uint8Array(body, {
               contentType: "application/json",
               headers: { "content-encoding": "gzip" }
             })
           yield* page.route(`${origin}/gzipped`, () =>
-            Route.fulfill(encoded(zlib.gzipSync(JSON.stringify({ from: "gzip" })))))
+            Route.fulfill(encoded(zlib.gzipSync(JSON.stringify({ from: long })))))
           yield* page.route(`${origin}/undecodable`, () =>
             Route.fulfill(encoded(new TextEncoder().encode("not gzip"))))
           assert.deepStrictEqual(
@@ -796,11 +798,11 @@ export const declarations = (
               page,
               origin,
               `return Promise.all([
-                fetch('/gzipped').then(async (r) => [r.headers.get('content-encoding'), await r.json()]),
+                fetch('/gzipped').then(async (r) => [r.headers.get('content-encoding'), (await r.json()).from.length]),
                 fetch('/undecodable').then((r) => r.text()).then(() => 'read', () => 'failed')
               ])`
             ),
-            [["gzip", { from: "gzip" }], "failed"]
+            [["gzip", long.length], "failed"]
           )
         }), timeout)
 
