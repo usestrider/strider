@@ -131,14 +131,46 @@ export const finishBeforeUnload = (state: State, attempt: BeforeUnloadAttempt, t
     if (navigation.beforeUnload === "stopped") endRefusedNavigation(state, navigation)
     else navigation.beforeUnload = "dismissed"
   }
-  if (initiator.parent !== undefined) return
   const page = initiator.page
-  for (const request of page.closeRequests?.slice() ?? []) {
-    if (request.acknowledged === undefined || request.acknowledged > confirmedAt) continue
+  for (const request of attempt.closes) {
+    if (
+      request.acknowledged === undefined || request.acknowledged > confirmedAt || !page.closeRequests?.includes(request)
+    ) continue
     removeCloseRequest(page, request)
     const refusal = request.refusal
     if (refusal !== undefined) state.buffer.onDelivered(() => Deferred.doneUnsafe(refusal, Effect.void))
   }
+  attempt.settled = true
+  state.buffer.onDelivered(() => Deferred.doneUnsafe(attempt.confirmation, Effect.void))
+}
+
+/** A renderer can confirm its refusal before the frame's loss is folded, even if the reply's fiber is still waiting. */
+export const beforeUnloadSourceEnded = (
+  state: State,
+  frame: FrameEntry,
+  received: number,
+  renderer?: TargetEntry
+): void => {
+  for (let initiator: FrameEntry | undefined = frame; initiator !== undefined; initiator = initiator.parent) {
+    const attempt = initiator.beforeUnload
+    if (attempt?.source !== frame || (renderer !== undefined && attempt.renderer !== renderer)) continue
+    finishBeforeUnload(state, attempt, received)
+    if (initiator.beforeUnload !== attempt) continue
+    initiator.beforeUnload = undefined
+    if (attempt.navigation !== undefined) attempt.navigation.beforeUnload = undefined
+    attempt.settled = true
+    Deferred.doneUnsafe(attempt.confirmation, Effect.fail(Kit.ended({ _tag: "Frame", id: frame.id })))
+  }
+}
+
+export const beforeUnloadRendererEnding = (
+  state: State,
+  frame: FrameEntry,
+  renderer: TargetEntry,
+  received: number
+) => {
+  beforeUnloadSourceEnded(state, frame, received, renderer)
+  for (const child of frame.children) beforeUnloadRendererEnding(state, child, renderer, received)
 }
 
 /** Reports the realms held for a frame's next document as the given document's, then what they logged. */
@@ -161,15 +193,22 @@ export const adoptPending = (state: State, frame: FrameEntry, document: Document
   }
 }
 
-/** Drops readiness throughout the subtree before removing any frames and releasing their responses. */
-const discardReadiness = (frame: FrameEntry) => {
+/** Applies evidence received before removal and drops readiness before releasing any descendant responses. */
+const beforeFrameRemoval = (state: State, frame: FrameEntry, received: number) => {
+  beforeUnloadSourceEnded(state, frame, received)
   if (frame.document !== undefined) frame.document.pendingReadiness = undefined
-  for (const child of frame.children) discardReadiness(child)
+  for (const child of frame.children) beforeFrameRemoval(state, child, received)
 }
 
 /** Ends a frame and everything below it, deepest first. */
-export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.CloseReason, evidence: string) => {
-  discardReadiness(frame)
+export const removeFrame = (
+  state: State,
+  frame: FrameEntry,
+  reason: L1Target.CloseReason,
+  evidence: string,
+  received = -Infinity
+) => {
+  beforeFrameRemoval(state, frame, received)
   Kit.removeNavigable(state.buffer, frame, reason, evidence, (frame, reason) => {
     if (frame.page.context.requestTiming !== undefined) {
       for (const [hop, timing] of frame.page.context.requestTiming) {
@@ -285,7 +324,8 @@ export const commit = (
   },
   createdBy: (navigation: NavigationEntry | undefined) => Adapter.DocumentCreatedBy,
   navigation: NavigationEntry | undefined,
-  evidence: string
+  evidence: string,
+  received?: number | undefined
 ): DocumentEntry => {
   holdForDocument(state, navigation)
   const old = frame.document
@@ -293,7 +333,7 @@ export const commit = (
   if (old !== undefined) old.pendingReadiness = undefined
   // Children of the document being replaced end with it: CDP doesn't say so (probe 8)
   for (const child of Array.from(frame.children)) {
-    removeFrame(state, child, new L1Target.FrameDetached({}), "cdp: the parent's document was replaced")
+    removeFrame(state, child, new L1Target.FrameDetached({}), "cdp: the parent's document was replaced", received)
   }
   const cause = createdBy(navigation)
   const document: DocumentEntry = {

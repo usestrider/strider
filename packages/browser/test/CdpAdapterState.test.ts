@@ -666,12 +666,16 @@ describe("CDP beforeunload refusal", () => {
   it.effect("refuses a close acknowledged after the prompt closes and before the renderer confirms", () =>
     Effect.gen(function*() {
       const answered = yield* Deferred.make<void>()
+      const closeSent = yield* Deferred.make<void>()
+      const closeReply = yield* Deferred.make<void>()
       const renderer = yield* Deferred.make<void>()
       const { close, open, outcomes, page, start, state, stop } = yield* refusalHarness({
         ...session,
         send: (command: Protocol.Command<string, unknown, unknown>) =>
           command.method === "Page.handleJavaScriptDialog"
             ? Deferred.succeed(answered, undefined).pipe(Effect.as({}))
+            : command.method === "Page.close"
+            ? Deferred.succeed(closeSent, undefined).pipe(Effect.andThen(Deferred.await(closeReply)), Effect.as({}))
             : command.method === "Runtime.getIsolateId"
             ? Deferred.await(renderer).pipe(Effect.as({ id: "main" }))
             : Effect.succeed({})
@@ -685,11 +689,18 @@ describe("CDP beforeunload refusal", () => {
         refusal: yield* Deferred.make<void>()
       }
       const obligation = [...state.obligations.keys()][0]!
+      const closing = yield* Contexts.closePage(state, page.id, {
+        runBeforeUnload: true,
+        reason: "close during reload",
+        refusal
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(closeSent)
       const resolving = yield* Obligations.resolve(state, obligation, { _tag: "Dismiss" }).pipe(Effect.forkChild)
       stop("T1")
       yield* Deferred.await(answered)
       close("T1", false)
-      yield* Contexts.closePage(state, page.id, { runBeforeUnload: true, reason: "close during reload", refusal })
+      yield* Deferred.succeed(closeReply, undefined)
+      yield* Fiber.join(closing)
       State.addCloseRequest(page, unrelated)
       assert.isFalse(yield* Deferred.isDone(refusal))
       yield* Deferred.succeed(renderer, undefined)
@@ -771,6 +782,8 @@ describe("CDP beforeunload refusal", () => {
         .pipe(
           Effect.forkChild({ startImmediately: true })
         )
+      const beforeReply = page.closeRequested
+      assert.isUndefined(beforeReply, "the later close waits to dispatch")
       yield* Deferred.succeed(renderer, undefined)
       yield* Deferred.succeed(resume, undefined)
       yield* Deferred.await(confirmation)
@@ -819,9 +832,30 @@ describe("CDP beforeunload refusal", () => {
       yield* Deferred.await(replied)
       apply("Page.frameDetached", { frameId: "child", reason: "remove" }, 11)
       yield* Deferred.succeed(resume, undefined)
-      yield* Effect.exit(Deferred.await(confirmation))
       yield* state.buffer.flush
+      yield* Deferred.await(confirmation)
       assert.deepStrictEqual(outcomes(), [[reload.id, { _tag: "Canceled", reason: "beforeunload" }]])
+    }).pipe(Effect.scoped))
+
+  it.effect("lets the reload continue when the prompting frame was removed before the renderer's reply", () =>
+    Effect.gen(function*() {
+      const { apply, close, open, outcomes, renderer, replied, resume, start, state, stop } = yield* heldRenderer
+      apply("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
+      const reload = start("T1", "reload", "reload")
+      open("child")
+      const confirmation = close("child", false)!
+      stop("T1")
+      yield* state.buffer.flush
+      yield* Deferred.succeed(renderer, undefined)
+      yield* Deferred.await(replied)
+      // The reader has the reply already. The fold handles the earlier removal first.
+      apply("Page.frameDetached", { frameId: "child", reason: "remove" }, 9)
+      yield* Deferred.succeed(resume, undefined)
+      const error = yield* Effect.flip(Deferred.await(confirmation))
+      assert.strictEqual(error.reason._tag, "Gone")
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(), [])
+      assert.strictEqual(state.navigations.get(reload.loaderId), reload)
     }).pipe(Effect.scoped))
 
   it.effect("accepts the prompt for a replacement navigation and lets it commit", () =>

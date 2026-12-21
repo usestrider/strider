@@ -81,10 +81,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         "cdp:Page.frameAttached"
       )
     })
-    .on(Page.frameDetached, (params, { state }) => {
+    .on(Page.frameDetached, (params, { state, received }) => {
       const frame = state.frames.get(params.frameId)
       if (frame === undefined || params.reason === "swap") return
-      removeFrame(state, frame, new L1Target.FrameDetached({}), "cdp:Page.frameDetached")
+      removeFrame(state, frame, new L1Target.FrameDetached({}), "cdp:Page.frameDetached", received)
     })
     .on(Page.frameStartedNavigating, (params, { state, received }) => {
       const frame = state.frames.get(params.frameId)
@@ -128,7 +128,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
       }
     })
-    .on(Page.frameNavigated, (params, { state, target }) => {
+    .on(Page.frameNavigated, (params, { state, target, received }) => {
       if (target === undefined) return
       const f = params.frame
       const snapshot = frameDocument(f)
@@ -153,7 +153,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           snapshot,
           () => ({ _tag: "ErrorPage", navigation: failed.id }),
           failed,
-          "cdp:Page.frameNavigated"
+          "cdp:Page.frameNavigated",
+          received
         )
         return
       }
@@ -181,7 +182,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             ? { _tag: "ErrorPage", navigation: navigation!.id }
             : { _tag: "Navigation", navigation: navigation!.id },
         navigation,
-        "cdp:Page.frameNavigated"
+        "cdp:Page.frameNavigated",
+        received
       )
       endNavigation(
         state,

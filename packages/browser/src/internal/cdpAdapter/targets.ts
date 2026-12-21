@@ -76,7 +76,16 @@ import {
   type WindowSize,
   type WorkerGate
 } from "./state.ts"
-import { addFrame, commit, contextFor, endNavigation, endPage, newFrame, removeRealm } from "./tree.ts"
+import {
+  addFrame,
+  beforeUnloadRendererEnding,
+  commit,
+  contextFor,
+  endNavigation,
+  endPage,
+  newFrame,
+  removeRealm
+} from "./tree.ts"
 
 // ── Attaching and ending ──────────────────────────────────────────────────────────────────────────────────
 
@@ -501,6 +510,8 @@ const dropTargetState = (
 const crashed = (state: State, target: TargetEntry, evidence: string, received: number) => {
   if (target.kind !== "page" && target.kind !== "iframe") return
   if (rendererGone(target)) return
+  const frame = target.frame ?? (target.page === undefined ? undefined : state.navigables.get(target.page.id))
+  if (frame !== undefined) beforeUnloadRendererEnding(state, frame, target, received)
   Deferred.doneUnsafe(target.gone ??= Deferred.makeUnsafe<number>(), Effect.succeed(received))
   if (target.kind === "page") {
     const session = target.session
@@ -573,6 +584,10 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
 const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEnded) => {
   const session = target.session
   if (target.ended) return
+  const frame = target.frame ??
+    (target.kind === "page" && target.page !== undefined ? state.navigables.get(target.page.id) : undefined)
+  // The protocol client fails pending commands at session end. A successful reply on that session arrived earlier.
+  if (frame !== undefined) beforeUnloadRendererEnding(state, frame, target, Infinity)
   target.ended = true
   if (target.workerReady !== undefined) Deferred.doneUnsafe(target.workerReady, Effect.void)
   Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)

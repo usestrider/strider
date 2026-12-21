@@ -57,10 +57,17 @@ const navigationAtPrompt = (frame: FrameEntry | undefined): NavigationEntry | un
     for (const navigation of ancestor.navigations.values()) {
       if (
         navigation.started && !navigation.sameDocument && !navigation.announced &&
-        navigation.failed === undefined && navigation.replacement === undefined
+        navigation.failed === undefined && navigation.replacement === undefined &&
+        navigation.beforeUnload !== "stopped" && navigation.beforeUnload !== "dismissed"
       ) return navigation
     }
   }
+}
+
+/** Chromium opens only one prompt per attempt. The next one can arrive ahead of the renderer's reply. */
+const finishBeforeNextPrompt = (state: State, attempt: BeforeUnloadAttempt, received: number) => {
+  if (attempt.dismissed) attempt.confirmedAt = Math.min(attempt.confirmedAt ?? received, received)
+  finishBeforeUnload(state, attempt, received)
 }
 
 /**
@@ -72,7 +79,7 @@ const confirmBeforeUnload = Effect.fnUntraced(function*(
   attempt: BeforeUnloadAttempt,
   prompt: string
 ) {
-  if (!attempt.confirming) {
+  if (!attempt.confirming && !attempt.settled) {
     attempt.confirming = true
     state.buffer.start(
       Effect.gen(function*() {
@@ -95,6 +102,7 @@ const confirmBeforeUnload = Effect.fnUntraced(function*(
         const confirmedAt = attempt.confirmedAt ??= reply.received
         yield* state.buffer.run(() => finishBeforeUnload(state, attempt, confirmedAt))
       }).pipe(Effect.onExit((exit) => {
+        if (attempt.settled) return Effect.void
         const initiator = attempt.initiator
         if (Exit.isFailure(exit) && initiator !== undefined && initiator.beforeUnload === attempt) {
           initiator.beforeUnload = undefined
@@ -561,6 +569,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const frame = observed?.page === page ? observed : undefined
       let beforeUnload: BeforeUnloadAttempt | undefined
       if (params.type === "beforeunload") {
+        for (let ancestor = frame; ancestor !== undefined; ancestor = ancestor.parent) {
+          const prior = ancestor.beforeUnload
+          if (prior !== undefined && prior.source === frame) finishBeforeNextPrompt(state, prior, received)
+        }
         const navigation = navigationAtPrompt(frame)
         const initiator = navigation?.frame ??
           (page.closeRequested === undefined ? undefined : state.navigables.get(page.id))
@@ -568,13 +580,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           initiator,
           source: frame,
           renderer: frame?.owner,
+          closes: [],
           navigation,
           dismissed: false,
           confirming: false,
+          settled: false,
           confirmation: Deferred.makeUnsafe()
         }
         if (initiator !== undefined) {
-          if (initiator.beforeUnload !== undefined) finishBeforeUnload(state, initiator.beforeUnload, received)
+          if (initiator.beforeUnload !== undefined) finishBeforeNextPrompt(state, initiator.beforeUnload, received)
           initiator.beforeUnload = beforeUnload
         }
         if (navigation !== undefined) navigation.beforeUnload = "open"
@@ -634,6 +648,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           } else {
             attempt.dismissed = true
             if (attempt.initiator !== undefined) {
+              if (attempt.initiator.parent === undefined) {
+                attempt.closes = attempt.initiator.page.closeRequests?.slice() ?? []
+              }
               state.buffer.later(confirmBeforeUnload(state, attempt, obligation.prompt))
             }
           }

@@ -421,18 +421,25 @@ export const closePage = Effect.fnUntraced(
     if (options.runBeforeUnload) {
       if (initial.closeConfirmed) return
       const page = yield* pageOf(state, id)
-      if (page.closeConfirmed) return
-      const requested: PageCloseRequest = {
-        reason: new L1Target.PageClosed({ by: "command", reason: options.reason }),
-        refusal: options.refusal
-      }
-      addCloseRequest(page, requested)
-      let received: number | undefined
       yield* closeProtocol(
         state,
         page,
-        whileSwapping(
-          Page.close().pipe(
+        whileSwapping(Effect.gen(function*() {
+          // A close dispatched after the dialog closes starts a fresh attempt. Let Chromium finish processing the
+          // first refusal before dispatching it. Apply the same boundary if Chromium asks us to retry the command.
+          let attempt = state.navigables.get(id)?.beforeUnload
+          while (attempt?.dismissed) {
+            yield* Effect.ignore(Deferred.await(attempt.confirmation))
+            attempt = state.navigables.get(id)?.beforeUnload
+          }
+          if (page.closeConfirmed || page.ended) return
+          const requested: PageCloseRequest = {
+            reason: new L1Target.PageClosed({ by: "command", reason: options.reason }),
+            refusal: options.refusal
+          }
+          addCloseRequest(page, requested)
+          let received: number | undefined
+          yield* Page.close().pipe(
             Protocol.on(page.target.session),
             Effect.provideService(ProtocolClient.ReplyReceived, (sequence) => {
               received = sequence
@@ -440,11 +447,10 @@ export const closePage = Effect.fnUntraced(
             Effect.provideService(ProtocolClient.ReplyOutcome, (outcome) => {
               // Record the acknowledgement at receipt. The renderer barrier can finish before this fiber resumes.
               if (outcome === "success") requested.acknowledged = received
-            })
+            }),
+            Effect.onError(() => Effect.sync(() => removeCloseRequest(page, requested)))
           )
-        ).pipe(
-          Effect.onError(() => Effect.sync(() => removeCloseRequest(page, requested)))
-        )
+        }))
       )
       return
     }

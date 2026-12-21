@@ -459,12 +459,19 @@ export interface BeforeUnloadAttempt {
   readonly source: FrameEntry | undefined
   readonly renderer: TargetEntry | undefined
   readonly confirmation: Deferred.Deferred<void, Adapter.AdapterError>
+  /** Requests already dispatched when the dialog closes. */
+  closes: ReadonlyArray<PageCloseRequest>
   navigation: NavigationEntry | undefined
   dismissed: boolean
   confirming: boolean
+  settled: boolean
   confirmedAt?: number | undefined
 }
 
+/**
+ * A source removed before its answer lets Chromium continue unloading. A crashed or ended renderer cannot
+ * answer, and a new owner of the frame cannot confirm the original renderer's answer.
+ */
 export const beforeUnloadRendererGone = (source: FrameEntry, renderer: TargetEntry): boolean =>
   source.removed || source.owner !== renderer || renderer.ended || rendererGone(renderer)
 
