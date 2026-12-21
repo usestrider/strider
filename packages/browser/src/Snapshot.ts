@@ -6,9 +6,9 @@
  * `snapshot({ sources: "aria" })` is the accessibility tree alone. While a document lives, the same node keeps the
  * same ref.
  *
- * A snapshot leaves out what role locators don't match: hidden elements, inert ones, and, while modal dialogs
- * opened with `showModal()` are open, everything outside the topmost one, the one last in the document. That
- * dialog is kept even inside an inert subtree.
+ * A snapshot leaves out hidden elements, inert ones, and, while modal dialogs opened with `showModal()` are
+ * open, everything outside the topmost one, the one last in the document. That dialog is kept even inside an
+ * inert subtree.
  *
  * An element with no role gives its children to its parent. By default, a snapshot keeps a `generic` node, with its
  * ref, for one that has a name, such as a `title`, or holds text of its own, so separate blocks of text stay
@@ -23,9 +23,8 @@
  * summary, and a textarea's text is its value, so its textbox has no children. An `object` contributes fallback
  * children when its layout shows them. When layout cannot establish that its fallback children render, eligible
  * `::before` and `::after` content contributes only text nodes. A `display: contents` fallback can paint that text
- * while its roles, labels, and structure from `aria-owns` are omitted from the object. A pseudo-element whose
- * `perspective-origin` and `transform-origin` are both set in pixels can contribute text even while the object
- * displays an image or document.
+ * while its roles and labels are omitted. A pseudo-element whose `perspective-origin` and `transform-origin`
+ * are both set in pixels can contribute text even while the object displays an image or document.
  * Where `content-visibility: hidden` applies, the element can still have a node and its skipped text and pseudo-elements
  * are omitted. Table cells and captions contribute the contents the browser renders. A name a snapshot infers from
  * an element's text, or from the element just before it, reads text the same way.
@@ -34,7 +33,8 @@
  * it is in the document. When several elements name it, the first in the document owns it. An id names an element
  * in the owner's own document or shadow root. An element can't own itself or an element above it, by its parents,
  * its owners, or any mix of the two, and an owned element stays out when where it is hides it, as a closed `details`
- * does.
+ * does. If an object's omitted fallback owns an otherwise visible element through `aria-owns`, that element
+ * can be omitted from the whole-page snapshot and still match `getByRole`.
  *
  * The tree is data, so it can be encoded for the CLI, an MCP result, or a trace. `ref(id)` returns a locator for a
  * node, bound to the page the snapshot came from and with that page's access.
