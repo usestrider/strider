@@ -569,6 +569,28 @@ describe("Route.fetch", () => {
         }))
     }).pipe(Effect.provide(FetchHttpClient.layer)))
 
+  it.effect("follows a redirect to the exact query its Location gives", () => {
+    const fixture = routed()
+    const destination = "https://example.com/file?download&name=a%20b&signature=x~y%2Fz"
+    const requested: Array<string> = []
+    const client = HttpClient.make((request, url) =>
+      Effect.sync(() => {
+        requested.push(url.href)
+        return HttpClientResponse.fromWeb(
+          request,
+          url.href === original
+            ? new Response(null, { status: 307, headers: { location: destination } })
+            : new Response("done")
+        )
+      })
+    )
+    return run(fixture, client, (paused) =>
+      Effect.gen(function*() {
+        yield* Route.fetch(paused)
+        assert.deepStrictEqual(requested, [original, destination])
+      }))
+  })
+
   it.effect("continues without retaining the paused handle or installing fetch cleanup", () => {
     const fixture = routed()
     return Effect.scoped(Effect.gen(function*() {

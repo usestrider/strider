@@ -58,6 +58,7 @@ import {
   workerFetchesBypassCache
 } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
+import { gzipSync } from "node:zlib"
 
 const timeout = 60_000
 
@@ -757,6 +758,38 @@ export const declarations = (
           assert.lengthOf(requests, 1)
           assert.strictEqual(requests[0]?.headers["x-route-fetch"], "host")
           assert.strictEqual(yield* route.hits, 1)
+        }), timeout)
+
+      it.effect("fulfills the browser request from a compressed response the host fetched", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const server = yield* Effect.acquireRelease(
+            Effect.callback<http.Server>((resume) => {
+              const server = http.createServer((_, response) => {
+                response.writeHead(200, {
+                  "access-control-allow-origin": "*",
+                  "content-encoding": "gzip",
+                  "content-type": "text/plain"
+                })
+                response.end(gzipSync("compressed by the server"))
+              })
+              server.listen(0, "127.0.0.1", () => resume(Effect.succeed(server)))
+            }),
+            (server) =>
+              Effect.callback<void>((resume) => {
+                server.closeAllConnections()
+                server.close(() => resume(Effect.void))
+              })
+          )
+          const compressed = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/compressed`
+          const page = yield* SharedContext.newPage
+          yield* page.route(compressed, (paused) =>
+            Effect.flatMap(Route.fetch(paused), (response) =>
+              Route.fulfill(HttpServerResponse.fromClientResponse(response)))).pipe(
+              Effect.provide(FetchHttpClient.layer)
+            )
+          const received = yield* run(page, origin, `return fetch('${compressed}').then((r) => r.text()).catch(String)`)
+          assert.strictEqual(received, "compressed by the server")
         }), timeout)
 
       it.effect("applies and releases a route immediately before navigation on a live page", () =>
