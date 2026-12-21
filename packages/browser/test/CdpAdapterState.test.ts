@@ -6802,6 +6802,101 @@ describe("CDP Page.navigate correlation", () => {
       assert.strictEqual(outcome(winner)?._tag, "Committed")
     }).pipe(Effect.scoped))
 
+  it.effect("keeps a goto's start from a reload of the same URL sent before that start arrived", () =>
+    Effect.gen(function*() {
+      const { state, main, commands, navigate, apply, start, commit, outcome } = yield* navigationHarness()
+      const url = `${origin}/same`
+      commit("T1", "current", url)
+      const goto = yield* navigate(url)
+      const gotoCommand = yield* Queue.take(commands)
+      const reload = yield* Navigation.reload(state, main.id, { ignoreCache: false }).pipe(Effect.forkScoped)
+      const reloadCommand = yield* Queue.take(commands)
+      start("T1", "goto", url)
+      apply("Page.frameStartedNavigating", { frameId: "T1", loaderId: "reload", url, navigationType: "reload" })
+      yield* Deferred.succeed(gotoCommand.reply, { frameId: "T1", loaderId: "goto", errorText: "net::ERR_ABORTED" })
+      yield* Deferred.succeed(reloadCommand.reply, {})
+      const gotoId = yield* Fiber.join(goto)
+      const reloadId = yield* Fiber.join(reload)
+      commit("T1", "reload", url)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcome(gotoId), { _tag: "Superseded", by: reloadId })
+      assert.strictEqual(outcome(reloadId)?._tag, "Committed")
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a goto's start from a history move to the same URL sent before that start arrived", () =>
+    Effect.gen(function*() {
+      const { state, main, commands, navigate, apply, start, commit, outcome } = yield* navigationHarness()
+      const url = `${origin}/same`
+      commit("T1", "current", `${origin}/current`)
+      const back = yield* Navigation.traverse(state, main.id, -1).pipe(Effect.forkScoped)
+      const history = yield* Queue.take(commands)
+      const goto = yield* navigate(url)
+      const gotoCommand = yield* Queue.take(commands)
+      const entry = (id: number, at: string) => ({ id, url: at, userTypedURL: at, title: "", transitionType: "typed" })
+      yield* Deferred.succeed(history.reply, {
+        currentIndex: 1,
+        entries: [entry(1, url), entry(2, `${origin}/current`)]
+      })
+      const backCommand = yield* Queue.take(commands)
+      start("T1", "goto", url)
+      apply("Page.frameStartedNavigating", {
+        frameId: "T1",
+        loaderId: "back",
+        url,
+        navigationType: "historyDifferentDocument"
+      })
+      yield* Deferred.succeed(gotoCommand.reply, { frameId: "T1", loaderId: "goto", errorText: "net::ERR_ABORTED" })
+      yield* Deferred.succeed(backCommand.reply, {})
+      const gotoId = yield* Fiber.join(goto)
+      const backId = Option.getOrThrow(yield* Fiber.join(back))
+      commit("T1", "back", url)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcome(gotoId), { _tag: "Superseded", by: backId })
+      assert.strictEqual(outcome(backId)?._tag, "Committed")
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a loaderless goto's fragment start from a reload of the same URL", () =>
+    Effect.gen(function*() {
+      const { state, main, commands, navigate, apply, commit, outcome } = yield* navigationHarness()
+      const url = `${origin}/page#anchor`
+      commit("T1", "current", url)
+      const goto = yield* navigate(url)
+      const gotoCommand = yield* Queue.take(commands)
+      const reload = yield* Navigation.reload(state, main.id, { ignoreCache: false }).pipe(Effect.forkScoped)
+      const reloadCommand = yield* Queue.take(commands)
+      apply("Page.frameStartedNavigating", { frameId: "T1", loaderId: "goto", url, navigationType: "sameDocument" })
+      yield* Deferred.succeed(gotoCommand.reply, { frameId: "T1" })
+      const gotoId = yield* Fiber.join(goto)
+      apply("Page.frameStartedNavigating", { frameId: "T1", loaderId: "reload", url, navigationType: "reload" })
+      apply("Page.navigatedWithinDocument", { frameId: "T1", url, navigationType: "fragment" })
+      yield* Deferred.succeed(reloadCommand.reply, {})
+      const reloadId = yield* Fiber.join(reload)
+      commit("T1", "reload", url)
+      yield* state.buffer.flush
+      assert.strictEqual(outcome(gotoId)?._tag, "SameDocument")
+      assert.strictEqual(outcome(reloadId)?._tag, "Committed")
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps an interrupted goto's start from a reload of the same URL", () =>
+    Effect.gen(function*() {
+      const { state, main, commands, navigate, apply, start, commit, outcome } = yield* navigationHarness()
+      const url = `${origin}/same`
+      commit("T1", "current", url)
+      const goto = yield* navigate(url)
+      yield* Queue.take(commands)
+      yield* Fiber.interrupt(goto)
+      const reload = yield* Navigation.reload(state, main.id, { ignoreCache: false }).pipe(Effect.forkScoped)
+      const reloadCommand = yield* Queue.take(commands)
+      // Interrupting the caller doesn't cancel the navigation the browser was already asked for.
+      start("T1", "goto", url)
+      apply("Page.frameStartedNavigating", { frameId: "T1", loaderId: "reload", url, navigationType: "reload" })
+      yield* Deferred.succeed(reloadCommand.reply, {})
+      const reloadId = yield* Fiber.join(reload)
+      commit("T1", "reload", url)
+      yield* state.buffer.flush
+      assert.strictEqual(outcome(reloadId)?._tag, "Committed")
+    }).pipe(Effect.scoped))
+
   it.effect("drops an interrupted command so its URL cannot claim a subsequent start", () =>
     Effect.gen(function*() {
       const { state, main, commands, navigate, start } = yield* navigationHarness()
