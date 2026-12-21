@@ -6,4 +6,4 @@ Fix Chromium page and frame `goto` waiting for the wrong navigation when Chromiu
 
 Fix subsequent reloads and history moves timing out after Chromium acknowledges a command without starting a navigation and the caller stops waiting.
 
-Fix Chromium reloads being reported as superseded when an interrupted reload of the same URL starts late with a different cache mode.
+Fix a Chromium reload timing out when the reload before it was interrupted before it started and Chromium merges the two into one navigation.
