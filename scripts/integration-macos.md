@@ -2,7 +2,12 @@
 
 CI runs it in `.github/workflows/integration.yml`, on GitHub's standard Apple Silicon `macos-15` runner
 ([runner image labels](https://github.com/actions/runner-images#available-images)), independently of the Linux jobs,
-every night and on manual dispatch. `STRIDER_INTEGRATION_JOB` splits it into a job per browser (Jobs, below).
+every night and on manual dispatch. `STRIDER_INTEGRATION_JOB` splits it into a job per browser (Jobs, below), run one
+at a time (`max-parallel: 1`) so Chromium and Firefox do not compete for simultaneous hosted macOS arm64 runners.
+When a scheduled run on `main` has all executed jobs pass and a macOS job cancelled without acquiring a runner (zero
+steps executed and GitHub's unacquired-runner annotation), `.github/workflows/integration-retry-unacquired.yml` waits
+five minutes and reruns the unacquired job(s) (up to attempt 3). Runs with any real test or job failure are never
+retried.
 
 Run locally on Apple Silicon macOS with Node 24 and the repository's pinned pnpm:
 
