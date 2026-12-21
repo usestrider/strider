@@ -542,7 +542,7 @@ export const connect: (
       collectGarbage: (id) => Contexts.collectGarbage(state, id),
       navigate: (id, url, options) => Navigation.navigate(state, id, url, options),
       reload: (id, options) => Navigation.reload(state, id, options),
-      traverse: (id, delta) => Navigation.traverse(state, id, delta),
+      traverse: (id, delta, options) => Navigation.traverse(state, id, delta, options),
       realm: (document, world) => Evaluation.realm(state, document, world),
       settled: (id) => Evaluation.settled(state, id),
       evaluate: (realm, call) => Evaluation.evaluate(state, realm, call),

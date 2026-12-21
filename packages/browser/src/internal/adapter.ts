@@ -799,13 +799,20 @@ export type Declaration =
     readonly streamed?: true | undefined
   }
 
+/** The lifetime of the caller's wait for the navigation outcome. */
+export interface NavigationOutcomeOptions {
+  readonly outcomeScope?: Scope.Scope | undefined
+}
+
+export interface ReloadOptions extends NavigationOutcomeOptions {
+  readonly ignoreCache: boolean
+}
+
 /**
  * A navigation's referrer and the policy applied to it. A referrer while the navigable's extra headers set
  * `Referer` fails with `InvalidInput`, before anything is sent.
  */
-export interface NavigateOptions {
-  /** The lifetime of the caller's wait for the navigation outcome. */
-  readonly outcomeScope?: Scope.Scope | undefined
+export interface NavigateOptions extends NavigationOutcomeOptions {
   readonly referrer: Option.Option<string>
   readonly referrerPolicy: Option.Option<Page.ReferrerPolicy>
 }
@@ -1331,12 +1338,13 @@ export interface AdapterConnection {
   ) => Effect.Effect<PageNavigation.Id, AdapterError>
   readonly reload: (
     page: Target.NavigableId,
-    options: { readonly ignoreCache: boolean }
+    options: ReloadOptions
   ) => Effect.Effect<PageNavigation.Id, AdapterError>
   /** Moves through history by `delta` entries; `None` when there is no such entry. */
   readonly traverse: (
     page: Target.NavigableId,
-    delta: number
+    delta: number,
+    options?: NavigationOutcomeOptions
   ) => Effect.Effect<Option.Option<PageNavigation.Id>, AdapterError>
 
   // Realms

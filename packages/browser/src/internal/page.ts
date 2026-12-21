@@ -786,8 +786,9 @@ export const make = (owner: PageOwner): Page.Page => {
           self,
           "Page.reload",
           Option.none(),
-          (id) =>
-            Effect.map(adapter.reload(entry.id, { ignoreCache: options?.bypassCache ?? false }), Option.some).pipe(
+          (id, outcomeScope) =>
+            adapter.reload(entry.id, { ignoreCache: options?.bypassCache ?? false, outcomeScope }).pipe(
+              Effect.map(Option.some),
               Effect.mapError((error) => failure("Page.reload", id, error))
             ),
           waitUntil
@@ -798,7 +799,10 @@ export const make = (owner: PageOwner): Page.Page => {
           self,
           "Page.back",
           Option.none(),
-          (id) => adapter.traverse(entry.id, -1).pipe(Effect.mapError((error) => failure("Page.back", id, error))),
+          (id, outcomeScope) =>
+            adapter.traverse(entry.id, -1, { outcomeScope }).pipe(
+              Effect.mapError((error) => failure("Page.back", id, error))
+            ),
           waitUntil
         )),
     forward: (options) =>
@@ -807,7 +811,10 @@ export const make = (owner: PageOwner): Page.Page => {
           self,
           "Page.forward",
           Option.none(),
-          (id) => adapter.traverse(entry.id, 1).pipe(Effect.mapError((error) => failure("Page.forward", id, error))),
+          (id, outcomeScope) =>
+            adapter.traverse(entry.id, 1, { outcomeScope }).pipe(
+              Effect.mapError((error) => failure("Page.forward", id, error))
+            ),
           waitUntil
         )),
     evaluateInMainWorld: <Args extends ReadonlyArray<unknown>, A>(

@@ -465,19 +465,22 @@ const sendExpected = Effect.fnUntraced(function*(
   frame: FrameEntry,
   url: string,
   kind: "reload" | "traversal",
-  command: Effect.Effect<unknown, Protocol.ProtocolError>
+  command: Effect.Effect<unknown, Protocol.ProtocolError>,
+  outcomeScope: Scope.Scope | undefined
 ) {
   const navigation = Kit.expect(state.ids, frame.expected, url, kind)
-  yield* Kit.protocol(whileSwapping(command)).pipe(
-    Effect.onExit((exit) =>
-      Exit.isFailure(exit) ? Effect.sync(() => void Kit.unexpect(frame.expected, navigation)) : Effect.void
-    )
+  // A successful reply may have no start. Remove only this registration if it is still unclaimed.
+  const release = Effect.sync(() => void Kit.unexpect(frame.expected, navigation))
+  const onWaitEnd = outcomeScope === undefined ? Effect.void : Scope.addFinalizer(outcomeScope, release)
+  yield* onWaitEnd.pipe(
+    Effect.andThen(Kit.protocol(whileSwapping(command))),
+    Effect.onError(() => release)
   )
   return navigation
 })
 
 export const reload = Effect.fnUntraced(
-  function*(state: State, id: L1Target.NavigableId, options: { readonly ignoreCache: boolean }) {
+  function*(state: State, id: L1Target.NavigableId, options: Adapter.ReloadOptions) {
     const page = yield* pageOf(state, id)
     const frame = state.navigables.get(page.id)!
     return yield* sendExpected(
@@ -485,12 +488,18 @@ export const reload = Effect.fnUntraced(
       frame,
       frame.document?.url ?? "",
       "reload",
-      Page.reload({ ignoreCache: options.ignoreCache }).pipe(Protocol.on(page.target.session))
+      Page.reload({ ignoreCache: options.ignoreCache }).pipe(Protocol.on(page.target.session)),
+      options.outcomeScope
     )
   }
 )
 
-export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId, delta: number) {
+export const traverse = Effect.fnUntraced(function*(
+  state: State,
+  id: L1Target.NavigableId,
+  delta: number,
+  options?: Adapter.NavigationOutcomeOptions
+) {
   const page = yield* pageOf(state, id)
   const frame = state.navigables.get(page.id)!
   const history = yield* Kit.protocol(
@@ -503,7 +512,8 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     frame,
     entry.url,
     "traversal",
-    Page.navigateToHistoryEntry({ entryId: entry.id }).pipe(Protocol.on(page.target.session))
+    Page.navigateToHistoryEntry({ entryId: entry.id }).pipe(Protocol.on(page.target.session)),
+    options?.outcomeScope
   )
   return Option.some(navigation)
 })
