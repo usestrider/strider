@@ -16,6 +16,7 @@ import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as ContentCoding from "../contentCoding.ts"
 import * as Declarations from "../declarations.ts"
 import * as HeaderFields from "../headerFields.ts"
 import * as Proxy from "../proxy.ts"
@@ -618,10 +619,12 @@ const answering = <A, E>(
 const decide = (
   state: State,
   obligation: Extract<ObligationEntry, { _tag: "PausedRequest" }>,
-  decision: Adapter.Decision
+  given: Adapter.Decision
 ): Effect.Effect<void, Protocol.ProtocolError> => {
   const on = Protocol.on(obligation.target.session)
   const requestId = obligation.requestId as Fetch.RequestId
+  // Chromium delivers a fulfilled body to the page as content, whatever its headers' Content-Encoding says
+  const decision = ContentCoding.forPage(given, true)
   switch (decision._tag) {
     case "Continue": {
       const overrides = Option.getOrUndefined(decision.overrides)
