@@ -6624,7 +6624,7 @@ describe("CDP history traversal correlation", () => {
           })
         commit("cached", historyUrl)
         commit("active", `${origin}/active`)
-        const expected = Kit.expect(state.ids, frame.expected, historyUrl)
+        const expected = Kit.expect(state.ids, frame.expected, historyUrl, "traversal")
         apply("Page.frameStartedNavigating", {
           frameId: frame.frameId,
           loaderId: "traversal",
@@ -7214,9 +7214,9 @@ describe("CDP history restores whose context names another traversal", () => {
       commit("middle", middle, "BackForwardCacheRestore")
       // Going back to the first URL starts, then going forward to the second starts before CDP reports the first
       // document's returning context and its restore
-      const back = Kit.expect(state.ids, frame.expected, one)
+      const back = Kit.expect(state.ids, frame.expected, one, "traversal")
       start("back", one)
-      const forward = Kit.expect(state.ids, frame.expected, two)
+      const forward = Kit.expect(state.ids, frame.expected, two, "traversal")
       start("forward", two)
       context("one-realm", 2)
       commit("one", one, "BackForwardCacheRestore")

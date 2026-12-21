@@ -304,15 +304,18 @@ export const startNavigation = (
   type: Adapter.InitiatedAs,
   sameDocument: boolean,
   /**
-   * Whether its start was seen. A commit with no start can match a loader from Page.navigate,
-   * but cannot fulfill a URL expectation or supersede another navigation.
+   * Whether there is start evidence for URL-based matching and supersession. A commit seen
+   * on its own can still match a loader from Page.navigate.
    */
   started = true
 ): NavigationEntry => {
   const confirmed = sameDocument ? undefined : frame.expectedLoaders.get(loaderId)
   if (confirmed !== undefined) frame.expectedLoaders.delete(loaderId)
+  // CDP identifies reloads and history moves even when they share the URL of a Page.navigate.
+  const gotoCompatible = type !== "reload" && type !== "traversal"
   const expected = confirmed === undefined && started
-    ? (sameDocument ? Kit.take(frame.expectedSameDocument, url) : undefined) ?? Kit.take(frame.expected, url)
+    ? (sameDocument && gotoCompatible ? Kit.take(frame.expectedSameDocument, url) : undefined) ??
+      Kit.take(frame.expected, url, gotoCompatible ? "crossDocument" : type)
     : undefined
   const navigation: NavigationEntry = {
     id: confirmed ?? expected?.id ?? state.ids.navigation(),
@@ -348,7 +351,7 @@ export const startNavigation = (
       }
     }
   }
-  if (confirmed === undefined && expected === undefined) {
+  if (gotoCompatible && confirmed === undefined && expected === undefined) {
     for (const observed of frame.pendingNavigates) observed.add(navigation)
   }
   frame.navigations.set(loaderId, navigation)

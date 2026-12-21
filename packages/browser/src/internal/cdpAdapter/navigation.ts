@@ -3,7 +3,8 @@
  *
  * Outcomes are reported only on affirmative evidence (PROTOCOL.md, CDP specifics). A cross-document Page.navigate
  * reply identifies the navigation by frame and loader, independently of the order of reply and events.
- * Navigations without a reply loader, such as same-document changes, use frame, URL and order.
+ * URL-based matching also checks the announced navigation kind, so reload and history moves cannot take
+ * a Page.navigate start at the same URL.
  */
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -459,15 +460,33 @@ export const navigate = Effect.fnUntraced(function*(
   ))
 })
 
+const sendExpected = Effect.fnUntraced(function*(
+  state: State,
+  frame: FrameEntry,
+  url: string,
+  kind: "reload" | "traversal",
+  command: Effect.Effect<unknown, Protocol.ProtocolError>
+) {
+  const navigation = Kit.expect(state.ids, frame.expected, url, kind)
+  yield* Kit.protocol(whileSwapping(command)).pipe(
+    Effect.onExit((exit) =>
+      Exit.isFailure(exit) ? Effect.sync(() => void Kit.unexpect(frame.expected, navigation)) : Effect.void
+    )
+  )
+  return navigation
+})
+
 export const reload = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: { readonly ignoreCache: boolean }) {
     const page = yield* pageOf(state, id)
     const frame = state.navigables.get(page.id)!
-    const navigation = Kit.expect(state.ids, frame.expected, frame.document?.url ?? "")
-    yield* Kit.protocol(
-      whileSwapping(Page.reload({ ignoreCache: options.ignoreCache }).pipe(Protocol.on(page.target.session)))
+    return yield* sendExpected(
+      state,
+      frame,
+      frame.document?.url ?? "",
+      "reload",
+      Page.reload({ ignoreCache: options.ignoreCache }).pipe(Protocol.on(page.target.session))
     )
-    return navigation
   }
 )
 
@@ -479,9 +498,12 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   )
   const entry = history.entries[history.currentIndex + delta]
   if (entry === undefined) return Option.none<PageNavigation.Id>()
-  const navigation = Kit.expect(state.ids, frame.expected, entry.url)
-  yield* Kit.protocol(
-    whileSwapping(Page.navigateToHistoryEntry({ entryId: entry.id }).pipe(Protocol.on(page.target.session)))
+  const navigation = yield* sendExpected(
+    state,
+    frame,
+    entry.url,
+    "traversal",
+    Page.navigateToHistoryEntry({ entryId: entry.id }).pipe(Protocol.on(page.target.session))
   )
   return Option.some(navigation)
 })

@@ -640,11 +640,19 @@ export const unexpect = (expectations: Expectations, id: PageNavigation.Id): boo
  * no URL, as a traversal's. A navigation announced with no URL matches the same way, so an expectation with no URL
  * wins there too, and only without one does it take the oldest of all. One announced for another URL takes none: it
  * is another navigation, such as one the page started that the command replaces.
+ * When a kind is given, only expectations of that kind can match.
  */
-export const take = (expectations: Expectations, url: string): Expected | undefined => {
+export const take = (
+  expectations: Expectations,
+  url: string,
+  initiatedAs?: Adapter.InitiatedAs
+): Expected | undefined => {
   const normalized = normalize(url)
-  let index = expectations.list.findIndex((expected) => normalize(expected.url) === normalized)
-  if (index < 0) index = expectations.list.findIndex((expected) => expected.url === "" || url === "")
+  const compatible = (expected: Expected) => initiatedAs === undefined || expected.initiatedAs === initiatedAs
+  let index = expectations.list.findIndex((expected) => compatible(expected) && normalize(expected.url) === normalized)
+  if (index < 0) {
+    index = expectations.list.findIndex((expected) => compatible(expected) && (expected.url === "" || url === ""))
+  }
   return index >= 0 ? expectations.list.splice(index, 1)[0] : undefined
 }
 
