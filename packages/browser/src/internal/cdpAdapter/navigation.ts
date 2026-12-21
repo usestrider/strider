@@ -18,7 +18,7 @@ import * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
-import { frameUrl, isSameDocument, navigationKind, type ReloadKind } from "./mapping.ts"
+import { frameDocument, isSameDocument, navigationKind, type ReloadKind } from "./mapping.ts"
 import { emptyErrorStatus, endLeftDocument } from "./network.ts"
 import { reportReadiness } from "./responses.ts"
 import {
@@ -111,7 +111,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Page.frameNavigated, (params, { state, target }) => {
       if (target === undefined) return
       const f = params.frame
-      const url = frameUrl(f)
+      const snapshot = frameDocument(f)
       let frame = state.frames.get(f.id)
       if (frame === undefined) {
         const parent = frameOf(state, f.parentId)
@@ -130,7 +130,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         commit(
           state,
           frame,
-          { loaderId: f.loaderId, url, origin: f.securityOrigin, name: f.name },
+          snapshot,
           () => ({ _tag: "ErrorPage", navigation: failed.id }),
           failed,
           "cdp:Page.frameNavigated"
@@ -144,8 +144,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // seen, such as a tab's startup navigation that started before the frame tree was read, is no evidence that it
       // replaced the navigations in flight, nor that it is a command's
       const navigation = state.navigations.get(f.loaderId) ??
-        (restored ? restoredTraversal(frame, url, mainContextUniqueId) : undefined) ??
-        startNavigation(state, frame, f.loaderId, url, "crossDocument", false, false)
+        (restored ? restoredTraversal(frame, snapshot.url, mainContextUniqueId) : undefined) ??
+        startNavigation(state, frame, f.loaderId, snapshot.url, "crossDocument", false, false)
       // Chromium shows an error status with no body as an error page, where Firefox and WebKit commit the empty
       // body: it is the response's document. It keeps the error page's URL, whose opaque origin is the one the
       // document has, so nothing reads the response's origin's storage in it
@@ -153,7 +153,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const document = commit(
         state,
         frame,
-        { loaderId: f.loaderId, url, origin: f.securityOrigin, name: f.name },
+        snapshot,
         (navigation) =>
           restored && previous !== undefined
             ? { _tag: "Restored", navigation: navigation!.id, from: previous.id }
@@ -482,10 +482,11 @@ export const reload = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ReloadOptions) {
     const page = yield* pageOf(state, id)
     const frame = state.navigables.get(page.id)!
+    const document = frame.document
     return yield* sendExpected(
       state,
       frame,
-      frame.document?.url ?? "",
+      document?.unreachableUrl ?? document?.url ?? "",
       options.ignoreCache ? "reloadBypassingCache" : "reload",
       Page.reload({ ignoreCache: options.ignoreCache }).pipe(Protocol.on(page.target.session)),
       options.outcomeScope

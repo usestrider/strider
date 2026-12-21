@@ -116,6 +116,12 @@ describe("Chromium error document reload", () => {
         const reloaded = yield* page.reload().pipe(Deadline.within("2 seconds"))
         assert(reloaded._tag === "Committed" && Option.isSome(reloaded.response), String(reloaded))
         assert.strictEqual(reloaded.response.value.status, 404)
+
+        const nextUrl = `${origin}/fixture`
+        yield* page.goto(nextUrl)
+        const next = yield* page.reload({ bypassCache: true }).pipe(Deadline.within("2 seconds"))
+        assert.strictEqual(next._tag, "Committed")
+        yield* page.pipe(Expect.toHaveURL(nextUrl))
       })))
 
     it.effect("reports a navigation failure when reloading a failed load", () =>
