@@ -197,4 +197,20 @@ describe("UserContext.withCookies", () => {
       yield* client.get("/login")
       assert.strictEqual(calls, 2)
     })))
+
+  it.effect("returns the response when it sets a cookie that browsers ignore", () =>
+    run(Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      const client = HttpClient.make((request) =>
+        Effect.succeed(response(request, [
+          "before=yes; Path=/",
+          "ignored=yes; Path=/; SameSite=None",
+          "after=yes; Path=/"
+        ], 201))
+      ).pipe(UserContext.withCookies(context))
+      const created = yield* client.post(`${origin}/api/orders`)
+      assert.strictEqual(created.status, 201)
+      const names = (yield* context.cookies.listFor(origin)).map((cookie) => cookie.name).sort()
+      assert.deepStrictEqual(names, ["after", "before"])
+    })))
 })

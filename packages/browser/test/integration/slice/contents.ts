@@ -7009,6 +7009,31 @@ register(function (self, n) {
           }))
         }), timeout)
 
+      it.effect("returns an HTTP response whose cookies the browser refuses, and stores the others", () =>
+        Effect.gen(function*() {
+          const { origin, served } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            yield* page.goto(`${origin}/empty`)
+            const headers = new Headers()
+            // Longer than the 4096 bytes a browser keeps, and a __Secure- name without the Secure attribute
+            headers.append("set-cookie", `oversized=${"x".repeat(5000)}; Path=/`)
+            headers.append("set-cookie", "__Secure-plain=1; Path=/")
+            headers.append("set-cookie", "kept=yes; Path=/")
+            const client = HttpClient.make((request) =>
+              Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status: 201, headers })))
+            ).pipe(UserContext.withCookies(page.context))
+            assert.strictEqual((yield* client.post(`${origin}/api/orders`)).status, 201)
+            yield* page.goto(`${origin}/echo?refused-cookies`)
+            assert.include(
+              served.findLast((r) =>
+                r.path === "/echo?refused-cookies"
+              )!.headers.cookie,
+              "kept=yes"
+            )
+          }))
+        }), timeout)
+
       it.effect("reads, sets and removes a context's cookies, and lists what a request would send", () =>
         Effect.gen(function*() {
           const { crossSite, origin } = yield* site
@@ -7096,7 +7121,10 @@ register(function (self, n) {
             // A cookie that didn't say: WebKit reports Lax, the others nothing (QUIRKS.md)
             assert.deepStrictEqual(plain.sameSite, name === "WebKit" ? Option.some("lax") : Option.none())
             assert.strictEqual(Option.isSome(plain.priority), name === "Chromium")
-            const names = (cookies: ReadonlyArray<CookieJar.Cookie>) => cookies.map((cookie) => cookie.name).sort()
+            const names = (cookies: ReadonlyArray<CookieJar.Cookie>) =>
+              cookies.map((cookie) =>
+                cookie.name
+              ).sort()
             assert.deepStrictEqual(names(yield* jar.listFor(`${origin}/app/x`)), ["plain", "safe", "token"])
             assert.deepStrictEqual(names(yield* jar.listFor(`${origin}/other`)), ["plain", "safe"])
             assert.deepStrictEqual(names(yield* jar.listFor(crossSite)), ["other"])
@@ -7220,9 +7248,7 @@ register(function (self, n) {
             // Where a context's list is the cookies its pages are sent (QUIRKS.md, Q225), this page is sent all four
             yield* page.goto(`${origin}/app/page`)
             const names = Effect.map(jar.list, (cookies) =>
-              cookies.map((cookie) =>
-                cookie.name
-              ).sort())
+              cookies.map((cookie) => cookie.name).sort())
             assert.deepStrictEqual(yield* names, ["keep", "pref_a", "pref_b", "scoped"])
             yield* jar.remove({ name: /^pref_/g })
             assert.deepStrictEqual(yield* names, ["keep", "scoped"])
@@ -7265,9 +7291,9 @@ register(function (self, n) {
               })
               yield* jar.remove({ name: "chip", partitionKey: news })
               const values = Effect.map(jar.list, (cookies) =>
-                cookies.filter((cookie) => cookie.name !== "keep").map((cookie) =>
-                  Redacted.value(cookie.value)
-                )
+                cookies.filter((cookie) =>
+                  cookie.name !== "keep"
+                ).map((cookie) => Redacted.value(cookie.value))
                   .sort())
               assert.deepStrictEqual(yield* values, ["1", "unpartitioned"])
               // With no partition, a remove reaches every one
@@ -7890,7 +7916,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
+                yield* frame.evaluate(() =>
+                  Reflect.get(window, "innerGlobal") ?? null
+                ),
                 null
               )
               assert.strictEqual(
