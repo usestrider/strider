@@ -20,9 +20,10 @@
  * gives its text to its parent, it is separated from its neighbours' as in an accessible name: an element with a box
  * of its own that isn't `display: inline`, and `<br>`, adds a space on each side, and a `display: contents` element
  * adds none of its own. Only rendered text is read: hidden elements add none, a closed `details` gives only its
- * summary, and a textarea's text is its value, so its textbox has no children. An `object` contributes its rendered
- * fallback and `::before` and `::after` text. A pseudo-element whose `perspective-origin` and `transform-origin` are both
- * set to pixel values can contribute generated text even while the object displays an image or document.
+ * summary, and a textarea's text is its value, so its textbox has no children. An `object` contributes fallback
+ * children when its layout shows them. When layout can't establish that its fallback children render, eligible
+ * `::before` and `::after` content can still contribute text by itself. A pseudo-element whose `perspective-origin`
+ * and `transform-origin` are both set to pixels can contribute text even while the object displays an image or document.
  * Where `content-visibility: hidden` applies, the element can still have a node and its skipped text and pseudo-elements
  * are omitted. Table cells and captions contribute the contents the browser renders. A name a snapshot infers from
  * an element's text, or from the element just before it, reads text the same way.

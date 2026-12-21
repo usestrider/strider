@@ -2419,18 +2419,20 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * inside one, or skipping its content (`content-visibility: hidden`, or `auto` off screen with
    * `contentVisibilityAuto`). Each ancestor up to that one must also render the child on the way. With
    * `opacityProperty`, opacity 0 hides it too: its own, a `display: contents` ancestor's on the way up, or that boxed
-   * ancestor's or one above it.
+   * ancestor's or one above it. When reading a generated fallback string, `generatedIn` exempts only the owning
+   * object's child check.
    */
   const contentsShown = (
     element: Element,
-    options?: { readonly contentVisibilityAuto?: boolean; readonly opacityProperty?: boolean }
+    options?: { readonly contentVisibilityAuto?: boolean; readonly opacityProperty?: boolean },
+    generatedIn?: HTMLObjectElement
   ): boolean => {
     const opacityProperty = options?.opacityProperty ?? false
     const own = getComputedStyle(element)
     if (own.visibility !== "visible" || (opacityProperty && own.opacity === "0")) return false
     let child = element
     for (let current = flatParent(element); current !== null; child = current, current = flatParent(current)) {
-      if (!rendersChild(current, child)) return false
+      if (current !== generatedIn && !rendersChild(current, child)) return false
       const style = getComputedStyle(current)
       if (style.display === "contents") {
         if (opacityProperty && style.opacity === "0") return false
@@ -2911,25 +2913,28 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return style.display === "inline" || style.display === "" ? content : ` ${content} `
   }
 
-  /** With no DOM fallback boxes, only generated strings on boxless children can contribute. */
-  const generatedObjectChildren = (element: Element): string => {
+  /**
+   * A boxless fallback can still contribute generated strings. Apply the normal child and visibility rules below
+   * the object. Its own child gate stays closed to ordinary traversal until layout establishes DOM fallback.
+   */
+  const generatedObjectChildren = (element: Element, forName = false): string => {
     if (!(element instanceof HTMLObjectElement) || rendersObjectFallback(element)) return ""
-    const read = (parent: Element): string => {
+    const read = (children: ReadonlyArray<Node>): string => {
       let value = ""
-      for (const child of flatChildNodes(parent)) {
+      for (const child of children) {
         if (
-          !(child instanceof Element) || getComputedStyle(child).display !== "contents" ||
-          SKIPPED.has(dom.localName(child)) || dom.getAttribute(child, "aria-hidden") === "true" || inert(child)
-        ) {
-          continue
-        }
-        value += cssContent(child, "::before", false, element) ?? ""
-        value += read(child)
-        value += cssContent(child, "::after", false, element) ?? ""
+          !(child instanceof Element) || SKIPPED.has(dom.localName(child)) || drawn(child) ||
+          getComputedStyle(child).display !== "contents"
+        ) continue
+        const present = presence(child, element)
+        if (present === "absent" || present === "inert" || (forName && present === "hidden")) continue
+        if (present === "shown") value += cssContent(child, "::before", false, element) ?? ""
+        value += read(renderedChildNodes(child))
+        if (present === "shown") value += cssContent(child, "::after", false, element) ?? ""
       }
       return value
     }
-    return read(element)
+    return read(flatChildNodes(element))
   }
 
   const nameOfNode = (node: Node, context: NameContext): string => {
@@ -2983,7 +2988,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       content += own
     } else {
       if (renders) {
-        if (!hidden) content += generatedObjectChildren(element)
+        if (!hidden) content += generatedObjectChildren(element, true)
         for (const node of renderedChildNodes(element, hidden)) {
           if (node instanceof Element && SKIPPED.has(dom.localName(node))) continue
           const name = nameOfNode(node, child)
@@ -7022,7 +7027,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * `inert` when it is inert, and otherwise whether it is shown or only holds what may be (`visibility: hidden`, a
    * `display: contents` element).
    */
-  const presence = (element: Element): "absent" | "inert" | "hidden" | "shown" => {
+  const presence = (element: Element, generatedIn?: HTMLObjectElement): "absent" | "inert" | "hidden" | "shown" => {
     if (dom.getAttribute(element, "aria-hidden") === "true") return "absent"
     if (inert(element)) return "inert"
     const display = getComputedStyle(element).display
@@ -7034,7 +7039,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (select !== null) return selectPresence(element, select)
     if (display !== "contents" && !dom.checkVisibility(element)) return "absent"
     const shown = display === "contents"
-      ? contentsShown(element)
+      ? contentsShown(element, undefined, generatedIn)
       : dom.checkVisibility(element, { visibilityProperty: true })
     return shown ? "shown" : "hidden"
   }

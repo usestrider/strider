@@ -55,9 +55,10 @@ When `content-visibility: hidden` applies to a button, `getByRole("button")` can
 and pseudo-elements are omitted from its accessible name unless the query sets `includeHidden` or the name
 traverses a hidden label reference. With this property, Chromium renders table caption contents, and Firefox
 and stock WebKit render table cell contents. Those rendered contents still contribute to accessible names.
-An `object` can contribute its fallback and `::before` and `::after` text when the browser displays them.
-If both `perspective-origin` and `transform-origin` are set to pixel values on a pseudo-element, its generated text
-can still count when the object displays an image or document. Suppressed DOM children still stay out unless hidden content counts.
+An `object` contributes fallback children when its layout shows them. When generated content is the only evidence,
+Strider can read the `::before` and `::after` strings without exposing the fallback elements as role matches.
+A pseudo-element with both `perspective-origin` and `transform-origin` set to pixels can contribute its string
+even while the object displays an image or document.
 
 CSS searches open shadow roots, and its combinators cross into them: a shadow root's top-level elements are its
 host's children, so `my-host > .child` and `section .child` find `.child` in the shadow tree of a `my-host` inside a
