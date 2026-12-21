@@ -1,7 +1,7 @@
 {
   "status": "missing",
   "api": [],
-  "notes": "The parent capability is missing; this option is not implemented by that contract.",
+  "notes": "The supplied HTTP client manages response lifetimes; the wrapper has no dispose operation.",
   "capabilities": [],
   "id": "option-apirequestcontext-dispose-reason",
   "upstream": [

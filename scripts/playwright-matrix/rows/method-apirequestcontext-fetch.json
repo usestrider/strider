@@ -3,9 +3,29 @@
   "upstream": [
     "method:APIRequestContext.fetch"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "No built-in APIRequestContext equivalent, including cookie-sharing API testing.",
-  "capabilities": [],
-  "requirements": []
+  "status": "different",
+  "api": [
+    {
+      "module": "UserContext",
+      "symbol": "withCookies",
+      "url": "/docs/api/browser/UserContext#withCookies"
+    }
+  ],
+  "notes": "Use an Effect HTTP client's execute with UserContext.withCookies to exchange cookies with an existing browser context. WebKit can read only cookies sent to open pages.",
+  "capabilities": [
+    "cookies"
+  ],
+  "requirements": [],
+  "decision": {
+    "file": "docs/decisions.md",
+    "anchor": "http-clients-share-a-contexts-cookies",
+    "quote": "A program opts into a context's cookie jar by wrapping its existing Effect HTTP client.",
+    "revision": "ad4612b5340c912d331471933f81f0a508b70ee6"
+  },
+  "audit": {
+    "sources": [
+      "packages/browser/src/UserContext.ts"
+    ],
+    "scope": "The wrapper uses the context's cookie jar and the program's existing HTTP client."
+  }
 }

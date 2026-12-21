@@ -170,7 +170,7 @@ interface Daemon {
  */
 const callTool = Effect.fnUntraced(function*<K extends Tools.ToolName>(daemon: Daemon, call: Tools.Call<K>) {
   const schemas = Tools.schemas[call.tool]
-  const params = yield* Schema.encodeEffect(schemas.parametersSchema)(call.params).pipe(
+  const params = yield* Schema.encodeEffect(Schema.toCodecJson(schemas.parametersSchema))(call.params).pipe(
     Effect.mapError(ToolkitImpl.toFailure)
   )
   // A released tab has no name after, and records no more: it's the browser's again

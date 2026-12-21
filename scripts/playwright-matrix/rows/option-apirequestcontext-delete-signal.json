@@ -1,8 +1,21 @@
 {
-  "status": "missing",
-  "api": [],
-  "notes": "The parent capability is missing; Effect interruption does not provide that operation. This is a parent-capability gap, not a separate cancellation feature request.",
-  "capabilities": [],
+  "status": "has",
+  "api": [
+    {
+      "package": "effect",
+      "module": "Fiber",
+      "symbol": "interrupt",
+      "url": "https://unpkg.com/effect@4.2.1/src/Fiber.ts",
+      "source": {
+        "file": "node_modules/effect/src/Fiber.ts",
+        "quote": "Interruption is cooperative. A fiber can continue running while it is inside\n * uninterruptible work or finalizers."
+      }
+    }
+  ],
+  "notes": "Interrupt the Effect fiber running the HTTP request to cancel it. The transport handles cancellation. Interruption is cooperative and does not undo a request already sent or cookies already written.",
+  "capabilities": [
+    "cookies"
+  ],
   "id": "option-apirequestcontext-delete-signal",
   "upstream": [
     "method:APIRequestContext.delete"

@@ -42,6 +42,7 @@ describe("state save Git warning", () => {
       const hung = ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
         exitCode: Effect.never,
+        exitStatus: Effect.never,
         isRunning: Effect.succeed(true),
         kill: () => Effect.void,
         stdin: Sink.drain,

@@ -3,9 +3,34 @@
   "upstream": [
     "method:APIRequestContext.storageState"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "No built-in APIRequestContext equivalent, including cookie-sharing API testing.",
-  "capabilities": [],
-  "requirements": []
+  "status": "different",
+  "api": [
+    {
+      "module": "UserContext",
+      "symbol": "withCookies",
+      "url": "/docs/api/browser/UserContext#withCookies"
+    },
+    {
+      "module": "UserContext",
+      "symbol": "UserContext.exportStorageState",
+      "url": "/docs/api/browser/UserContext#UserContext.exportStorageState"
+    }
+  ],
+  "notes": "Export storage state from the browser context, whose jar also holds cookies received by wrapped HTTP clients.",
+  "capabilities": [
+    "cookies"
+  ],
+  "requirements": [],
+  "decision": {
+    "file": "docs/decisions.md",
+    "anchor": "http-clients-share-a-contexts-cookies",
+    "quote": "A program opts into a context's cookie jar by wrapping its existing Effect HTTP client.",
+    "revision": "ad4612b5340c912d331471933f81f0a508b70ee6"
+  },
+  "audit": {
+    "sources": [
+      "packages/browser/src/UserContext.ts"
+    ],
+    "scope": "The wrapper uses the context's cookie jar and the program's existing HTTP client."
+  }
 }

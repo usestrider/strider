@@ -9,10 +9,10 @@
       "package": "effect",
       "module": "Effect",
       "symbol": "sleep",
-      "url": "https://unpkg.com/effect@4.1.2/src/Effect.ts",
+      "url": "https://unpkg.com/effect@4.2.1/src/Effect.ts",
       "source": {
         "file": "node_modules/effect/src/Effect.ts",
-        "quote": "Returns an effect that suspends the current fiber for the specified duration\n * without blocking a JavaScript thread."
+        "quote": "Returns an effect that suspends the current fiber for the specified duration\n * using the context's `Clock`, without blocking a JavaScript thread."
       }
     }
   ],

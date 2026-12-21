@@ -864,7 +864,7 @@ describe("A HAR an export writes", () => {
       assert.strictEqual(bodyText(hats), `["caps"]`)
       const shoes = fulfilled(yield* handler(paused("POST", search, `{"q":"shoes"}`)))
       assert.strictEqual(bodyText(shoes), `["boots"]`)
-      assert.strictEqual(shoes.cookies.cookies.seen?.value, "1")
+      assert.deepStrictEqual(Cookies.getValue(shoes.cookies, "seen"), Option.some("1"))
       const logo = fulfilled(
         yield* handler({
           phase: "request",

@@ -176,7 +176,8 @@ describe("Playwright matrix", () => {
     expect(implemented.browsers["webkit.attached"].status).toBe("missing")
     expect(implemented.notes).toMatch(/cooperative/)
     expect(implemented.notes).toMatch(/does not undo/)
-    expect(row("option-apirequestcontext-delete-signal").status).toBe("missing")
+    expect(row("option-apirequestcontext-delete-signal").status).toBe("has")
+    expect(row("option-route-fetch-signal").status).toBe("missing")
     for (const signal of rows.filter((row) => row.option === "signal")) {
       const parent = rows.find((row) => !row.option && !row.parent && row.upstream[0] === signal.upstream[0])
       expect(signal.status).toBe(parent.status === "missing" ? "missing" : "has")
@@ -218,7 +219,7 @@ describe("Playwright matrix", () => {
 
   it("rejects an Effect source link for the wrong module", () => {
     const api = row("method-page-waitfortimeout").api[0]
-    expect(() => assertApiLink({ ...api, url: "https://unpkg.com/effect@4.1.2/src/Fiber.ts" }))
+    expect(() => assertApiLink({ ...api, url: api.url.replace("/Effect.ts", "/Fiber.ts") }))
       .toThrow()
   })
 })

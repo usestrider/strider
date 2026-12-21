@@ -3,21 +3,29 @@
   "upstream": [
     "property:BrowserContext.request"
   ],
-  "status": "has",
+  "status": "different",
   "api": [
     {
-      "module": "NetworkRequest",
-      "symbol": "stream",
-      "url": "/docs/api/browser/NetworkRequest#stream"
+      "module": "UserContext",
+      "symbol": "withCookies",
+      "url": "/docs/api/browser/UserContext#withCookies"
     }
   ],
-  "notes": "Subscribe before the triggering action. Events are scoped streams and next-event effects.",
-  "capabilities": [],
+  "notes": "Use UserContext.withCookies with the context and a program-side Effect HTTP client. The cookies are shared with browser requests, and HTTP execution and response bodies belong to the client.",
+  "capabilities": [
+    "cookies"
+  ],
   "audit": {
     "sources": [
       "packages/browser/src/UserContext.ts"
     ],
-    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+    "scope": "The wrapper uses the context's cookie jar and the program's existing HTTP client."
   },
-  "requirements": []
+  "requirements": [],
+  "decision": {
+    "file": "docs/decisions.md",
+    "anchor": "http-clients-share-a-contexts-cookies",
+    "quote": "A program opts into a context's cookie jar by wrapping its existing Effect HTTP client.",
+    "revision": "ad4612b5340c912d331471933f81f0a508b70ee6"
+  }
 }

@@ -3,9 +3,29 @@
   "upstream": [
     "method:APIRequest.newContext"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "No standalone cookie-sharing HTTP request context; Effect HTTP clients are available separately.",
-  "capabilities": [],
-  "requirements": []
+  "status": "different",
+  "api": [
+    {
+      "module": "UserContext",
+      "symbol": "withCookies",
+      "url": "/docs/api/browser/UserContext#withCookies"
+    }
+  ],
+  "notes": "Wrap an Effect HTTP client with UserContext.withCookies to share an existing browser context's cookies. Standalone HTTP clients are configured in Effect; browser routes and recordings do not observe their requests.",
+  "capabilities": [
+    "cookies"
+  ],
+  "requirements": [],
+  "decision": {
+    "file": "docs/decisions.md",
+    "anchor": "http-clients-share-a-contexts-cookies",
+    "quote": "A program opts into a context's cookie jar by wrapping its existing Effect HTTP client.",
+    "revision": "ad4612b5340c912d331471933f81f0a508b70ee6"
+  },
+  "audit": {
+    "sources": [
+      "packages/browser/src/UserContext.ts"
+    ],
+    "scope": "The wrapper uses the context's cookie jar and the program's existing HTTP client."
+  }
 }

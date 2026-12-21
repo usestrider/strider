@@ -21,21 +21,25 @@ import {
   Route,
   Snapshot,
   StorageState,
+  Target,
   UncaughtException,
-  Url
+  Url,
+  UserContext
 } from "@usestrider/browser"
 import * as DateTime from "effect/DateTime"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as HttpClient from "effect/http/HttpClient"
+import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
-import type * as Scope from "effect/Scope"
+import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Tracer from "effect/Tracer"
 import * as zlib from "node:zlib"
@@ -6949,6 +6953,98 @@ register(function (self, n) {
 
       // ── Storage ──
 
+      it.effect("shares HTTP response cookies before immediate navigation and isolates contexts", () =>
+        Effect.gen(function*() {
+          const { origin, served } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            yield* page.goto(`${origin}/empty`)
+            const context = page.context
+            const requests: Array<string | undefined> = []
+            const base = HttpClient.make((request) => {
+              requests.push(request.headers.cookie)
+              return Effect.succeed(HttpClientResponse.fromWeb(
+                request,
+                new Response(null, {
+                  headers: request.url.endsWith("/api/login")
+                    ? { "set-cookie": "api=shared; Path=/; HttpOnly" }
+                    : request.url.endsWith("/api/logout")
+                    ? { "set-cookie": "api=; Path=/; Max-Age=0" }
+                    : {}
+                })
+              ))
+            })
+            const client = base.pipe(UserContext.withCookies(context))
+            yield* client.get(`${origin}/api/login`)
+            yield* page.goto(`${origin}/echo?shared-cookie`)
+            assert.include(
+              served.findLast((r) =>
+                r.path === "/echo?shared-cookie"
+              )!.headers.cookie,
+              "api=shared"
+            )
+            // Partial cookie stores expose only cookies sent to open pages. Navigation makes this one visible.
+            if (!(yield* fullySupports("cookies"))) {
+              assert.isTrue((yield* context.cookies.list).some((c) =>
+                c.name === "api"
+              ))
+            }
+            yield* client.get(`${origin}/api/account`)
+            assert.include(requests[1], "api=shared")
+            const other = yield* Browser.newContext()
+            yield* base.pipe(UserContext.withCookies(other)).get(`${origin}/api/account`)
+            yield* base.get(`${origin}/api/account`)
+            assert.isUndefined(requests[2])
+            assert.isUndefined(requests[3])
+            assert.isFalse((yield* other.cookies.list).some((c) =>
+              c.name === "api"
+            ))
+            yield* client.get(`${origin}/api/logout`)
+            yield* page.goto(`${origin}/echo?expired-cookie`)
+            assert.notInclude(
+              served.findLast((r) =>
+                r.path === "/echo?expired-cookie"
+              )!.headers.cookie ?? "",
+              "api="
+            )
+          }))
+        }), timeout)
+
+      it.effect("returns an HTTP response whose cookies the browser refuses, and stores the others", () =>
+        Effect.gen(function*() {
+          const { origin, served } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const owner = yield* Scope.fork(yield* Effect.scope)
+            const page = yield* Browser.newPage().pipe(Scope.provide(owner))
+            yield* page.goto(`${origin}/empty`)
+            const headers = new Headers()
+            // Longer than the 4096 bytes a browser keeps, and a __Secure- name without the Secure attribute
+            headers.append("set-cookie", `oversized=${"x".repeat(5000)}; Path=/`)
+            headers.append("set-cookie", "__Secure-plain=1; Path=/")
+            headers.append("set-cookie", "kept=yes; Path=/")
+            const client = HttpClient.make((request) =>
+              Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status: 201, headers })))
+            ).pipe(UserContext.withCookies(page.context))
+            assert.strictEqual((yield* client.post(`${origin}/api/orders`)).status, 201)
+            yield* page.goto(`${origin}/echo?refused-cookies`)
+            assert.include(
+              served.findLast((r) =>
+                r.path === "/echo?refused-cookies"
+              )!.headers.cookie,
+              "kept=yes"
+            )
+
+            const closing = HttpClient.make((request) =>
+              Scope.close(owner, Exit.void).pipe(Effect.as(HttpClientResponse.fromWeb(
+                request,
+                new Response(null, { status: 201, headers: { "set-cookie": "last=yes; Path=/" } })
+              )))
+            ).pipe(UserContext.withCookies(page.context))
+            const failure = yield* closing.post(`${origin}/api/orders`).pipe(Effect.flip)
+            assert.isTrue(Target.isTargetGone(failure), String(failure))
+          }))
+        }), timeout)
+
       it.effect("reads, sets and removes a context's cookies, and lists what a request would send", () =>
         Effect.gen(function*() {
           const { crossSite, origin } = yield* site
@@ -7045,9 +7141,7 @@ register(function (self, n) {
             assert.deepStrictEqual(names(yield* jar.listFor(crossSite)), ["other"])
             yield* page.reload()
             assert.include(
-              yield* page.evaluateInMainWorld(() =>
-                document.cookie
-              ),
+              yield* page.evaluateInMainWorld(() => document.cookie),
               "plain=1"
             )
             assert.include(
