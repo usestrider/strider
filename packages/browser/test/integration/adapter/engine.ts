@@ -3926,6 +3926,7 @@ object::after { left: 128px; background: rgb(255, 0, 255); content: "After" }
             const ratio = yield* call("() => devicePixelRatio", [])
             assert(ratio._tag === "Value" && ratio.value.type === "number")
             const scale = ratio.value.value
+            assert(typeof scale === "number")
             const screenshot = yield* adapter.screenshot(page, {
               format: "png",
               quality: Option.none(),
@@ -3935,11 +3936,13 @@ object::after { left: 128px; background: rgb(255, 0, 255); content: "After" }
               clipScale: 1,
               omitBackground: false
             })
-            const paints = (y: number) => [4, 130].map((x, index) =>
-              pngRegion(screenshot, { x: Math.floor(x * scale), y: Math.floor(y * scale), width: 1, height: 1 }).some(([r, g, b]) =>
-                index === 0 ? r === 0 && g === 255 && b === 0 : r === 255 && g === 0 && b === 255
+            const paints = (y: number) =>
+              [4, 130].map((x, index) =>
+                pngRegion(screenshot, { x: Math.floor(x * scale), y: Math.floor(y * scale), width: 1, height: 1 }).some(
+                  ([r, g, b]) =>
+                    index === 0 ? r === 0 && g === 255 && b === 0 : r === 255 && g === 0 && b === 255
+                )
               )
-            )
             assert.deepStrictEqual([paints(4), paints(43)], [[false, false], [true, true]])
             const names = namesOf(yield* send(marked))
             const texts = yield* Effect.forEach(["#loaded", "#fallback"], (selector) =>
@@ -3951,7 +3954,9 @@ object::after { left: 128px; background: rgb(255, 0, 255); content: "After" }
                   depth: null
                 })
                 assert(snapshot._tag === "Snapshot")
-                return snapshot.root.children.map((child) => child.name)
+                return snapshot.root.children.map((child) =>
+                  child.name
+                )
               }))
             assert.deepStrictEqual({ names, texts }, {
               names: ["", "Before After"],
@@ -3963,16 +3968,22 @@ object::after { left: 128px; background: rgb(255, 0, 255); content: "After" }
           Effect.gen(function*() {
             const { call, send } = yield* open(
               backend,
-              `<style>object { display: inline } #slotted, #shadow { --object-size: 300px } object { width: var(--object-size, auto); height: var(--object-size, auto) } .contents { display: contents } .generated::before { content: "Generated"; perspective-origin: 3px 7px; transform-origin: 4px 6px }</style>
+              `<style>
+#slotted, #shadow { --object-size: 300px }
+object { display: inline; width: var(--object-size, auto); height: var(--object-size, auto) }
+.contents { display: contents }
+.generated::before { content: "Generated"; perspective-origin: 3px 7px; transform-origin: 4px 6px }
+</style>
 <h1 data-t><span id="slotted"><template shadowrootmode="open"><object type="image/png" data="data:image/png,invalid"><slot></slot></object></template>Slotted</span></h1>
 <h1 data-t><span id="shadow"><object type="image/png" data="data:image/png,invalid"><span class="contents"><template shadowrootmode="open">Shadow</template></span></object></span></h1>
 <h1 data-t><span id="generated"><object type="image/png" data="data:image/png,invalid"><span class="contents generated"></span></object></span></h1>`
             )
-            // Each object's box is as wide as its fallback text, so the browser displays it.
+            // Inline fallback ignores the fixed dimensions inherited through the hosts and sizes to its text.
             const displayed = yield* call(
               `() => ["slotted", "shadow", "generated"].every((id) => {
                 const host = document.getElementById(id)
-                return (host.shadowRoot ?? host).querySelector("object").getBoundingClientRect().width > 20
+                const { width } = (host.shadowRoot ?? host).querySelector("object").getBoundingClientRect()
+                return width > 20 && width < 300
               })`,
               []
             )

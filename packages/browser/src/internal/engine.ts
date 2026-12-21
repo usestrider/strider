@@ -1148,6 +1148,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     offsetHeight: getter(HTMLElement.prototype, "offsetHeight"),
     tabIndex: getter(HTMLElement.prototype, "tabIndex"),
     innerText: getter(HTMLElement.prototype, "innerText"),
+    objectContentWindow: getter(HTMLObjectElement.prototype, "contentWindow"),
     activeElement: getter(Document.prototype, "activeElement"),
     setSelectionRange: method(HTMLInputElement.prototype, "setSelectionRange"),
     modifySelection: method(Selection.prototype, "modify"),
@@ -1716,6 +1717,39 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return Array.from(dom.childNodes(node))
   }
 
+  /** Look for fallback boxes, including text distributed through slots and shadow trees. */
+  const hasFallbackBox = (node: Node): boolean => {
+    if (node instanceof Text) {
+      const range = dom.createRange(document)
+      dom.rangeSelectNodeContents(range, node)
+      return dom.rangeGetClientRects(range).length > 0
+    }
+    if (!(node instanceof Element)) return false
+    return dom.getClientRects(node).length > 0 ||
+      (getComputedStyle(node).display === "contents" && flatChildNodes(node).some(hasFallbackBox))
+  }
+
+  const objectFallback = new Map<HTMLObjectElement, boolean>()
+
+  /**
+   * An object with a child window displays an embedded document. For other objects, look for laid-out fallback
+   * children, or an inline box whose width or height stays automatic. A replaced inline object reports used
+   * dimensions. This also recognizes inline fallback made entirely of pseudo-elements, which have no DOM boxes
+   * to inspect and report authored styles even when absent. With neither signal, omit the fallback.
+   */
+  const rendersObjectFallback = (object: HTMLObjectElement): boolean => {
+    const known = objectFallback.get(object)
+    if (known !== undefined) return known
+    let renders = false
+    if (dom.objectContentWindow(object) === null) {
+      const style = getComputedStyle(object)
+      renders = (style.display === "inline" && (style.width === "auto" || style.height === "auto") &&
+        dom.checkVisibility(object)) || flatChildNodes(object).some(hasFallbackBox)
+    }
+    objectFallback.set(object, renders)
+    return renders
+  }
+
   /**
    * The flat-tree child nodes whose content a node renders: none for a textarea, whose child text is its default
    * value, and only the first summary of a closed details or the displayed fallback of an object, unless
@@ -1729,12 +1763,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const summary = children.find((child) => child instanceof Element && dom.localName(child) === "summary")
       return summary === undefined ? [] : [summary]
     }
-    if (node instanceof HTMLObjectElement && dom.hasAttribute(node, "data")) {
-      // A replaced object has no fallback boxes. A range also sees direct text and text under display: contents.
-      const range = dom.createRange(document)
-      dom.rangeSelectNodeContents(range, node)
-      if (dom.rangeGetClientRects(range).length === 0) return []
-    }
+    if (node instanceof HTMLObjectElement && !rendersObjectFallback(node)) return []
     return children
   }
 
@@ -2860,13 +2889,18 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * `display: none` or `visibility: hidden` pseudo-element contributes nothing, and one that isn't inline is
    * separated by spaces.
    */
-  const cssContent = (element: Element, pseudo?: "::before" | "::after"): string | undefined => {
+  const cssContent = (
+    element: Element,
+    pseudo?: "::before" | "::after",
+    hidden = false
+  ): string | undefined => {
     const style = getComputedStyle(element, pseudo)
     const value = style.content
     if (value === "" || value === "none" || value === "normal") return undefined
     if (style.display === "none" || style.visibility === "hidden") return undefined
     const content = parseCssContent(element, value, pseudo !== undefined)
     if (content === undefined || pseudo === undefined) return content
+    if (!hidden && element instanceof HTMLObjectElement && !rendersObjectFallback(element)) return undefined
     return style.display === "inline" || style.display === "" ? content : ` ${content} `
   }
 
@@ -2914,7 +2948,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const contentOf = (element: Element, child: NameContext): string => {
     const hidden = child.includeHidden || child.hiddenReference
     const renders = hidden || !skipsContent(element)
-    let content = renders ? cssContent(element, "::before") ?? "" : ""
+    let content = renders ? cssContent(element, "::before", hidden) ?? "" : ""
     const own = renders ? cssContent(element) : undefined
     if (own !== undefined) {
       // Content on the element itself replaces its children.
@@ -2933,7 +2967,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         content += runsInline(target) ? name : ` ${name} `
       }
     }
-    return content + (renders ? cssContent(element, "::after") ?? "" : "")
+    return content + (renders ? cssContent(element, "::after", hidden) ?? "" : "")
   }
 
   const nameOfElementValue = (element: Element, context: NameContext): string => {
@@ -6747,6 +6781,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     rawText.clear()
     shownText.clear()
     shownTextOf.clear()
+    objectFallback.clear()
     roleCache.clear()
     nameCache.clear()
     hiddenNameCache.clear()
