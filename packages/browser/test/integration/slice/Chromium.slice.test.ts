@@ -137,6 +137,39 @@ describe("Chromium reload with beforeunload", () => {
   })
 })
 
+describe("Chromium history traversal with beforeunload", () => {
+  layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
+    it.effect("cancels back and forward when beforeunload is dismissed", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* Browser.newPage()
+        const middle = `${origin}/fixture?html=${
+          encodeURIComponent(
+            `<button onclick="document.body.dataset.marker = 'edited';
+            window.addEventListener('beforeunload', (event) => event.preventDefault())">Edit</button>`
+          )
+        }`
+        yield* page.goto(`${origin}/fixture?html=first`)
+        yield* page.goto(middle)
+        yield* page.goto(`${origin}/fixture?html=last`)
+        yield* page.back({ waitUntil: "load" })
+        yield* page.getByRole("button", { name: "Edit" }).click()
+
+        const staying = yield* Dialog.handle(page, Dialog.dismissAll)
+        for (const traversal of [page.back(), page.forward()]) {
+          const canceled = yield* traversal.pipe(Deadline.within("2 seconds"), Effect.flip)
+          assert(Page.isPageError(canceled) && canceled.reason._tag === "NavigationCanceled", String(canceled))
+          assert.strictEqual(canceled.reason.why, "beforeunload")
+          const marker = yield* page.evaluateInMainWorld(() => document.body.dataset.marker).pipe(
+            Deadline.within("2 seconds")
+          )
+          assert.strictEqual(marker, "edited")
+        }
+        yield* staying.handled.waitFor((count) => count === 2).pipe(Deadline.within("2 seconds"))
+      })))
+  })
+})
+
 describe("Chromium beforeunload shared by a reload and a later request", () => {
   /** A page whose reload is held by an open `beforeunload` prompt, which `dismiss` answers. */
   const heldReload = Effect.fnUntraced(function*(nextDecision?: "accept" | "hold") {

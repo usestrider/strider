@@ -894,9 +894,11 @@ describe("CDP beforeunload refusal", () => {
       close("T1", true, 8)
       yield* Deferred.succeed(renderer, undefined)
       yield* Deferred.succeed(resume, undefined)
+      state.targets.set(page.target.session, page.target)
+      Targets.ended(state, page.target.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
       yield* state.buffer.flush
       assert.isFalse(yield* Deferred.isDone(refusal), "the accepted close was reported as refused")
-      assert.strictEqual(page.closeRequested, closing.reason)
+      assert.strictEqual(state.endedPages.get(page.id), closing.reason)
     }).pipe(Effect.scoped))
 
   it.effect("refuses a close and the navigation that joined its prompt only once that prompt is dismissed", () =>
@@ -922,6 +924,14 @@ describe("CDP beforeunload refusal", () => {
       close("T1", true, 8)
       yield* Deferred.succeed(renderer, undefined)
       yield* Deferred.succeed(resume, undefined)
+      yield* state.buffer.flush
+      assert.isFalse(yield* Deferred.isDone(refusal), "acceptance alone does not settle the close")
+      const later = {
+        reason: new Target.PageClosed({ by: "command", reason: "after acceptance" }),
+        refusal: yield* Deferred.make<void>(),
+        acknowledged: 11
+      }
+      State.addCloseRequest(page, later)
       apply("Page.frameNavigated", {
         frame: {
           id: "T1",
@@ -935,7 +945,8 @@ describe("CDP beforeunload refusal", () => {
       yield* state.buffer.flush
       assert.strictEqual(outcomes().at(-1)?.[1]._tag, "Committed")
       assert.isTrue(yield* Deferred.isDone(refusal), "the page stayed open, and the close was left waiting")
-      assert.isUndefined(page.closeRequested)
+      assert.isFalse(yield* Deferred.isDone(later.refusal))
+      assert.strictEqual(page.closeRequested, later.reason)
     }).pipe(Effect.scoped))
 
   /** A navigation started as the reload's dialog closed, whose own prompt is open and holds the frame. */
