@@ -189,7 +189,7 @@ export const layer = (
 > =>
   BrowserImpl.layerLaunched(
     "Firefox",
-    LaunchOptionsImpl.launchedDefaultContext(options),
+    options.defaultContext,
     BidiContexts.refuseProxy,
     (sink, proxy) =>
       Effect.flatMap(FileSystem.FileSystem, (fileSystem) =>

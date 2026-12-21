@@ -29,6 +29,7 @@ import * as Reason from "../Reason.ts"
 import * as Route from "../Route.ts"
 import type * as Target from "../Target.ts"
 import type * as Url from "../Url.ts"
+import type * as UserContext from "../UserContext.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BaseUrl from "./baseUrl.ts"
 import * as BrowserClock from "./browserClock.ts"
@@ -39,6 +40,7 @@ import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Redaction from "./redaction.ts"
 import * as RouteDecision from "./routeDecision.ts"
+import * as RouteFetch from "./routeFetch.ts"
 import type * as Runtime from "./runtime.ts"
 import * as Spans from "./spans.ts"
 import * as UrlPattern from "./urlPattern.ts"
@@ -51,6 +53,7 @@ export interface Owner {
   readonly scope: Adapter.DeclarationScope
   /** The page or context the route is added to. */
   readonly routes: Model.PageEntry | Model.ContextEntry
+  readonly context: UserContext.UserContext
   readonly target: Target.Description
   /** `Page.route` or `UserContext.route`. */
   readonly operation: string
@@ -366,7 +369,8 @@ const intercepted = (
   pattern: Redaction.RoutePattern,
   obligation: Adapter.ObligationId,
   paused: Model.PausedRequestEvent,
-  changed: Model.ChangedRequest | undefined
+  changed: Model.ChangedRequest | undefined,
+  lifetime: RouteFetch.Lifetime | undefined
 ): Route.Intercepted => {
   const adapter = owner.runtime.model.adapter
   const failed = bodyError(owner, pattern)
@@ -378,8 +382,10 @@ const intercepted = (
       : adapter.pausedRequestBody(obligation).pipe(Effect.catch(failed))
   }
   switch (paused.phase) {
-    case "request":
-      return { ...base, phase: "request" }
+    case "request": {
+      const request: Route.RequestPhase = { ...base, phase: "request" }
+      return lifetime === undefined ? request : RouteFetch.bind(request, { owner, pattern, lifetime })
+    }
     case "response":
       return {
         ...base,
@@ -460,7 +466,8 @@ export const register = <E, R, P extends Route.Phase>(
     const context = yield* Effect.context<R>()
     const budget = yield* Effect.service(Deadline.DefaultBudget)
     const clock = yield* Effect.service(BrowserClock.CurrentClock)
-    const scope = yield* Scope.fork(yield* Effect.scope)
+    const registrationScope = yield* Effect.scope
+    const scope = yield* Scope.fork(registrationScope)
     const fibers = yield* FiberSet.make<Route.Decision<P>, E>().pipe(Scope.provide(scope))
     const hits = yield* SubscriptionRef.make(0)
     // Requests are decided concurrently, so a use is claimed before the handler runs: between yields, nothing else
@@ -496,7 +503,11 @@ export const register = <E, R, P extends Route.Phase>(
           if (left === 0) return Effect.succeed({ _tag: "Fallthrough" } as const)
           left--
           deciding++
-          return decide(obligation, paused, changed).pipe(
+          const lifetime: RouteFetch.Lifetime | undefined = phase === "request"
+            ? { registrationScope, routeScope: scope, active: true }
+            : undefined
+          const decision = decide(obligation, paused, changed, lifetime)
+          return (lifetime === undefined ? decision : decision.pipe(Effect.ensuring(RouteFetch.close(lifetime)))).pipe(
             Effect.map((answer): Model.RouteAnswer => ({ ...answer, settled })),
             Effect.onInterrupt(() => settled)
           )
@@ -506,15 +517,26 @@ export const register = <E, R, P extends Route.Phase>(
       function*(
         obligation: Adapter.ObligationId,
         paused: Model.PausedRequestEvent,
-        changed: Model.ChangedRequest | undefined
+        changed: Model.ChangedRequest | undefined,
+        lifetime: RouteFetch.Lifetime | undefined
       ) {
         yield* SubscriptionRef.update(hits, (count) => count + 1)
-        const given = intercepted(owner, snapshot, obligation, paused, changed) as Route.Intercepted<P>
+        const given = intercepted(owner, snapshot, obligation, paused, changed, lifetime) as Route.Intercepted<P>
         const request = changed?.seen ?? paused.request
+        const handling = handler(given)
+        const deciding = lifetime === undefined ? handling : handling.pipe(
+          Effect.tap(() =>
+            lifetime.scope === undefined
+              ? Effect.void
+              : Effect.map(Operation.record, (record) => {
+                lifetime.decisionBudget = record
+              })
+          )
+        )
         // Each decision has the route's budget from when it starts, not the deadline in force at `route`
         const fiber = yield* FiberSet.run(
           fibers,
-          Effect.provideContext(handler(given).pipe(Operation.apart(owner.operation, budget)), context)
+          Effect.provideContext(deciding.pipe(Operation.apart(owner.operation, budget)), context)
         )
         const exit = yield* Fiber.await(fiber).pipe(BrowserClock.timeoutOn(clock, Duration.toMillis(budget)))
         const failed = (why: string, cause: Cause.Cause<unknown> = Cause.empty) =>
@@ -545,10 +567,9 @@ export const register = <E, R, P extends Route.Phase>(
           if (Exit.isFailure(next)) return yield* failed("its change couldn't be made", next.cause)
           return { _tag: "Fallthrough", changed: next.value } as const
         }
-        const decision = yield* toAdapter(data, paused, changed, preset).pipe(
-          Effect.provideContext(context),
-          Effect.exit
-        )
+        // Fulfill may still be reading the host response's stream while encoding the browser decision.
+        const encode = toAdapter(data, paused, changed, preset).pipe(Effect.provideContext(context))
+        const decision = yield* (lifetime?.decisionBudget?.bound(encode) ?? encode).pipe(Effect.exit)
         if (Exit.isFailure(decision)) return yield* failed("its decision couldn't be made", decision.cause)
         return { _tag: "Decided", decision: decision.value } as const
       }

@@ -198,7 +198,7 @@ export const layer = (
 > =>
   BrowserImpl.layerLaunched(
     "Chromium",
-    LaunchOptionsImpl.launchedDefaultContext(options),
+    options.defaultContext,
     ChromiumLauncher.refuseProxy,
     (sink, proxy) =>
       Effect.flatMap(

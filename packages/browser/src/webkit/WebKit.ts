@@ -256,7 +256,7 @@ export const layer = (
 > =>
   BrowserImpl.layerLaunched(
     "WebKit",
-    LaunchSettings.launchedDefaultContext(options),
+    options.defaultContext,
     WebKitAutomation.refuseProxy,
     (sink, proxy) =>
       Effect.gen(function*() {

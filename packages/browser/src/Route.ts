@@ -28,12 +28,17 @@
 import * as Effect from "effect/Effect"
 import type * as FileSystem from "effect/FileSystem"
 import * as Headers from "effect/http/Headers"
+import type * as HttpClient from "effect/http/HttpClient"
+import type * as HttpClientError from "effect/http/HttpClientError"
 import type * as HttpClientRequest from "effect/http/HttpClientRequest"
+import type * as HttpClientResponse from "effect/http/HttpClientResponse"
 import type * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Option from "effect/Option"
 import * as Predicate from "effect/Predicate"
 import type * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
+import type * as Scope from "effect/Scope"
+import type * as CookieJar from "./CookieJar.ts"
 import type * as Deadline from "./Deadline.ts"
 import type * as Declaration from "./Declaration.ts"
 import * as Diagnostics from "./Diagnostics.ts"
@@ -42,6 +47,7 @@ import type * as Har from "./Har.ts"
 import * as HarReplay from "./internal/harReplay.ts"
 import * as ReasonCause from "./internal/reasonCause.ts"
 import * as RouteDecision from "./internal/routeDecision.ts"
+import * as RouteFetch from "./internal/routeFetch.ts"
 import type * as NetworkRequest from "./NetworkRequest.ts"
 import type * as NetworkResponse from "./NetworkResponse.ts"
 import * as Reason from "./Reason.ts"
@@ -149,6 +155,94 @@ export interface Paused {
 export interface RequestPhase extends Paused {
   readonly phase: "request"
 }
+
+/**
+ * Settings for the separate host request made by {@link fetch}.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface FetchOptions {
+  /**
+   * Changes the host request after it has the paused request's method, headers and effective body. Use
+   * Effect's request combinators to change the URL, method, headers or body.
+   *
+   * @default use the effective paused request
+   */
+  readonly change?: ((request: HttpClientRequest.HttpClientRequest) => HttpClientRequest.HttpClientRequest) | undefined
+  /**
+   * How many redirects to follow. Zero returns the first redirect response. A positive limit fails
+   * with `RouteError` if the last allowed hop redirects again.
+   *
+   * @default 20
+   */
+  readonly maxRedirects?: number | undefined
+}
+
+/**
+ * Sends a separate HTTP request from the program while the browser request stays paused for your decision.
+ *
+ * **Details**
+ *
+ * The supplied Effect `HttpClient` shares cookies with the context on every hop. A `Cookie` header set by
+ * `change` applies before the first redirect, and redirect destinations get cookies from the jar. Authorization
+ * is removed on cross-origin redirects. Configured website credentials answer one Basic challenge within
+ * their origin scope. Other challenges and HTTP error statuses are returned as responses.
+ *
+ * **Gotchas**
+ *
+ * Supply a client that exposes each HTTP exchange, without rewriting the URL, following redirects, or filtering statuses.
+ * This operation selects manual redirects for `FetchHttpClient`. Configure any transport retries on the
+ * supplied client, and use a replayable request body if a redirect or a challenge can re-send it.
+ * The response body is available until the caller's scope or the handler ends, whichever comes first.
+ * The program's request runs outside browser routes, cache, service workers and recordings. Contexts with
+ * configured proxies or custom TLS settings, or inherited settings Strider cannot verify, fail with
+ * `Unsupported` before sending. The route needs access to the context's cookie jar. On stock WebKit, cookie
+ * sharing uses the cookies that the jar can read from open pages.
+ *
+ * **Example** (Answering with a response fetched by the program)
+ *
+ * ```ts import.meta.vitest
+ * import { Page, Route } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ * import { FetchHttpClient, HttpServerResponse } from "effect/http"
+ *
+ * const proxyApi = Effect.fn("proxyApi")(function*(page: Page.Page) {
+ *   yield* page.route(
+ *     "https://app.example.com/api/**",
+ *     (paused) =>
+ *       Route.fetch(paused).pipe(
+ *         Effect.flatMap((response) =>
+ *           response.text.pipe(
+ *             Effect.flatMap((body) =>
+ *               Route.fulfill(
+ *                 HttpServerResponse.text(body, {
+ *                   status: response.status,
+ *                   contentType: "application/json"
+ *                 })
+ *               )
+ *             )
+ *           )
+ *         )
+ *       )
+ *   ).pipe(Effect.provide(FetchHttpClient.layer))
+ * })
+ * ```
+ *
+ * @see {@link fulfill} to answer the browser request with the fetched response
+ * @stability unstable
+ * @category operations
+ * @since 0.1.0
+ */
+export const fetch: (
+  paused: RequestPhase,
+  options?: FetchOptions
+) => Effect.Effect<
+  HttpClientResponse.HttpClientResponse,
+  RouteError | CookieJar.CookieJarError | Target.TargetGone | Deadline.Timeout | HttpClientError.HttpClientError,
+  HttpClient.HttpClient | Scope.Scope
+> = RouteFetch.fetch
 
 /**
  * A request paused when its response starts, before the page sees it.
@@ -830,13 +924,13 @@ export type RouteErrorReason = typeof RouteErrorReason.Type
 const RouteErrorTypeId = "~@usestrider/browser/Route/RouteError"
 
 /**
- * Error for a route that couldn't be registered, or a body a handler couldn't read.
+ * Error from registering a route, reading an intercepted body, or preparing or redirecting a host fetch.
  *
  * **Details**
  *
  * `pattern`, pattern-validation `InvalidInput` hints, and the `browser.route.pattern` span and trace attribute follow
  * `Diagnostics.CurrentPreset`—read at registration time for registration failures and spans, at body-read time when
- * `requestBody` or `responseBody` fails, and at `exportTrace` time for exported traces. Under `"strict"`, credentials,
+ * `requestBody`, `responseBody` or `fetch` fails, and at `exportTrace` time for exported traces. Under `"strict"`, credentials,
  * query values, fragments, `data:` payloads, unparseable strings, non-hierarchical `URLPattern` objects, and `RegExp`
  * patterns are redacted or withheld.
  *

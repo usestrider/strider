@@ -30,6 +30,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Headers from "effect/http/Headers"
 import * as HttpBody from "effect/http/HttpBody"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
@@ -732,6 +733,31 @@ export const declarations = (
       )
 
       // ── Routes ──
+
+      it.effect("fetches a paused POST on the host and fulfills the browser request from its response", () =>
+        Effect.gen(function*() {
+          const { origin, served } = yield* site
+          const page = yield* SharedContext.newPage
+          const path = "/echo?source=route-fetch"
+          const route = yield* page.route(`${origin}${path}`, (paused) =>
+            Route.fetch(paused, { change: HttpClientRequest.setHeader("x-route-fetch", "host") }).pipe(
+              Effect.flatMap((response) =>
+                Route.fulfill(HttpServerResponse.fromClientResponse(response))
+              )
+            )).pipe(Effect.provide(FetchHttpClient.layer))
+          const received = yield* run(
+            page,
+            origin,
+            `return fetch('${path}', { method: 'POST', body: 'from the page' }).then(r => r.json())`
+          )
+          assert.include(received as object, { method: "POST", url: path, body: "from the page" })
+          const requests = served.filter((request) =>
+            request.path === path
+          )
+          assert.lengthOf(requests, 1)
+          assert.strictEqual(requests[0]?.headers["x-route-fetch"], "host")
+          assert.strictEqual(yield* route.hits, 1)
+        }), timeout)
 
       it.effect("applies and releases a route immediately before navigation on a live page", () =>
         Effect.gen(function*() {

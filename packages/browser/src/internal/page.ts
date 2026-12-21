@@ -877,6 +877,7 @@ export const make = (owner: PageOwner): Page.Page => {
           runtime,
           scope: declared,
           routes: entry,
+          context: owner.context,
           target: { _tag: "Page", id: entry.id },
           operation: "Page.route"
         },
