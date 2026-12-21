@@ -10,17 +10,22 @@ import {
   FilePath,
   NetworkRequest,
   type Page,
-  Route
+  Route,
+  type UserContext
 } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Headers from "effect/http/Headers"
 import * as HttpBody from "effect/http/HttpBody"
+import * as HttpClient from "effect/http/HttpClient"
+import * as HttpClientError from "effect/http/HttpClientError"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
+import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import type * as Scope from "effect/Scope"
 import { TestClock } from "effect/testing"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
@@ -31,18 +36,39 @@ import * as RouteDecision from "../src/internal/routeDecision.ts"
 /** Observes the decisions sent by the real route fold to a deterministic adapter. */
 const routed = (
   refuse: (decision: Adapter.Decision) => string | undefined = () => undefined,
-  headers: Headers.Input = { "x-one": "1", "x-two": "2" }
+  headers: Headers.Input = { "x-one": "1", "x-two": "2" },
+  requestBody?: Uint8Array
 ) => {
   let send!: Adapter.Sink
   const calls: Array<Adapter.Decision> = []
+  const work = { bodyReads: 0, cookieReads: 0, cookieWrites: 0 }
   const done = Deferred.makeUnsafe<void>()
   const connection = BrowserImpl.layer((sink) => {
     send = sink
     return Fake.connect([], {
       info: new Browser.Info(Fake.info),
-      capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      capabilities: new Browser.CapabilitySet({
+        entries: Fake.capabilities.map((entry) =>
+          entry.name === "interception.auth" ? { ...entry, status: "supported", limitations: [] } : entry
+        )
+      })
     })(sink).pipe(Effect.map((adapter) => ({
       ...adapter,
+      pausedRequestBody: () =>
+        Effect.sync(() => {
+          work.bodyReads++
+          return Option.fromUndefinedOr(requestBody)
+        }),
+      cookies: (context) =>
+        Effect.suspend(() => {
+          work.cookieReads++
+          return adapter.cookies(context)
+        }),
+      setCookies: (context, cookies) =>
+        Effect.suspend(() => {
+          work.cookieWrites++
+          return adapter.setCookies(context, cookies)
+        }),
       resolve: (_obligation: Adapter.ObligationId, decision: Adapter.Decision) => {
         calls.push(decision)
         const hint = refuse(decision)
@@ -67,7 +93,7 @@ const routed = (
         challenge: Option.none(),
         request: new NetworkRequest.NetworkRequest({
           hop: "Q1.0" as NetworkRequest.HopId,
-          method: "GET",
+          method: requestBody === undefined ? "GET" : "POST",
           url: url as NetworkRequest.NetworkRequest["url"],
           headerFields: [],
           headers: Headers.fromInput(headers),
@@ -82,8 +108,316 @@ const routed = (
     yield* Deferred.await(done)
     return calls
   })
-  return { connection, pause }
+  return { connection, pause, calls, work }
 }
+
+type FetchRoute = (
+  paused: Route.RequestPhase,
+  options?: {
+    readonly change?: (request: HttpClientRequest.HttpClientRequest) => HttpClientRequest.HttpClientRequest
+    readonly maxRedirects?: number
+  }
+) => Effect.Effect<HttpClientResponse.HttpClientResponse, unknown, HttpClient.HttpClient | Scope.Scope>
+// @ts-expect-error Route.fetch is introduced after these contract tests.
+// oxlint-disable-next-line import/namespace -- Route.fetch is intentionally missing at this commit.
+const fetchRoute: FetchRoute = Route.fetch
+
+describe("Route.fetch", () => {
+  const original = "https://example.com/original"
+  const bodyText = (request: HttpClientRequest.HttpClientRequest) => {
+    assert(request.body._tag === "Uint8Array")
+    return new TextDecoder().decode(request.body.body)
+  }
+  const run = (
+    fixture: ReturnType<typeof routed>,
+    client: HttpClient.HttpClient,
+    check: (
+      paused: Route.RequestPhase,
+      context: UserContext.UserContext
+    ) => Effect.Effect<void, unknown, Scope.Scope | HttpClient.HttpClient | Browser.Browser>,
+    options?: UserContext.Options,
+    fallthrough?: (request: HttpClientRequest.HttpClientRequest) => HttpClientRequest.HttpClientRequest
+  ) =>
+    Effect.scoped(Effect.gen(function*() {
+      const context = yield* Browser.newContext(options)
+      const page = yield* context.newPage
+      const checked = yield* Deferred.make<void, unknown>()
+      const route = yield* page.route(original, (paused) =>
+        // Route handlers report failures and fall through. Forward the full result to the test as well.
+        Deferred.into(
+          Effect.suspend(() => {
+            assert(typeof fetchRoute === "function", "Route.fetch is missing")
+            return check(paused, context)
+          }),
+          checked
+        ).pipe(Effect.andThen(Route.abort())))
+      if (fallthrough !== undefined) yield* page.route(original, () => Route.fallthroughWith(fallthrough))
+      assert.deepStrictEqual(yield* fixture.pause(page, original), [{ _tag: "Fail", error: "failed" }])
+      yield* Deferred.await(checked)
+      assert.strictEqual(yield* route.hits, 1)
+    })).pipe(Effect.provide(fixture.connection), Effect.provideService(HttpClient.HttpClient, client))
+
+  it.effect("sends the intercepted bytes on a separate request and leaves the browser decision to the handler", () => {
+    const fixture = routed(undefined, { "content-type": "application/octet-stream" }, new Uint8Array([0, 255, 42]))
+    const client = HttpClient.make((request, url) => {
+      assert.deepStrictEqual(fixture.calls, [])
+      assert.strictEqual(url.href, original)
+      assert.strictEqual(request.method, "POST")
+      assert.strictEqual(request.headers["content-type"], "application/octet-stream")
+      assert(request.body._tag === "Uint8Array")
+      assert.deepStrictEqual(request.body.body, new Uint8Array([0, 255, 42]))
+      return Effect.succeed(HttpClientResponse.fromWeb(request, new Response("host response")))
+    })
+    return run(fixture, client, (paused) =>
+      Effect.gen(function*() {
+        const response = yield* fetchRoute(paused)
+        assert.strictEqual(yield* response.text, "host response")
+        assert.deepStrictEqual(fixture.calls, [])
+        assert.strictEqual(fixture.work.bodyReads, 1)
+      }))
+  })
+
+  it.effect("applies overrides to the effective request, preserves the body on 307 and drops it on 303", () => {
+    const fixture = routed(undefined, {}, new TextEncoder().encode("browser"))
+    const seen: Array<unknown> = []
+    const client = HttpClient.make((request, url) => {
+      seen.push([
+        url.pathname,
+        request.method,
+        request.headers["x-host-only"],
+        request.body._tag === "Empty" ? undefined : bodyText(request),
+        request.headers["content-length"]
+      ])
+      const response = url.pathname === "/override"
+        ? new Response(null, { status: 307, headers: { location: "./preserve" } })
+        : url.pathname === "/preserve"
+        ? new Response(null, { status: 303, headers: { location: "/finish" } })
+        : new Response(null, { status: 204 })
+      return Effect.succeed(HttpClientResponse.fromWeb(request, response))
+    })
+    return run(
+      fixture,
+      client,
+      (paused) =>
+        Effect.gen(function*() {
+          const response = yield* fetchRoute(paused, {
+            change: (request) => {
+              assert.strictEqual(bodyText(request), "earlier route")
+              return request.pipe(
+                HttpClientRequest.setUrl("https://example.com/override"),
+                HttpClientRequest.setMethod("PUT"),
+                HttpClientRequest.setHeader("x-host-only", "yes"),
+                HttpClientRequest.bodyText("host")
+              )
+            }
+          })
+          assert.strictEqual(response.status, 204)
+          assert.deepStrictEqual(seen, [
+            ["/override", "PUT", "yes", "host", "4"],
+            ["/preserve", "PUT", "yes", "host", "4"],
+            ["/finish", "GET", "yes", undefined, undefined]
+          ])
+        }),
+      undefined,
+      HttpClientRequest.bodyText("earlier route")
+    )
+  })
+
+  it.effect("stores each redirect cookie and prepares the next hop against its own URL", () => {
+    const fixture = routed(undefined, { cookie: "explicit=first", authorization: "Bearer original-origin" })
+    const seen: Array<unknown> = []
+    const client = HttpClient.make((request, url) => {
+      seen.push([url.href, request.headers.cookie?.split("; ").sort(), request.headers.authorization])
+      const response = url.href === original
+        ? new Response(null, {
+          status: 302,
+          headers: [
+            ["location", "/app/next"],
+            ["set-cookie", "session=root; Path=/; HttpOnly"],
+            ["set-cookie", "session=app; Path=/app"]
+          ]
+        })
+        : url.hostname === "example.com"
+        ? new Response(null, { status: 302, headers: { location: "https://other.example.net/final" } })
+        : new Response(null, { status: 204 })
+      return Effect.succeed(HttpClientResponse.fromWeb(request, response))
+    })
+    return run(fixture, client, (paused, context) =>
+      Effect.gen(function*() {
+        const other = yield* Browser.newContext()
+        yield* context.cookies.set({
+          name: "destination",
+          value: "yes",
+          scope: { url: "https://other.example.net/final" }
+        })
+        const response = yield* fetchRoute(paused)
+        assert.strictEqual(response.status, 204)
+        assert.deepStrictEqual(seen, [
+          [original, ["explicit=first"], "Bearer original-origin"],
+          ["https://example.com/app/next", ["session=app", "session=root"], "Bearer original-origin"],
+          ["https://other.example.net/final", ["destination=yes"], undefined]
+        ])
+        assert.deepStrictEqual(yield* other.cookies.list, [])
+      }))
+  })
+
+  const credentials = {
+    origin: "https://example.com:443",
+    username: "test-user",
+    password: Redacted.make("test-password")
+  }
+
+  it.effect("answers a Basic challenge in scope and drops credentials on a cross-origin redirect", () => {
+    const fixture = routed()
+    const seen: Array<unknown> = []
+    const accepted = `Basic ${btoa("test-user:test-password")}`
+    const client = HttpClient.make((request, url) => {
+      seen.push([url.origin, request.headers.authorization])
+      const response = url.origin === "https://example.com" && request.headers.authorization === accepted
+        ? new Response(null, { status: 302, headers: { location: "https://example.com:8443/challenge" } })
+        : new Response(null, { status: 401, headers: { "www-authenticate": "Basic realm=\"test\"" } })
+      return Effect.succeed(HttpClientResponse.fromWeb(request, response))
+    })
+    return run(fixture, client, (paused) =>
+      Effect.gen(function*() {
+        const response = yield* fetchRoute(paused)
+        assert.strictEqual(response.status, 401)
+        assert.deepStrictEqual(seen, [
+          ["https://example.com", undefined],
+          ["https://example.com", accepted],
+          ["https://example.com:8443", undefined]
+        ])
+      }), { httpCredentials: credentials })
+  })
+
+  for (
+    const [label, url, status, challenge] of [
+      ["website challenge at another port", "https://example.com:8443/challenge", 401, "www-authenticate"],
+      ["proxy challenge", original, 407, "proxy-authenticate"]
+    ] as const
+  ) {
+    it.effect(`withholds website credentials from a ${label}`, () => {
+      const fixture = routed()
+      const sent: Array<ReadonlyArray<string | undefined>> = []
+      const client = HttpClient.make((request) => {
+        sent.push([request.headers.authorization, request.headers["proxy-authorization"]])
+        return Effect.succeed(HttpClientResponse.fromWeb(
+          request,
+          new Response(null, { status, headers: { [challenge]: "Basic realm=\"test\"" } })
+        ))
+      })
+      return run(fixture, client, (paused) =>
+        Effect.gen(function*() {
+          const response = yield* fetchRoute(paused, { change: HttpClientRequest.setUrl(url) })
+          assert.strictEqual(response.status, status)
+          assert.deepStrictEqual(sent, [[undefined, undefined]])
+        }), { httpCredentials: credentials })
+    })
+  }
+
+  for (
+    const [name, options] of [
+      ["proxy", { proxy: { server: "http://proxy.example.test:8080" } }],
+      ["TLS", { acceptInsecureCerts: true }]
+    ] as const
+  ) {
+    it.effect(`refuses an unsupported context ${name} policy before sending`, () => {
+      const fixture = routed()
+      let sent = 0
+      const client = HttpClient.make((request) => {
+        sent++
+        return Effect.succeed(HttpClientResponse.fromWeb(request, new Response()))
+      })
+      return run(fixture, client, (paused) =>
+        Effect.gen(function*() {
+          const error = yield* fetchRoute(paused).pipe(Effect.flip)
+          assert(Route.isRouteError(error))
+          assert.strictEqual(error.reason._tag, "Unsupported")
+          assert.strictEqual(sent, 0)
+        }), options)
+    })
+  }
+
+  for (
+    const [label, maxRedirects, last, expectedStatus, expectedRequests] of [
+      ["zero returns the first response", 0, 1, 302, 1],
+      ["default follows twenty redirects", undefined, 20, 204, 21],
+      ["default refuses a twenty-first redirect", undefined, 21, undefined, 21]
+    ] as const
+  ) {
+    it.effect(label, () => {
+      const fixture = routed()
+      let sent = 0
+      const client = HttpClient.make((request) => {
+        const hop = sent++
+        const response = hop < last
+          ? new Response(null, { status: 302, headers: { location: `/hop-${hop + 1}` } })
+          : new Response(null, { status: 204 })
+        return Effect.succeed(HttpClientResponse.fromWeb(request, response))
+      })
+      return run(fixture, client, (paused) =>
+        Effect.gen(function*() {
+          const response = fetchRoute(paused, maxRedirects === undefined ? undefined : { maxRedirects })
+          if (expectedStatus === undefined) {
+            assert(Route.isRouteError(yield* response.pipe(Effect.flip)))
+          } else {
+            assert.strictEqual((yield* response).status, expectedStatus)
+          }
+          assert.strictEqual(sent, expectedRequests)
+        }))
+    })
+  }
+
+  it.effect("cancels an unread host response when the fetch scope closes", () => {
+    const fixture = routed()
+    const source = new Response("unread")
+    let signal: AbortSignal | undefined
+    const client = HttpClient.make((request, _url, abort) => {
+      signal = abort
+      return Effect.succeed(HttpClientResponse.fromWeb(request, source))
+    })
+    return run(fixture, client, (paused) =>
+      Effect.gen(function*() {
+        yield* Effect.scoped(Effect.gen(function*() {
+          const response = yield* fetchRoute(paused)
+          assert.strictEqual(response.status, 200)
+          assert.isFalse(source.bodyUsed)
+          assert.isFalse(signal?.aborted)
+        }))
+        assert.isTrue(signal?.aborted)
+        assert.deepStrictEqual(fixture.calls, [])
+      }))
+  })
+
+  it.effect("returns a transport failure without retrying", () => {
+    const fixture = routed()
+    const failure = new HttpClientError.HttpClientError({
+      reason: new HttpClientError.TransportError({ request: HttpClientRequest.get(original) })
+    })
+    let sent = 0
+    const client = HttpClient.make(() => {
+      sent++
+      return Effect.fail(failure)
+    })
+    return run(fixture, client, (paused) =>
+      Effect.gen(function*() {
+        assert.strictEqual(yield* fetchRoute(paused).pipe(Effect.flip), failure)
+        assert.strictEqual(sent, 1)
+      }))
+  })
+
+  it.effect("does no body or cookie work for a route that never fetches", () => {
+    const fixture = routed()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const route = yield* page.route(original, () => Route.continue)
+      assert.deepStrictEqual(fixture.work, { bodyReads: 0, cookieReads: 0, cookieWrites: 0 })
+      assert.deepStrictEqual(yield* fixture.pause(page, original), [{ _tag: "Continue", overrides: Option.none() }])
+      assert.strictEqual(yield* route.hits, 1)
+      assert.deepStrictEqual(fixture.work, { bodyReads: 0, cookieReads: 0, cookieWrites: 0 })
+    })).pipe(Effect.provide(fixture.connection))
+  })
+})
 
 describe("route diagnostics", () => {
   const requestUrl = "https://example.test/original?token=request-query-marker"
