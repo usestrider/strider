@@ -89,6 +89,12 @@ keep the contents of table cells. An element with a role can still appear with a
 element it owns through `aria-owns` still appears under it. An `object` contributes its fallback text when
 the browser displays the fallback.
 
+A visible element named in `aria-owns` appears after its owner's own children. The first rendered owner in
+document order that the page snapshot can reach and that shows owned children takes it. Frame nodes claim no
+targets, and owners in suppressed `object` fallback are ignored. If no owner qualifies, the element stays in
+its original position. An owned wrapper with `visibility: hidden` still gives its visible descendants to its owner.
+A locator snapshot follows the same ownership as the page.
+
 ## The accessibility tree alone
 
 `sources: "aria"` gives the accessibility tree alone, as [`Expect.toMatchAria`](/docs/pages/expectations#accessibility-trees)

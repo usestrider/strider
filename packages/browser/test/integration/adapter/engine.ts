@@ -28,6 +28,14 @@ const timeout = 60_000
 
 const string = (value: string): Adapter.LocalValue => ({ _tag: "Value", value: { type: "string", value } })
 
+/** The links a snapshot shows, each with the name of the node it is under, or that node's role when it has no name. */
+const linkParents = (node: Engine.SnapNode): Array<[name: string, parent: string]> =>
+  node.children.flatMap((child) =>
+    child.role._tag === "Aria" && child.role.role === "link" && child.name._tag === "Accessible"
+      ? [[child.name.value, node.name._tag === "None" ? node.role.role : node.name.value]]
+      : linkParents(child)
+  )
+
 /** A page showing `html`, and a function that sends the engine a request in the world the library would use. */
 const open = Effect.fnUntraced(function*(
   _backend: Backend,
@@ -4815,6 +4823,96 @@ i::before {
               [{ _tag: "Aria", role: "generic" }]
             )
             assert.include(JSON.stringify(opened.root), `"Hidden text"`)
+          }), timeout)
+
+        it.effect("snapshots place visible aria-owns targets only under eligible owners", () =>
+          Effect.gen(function*() {
+            const image =
+              "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII="
+            const { call, send } = yield* open(
+              backend,
+              `<div style="display:none"><div role="group" aria-owns="none-move none-stay"></div></div>
+<details><summary>Closed</summary><div role="group" style="display:contents" aria-owns="closed-move closed-stay"></div></details>
+<object id="image" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'">
+  <div role="group" aria-owns="object-move object-stay">Fallback owner</div>
+</object>
+<div id="first" role="group" aria-label="First owner" aria-owns="none-move closed-move object-move"></div>
+<div role="group" aria-label="Second owner" aria-owns="none-move closed-move object-move"></div>
+<p id="original">
+  <a href="#" id="none-move">None moved</a><a href="#" id="none-stay">None stayed</a>
+  <a href="#" id="closed-move">Closed moved</a><a href="#" id="closed-stay">Closed stayed</a>
+  <a href="#" id="object-move">Object moved</a><a href="#" id="object-stay">Object stayed</a>
+</p>`
+            )
+            const loaded = yield* call(`() => document.querySelector("#image").dataset.loaded === "true"`, [])
+            assert(loaded._tag === "Value" && loaded.value.type === "boolean" && loaded.value.value)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("link")] })), 6)
+
+            const moved = ["None moved", "Closed moved", "Object moved"].map((name) => [name, "First owner"])
+            const stayed = ["None stayed", "Closed stayed", "Object stayed"].map((name) => [name, "paragraph"])
+            for (const interactivity of [false, true]) {
+              const snapshot = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+              assert(snapshot._tag === "Snapshot")
+              assert.deepStrictEqual(linkParents(snapshot.root), [...moved, ...stayed])
+            }
+            for (const [selector, expected] of [["#first", moved], ["#original", stayed]] as const) {
+              const snapshot = yield* send({
+                op: "snapshot",
+                steps: [{ _tag: "Css", selector }],
+                interactivity: false,
+                depth: null
+              })
+              assert(snapshot._tag === "Snapshot")
+              assert.deepStrictEqual(linkParents(snapshot.root), expected)
+            }
+          }), timeout)
+
+        it.effect("snapshots never place an aria-owns target under an iframe", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<iframe aria-owns="move stay"></iframe><div role="group" aria-label="Owner" aria-owns="move"></div>
+<p><a href="#" id="move">Moved</a><a href="#" id="stay">Stayed</a></p>`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("link")] })), 2)
+            for (const interactivity of [false, true]) {
+              const snapshot = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+              assert(snapshot._tag === "Snapshot")
+              // An iframe's children are its document's, so it can't show what it names
+              assert.deepStrictEqual(linkParents(snapshot.root), [["Moved", "Owner"], ["Stayed", "paragraph"]])
+            }
+          }), timeout)
+
+        it.effect("snapshots keep an aria-owns target whose owner is in a hidden element another owns", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div role="group" aria-label="Outer" aria-owns="hidden suppressed"></div>
+<div id="hidden" style="visibility:hidden">
+  Hidden text
+  <div role="group" aria-label="Inner" style="visibility:visible" aria-owns="target"></div>
+  <a href="#" style="visibility:visible">Direct link</a>
+  <span style="visibility:visible">Visible text</span>
+</div>
+<div aria-hidden="true"><div id="suppressed" style="visibility:hidden">
+  <a href="#" style="visibility:visible">Suppressed link</a>
+</div></div>
+<p><a href="#" id="target">Target</a></p>`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("link")] })), 2)
+            assert.strictEqual(
+              count(
+                yield* send({ op: "count", steps: [role("group", { _tag: "String", value: "Inner", exact: true })] })
+              ),
+              1
+            )
+            for (const interactivity of [false, true]) {
+              const snapshot = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+              assert(snapshot._tag === "Snapshot")
+              assert.deepStrictEqual(linkParents(snapshot.root), [["Target", "Inner"], ["Direct link", "Outer"]])
+              assert.include(JSON.stringify(snapshot.root), "\"Visible text\"")
+              assert.notInclude(JSON.stringify(snapshot.root), "Hidden text")
+            }
           }), timeout)
 
         it.effect("an owner gets display contents text inside details only while the details is open", () =>
