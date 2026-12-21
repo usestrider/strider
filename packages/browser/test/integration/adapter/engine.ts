@@ -3902,6 +3902,86 @@ fieldset[data-t]::before { content: "Before " }
             )
           }), timeout)
 
+        it.effect("keeps object fallback rendered through a slot, a shadow tree, or generated content", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<style>object { display: inline } .contents { display: contents } .generated::before { content: "Generated" }</style>
+<h1 data-t><span id="slotted"><template shadowrootmode="open"><object type="image/png" data="data:image/png,invalid"><slot></slot></object></template>Slotted</span></h1>
+<h1 data-t><span id="shadow"><object type="image/png" data="data:image/png,invalid"><span class="contents"><template shadowrootmode="open">Shadow</template></span></object></span></h1>
+<h1 data-t><span id="generated"><object type="image/png" data="data:image/png,invalid"><span class="contents generated"></span></object></span></h1>`
+            )
+            // Each object's box is as wide as its fallback text, so the browser displays it.
+            const displayed = yield* call(
+              `() => ["slotted", "shadow", "generated"].every((id) => {
+                const host = document.getElementById(id)
+                return (host.shadowRoot ?? host).querySelector("object").getBoundingClientRect().width > 20
+              })`,
+              []
+            )
+            assert(displayed._tag === "Value" && displayed.value.type === "boolean" && displayed.value.value)
+            const names = namesOf(yield* send(marked))
+            const texts = yield* Effect.forEach(["#slotted", "#shadow", "#generated"], (selector) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [{ _tag: "Css", selector }],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return snapshot.root.children.map((child) =>
+                  child.name
+                )
+              }))
+            const expected = ["Slotted", "Shadow", "Generated"]
+            assert.deepStrictEqual({ names, texts }, {
+              names: expected,
+              texts: expected.map((value) => [{ _tag: "Accessible", value }])
+            })
+          }), timeout)
+
+        it.effect("reads the fallback of an object without data only while it renders", () =>
+          Effect.gen(function*() {
+            const types = ["image/png", "image/svg+xml", "text/html"]
+            const { call, send } = yield* open(
+              backend,
+              types.map((type) =>
+                `<h1 data-t><object type="${type}">Plain <b>bold</b></object></h1>`
+              ).join("\n")
+            )
+            // Chromium and WebKit give a typed object an empty image or frame, and Firefox displays its fallback.
+            const rendered = yield* call(
+              `() => JSON.stringify(Array.from(document.querySelectorAll("b"), (bold) => bold.getClientRects().length > 0))`,
+              []
+            )
+            assert(rendered._tag === "Value" && rendered.value.type === "string")
+            const shown: ReadonlyArray<boolean> = JSON.parse(rendered.value.value)
+            assert.strictEqual(shown.length, types.length)
+            const names = namesOf(yield* send(marked))
+            const texts = yield* Effect.forEach(types, (type) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [{ _tag: "Css", selector: `object[type="${type}"]` }],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return snapshot.root.children.map((child) =>
+                  child.name
+                )
+              }))
+            assert.deepStrictEqual({ names, texts }, {
+              names: shown.map((each) =>
+                each ? "Plain bold" : ""
+              ),
+              texts: shown.map((each) =>
+                each ? [{ _tag: "Accessible", value: "Plain bold" }] : []
+              )
+            })
+          }), timeout)
+
         it.effect("skips inline replaced contents while preserving rendered object fallback", () =>
           Effect.gen(function*() {
             const { adapter, send } = yield* open(
