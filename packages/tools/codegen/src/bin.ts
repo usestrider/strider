@@ -14,6 +14,8 @@
  *                                                  pinned Chromium's version in its user agents
  *   strider-codegen timezones [--check]            packages/browser/src/internal/timeZones.ts, from the IANA time
  *                                                  zone database in timezones/source
+ *   strider-codegen public-suffixes [--check]      packages/browser/src/internal/cookiePublicSuffix.ts, from
+ *                                                  the Public Suffix List in public-suffixes/source
  *   strider-codegen trace-contract <checkout>      whether a Playwright checkout's snapshot files are the ones the
  *                                                  trace capture's contract was read from (trace-contract.json;
  *                                                  research/playwright-trace-snapshots.md); run on each roll
@@ -39,6 +41,7 @@ import * as Devices from "./Devices.ts"
 import { emit } from "./Emit.ts"
 import * as Keyboards from "./Keyboards.ts"
 import { auditCorrections, Backend, build, outputs, protocolDirectory, serialize } from "./Pipeline.ts"
+import * as PublicSuffixes from "./PublicSuffixes.ts"
 import * as TimeZones from "./TimeZones.ts"
 
 const sources: Record<Backend, string> = {
@@ -220,6 +223,26 @@ const timezones = Command.make("timezones", { check }, ({ check }) =>
     )
   }))
 
+const publicSuffixes = Command.make("public-suffixes", { check }, ({ check }) =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const path = yield* Path.Path
+    const root = process.cwd()
+    const source = yield* fs.readFileString(
+      path.join(root, "packages/tools/codegen/public-suffixes/source/public_suffix_list.dat")
+    )
+    const { contents, count, version } = yield* Effect.try({
+      try: () => PublicSuffixes.generate(source),
+      catch: fromThrown
+    })
+    const file = path.join(root, "packages/browser/src/internal/cookiePublicSuffix.ts")
+    const formatted = yield* format(root, path.relative(root, file), contents)
+    const written = yield* writeOrCheck(file, formatted, check, "pnpm codegen:public-suffixes")
+    yield* Console.log(
+      `public-suffixes ${version}: ${count} rules` + (check ? "; up to date" : written ? "; written" : "; unchanged")
+    )
+  }))
+
 const traceContract = Command.make(
   "trace-contract",
   { checkout: Argument.String("checkout") },
@@ -247,7 +270,7 @@ const traceContract = Command.make(
 )
 
 const cli = Command.make("strider-codegen").pipe(
-  Command.withSubcommands([model, generate, auditCommand, keyboards, devices, timezones, traceContract])
+  Command.withSubcommands([model, generate, auditCommand, keyboards, devices, timezones, publicSuffixes, traceContract])
 )
 
 Command.run(cli, { version: "0.0.0" }).pipe(

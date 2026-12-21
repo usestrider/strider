@@ -252,4 +252,6 @@ contain material derived from BSD and use the BSD 3-clause license.
 [Public Suffix List](https://publicsuffix.org/list/) at revision
 [`12c041cdee5e0c1f58bbb79e9b5bb8866d556023`](https://github.com/publicsuffix/list/blob/12c041cdee5e0c1f58bbb79e9b5bb8866d556023/public_suffix_list.dat).
 The rules are distributed under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/).
-The published rules omit upstream comments and represent internationalized domain names in ASCII.
+The source and license are vendored in `packages/tools/codegen/public-suffixes/source/`. Run
+`pnpm codegen:public-suffixes` to regenerate the published rules. The generator omits upstream comments and
+represents internationalized domain names in ASCII.
