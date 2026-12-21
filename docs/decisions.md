@@ -1159,8 +1159,9 @@ where nothing needs to grow.
 
 From 1.0, a stable API is removed or changed only in a major at least 180 days after the first generally available
 release that carries both its deprecation notice and a migration path, and the previous major's final minor gets 180
-days of security and critical data-loss fixes after the next major ships. A security exposure, or a browser or
-dependency that removes what a stable contract needs, may shorten the window, only in an expedited major with notice.
+days of security and critical data-loss fixes after the next major ships. An urgent security exposure, or a browser or
+upstream dependency that removes or breaks something a stable contract needs, so that the contract can't be kept on a
+supported combination, may shorten the window, only in an expedited major with notice when feasible.
 Experimental APIs break in minors with a release note and no window.
 
 Rejected: removing in the next major whatever the notice, which gives users no guaranteed time to migrate; and longer
