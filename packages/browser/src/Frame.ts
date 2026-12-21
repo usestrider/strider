@@ -196,6 +196,7 @@ export const FrameErrorReason = Page.PageErrorReason
 /**
  * Why a frame operation failed: the reasons a page operation can fail with, for navigation and evaluation.
  *
+ * @see [Open output](https://usestrider.dev/docs/versioning#open-outputs)
  * @stability unstable
  * @category models
  * @since 0.1.0

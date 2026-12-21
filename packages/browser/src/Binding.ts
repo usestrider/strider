@@ -220,6 +220,7 @@ export const BindingErrorReason = Schema.Union([
  * const reasonTag = (reason: Binding.BindingErrorReason): string => reason._tag
  * ```
  *
+ * @see [Open output](https://usestrider.dev/docs/versioning#open-outputs)
  * @stability unstable
  * @category models
  * @since 0.1.0
