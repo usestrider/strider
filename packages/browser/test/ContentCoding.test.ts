@@ -62,4 +62,28 @@ describe("ContentCoding", () => {
     assert.deepStrictEqual(decoded.headers, fulfill.headers)
     assert.strictEqual(new TextDecoder().decode(decoded.body), "decoded content")
   })
+
+  it("leaves a fulfillment without a message body as given", () => {
+    const empty = {
+      _tag: "Fulfill",
+      status: 200,
+      headers: { "content-encoding": "gzip" },
+      body: new Uint8Array(0)
+    } as const
+    assert.strictEqual(read(ContentCoding.decode(empty.headers, empty.body)), "Unchanged")
+    assert.strictEqual(ContentCoding.forPage(empty, true), empty)
+    for (const status of [103, 204, 304]) {
+      const bodyless = { _tag: "Fulfill", status, headers: { "Content-Encoding": "gzip" }, body: text } as const
+      assert.strictEqual(ContentCoding.forPage(bodyless, true), bodyless)
+    }
+  })
+
+  it("decodes a fulfillment whose Content-Encoding key is in mixed case", () => {
+    const decoded = ContentCoding.forPage(
+      { _tag: "Fulfill", status: 200, headers: { "CoNtEnT-EnCoDiNg": "gzip" }, body: zlib.gzipSync(text) },
+      true
+    )
+    assert(decoded._tag === "Fulfill")
+    assert.strictEqual(new TextDecoder().decode(decoded.body), "decoded content")
+  })
 })
