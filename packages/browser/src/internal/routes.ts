@@ -370,7 +370,7 @@ const intercepted = (
   obligation: Adapter.ObligationId,
   paused: Model.PausedRequestEvent,
   changed: Model.ChangedRequest | undefined,
-  lifetime: RouteFetch.Lifetime | undefined
+  source: RouteFetch.Source | undefined
 ): Route.Intercepted => {
   const adapter = owner.runtime.model.adapter
   const failed = bodyError(owner, pattern)
@@ -382,10 +382,10 @@ const intercepted = (
       : adapter.pausedRequestBody(obligation).pipe(Effect.catch(failed))
   }
   switch (paused.phase) {
-    case "request": {
-      const request: Route.RequestPhase = { ...base, phase: "request" }
-      return lifetime === undefined ? request : RouteFetch.bind(request, { owner, pattern, lifetime })
-    }
+    case "request":
+      return source === undefined
+        ? { ...base, phase: "request" }
+        : new RouteFetch.RequestHandle(base.request, base.requestBody, source)
     case "response":
       return {
         ...base,
@@ -470,6 +470,7 @@ export const register = <E, R, P extends Route.Phase>(
     const scope = yield* Scope.fork(registrationScope)
     const fibers = yield* FiberSet.make<Route.Decision<P>, E>().pipe(Scope.provide(scope))
     const hits = yield* SubscriptionRef.make(0)
+    const source = phase === "request" ? { owner, pattern: snapshot, registrationScope, routeScope: scope } : undefined
     // Requests are decided concurrently, so a use is claimed before the handler runs: between yields, nothing else
     // runs. A route that has run out of uses, or was removed, claims no more, and closes its scope once the last
     // request it claimed is decided, not before, since closing it interrupts the handlers still running and
@@ -503,42 +504,54 @@ export const register = <E, R, P extends Route.Phase>(
           if (left === 0) return Effect.succeed({ _tag: "Fallthrough" } as const)
           left--
           deciding++
-          const lifetime: RouteFetch.Lifetime | undefined = phase === "request"
-            ? { registrationScope, routeScope: scope, active: true }
-            : undefined
-          const decision = decide(obligation, paused, changed, lifetime)
-          return (lifetime === undefined ? decision : decision.pipe(Effect.ensuring(RouteFetch.close(lifetime)))).pipe(
+          const given = intercepted(owner, snapshot, obligation, paused, changed, source)
+          return decide(paused, changed, given).pipe(
             Effect.map((answer): Model.RouteAnswer => ({ ...answer, settled })),
-            Effect.onInterrupt(() => settled)
+            Effect.onExit((exit) => {
+              const release = RouteFetch.releaseResponses(given)
+              return Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)
+                ? release.pipe(Effect.ensuring(settled))
+                : release
+            })
           )
         })
     }
+    const encode = (
+      data: Exclude<RouteDecision.Data, { readonly _tag: "Fallthrough" | "FallthroughWith" }>,
+      paused: Model.PausedRequestEvent,
+      changed: Model.ChangedRequest | undefined
+    ) => toAdapter(data, paused, changed, preset).pipe(Effect.provideContext(context), Effect.exit)
+    type HandlerResult = Exit.Exit<Route.Decision<P>, E> | {
+      readonly _tag: "Encoded"
+      readonly decision: Exit.Exit<Adapter.Decision, Undecidable>
+    }
     const decide = Effect.fnUntraced(
       function*(
-        obligation: Adapter.ObligationId,
         paused: Model.PausedRequestEvent,
         changed: Model.ChangedRequest | undefined,
-        lifetime: RouteFetch.Lifetime | undefined
+        given: Route.Intercepted
       ) {
         yield* SubscriptionRef.update(hits, (count) => count + 1)
-        const given = intercepted(owner, snapshot, obligation, paused, changed, lifetime) as Route.Intercepted<P>
         const request = changed?.seen ?? paused.request
-        const handling = handler(given)
-        const deciding = lifetime === undefined ? handling : handling.pipe(
-          Effect.tap(() =>
-            lifetime.scope === undefined
-              ? Effect.void
-              : Effect.map(Operation.record, (record) => {
-                lifetime.decisionBudget = record
-              })
-          )
-        )
         // Each decision has the route's budget from when it starts, not the deadline in force at `route`
         const fiber = yield* FiberSet.run(
           fibers,
-          Effect.provideContext(deciding.pipe(Operation.apart(owner.operation, budget)), context)
+          Effect.provideContext(
+            handler(given as Route.Intercepted<P>).pipe(Operation.apart(owner.operation, budget)),
+            context
+          )
         )
-        const exit = yield* Fiber.await(fiber).pipe(BrowserClock.timeoutOn(clock, Duration.toMillis(budget)))
+        const exit = yield* Fiber.await(fiber).pipe(
+          Effect.flatMap((exit): Effect.Effect<HandlerResult> => {
+            const fetched = RouteFetch.decided(given)
+            // A streamed fulfill can still be reading the host response while encoding the browser decision.
+            const data = fetched && Exit.isSuccess(exit) ? RouteDecision.data(exit.value) : undefined
+            return data?._tag === "Fulfill"
+              ? Effect.map(encode(data, paused, changed), (decision) => ({ _tag: "Encoded" as const, decision }))
+              : Effect.succeed(exit)
+          }),
+          BrowserClock.timeoutOn(clock, Duration.toMillis(budget))
+        )
         const failed = (why: string, cause: Cause.Cause<unknown> = Cause.empty) =>
           Handlers.report(
             `${owner.operation}: the route ${pattern} didn't decide ${request.method} ${
@@ -549,6 +562,11 @@ export const register = <E, R, P extends Route.Phase>(
         if (Option.isNone(exit)) {
           yield* Fiber.interrupt(fiber)
           return yield* failed(`it took more than ${Duration.format(budget)}`)
+        }
+        if (exit.value._tag === "Encoded") {
+          const { decision } = exit.value
+          if (Exit.isFailure(decision)) return yield* failed("its decision couldn't be made", decision.cause)
+          return { _tag: "Decided", decision: decision.value } as const
         }
         // Interrupted by its route's scope closing while it ran: the routes below decide, as they would had it
         // never matched. A handler that interrupted itself gets the default, as for any other failure.
@@ -567,9 +585,7 @@ export const register = <E, R, P extends Route.Phase>(
           if (Exit.isFailure(next)) return yield* failed("its change couldn't be made", next.cause)
           return { _tag: "Fallthrough", changed: next.value } as const
         }
-        // Fulfill may still be reading the host response's stream while encoding the browser decision.
-        const encode = toAdapter(data, paused, changed, preset).pipe(Effect.provideContext(context))
-        const decision = yield* (lifetime?.decisionBudget?.bound(encode) ?? encode).pipe(Effect.exit)
+        const decision = yield* encode(data, paused, changed)
         if (Exit.isFailure(decision)) return yield* failed("its decision couldn't be made", decision.cause)
         return { _tag: "Decided", decision: decision.value } as const
       }

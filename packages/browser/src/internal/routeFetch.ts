@@ -21,37 +21,63 @@ import * as Operation from "./operation.ts"
 import * as Redaction from "./redaction.ts"
 import type { Owner } from "./routes.ts"
 
-export interface Lifetime {
-  readonly registrationScope: Scope.Scope
-  readonly routeScope: Scope.Scope
-  active: boolean
-  handle?: Route.RequestPhase | undefined
-  scope?: Scope.Closeable | undefined
-  decisionBudget?: Operation.Record | undefined
-}
-
-interface Source {
+/** Shared by the handles of a request-phase registration. */
+export interface Source {
   readonly owner: Owner
   readonly pattern: Redaction.RoutePattern
-  readonly lifetime: Lifetime
+  readonly registrationScope: Scope.Scope
+  readonly routeScope: Scope.Scope
 }
-
-const sources = new WeakMap<Route.RequestPhase, Source>()
-
-export const bind = (handle: Route.RequestPhase, source: Source): Route.RequestPhase => {
-  source.lifetime.handle = handle
-  sources.set(handle, source)
-  return handle
-}
-
-export const close = (lifetime: Lifetime) =>
-  Effect.suspend(() => {
-    lifetime.active = false
-    if (lifetime.handle !== undefined) sources.delete(lifetime.handle)
-    return lifetime.scope === undefined ? Effect.void : Scope.close(lifetime.scope, Exit.void)
-  })
 
 const release = (scope: Scope.Closeable) => Scope.close(scope, Exit.void)
+
+let sourceOf: (handle: Route.RequestPhase) => Source | undefined
+let openResponseScope: (handle: Route.RequestPhase) => Scope.Closeable | undefined
+
+/** Stops new exchanges and tells the decision whether it may be reading a host response. */
+export let decided: (handle: Route.Intercepted) => boolean
+
+/** Encoding a fulfill may still need the response after the handler returns. */
+export let releaseResponses: (handle: Route.Intercepted) => Effect.Effect<void>
+
+/** A handle belongs to the route deciding it. Its host-response scope starts with the first exchange. */
+export class RequestHandle implements Route.RequestPhase {
+  readonly phase = "request"
+  readonly request: Route.RequestPhase["request"]
+  readonly requestBody: Route.RequestPhase["requestBody"]
+  #source: Source | undefined
+  #responses: Scope.Closeable | undefined
+
+  constructor(request: Route.RequestPhase["request"], requestBody: Route.RequestPhase["requestBody"], source: Source) {
+    this.request = request
+    this.requestBody = requestBody
+    this.#source = source
+  }
+
+  static {
+    // Only the route implementation can reach the owning context through the handle.
+    sourceOf = (handle) => handle instanceof RequestHandle && #source in handle ? handle.#source : undefined
+    openResponseScope = (handle) => {
+      if (!(handle instanceof RequestHandle)) return undefined
+      const source = handle.#source
+      return source === undefined || source.routeScope.state._tag === "Closed"
+        ? undefined
+        : handle.#responses ??= Scope.forkUnsafe(source.routeScope)
+    }
+    decided = (handle) => {
+      if (!(handle instanceof RequestHandle)) return false
+      handle.#source = undefined
+      return handle.#responses !== undefined
+    }
+    releaseResponses = (handle) => {
+      if (!(handle instanceof RequestHandle)) return Effect.void
+      handle.#source = undefined
+      const responses = handle.#responses
+      handle.#responses = undefined
+      return responses === undefined ? Effect.void : release(responses)
+    }
+  }
+}
 
 const validUrl = (url: URL | undefined): url is URL =>
   url !== undefined && (url.protocol === "http:" || url.protocol === "https:") && url.username === "" &&
@@ -87,7 +113,7 @@ const invalid = (input: string, expected: string, hint: string) => new Reason.In
 
 export const fetch = (paused: Route.RequestPhase, options?: Route.FetchOptions) =>
   Effect.suspend(() => {
-    const source = sources.get(paused)
+    const source = sourceOf(paused)
     const fail = Effect.fnUntraced(function*(reason: Route.RouteErrorReason) {
       const preset = yield* Diagnostics.CurrentPreset
       const pattern = source === undefined ? "<request phase>" : Redaction.routePattern(source.pattern, preset)
@@ -104,12 +130,12 @@ export const fetch = (paused: Route.RequestPhase, options?: Route.FetchOptions) 
       ))
     })
     return Effect.gen(function*() {
-      if (source === undefined || !source.lifetime.active) {
+      if (source === undefined) {
         return yield* fail(
           invalid("paused", "a request paused in its route handler", "The route is no longer deciding this request")
         )
       }
-      const { owner, lifetime } = source
+      const { owner, registrationScope } = source
       const gone = Effect.flatMap(Deferred.await(owner.routes.closed), (reason) =>
         Effect.fail(
           new Target.TargetGone({
@@ -185,14 +211,14 @@ export const fetch = (paused: Route.RequestPhase, options?: Route.FetchOptions) 
       const record = yield* Operation.record
       return yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function*() {
-          if (!lifetime.active) {
+          const handlerScope = openResponseScope(paused)
+          if (handlerScope === undefined) {
             return yield* fail(
               invalid("paused", "a request paused in its route handler", "The route is no longer deciding this request")
             )
           }
-          const handlerScope = lifetime.scope ??= Scope.forkUnsafe(lifetime.routeScope)
-          const fetchScope = yield* Scope.fork(callerScope === lifetime.registrationScope ? handlerScope : callerScope)
-          if (callerScope !== lifetime.registrationScope) {
+          const fetchScope = yield* Scope.fork(callerScope === registrationScope ? handlerScope : callerScope)
+          if (callerScope !== registrationScope) {
             yield* Scope.addFinalizer(handlerScope, release(fetchScope))
           }
           const exchanges = Effect.gen(function*() {

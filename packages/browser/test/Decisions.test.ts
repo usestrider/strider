@@ -15,6 +15,8 @@ import {
 } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Headers from "effect/http/Headers"
 import * as HttpBody from "effect/http/HttpBody"
@@ -446,6 +448,28 @@ describe("Route.fetch", () => {
       }))
   })
 
+  it.effect("closing the route interrupts the host exchange and releases the browser request", () => {
+    const fixture = routed()
+    return Effect.gen(function*() {
+      const entered = yield* Deferred.make<AbortSignal>()
+      const client = HttpClient.make((_request, _url, signal) =>
+        Deferred.succeed(entered, signal).pipe(Effect.andThen(Effect.never))
+      )
+      const scope = yield* Scope.fork(yield* Effect.scope)
+      const page = yield* Browser.newPage()
+      yield* page.route(original, (paused) => Route.fetch(paused).pipe(Effect.andThen(Route.abort()))).pipe(
+        Effect.provideService(HttpClient.HttpClient, client),
+        Scope.provide(scope)
+      )
+      const deciding = yield* fixture.pause(page, original).pipe(Effect.forkChild)
+      const signal = yield* Deferred.await(entered)
+      assert.isFalse(signal.aborted)
+      yield* Scope.close(scope, Exit.void)
+      assert.deepStrictEqual(yield* Fiber.join(deciding), [{ _tag: "Continue", overrides: Option.none() }])
+      assert.isTrue(signal.aborted)
+    }).pipe(Effect.provide(fixture.connection))
+  })
+
   it.effect("releases a response at the decision and refuses to fetch from an expired handle", () => {
     const fixture = routed()
     let paused: Route.RequestPhase | undefined
@@ -562,6 +586,7 @@ describe("Route.fetch", () => {
       yield* Effect.acquireRelease(
         Effect.sync(() => {
           const set = WeakMap.prototype.set
+          // oxlint-disable-next-line eslint/no-extend-native -- Observe writes to private registries for this decision.
           WeakMap.prototype.set = function(this: WeakMap<WeakKey, unknown>, key: WeakKey, value: unknown) {
             weakKeys.add(key)
             return set.call(this, key, value)
@@ -570,6 +595,7 @@ describe("Route.fetch", () => {
         }),
         (set) =>
           Effect.sync(() => {
+            // oxlint-disable-next-line eslint/no-extend-native -- Restore the original setter even on test failure.
             WeakMap.prototype.set = set
           })
       )
