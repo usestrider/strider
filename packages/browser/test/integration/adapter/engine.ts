@@ -4168,6 +4168,52 @@ object:empty::before, b::before { content: "Generated" }
             })
           }), timeout)
 
+        it.effect("keeps ambiguous generated object text apart from suppressed fallback children", () =>
+          Effect.gen(function*() {
+            const image =
+              "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII="
+            const { call, send } = yield* open(
+              backend,
+              `<style>
+#zero { display: inline; width: 0; height: 0 }
+#ambiguous { display: block; width: 100px; height: 40px }
+#zero::before { content: "Unpainted"; perspective-origin: 3px 7px }
+#ambiguous::after { content: "Generated"; perspective-origin: 3px 7px; transform-origin: 4px 6px }
+</style>
+<h1 data-t><object id="zero" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'">Plain <b>bold</b></object></h1>
+<h1 data-t><object id="ambiguous" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'">Plain <b>bold</b></object></h1>`
+            )
+            const loaded = yield* call(
+              `() => {
+                const zero = document.getElementById("zero")
+                const ambiguous = document.getElementById("ambiguous")
+                return zero.dataset.loaded === "true" && ambiguous.dataset.loaded === "true" &&
+                  zero.clientWidth === 0 && zero.clientHeight === 0 &&
+                  Array.from(document.querySelectorAll("b")).every((bold) => bold.getClientRects().length === 0)
+              }`,
+              []
+            )
+            assert(loaded._tag === "Value" && loaded.value.type === "boolean" && loaded.value.value)
+            const names = namesOf(yield* send(marked))
+            const texts = yield* Effect.forEach(["#zero", "#ambiguous"], (selector) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [{ _tag: "Css", selector }],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return snapshot.root.children.map((child) =>
+                  child.name
+                )
+              }))
+            assert.deepStrictEqual({ names, texts }, {
+              names: ["", "Generated"],
+              texts: [[], [{ _tag: "Accessible", value: "Generated" }]]
+            })
+          }), timeout)
+
         it.effect("skips inline replaced contents while preserving rendered object fallback", () =>
           Effect.gen(function*() {
             const { adapter, send } = yield* open(
