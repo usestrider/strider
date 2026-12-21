@@ -483,7 +483,7 @@ const configureDefault = new WeakMap<
   ) => Effect.Effect<unknown, UserContext.UserContextError | Deadline.Timeout, Scope.Scope>
 >()
 
-export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetwork?: true) {
+export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetwork?: Model.LaunchNetworkPolicy) {
   const adapter = model.adapter
   // The contexts this connection created, controlled for their whole lives, with their pages
   const contexts = new Map<UserContext.Id, UserContext.UserContext>()
@@ -1043,14 +1043,14 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
       // An adopted context declares nothing here, but it records what its claim said, so a later claim keeps it
       entry.cancelsChallenges = cancelsChallenges
       const existing = mode !== undefined && "context" in mode
-      const inherited = existing ? mode.launch !== true : launchedNetwork !== true
+      const inheritedNetwork = existing && mode.launch !== true ? undefined : launchedNetwork
       const networkRefusal = existing ? mode.networkRefusal : undefined
       entry.routeFetchPolicy = networkRefusal ?? (Option.isSome(proxy)
         ? "proxy"
         : options?.acceptInsecureCerts === true || preparedCertificates !== undefined
         ? "tls"
-        : inherited
-        ? undefined
+        : inheritedNetwork !== "direct"
+        ? inheritedNetwork
         : credentials === undefined
         ? "direct"
         : { username: credentials.username, password: credentials.password, origin: credentialOrigin })
@@ -1165,7 +1165,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
   })
 
   const defaultEntry = yield* model.context(adapter.defaultContext)
-  if (launchedNetwork === true) defaultEntry.routeFetchPolicy = "direct"
+  defaultEntry.routeFetchPolicy = launchedNetwork
   const defaultContext = makeObservedContext(runtime, defaultEntry, upgradeContext(defaultEntry))
   const browser: Browser.Browser = {
     [BrowserTypeId]: BrowserTypeId,
@@ -1279,7 +1279,9 @@ export const layer = <E, R>(
   connect: (sink: Adapter.Sink) => Effect.Effect<Adapter.AdapterConnection, E, R>,
   launchedNetwork?: true
 ): Layer.Layer<Browser.Browser, E, Exclude<R, Scope.Scope>> =>
-  Layer.effect(BrowserService.Browser)(Effect.map(build(connect, undefined, launchedNetwork), ({ browser }) => browser))
+  Layer.effect(BrowserService.Browser)(
+    Effect.map(build(connect, undefined, launchedNetwork === true ? "direct" : undefined), ({ browser }) => browser)
+  )
 
 /**
  * The layer a backend's launch builds: `layer`, whose default context takes `defaultContext` for the connection's
@@ -1297,7 +1299,8 @@ export const layerLaunched = <E, R>(
     E,
     R
   >,
-  refuseDefault?: (options: UserContext.Options) => Reason.Unsupported | undefined
+  refuseDefault?: (options: UserContext.Options) => Reason.Unsupported | undefined,
+  networkPolicy?: () => Model.LaunchNetworkPolicy
 ): Layer.Layer<
   Browser.Browser,
   E | Browser.BrowserError | UserContext.UserContextError | Deadline.Timeout,
@@ -1325,7 +1328,11 @@ export const layerLaunched = <E, R>(
       return yield* Launch.bound(
         record,
         Effect.gen(function*() {
-          const { browser, scope } = yield* build((sink) => connect(sink, proxy), outside, true)
+          const { browser, scope } = yield* build(
+            (sink) => connect(sink, proxy),
+            outside,
+            networkPolicy?.() ?? "direct"
+          )
           if (defaultContext !== undefined) {
             yield* Launch.waiting("the default context's configuration")
             // In the browser's scope, which closes as the layer's does
@@ -1346,7 +1353,7 @@ export const layerLaunched = <E, R>(
 const build = Effect.fnUntraced(function*<E, R>(
   connect: (sink: Adapter.Sink) => Effect.Effect<Adapter.AdapterConnection, E, R>,
   outside?: Context.Context<never>,
-  launchedNetwork?: true
+  launchedNetwork?: Model.LaunchNetworkPolicy
 ) {
   // The browser lives in a scope of its own, and the closing mark is the outer scope's last finalizer, so it runs
   // before anything the browser's scope gained, such as a context's process or a page, closes

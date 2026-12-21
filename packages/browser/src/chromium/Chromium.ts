@@ -215,7 +215,9 @@ export const layer = (
             acceptInsecureCerts: options.defaultContext?.acceptInsecureCerts,
             proxy
           })
-      )
+      ),
+    undefined,
+    () => LaunchOptionsImpl.networkPolicy("Chromium", options)
   )
 
 /**

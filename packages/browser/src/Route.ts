@@ -178,6 +178,14 @@ export interface FetchOptions {
    * @default 20
    */
   readonly maxRedirects?: number | undefined
+  /**
+   * Whether the supplied client's response body still uses the server's content coding. Use `"encoded"`
+   * for clients that return compressed bytes. For a decoded body with a content coding, the returned
+   * response drops the original `Content-Encoding` and `Content-Length` headers before it can be fulfilled.
+   *
+   * @default "decoded", as with a platform Fetch client that decodes compressed responses
+   */
+  readonly responseBodyEncoding?: "decoded" | "encoded" | undefined
 }
 
 /**
@@ -188,18 +196,22 @@ export interface FetchOptions {
  * The supplied Effect `HttpClient` shares cookies with the context on every hop. A `Cookie` header set by
  * `change` applies before the first redirect, and redirect destinations get cookies from the jar. Authorization
  * is removed on cross-origin redirects. Configured website credentials answer one Basic challenge within
- * their origin scope. Other challenges and HTTP error statuses are returned as responses.
+ * their origin scope. Redirects resolve `Location` against the previous URL and preserve its resolved query.
+ * Other challenges and HTTP error statuses are returned as responses.
  *
  * **Gotchas**
  *
  * Supply a client that exposes each HTTP exchange, without rewriting the URL, following redirects, or filtering statuses.
  * This operation selects manual redirects for `FetchHttpClient`. Configure any transport retries on the
  * supplied client, and use a replayable request body if a redirect or a challenge can re-send it.
+ * Set `responseBodyEncoding: "encoded"` when the client returns compressed bytes. A platform Fetch client
+ * that decompresses the body uses the default `"decoded"`, so fulfillment sends the decoded bytes with matching headers.
  * The response body is available until the caller's scope or the handler ends, whichever comes first.
  * The program's request runs outside browser routes, cache, service workers and recordings. Contexts with
- * configured proxies or custom TLS settings, or inherited settings Strider cannot verify, fail with
- * `Unsupported` before sending. The route needs access to the context's cookie jar. On stock WebKit, cookie
- * sharing uses the cookies that the jar can read from open pages.
+ * configured proxies, custom TLS or launch settings that change routing, name resolution or trust, or with
+ * inherited settings Strider cannot verify, fail with `Unsupported` before sending. The launch check includes
+ * arguments, preferences and the process environment. The route needs access to the context's cookie jar. On
+ * stock WebKit, cookie sharing uses the cookies that the jar can read from open pages.
  *
  * **Example** (Answering with a response fetched by the program)
  *
@@ -214,16 +226,7 @@ export interface FetchOptions {
  *     (paused) =>
  *       Route.fetch(paused).pipe(
  *         Effect.flatMap((response) =>
- *           response.text.pipe(
- *             Effect.flatMap((body) =>
- *               Route.fulfill(
- *                 HttpServerResponse.text(body, {
- *                   status: response.status,
- *                   contentType: "application/json"
- *                 })
- *               )
- *             )
- *           )
+ *           Route.fulfill(HttpServerResponse.fromClientResponse(response))
  *         )
  *       )
  *   ).pipe(Effect.provide(FetchHttpClient.layer))

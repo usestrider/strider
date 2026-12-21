@@ -2091,7 +2091,11 @@ its decision. A separate host request can apply the effective method, body and o
 each hop's cookies to the next one. Browser commands that continue the paused request can't leave it available for
 the handler's decision. Evaluating a fetch inside the page would re-enter interception and inherit the page's
 origin and lifetime. Proxy and TLS settings that a supplied client cannot reproduce, and inherited settings the
-connection cannot verify, cause a refusal before the host client sends anything.
+connection cannot verify, cause a refusal before the host client sends anything. Launch arguments, preferences
+and the effective process environment can set these policies outside context options. The host fetch also needs
+the client's body encoding behavior, since headers retained by a decoding transport can describe the bytes on
+the wire. The handler declares that behavior at the fetch boundary, so the browser receives headers that match
+the body the handler fulfills.
 
 ## Console arguments on a scoped subscription
 

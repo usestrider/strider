@@ -22,7 +22,7 @@ launchedDefaultContext(
 
 for (const source of ["arguments", "explicit environment", "inherited environment"] as const) {
   it.effect(
-    `refuses to fetch a paused request on the host when the launch's ${source} sets a proxy`,
+    `refuses to fetch a paused request on the host when a proxy comes from the launch's ${source}`,
     () =>
       Effect.scoped(Effect.gen(function*() {
         const proxy = "http://127.0.0.1:9"

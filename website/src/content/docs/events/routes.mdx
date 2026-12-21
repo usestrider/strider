@@ -214,10 +214,7 @@ const markOrders = Effect.fn("markOrders")(function*(page: Page.Page) {
           change: HttpClientRequest.setHeader("x-test-run", "checkout"),
           maxRedirects: 5
         })
-        return yield* Route.fulfill(HttpServerResponse.text(yield* response.text, {
-          status: response.status,
-          contentType: "application/json"
-        }))
+        return yield* Route.fulfill(HttpServerResponse.fromClientResponse(response))
       })
   ).pipe(Effect.provide(FetchHttpClient.layer))
 })
@@ -226,11 +223,12 @@ const markOrders = Effect.fn("markOrders")(function*(page: Page.Page) {
 The host request starts with the paused request's effective method, headers and body, including edits from earlier
 routes. It reads and writes the [context's cookies](/docs/pages/contexts#cookies-and-storage) on every hop and
 answers a matching Basic authentication challenge if the context has website credentials. The context's cookie jar
-needs to be accessible to the route. Proxy or custom TLS settings, and attached or adopted contexts whose network
-settings Strider can't verify, fail before the host sends a request.
+needs to be accessible to the route. Fetch refuses proxy or custom TLS settings, including settings from the
+browser launch's arguments, preferences and environment, and inherited settings Strider can't verify.
 
-Read the response before the handler or your scope ends. The example builds a new response from the decoded body,
-so it doesn't replay the host's Set-Cookie or content-encoding headers. See the
+The fetched body can stream into the browser's response, as in the example. Fetch normally receives decoded bytes
+from the HTTP client and removes the original coding and length headers. A client that keeps the server's encoding
+uses `Route.fetch(paused, { responseBodyEncoding: "encoded" })` to retain those headers and bytes. Use the
 [fetch reference](/docs/api/browser/Route#fetch) for redirect behavior and requirements for a supplied client.
 
 ## The response phase

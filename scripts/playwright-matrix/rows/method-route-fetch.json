@@ -11,7 +11,7 @@
       "url": "/docs/api/browser/Route#fetch"
     }
   ],
-  "notes": "Fetch a separate scoped response from the request phase through an Effect HTTP client. Strider shares context cookies across hops and answers scoped Basic challenges. Proxy, custom TLS and unverifiable inherited policies are refused before sending.",
+  "notes": "Fetch a separate scoped response from the request phase through an Effect HTTP client. Strider shares context cookies across hops and answers scoped Basic challenges. The response preserves streaming, with headers matched to the client's declared response body encoding. Proxy, custom TLS and unverifiable inherited policies are refused before sending, including relevant launch settings.",
   "capabilities": [
     "interception.request",
     "cookies"

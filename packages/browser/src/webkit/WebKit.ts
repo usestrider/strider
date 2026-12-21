@@ -276,7 +276,8 @@ export const layer = (
           video
         })
       }),
-    WebKitAutomation.refuseDefault
+    WebKitAutomation.refuseDefault,
+    () => LaunchSettings.networkPolicy("WebKit", options)
   )
 
 /**

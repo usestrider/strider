@@ -411,9 +411,9 @@ describe("Route.fetch", () => {
     })
   }
 
-  it.effect("cancels an unread host response when the fetch scope closes", () => {
+  it.effect("cancels an unread decoded response when the fetch scope closes", () => {
     const fixture = routed()
-    const source = new Response("unread")
+    const source = new Response("unread", { headers: { "content-encoding": "gzip", "content-length": "26" } })
     let signal: AbortSignal | undefined
     const client = HttpClient.make((request, _url, abort) => {
       signal = abort
@@ -424,6 +424,8 @@ describe("Route.fetch", () => {
         yield* Effect.scoped(Effect.gen(function*() {
           const response = yield* Route.fetch(paused)
           assert.strictEqual(response.status, 200)
+          assert.isUndefined(response.pipe((current) => current.headers["content-encoding"]))
+          assert.isUndefined(response.headers["content-length"])
           assert.isFalse(source.bodyUsed)
           assert.isFalse(signal?.aborted)
         }))

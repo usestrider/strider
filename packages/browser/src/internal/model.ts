@@ -608,9 +608,11 @@ export interface CreatedEmulation {
   readonly userAgent?: string | undefined
 }
 
+export type LaunchNetworkPolicy = "direct" | "proxy" | "tls" | "unverified"
+
 export interface ContextEntry {
   /** Host request policy known for a context this connection configured. */
-  routeFetchPolicy?: "direct" | "proxy" | "tls" | {
+  routeFetchPolicy?: LaunchNetworkPolicy | {
     readonly origin: string | undefined
     readonly username: string
     readonly password: Redacted.Redacted<string>

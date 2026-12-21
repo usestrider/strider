@@ -8,6 +8,8 @@ import * as HttpBody from "effect/http/HttpBody"
 import * as HttpClient from "effect/http/HttpClient"
 import type * as HttpClientError from "effect/http/HttpClientError"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
+import type * as HttpClientResponse from "effect/http/HttpClientResponse"
+import * as UrlParams from "effect/http/UrlParams"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Diagnostics from "../Diagnostics.ts"
@@ -109,6 +111,28 @@ const basicChallenge = (header: string | undefined) =>
   // Commas in a quoted string belong to its challenge's parameters.
   header?.match(/(?:[^",]|"(?:[^"\\]|\\.)*")+/g)?.some((part) => /^\s*Basic(?:\s+(?!\s*=)|\s*$)/i.test(part)) === true
 
+const responseFor = (
+  response: HttpClientResponse.HttpClientResponse,
+  encoding: Route.FetchOptions["responseBodyEncoding"]
+): HttpClientResponse.HttpClientResponse => {
+  const contentEncoding = response.headers["content-encoding"]
+  if (
+    encoding === "encoded" || contentEncoding === undefined || contentEncoding.trim().toLowerCase() === "identity" ||
+    response.request.method === "HEAD" || response.status < 200 ||
+    response.status === 204 || response.status === 205 || response.status === 304
+  ) return response
+  // Keep body operations on the transport's response, including its caches and cancellation.
+  const headers = Headers.removeMany(response.headers, ["content-encoding", "content-length"])
+  const view: HttpClientResponse.HttpClientResponse = Object.create(response, { headers: { value: headers } })
+  return new Proxy(view, {
+    get(target, key, receiver) {
+      if (key === "headers" || key === "pipe") return Reflect.get(target, key, receiver)
+      const value: unknown = Reflect.get(response, key, response)
+      return typeof value === "function" ? value.bind(response) : value
+    }
+  })
+}
+
 const invalid = (input: string, expected: string, hint: string) => new Reason.InvalidInput({ input, expected, hint })
 
 export const fetch = (paused: Route.RequestPhase, options?: Route.FetchOptions) =>
@@ -147,7 +171,7 @@ export const fetch = (paused: Route.RequestPhase, options?: Route.FetchOptions) 
       if (yield* Deferred.isDone(owner.routes.closed)) return yield* gone
       const entry = "contextEntry" in owner.routes ? owner.routes.contextEntry : owner.routes
       const policy = entry.routeFetchPolicy
-      if (policy === undefined || policy === "proxy" || policy === "tls") {
+      if (policy === undefined || policy === "unverified" || policy === "proxy" || policy === "tls") {
         return yield* fail(
           new Reason.Unsupported({
             capability: "interception.fetch.networkPolicy",
@@ -243,7 +267,9 @@ export const fetch = (paused: Route.RequestPhase, options?: Route.FetchOptions) 
                 continue
               }
               const location = response.headers.location
-              if (limit === 0 || location === undefined || !redirect(response.status)) return response
+              if (limit === 0 || location === undefined || !redirect(response.status)) {
+                return responseFor(response, options?.responseBodyEncoding)
+              }
               yield* release(hop)
               if (count === limit) {
                 return yield* fail(
@@ -273,7 +299,15 @@ export const fetch = (paused: Route.RequestPhase, options?: Route.FetchOptions) 
                   "content-location"
                 ])
               }
-              next = HttpClientRequest.setUrl(next, destination)
+              destination.hash = ""
+              next = HttpClientRequest.makeWith(
+                next.method,
+                destination.href,
+                UrlParams.empty,
+                Option.none(),
+                next.headers,
+                next.body
+              )
               next = remove(next, ["cookie", "cookie2"])
               if (destination.origin !== url.origin) {
                 for (const name of originHeaders) next = HttpClientRequest.removeHeader(next, name)
