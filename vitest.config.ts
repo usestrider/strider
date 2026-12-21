@@ -48,6 +48,13 @@ export default defineConfig({
     }, {
       extends: true,
       test: {
+        name: "docs-tools",
+        root: "packages/tools/docs",
+        include: ["test/**/*.test.ts"]
+      }
+    }, {
+      extends: true,
+      test: {
         name: "codegen",
         root: "packages/tools/codegen",
         include: ["test/**/*.test.ts"],

@@ -5,6 +5,7 @@ import * as fs from "node:fs"
 import * as path from "node:path"
 import ts from "typescript"
 import { categoryOrder } from "./categories.mjs"
+import { readDeprecated, readLabels, stabilityOf } from "./labels.ts"
 
 export const index = (root) => {
   const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"))
@@ -16,6 +17,32 @@ export const index = (root) => {
   const tagOf = (node, name) => {
     const tag = ts.getJSDocTags(node).find((t) => t.tagName.text === name)
     return tag === undefined ? undefined : ts.getTextOfJSDocComment(tag.comment)?.trim()
+  }
+  const tagsOf = (node, name) =>
+    ts.getJSDocTags(node).filter((t) => t.tagName.text === name).map((t) =>
+      // TypeScript reads `{@link …}` inside a tag as a link part, so its comment is rebuilt from the source
+      t.getText().replace(/^@\w+\s*/, "").replace(/\n\s*\*\s?/g, " ").replace(/\s*\*?\s*$/, "").trim()
+    )
+  // What a declaration's or member's line ends with: its stability, deprecation and labels
+  const notes = (node, moduleStability, member) => {
+    const out = []
+    const stability = stabilityOf({ own: tagOf(node, "stability"), module: moduleStability, member })
+    if (stability !== undefined) out.push(stability)
+    const deprecated = readDeprecated(tagsOf(node, "deprecated")[0])
+    if (deprecated !== undefined) {
+      const since = deprecated.since === undefined ? "deprecated" : `deprecated since ${deprecated.since}`
+      out.push(deprecated.message === "" ? since : `${since}: ${deprecated.message}`)
+    }
+    const labels = readLabels(tagsOf(node, "see"))
+    if (labels.openOutput) out.push("open output")
+    if (labels.effectTypes !== undefined) {
+      out.push(`uses unstable Effect types${labels.effectTypes === "" ? "" : `: ${labels.effectTypes}`}`)
+    }
+    return out.length === 0 ? "" : ` (${out.join("; ")})`
+  }
+  const moduleTag = (sf, name) => {
+    const block = sf.text.match(/^\/\*\*([\s\S]*?)\*\//)?.[1] ?? ""
+    return new RegExp(`^\\s*\\*\\s*@${name}\\s+(\\S+)`, "m").exec(block)?.[1]
   }
   const moduleSummary = (sf) => {
     const block = sf.text.match(/^\/\*\*([\s\S]*?)\*\//)?.[1] ?? ""
@@ -42,14 +69,16 @@ export const index = (root) => {
       : []
     return `${base}${tag ? ` "${tag.text}"` : ""} { ${names.join(", ")} }`
   }
-  const memberLines = (sf, members) => members.map((m) => cut(squash(m.getText(sf)).replace(/;$/, ""), 160))
+  const memberLines = (sf, members, moduleStability) =>
+    members.map((m) => cut(squash(m.getText(sf)).replace(/;$/, ""), 160) + "`" + notes(m, moduleStability, true))
 
   const declarations = (file) => {
     const sf = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true)
     const out = []
+    const moduleStability = moduleTag(sf, "stability")
     for (const st of sf.statements) {
       const exported = st.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
-      const meta = { category: tagOf(st, "category") ?? "other", stability: tagOf(st, "stability") ?? "stable" }
+      const meta = { category: tagOf(st, "category") ?? "other", notes: notes(st, moduleStability, false) }
       if (ts.isExportDeclaration(st) && st.exportClause && ts.isNamedExports(st.exportClause)) {
         for (const spec of st.exportClause.elements) {
           const local = sf.statements.flatMap((s) => (ts.isVariableStatement(s) ? s.declarationList.declarations : []))
@@ -57,7 +86,7 @@ export const index = (root) => {
           out.push({
             ...meta,
             category: tagOf(spec, "category") ?? meta.category,
-            stability: tagOf(spec, "stability") ?? meta.stability,
+            notes: notes(spec, moduleStability, false),
             line: `const ${spec.name.getText(sf)}: ${local?.type ? cut(squash(local.type.getText(sf)), 160) : "…"}`,
             members: []
           })
@@ -71,7 +100,7 @@ export const index = (root) => {
         out.push({
           ...meta,
           line: `interface ${st.name.text}${params}${cut(heritage, 120)}`,
-          members: memberLines(sf, st.members)
+          members: memberLines(sf, st.members, moduleStability)
         })
       } else if (ts.isTypeAliasDeclaration(st)) {
         const params = st.typeParameters ? `<${st.typeParameters.map((p) => squash(p.getText(sf))).join(", ")}>` : ""
@@ -88,14 +117,14 @@ export const index = (root) => {
           ...meta,
           line: `class ${st.name.text}: ${schemaClass(sf, st.heritageClauses[0])}`,
           members: own.filter((m) => !ts.isPropertyDeclaration(m)).map((m) =>
-            cut(squash(m.getText(sf).replace(/\{[\s\S]*$/, "")), 160)
+            cut(squash(m.getText(sf).replace(/\{[\s\S]*$/, "")), 160) + "`" + notes(m, moduleStability, true)
           )
         })
       } else if (ts.isVariableStatement(st)) {
         for (const d of st.declarationList.declarations) {
           const name = d.name.getText(sf)
           if (d.type && ts.isTypeLiteralNode(d.type)) {
-            out.push({ ...meta, line: `const ${name}`, members: memberLines(sf, d.type.members) })
+            out.push({ ...meta, line: `const ${name}`, members: memberLines(sf, d.type.members, moduleStability) })
           } else if (d.type) {
             out.push({ ...meta, line: `const ${name}: ${cut(squash(d.type.getText(sf)), 200)}`, members: [] })
           } else if (d.initializer && ts.isArrowFunction(d.initializer) && d.initializer.type) {
@@ -115,7 +144,7 @@ export const index = (root) => {
         }
       }
     }
-    return { summary: moduleSummary(sf), declarations: out }
+    return { summary: moduleSummary(sf), stability: moduleStability ?? "stable", declarations: out }
   }
 
   const entryPoints = Object.entries(pkg.exports)
@@ -124,7 +153,9 @@ export const index = (root) => {
 
   let out = `# ${pkg.name} API index\n\n` +
     "Generated from `src/` by `pnpm index`; don't edit by hand. One line per declaration and member, by entry point, " +
-    "module and `@category`. Experimental APIs are marked. The browsable reference is generated from the same sources " +
+    "module and `@category`. Each module states its stability, and each declaration its own; a member states one only " +
+    "where it carries its own. Deprecations and the open-output and unstable-Effect-types labels follow, explained at " +
+    "https://usestrider.dev/docs/versioning. The browsable reference is generated from the same sources " +
     "by `pnpm api-reference`.\n"
   let total = 0
   let totalMembers = 0
@@ -136,22 +167,36 @@ export const index = (root) => {
     )
     out += `\n## \`${entry}\`\n`
     if (fs.readFileSync(path.join(path.dirname(barrel), `${modules[0]}.ts`), "utf8").includes(" * Generated from ")) {
-      // generated protocol modules are listed in the API reference, not here
+      // generated protocol modules are listed in the API reference, not here; their stability is the family's
+      const stabilities = new Map()
+      for (const name of modules) {
+        const sf = ts.createSourceFile(
+          name,
+          fs.readFileSync(path.join(path.dirname(barrel), `${name}.ts`), "utf8"),
+          ts.ScriptTarget.Latest,
+          true
+        )
+        const stability = moduleTag(sf, "stability") ?? "stable"
+        stabilities.set(stability, [...(stabilities.get(stability) ?? []), name])
+      }
+      const stated = stabilities.size === 1
+        ? ` Stability: ${[...stabilities.keys()][0]}.`
+        : ` Stability: ${[...stabilities].map(([s, names]) => `${s} (${names.join(", ")})`).join("; ")}.`
       out += `\n${modules.length} generated modules: ${
         modules.join(", ")
-      }. Their declarations are in the API reference.\n`
+      }. Their declarations are in the API reference.${stated}\n`
       continue
     }
     for (const name of modules) {
-      const { summary, declarations: decls } = declarations(path.join(path.dirname(barrel), `${name}.ts`))
-      out += `\n### ${name}\n\n${summary}\n`
+      const { summary, stability, declarations: decls } = declarations(path.join(path.dirname(barrel), `${name}.ts`))
+      out += `\n### ${name}\n\n${summary}\n\nStability: ${stability}.\n`
       const categories = [...new Set(decls.map((d) => d.category))]
         .sort((a, b) => (categoryOrder.indexOf(a) + 1 || 99) - (categoryOrder.indexOf(b) + 1 || 99))
       for (const category of categories) {
         out += `\n*${category}*\n\n`
         for (const d of decls.filter((d) => d.category === category)) {
-          out += `- \`${d.line}\`${d.stability === "experimental" ? " (experimental)" : ""}\n`
-          for (const m of d.members) out += `  - \`${m}\`\n`
+          out += `- \`${d.line}\`${d.notes}\n`
+          for (const m of d.members) out += `  - \`${m}\n`
           total++
           totalMembers += d.members.length
         }
