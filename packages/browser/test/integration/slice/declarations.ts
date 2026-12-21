@@ -1122,6 +1122,33 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("preserves encoding metadata when a fulfilled response has no message body", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const body = zlib.gzipSync("representation")
+          const headers = { "content-encoding": "gzip", "content-length": String(body.length) }
+          yield* page.route(`${origin}/head`, () =>
+            Route.fulfill(HttpServerResponse.uint8Array(body, { headers })))
+          yield* page.route(`${origin}/unmodified`, () =>
+            Route.fulfill(HttpServerResponse.empty({ status: 304, headers })))
+          assert.deepStrictEqual(
+            yield* run(
+              page,
+              origin,
+              `return Promise.all([fetch('/head', { method: 'HEAD' }), fetch('/unmodified')].map(async (pending) => {
+                try {
+                  const response = await pending
+                  return [response.status, response.headers.get('content-encoding'), response.headers.get('content-length'), await response.text()]
+                } catch (error) {
+                  return String(error)
+                }
+              }))`
+            ),
+            [[200, "gzip", String(body.length), ""], [304, "gzip", String(body.length), ""]]
+          )
+        }), timeout)
+
       it.effect("fulfills HEAD at the response phase with the caller's length and no body", () =>
         Effect.gen(function*() {
           if (!(yield* supports("interception.responseFulfill"))) {
