@@ -274,7 +274,8 @@ Choose changeset bumps using [the release policy](../.changeset/README.md#releas
 bump: `unstable` fixes and additions are patches, and breaks are minors; `experimental` changes are patches even
 when breaking; stable or unclassified APIs follow strict semver. The CLI's public contracts are explicitly
 `unstable`, including when their implementation lives under `internal/`. Use the highest required bump per affected
-package.
+package. From 1.0, `unstable` is retired and the policy's rules from 1.0 apply: `experimental` breaks are minors, the
+documented CLI is stable, and the Effect peers admit only the tested Effect minors.
 
 JSDoc is what the API reference and editors show, so write it for someone using Strider, who has none of the design
 documents. Say what a declaration does and what happens, in plain words; cite no review, principle, rule, quirk
