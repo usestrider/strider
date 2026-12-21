@@ -4690,10 +4690,25 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   const inViewport = (element: Element): boolean => visibleFragment(element) !== null
 
-  /** Paint-stack membership ignores overlays without mistaking their coverage for clipping. */
-  const exposedFragment = (element: Element, clip?: Clip): boolean => {
+  /**
+   * Whether the browser paints the element at the centre of one of its fragments, as clipped by the viewport, the
+   * parent frames and its scrollers' scrollports, or failing that at the centre of the fragment itself. Paint-stack
+   * membership ignores overlays without mistaking their coverage for clipping. The scrollports only choose where to
+   * probe: an element larger than its scroller has its fragment's centre outside the scrollport, where it isn't
+   * painted, and the centre of the part inside is. The hit test still decides, so a scrollport a transform moves
+   * off its box finds no paint there.
+   */
+  const exposedFragment = (element: Element, clip: Clip | undefined, scrollports: ReadonlyArray<Clip>): boolean => {
     for (const rect of fragments(element, clip)) {
-      if (paintedAt(element, fragmentCenter(rect.left, rect.right), fragmentCenter(rect.top, rect.bottom))) return true
+      let inside: Clip | null = rect
+      for (const scrollport of scrollports) {
+        if (inside === null) break
+        inside = intersect(inside, scrollport)
+      }
+      for (const probe of inside === null || inside === rect ? [rect] : [inside, rect]) {
+        const x = fragmentCenter(probe.left, probe.right), y = fragmentCenter(probe.top, probe.bottom)
+        if (paintedAt(element, x, y)) return true
+      }
     }
     return false
   }
@@ -4728,14 +4743,17 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     onCancel?: (cancel: () => void) => void
   ): Promise<boolean | null> | null => {
     let margin = 0
+    const scrollports: Array<Clip> = []
     for (let ancestor = flatParent(element); ancestor !== null; ancestor = flatParent(ancestor)) {
       if (scrolls(ancestor)) {
         const rect = dom.getBoundingClientRect(ancestor)
         margin += dom.scrollWidth(ancestor) + dom.scrollHeight(ancestor) + Math.abs(rect.left) + Math.abs(rect.top) +
           rect.width + rect.height
+        const scrollport = ownClip(ancestor)
+        if (scrollport !== null) scrollports.push(scrollport)
       }
     }
-    if (margin === 0 || exposedFragment(element, clip)) return null
+    if (margin === 0 || exposedFragment(element, clip, scrollports)) return null
     return new Promise((resume) => {
       const observers: Array<IntersectionObserver> = []
       const values: Array<boolean | undefined> = []
@@ -5591,6 +5609,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           else scrollToPoint(element, position, request.clip, request.frameOrigin)
           state.scrolled = true
         }
+      } else if (
+        // An explicit position's point is scrolled before stability is sampled, since the scroll moves the box:
+        // stability is then sampled once, after the round's last scroll
+        request.diagnoseBlockedFrame !== true && position !== null && checks.inViewport &&
+        scrollToPoint(element, position, request.clip, request.frameOrigin)
+      ) {
+        reason = { _tag: "OutsideViewport" }
+        state.scrolled = true
       } else if (checks.stable > 0) {
         const rect = action._tag === "Measure" ? dom.getBoundingClientRect(element) : boundingRect(element)
         state.still = state.box !== null && sameRect(state.box, rect) ? state.still + 1 : 1
@@ -5599,15 +5625,6 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         const unchanged = evidence !== null && evidence.element === element && evidence.frames === checks.stable &&
           sameRect(evidence.rect, rect)
         if (!unchanged && state.still < checks.stable + 1) reason = { _tag: "NotStable" }
-      }
-      // The element is in view, but an explicit position's point may not be: scroll the point itself
-      if (
-        request.diagnoseBlockedFrame !== true && reason === null && element !== undefined && position !== null &&
-        checks.inViewport &&
-        scrollToPoint(element, position, request.clip, request.frameOrigin)
-      ) {
-        reason = { _tag: "OutsideViewport" }
-        state.scrolled = true
       }
       const points = reason === null && element !== undefined && (action._tag === "Point" || checks.receivesPointer)
         ? actionPoints(element, position, request.clip, checks.receivesPointer)
