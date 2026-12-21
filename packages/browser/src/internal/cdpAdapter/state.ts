@@ -345,6 +345,8 @@ export interface DocumentEntry {
   readonly frame: FrameEntry
   loaderId: string | undefined
   url: string
+  /** The URL Chromium retries when reloading this error document. */
+  readonly unreachableUrl: string | undefined
   generation: number
   /** How far the document has loaded, as its lifecycle events reported; `document.open()` starts it over. */
   readiness: "interactive" | "complete" | undefined

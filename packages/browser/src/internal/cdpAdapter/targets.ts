@@ -48,7 +48,7 @@ import {
 } from "./declare.ts"
 import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
-import { frameUrl, targetKind } from "./mapping.ts"
+import { frameDocument, targetKind } from "./mapping.ts"
 import { handOver } from "./network.ts"
 import { mayMissExtraInfo, releaseHeld } from "./responses.ts"
 import {
@@ -680,12 +680,7 @@ const installTree = (state: State, target: TargetEntry, tree: Page.FrameTree, ad
       const document = commit(
         state,
         frame,
-        {
-          loaderId: node.frame.loaderId,
-          url: frameUrl(node.frame),
-          origin: node.frame.securityOrigin,
-          name: node.frame.name
-        },
+        frameDocument(node.frame),
         (navigation) =>
           navigation !== undefined
             ? { _tag: "Navigation", navigation: navigation.id }

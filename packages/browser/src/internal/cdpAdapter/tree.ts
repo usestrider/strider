@@ -235,6 +235,7 @@ export const commit = (
   snapshot: {
     readonly loaderId: string
     readonly url: string
+    readonly unreachableUrl?: string | undefined
     readonly origin: string
     /** The frame's name, as `Page.Frame` reports it: the page's main frame has none, an unnamed frame `""`. */
     readonly name?: string | undefined
@@ -257,6 +258,7 @@ export const commit = (
     frame,
     loaderId: snapshot.loaderId,
     url: snapshot.url,
+    unreachableUrl: snapshot.unreachableUrl,
     generation: 0,
     readiness: undefined,
     initialBlank: cause._tag === "InitialBlank",
