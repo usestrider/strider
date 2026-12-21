@@ -1,18 +1,18 @@
 // The labels a declaration's JSDoc carries beyond its tags, read the same way by INDEX.md and the API reference.
-// The vendored JSDoc checker accepts only its own tags, so the two release-policy labels are `@see` tags that link
-// to their explanation on the Versioning guide page:
+// The vendored JSDoc checker accepts only its own tags, and refuses a `{@link}` to a URL but leaves a Markdown link
+// alone, so the two release-policy labels are `@see` tags holding a Markdown link to their explanation on the
+// Versioning guide page:
 //
-//   @see {@link https://usestrider.dev/docs/versioning#open-outputs | Open output}
-//   @see {@link https://usestrider.dev/docs/versioning#unstable-effect-types | Uses unstable Effect types} `effect/FileSystem`
+//   @see [Open output](https://usestrider.dev/docs/versioning#open-outputs)
+//   @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/FileSystem`
 //
-// The checker skips link resolution for https targets, so it accepts them as they are; here they become labels, not
-// "See" entries. `@deprecated` reads "Since <version>: <why, and what to use instead>".
+// Here they become labels, not "See" entries. `@deprecated` reads "Since <version>: <why, and what to use instead>".
 
 /** The guide page the labels link to */
 export const versioningPage = "/docs/versioning"
 
 const label =
-  /^\s*\{@link\s+https:\/\/usestrider\.dev\/docs\/versioning#(open-outputs|unstable-effect-types)(?:\s*\|[^}]*)?\}\s*([\s\S]*)$/
+  /^\s*\[[^\]]*\]\(https:\/\/usestrider\.dev\/docs\/versioning#(open-outputs|unstable-effect-types)\)\s*:?\s*([\s\S]*)$/
 
 /**
  * Splits a declaration's `@see` texts into its labels and its ordinary links.

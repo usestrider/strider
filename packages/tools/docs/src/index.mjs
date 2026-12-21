@@ -20,7 +20,7 @@ export const index = (root) => {
   }
   const tagsOf = (node, name) =>
     ts.getJSDocTags(node).filter((t) => t.tagName.text === name).map((t) =>
-      // TypeScript reads `{@link …}` inside a tag as a link part, so its comment is rebuilt from the source
+      // The tag's text as written, its links and code spans included
       t.getText().replace(/^@\w+\s*/, "").replace(/\n\s*\*\s?/g, " ").replace(/\s*\*?\s*$/, "").trim()
     )
   // What a declaration's or member's line ends with: its stability, deprecation and labels

@@ -48,7 +48,7 @@ export const make = (): number => 1
 /**
  * Why a widget failed.
  *
- * @see {@link https://usestrider.dev/docs/versioning#open-outputs | Open output}
+ * @see [Open output](https://usestrider.dev/docs/versioning#open-outputs)
  * @category reasons
  * @since 0.1.0
  */
@@ -57,7 +57,7 @@ export type Reason = "broken" | "missing"
 /**
  * Reads a widget from disk.
  *
- * @see {@link https://usestrider.dev/docs/versioning#unstable-effect-types | Uses unstable Effect types} \`effect/FileSystem\`
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): \`effect/FileSystem\`
  * @category constructors
  * @since 0.1.0
  */

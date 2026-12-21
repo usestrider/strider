@@ -3084,9 +3084,9 @@ captures stock WebKitGTK renders cleanly and split WebKit from Chromium without 
 
 ## Release labels are `@see` links to their explanation
 
-The open-output and unstable-Effect-types labels are written as `@see {@link https://usestrider.dev/docs/versioning#… | …}`,
-and the reference and `INDEX.md` render those two links as labels. The JSDoc checker is vendored from Effect and
-accepts only its own tags, so a custom tag such as `@open` would fail it, and editing it would leave Effect's
-contract. A link to a fixed anchor passes the checker unchanged, since it doesn't resolve `https` targets, and it
-can't lose its explanation, because the tag is the link. Rejected: custom tags with a patched checker, and a list of
-labelled declarations kept beside the source, which drifts from it.
+The open-output and unstable-Effect-types labels are written as
+`@see [Open output](https://usestrider.dev/docs/versioning#open-outputs)` and its counterpart, and the reference and
+`INDEX.md` render those two links as labels. The JSDoc checker is vendored from Effect and accepts only its own tags,
+so a custom tag such as `@open` would fail it, and editing it would leave Effect's contract. It refuses a `{@link}` to
+a URL but accepts a Markdown link, and a label that is its own link can't lose its explanation. Rejected: custom tags
+with a patched checker, and a list of labelled declarations kept beside the source, which drifts from it.

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest"
 import { readDeprecated, readLabels, stabilityOf } from "../src/labels.ts"
 
-const open = "{@link https://usestrider.dev/docs/versioning#open-outputs | Open output}"
-const effect = "{@link https://usestrider.dev/docs/versioning#unstable-effect-types | Uses unstable Effect types}"
+const open = "[Open output](https://usestrider.dev/docs/versioning#open-outputs)"
+const effect = "[Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types):"
 
 describe("readLabels", () => {
   it("reads the open-output label and keeps other links", () => {
@@ -22,7 +22,7 @@ describe("readLabels", () => {
   })
 
   it("leaves other links to the guide as links", () => {
-    const other = "{@link https://usestrider.dev/docs/versioning#stability | Stability}"
+    const other = "[Stability](https://usestrider.dev/docs/versioning#stability)"
     expect(readLabels([other])).toEqual({ openOutput: false, effectTypes: undefined, see: [other] })
   })
 })
