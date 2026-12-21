@@ -156,22 +156,32 @@ export const stableEntryPoints = {
 /** The experimental module the stable entry points must not load. */
 const experimentalZip = { specifier: "effect/encoding/Zip", file: /\/effect\/dist\/encoding\/Zip\.js$/ }
 
-// A loader hook that refuses Zip, by its specifier or by the file another specifier resolves to, such as a barrel's
-// `./Zip.js`, and records each attempt, one line each, in the file `STRIDER_ZIP_ATTEMPTS` names
+// A module hook that refuses Zip, by its specifier or by the file another specifier resolves to, such as a barrel's
+// `./Zip.js` or a URL of the file with a query or hash, and records each attempt, one line each, in the file
+// `STRIDER_ZIP_ATTEMPTS` names. Node's synchronous hooks see `require` as well as `import`
 const zipRefusingHook = `import * as fs from "node:fs"
+import { registerHooks } from "node:module"
 const record = (attempt) => fs.appendFileSync(process.env.STRIDER_ZIP_ATTEMPTS, attempt + "\\n")
-export const resolve = async (specifier, context, nextResolve) => {
-  if (specifier === ${JSON.stringify(experimentalZip.specifier)}) {
-    record(specifier + " from " + context.parentURL)
-    throw new Error("pack-check refuses " + specifier)
-  }
-  const resolved = await nextResolve(specifier, context)
-  if (${experimentalZip.file}.test(resolved.url)) {
-    record(specifier + " (" + resolved.url + ") from " + context.parentURL)
-    throw new Error("pack-check refuses " + resolved.url)
-  }
-  return resolved
+const file = (url) => {
+  const parsed = new URL(url)
+  parsed.search = ""
+  parsed.hash = ""
+  return parsed.href
 }
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === ${JSON.stringify(experimentalZip.specifier)}) {
+      record(specifier + " from " + context.parentURL)
+      throw new Error("pack-check refuses " + specifier)
+    }
+    const resolved = nextResolve(specifier, context)
+    if (${experimentalZip.file}.test(file(resolved.url))) {
+      record(specifier + " (" + resolved.url + ") from " + context.parentURL)
+      throw new Error("pack-check refuses " + resolved.url)
+    }
+    return resolved
+  }
+})
 `
 
 const failures = []
@@ -282,11 +292,7 @@ export const packCheck = (root) => {
       fail(`importing the subpaths under Node:\n${lines.slice(0, 12).join("\n")}`)
     }
     // The stable entry points import, each in a Node of its own, with Zip refused and no attempt to resolve it
-    fs.writeFileSync(path.join(consumer, "zip-refusing-hook.mjs"), zipRefusingHook)
-    fs.writeFileSync(
-      path.join(consumer, "zip-refusing-register.mjs"),
-      `import { register } from "node:module"\nregister("./zip-refusing-hook.mjs", import.meta.url)\n`
-    )
+    fs.writeFileSync(path.join(consumer, "zip-refusing-register.mjs"), zipRefusingHook)
     const checkImport = (specifier) => {
       const attempts = path.join(work, "zip-attempts")
       fs.rmSync(attempts, { force: true })
@@ -303,7 +309,9 @@ export const packCheck = (root) => {
           env: { ...process.env, STRIDER_ZIP_ATTEMPTS: attempts }
         })
       } catch (error) {
-        failed = String(error.stderr || error.message).trim().split("\n").find((line) => /Error/.test(line))
+        // The exit status decides; the output only describes it, as a thrown string has no "Error" in it
+        const lines = String(error.stderr || error.message).trim().split("\n").filter((line) => line.trim() !== "")
+        failed = lines.find((line) => /Error/.test(line)) ?? lines.at(-1) ?? `exit status ${error.status}`
       }
       const tried = fs.existsSync(attempts) ? fs.readFileSync(attempts, "utf8").trim().split("\n") : []
       if (tried.length > 0) return `${specifier}: ${tried.length} attempt(s), first ${tried[0]}`
