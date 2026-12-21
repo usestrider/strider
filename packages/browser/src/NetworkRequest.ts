@@ -30,6 +30,7 @@ import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
 import type * as Deadline from "./Deadline.ts"
 import * as Diagnostics from "./Diagnostics.ts"
+import * as CallTime from "./internal/callTime.ts"
 import * as NetworkRequestImpl from "./internal/networkRequest.ts"
 import * as Redaction from "./internal/redaction.ts"
 import * as StackFrames from "./internal/stackFrame.ts"
@@ -444,10 +445,7 @@ export const next: {
     Subscription.SubscriptionError,
     Scope.Scope | PR
   >
-} =
-  // Read at call time: the implementation imports this module, so an import that reaches the implementation first
-  // evaluates this module before the implementation's bindings exist
-  ((...args: Parameters<typeof NetworkRequestImpl.next>) => NetworkRequestImpl.next(...args)) as typeof next
+} = CallTime.atCallTime(3, () => NetworkRequestImpl.next) as typeof next
 
 /**
  * Subscribes to requests and emits every match from now on, decoding bodies when requested.
@@ -502,9 +500,7 @@ export const stream: {
     Subscription.SubscriptionError,
     Scope.Scope | PR
   >
-} =
-  // Read at call time, as `next` is
-  ((...args: Parameters<typeof NetworkRequestImpl.stream>) => NetworkRequestImpl.stream(...args)) as typeof stream
+} = CallTime.atCallTime(3, () => NetworkRequestImpl.stream) as typeof stream
 
 /**
  * Reads the requests the target's event log kept (`UserContext.Options.eventLog`); never waits.
