@@ -46,7 +46,7 @@ interface CommandResult {                                 // text by default; --
   readonly elapsed: string                                // "412 ms"
   readonly sinceLast?: ReadonlyArray<string>              // Ok only: navigations, popups, dialogs and who decided them, downloads,
                                                           // uncaught exceptions, console errors, failed requests, validation observed during clicks, crashes, latched waits
-  readonly files?: ReadonlyArray<FilePath.Local>          // Ok only, possibly empty: screenshots, snapshots, traces written to artifacts/, only the path printed
+  readonly files?: ReadonlyArray<FilePath.Local>          // Ok only, possibly empty: the paths of the artifacts the command wrote, such as screenshots, snapshots, and traces
 }
 
 // CurrentSession, from "@usestrider/browser/cli"
@@ -317,7 +317,7 @@ output or the exit code.
   status means, the documented structure of text output, the meaning of session, page, wait, download, and
   registration handles, and the MCP tools' names and input and result schemas. Help, agent instructions, and
   messages for people may be reworded. The machine-readable shapes a script can rely on are `CommandResult`, under
-  Top data models, for page commands, and the result and failure of `run` and `eval`, under Contracts (Segments) and
+  Top data models, for the commands the toolkit's tools run, and the result and failure of `run` and `eval`, under Contracts (Segments) and
   Browser evaluation; the MCP tools' schemas are the toolkit's, which `strider mcp` lists.
 - **Saved inputs and outputs.** Files `state save` writes stay readable through `--state`; `--fork` keeps its
   documented behavior; documented session and artifact paths and formats, the capture policy, and session cleanup
