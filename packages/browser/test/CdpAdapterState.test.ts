@@ -6928,7 +6928,8 @@ describe("CDP Page.navigate correlation", () => {
           yield* state.buffer.flush
           assert.strictEqual(outcome(id)?._tag, "Committed")
           const start = facts.find((fact) => fact._tag === "NavigationStarted" && fact.navigation === id)
-          assert.strictEqual(start?.initiatedAs, "reload")
+          assert(start?._tag === "NavigationStarted")
+          assert.strictEqual(start.initiatedAs, "reload")
           assert.isEmpty(main.expected.list)
         }).pipe(Effect.scoped))
     }
