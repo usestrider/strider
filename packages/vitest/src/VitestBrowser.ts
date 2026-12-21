@@ -9,10 +9,10 @@
 import * as Browser from "@usestrider/browser/Browser"
 import type * as FilePath from "@usestrider/browser/FilePath"
 import * as TestRun from "@usestrider/browser/test/TestRun"
-import * as Trace from "@usestrider/browser/Trace"
 import type * as UserContext from "@usestrider/browser/UserContext"
 import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
+import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
@@ -22,6 +22,7 @@ import { createHash } from "node:crypto"
 import { rm } from "node:fs/promises"
 import { resolve } from "node:path"
 import { recordArtifact, type TestContext, TestRunner } from "vitest"
+import * as TraceLoader from "./internal/traceLoader.ts"
 
 declare module "vitest" {
   interface TestArtifactRegistry {
@@ -123,9 +124,9 @@ export type TraceOptions =
      * Screenshots before each action, as it writes its input, and after it; before and after each navigation; and
      * after each page-associated expectation. @default "perAction"
      */
-    readonly screenshots?: Trace.CaptureOptions["screenshots"]
+    readonly screenshots?: "perAction" | "off" | undefined
     /** Frames rendered by the browser, or screenshots polled at a finite, positive interval. @default "off" */
-    readonly screencast?: Trace.CaptureOptions["screencast"]
+    readonly screencast?: "native" | { readonly polled: Duration.Input } | "off" | undefined
     /** Directory for failed attempts; created recursively when an archive is exported. */
     readonly directory: string
     /** Keeps the bodies of the scripts a page loads in the network entries; needs network capture. @default false */
@@ -147,7 +148,7 @@ export type TraceOptions =
   )
 
 interface RecordingEntry {
-  readonly recording: Trace.Recording
+  readonly recording: TraceLoader.Recording
   readonly finish: (failed: boolean) => Effect.Effect<void>
 }
 
@@ -213,15 +214,17 @@ export const withTest = (
       const recordings = {
         add: Effect.fnUntraced(function*(target: UserContext.UserContext, options: TraceOptions) {
           if (!active) return
+          const tracer = yield* TraceLoader.tracer
+          if (tracer === undefined || !active) return
           const capture = {
             screenshots: options.screenshots ?? "perAction",
             screencast: options.screencast ?? "off",
             ...(options.includeScriptBodies === true ? { includeScriptBodies: true } : {})
           } as const
-          const settings: Trace.Options = options.domSnapshots === false
+          const settings: TraceLoader.Settings = options.domSnapshots === false
             ? { ...capture, domSnapshots: false, network: options.network ?? true }
             : { ...capture, domSnapshots: true, network: options.network ?? true }
-          const recording = yield* Trace.record(target, settings).pipe(Effect.exit)
+          const recording = yield* tracer.record(target, settings).pipe(Effect.exit)
           if (Exit.isFailure(recording)) {
             if (Cause.hasInterrupts(recording.cause)) return yield* Effect.interrupt
             yield* Effect.logWarning("VitestBrowser: could not start failure tracing", recording.cause)
@@ -254,7 +257,7 @@ export const withTest = (
             }
           })
           entries.push({ recording: recording.value, finish })
-          // Registered after Trace.record: export while both recording and target are still alive.
+          // Registered after the recording starts: export while both recording and target are still alive.
           yield* Effect.addFinalizer((exit) => active && Exit.isFailure(exit) ? exportFailure : Effect.void)
         })
       }
