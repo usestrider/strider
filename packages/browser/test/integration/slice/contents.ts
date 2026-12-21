@@ -5485,21 +5485,261 @@ register(function (self, n) {
 
       it.effect("captures a subpixel CSS clip at the viewport edge at device scale one", () =>
         Effect.gen(function*() {
-          // The partial native CSS-scale path truncates clips with a minimum side of one CSS pixel.
-          if ((yield* status("screenshot.cssScale")) !== "partial" || !(yield* fullySupports("emulation.viewport"))) {
+          if (!(yield* supports("screenshot.cssScale")) || !(yield* fullySupports("emulation.viewport"))) {
             return
           }
+          const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
             const context = yield* Browser.newContext({
               emulation: { viewport: { width: 400, height: 300, deviceScaleFactor: 1, mobile: false } }
             })
             const page = yield* context.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><style>
+                  html { scrollbar-width: none }
+                  body { margin: 0; height: 600px; background: white }
+                  div { position: absolute; right: 0; width: 1px; height: 1px }
+                  #column { top: 20px; height: 10px; background: rgb(20,70,180) }
+                  #viewport { top: 299px; background: rgb(30,170,90) }
+                  #document { top: 599px; background: rgb(230,180,70) }
+                </style><div id="column"></div><div id="viewport"></div>
+                <div id="document"></div>`
+              ),
+              { waitUntil: "load" }
+            )
             const image = yield* page.screenshot({
               area: { clip: cssRect({ x: 399.75, y: 20, width: 0.25, height: 10 }) },
               scale: "css"
             })
             assert.deepStrictEqual(Array.from(image.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10])
             assert.deepStrictEqual(pngSize(image), { width: 1, height: 10 })
+            assert.deepStrictEqual(
+              pngRegion(image, { x: 0, y: 0, width: 1, height: 10 }),
+              Array.from({ length: 10 }, () => [20, 70, 180, 255])
+            )
+
+            const viewportCorner = yield* page.screenshot({
+              area: { clip: cssRect({ x: 399.75, y: 299.75, width: 2, height: 2 }) },
+              beyondViewport: false,
+              scale: "css"
+            })
+            const documentCorner = yield* page.screenshot({
+              area: { clip: cssRect({ x: 399.75, y: 599.75, width: 0.25, height: 0.25 }) },
+              scale: "css"
+            })
+            assert.deepStrictEqual(pngSize(viewportCorner), { width: 1, height: 1 })
+            assert.deepStrictEqual(pngRegion(viewportCorner, { x: 0, y: 0, width: 1, height: 1 }), [[30, 170, 90, 255]])
+            assert.deepStrictEqual(pngSize(documentCorner), { width: 1, height: 1 })
+            assert.deepStrictEqual(pngRegion(documentCorner, { x: 0, y: 0, width: 1, height: 1 }), [[
+              230,
+              180,
+              70,
+              255
+            ]])
+
+            const invalidClips = [
+              { x: 399.75, y: 20, width: 0, height: 10 },
+              { x: 399.75, y: 20, width: 0.25, height: -1 },
+              { x: 400, y: 20, width: 10, height: 10 }
+            ]
+            for (const clip of invalidClips) {
+              const error = yield* Effect.flip(page.screenshot({
+                area: { clip: cssRect(clip) },
+                beyondViewport: false,
+                scale: "css"
+              }))
+              assert(error._tag === "PageError")
+              assert.deepInclude(error.reason, { _tag: "InvalidInput", input: "area" })
+            }
+            const outsideDocument = yield* Effect.flip(page.screenshot({
+              area: { clip: cssRect({ x: 399.75, y: 600, width: 0.25, height: 0.25 }) },
+              scale: "css"
+            }))
+            assert(outsideDocument._tag === "PageError")
+            assert.deepInclude(
+              outsideDocument.reason,
+              name === "Chromium"
+                ? { _tag: "InvalidInput", input: "area" }
+                : { _tag: "BackendFailure", kind: "Rejected", method: "browsingContext.captureScreenshot" }
+            )
+          }))
+        }), timeout)
+
+      if (name === "Chromium") {
+        it.effect("captures a subpixel clip at the viewport edge at device scale", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            for (const deviceScaleFactor of [1, 2]) {
+              yield* Effect.scoped(Effect.gen(function*() {
+                const context = yield* Browser.newContext({
+                  emulation: { viewport: { width: 400, height: 300, deviceScaleFactor, mobile: false } }
+                })
+                const page = yield* context.newPage
+                yield* page.goto(
+                  fixtureUrl(
+                    origin,
+                    `<!DOCTYPE html><style>html { scrollbar-width: none } body { margin: 0; background: white }
+                      div { position: absolute; right: 0; top: 20px; width: 1px; height: 10px; background: rgb(20,70,180) }
+                    </style><div></div>`
+                  ),
+                  { waitUntil: "load" }
+                )
+                const width = 0.25 / deviceScaleFactor
+                const image = yield* page.screenshot({
+                  area: { clip: cssRect({ x: 400 - width, y: 20, width, height: 10 }) }
+                })
+                assert.deepStrictEqual(Array.from(image.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10])
+                const height = 10 * deviceScaleFactor
+                assert.deepStrictEqual(pngSize(image), { width: 1, height })
+                assert.deepStrictEqual(
+                  pngRegion(image, { x: 0, y: 0, width: 1, height }),
+                  Array.from({ length: height }, () => [20, 70, 180, 255])
+                )
+
+                if (deviceScaleFactor === 2) {
+                  // This subpixel width already produces one device pixel without enlargement.
+                  const visible = yield* page.screenshot({
+                    area: { clip: cssRect({ x: 399.375, y: 20, width: 0.625, height: 10 }) }
+                  })
+                  assert.deepStrictEqual(pngSize(visible), { width: 1, height: 20 })
+
+                  // The other axis keeps its full size where a clip partially overlaps the document.
+                  const partial = yield* page.screenshot({
+                    area: { clip: cssRect({ x: 399.875, y: 299.875, width: 0.125, height: 5 }) }
+                  })
+                  assert.deepStrictEqual(pngSize(partial), { width: 1, height: 10 })
+                  const ordinary = yield* page.screenshot({
+                    area: { clip: cssRect({ x: 395, y: 298, width: 5, height: 5 }) }
+                  })
+                  assert.deepStrictEqual(pngSize(ordinary), { width: 10, height: 10 })
+
+                  const outside = yield* Effect.flip(page.screenshot({
+                    area: { clip: cssRect({ x: 399.875, y: 300, width: 0.125, height: 10 }) }
+                  }))
+                  assert(outside._tag === "PageError")
+                  assert.deepInclude(outside.reason, { _tag: "InvalidInput", input: "area" })
+                }
+              }))
+            }
+          }), timeout)
+      }
+
+      if (name === "Chromium") {
+        it.effect("keeps a whole-pixel clip's size where it extends past the viewport", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const context = yield* Browser.newContext({
+                emulation: { viewport: { width: 400, height: 300, deviceScaleFactor: 1, mobile: false } }
+              })
+              const page = yield* context.newPage
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<!DOCTYPE html><style>html { scrollbar-width: none } body { margin: 0; background: white }</style>`
+                ),
+                { waitUntil: "load" }
+              )
+              // Only a quarter pixel of this clip is on the page, but the clip itself is 5 pixels wide, which
+              // Chromium captures as it is
+              const edge = cssRect({ x: 399.75, y: 20, width: 5, height: 10 })
+              assert.deepStrictEqual(pngSize(yield* page.screenshot({ area: { clip: edge } })), {
+                width: 5,
+                height: 10
+              }, "device scale")
+              assert.deepStrictEqual(pngSize(yield* page.screenshot({ area: { clip: edge }, scale: "css" })), {
+                width: 5,
+                height: 10
+              }, "CSS scale")
+              const outside = yield* page.screenshot({
+                area: { clip: cssRect({ x: 1000, y: 1000, width: 10, height: 10 }) }
+              })
+              assert.deepStrictEqual(Array.from(outside.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10])
+              assert.deepStrictEqual(pngSize(outside), { width: 10, height: 10 })
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<!DOCTYPE html><style>html::-webkit-scrollbar{width:16px}` +
+                    `body{margin:0;height:1200px;background:rgb(30,170,90)}</style>`
+                ),
+                { waitUntil: "load" }
+              )
+              // Over the scrollbar and past the viewport, outside the document's 384-pixel width
+              const gutter = cssRect({ x: 390, y: 20, width: 20, height: 10 })
+              assert.deepStrictEqual(pngSize(yield* page.screenshot({ area: { clip: gutter } })), {
+                width: 20,
+                height: 10
+              }, "over the scrollbar")
+            }))
+          }), timeout)
+      }
+
+      it.effect("captures a CSS-scale clip over the viewport's scrollbar", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("screenshot.cssScale")) || !(yield* fullySupports("emulation.viewport"))) {
+            return
+          }
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({
+              emulation: { viewport: { width: 400, height: 300, deviceScaleFactor: 1, mobile: false } }
+            })
+            const page = yield* context.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><style>` +
+                  `html::-webkit-scrollbar{width:16px}` +
+                  `html::-webkit-scrollbar-track{background:rgb(230,180,70)}` +
+                  `html::-webkit-scrollbar-thumb{background:rgb(90,40,100)}` +
+                  `body{margin:0;height:1200px;background:rgb(30,170,90)}` +
+                  `</style>`
+              ),
+              { waitUntil: "load" }
+            )
+            const gutter = yield* page.evaluateInMainWorld(() =>
+              innerWidth - document.documentElement.clientWidth
+            )
+            if (name === "Chromium") {
+              assert.strictEqual(gutter, 16, "classic scrollbar gutter")
+            }
+            // The viewport capture at CSS scale includes the scrollbar, so a clip over it is inside the viewport
+            const edge = yield* page.screenshot({
+              area: { clip: cssRect({ x: 399.75, y: 240, width: 0.25, height: 10 }) },
+              scale: "css"
+            })
+            assert.deepStrictEqual(pngSize(edge), { width: 1, height: 10 })
+            if (name === "Chromium") {
+              assert.deepStrictEqual(
+                pngRegion(edge, { x: 0, y: 0, width: 1, height: 10 }),
+                Array.from({ length: 10 }, () => [230, 180, 70, 255]),
+                "scrollbar track"
+              )
+            }
+            // A whole-pixel clip there has the same size at either scale, as it did before subpixel clips were widened
+            const clip = cssRect({ x: 390, y: 240, width: 5, height: 10 })
+            const device = yield* page.screenshot({ area: { clip } })
+            const css = yield* page.screenshot({ area: { clip }, scale: "css" })
+            assert.deepStrictEqual(pngSize(device), { width: 5, height: 10 })
+            assert.deepStrictEqual(pngSize(css), { width: 5, height: 10 })
+            if (name === "Chromium") {
+              const sample = { x: 2, y: 5, width: 1, height: 1 }
+              assert.deepStrictEqual(pngRegion(device, sample), [[230, 180, 70, 255]], "device track")
+              assert.deepStrictEqual(pngRegion(css, sample), [[230, 180, 70, 255]], "CSS track")
+              const visible = yield* page.screenshot({
+                area: { clip: cssRect({ x: 399.75 - gutter, y: 240, width: 2, height: 10 }) },
+                beyondViewport: false,
+                scale: "css"
+              })
+              assert.deepStrictEqual(pngSize(visible), { width: 1, height: 10 })
+              assert.deepStrictEqual(
+                pngRegion(visible, { x: 0, y: 5, width: 1, height: 1 }),
+                [[30, 170, 90, 255]],
+                "visible content next to the scrollbar"
+              )
+            }
           }))
         }), timeout)
 
@@ -6060,9 +6300,7 @@ register(function (self, n) {
             )
             yield* Fiber.interrupt(second)
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() =>
-                getComputedStyle(document.querySelector("input")!).caretColor
-              ),
+              yield* page.evaluateInMainWorld(() => getComputedStyle(document.querySelector("input")!).caretColor),
               "rgb(255, 0, 0)"
             )
             assert.strictEqual(during, "rgba(0, 0, 0, 0)")

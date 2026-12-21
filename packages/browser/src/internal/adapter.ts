@@ -933,10 +933,12 @@ export type InputEvent =
 export interface ScreenshotOptions {
   readonly format: "png" | "jpeg" | "webp"
   readonly quality: Option.Option<number>
-  /** A region of the page in CSS pixels, captured even beyond the viewport, never by scrolling. */
+  /** A region of the page in CSS pixels, never captured by scrolling. */
   readonly clip: Option.Option<
     { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
   >
+  /** Keep clip adjustments inside the visual viewport, excluding scrollbars. */
+  readonly clipToViewport?: boolean | undefined
   /** The whole page, beyond the viewport. */
   readonly fullPage: boolean
   /** One image pixel per CSS pixel, or per device pixel (`screenshot.cssScale`). */

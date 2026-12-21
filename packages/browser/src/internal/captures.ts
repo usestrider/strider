@@ -677,6 +677,7 @@ export const screenshot = (
         format,
         quality: format !== "png" && quality !== undefined ? Option.some(quality) : Option.none(),
         clip,
+        ...(beyondViewport ? {} : { clipToViewport: true }),
         fullPage: area === "fullPage",
         scale: options?.scale ?? "device",
         clipScale,

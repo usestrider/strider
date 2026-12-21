@@ -4453,6 +4453,7 @@ describe("Chromium screenshot viewport containment", () => {
           clipScale: 1,
           clip: Option.some(clip)
         }))
+        yield* replyScreenshotGeometry(h)
         const capture = yield* Queue.take(h.captures)
         assert.strictEqual(capture.params?.captureBeyondViewport, beyond)
         yield* replyCapture(h.browser, capture)
