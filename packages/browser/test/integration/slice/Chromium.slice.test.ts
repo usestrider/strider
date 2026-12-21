@@ -121,10 +121,11 @@ describe("Chromium reload with beforeunload", () => {
             prompts.push(dialog._tag)
             return Dialog.dismissAll(dialog)
           }))
-        // Check that the original document is usable even when the reload fails.
-        yield* page.reload().pipe(Deadline.within("2 seconds"), Effect.exit)
+        const reloaded = yield* page.reload().pipe(Deadline.within("2 seconds"), Effect.flip)
         yield* staying.handled.waitFor((count) => count === 1).pipe(Deadline.within("2 seconds"))
         assert.deepStrictEqual(prompts, ["BeforeUnload"])
+        assert(Page.isPageError(reloaded) && reloaded.reason._tag === "NavigationCanceled", String(reloaded))
+        assert.strictEqual(reloaded.reason.why, "beforeunload")
 
         const marker = yield* page.evaluateInMainWorld(() => document.body.dataset.marker).pipe(
           Deadline.within("2 seconds")
