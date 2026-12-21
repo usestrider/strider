@@ -291,8 +291,8 @@ export const make = (owner: Owner): Frame.Frame => {
       { ...driven, check: Effect.andThen(driven.check, ready) },
       operation,
       Option.some(Urls.reported(href)),
-      (id) =>
-        Effect.map(model.adapter.navigate(frame, href, navigation), Option.some).pipe(
+      (id, outcomeScope) =>
+        Effect.map(model.adapter.navigate(frame, href, { ...navigation, outcomeScope }), Option.some).pipe(
           Effect.mapError((error) => {
             if (!Deadline.isTimeout(error) && error.reason._tag === "InvalidInput") {
               return frameError(operation, error.reason, id)

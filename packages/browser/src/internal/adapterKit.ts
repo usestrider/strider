@@ -602,33 +602,38 @@ export const removeNavigable = <F extends NavigableNode<F>>(
 // ── Navigations a command started ─────────────────────────────────────────────────────────────────────────
 
 /** A navigation a command started, which the browser hasn't announced yet. */
-export interface Expected {
+export interface Expected<AdditionalKind extends string = never> {
   readonly id: PageNavigation.Id
   readonly url: string
-  readonly initiatedAs: Adapter.InitiatedAs
+  readonly initiatedAs: Adapter.InitiatedAs | AdditionalKind
 }
 
 /** A navigable's expected navigations, oldest first. */
-export interface Expectations {
-  readonly list: Array<Expected>
+export interface Expectations<AdditionalKind extends string = never> {
+  readonly list: Array<Expected<AdditionalKind>>
 }
 
-export const makeExpectations = (): Expectations => ({ list: [] })
+export const makeExpectations = <AdditionalKind extends string = never>(): Expectations<AdditionalKind> => ({
+  list: []
+})
 
 /** Mints a navigation's id before its command is sent, for the browser's event to take. */
-export const expect = (
+export const expect = <AdditionalKind extends string>(
   ids: Ids,
-  expectations: Expectations,
+  expectations: Expectations<AdditionalKind>,
   url: string,
-  initiatedAs: Adapter.InitiatedAs = "crossDocument"
+  kind: Adapter.InitiatedAs | NoInfer<AdditionalKind> = "crossDocument"
 ): PageNavigation.Id => {
   const id = ids.navigation()
-  expectations.list.push({ id, url, initiatedAs })
+  expectations.list.push({ id, url, initiatedAs: kind })
   return id
 }
 
 /** Takes an expectation back, as when its command failed; whether it was still there. */
-export const unexpect = (expectations: Expectations, id: PageNavigation.Id): boolean => {
+export const unexpect = <AdditionalKind extends string>(
+  expectations: Expectations<AdditionalKind>,
+  id: PageNavigation.Id
+): boolean => {
   const index = expectations.list.findIndex((expected) => expected.id === id)
   if (index < 0) return false
   expectations.list.splice(index, 1)
@@ -640,11 +645,19 @@ export const unexpect = (expectations: Expectations, id: PageNavigation.Id): boo
  * no URL, as a traversal's. A navigation announced with no URL matches the same way, so an expectation with no URL
  * wins there too, and only without one does it take the oldest of all. One announced for another URL takes none: it
  * is another navigation, such as one the page started that the command replaces.
+ * When a kind is given, only expectations of that kind can match.
  */
-export const take = (expectations: Expectations, url: string): Expected | undefined => {
+export const take = <AdditionalKind extends string>(
+  expectations: Expectations<AdditionalKind>,
+  url: string,
+  kind?: Adapter.InitiatedAs | NoInfer<AdditionalKind>
+): Expected<AdditionalKind> | undefined => {
   const normalized = normalize(url)
-  let index = expectations.list.findIndex((expected) => normalize(expected.url) === normalized)
-  if (index < 0) index = expectations.list.findIndex((expected) => expected.url === "" || url === "")
+  const compatible = (expected: Expected<AdditionalKind>) => kind === undefined || expected.initiatedAs === kind
+  let index = expectations.list.findIndex((expected) => compatible(expected) && normalize(expected.url) === normalized)
+  if (index < 0) {
+    index = expectations.list.findIndex((expected) => compatible(expected) && (expected.url === "" || url === ""))
+  }
   return index >= 0 ? expectations.list.splice(index, 1)[0] : undefined
 }
 
@@ -667,6 +680,32 @@ export const replacement = (
   return undefined
 }
 
+interface UnstartedNavigation {
+  readonly navigable: Target.NavigableId
+  readonly navigation: PageNavigation.Id
+  readonly url: string
+  readonly error: string
+  readonly evidence: string
+}
+
+/** Emits the facts for a command that failed before it started a navigation. */
+export const reportNeverStarted = (buffer: FactBuffer, options: UnstartedNavigation): void => {
+  buffer.emit({
+    _tag: "NavigationStarted",
+    navigation: options.navigation,
+    navigable: options.navigable,
+    url: Urls.reported(options.url),
+    initiatedAs: "crossDocument",
+    sameDocument: false
+  })
+  buffer.emit({
+    _tag: "NavigationEnded",
+    navigation: options.navigation,
+    outcome: { _tag: "Failed", error: options.error, errorDocument: Option.none() },
+    evidence: options.evidence
+  })
+}
+
 /**
  * A command that never started its navigation: once the events before its reply are folded (`drained`), its
  * expectation is taken back and the navigation reported started and failed, in one step of the worker. An event
@@ -674,34 +713,15 @@ export const replacement = (
  */
 export const neverStarted = (
   buffer: FactBuffer,
-  options: {
+  options: UnstartedNavigation & {
     readonly drained: Effect.Effect<void>
     readonly expectations: Expectations
-    readonly navigable: Target.NavigableId
-    readonly navigation: PageNavigation.Id
-    readonly url: string
-    readonly error: string
-    readonly evidence: string
   }
 ): Effect.Effect<void> =>
   Effect.andThen(
     options.drained,
     buffer.run(() => {
-      if (!unexpect(options.expectations, options.navigation)) return
-      buffer.emit({
-        _tag: "NavigationStarted",
-        navigation: options.navigation,
-        navigable: options.navigable,
-        url: Urls.reported(options.url),
-        initiatedAs: "crossDocument",
-        sameDocument: false
-      })
-      buffer.emit({
-        _tag: "NavigationEnded",
-        navigation: options.navigation,
-        outcome: { _tag: "Failed", error: options.error, errorDocument: Option.none() },
-        evidence: options.evidence
-      })
+      if (unexpect(options.expectations, options.navigation)) reportNeverStarted(buffer, options)
     })
   )
 

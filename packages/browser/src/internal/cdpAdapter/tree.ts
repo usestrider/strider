@@ -11,6 +11,7 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import * as HostBridge from "./hostBridge.ts"
+import type { NavigationKind } from "./mapping.ts"
 import { endRemovedDocument } from "./network.ts"
 import { holdForDocument, releaseHeld } from "./responses.ts"
 import {
@@ -139,6 +140,11 @@ export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.Cl
     }
     state.frames.delete(frame.frameId)
     state.navigables.delete(frame.id)
+    for (const observed of frame.pendingNavigates) observed.clear()
+    frame.pendingNavigates.clear()
+    frame.expectedLoaders.clear()
+    frame.expected.list.length = 0
+    frame.expectedSameDocument.list.length = 0
     for (const navigation of frame.navigations.values()) {
       navigation.ended = true
       forgetNavigation(state, navigation)
@@ -296,22 +302,31 @@ export const startNavigation = (
   frame: FrameEntry,
   loaderId: string,
   url: string,
-  type: Adapter.InitiatedAs,
+  kind: NavigationKind,
   sameDocument: boolean,
   /**
-   * Whether its start was seen. One first seen as it commits takes no command's expectation and supersedes nothing:
-   * a missing start is evidence of neither.
+   * Whether there is start evidence for URL-based matching and supersession. A commit seen
+   * on its own can still match a loader from Page.navigate.
    */
   started = true
 ): NavigationEntry => {
-  const expected = started ? Kit.take(frame.expected, url) : undefined
+  const confirmed = sameDocument ? undefined : frame.expectedLoaders.get(loaderId)
+  if (confirmed !== undefined) frame.expectedLoaders.delete(loaderId)
+  // CDP identifies reloads and history moves even when they share the URL of a Page.navigate.
+  const initiatedAs = kind === "reloadBypassingCache" ? "reload" : kind
+  const gotoCompatible = initiatedAs !== "reload" && initiatedAs !== "traversal"
+  const expected = confirmed === undefined && started
+    ? (sameDocument && gotoCompatible ? Kit.take(frame.expectedSameDocument, url) : undefined) ??
+      Kit.take(frame.expected, url, gotoCompatible ? "crossDocument" : kind)
+    : undefined
   const navigation: NavigationEntry = {
-    id: expected?.id ?? state.ids.navigation(),
+    id: confirmed ?? expected?.id ?? state.ids.navigation(),
     frame,
     loaderId,
     url,
     sameDocument,
-    traversal: type === "traversal",
+    started,
+    traversal: kind === "traversal",
     replacement: undefined,
     incomingMainContext: undefined,
     documentHop: undefined,
@@ -338,6 +353,9 @@ export const startNavigation = (
       }
     }
   }
+  if (gotoCompatible && confirmed === undefined && expected === undefined) {
+    for (const observed of frame.pendingNavigates) observed.add(navigation)
+  }
   frame.navigations.set(loaderId, navigation)
   state.navigations.set(loaderId, navigation)
   state.buffer.emit({
@@ -345,7 +363,7 @@ export const startNavigation = (
     navigation: navigation.id,
     navigable: frame.id,
     url: Urls.reported(url),
-    initiatedAs: type,
+    initiatedAs,
     sameDocument
   })
   return navigation
@@ -365,6 +383,9 @@ export const newFrame = (options: {
   children: new Set(),
   document: undefined,
   expected: Kit.makeExpectations(),
+  expectedSameDocument: Kit.makeExpectations(),
+  pendingNavigates: new Set(),
+  expectedLoaders: new Map(),
   navigations: new Map(),
   failed: new Map(),
   pendingRealms: [],

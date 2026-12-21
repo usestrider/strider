@@ -14,6 +14,7 @@ import * as Fiber from "effect/Fiber"
 import * as Headers from "effect/http/Headers"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
+import * as Queue from "effect/Queue"
 import * as Redacted from "effect/Redacted"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
@@ -6623,7 +6624,7 @@ describe("CDP history traversal correlation", () => {
           })
         commit("cached", historyUrl)
         commit("active", `${origin}/active`)
-        const expected = Kit.expect(state.ids, frame.expected, historyUrl)
+        const expected = Kit.expect(state.ids, frame.expected, historyUrl, "traversal")
         apply("Page.frameStartedNavigating", {
           frameId: frame.frameId,
           loaderId: "traversal",
@@ -6711,6 +6712,445 @@ describe("CDP history traversal correlation", () => {
         assert.isEmpty(state.navigations)
       }).pipe(Effect.scoped))
   }
+})
+
+describe("CDP Page.navigate correlation", () => {
+  const navigationHarness = Effect.fnUntraced(function*() {
+    const commands = yield* Queue.unbounded<{
+      readonly method: string
+      readonly params: unknown
+      readonly reply: Deferred.Deferred<unknown, Protocol.ProtocolError>
+    }>()
+    const { facts, page, state, target } = yield* withPage({
+      ...session,
+      drainObserved: Effect.void,
+      send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+        const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+        yield* Queue.offer(commands, { method: command.method, params: command.params, reply })
+        return yield* Deferred.await(reply)
+      })
+    } as ProtocolClient.Session)
+    const main = state.navigables.get(page.id)!
+    const handlers = Navigation.register(Kit.handlers<State.Event>())
+    const apply = (method: string, params: object) => handlers.apply(method, params, { state, target, received: 0 })
+    const navigate = (url: string, frame = main, outcomeScope?: Scope.Scope) =>
+      Navigation.navigate(state, frame.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none(),
+        outcomeScope
+      }).pipe(Effect.forkScoped)
+    const start = (frameId: string, loaderId: string, url: string) =>
+      apply("Page.frameStartedNavigating", { frameId, loaderId, url, navigationType: "differentDocument" })
+    const commit = (id: string, loaderId: string, url: string) =>
+      apply("Page.frameNavigated", {
+        frame: { id, loaderId, url, securityOrigin: "null", mimeType: "text/html" },
+        type: "Navigation"
+      })
+    const outcome = (id: unknown) =>
+      facts.flatMap((fact) => fact._tag === "NavigationEnded" && fact.navigation === id ? [fact.outcome] : [])[0]
+    return { facts, state, main, target, commands, navigate, apply, start, commit, outcome }
+  })
+
+  it.effect("uses the reply loader after the browser has already committed a rewritten URL", () =>
+    Effect.gen(function*() {
+      const { facts, state, commands, navigate, start, commit, outcome } = yield* navigationHarness()
+      const goto = yield* navigate("chrome://version")
+      const { reply } = yield* Queue.take(commands)
+      start("T1", "loader", "chrome://version/")
+      commit("T1", "loader", "chrome://version/")
+      yield* Deferred.succeed(reply, { frameId: "T1", loaderId: "loader" })
+      const id = yield* Fiber.join(goto)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.flatMap((fact) => fact._tag === "NavigationStarted" ? [fact.navigation] : []),
+        [id]
+      )
+      assert.strictEqual(outcome(id)?._tag, "Committed")
+    }).pipe(Effect.scoped))
+
+  it.effect("uses a frame's reply loader when the first event for it is a later commit", () =>
+    Effect.gen(function*() {
+      const { state, main, target, commands, navigate, commit, outcome } = yield* navigationHarness()
+      const frame = Tree.addFrame(state, "child", main, target)
+      const goto = yield* navigate(`${origin}/requested`, frame)
+      const { params, reply } = yield* Queue.take(commands)
+      assert.deepStrictEqual(params, { frameId: "child", url: `${origin}/requested` })
+      yield* Deferred.succeed(reply, { frameId: "child", loaderId: "loader" })
+      const id = yield* Fiber.join(goto)
+      commit("child", "loader", `${origin}/actual`)
+      yield* state.buffer.flush
+      assert.strictEqual(outcome(id)?._tag, "Committed")
+    }).pipe(Effect.scoped))
+
+  it.effect("matches concurrent same-URL commands to their own loaders when replies reverse start order", () =>
+    Effect.gen(function*() {
+      const { state, commands, navigate, start, commit, outcome } = yield* navigationHarness()
+      const url = `${origin}/same`
+      const first = yield* navigate(url)
+      const firstCommand = yield* Queue.take(commands)
+      const second = yield* navigate(url)
+      const secondCommand = yield* Queue.take(commands)
+      // The start order differs from the command order. Chromium can acknowledge the winner before the loser.
+      start("T1", "second", url)
+      start("T1", "first", url)
+      yield* Deferred.succeed(firstCommand.reply, { frameId: "T1", loaderId: "first" })
+      const winner = yield* Fiber.join(first)
+      yield* Deferred.succeed(secondCommand.reply, { frameId: "T1", loaderId: "second", errorText: "net::ERR_ABORTED" })
+      const loser = yield* Fiber.join(second)
+      commit("T1", "first", url)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcome(loser), { _tag: "Superseded", by: winner })
+      assert.strictEqual(outcome(winner)?._tag, "Committed")
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a goto's start from a reload of the same URL sent before that start arrived", () =>
+    Effect.gen(function*() {
+      const { state, main, commands, navigate, apply, start, commit, outcome } = yield* navigationHarness()
+      const url = `${origin}/same`
+      commit("T1", "current", url)
+      const goto = yield* navigate(url)
+      const gotoCommand = yield* Queue.take(commands)
+      const reload = yield* Navigation.reload(state, main.id, { ignoreCache: false }).pipe(Effect.forkScoped)
+      const reloadCommand = yield* Queue.take(commands)
+      start("T1", "goto", url)
+      apply("Page.frameStartedNavigating", { frameId: "T1", loaderId: "reload", url, navigationType: "reload" })
+      yield* Deferred.succeed(gotoCommand.reply, { frameId: "T1", loaderId: "goto", errorText: "net::ERR_ABORTED" })
+      yield* Deferred.succeed(reloadCommand.reply, {})
+      const gotoId = yield* Fiber.join(goto)
+      const reloadId = yield* Fiber.join(reload)
+      commit("T1", "reload", url)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcome(gotoId), { _tag: "Superseded", by: reloadId })
+      assert.strictEqual(outcome(reloadId)?._tag, "Committed")
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a goto's start from a history move to the same URL sent before that start arrived", () =>
+    Effect.gen(function*() {
+      const { state, main, commands, navigate, apply, start, commit, outcome } = yield* navigationHarness()
+      const url = `${origin}/same`
+      commit("T1", "current", `${origin}/current`)
+      const back = yield* Navigation.traverse(state, main.id, -1).pipe(Effect.forkScoped)
+      const history = yield* Queue.take(commands)
+      const goto = yield* navigate(url)
+      const gotoCommand = yield* Queue.take(commands)
+      const entry = (id: number, at: string) => ({ id, url: at, userTypedURL: at, title: "", transitionType: "typed" })
+      yield* Deferred.succeed(history.reply, {
+        currentIndex: 1,
+        entries: [entry(1, url), entry(2, `${origin}/current`)]
+      })
+      const backCommand = yield* Queue.take(commands)
+      start("T1", "goto", url)
+      apply("Page.frameStartedNavigating", {
+        frameId: "T1",
+        loaderId: "back",
+        url,
+        navigationType: "historyDifferentDocument"
+      })
+      yield* Deferred.succeed(gotoCommand.reply, { frameId: "T1", loaderId: "goto", errorText: "net::ERR_ABORTED" })
+      yield* Deferred.succeed(backCommand.reply, {})
+      const gotoId = yield* Fiber.join(goto)
+      const backId = Option.getOrThrow(yield* Fiber.join(back))
+      commit("T1", "back", url)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcome(gotoId), { _tag: "Superseded", by: backId })
+      assert.strictEqual(outcome(backId)?._tag, "Committed")
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a loaderless goto's fragment start from a reload of the same URL", () =>
+    Effect.gen(function*() {
+      const { state, main, commands, navigate, apply, commit, outcome } = yield* navigationHarness()
+      const url = `${origin}/page#anchor`
+      commit("T1", "current", url)
+      const goto = yield* navigate(url)
+      const gotoCommand = yield* Queue.take(commands)
+      const reload = yield* Navigation.reload(state, main.id, { ignoreCache: false }).pipe(Effect.forkScoped)
+      const reloadCommand = yield* Queue.take(commands)
+      apply("Page.frameStartedNavigating", { frameId: "T1", loaderId: "goto", url, navigationType: "sameDocument" })
+      yield* Deferred.succeed(gotoCommand.reply, { frameId: "T1" })
+      const gotoId = yield* Fiber.join(goto)
+      apply("Page.frameStartedNavigating", { frameId: "T1", loaderId: "reload", url, navigationType: "reload" })
+      apply("Page.navigatedWithinDocument", { frameId: "T1", url, navigationType: "fragment" })
+      yield* Deferred.succeed(reloadCommand.reply, {})
+      const reloadId = yield* Fiber.join(reload)
+      commit("T1", "reload", url)
+      yield* state.buffer.flush
+      assert.strictEqual(outcome(gotoId)?._tag, "SameDocument")
+      assert.strictEqual(outcome(reloadId)?._tag, "Committed")
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps an interrupted goto's start from a reload of the same URL", () =>
+    Effect.gen(function*() {
+      const { state, main, commands, navigate, apply, start, commit, outcome } = yield* navigationHarness()
+      const url = `${origin}/same`
+      commit("T1", "current", url)
+      const goto = yield* navigate(url)
+      yield* Queue.take(commands)
+      yield* Fiber.interrupt(goto)
+      const reload = yield* Navigation.reload(state, main.id, { ignoreCache: false }).pipe(Effect.forkScoped)
+      const reloadCommand = yield* Queue.take(commands)
+      // Interrupting the caller doesn't cancel the navigation the browser was already asked for.
+      start("T1", "goto", url)
+      apply("Page.frameStartedNavigating", { frameId: "T1", loaderId: "reload", url, navigationType: "reload" })
+      yield* Deferred.succeed(reloadCommand.reply, {})
+      const reloadId = yield* Fiber.join(reload)
+      commit("T1", "reload", url)
+      yield* state.buffer.flush
+      assert.strictEqual(outcome(reloadId)?._tag, "Committed")
+    }).pipe(Effect.scoped))
+
+  for (const ignoreCache of [false, true]) {
+    for (const nextIgnoreCache of [false, true]) {
+      const first = ignoreCache ? "reloadBypassingCache" : "reload"
+      const next = nextIgnoreCache ? "reloadBypassingCache" : "reload"
+      it.effect(`keeps an interrupted reload's successor registered (${first} then ${next})`, () =>
+        Effect.gen(function*() {
+          const { facts, state, main, commands, apply, commit, outcome } = yield* navigationHarness()
+          const url = `${origin}/same`
+          commit("T1", "current", url)
+          const abandoned = yield* Navigation.reload(state, main.id, { ignoreCache }).pipe(Effect.forkScoped)
+          const abandonedCommand = yield* Queue.take(commands)
+          assert.isUndefined(abandoned.pollUnsafe())
+          yield* Fiber.interrupt(abandoned)
+          assert.isEmpty(main.expected.list)
+          const reload = yield* Navigation.reload(state, main.id, { ignoreCache: nextIgnoreCache }).pipe(
+            Effect.forkScoped
+          )
+          const reloadCommand = yield* Queue.take(commands)
+          // Chromium can merge matching reloads into one start. With different modes, both starts arrive.
+          apply("Page.frameStartedNavigating", { frameId: "T1", loaderId: "first", url, navigationType: first })
+          yield* Deferred.succeed(abandonedCommand.reply, {})
+          if (first !== next) {
+            apply("Page.frameStartedNavigating", { frameId: "T1", loaderId: "next", url, navigationType: next })
+          }
+          yield* Deferred.succeed(reloadCommand.reply, {})
+          const id = yield* Fiber.join(reload)
+          commit("T1", first === next ? "first" : "next", url)
+          yield* state.buffer.flush
+          assert.strictEqual(outcome(id)?._tag, "Committed")
+          const start = facts.find((fact) => fact._tag === "NavigationStarted" && fact.navigation === id)
+          assert(start?._tag === "NavigationStarted")
+          assert.strictEqual(start.initiatedAs, "reload")
+          assert.isEmpty(main.expected.list)
+        }).pipe(Effect.scoped))
+    }
+  }
+
+  for (
+    const { method, navigationType } of [
+      { method: "Page.reload", navigationType: "reload" },
+      { method: "Page.navigateToHistoryEntry", navigationType: "historyDifferentDocument" }
+    ] as const
+  ) {
+    it.effect(`correlates the next start to its own command after a failed ${method}`, () =>
+      Effect.gen(function*() {
+        const { state, main, commands, apply, commit, outcome } = yield* navigationHarness()
+        const url = `${origin}/same`
+        const current = method === "Page.reload" ? url : `${origin}/current`
+        commit("T1", "current", current)
+        const entry = (id: number, at: string) => ({
+          id,
+          url: at,
+          userTypedURL: at,
+          title: "",
+          transitionType: "typed"
+        })
+        const send = Effect.fnUntraced(function*() {
+          const command = method === "Page.reload"
+            ? Navigation.reload(state, main.id, { ignoreCache: false }).pipe(Effect.map(Option.some))
+            : Navigation.traverse(state, main.id, -1)
+          const fiber = yield* command.pipe(Effect.forkScoped)
+          if (method === "Page.navigateToHistoryEntry") {
+            const history = yield* Queue.take(commands)
+            assert.strictEqual(history.method, "Page.getNavigationHistory")
+            yield* Deferred.succeed(history.reply, { currentIndex: 1, entries: [entry(1, url), entry(2, current)] })
+          }
+          const { method: sent, reply } = yield* Queue.take(commands)
+          assert.strictEqual(sent, method)
+          return { fiber, reply }
+        })
+
+        const rejected = yield* send()
+        yield* Deferred.fail(rejected.reply, crashedReply)
+        assert.isTrue(Exit.isFailure(yield* Fiber.await(rejected.fiber)))
+
+        const accepted = yield* send()
+        apply("Page.frameStartedNavigating", { frameId: "T1", loaderId: "next", url, navigationType })
+        yield* Deferred.succeed(accepted.reply, {})
+        const id = Option.getOrThrow(yield* Fiber.join(accepted.fiber))
+        commit("T1", "next", url)
+        yield* state.buffer.flush
+        assert.strictEqual(outcome(id)?._tag, "Committed")
+        assert.isEmpty(main.expected.list)
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("drops an acknowledged traversal's unused registration when its caller stops waiting", () =>
+    Effect.gen(function*() {
+      const { state, main, commands, apply, commit, outcome } = yield* navigationHarness()
+      const url = `${origin}/previous`
+      const current = `${origin}/current`
+      commit("T1", "current", current)
+      const entry = (id: number, at: string) => ({ id, url: at, userTypedURL: at, title: "", transitionType: "typed" })
+      const traverse = Effect.fnUntraced(function*(outcomeScope: Scope.Scope) {
+        const fiber = yield* Navigation.traverse(state, main.id, -1, { outcomeScope }).pipe(Effect.forkScoped)
+        const history = yield* Queue.take(commands)
+        assert.strictEqual(history.method, "Page.getNavigationHistory")
+        yield* Deferred.succeed(history.reply, { currentIndex: 1, entries: [entry(1, url), entry(2, current)] })
+        const command = yield* Queue.take(commands)
+        assert.strictEqual(command.method, "Page.navigateToHistoryEntry")
+        yield* Deferred.succeed(command.reply, {})
+        return Option.getOrThrow(yield* Fiber.join(fiber))
+      })
+
+      const abandoned = yield* Scope.make()
+      const oldId = yield* traverse(abandoned)
+      assert.deepStrictEqual(main.expected.list.map(({ id }) => id), [oldId])
+      yield* Scope.close(abandoned, Exit.void)
+
+      const claimed = yield* Scope.make()
+      const id = yield* traverse(claimed)
+      apply("Page.frameStartedNavigating", {
+        frameId: "T1",
+        loaderId: "next",
+        url,
+        navigationType: "historyDifferentDocument"
+      })
+      yield* Scope.close(claimed, Exit.void)
+      commit("T1", "next", url)
+      yield* state.buffer.flush
+      assert.isUndefined(outcome(oldId))
+      assert.strictEqual(outcome(id)?._tag, "Committed")
+      assert.isEmpty(main.expected.list)
+    }).pipe(Effect.scoped))
+
+  it.effect("drops an interrupted command so its URL cannot claim a subsequent start", () =>
+    Effect.gen(function*() {
+      const { state, main, commands, navigate, start } = yield* navigationHarness()
+      const url = `${origin}/same`
+      const abandoned = yield* navigate(url)
+      yield* Queue.take(commands)
+      yield* Fiber.interrupt(abandoned)
+      const goto = yield* navigate(url)
+      const { reply } = yield* Queue.take(commands)
+      start("T1", "current", url)
+      yield* Deferred.succeed(reply, { frameId: "T1", loaderId: "current" })
+      assert.strictEqual(yield* Fiber.join(goto), state.navigations.get("current")?.id)
+      assert.isEmpty(main.expected.list)
+    }).pipe(Effect.scoped))
+
+  for (const eventFirst of [true, false]) {
+    it.effect(`settles a loaderless fragment navigation when the event arrives ${eventFirst ? "before" : "after"} the reply`, () =>
+      Effect.gen(function*() {
+        const { state, main, commands, navigate, apply, start, commit, outcome } = yield* navigationHarness()
+        const url = `${origin}/page#anchor`
+        commit("T1", "current", `${origin}/page`)
+        const goto = yield* navigate(url)
+        const { reply } = yield* Queue.take(commands)
+        const fragment = () => apply("Page.navigatedWithinDocument", { frameId: "T1", url, navigationType: "fragment" })
+        if (eventFirst) fragment()
+        yield* Deferred.succeed(reply, { frameId: "T1" })
+        const id = yield* Fiber.join(goto)
+        if (!eventFirst) {
+          start("T1", "unrelated", url)
+          assert.notStrictEqual(state.navigations.get("unrelated")?.id, id)
+          fragment()
+        }
+        yield* state.buffer.flush
+        assert.strictEqual(outcome(id)?._tag, "SameDocument")
+        assert.isEmpty(main.expectedSameDocument.list)
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("reports a loaderless refusal without taking the cross-document start of another command", () =>
+    Effect.gen(function*() {
+      const { state, main, commands, navigate, start, commit, outcome } = yield* navigationHarness()
+      const url = `${origin}/same`
+      const refused = yield* navigate(url)
+      const refusedCommand = yield* Queue.take(commands)
+      const accepted = yield* navigate(url)
+      const acceptedCommand = yield* Queue.take(commands)
+      start("T1", "accepted", url)
+      yield* Deferred.succeed(refusedCommand.reply, { frameId: "T1", errorText: "net::ERR_INVALID_URL" })
+      const failedId = yield* Fiber.join(refused)
+      assert.deepStrictEqual(outcome(failedId), {
+        _tag: "Failed",
+        error: "net::ERR_INVALID_URL",
+        errorDocument: Option.none()
+      })
+      yield* Deferred.succeed(acceptedCommand.reply, { frameId: "T1", loaderId: "accepted" })
+      const committedId = yield* Fiber.join(accepted)
+      commit("T1", "accepted", url)
+      yield* state.buffer.flush
+      assert.strictEqual(outcome(committedId)?._tag, "Committed")
+      assert.isEmpty(main.pendingNavigates)
+      assert.isEmpty(main.expectedLoaders)
+    }).pipe(Effect.scoped))
+
+  it.effect("uses a frame's start when its session detaches before the reply", () =>
+    Effect.gen(function*() {
+      const { state, main, target, commands, navigate, start, commit, outcome } = yield* navigationHarness()
+      const frame = Tree.addFrame(state, "child", main, target)
+      const url = `${origin}/next`
+      const goto = yield* navigate(url, frame)
+      const { reply } = yield* Queue.take(commands)
+      start("child", "next", url)
+      yield* Deferred.fail(
+        reply,
+        new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
+      )
+      const id = yield* Fiber.join(goto)
+      commit("child", "next", url)
+      yield* state.buffer.flush
+      assert.strictEqual(outcome(id)?._tag, "Committed")
+      assert.isEmpty(frame.pendingNavigates)
+    }).pipe(Effect.scoped))
+
+  it.effect("releases loader reservations on start or frame removal and drops rejected commands", () =>
+    Effect.gen(function*() {
+      const { state, main, target, commands, navigate, start } = yield* navigationHarness()
+      const frame = Tree.addFrame(state, "child", main, target)
+      const url = `${origin}/page`
+      const goto = yield* navigate(url, frame)
+      const first = yield* Queue.take(commands)
+      yield* Deferred.succeed(first.reply, { frameId: "child", loaderId: "first" })
+      const id = yield* Fiber.join(goto)
+      start("child", "first", url)
+      assert.strictEqual(frame.navigations.get("first")?.id, id)
+      assert.isEmpty(frame.expectedLoaders)
+
+      const rejected = yield* navigate(url, frame)
+      const second = yield* Queue.take(commands)
+      yield* Deferred.fail(second.reply, crashedReply)
+      assert.isTrue(Exit.isFailure(yield* Fiber.await(rejected)))
+      assert.isEmpty(frame.pendingNavigates)
+
+      const removed = yield* navigate(url, frame)
+      const third = yield* Queue.take(commands)
+      yield* Deferred.succeed(third.reply, { frameId: "child", loaderId: "unseen" })
+      yield* Fiber.join(removed)
+      assert.isTrue(frame.expectedLoaders.has("unseen"))
+      Tree.removeFrame(state, frame, new Target.FrameDetached({}), "test")
+      assert.isEmpty(frame.expectedLoaders)
+    }).pipe(Effect.scoped))
+
+  it.effect("forgets unused loader and same-document reservations when the caller stops waiting", () =>
+    Effect.gen(function*() {
+      const { main, commands, navigate } = yield* navigationHarness()
+      const scope = yield* Scope.make()
+      const goto = yield* navigate(`${origin}/page`, main, scope)
+      const first = yield* Queue.take(commands)
+      yield* Deferred.succeed(first.reply, { frameId: "T1", loaderId: "unseen" })
+      yield* Fiber.join(goto)
+      const fragment = yield* navigate(`${origin}/page#fragment`, main, scope)
+      const second = yield* Queue.take(commands)
+      yield* Deferred.succeed(second.reply, { frameId: "T1" })
+      yield* Fiber.join(fragment)
+      assert.isTrue(main.expectedLoaders.has("unseen"))
+      assert.lengthOf(main.expectedSameDocument.list, 1)
+      yield* Scope.close(scope, Exit.void)
+      assert.isEmpty(main.expectedLoaders)
+      assert.isEmpty(main.expectedSameDocument.list)
+    }).pipe(Effect.scoped))
 })
 
 describe("CDP history traversals to one URL", () => {
@@ -6850,9 +7290,9 @@ describe("CDP history restores whose context names another traversal", () => {
       commit("middle", middle, "BackForwardCacheRestore")
       // Going back to the first URL starts, then going forward to the second starts before CDP reports the first
       // document's returning context and its restore
-      const back = Kit.expect(state.ids, frame.expected, one)
+      const back = Kit.expect(state.ids, frame.expected, one, "traversal")
       start("back", one)
-      const forward = Kit.expect(state.ids, frame.expected, two)
+      const forward = Kit.expect(state.ids, frame.expected, two, "traversal")
       start("forward", two)
       context("one-realm", 2)
       commit("one", one, "BackForwardCacheRestore")

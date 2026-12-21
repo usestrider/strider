@@ -1,13 +1,14 @@
 /**
  * Frames, documents and navigations on CDP: the `Page` domain's events, and the commands that navigate.
  *
- * Outcomes are reported only on affirmative evidence (PROTOCOL.md, CDP specifics): a navigation's id is reserved by
- * its `Page.frameStartedNavigating`, which matches a command's navigation by URL, and keyed by that event's loader
- * id. `Page.navigate`'s reply isn't bound to it: its loader id is read only to tell a command that never started a
- * navigation from one whose error page commits. A same-document navigation is correlated by frame and order.
+ * Outcomes are reported only on affirmative evidence (PROTOCOL.md, CDP specifics). A cross-document Page.navigate
+ * reply identifies the navigation by frame and loader, independently of the order of reply and events.
+ * URL-based matching also checks the announced navigation kind, including whether a reload bypasses the cache.
  */
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
+import * as Scope from "effect/Scope"
 import * as Page from "../../cdp/Page.ts"
 import type * as L2Page from "../../Page.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
@@ -17,10 +18,20 @@ import * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
-import { frameUrl, initiatedAs, isSameDocument } from "./mapping.ts"
+import { frameUrl, isSameDocument, navigationKind, type ReloadKind } from "./mapping.ts"
 import { emptyErrorStatus, endLeftDocument } from "./network.ts"
 import { reportReadiness } from "./responses.ts"
-import { canRestore, type Event, frameById, type FrameEntry, frameOf, pageOf, placement, type State } from "./state.ts"
+import {
+  canRestore,
+  type Event,
+  frameById,
+  type FrameEntry,
+  frameOf,
+  type NavigationEntry,
+  pageOf,
+  placement,
+  type State
+} from "./state.ts"
 import { restoreWorkers } from "./targets.ts"
 import { addFrame, commit, endNavigation, removeFrame, startNavigation } from "./tree.ts"
 
@@ -75,7 +86,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         frame,
         params.loaderId,
         params.url,
-        initiatedAs(params.navigationType),
+        navigationKind(params.navigationType),
         isSameDocument(params.navigationType)
       )
     })
@@ -294,6 +305,20 @@ export const crashingWebUiHost = (url: string): string | undefined => {
   return crashingWebUiHosts.has(host) ? host : undefined
 }
 
+/** Takes an event already reported for this command, keeping its public navigation id. */
+const takeObserved = (
+  frame: FrameEntry,
+  observed: Set<NavigationEntry>,
+  matches: (navigation: NavigationEntry) => boolean
+): PageNavigation.Id | undefined => {
+  for (const navigation of observed) {
+    if (!matches(navigation)) continue
+    for (const pending of frame.pendingNavigates) pending.delete(navigation)
+    return navigation.id
+  }
+  return undefined
+}
+
 export const navigate = Effect.fnUntraced(function*(
   state: State,
   navigable: L1Target.NavigableId,
@@ -333,55 +358,147 @@ export const navigate = Effect.fnUntraced(function*(
       })
     )
   }
-  const id = Kit.expect(state.ids, frame.expected, url)
-  const reply = yield* Kit.protocol(
-    Page.navigate({
-      url,
-      frameId: frame.frameId as Page.FrameId,
-      ...(Option.isSome(options.referrer) ? { referrer: options.referrer.value } : {}),
-      ...(Option.isSome(options.referrerPolicy)
-        ? { referrerPolicy: referrerPolicies[options.referrerPolicy.value] }
-        : {})
-    }).pipe(
-      Protocol.on(frame.owner.session),
-      Effect.map(Option.some),
-      // An out-of-process frame navigated back into its parent's process detaches its session before the reply
-      // comes: the navigation started, and its events, on the parent's session, report the rest
-      Effect.catchIf(
-        (error) => error.reason._tag === "SessionEnded" && error.reason.why === "detached",
-        () => Effect.succeedNone
+  const observed = new Set<NavigationEntry>()
+  const session = frame.owner.session
+  let waiting = true
+  let forget: (() => void) | undefined
+  const release = Effect.sync(() => {
+    waiting = false
+    forget?.()
+  })
+  if (options.outcomeScope !== undefined) yield* Scope.addFinalizer(options.outcomeScope, release)
+  return yield* Effect.gen(function*() {
+    frame.pendingNavigates.add(observed)
+    const reply = yield* Kit.protocol(
+      Page.navigate({
+        url,
+        frameId: frame.frameId as Page.FrameId,
+        ...(Option.isSome(options.referrer) ? { referrer: options.referrer.value } : {}),
+        ...(Option.isSome(options.referrerPolicy)
+          ? { referrerPolicy: referrerPolicies[options.referrerPolicy.value] }
+          : {})
+      }).pipe(
+        Protocol.on(session),
+        Effect.map(Option.some),
+        // An out-of-process frame can move to its parent's session before the command's session replies.
+        Effect.catchIf(
+          (error) => error.reason._tag === "SessionEnded" && error.reason.why === "detached",
+          () => Effect.succeedNone
+        )
       )
     )
-  ).pipe(Effect.tapError(() => Effect.sync(() => Kit.unexpect(frame.expected, id))))
-  if (Option.isNone(reply)) return id
-  if (reply.value.errorText !== undefined && reply.value.loaderId === undefined) {
-    // A command that never started a navigation: its id ends at once, with the browser's reason
-    yield* Kit.neverStarted(state.buffer, {
-      drained: frame.owner.session.drainObserved,
-      expectations: frame.expected,
-      navigable: frame.id,
-      navigation: id,
-      url,
-      error: reply.value.errorText,
-      evidence: "cdp:Page.navigate"
-    })
-  }
-  return id
+
+    const result = Option.getOrUndefined(reply)
+    const loader = result?.loaderId
+    if (loader !== undefined) {
+      // The protocol client folds events received before a reply before returning it. The matching event may
+      // already have ended the navigation, so the live navigations table alone cannot resolve this reply.
+      const known = takeObserved(
+        frame,
+        observed,
+        (navigation) => !navigation.sameDocument && navigation.loaderId === loader
+      )
+      if (known !== undefined) return known
+      const reserved = frame.expectedLoaders.get(loader)
+      if (reserved !== undefined) return reserved
+      const id = state.ids.navigation()
+      if (waiting && !frame.removed) {
+        frame.expectedLoaders.set(loader, id)
+        forget = () => {
+          if (frame.expectedLoaders.get(loader) === id) frame.expectedLoaders.delete(loader)
+        }
+      }
+      return id
+    }
+
+    const normalized = Kit.normalize(url)
+    const sameDocument = result !== undefined && result.errorText === undefined && result.isDownload !== true
+    const byUrl = () =>
+      takeObserved(
+        frame,
+        observed,
+        (navigation) =>
+          navigation.started && Kit.normalize(navigation.url) === normalized &&
+          (navigation.sameDocument ||
+            // A cross-document start another command could own stays available for its loader reply.
+            (!sameDocument &&
+              ![...frame.pendingNavigates].some((pending) => pending !== observed && pending.has(navigation))))
+      )
+    const error = result?.errorText
+    if (error !== undefined) {
+      // Fold and report the refusal in order so an already-announced navigation keeps its own outcome.
+      let id = state.ids.navigation()
+      yield* session.drainObserved
+      yield* state.buffer.run(() => {
+        const known = byUrl()
+        if (known !== undefined) id = known
+        else if (!frame.removed) {
+          Kit.reportNeverStarted(state.buffer, {
+            navigable: frame.id,
+            navigation: id,
+            url,
+            error,
+            evidence: "cdp:Page.navigate"
+          })
+        }
+      })
+      return id
+    }
+    const known = byUrl()
+    if (known !== undefined) return known
+    if (!waiting || frame.removed) return state.ids.navigation()
+    const expectations = sameDocument ? frame.expectedSameDocument : frame.expected
+    const id = Kit.expect(state.ids, expectations, url)
+    forget = () => void Kit.unexpect(expectations, id)
+    return id
+  }).pipe(Effect.onExit((exit) =>
+    Effect.sync(() => {
+      frame.pendingNavigates.delete(observed)
+      observed.clear()
+    }).pipe(Effect.andThen(Exit.isFailure(exit) ? release : Effect.void))
+  ))
+})
+
+const sendExpected = Effect.fnUntraced(function*(
+  state: State,
+  frame: FrameEntry,
+  url: string,
+  kind: ReloadKind | "traversal",
+  command: Effect.Effect<unknown, Protocol.ProtocolError>,
+  outcomeScope: Scope.Scope | undefined
+) {
+  const navigation = Kit.expect(state.ids, frame.expected, url, kind)
+  // A successful reply may have no start. Remove only this registration if it is still unclaimed.
+  const release = Effect.sync(() => void Kit.unexpect(frame.expected, navigation))
+  const onWaitEnd = outcomeScope === undefined ? Effect.void : Scope.addFinalizer(outcomeScope, release)
+  yield* onWaitEnd.pipe(
+    Effect.andThen(Kit.protocol(whileSwapping(command))),
+    Effect.onError(() => release)
+  )
+  return navigation
 })
 
 export const reload = Effect.fnUntraced(
-  function*(state: State, id: L1Target.NavigableId, options: { readonly ignoreCache: boolean }) {
+  function*(state: State, id: L1Target.NavigableId, options: Adapter.ReloadOptions) {
     const page = yield* pageOf(state, id)
     const frame = state.navigables.get(page.id)!
-    const navigation = Kit.expect(state.ids, frame.expected, frame.document?.url ?? "")
-    yield* Kit.protocol(
-      whileSwapping(Page.reload({ ignoreCache: options.ignoreCache }).pipe(Protocol.on(page.target.session)))
+    return yield* sendExpected(
+      state,
+      frame,
+      frame.document?.url ?? "",
+      options.ignoreCache ? "reloadBypassingCache" : "reload",
+      Page.reload({ ignoreCache: options.ignoreCache }).pipe(Protocol.on(page.target.session)),
+      options.outcomeScope
     )
-    return navigation
   }
 )
 
-export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId, delta: number) {
+export const traverse = Effect.fnUntraced(function*(
+  state: State,
+  id: L1Target.NavigableId,
+  delta: number,
+  options?: Adapter.NavigationOutcomeOptions
+) {
   const page = yield* pageOf(state, id)
   const frame = state.navigables.get(page.id)!
   const history = yield* Kit.protocol(
@@ -389,9 +506,13 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   )
   const entry = history.entries[history.currentIndex + delta]
   if (entry === undefined) return Option.none<PageNavigation.Id>()
-  const navigation = Kit.expect(state.ids, frame.expected, entry.url)
-  yield* Kit.protocol(
-    whileSwapping(Page.navigateToHistoryEntry({ entryId: entry.id }).pipe(Protocol.on(page.target.session)))
+  const navigation = yield* sendExpected(
+    state,
+    frame,
+    entry.url,
+    "traversal",
+    Page.navigateToHistoryEntry({ entryId: entry.id }).pipe(Protocol.on(page.target.session)),
+    options?.outcomeScope
   )
   return Option.some(navigation)
 })

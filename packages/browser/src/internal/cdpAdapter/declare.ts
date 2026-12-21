@@ -405,7 +405,8 @@ const dialogOpen = (state: State, target: TargetEntry) =>
 const navigationPending = (state: State, target: TargetEntry) =>
   [...state.frames.values()].some((frame) =>
     frame.owner === target &&
-    (frame.expected.list.length > 0 || [...frame.navigations.values()].some((navigation) => !navigation.sameDocument))
+    (frame.expected.list.length > 0 || frame.pendingNavigates.size > 0 || frame.expectedLoaders.size > 0 ||
+      [...frame.navigations.values()].some((navigation) => !navigation.sameDocument))
   )
 
 /**

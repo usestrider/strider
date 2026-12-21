@@ -34,9 +34,13 @@ export const resourceTypes: Readonly<Record<string, NetworkRequest.ResourceType>
   Ping: "ping"
 }
 
-export const initiatedAs = (type: string): Adapter.InitiatedAs =>
+export type ReloadKind = "reload" | "reloadBypassingCache"
+
+export type NavigationKind = Adapter.InitiatedAs | ReloadKind
+
+export const navigationKind = (type: string): NavigationKind =>
   type === "reload" || type === "reloadBypassingCache"
-    ? "reload"
+    ? type
     : type === "historyDifferentDocument" || type === "historySameDocument" || type === "restore" ||
         type === "restoreWithPost"
     ? "traversal"
