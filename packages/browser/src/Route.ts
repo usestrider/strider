@@ -546,7 +546,8 @@ export const continueWith: {
  * `gzip`, `x-gzip`, `deflate`, `br`, and `zstd` (where the program's Node.js has it) before answering, several in
  * the reverse of the order they are listed; a body whose codings include any other goes to the page as given. A
  * body that doesn't decode fails the page's request, as it does on Firefox, except at the `response` phase on stock
- * WebKit, which can't fail a request there, so the page receives the body as given.
+ * WebKit, which can't fail a request there, so the page receives the body as given. A response without a body,
+ * an empty one or one whose status has none (1xx, 204, 304), has nothing to decode and goes as given.
  *
  * The page reads the response's status text as given. Without one, it reads the status's standard reason phrase
  * (`Unprocessable Content` for 422), or `Unknown` for a status with none, such as 430. Any status from 100 to

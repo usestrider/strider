@@ -11,7 +11,7 @@
       "url": "/docs/api/browser/Route#fetch"
     }
   ],
-  "notes": "Fetch a separate scoped response from the request phase through an Effect HTTP client. Strider shares context cookies across hops and answers scoped Basic challenges. Its headers match the client's declared response body encoding, and Route.fulfill reads the body whole and gives the page the decoded content on every backend. Proxy, custom TLS and unverifiable inherited policies are refused before sending, including relevant launch settings.",
+  "notes": "Fetch a separate scoped response from the request phase through an Effect HTTP client. Strider shares context cookies across hops and answers scoped Basic challenges. Its headers match the client's declared response body encoding, and Route.fulfill reads the body whole and gives the page the decoded content on every backend: Chromium and stock WebKit decode gzip, deflate, br, and zstd where the host's Node.js has it, an undecodable body fails the request except at stock WebKit's response phase, and a response without a body goes as given. Proxy, custom TLS and unverifiable inherited policies are refused before sending, including relevant launch settings.",
   "capabilities": [
     "interception.request",
     "cookies"

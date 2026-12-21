@@ -1189,7 +1189,7 @@ interface ResponseChange {
   readonly status?: number | undefined                   // with its standard phrase; default the server's
   readonly headers?: Headers.Input | undefined           // replace the server's whole; default the server's
 }
-declare const fulfill: (response: HttpServerResponse) => Effect<Decision<"request" | "response">>   // HttpServerResponse.json, .text, .uint8Array, .stream, .file; any status from 100 to 599, with its statusText, default the standard phrase or "Unknown"; a body with a Content-Encoding is encoded, and the page reads it decoded
+declare const fulfill: (response: HttpServerResponse) => Effect<Decision<"request" | "response">>   // HttpServerResponse.json, .text, .uint8Array, .stream, .file; any status from 100 to 599, with its statusText, default the standard phrase or "Unknown"; a body with a Content-Encoding is encoded, and the page reads it decoded (gzip, x-gzip, deflate, br, and zstd where the program's Node.js has it); one that doesn't decode fails the request, except at stock WebKit's response phase, where it goes as given; a response without a body goes as given
 declare const abort: (reason?: AbortReason | undefined) => Effect<Decision<"request" | "response">>   // default "failed"; another reason is CDP's
 declare const provideCredentials: (credentials: { username: string; password: Redacted<string> }) => Effect<Decision<"auth">>   // once across a request and its redirect chain; a later challenge gets the server's response
 declare const fromHar: (path: FilePath.Local | string, options?: { readonly notFound?: "abort" | "fallthrough" | undefined } | undefined) =>
