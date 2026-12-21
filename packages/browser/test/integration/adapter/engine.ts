@@ -19,6 +19,7 @@ import * as Engine from "../../../src/internal/engine.ts"
 import type { LocatorImpl } from "../../../src/internal/locator.ts"
 import * as Operation from "../../../src/internal/operation.ts"
 import * as Runtime from "../../../src/internal/runtime.ts"
+import { pngRegion } from "../../pngRegion.ts"
 import { type LinkGeometry, linkGeometry, wrappedLinkHtml, wrappedLinks } from "../wrappedLinks.ts"
 import * as Connection from "./engineConnection.ts"
 import { type Backend, site } from "./harness.ts"
@@ -3902,11 +3903,67 @@ fieldset[data-t]::before { content: "Before " }
             )
           }), timeout)
 
+        it.effect("reads an object's own generated text only while it renders", () =>
+          Effect.gen(function*() {
+            const { adapter, call, page, send } = yield* open(
+              backend,
+              `<style>
+body { margin: 0 }
+h1 { position: relative; margin: 0; height: 40px }
+object { display: inline }
+object::before, object::after {
+  position: absolute; top: 0; padding: 8px; perspective-origin: 3px 7px; transform-origin: 4px 6px;
+}
+object::before { left: 0; background: rgb(0, 255, 0); content: "Before" }
+object::after { left: 128px; background: rgb(255, 0, 255); content: "After" }
+</style>
+<h1 data-t><object id="loaded" type="image/png" onload="this.dataset.loaded = 'true'"
+  data="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII="></object></h1>
+<h1 data-t><object id="fallback" type="image/png" data="data:image/png,invalid"></object></h1>`
+            )
+            const loaded = yield* call("() => document.querySelector('#loaded').dataset.loaded === 'true'", [])
+            assert(loaded._tag === "Value" && loaded.value.type === "boolean" && loaded.value.value)
+            const ratio = yield* call("() => devicePixelRatio", [])
+            assert(ratio._tag === "Value" && ratio.value.type === "number")
+            const scale = ratio.value.value
+            const screenshot = yield* adapter.screenshot(page, {
+              format: "png",
+              quality: Option.none(),
+              clip: Option.some({ x: 0, y: 0, width: 132, height: 44 }),
+              fullPage: false,
+              scale: "device",
+              clipScale: 1,
+              omitBackground: false
+            })
+            const paints = (y: number) => [4, 130].map((x, index) =>
+              pngRegion(screenshot, { x: Math.floor(x * scale), y: Math.floor(y * scale), width: 1, height: 1 }).some(([r, g, b]) =>
+                index === 0 ? r === 0 && g === 255 && b === 0 : r === 255 && g === 0 && b === 255
+              )
+            )
+            assert.deepStrictEqual([paints(4), paints(43)], [[false, false], [true, true]])
+            const names = namesOf(yield* send(marked))
+            const texts = yield* Effect.forEach(["#loaded", "#fallback"], (selector) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [{ _tag: "Css", selector }],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return snapshot.root.children.map((child) => child.name)
+              }))
+            assert.deepStrictEqual({ names, texts }, {
+              names: ["", "Before After"],
+              texts: [[], [{ _tag: "Accessible", value: "Before After" }]]
+            })
+          }), timeout)
+
         it.effect("keeps object fallback rendered through a slot, a shadow tree, or generated content", () =>
           Effect.gen(function*() {
             const { call, send } = yield* open(
               backend,
-              `<style>object { display: inline } .contents { display: contents } .generated::before { content: "Generated" }</style>
+              `<style>object { display: inline } #slotted, #shadow { --object-size: 300px } object { width: var(--object-size, auto); height: var(--object-size, auto) } .contents { display: contents } .generated::before { content: "Generated"; perspective-origin: 3px 7px; transform-origin: 4px 6px }</style>
 <h1 data-t><span id="slotted"><template shadowrootmode="open"><object type="image/png" data="data:image/png,invalid"><slot></slot></object></template>Slotted</span></h1>
 <h1 data-t><span id="shadow"><object type="image/png" data="data:image/png,invalid"><span class="contents"><template shadowrootmode="open">Shadow</template></span></object></span></h1>
 <h1 data-t><span id="generated"><object type="image/png" data="data:image/png,invalid"><span class="contents generated"></span></object></span></h1>`
