@@ -26,7 +26,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
-import type * as Scope from "effect/Scope"
+import * as Scope from "effect/Scope"
 import { TestClock } from "effect/testing"
 import * as http from "node:http"
 import * as Adapter from "../src/internal/adapter.ts"
@@ -43,6 +43,7 @@ const routed = (
   launch: "attached" | "launched" | UserContext.Options = "launched"
 ) => {
   let send!: Adapter.Sink
+  let interceptScope: Scope.Scope | undefined
   const calls: Array<Adapter.Decision> = []
   const work = { bodyReads: 0, cookieReads: 0, cookieWrites: 0 }
   const done = Deferred.makeUnsafe<void>()
@@ -57,6 +58,18 @@ const routed = (
       })
     })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
       ...adapter,
+      declare: (scope, declaration) =>
+        adapter.declare(scope, declaration).pipe(
+          Effect.tap(() =>
+            declaration._tag === "Intercept"
+              ? Effect.scope.pipe(Effect.tap((scope) =>
+                Effect.sync(() => {
+                  interceptScope = scope
+                })
+              ))
+              : Effect.void
+          )
+        ),
       pausedRequestBody: () =>
         Effect.sync(() => {
           work.bodyReads++
@@ -114,7 +127,11 @@ const routed = (
     yield* Deferred.await(done)
     return calls
   })
-  return { connection, pause, calls, work }
+  const interceptFinalizers = () => {
+    const state = interceptScope?.state
+    return state?._tag === "Open" ? state.finalizers?.size ?? Number(state.finalizer !== undefined) : 0
+  }
+  return { connection, pause, calls, work, interceptFinalizers }
 }
 
 describe("Route.fetch", () => {
@@ -439,15 +456,25 @@ describe("Route.fetch", () => {
     })
     return Effect.gen(function*() {
       const page = yield* Browser.newPage()
+      let baseline: number
       yield* page.route(original, (request) =>
         Effect.gen(function*() {
           paused = request
-          yield* Route.fetch(request)
+          assert.strictEqual(fixture.interceptFinalizers(), baseline)
+          const fetch = Route.fetch(request)
+          assert.strictEqual(fixture.interceptFinalizers(), baseline)
+          yield* fetch
           assert.isFalse(signal?.aborted)
+          assert.strictEqual(fixture.interceptFinalizers(), baseline + 1)
+          yield* Route.fetch(request)
+          assert.strictEqual(fixture.interceptFinalizers(), baseline + 1)
           return yield* Route.abort()
         }))
+      baseline = fixture.interceptFinalizers()
+      assert.isAbove(baseline, 0)
       assert.deepStrictEqual(yield* fixture.pause(page, original), [{ _tag: "Fail", error: "failed" }])
       assert.isTrue(signal?.aborted)
+      assert.strictEqual(fixture.interceptFinalizers(), baseline)
       assert(paused !== undefined)
       const error = yield* Route.fetch(paused).pipe(Effect.flip)
       assert(Route.isRouteError(error) && error.reason._tag === "InvalidInput")
@@ -518,13 +545,40 @@ describe("Route.fetch", () => {
         }))
     }).pipe(Effect.provide(FetchHttpClient.layer)))
 
-  it.effect("does no body or cookie work for a route that never fetches", () => {
+  it.effect("continues without retaining the paused handle or installing fetch cleanup", () => {
     const fixture = routed()
     return Effect.scoped(Effect.gen(function*() {
       const page = yield* Browser.newPage()
-      const route = yield* page.route(original, () => Route.continue)
+      let paused: Route.RequestPhase | undefined
+      let during: number | undefined
+      const route = yield* page.route(original, (request) => {
+        paused = request
+        during = fixture.interceptFinalizers()
+        return Route.continue
+      })
+      const baseline = fixture.interceptFinalizers()
+      assert.isAbove(baseline, 0)
+      const weakKeys = new Set<unknown>()
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const set = WeakMap.prototype.set
+          WeakMap.prototype.set = function(this: WeakMap<WeakKey, unknown>, key: WeakKey, value: unknown) {
+            weakKeys.add(key)
+            return set.call(this, key, value)
+          }
+          return set
+        }),
+        (set) =>
+          Effect.sync(() => {
+            WeakMap.prototype.set = set
+          })
+      )
       assert.deepStrictEqual(fixture.work, { bodyReads: 0, cookieReads: 0, cookieWrites: 0 })
       assert.deepStrictEqual(yield* fixture.pause(page, original), [{ _tag: "Continue", overrides: Option.none() }])
+      assert.isDefined(paused)
+      assert.isFalse(weakKeys.has(paused), "the ordinary continue put its handle in a WeakMap")
+      assert.strictEqual(during, baseline)
+      assert.strictEqual(fixture.interceptFinalizers(), baseline)
       assert.strictEqual(yield* route.hits, 1)
       assert.deepStrictEqual(fixture.work, { bodyReads: 0, cookieReads: 0, cookieWrites: 0 })
     })).pipe(Effect.provide(fixture.connection))
