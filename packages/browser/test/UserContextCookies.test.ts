@@ -4,7 +4,8 @@ import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as Redacted from "effect/Redacted"
-import { Browser, UserContext } from "../src/index.ts"
+import { Browser, CookieJar, Reason, UserContext } from "../src/index.ts"
+import * as Protocol from "../src/protocol/Protocol.ts"
 
 const origin = "https://app.example.com"
 const response = (request: HttpClientRequest.HttpClientRequest, cookies: ReadonlyArray<string>, status = 200) =>
@@ -102,8 +103,21 @@ describe("UserContext.withCookies", () => {
       const readFailure = { ...context, cookies: { ...context.cookies, listFor: () => Effect.fail(original) } }
       assert.strictEqual(yield* UserContext.withCookies(client, readFailure).get(origin).pipe(Effect.flip), original)
       assert.strictEqual(calls, 0)
-      const writeFailure = { ...context, cookies: { ...context.cookies, set: () => Effect.fail(original) } }
-      assert.strictEqual(yield* UserContext.withCookies(client, writeFailure).get(origin).pipe(Effect.flip), original)
+      const connectionLost = new Protocol.ProtocolError({
+        reason: new Protocol.SessionEnded({ why: "connectionLost" })
+      })
+      const writeError = new CookieJar.CookieJarError({
+        operation: "CookieJar.set",
+        reason: new Reason.BackendFailure({
+          kind: "Rejected",
+          method: "Storage.setCookies",
+          hint: connectionLost.message,
+          cause: connectionLost
+        }),
+        diagnostics: original.diagnostics
+      })
+      const writeFailure = { ...context, cookies: { ...context.cookies, set: () => Effect.fail(writeError) } }
+      assert.strictEqual(yield* UserContext.withCookies(client, writeFailure).get(origin).pipe(Effect.flip), writeError)
       assert.strictEqual(calls, 1)
     })))
 
@@ -201,6 +215,14 @@ describe("UserContext.withCookies", () => {
   it.effect("returns the response when it sets a cookie that browsers ignore", () =>
     run(Effect.gen(function*() {
       const context = yield* Browser.newContext()
+      const refused = yield* context.cookies.set({
+        name: "ignored",
+        value: "yes",
+        scope: { url: origin },
+        sameSite: "none",
+        secure: false
+      }).pipe(Effect.flip)
+      assert.isTrue(CookieJar.isCookieJarError(refused) && refused.reason._tag === "InvalidInput")
       const client = HttpClient.make((request) =>
         Effect.succeed(response(request, [
           "before=yes; Path=/",

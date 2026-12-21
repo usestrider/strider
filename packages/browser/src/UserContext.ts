@@ -33,7 +33,7 @@ import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import type * as Binding from "./Binding.ts"
 import type * as BrowserWorker from "./BrowserWorker.ts"
-import type * as CookieJar from "./CookieJar.ts"
+import * as CookieJar from "./CookieJar.ts"
 import type * as Deadline from "./Deadline.ts"
 import type * as Declaration from "./Declaration.ts"
 import * as Diagnostics from "./Diagnostics.ts"
@@ -725,6 +725,22 @@ const responseCookie = Effect.fnUntraced(function*(url: URL, cookie: Cookies.Coo
   } satisfies CookieJar.Input
 })
 
+/** A cookie the jar rejected as invalid. Other write failures still fail the request. */
+const refusedResponseCookie = Effect.fnUntraced(function*(error: CookieFailure) {
+  if (!CookieJar.isCookieJarError(error)) return false
+  const reason = error.reason
+  if (reason._tag === "InvalidInput") return true
+  if (reason._tag !== "BackendFailure") return false
+  const { isProtocolError } = yield* Effect.promise(() => import("./protocol/Protocol.ts"))
+  if (!isProtocolError(reason.cause)) return false
+  const reply = reason.cause.reason
+  if (reply._tag !== "Rejected") return false
+  return (reply.method === "Storage.setCookies" && reply.code === -32602 &&
+    reply.description === "Invalid cookie fields") ||
+    (reply.method === "storage.setCookie" && reply.code === "unable to set cookie" &&
+      reply.description.startsWith("Invalid cookie: "))
+})
+
 const storeResponseCookies = Effect.fnUntraced(function*(
   jar: CookieJar.CookieJar,
   response: HttpClientResponse.HttpClientResponse
@@ -736,7 +752,12 @@ const storeResponseCookies = Effect.fnUntraced(function*(
   const now = Date.now()
   for (const cookie of cookies) {
     const input = yield* responseCookie(url, cookie, now)
-    if (input !== undefined) yield* jar.set(input)
+    if (input === undefined) continue
+    yield* jar.set(input).pipe(
+      Effect.catch((error) =>
+        Effect.flatMap(refusedResponseCookie(error), (refused) => refused ? Effect.void : Effect.fail(error))
+      )
+    )
   }
 })
 
@@ -748,10 +769,10 @@ const storeResponseCookies = Effect.fnUntraced(function*(
  * Before each request, appends the cookies for its URL, including HttpOnly cookies, to any Cookie header the
  * request already has. Before returning a response, applies its Set-Cookie headers to the context's jar, so
  * navigation immediately afterward can use them. The client keeps its response body and its original errors.
- * Cookie read and write failures stay typed. Cookie scope and expiry come from the response URL and cookie
- * attributes. Cookies for a foreign domain or parent public suffix, Secure cookies from insecure URLs, and
- * Partitioned response cookies are ignored. The HTTP client has no browser top-level site for assigning a
- * cookie to a partition.
+ * Cookie scope and expiry come from the response URL and cookie attributes. The wrapper skips a cookie the jar
+ * refuses as invalid and continues with later cookies. It also skips cookies for a foreign domain or parent
+ * public suffix, Secure cookies from insecure URLs, and Partitioned response cookies, which need a browser
+ * top-level site. The jar's setter does not carry the response cookie's Priority attribute.
  *
  * **Gotchas**
  *
@@ -759,8 +780,8 @@ const storeResponseCookies = Effect.fnUntraced(function*(
  * also configure `FetchHttpClient.RequestInit` with `redirect: "manual"` so the client can see each hop.
  * Requests run in the program, outside the browser's routes, network events, traces, and HAR recordings.
  * On stock WebKit, the client can send only the cookies that the jar can read from its open pages.
- * Cookie writes follow the browser's jar rules. A failed write can leave earlier cookies from that response
- * in the jar.
+ * Cookie read failures and write failures such as a closed target, a timeout, or a lost connection stay typed.
+ * A write failure can leave earlier cookies from that response in the jar.
  *
  * **Example** (Signing in through an API)
  *

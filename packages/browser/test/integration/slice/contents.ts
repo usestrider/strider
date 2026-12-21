@@ -21,6 +21,7 @@ import {
   Route,
   Snapshot,
   StorageState,
+  Target,
   UncaughtException,
   Url,
   UserContext
@@ -38,7 +39,7 @@ import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
-import type * as Scope from "effect/Scope"
+import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Tracer from "effect/Tracer"
 import * as zlib from "node:zlib"
@@ -7013,7 +7014,8 @@ register(function (self, n) {
         Effect.gen(function*() {
           const { origin, served } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* Browser.newPage()
+            const owner = yield* Scope.fork(yield* Effect.scope)
+            const page = yield* Browser.newPage().pipe(Scope.provide(owner))
             yield* page.goto(`${origin}/empty`)
             const headers = new Headers()
             // Longer than the 4096 bytes a browser keeps, and a __Secure- name without the Secure attribute
@@ -7031,6 +7033,15 @@ register(function (self, n) {
               )!.headers.cookie,
               "kept=yes"
             )
+
+            const closing = HttpClient.make((request) =>
+              Scope.close(owner, Exit.void).pipe(Effect.as(HttpClientResponse.fromWeb(
+                request,
+                new Response(null, { status: 201, headers: { "set-cookie": "last=yes; Path=/" } })
+              )))
+            ).pipe(UserContext.withCookies(page.context))
+            const failure = yield* closing.post(`${origin}/api/orders`).pipe(Effect.flip)
+            assert.isTrue(Target.isTargetGone(failure), String(failure))
           }))
         }), timeout)
 
