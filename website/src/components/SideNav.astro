@@ -32,7 +32,7 @@ const font = mono ? "font-mono text-[0.8rem]" : "font-sans text-[0.9rem]"
       links.map((link) => (
         <li data-side-item={link.label.toLowerCase()}>
           <a class="side-link" href={link.href} aria-current={link.current ? "page" : undefined}>
-            {link.label}
+            <span class="min-w-0 truncate">{link.label}</span>
             {link.note !== undefined && <span class="side-note">{link.note}</span>}
           </a>
         </li>
