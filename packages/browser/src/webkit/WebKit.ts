@@ -243,6 +243,7 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  * })).pipe(Effect.provide(WebKitLive))
  * ```
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/FileSystem`, `effect/process/ChildProcessSpawner`
  * @stability unstable
  * @category layers
  * @since 0.1.0
@@ -309,6 +310,7 @@ export const layer = (
  *
  * @see {@link layer}
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/FileSystem`, `effect/process/ChildProcessSpawner`
  * @stability unstable
  * @category layers
  * @since 0.1.0
@@ -373,6 +375,7 @@ export const layerConfig = (
  * })).pipe(Effect.provide(Device))
  * ```
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/socket/Socket`
  * @stability unstable
  * @category layers
  * @since 0.1.0
