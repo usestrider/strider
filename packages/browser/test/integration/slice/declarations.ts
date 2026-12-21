@@ -46,6 +46,7 @@ import * as http from "node:http"
 import type * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
+import * as zlib from "node:zlib"
 import { site, tlsSite } from "../adapter/harness.ts"
 import {
   cachesFetches,
@@ -762,7 +763,7 @@ export const declarations = (
           assert.strictEqual(yield* route.hits, 1)
         }), timeout)
 
-      it.effect("fulfills from a host client that returns the encoded response body", () =>
+      it.effect("fulfills an encoded body, from a host client or given, decoded to the page", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           const page = yield* SharedContext.newPage
@@ -779,6 +780,28 @@ export const declarations = (
             `return fetch('${path}').then(r => r.json()).then(body => body.url)`
           )
           assert.strictEqual(received, path)
+          // A body fulfilled with a content coding is the encoded content, and the page reads it decoded with the
+          // headers as given; one that doesn't decode fails the page's load
+          const encoded = (body: Uint8Array) =>
+            HttpServerResponse.uint8Array(body, {
+              contentType: "application/json",
+              headers: { "content-encoding": "gzip" }
+            })
+          yield* page.route(`${origin}/gzipped`, () =>
+            Route.fulfill(encoded(zlib.gzipSync(JSON.stringify({ from: "gzip" })))))
+          yield* page.route(`${origin}/undecodable`, () =>
+            Route.fulfill(encoded(new TextEncoder().encode("not gzip"))))
+          assert.deepStrictEqual(
+            yield* run(
+              page,
+              origin,
+              `return Promise.all([
+                fetch('/gzipped').then(async (r) => [r.headers.get('content-encoding'), await r.json()]),
+                fetch('/undecodable').then((r) => r.text()).then(() => 'read', () => 'failed')
+              ])`
+            ),
+            [["gzip", { from: "gzip" }], "failed"]
+          )
         }), timeout)
 
       it.effect("applies and releases a route immediately before navigation on a live page", () =>
