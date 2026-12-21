@@ -444,7 +444,10 @@ export const next: {
     Subscription.SubscriptionError,
     Scope.Scope | PR
   >
-} = NetworkRequestImpl.next as typeof next
+} =
+  // Read at call time: the implementation imports this module, so an import that reaches the implementation first
+  // evaluates this module before the implementation's bindings exist
+  ((...args: Parameters<typeof NetworkRequestImpl.next>) => NetworkRequestImpl.next(...args)) as typeof next
 
 /**
  * Subscribes to requests and emits every match from now on, decoding bodies when requested.
@@ -499,7 +502,9 @@ export const stream: {
     Subscription.SubscriptionError,
     Scope.Scope | PR
   >
-} = NetworkRequestImpl.stream as typeof stream
+} =
+  // Read at call time, as `next` is
+  ((...args: Parameters<typeof NetworkRequestImpl.stream>) => NetworkRequestImpl.stream(...args)) as typeof stream
 
 /**
  * Reads the requests the target's event log kept (`UserContext.Options.eventLog`); never waits.
