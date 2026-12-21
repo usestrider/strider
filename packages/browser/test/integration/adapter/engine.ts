@@ -28,6 +28,14 @@ const timeout = 60_000
 
 const string = (value: string): Adapter.LocalValue => ({ _tag: "Value", value: { type: "string", value } })
 
+/** The links a snapshot shows, each with the name of the node it is under, or that node's role when it has no name. */
+const linkParents = (node: Engine.SnapNode): Array<[name: string, parent: string]> =>
+  node.children.flatMap((child) =>
+    child.role._tag === "Aria" && child.role.role === "link" && child.name._tag === "Accessible"
+      ? [[child.name.value, node.name._tag === "None" ? node.role.role : node.name.value]]
+      : linkParents(child)
+  )
+
 /** A page showing `html`, and a function that sends the engine a request in the world the library would use. */
 const open = Effect.fnUntraced(function*(
   _backend: Backend,
@@ -4840,18 +4848,12 @@ i::before {
             assert(loaded._tag === "Value" && loaded.value.type === "boolean" && loaded.value.value)
             assert.strictEqual(count(yield* send({ op: "count", steps: [role("link")] })), 6)
 
-            const links = (node: Engine.SnapNode): Array<[name: string, parent: string]> =>
-              node.children.flatMap((child) =>
-                child.role._tag === "Aria" && child.role.role === "link" && child.name._tag === "Accessible"
-                  ? [[child.name.value, node.name._tag === "None" ? node.role.role : node.name.value]]
-                  : links(child)
-              )
             const moved = ["None moved", "Closed moved", "Object moved"].map((name) => [name, "First owner"])
             const stayed = ["None stayed", "Closed stayed", "Object stayed"].map((name) => [name, "paragraph"])
             for (const interactivity of [false, true]) {
               const snapshot = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
               assert(snapshot._tag === "Snapshot")
-              assert.deepStrictEqual(links(snapshot.root), [...moved, ...stayed])
+              assert.deepStrictEqual(linkParents(snapshot.root), [...moved, ...stayed])
             }
             for (const [selector, expected] of [["#first", moved], ["#original", stayed]] as const) {
               const snapshot = yield* send({
@@ -4861,7 +4863,53 @@ i::before {
                 depth: null
               })
               assert(snapshot._tag === "Snapshot")
-              assert.deepStrictEqual(links(snapshot.root), expected)
+              assert.deepStrictEqual(linkParents(snapshot.root), expected)
+            }
+          }), timeout)
+
+        it.effect("snapshots never place an aria-owns target under an iframe", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<iframe aria-owns="move stay"></iframe><div role="group" aria-label="Owner" aria-owns="move"></div>
+<p><a href="#" id="move">Moved</a><a href="#" id="stay">Stayed</a></p>`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("link")] })), 2)
+            for (const interactivity of [false, true]) {
+              const snapshot = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+              assert(snapshot._tag === "Snapshot")
+              // An iframe's children are its document's, so it can't show what it names
+              assert.deepStrictEqual(linkParents(snapshot.root), [["Moved", "Owner"], ["Stayed", "paragraph"]])
+            }
+          }), timeout)
+
+        it.effect("snapshots keep an aria-owns target whose owner is in a hidden element another owns", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div role="group" aria-label="Outer" aria-owns="hidden"></div>
+<div id="hidden" style="visibility:hidden">
+  <div role="group" aria-label="Inner" style="visibility:visible" aria-owns="target"></div>
+</div>
+<p><a href="#" id="target">Target</a></p>`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("link")] })), 1)
+            assert.strictEqual(
+              count(
+                yield* send({ op: "count", steps: [role("group", { _tag: "String", value: "Inner", exact: true })] })
+              ),
+              1
+            )
+            for (const interactivity of [false, true]) {
+              const snapshot = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+              assert(snapshot._tag === "Snapshot")
+              // Under its owner or where it is, but shown once
+              assert.deepStrictEqual(
+                linkParents(snapshot.root).map(([name]) =>
+                  name
+                ),
+                ["Target"]
+              )
             }
           }), timeout)
 
