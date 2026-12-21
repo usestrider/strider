@@ -93,7 +93,7 @@ const resolve = (adapter: Adapter.AdapterConnection, obligation: Adapter.Obligat
  * Why a handler's decision didn't apply, when it still needs one: `None` for an obligation that ended, which has
  * nothing left to decide; else the backend refused it, as text for a dialog that takes none, and it is still open.
  */
-const refused = (exit: Exit.Exit<void, Adapter.AdapterError>): Option.Option<string> => {
+const refused = (exit: Exit.Exit<unknown, Adapter.AdapterError>): Option.Option<string> => {
   if (Exit.isSuccess(exit)) return Option.none()
   const failure = exit.cause.reasons.find((reason) => reason._tag === "Fail")
   if (failure === undefined || failure.error.reason._tag === "Gone" || failure.error.reason._tag === "Foreign") {
@@ -127,7 +127,10 @@ const decidePrompt = Effect.fnUntraced(function*(
         if (Option.isSome(page)) {
           // A stay, which a `close` waiting on the prompt fails with. The adapter's `resolve` of a stay returns once the
           // browser has ended the close or navigation the prompt held, so the next one the caller makes isn't folded into it
-          if (prompt.kind === "beforeunload" && decision.value._tag === "Dismiss") yield* fold.stayed(page.value)
+          if (
+            prompt.kind === "beforeunload" && decision.value._tag === "Dismiss" &&
+            sent.value !== "CloseRequestsResolved"
+          ) yield* fold.stayed(page.value)
           yield* fold.handledPrompt(page.value, {
             prompt,
             decision: decision.value,

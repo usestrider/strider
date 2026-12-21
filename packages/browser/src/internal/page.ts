@@ -957,15 +957,18 @@ export const make = (owner: PageOwner): Page.Page => {
         const record = yield* Operation.record
         const id = record.id
         if (Option.isSome(yield* Deferred.poll(entry.closed))) return
-        // `runBeforeUnload`: the prompt is decided as any dialog is, and a handler's
-        // stay, which the page's state counts, ends the close with the page open
+        // A correlated refusal names this close. Backends without correlation count the page's stays.
         const stays = (yield* entry.state.get).stayed
-        const stayed = runBeforeUnload
-          ? entry.state.changes.pipe(Stream.filter((state) => state.stayed > stays), Stream.runHead)
+        const refusal = runBeforeUnload ? yield* Deferred.make<void>() : undefined
+        const stayed = refusal !== undefined
+          ? Effect.raceFirst(
+            Deferred.await(refusal),
+            entry.state.changes.pipe(Stream.filter((state) => state.stayed > stays), Stream.runHead)
+          )
           : Effect.never
         record.markSent()
         // Sent apart, in the model's scope: the close runs to its own end, whenever this stops waiting
-        const close = yield* model.closeApart(entry.id, { runBeforeUnload, reason })
+        const close = yield* model.closeApart(entry.id, { runBeforeUnload, reason, refusal })
         // Its failure, unless the page was gone already, which its end reports; its reply is no outcome
         const refused = Effect.flatMap(
           Fiber.await(close),
