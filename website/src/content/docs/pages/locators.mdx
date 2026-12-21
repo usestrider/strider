@@ -59,8 +59,6 @@ and stock WebKit render table cell contents. Those rendered contents still contr
 An `object` contributes fallback children when its layout shows them. When layout cannot establish that the
 children render, Strider reads only eligible `::before` and `::after` text for accessible names and snapshots.
 A fallback element with `display: contents` can paint generated text while its role and label are omitted.
-An otherwise visible link owned by omitted fallback through `aria-owns` can disappear from the whole-page snapshot
-and still match `getByRole`.
 A pseudo-element with both `perspective-origin` and `transform-origin` set in pixels can contribute text even
 while the object displays an image or document.
 

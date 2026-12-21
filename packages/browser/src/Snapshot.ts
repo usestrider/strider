@@ -29,12 +29,12 @@
  * are omitted. Table cells and captions contribute the contents the browser renders. A name a snapshot infers from
  * an element's text, or from the element just before it, reads text the same way.
  *
- * An element another names in `aria-owns` appears under its owner, after the owner's own children, and not where
- * it is in the document. When several elements name it, the first in the document owns it. An id names an element
- * in the owner's own document or shadow root. An element can't own itself or an element above it, by its parents,
- * its owners, or any mix of the two, and an owned element stays out when where it is hides it, as a closed `details`
- * does. If an object's omitted fallback owns an otherwise visible element through `aria-owns`, that element
- * can be omitted from the whole-page snapshot and still match `getByRole`.
+ * An element named by `aria-owns` appears only under its owner, after the owner's own children. The first rendered
+ * element in document order that names it and is reachable in the document snapshot owns it. Without an eligible
+ * owner, the element stays in its original position. A locator snapshot uses the same ownership, even when the
+ * owner is outside the locator's subtree. An id names an element in the owner's own document or shadow root.
+ * An element can't own itself or an element above it by its parents, its owners, or any mix of the two. An owned
+ * element stays out when its original location hides it, as a closed `details` does.
  *
  * The tree is data, so it can be encoded for the CLI, an MCP result, or a trace. `ref(id)` returns a locator for a
  * node, bound to the page the snapshot came from and with that page's access.

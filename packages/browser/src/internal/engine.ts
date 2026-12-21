@@ -6657,10 +6657,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   }
 
   /**
-   * A snapshot's walk, with the document's `aria-owns` ownership read once. An element has one owner, the first in
-   * tree order to name it; an element can't own itself or any element above it, by its flat-tree parents, its owners,
-   * or any mix of the two. Owners are found by reading every element: no DOM API lists a document's open shadow roots
-   * without walking it, so an `[aria-owns]` query per root would walk the document anyway.
+   * A snapshot's walk, with ownership decided for the whole document even for a scoped or depth-limited snapshot.
+   * The first reachable, shown owner in tree order wins. An element can't own itself or any element above it,
+   * by its flat-tree parents, its owners, or any mix of the two.
    */
   const walkOf = (interactivity: boolean, depth: number | null): Walk => {
     const owns = new Map<Element, Array<Element>>()
@@ -6680,8 +6679,16 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       }
       return false
     }
-    for (const owner of documentElements()) {
-      for (const target of referencedElements(owner, "aria-owns")) {
+    // Read candidates in document order, including open shadow roots, which have no document-wide selector.
+    const claims = new Map<Element, ReadonlyArray<Element>>()
+    for (const element of documentElements()) {
+      const targets = referencedElements(element, "aria-owns")
+      if (targets.length > 0) claims.set(element, targets)
+    }
+    const eligible = snapshotOwners(claims)
+    for (const [owner, targets] of claims) {
+      if (!eligible.has(owner)) continue
+      for (const target of targets) {
         if (owners.has(target) || above(owner, target)) continue
         owners.set(target, owner)
         const list = owns.get(owner)
@@ -6899,7 +6906,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /** What a rendered-text walk does with what it reads. */
   interface TextReader {
     /** Adds text the walk reads: a text node's, or `node`'s pseudo-element content. */
-    readonly text: (value: string, node: Node) => void
+    readonly text?: (value: string, node: Node) => void
     /** Whether the walk enters an element, `owned` when an owner reaches it through `aria-owns`. */
     readonly enters: (element: Element, owned: boolean) => boolean
     /** Reads a shown element as a node of its own, returning `true` when it does, so its content isn't text here. */
@@ -6916,7 +6923,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const renderedTextWalk = (reader: TextReader) => {
     const visit = (node: Node, textShown: boolean, owned = false): void => {
       if (dom.nodeType(node) === 3) {
-        if (textShown) reader.text(dom.textContent(node) ?? "", node)
+        if (textShown) reader.text?.(dom.textContent(node) ?? "", node)
         return
       }
       if (!(node instanceof Element) || SKIPPED.has(dom.localName(node)) || drawn(node)) return
@@ -6933,10 +6940,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const shown = present === "shown"
       if (shown && reader.node(node)) return
       // As in a name, only an inline element's text runs into its neighbours'
-      const separator = runsInline(node) ? "" : " "
-      reader.text(separator, node)
+      const separator = reader.text === undefined || runsInline(node) ? "" : " "
+      reader.text?.(separator, node)
       contents(node, shown)
-      reader.text(separator, node)
+      reader.text?.(separator, node)
     }
     const contents = (parent: Node, shown = true): void => {
       if (!(parent instanceof Element)) {
@@ -6945,11 +6952,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       }
       if (!skipsContent(parent)) {
         if (shown) {
-          reader.text(cssContent(parent, "::before") ?? "", parent)
-          reader.text(generatedObjectChildren(parent), parent)
+          reader.text?.(cssContent(parent, "::before") ?? "", parent)
+          reader.text?.(generatedObjectChildren(parent), parent)
         }
         for (const child of renderedChildNodes(parent)) visit(child, shown)
-        if (shown) reader.text(cssContent(parent, "::after") ?? "", parent)
+        if (shown) reader.text?.(cssContent(parent, "::after") ?? "", parent)
       }
       // Owned elements follow the parent's contents and are judged where they render.
       for (const owned of reader.owns(parent)) {
@@ -6957,6 +6964,24 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       }
     }
     return { visit, contents }
+  }
+
+  /** Find the shown candidates a document snapshot can reach before moving any owned nodes. */
+  const snapshotOwners = (claims: ReadonlyMap<Element, ReadonlyArray<Element>>): Set<Element> => {
+    const eligible = new Set<Element>()
+    if (claims.size === 0) return eligible
+    const root = dom.documentElement(document)
+    if (root === null) return eligible
+    if (claims.has(root) && presence(root) === "shown") eligible.add(root)
+    renderedTextWalk({
+      enters: () => eligible.size < claims.size,
+      node: (element) => {
+        if (claims.has(element)) eligible.add(element)
+        return element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement
+      },
+      owns: () => []
+    }).contents(root)
+    return eligible
   }
 
   const shownText = new Map<Element, { readonly text: string; readonly field: boolean }>()
