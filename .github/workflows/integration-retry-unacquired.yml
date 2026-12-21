@@ -1,0 +1,76 @@
+# Retries a scheduled Integration run's macOS job when GitHub cancelled it without assigning a hosted runner
+# (zero steps executed and the "not acquired by Runner of type hosted" annotation). Never retries a run with any
+# test or job failure, and never retries a manual cancellation.
+name: Retry unacquired macOS integration
+
+on:
+  workflow_run:
+    workflows: ["Integration"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: integration-retry-unacquired-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry-unacquired:
+    if: >-
+      github.event.workflow_run.event == 'schedule' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: write
+      checks: read
+    steps:
+      - name: Check whether only unacquired macOS jobs were cancelled
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+            --paginate --jq '.jobs[]' | jq -s '.')
+
+          failed=$(jq -r '.[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "startup_failure" or .conclusion == "action_required") | "\(.name) (\(.conclusion))"' <<<"$jobs")
+          if [ -n "$failed" ]; then
+            echo "Not retrying: run $RUN_ID attempt $RUN_ATTEMPT has real failures:"
+            echo "$failed"
+            exit 0
+          fi
+
+          cancelled=$(jq -c '[.[] | select(.conclusion == "cancelled")]' <<<"$jobs")
+          count=$(jq 'length' <<<"$cancelled")
+          if [ "$count" -eq 0 ]; then
+            echo "Not retrying: no cancelled jobs in run $RUN_ID attempt $RUN_ATTEMPT."
+            exit 0
+          fi
+
+          while IFS=$'\t' read -r id name steps; do
+            if [[ "$name" != integration-macos* ]]; then
+              echo "Not retrying: cancelled job '$name' is not a macOS integration job."
+              exit 0
+            fi
+            if [ "$steps" -ne 0 ]; then
+              echo "Not retrying: cancelled job '$name' already executed $steps step(s)."
+              exit 0
+            fi
+            annotations=$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$id/annotations" --jq '[.[].message] | join("\n")')
+            if ! grep -Fq "The job was not acquired by Runner of type hosted" <<<"$annotations"; then
+              echo "Not retrying: cancelled job '$name' lacks the unacquired-runner annotation."
+              exit 0
+            fi
+            echo "Confirmed unacquired macOS job: $name (id $id, 0 steps)"
+          done < <(jq -r '.[] | [.id, .name, (.steps | length)] | @tsv' <<<"$cancelled")
+
+          echo "Waiting 5 minutes before rerunning unacquired macOS job(s) for run $RUN_ID (attempt $RUN_ATTEMPT)..."
+          sleep 300
+          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/rerun-failed-jobs"
+          echo "Triggered rerun-failed-jobs for run $RUN_ID."

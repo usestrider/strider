@@ -119,6 +119,8 @@ jobs:
     name: integration-macos (${{ matrix.job }})
     strategy:
       fail-fast: false
+      # Request one hosted macOS arm64 runner at a time so Chromium and Firefox don't compete for scarce capacity
+      max-parallel: 1
       matrix:
         job: [chromium, firefox]
     runs-on: macos-15
