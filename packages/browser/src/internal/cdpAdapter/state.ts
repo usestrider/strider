@@ -324,6 +324,11 @@ export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
   document: DocumentEntry | undefined
   /** Navigations started by a command that the browser hasn't announced yet, oldest first. */
   readonly expected: Kit.Expectations
+  readonly expectedSameDocument: Kit.Expectations
+  /** The events each in-flight Page.navigate can claim, including navigations that already ended. */
+  readonly pendingNavigates: Set<Set<NavigationEntry>>
+  /** Page.navigate replies whose cross-document navigation the browser has yet to announce. */
+  readonly expectedLoaders: Map<string, NavigationEntry["id"]>
   readonly navigations: Map<string, NavigationEntry>
   /**
    * Navigations that failed, by loader id, until the frame's next commit: Chromium commits a failed
@@ -423,6 +428,7 @@ export interface NavigationEntry extends Kit.NavigationNode {
   readonly loaderId: string
   readonly url: string
   readonly sameDocument: boolean
+  readonly started: boolean
   /** A move through history, which may restore a document from the back/forward cache. */
   readonly traversal: boolean
   /** Competing starts observed while a cache restore can still commit. */

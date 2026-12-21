@@ -804,6 +804,8 @@ export type Declaration =
  * `Referer` fails with `InvalidInput`, before anything is sent.
  */
 export interface NavigateOptions {
+  /** The lifetime of the caller's wait for the navigation outcome. */
+  readonly outcomeScope?: Scope.Scope | undefined
   readonly referrer: Option.Option<string>
   readonly referrerPolicy: Option.Option<Page.ReferrerPolicy>
 }

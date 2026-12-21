@@ -667,6 +667,32 @@ export const replacement = (
   return undefined
 }
 
+interface UnstartedNavigation {
+  readonly navigable: Target.NavigableId
+  readonly navigation: PageNavigation.Id
+  readonly url: string
+  readonly error: string
+  readonly evidence: string
+}
+
+/** Emits the facts for a command that failed before it started a navigation. */
+export const reportNeverStarted = (buffer: FactBuffer, options: UnstartedNavigation): void => {
+  buffer.emit({
+    _tag: "NavigationStarted",
+    navigation: options.navigation,
+    navigable: options.navigable,
+    url: Urls.reported(options.url),
+    initiatedAs: "crossDocument",
+    sameDocument: false
+  })
+  buffer.emit({
+    _tag: "NavigationEnded",
+    navigation: options.navigation,
+    outcome: { _tag: "Failed", error: options.error, errorDocument: Option.none() },
+    evidence: options.evidence
+  })
+}
+
 /**
  * A command that never started its navigation: once the events before its reply are folded (`drained`), its
  * expectation is taken back and the navigation reported started and failed, in one step of the worker. An event
@@ -674,34 +700,15 @@ export const replacement = (
  */
 export const neverStarted = (
   buffer: FactBuffer,
-  options: {
+  options: UnstartedNavigation & {
     readonly drained: Effect.Effect<void>
     readonly expectations: Expectations
-    readonly navigable: Target.NavigableId
-    readonly navigation: PageNavigation.Id
-    readonly url: string
-    readonly error: string
-    readonly evidence: string
   }
 ): Effect.Effect<void> =>
   Effect.andThen(
     options.drained,
     buffer.run(() => {
-      if (!unexpect(options.expectations, options.navigation)) return
-      buffer.emit({
-        _tag: "NavigationStarted",
-        navigation: options.navigation,
-        navigable: options.navigable,
-        url: Urls.reported(options.url),
-        initiatedAs: "crossDocument",
-        sameDocument: false
-      })
-      buffer.emit({
-        _tag: "NavigationEnded",
-        navigation: options.navigation,
-        outcome: { _tag: "Failed", error: options.error, errorDocument: Option.none() },
-        evidence: options.evidence
-      })
+      if (unexpect(options.expectations, options.navigation)) reportNeverStarted(buffer, options)
     })
   )
 

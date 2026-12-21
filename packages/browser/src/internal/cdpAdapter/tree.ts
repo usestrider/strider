@@ -139,6 +139,11 @@ export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.Cl
     }
     state.frames.delete(frame.frameId)
     state.navigables.delete(frame.id)
+    for (const observed of frame.pendingNavigates) observed.clear()
+    frame.pendingNavigates.clear()
+    frame.expectedLoaders.clear()
+    frame.expected.list.length = 0
+    frame.expectedSameDocument.list.length = 0
     for (const navigation of frame.navigations.values()) {
       navigation.ended = true
       forgetNavigation(state, navigation)
@@ -299,18 +304,23 @@ export const startNavigation = (
   type: Adapter.InitiatedAs,
   sameDocument: boolean,
   /**
-   * Whether its start was seen. One first seen as it commits takes no command's expectation and supersedes nothing:
-   * a missing start is evidence of neither.
+   * Whether its start was seen. A commit with no start can match a loader from Page.navigate,
+   * but cannot fulfill a URL expectation or supersede another navigation.
    */
   started = true
 ): NavigationEntry => {
-  const expected = started ? Kit.take(frame.expected, url) : undefined
+  const confirmed = sameDocument ? undefined : frame.expectedLoaders.get(loaderId)
+  if (confirmed !== undefined) frame.expectedLoaders.delete(loaderId)
+  const expected = confirmed === undefined && started
+    ? (sameDocument ? Kit.take(frame.expectedSameDocument, url) : undefined) ?? Kit.take(frame.expected, url)
+    : undefined
   const navigation: NavigationEntry = {
-    id: expected?.id ?? state.ids.navigation(),
+    id: confirmed ?? expected?.id ?? state.ids.navigation(),
     frame,
     loaderId,
     url,
     sameDocument,
+    started,
     traversal: type === "traversal",
     replacement: undefined,
     incomingMainContext: undefined,
@@ -337,6 +347,9 @@ export const startNavigation = (
         )
       }
     }
+  }
+  if (confirmed === undefined && expected === undefined) {
+    for (const observed of frame.pendingNavigates) observed.add(navigation)
   }
   frame.navigations.set(loaderId, navigation)
   state.navigations.set(loaderId, navigation)
@@ -365,6 +378,9 @@ export const newFrame = (options: {
   children: new Set(),
   document: undefined,
   expected: Kit.makeExpectations(),
+  expectedSameDocument: Kit.makeExpectations(),
+  pendingNavigates: new Set(),
+  expectedLoaders: new Map(),
   navigations: new Map(),
   failed: new Map(),
   pendingRealms: [],

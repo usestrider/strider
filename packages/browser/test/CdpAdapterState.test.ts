@@ -6723,20 +6723,20 @@ describe("CDP Page.navigate correlation", () => {
     const { facts, page, state, target } = yield* withPage({
       ...session,
       drainObserved: Effect.void,
-      send: (command: Protocol.Command<string, unknown, unknown>) =>
-        Effect.gen(function*() {
-          const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
-          yield* Queue.offer(commands, { params: command.params, reply })
-          return yield* Deferred.await(reply)
-        })
+      send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+        const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+        yield* Queue.offer(commands, { params: command.params, reply })
+        return yield* Deferred.await(reply)
+      })
     } as ProtocolClient.Session)
     const main = state.navigables.get(page.id)!
     const handlers = Navigation.register(Kit.handlers<State.Event>())
     const apply = (method: string, params: object) => handlers.apply(method, params, { state, target, received: 0 })
-    const navigate = (url: string, frame = main) =>
+    const navigate = (url: string, frame = main, outcomeScope?: Scope.Scope) =>
       Navigation.navigate(state, frame.id, url, {
         referrer: Option.none(),
-        referrerPolicy: Option.none()
+        referrerPolicy: Option.none(),
+        outcomeScope
       }).pipe(Effect.forkScoped)
     const start = (frameId: string, loaderId: string, url: string) =>
       apply("Page.frameStartedNavigating", { frameId, loaderId, url, navigationType: "differentDocument" })
@@ -6746,7 +6746,7 @@ describe("CDP Page.navigate correlation", () => {
         type: "Navigation"
       })
     const outcome = (id: unknown) =>
-      facts.find((fact) => fact._tag === "NavigationEnded" && fact.navigation === id)?.outcome
+      facts.flatMap((fact) => fact._tag === "NavigationEnded" && fact.navigation === id ? [fact.outcome] : [])[0]
     return { facts, state, main, target, commands, navigate, apply, start, commit, outcome }
   })
 
@@ -6815,6 +6815,120 @@ describe("CDP Page.navigate correlation", () => {
       yield* Deferred.succeed(reply, { frameId: "T1", loaderId: "current" })
       assert.strictEqual(yield* Fiber.join(goto), state.navigations.get("current")?.id)
       assert.isEmpty(main.expected.list)
+    }).pipe(Effect.scoped))
+
+  for (const eventFirst of [true, false]) {
+    it.effect(`settles a loaderless fragment navigation when the event arrives ${eventFirst ? "before" : "after"} the reply`, () =>
+      Effect.gen(function*() {
+        const { state, main, commands, navigate, apply, start, commit, outcome } = yield* navigationHarness()
+        const url = `${origin}/page#anchor`
+        commit("T1", "current", `${origin}/page`)
+        const goto = yield* navigate(url)
+        const { reply } = yield* Queue.take(commands)
+        const fragment = () => apply("Page.navigatedWithinDocument", { frameId: "T1", url, navigationType: "fragment" })
+        if (eventFirst) fragment()
+        yield* Deferred.succeed(reply, { frameId: "T1" })
+        const id = yield* Fiber.join(goto)
+        if (!eventFirst) {
+          start("T1", "unrelated", url)
+          assert.notStrictEqual(state.navigations.get("unrelated")?.id, id)
+          fragment()
+        }
+        yield* state.buffer.flush
+        assert.strictEqual(outcome(id)?._tag, "SameDocument")
+        assert.isEmpty(main.expectedSameDocument.list)
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("reports a loaderless refusal without taking the cross-document start of another command", () =>
+    Effect.gen(function*() {
+      const { state, main, commands, navigate, start, commit, outcome } = yield* navigationHarness()
+      const url = `${origin}/same`
+      const refused = yield* navigate(url)
+      const refusedCommand = yield* Queue.take(commands)
+      const accepted = yield* navigate(url)
+      const acceptedCommand = yield* Queue.take(commands)
+      start("T1", "accepted", url)
+      yield* Deferred.succeed(refusedCommand.reply, { frameId: "T1", errorText: "net::ERR_INVALID_URL" })
+      const failedId = yield* Fiber.join(refused)
+      assert.deepStrictEqual(outcome(failedId), {
+        _tag: "Failed",
+        error: "net::ERR_INVALID_URL",
+        errorDocument: Option.none()
+      })
+      yield* Deferred.succeed(acceptedCommand.reply, { frameId: "T1", loaderId: "accepted" })
+      const committedId = yield* Fiber.join(accepted)
+      commit("T1", "accepted", url)
+      yield* state.buffer.flush
+      assert.strictEqual(outcome(committedId)?._tag, "Committed")
+      assert.isEmpty(main.pendingNavigates)
+      assert.isEmpty(main.expectedLoaders)
+    }).pipe(Effect.scoped))
+
+  it.effect("uses a frame's start when its session detaches before the reply", () =>
+    Effect.gen(function*() {
+      const { state, main, target, commands, navigate, start, commit, outcome } = yield* navigationHarness()
+      const frame = Tree.addFrame(state, "child", main, target)
+      const url = `${origin}/next`
+      const goto = yield* navigate(url, frame)
+      const { reply } = yield* Queue.take(commands)
+      start("child", "next", url)
+      yield* Deferred.fail(
+        reply,
+        new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
+      )
+      const id = yield* Fiber.join(goto)
+      commit("child", "next", url)
+      yield* state.buffer.flush
+      assert.strictEqual(outcome(id)?._tag, "Committed")
+      assert.isEmpty(frame.pendingNavigates)
+    }).pipe(Effect.scoped))
+
+  it.effect("releases loader reservations on start or frame removal and drops rejected commands", () =>
+    Effect.gen(function*() {
+      const { state, main, target, commands, navigate, start } = yield* navigationHarness()
+      const frame = Tree.addFrame(state, "child", main, target)
+      const url = `${origin}/page`
+      const goto = yield* navigate(url, frame)
+      const first = yield* Queue.take(commands)
+      yield* Deferred.succeed(first.reply, { frameId: "child", loaderId: "first" })
+      const id = yield* Fiber.join(goto)
+      start("child", "first", url)
+      assert.strictEqual(frame.navigations.get("first")?.id, id)
+      assert.isEmpty(frame.expectedLoaders)
+
+      const rejected = yield* navigate(url, frame)
+      const second = yield* Queue.take(commands)
+      yield* Deferred.fail(second.reply, crashedReply)
+      assert.isTrue(Exit.isFailure(yield* Fiber.await(rejected)))
+      assert.isEmpty(frame.pendingNavigates)
+
+      const removed = yield* navigate(url, frame)
+      const third = yield* Queue.take(commands)
+      yield* Deferred.succeed(third.reply, { frameId: "child", loaderId: "unseen" })
+      yield* Fiber.join(removed)
+      assert.isTrue(frame.expectedLoaders.has("unseen"))
+      Tree.removeFrame(state, frame, new Target.FrameDetached({}), "test")
+      assert.isEmpty(frame.expectedLoaders)
+    }).pipe(Effect.scoped))
+
+  it.effect("forgets unused loader and same-document reservations when the caller stops waiting", () =>
+    Effect.gen(function*() {
+      const { main, commands, navigate } = yield* navigationHarness()
+      const scope = yield* Scope.make()
+      const goto = yield* navigate(`${origin}/page`, main, scope)
+      const first = yield* Queue.take(commands)
+      yield* Deferred.succeed(first.reply, { frameId: "T1", loaderId: "unseen" })
+      yield* Fiber.join(goto)
+      const fragment = yield* navigate(`${origin}/page#fragment`, main, scope)
+      const second = yield* Queue.take(commands)
+      yield* Deferred.succeed(second.reply, { frameId: "T1" })
+      yield* Fiber.join(fragment)
+      assert.isTrue(main.expectedLoaders.has("unseen"))
+      assert.lengthOf(main.expectedSameDocument.list, 1)
+      yield* Scope.close(scope, Exit.void)
+      assert.isEmpty(main.expectedLoaders)
+      assert.isEmpty(main.expectedSameDocument.list)
     }).pipe(Effect.scoped))
 })
 
