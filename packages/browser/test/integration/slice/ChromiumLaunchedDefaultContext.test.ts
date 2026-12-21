@@ -20,27 +20,49 @@ launchedDefaultContext(
   ["bypassCSP", "interception.auth", "downloads", "acceptInsecureCerts", "userContexts.proxy.credentials"]
 )
 
-it.effect("refuses to fetch a paused request on the host when the launch's arguments set a proxy", () =>
-  Effect.gen(function*() {
-    const page = yield* Browser.newPage()
-    const fetched = yield* Deferred.make<unknown, unknown>()
-    yield* page.route("http://site.example.test/", (paused) =>
-      Route.fetch(paused).pipe(
-        Effect.flip,
-        Deferred.into(fetched),
-        Effect.andThen(Route.fulfill(HttpServerResponse.text("decided")))
-      ))
-    yield* page.goto("http://site.example.test/")
-    const error = yield* Deferred.await(fetched)
-    assert(Route.isRouteError(error) && error.reason._tag === "Unsupported")
-    assert.strictEqual(error.reason.capability, "interception.fetch.networkPolicy")
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(
-      Chromium.layer({ executablePath: chromium.executable, args: ["--proxy-server=http://127.0.0.1:9"] }).pipe(
-        Layer.provide(NodeServices.layer)
-      )
-    ),
-    // The refusal comes before any host request
-    Effect.provideService(HttpClient.HttpClient, HttpClient.make(() => Effect.die("the host sent the request")))
-  ), 60_000)
+for (const source of ["arguments", "explicit environment", "inherited environment"] as const) {
+  it.effect(
+    `refuses to fetch a paused request on the host when the launch's ${source} sets a proxy`,
+    () =>
+      Effect.scoped(Effect.gen(function*() {
+        const proxy = "http://127.0.0.1:9"
+        if (source === "inherited environment") {
+          yield* Effect.acquireRelease(
+            Effect.sync(() => {
+              const previous = process.env.http_proxy
+              process.env.http_proxy = proxy
+              return previous
+            }),
+            (previous) =>
+              Effect.sync(() => {
+                if (previous === undefined) delete process.env.http_proxy
+                else process.env.http_proxy = previous
+              })
+          )
+        }
+        const backend = Chromium.layer({
+          executablePath: chromium.executable,
+          args: source === "arguments" ? [`--proxy-server=${proxy}`] : undefined,
+          env: source === "explicit environment" ? { ...process.env, http_proxy: proxy } : undefined
+        }).pipe(Layer.provide(NodeServices.layer))
+        yield* Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const fetched = yield* Deferred.make<unknown, unknown>()
+          yield* page.route("http://site.example.test/", (paused) =>
+            Route.fetch(paused).pipe(
+              Effect.flip,
+              Deferred.into(fetched),
+              Effect.andThen(Route.fulfill(HttpServerResponse.text("decided")))
+            ))
+          yield* page.goto("http://site.example.test/")
+          const error = yield* Deferred.await(fetched)
+          assert(Route.isRouteError(error) && error.reason._tag === "Unsupported")
+          assert.strictEqual(error.reason.capability, "interception.fetch.networkPolicy")
+        }).pipe(
+          Effect.provide(backend),
+          Effect.provideService(HttpClient.HttpClient, HttpClient.make(() => Effect.die("the host sent the request")))
+        )
+      })),
+    60_000
+  )
+}

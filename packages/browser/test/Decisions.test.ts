@@ -31,6 +31,7 @@ import * as Redacted from "effect/Redacted"
 import * as Scope from "effect/Scope"
 import { TestClock } from "effect/testing"
 import * as http from "node:http"
+import { gzipSync } from "node:zlib"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as Fake from "../src/internal/fake.ts"
@@ -572,13 +573,14 @@ describe("Route.fetch", () => {
   it.effect("follows a redirect to the exact query its Location gives", () => {
     const fixture = routed()
     const destination = "https://example.com/file?download&name=a%20b&signature=x~y%2Fz"
+    const initial = `${original}?prior=discard#old`
     const requested: Array<string> = []
     const client = HttpClient.make((request, url) =>
       Effect.sync(() => {
         requested.push(url.href)
         return HttpClientResponse.fromWeb(
           request,
-          url.href === original
+          url.href === initial
             ? new Response(null, { status: 307, headers: { location: destination } })
             : new Response("done")
         )
@@ -586,9 +588,37 @@ describe("Route.fetch", () => {
     )
     return run(fixture, client, (paused) =>
       Effect.gen(function*() {
-        yield* Route.fetch(paused)
-        assert.deepStrictEqual(requested, [original, destination])
+        yield* Route.fetch(paused, {
+          change: (request) =>
+            request.pipe(HttpClientRequest.setUrlParam("prior", "discard"), HttpClientRequest.setHash("old"))
+        })
+        assert.deepStrictEqual(requested, [initial, destination])
       }))
+  })
+
+  it.effect("keeps the bytes and headers of a client that returns a still-encoded response", () => {
+    const fixture = routed()
+    const bytes = Uint8Array.from(gzipSync("encoded by the server"))
+    const source = new Response(bytes, {
+      headers: { "content-encoding": "gzip", "content-length": String(bytes.length) }
+    })
+    const client = HttpClient.make((request) => Effect.succeed(HttpClientResponse.fromWeb(request, source)))
+    const options = { maxRedirects: 0, responseBodyEncoding: "encoded" } as const
+    return Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* page.route(original, (paused) =>
+        Route.fetch(paused, options).pipe(
+          Effect.flatMap((response) => {
+            assert.isFalse(source.bodyUsed)
+            return Route.fulfill(HttpServerResponse.fromClientResponse(response))
+          })
+        ))
+      const [decision] = yield* fixture.pause(page, original)
+      assert(decision?._tag === "Fulfill")
+      assert.strictEqual(decision.headers["content-encoding"], "gzip")
+      assert.strictEqual(decision.headers["content-length"], String(bytes.length))
+      assert.deepStrictEqual(decision.body, bytes)
+    }).pipe(Effect.provide(fixture.connection), Effect.provideService(HttpClient.HttpClient, client))
   })
 
   it.effect("continues without retaining the paused handle or installing fetch cleanup", () => {
