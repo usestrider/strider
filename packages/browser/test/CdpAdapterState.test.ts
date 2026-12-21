@@ -828,6 +828,12 @@ describe("CDP beforeunload refusal", () => {
       const { close, open, outcomes, page, renderer, resume, start, state, stop } = yield* heldRenderer
       const reload = start("T1", "reload", "reload", 1)
       open("T1", 2)
+      const joinedRefusal = yield* Deferred.make<void>()
+      State.addCloseRequest(page, {
+        reason: new Target.PageClosed({ by: "command", reason: "joined" }),
+        refusal: joinedRefusal,
+        acknowledged: 3
+      })
       // A busy client sends the close once Chromium has ended the reload's attempt, and before it reads that the
       // dialog closed
       const refusal = yield* Deferred.make<void>()
@@ -836,15 +842,16 @@ describe("CDP beforeunload refusal", () => {
         refusal
       }
       State.addCloseRequest(page, later)
-      stop("T1", 3)
-      close("T1", false, 4)
+      stop("T1", 4)
+      close("T1", false, 5)
       yield* state.buffer.flush
-      later.acknowledged = 5
+      later.acknowledged = 6
       // No navigation is pending, so only the close can have opened this prompt
-      open("T1", 6)
+      open("T1", 7)
       yield* state.buffer.flush
       assert.deepStrictEqual(outcomes(), [[reload.id, { _tag: "Canceled", reason: "beforeunload" }]])
-      close("T1", true, 7)
+      assert.isTrue(yield* Deferred.isDone(joinedRefusal))
+      close("T1", true, 8)
       yield* Deferred.succeed(renderer, undefined)
       yield* Deferred.succeed(resume, undefined)
       yield* state.buffer.flush

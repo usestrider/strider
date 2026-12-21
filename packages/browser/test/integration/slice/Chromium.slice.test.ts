@@ -139,7 +139,7 @@ describe("Chromium reload with beforeunload", () => {
 
 describe("Chromium beforeunload shared by a reload and a later request", () => {
   /** A page whose reload is held by an open `beforeunload` prompt, which `dismiss` answers. */
-  const heldReload = Effect.fnUntraced(function*(acceptNext = false) {
+  const heldReload = Effect.fnUntraced(function*(nextDecision?: "accept" | "hold") {
     const { origin } = yield* site
     const page = yield* Browser.newPage()
     const html = `<button onclick="document.body.dataset.marker = 'edited'">Edit</button>
@@ -148,18 +148,25 @@ describe("Chromium beforeunload shared by a reload and a later request", () => {
     yield* page.getByRole("button", { name: "Edit" }).click()
     const opened = yield* Deferred.make<void>()
     const dismiss = yield* Deferred.make<void>()
+    const nextOpened = yield* Deferred.make<void>()
+    const dismissNext = yield* Deferred.make<void>()
     const prompts: Array<string> = []
     yield* Dialog.handle(page, (dialog) =>
       Effect.gen(function*() {
         prompts.push(dialog._tag)
-        if (acceptNext && prompts.length > 1) return yield* Dialog.acceptAll(dialog)
-        yield* Deferred.succeed(opened, undefined)
-        yield* Deferred.await(dismiss)
+        if (prompts.length > 1 && nextDecision === "accept") return yield* Dialog.acceptAll(dialog)
+        if (prompts.length > 1 && nextDecision === "hold") {
+          yield* Deferred.succeed(nextOpened, undefined)
+          yield* Deferred.await(dismissNext)
+        } else {
+          yield* Deferred.succeed(opened, undefined)
+          yield* Deferred.await(dismiss)
+        }
         return yield* Dialog.dismissAll(dialog)
       }))
     const reload = yield* page.reload().pipe(Deadline.within("2 seconds"), Effect.flip, Effect.forkChild)
     yield* Deferred.await(opened).pipe(Deadline.within("2 seconds"))
-    return { page, dismiss, prompts, reload, next: `${origin}/fixture?html=next` }
+    return { page, dismiss, nextOpened, dismissNext, prompts, reload, next: `${origin}/fixture?html=next` }
   })
 
   layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
@@ -200,7 +207,7 @@ describe("Chromium beforeunload shared by a reload and a later request", () => {
 
     it.effect("closes by command when a second beforeunload is accepted after DialogClose", () =>
       Effect.scoped(Effect.gen(function*() {
-        const { page, dismiss, prompts, reload } = yield* heldReload(true)
+        const { page, dismiss, prompts, reload } = yield* heldReload("accept")
         const closedPrompt = yield* DialogClose.next(page)
         yield* Deferred.succeed(dismiss, undefined)
         const refused = yield* closedPrompt.pipe(Deadline.within("2 seconds"))
@@ -217,6 +224,34 @@ describe("Chromium beforeunload shared by a reload and a later request", () => {
         const canceled = yield* Fiber.join(reload)
         assert(Page.isPageError(canceled) && canceled.reason._tag === "NavigationCanceled", String(canceled))
         assert.strictEqual(canceled.reason.why, "beforeunload")
+      })))
+
+    it.effect("refuses a replacement navigation at a second prompt and leaves the document usable", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { page, dismiss, next, nextOpened, dismissNext, prompts } = yield* heldReload("hold")
+        const closedPrompt = yield* DialogClose.next(page)
+        yield* Deferred.succeed(dismiss, undefined)
+        yield* closedPrompt.pipe(Deadline.within("2 seconds"))
+
+        const goto = yield* page.goto(next).pipe(Deadline.within("2 seconds"), Effect.flip, Effect.forkChild)
+        yield* Deferred.await(nextOpened).pipe(Deadline.within("2 seconds"))
+        const replacement = yield* page.goto(`${next}-replacement`).pipe(
+          Deadline.within("2 seconds"),
+          Effect.flip,
+          Effect.forkChild
+        )
+        const superseded = yield* Fiber.join(goto)
+        assert(Page.isPageError(superseded) && superseded.reason._tag === "NavigationSuperseded", String(superseded))
+
+        yield* Deferred.succeed(dismissNext, undefined)
+        const refused = yield* Fiber.join(replacement)
+        assert(Page.isPageError(refused) && refused.reason._tag === "NavigationCanceled", String(refused))
+        assert.strictEqual(refused.reason.why, "beforeunload")
+        const marker = yield* page.evaluateInMainWorld(() => document.body.dataset.marker).pipe(
+          Deadline.within("1 second")
+        )
+        assert.strictEqual(marker, "edited")
+        assert.deepStrictEqual(prompts, ["BeforeUnload", "BeforeUnload"])
       })))
   })
 })
