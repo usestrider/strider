@@ -9,6 +9,8 @@
 // - a project with only the packages and their peers installed imports every subpath under Node, type-checks an
 //   import of each with `moduleResolution: "nodenext"`, and runs `strider --help`, which, without its optional
 //   peer `@effect/platform-node`, says to install it.
+// - the entry points 1.0 keeps stable import with Effect's experimental `effect/encoding/Zip` unresolvable, without
+//   trying to resolve it, so a change to that module reaches only the operations that read or write an archive.
 // - `packages/cli`, the command to install globally, packs its bin and `LICENSE`, and is the one package with
 //   `dependencies`, the library and what the command runs on, so it runs under pnpm's isolated layout, as a global
 //   install lays it out, where the library's optional peer would otherwise never be linked. It also runs with Bun
@@ -72,6 +74,105 @@ const subpaths = (pkg, files) => {
   }
   return [...found].map(([key, target]) => ({ key, target }))
 }
+
+/**
+ * The entry points 1.0 keeps stable, by package: what must load without Effect's experimental `Zip`. Har, Ledger and
+ * Trace stay experimental, and so do the subpaths left out here.
+ */
+export const stableEntryPoints = {
+  "@usestrider/browser": [
+    ".",
+    ...[
+      "AriaPattern",
+      "AriaRole",
+      "AutoResolution",
+      "Binding",
+      "Browser",
+      "BrowserWorker",
+      "Capability",
+      "Condition",
+      "ConsoleMessage",
+      "CookieJar",
+      "Deadline",
+      "Declaration",
+      "Device",
+      "Diagnostics",
+      "Dialog",
+      "DialogClose",
+      "Download",
+      "Emulation",
+      "Expect",
+      "FileChooser",
+      "FileInput",
+      "FilePath",
+      "Frame",
+      "InitScript",
+      "JSHandle",
+      "Keyboard",
+      "LaunchProfile",
+      "Locator",
+      "MonotonicInstant",
+      "Mouse",
+      "NetworkConnection",
+      "NetworkRequest",
+      "NetworkRequestEnd",
+      "NetworkResponse",
+      "Operation",
+      "OriginStorage",
+      "Page",
+      "PageClock",
+      "PageLifecycle",
+      "PageNavigation",
+      "Pixels",
+      "Popup",
+      "Reason",
+      "Route",
+      "ScriptTag",
+      "Snapshot",
+      "StorageState",
+      "StyleTag",
+      "Subscription",
+      "Target",
+      "UncaughtException",
+      "Url",
+      "UserContext",
+      "VideoWriter",
+      "Watchable",
+      "WebAuthn",
+      "WebSocketObservation",
+      "WebSocketRoute"
+    ].map((module) => `./${module}`),
+    "./bidi/Bidi",
+    "./chromium/Chromium",
+    "./firefox/Firefox",
+    "./webkit/WebKit",
+    "./cli/CurrentSession",
+    "./cli/Segment",
+    "./protocol/SocketConnector",
+    "./test/TestRun"
+  ]
+}
+
+/** The experimental module the stable entry points must not load. */
+const experimentalZip = { specifier: "effect/encoding/Zip", file: /\/effect\/dist\/encoding\/Zip\.js$/ }
+
+// A loader hook that refuses Zip, by its specifier or by the file another specifier resolves to, such as a barrel's
+// `./Zip.js`, and records each attempt, one line each, in the file `STRIDER_ZIP_ATTEMPTS` names
+const zipRefusingHook = `import * as fs from "node:fs"
+const record = (attempt) => fs.appendFileSync(process.env.STRIDER_ZIP_ATTEMPTS, attempt + "\\n")
+export const resolve = async (specifier, context, nextResolve) => {
+  if (specifier === ${JSON.stringify(experimentalZip.specifier)}) {
+    record(specifier + " from " + context.parentURL)
+    throw new Error("pack-check refuses " + specifier)
+  }
+  const resolved = await nextResolve(specifier, context)
+  if (${experimentalZip.file}.test(resolved.url)) {
+    record(specifier + " (" + resolved.url + ") from " + context.parentURL)
+    throw new Error("pack-check refuses " + resolved.url)
+  }
+  return resolved
+}
+`
 
 const failures = []
 const fail = (message) => failures.push(message)
@@ -179,6 +280,47 @@ export const packCheck = (root) => {
     } catch (error) {
       const lines = String(error.stderr || error.message).trim().split("\n")
       fail(`importing the subpaths under Node:\n${lines.slice(0, 12).join("\n")}`)
+    }
+    // The stable entry points import, each in a Node of its own, with Zip refused and no attempt to resolve it
+    fs.writeFileSync(path.join(consumer, "zip-refusing-hook.mjs"), zipRefusingHook)
+    fs.writeFileSync(
+      path.join(consumer, "zip-refusing-register.mjs"),
+      `import { register } from "node:module"\nregister("./zip-refusing-hook.mjs", import.meta.url)\n`
+    )
+    const loadedZip = []
+    for (const [name, entries] of Object.entries(stableEntryPoints)) {
+      if (!packed.some((each) => each.name === name)) {
+        fail(`${name}: has stable entry points listed but isn't packed`)
+        continue
+      }
+      for (const entry of entries) {
+        const specifier = entry === "." ? name : `${name}/${entry.slice(2)}`
+        const attempts = path.join(work, "zip-attempts")
+        fs.rmSync(attempts, { force: true })
+        let failed
+        try {
+          run("node", [
+            "--import",
+            "./zip-refusing-register.mjs",
+            "--input-type=module",
+            "-e",
+            `await import(${JSON.stringify(specifier)})`
+          ], {
+            cwd: consumer,
+            env: { ...process.env, STRIDER_ZIP_ATTEMPTS: attempts }
+          })
+        } catch (error) {
+          failed = String(error.stderr || error.message).trim().split("\n").find((line) => /Error/.test(line))
+        }
+        const tried = fs.existsSync(attempts) ? fs.readFileSync(attempts, "utf8").trim().split("\n") : []
+        if (tried.length > 0) loadedZip.push(`${specifier}: ${tried.length} attempt(s), first ${tried[0]}`)
+        else if (failed !== undefined) loadedZip.push(`${specifier}: failed to import: ${failed}`)
+      }
+    }
+    if (loadedZip.length > 0) {
+      fail(
+        `stable entry points that load ${experimentalZip.specifier}, or fail without it:\n  ${loadedZip.join("\n  ")}`
+      )
     }
     fs.writeFileSync(path.join(consumer, "imports.ts"), fs.readFileSync(path.join(consumer, "imports.mjs"), "utf8"))
     fs.writeFileSync(
