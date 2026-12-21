@@ -2076,6 +2076,14 @@ never request a feature gain no interception, injected instrumentation, per-acti
 state for it. Additions must include paired default-path benchmarks so review can assess their cost. Reject
 always-on preparation for optional features: unused capabilities must not slow existing automation.
 
+## HTTP clients share a context's cookies
+
+A program opts into a context's cookie jar by wrapping its existing Effect HTTP client. This keeps transport
+configuration, response body lifetime and request execution with that client while making cookie writes visible to
+the browser before the response returns. The browser stays out of these requests, so nothing is installed in a
+context and no request state is retained for cookie sharing, following [Pay for what you use](#pay-for-what-you-use).
+A separate request service would duplicate the client's configuration and ownership.
+
 ## Console arguments on a scoped subscription
 
 A console message stays a value, kept in the event log, and its arguments come only through a subscription to
