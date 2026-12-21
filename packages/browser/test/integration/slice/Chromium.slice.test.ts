@@ -6,7 +6,7 @@ import { locatorHandlers } from "./locatorHandlers.ts"
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, Expect, Page } from "@usestrider/browser"
+import { Browser, Deadline, Dialog, Expect, Page } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
@@ -103,6 +103,36 @@ baseUrl("Chromium", backend)
 stalledNavigation("Chromium", backend)
 childFrames("Chromium", backend)
 pendingNavigation("Chromium", backend)
+
+describe("Chromium reload with beforeunload", () => {
+  layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
+    it.effect("evaluates in the original document after dismissing beforeunload during reload", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* Browser.newPage()
+        const html = `<button onclick="document.body.dataset.marker = 'edited'">Edit</button>
+          <script>window.addEventListener("beforeunload", (event) => event.preventDefault())</script>`
+        yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(html)}`, { waitUntil: "load" })
+        yield* page.getByRole("button", { name: "Edit" }).click()
+
+        const prompts: Array<string> = []
+        const staying = yield* Dialog.handle(page, (dialog) =>
+          Effect.suspend(() => {
+            prompts.push(dialog._tag)
+            return Dialog.dismissAll(dialog)
+          }))
+        // Check that the original document is usable even when the reload fails.
+        yield* page.reload().pipe(Deadline.within("2 seconds"), Effect.exit)
+        yield* staying.handled.waitFor((count) => count === 1).pipe(Deadline.within("2 seconds"))
+        assert.deepStrictEqual(prompts, ["BeforeUnload"])
+
+        const marker = yield* page.evaluateInMainWorld(() => document.body.dataset.marker).pipe(
+          Deadline.within("2 seconds")
+        )
+        assert.strictEqual(marker, "edited")
+      })))
+  })
+})
 
 describe("Chromium error document reload", () => {
   layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
