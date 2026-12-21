@@ -1,0 +1,21 @@
+{
+  "spec": "browsingContext.GetTreeParameters has maxDepth and root, and no other member (editor's draft at f922e6a).",
+  "wire": "Firefox 158.0 also takes the extension parameter \"moz:scope\": \"chrome\", which lists the browser's own chrome contexts instead of its content ones, when it is launched with --remote-allow-system-access; without the flag it fails with unsupported operation, System access is required.",
+  "evidence": "Probed 2026-12-01 on Firefox 158.0 launched with --remote-allow-system-access: browsingContext.getTree {\"moz:scope\":\"chrome\"} returned the browser window's context at chrome://browser/content/browser.xhtml; launched without it, the same command failed with unsupported operation: System access is required.",
+  "operations": [
+    {
+      "op": "add",
+      "path": "/shapes/browsingContext#GetTreeParameters/members/moz:scope",
+      "value": {
+        "type": {
+          "_tag": "Literal",
+          "value": "chrome"
+        },
+        "optional": true,
+        "traits": {
+          "status": "stable"
+        }
+      }
+    }
+  ]
+}

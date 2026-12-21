@@ -1,16 +1,19 @@
 ---
 title: Expectations and reads
-description: Expectations before reads, the matchers, conditions of your own, accessibility trees, the reads, watchable state, and functions run in the page.
+description: Checking a page, and reading values from it.
 order: 3
 ---
 
-A check that reads the page once can run before the page catches up, and pass or fail by timing. An expectation
-waits until the page is right, so a read after it gets the value you meant.
+An expectation, such as `Expect.toHaveText`, retries on each change to the page until it passes or the deadline
+does. A read, such as `readText`, `isChecked`, or [`page.title`](/docs/first-program#reads), says what's true now,
+and never waits or retries for matches. When a cross-document navigation is already pending in the target frame (or an
+ancestor, including the main frame), reads, expectations, and page or frame evaluations wait on every browser for that
+navigation to end before running on the resulting document; if the deadline passes first, reads and evaluations fail
+with a [`Timeout`](/docs/deadlines#timeouts) naming the pending navigation, and expectations record it in
+`ExpectationFailed.history`. A child frame's navigation doesn't block the main frame or sibling frames, and
+same-document navigations don't wait.
 
 ## Expectations before reads
-
-- **An expectation** (`Expect.to*`) retries on each change to the page until it passes or the deadline does.
-- **A read** (`readText`, `count`, `isChecked`, [`page.title`](/docs/first-program#reads)) says what's true now. It never waits or retries.
 
 Expect the state you need, then read the value:
 
@@ -27,23 +30,145 @@ const cartTotal = Effect.fn("cartTotal")(function*(page: Page.Page) {
 
 ## The matchers
 
-Each matcher takes a locator, except `toHaveURL` and `toHaveTitle`, which take the page:
+Each matcher takes a locator, except `toHaveURL` and `toHaveTitle`, which take the page, and `toMatchAria`, which takes either:
 
 | Matcher                                        | Passes when                                                      |
 | ---------------------------------------------- | ---------------------------------------------------------------- |
+| `toBeAttached`, `toBeDetached` | exactly one connected element, including hidden elements; or no elements |
 | `toBeVisible`, `toBeHidden`                    | exactly one element matches and is visible; or no match is visible, however many match |
 | `toBeEnabled`, `toBeDisabled`                  | the element is enabled, or disabled                              |
-| `toBeChecked`, `toBeFocused`, `toBeEditable`   | it's checked; it has focus, through open shadow roots; it's editable |
-| `toHaveText(expected)`                         | its text is `expected`, or for a list, each match's in order      |
-| `toContainText(expected)`                      | its text contains `expected`                                     |
+| `toBeChecked(options?)` | it's checked, or unchecked or indeterminate as `options` asks |
+| `toBeFocused`, `toBeEditable` | it has focus, or is a shadow host whose tree holds focus; it's editable |
+| `toBeInViewport(options?)` | one element intersects the viewport at the requested ratio |
+| `toHaveText(expected, options?)`               | its text is `expected`, or for a list, each match's in order      |
+| `toHaveClass(expected)` | its full class string matches, or for a list, each element’s in order |
+| `toContainClass(expected)` | its classes include each named class, in any order, or for a list, each element’s in order |
+| `toContainText(expected, options?)`            | its text contains `expected`, or a list's entries are in matches, in order |
+| `toBeEmpty` | the field value is empty, or other element text is only whitespace |
+| `toHaveAccessibleName(expected, options?)` | its accessible name matches; `ignoreCase` overrides regex flags |
+| `toHaveAccessibleDescription(expected, options?)` | its accessible description matches; `not` negates the comparison |
+| `toHaveAccessibleErrorMessage(expected, options?)` | its error message, empty unless it's invalid, matches; `not` negates the comparison |
 | `toHaveValue(expected)`                        | a form control's value is `expected`                             |
-| `toHaveAttribute(name, expected?)`             | it has the attribute, with that value if given                   |
+| `toHaveValues(expected)` | one multiple select has the selected values in option order |
+| `toHaveAttribute(name, expected?, options?)`   | it has the attribute, with that value if given                   |
+| `toHaveRole(expected)`                         | its computed ARIA role equals the string exactly                 |
+| `toHaveCSS(name, expected, options?)`          | its computed CSS property matches an exact string or regular expression |
+| `toHaveJSProperty(path, expected, options?)` | a JavaScript property, read in the page's own world, deeply equals `expected` |
 | `toHaveCount(n)`                               | exactly `n` elements match                                       |
-| `toMatchAria(pattern)`                         | its accessibility tree matches a pattern                         |
-| `toHaveURL(expected)`, `toHaveTitle(expected)` | the page's URL or title matches                                  |
+| `toMatchAria(pattern, options?)`               | its accessibility tree matches a pattern; `not` waits for it not to |
+| `toSatisfy(fn, ...args)`                       | a function you pass returns `true` on the element, in the page   |
+| `toHaveURL(expected, options?)`, `toHaveTitle(expected)` | the page's URL or title matches                        |
+
+Roles can be implicit, such as a button's `button` role, or set with `role`. Role assertions compare exact,
+case-sensitive strings, so `switch` does not match `checkbox`. Plain elements such as `div` have the shared engine's
+`generic` role; Playwright reports no role for them. Role assertions share presentation conflict resolution and
+required-child inheritance with role locators and snapshots. Tabindex focusability follows HTML integer parsing:
+ASCII whitespace, an optional sign, and leading digits are accepted, with trailing text ignored. Thus `2abc` counts
+as focusable and non-ASCII leading whitespace does not, unlike pinned Playwright's number conversion.
+They include hidden elements and retry missing or
+multiple matches until the deadline, reporting the role or match count if they fail:
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const saveRole = Effect.fn("saveRole")(function*(page: Page.ReadonlyPage) {
+  yield* page.getByTestId("save").pipe(Expect.toHaveRole("button"))
+  yield* page.locator("div#container").pipe(Expect.toHaveRole("generic"))
+})
+```
+
+Attachment does not require visibility. Use detachment to wait for removal rather than hiding; multiple matches retry until the deadline and failures record their match counts.
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const waitForRemoval = Effect.fn("waitForRemoval")(function*(page: Page.ReadonlyPage) {
+  yield* page.locator("#status").pipe(Expect.toBeAttached)
+  yield* page.locator("#spinner").pipe(Expect.toBeDetached)
+})
+```
 
 An element with `opacity: 0` on itself or any ancestor counts as hidden: `toBeVisible` waits for it to
 become visible, and `toBeHidden` passes. Actions can accept transparent elements; see [action checks](/docs/pages/actions#checks).
+Inside a frame, `toBeVisible` and `toBeHidden` also respond when an embedding iframe changes visibility, including
+across origins. If an iframe hides while `toBeVisible` is waiting, the assertion stays pending until the target and
+all its embedding iframes are visible.
+Expectations on locators with `filter({ visible: true })` or `filter({ visible: false })` also recheck when an
+embedding iframe changes visibility. For example, a count of visible buttons can reach zero when their iframe hides.
+
+Use `toBeInViewport` when an element can exist outside the visible area. It waits for an intersection without scrolling the page:
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const cardInView = Effect.fn("cardInView")(function*(page: Page.ReadonlyPage) {
+  const card = page.getByRole("article")
+  yield* card.pipe(Expect.toBeInViewport())
+  yield* card.pipe(Expect.toBeInViewport({ ratio: 0.5 }))
+  yield* card.pipe(Expect.toBeInViewport({ inViewport: false }))
+})
+```
+
+The default ratio is zero, which requires some positive intersection. A requested ratio includes equality with a small floating-point tolerance. Ancestor clipping counts; opacity and overlapping elements do not. An element with `display: contents` has no box of its own, so what it renders is measured instead: its children's boxes and its text's lines. Its text is measured through the nearest element with a box that holds it, and three cases make that ratio approximate: text that overflows that element's box isn't clipped by its ancestors; that element's own overflow clip is approximate when it is rotated or skewed; and with a `clip-path` on that element, a hit test probes the centre of each line's remaining part after that element's native intersection and overflow clip, so `pointer-events: none` on it hides the text, and where the browser's observer doesn't clip a target by its own `clip-path` (Firefox and WebKit) or a non-rectangular clip leaves that part's centre inside or outside the shape, that remaining part counts as wholly shown or wholly hidden. `inViewport` defaults to `true`; set it to `false` to wait for the inverse, including a missing element. Multiple matches retry until the locator narrows to one (or disappears for the inverse). Failures include the observed ratio or match count. The observer is released when the expectation ends.
+
+`toBeChecked` waits for a checked element. Pass `checked: false` to wait for an unchecked one, or `indeterminate: true` for the mixed state of a "select all" box:
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const selectAll = Effect.fn("selectAll")(function*(page: Page.ReadonlyPage) {
+  const box = page.getByRole("checkbox", { name: "Select all" })
+  yield* box.pipe(Expect.toBeChecked)
+  yield* box.pipe(Expect.toBeChecked({ checked: false }))
+  yield* box.pipe(Expect.toBeChecked({ indeterminate: true }))
+})
+```
+
+The mixed state is a checkbox input whose `indeterminate` property is set, or `aria-checked="mixed"` on a `checkbox`, `menuitemcheckbox`, `option`, or `treeitem`; a `radio`, `menuitemradio`, or `switch` has none. `checked` and `unchecked` read what `isChecked` reads. `indeterminate: true` can't be combined with `checked`. A failure reports the element as `"checked"`, `"unchecked"`, `"indeterminate"`, or `"not checkable"`.
+
+`toHaveClass` compares the whole class string, preserving spacing and class order. `toContainClass` splits its string on ASCII whitespace, as the `class` attribute is, and checks that each name is one of the element's classes, whatever the others and their order. Missing class attributes count as empty strings; an array also checks the number of matches. Scalar checks retry until exactly one element matches.
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const checkClasses = Effect.fn("checkClasses")(function*(page: Page.ReadonlyPage) {
+  yield* page.getByTestId("status").pipe(Expect.toHaveClass("status ready"))
+  yield* page.getByRole("listitem").pipe(Expect.toHaveClass(["selected", /^pending/]))
+  yield* page.getByTestId("status").pipe(Expect.toContainClass("ready"))
+})
+```
+
+`Expect.toBeEmpty` waits for one match with an empty input or textarea value, or only whitespace
+in another element's text. Whitespace in a field value counts as nonempty; missing or multiple
+matches retry until the deadline.
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const cleared = Effect.fn("cleared")(function*(page: Page.Page) {
+  yield* page.getByLabel("Search").pipe(Expect.toBeEmpty)
+})
+```
+
+
+Selected values match exactly, including whitespace, or by regular expression, in option order.
+`toHaveValues([])` waits for an empty selection; the locator must still match one `<select multiple>`.
+Labels resolve to their associated control. Other controls fail with expectation evidence at the deadline.
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const checkColors = Effect.fn("checkColors")(function*(page: Page.ReadonlyPage) {
+  yield* page.getByLabel("Colors").pipe(Expect.toHaveValues(["red", /^green$/]))
+})
+```
 
 A string `toHaveText` matches the whole text; a `RegExp` is tested; an array matches each match's text, in order.
 `toBeHidden` also passes when nothing matches, so it waits for something to go away:
@@ -63,6 +188,134 @@ const searchHerons = Effect.fn("searchHerons")(function*(page: Page.Page) {
 })
 ```
 
+`toContainText` with a list passes when each entry is contained in a match after the one the entry before it was
+in, so it can skip matches between them. `ignoreCase` on `toHaveText`, `toContainText`, `toHaveAttribute`, and
+`toHaveURL` compares strings without case, whatever the browser's locale, and sets a regular expression's `i`
+flag, or clears it when `false`. `useInnerText` on `toHaveText` and `toContainText` reads the rendered `innerText`,
+which leaves out hidden descendants that the text content keeps; it depends on layout, so browsers can differ. An
+element that isn't HTML, such as an SVG one, has no `innerText`, so its text content is read.
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const checkResults = Effect.fn("checkResults")(function*(page: Page.ReadonlyPage) {
+  const results = page.getByRole("list", { name: "Results" }).getByRole("listitem")
+  yield* results.pipe(
+    Expect.toContainText(["grey", "great blue"], { ignoreCase: true })
+  )
+  yield* page.getByRole("status").pipe(
+    Expect.toHaveText("2 results", { useInnerText: true })
+  )
+  yield* page.pipe(Expect.toHaveURL(/q=HERON/, { ignoreCase: true }))
+})
+```
+
+`toHaveURL` passes as soon as the URL matches, when the new document has only committed. `waitUntil` waits for the
+document to reach a load state too: `"domContentLoaded"` once its HTML is parsed, and `"load"` once its stylesheets,
+images, and other resources have loaded. It is checked again whenever the URL or the document changes, and a
+failure reports each URL with its document's `readiness`. An invalid load state dies with an `Error` naming
+`waitUntil` when the expectation runs.
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const openOrders = Effect.fn("openOrders")(function*(page: Page.Page) {
+  yield* page.getByRole("link", { name: "Orders" }).click()
+  yield* page.pipe(Expect.toHaveURL(/\/orders$/, { waitUntil: "load" }))
+})
+```
+
+Use an accessible-name expectation to check what assistive technology calls a control, including names from labels
+and ARIA references. Strings match the whole name with whitespace normalized; `ignoreCase` overrides a regular
+expression's case flag, and folds a string's case whatever the browser's locale. A hidden element has an empty name, while a hidden label can still name a visible control.
+Roles that prohibit naming, such as paragraph and code, have an empty name even with an ARIA label. So does an
+explicit `role="generic"`, while a plain element such as a `div`, a `span`, or an `a` without `href` keeps its
+`aria-label`, `aria-labelledby`, or `title`.
+Their content can still name another element, and an explicit nameable role overrides the implicit role. Role
+locators use this same name computation. Missing or multiple matches retry until the deadline and report their
+count on failure.
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const saveName = Effect.fn("saveName")(function*(page: Page.ReadonlyPage) {
+  yield* page.getByTestId("save").pipe(Expect.toHaveAccessibleName("Save changes"))
+  yield* Expect.toHaveAccessibleName(page.getByTestId("save"), /save/, {
+    ignoreCase: true
+  })
+})
+```
+
+The accessible description comes from the first of these an element has, even when its text is empty: the elements
+`aria-describedby` names, `aria-description`, a table's caption or a button input's `value` when that isn't the name,
+a `summary` element's content when `aria-label` or `aria-labelledby` gave the name, and last a `title` that isn't
+the name. The accessible error message is the text of the elements `aria-errormessage` names while the element is invalid, and empty otherwise. An element is invalid
+when its `aria-invalid` is anything but blank or `false`, or when the browser's own validation rejects its value. Both compare as names do, take `ignoreCase`, and take `not`, which negates the
+comparison but still needs exactly one match:
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const emailField = Effect.fn("emailField")(function*(page: Page.Page) {
+  const email = page.getByLabel("Email")
+  yield* email.pipe(Expect.toHaveAccessibleDescription("We never share it"))
+  yield* email.pipe(Expect.toHaveAccessibleErrorMessage(""))
+  yield* email.fill("not an address")
+  yield* email.pipe(Expect.toHaveAccessibleErrorMessage("Enter a valid email address"))
+  yield* email.pipe(Expect.toHaveAccessibleErrorMessage("", { not: true }))
+})
+```
+
+Computed CSS includes styles from stylesheets and inheritance, in the browser's serialized form.
+Strings compare exactly, including whitespace; regular expressions keep their flags:
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const styled = Effect.fn("styled")(function*(page: Page.ReadonlyPage) {
+  const notice = page.getByRole("status")
+  yield* notice.pipe(Expect.toHaveCSS("display", "flex"))
+  yield* Expect.toHaveCSS(notice, "color", /^rgb\(/)
+  yield* notice.pipe(Expect.toHaveCSS("display", "none", { not: true }))
+  yield* notice.pipe(Expect.toHaveCSS("content", "\"Ready\"", { pseudo: "before" }))
+})
+```
+
+CSS expectations require exactly one match even with `not: true`. Missing or multiple matches retry until
+the deadline and report the match count; Playwright rejects multiple matches immediately.
+Use `Deadline.within` to bound the expectation. Without options, it compares the element's own computed style.
+
+A JavaScript property is read where the page's own scripts set it, so a value a script assigned to an element is
+seen, and the property can be a dotted path into nested objects. The value is compared by deep equality: Dates by
+time, arrays, Maps and Sets by their entries, and plain objects by their own keys. Because a getter of the page's can
+run during the read, it takes a `Locator` rather than a `ReadonlyLocator`:
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const loaded = Effect.fn("loaded")(function*(page: Page.Page) {
+  const profile = page.locator("#profile")
+  yield* profile.pipe(
+    Expect.toHaveJSProperty("model", { plan: "pro", since: new Date("2026-01-01") })
+  )
+  yield* profile.pipe(Expect.toHaveJSProperty("model.plan", "free", { not: true }))
+  yield* page.getByRole("checkbox").pipe(Expect.toHaveJSProperty("checked", true))
+})
+```
+
+Assigning a property is no change the page reports, so instead of waiting on page events it reads the property
+again every 100 ms, or as `Expect.withChecks` sets. That is also how often a getter of the page's on the path
+runs.
+
+Like CSS expectations, it requires exactly one match even with `not: true`, retries until the deadline, and reports
+the value read or the match count.
+
 A matcher without arguments is the function itself; one with arguments is dual:
 
 ```ts
@@ -81,9 +334,12 @@ const cartSurvivesReload = Effect.fn("cartSurvivesReload")(function*(page: Page.
 })
 ```
 
-A locator's expectation re-checks in the page on each DOM change, `input`, `change` or focus event and animation
-frame, in rounds of up to a second, until the deadline. Nothing is missed between checks; there's no polling
-interval or backoff.
+A locator's expectation returns its first observation without waiting for changes. For `toBeInViewport`, the
+browser measures the element at its next rendering update, so the first observation can be the match count alone;
+the ratio follows as soon as the browser reports it. Later rounds re-check in the
+page on DOM changes, animation frames, and `input`, `change`, or focus events, for up to a second at a time until
+the deadline; `toHaveJSProperty`, which reads as `Expect.withChecks` sets instead, is the exception. A failure keeps the observations received before the deadline; a browser stall before the first
+reply can leave its history empty. Replies received after the deadline cannot change the returned failure.
 
 The first failed expectation stops the rest. To see every failure, collect them with Effect:
 
@@ -99,6 +355,38 @@ const summary = Effect.fn("summary")(function*(page: Page.Page) {
   ], { mode: "result" })
 })
 ```
+
+## Expecting in the page
+
+When the state is something only the page can compute, such as a property a script sets, `Expect.toSatisfy` takes a
+function that runs in the page. It gets the one matching element first, then the arguments you pass, and the
+expectation passes once it returns `true`, or a promise of `true`. Like the other matchers, it checks again each time
+the page signals a change, and waits while nothing or several elements match. Each check reads the page as it is
+then, so a state that comes and goes between two checks isn't seen. While the function is pending, the page's
+[locator handlers](/docs/pages/locator-handlers/) run on each change, one that skips waiting for its trigger to
+disappear at most once per check, and one still running when the function answers finishes before the answer
+counts:
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const videoPlaying = Effect.fn("videoPlaying")(function*(page: Page.Page) {
+  yield* page.locator("video").pipe(
+    Expect.toSatisfy(
+      (video, from: number) =>
+        !(video as HTMLVideoElement).paused &&
+        (video as HTMLVideoElement).currentTime > from,
+      0
+    )
+  )
+})
+```
+
+The function runs in Strider's own world of the page, as `locator.evaluate` does, and its arguments cross the same
+way. If it throws, the expectation fails at once with that error, rather than waiting. On stock WebKit, which gives
+Strider no world of its own, it fails as `Unsupported`. For a check on a value your program reads, use
+`Expect.that`.
 
 ## Expecting anything
 
@@ -119,18 +407,44 @@ const onePage = Condition.and(atLeast(10), Condition.not(atLeast(21))).pipe(
 
 const resultsLoaded = Effect.fn("resultsLoaded")(function*(page: Page.Page) {
   const results = page.getByRole("listitem").count
-  yield* Expect.that(results, onePage).pipe(Expect.withCheckInterval("250 millis"))
+  yield* Expect.that(results, onePage).pipe(
+    Expect.withChecks(Expect.Checks.interval("250 millis"))
+  )
 })
 ```
 
+A polling interval must be positive and fit in finite milliseconds. An invalid interval fails with
+`InvalidInput` before the expectation reads its subject.
+
 A [`Watchable`](#watchables) such as `page.url` re-checks on each change; any other effect re-runs every
-100 ms, or as `Expect.withCheckInterval` sets.
+100 ms, or as `Expect.withChecks` sets. `Expect.Checks.animationFrame(page)` re-runs it after each of the page's
+animation frames, and `Expect.Checks.mutation(page)` after each change to its DOM and only then, which suits a page
+function that reads state a script sets:
+
+```ts
+import { Condition, Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const rendered = Effect.fn("rendered")(function*(page: Page.Page) {
+  const ready = page.evaluateInMainWorld(() =>
+    (window as { ready?: boolean }).ready === true
+  )
+  yield* Expect.that(ready, Condition.make("ready", (value: boolean) => value)).pipe(
+    Expect.withChecks(Expect.Checks.animationFrame(page))
+  )
+})
+```
+
+A page that stops rendering frames, such as a tab in the background, isn't checked again before the deadline. Each
+check is a round trip to the page, so a state that appears and disappears between two checks isn't seen. An interval
+that isn't positive and finite fails with `ExpectError` when the expectation runs.
 
 ## Accessibility trees
 
-Expecting each element alone can't check their order, or that nothing else is there. `toMatchAria` matches a
-region's accessibility tree, its roles, names and order, against a pattern in one expectation. Each node says how
-its children compare: `exactly`, `including` (in order, others allowed between) or `unchecked`:
+`toMatchAria` matches a region's accessibility tree, the roles and names of its elements in order, against a
+pattern. One expectation then checks what expecting each element alone can't: their order, and that nothing else
+is there. Each node says how its children compare: `exactly`, `including` (in order, others allowed between), or
+`unchecked`:
 
 ```ts
 import { AriaPattern, Expect, Page } from "@usestrider/browser"
@@ -153,17 +467,94 @@ const productPage = Effect.fn("productPage")(function*(page: Page.Page) {
 })
 ```
 
+A node pattern can also state a level and states, read as the snapshot shows them (`[level=2]`, `[checked]`,
+`[checked=mixed]`, `[pressed=mixed]`). One left out isn't compared, and `false` requires its absence:
+
+```ts
+import { AriaPattern } from "@usestrider/browser"
+
+const plans = AriaPattern.node("heading", "Plans", AriaPattern.unchecked, { level: 2 })
+const selectAll = AriaPattern.node("checkbox", "All", AriaPattern.unchecked, {
+  checked: "mixed",
+  disabled: false
+})
+```
+
+A page is a subject too: its tree starts at the `document` node, named by the page's title.
+`AriaPattern.anywhere` matches a node at any depth beneath the subject whose children match, so a pattern needn't
+spell out the nodes above what it checks. With `{ not: true }`, the expectation waits until the subject doesn't
+match:
+
+```ts
+import { AriaPattern, Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const todoForm = AriaPattern.anywhere(
+  AriaPattern.including(
+    AriaPattern.node("heading", "todos", AriaPattern.unchecked),
+    AriaPattern.node("textbox", "What needs to be done?", AriaPattern.unchecked)
+  )
+)
+
+const alert = AriaPattern.anywhere(
+  AriaPattern.including(AriaPattern.node("alert", "", AriaPattern.unchecked))
+)
+
+const todoPage = Effect.fn("todoPage")(function*(page: Page.Page) {
+  yield* page.pipe(Expect.toMatchAria(todoForm))
+  yield* page.getByRole("dialog").pipe(Expect.toMatchAria(alert, { not: true }))
+})
+```
+
+Neither a page nor a locator shows a pattern an iframe's contents: the tree stops at the `iframe` node. To match
+inside a frame, locate the subject through [`page.frame`](/docs/pages/locators#frames):
+
+```ts
+import { AriaPattern, Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const cardField = AriaPattern.anywhere(
+  AriaPattern.including(
+    AriaPattern.node("textbox", "Card number", AriaPattern.unchecked)
+  )
+)
+
+const paymentFrame = Effect.fn("paymentFrame")(function*(page: Page.Page) {
+  yield* page.frame(page.locator("#payment")).locator("body").pipe(
+    Expect.toMatchAria(cardField)
+  )
+})
+```
+
 ## Reads
 
 | Read                                  | Gives                                                            |
 | ------------------------------------- | ---------------------------------------------------------------- |
 | `readText`                            | the element's text: the text [`getByText`](/docs/pages/locators#matching-text) matches |
+| [`readInnerText`](/docs/api/browser/Locator#ReadonlyLocator.readInnerText) | an HTML element's `innerText`, as the page lays it out; `WrongElement` on SVG or MathML |
 | `readValue`                           | a form control's value                                           |
 | `readAttribute(name)`                 | an attribute, as an `Option`                                     |
 | `readHtml`                            | the element's `outerHTML`                                        |
-| `isVisible`, `isEnabled`, `isChecked` | what they say, now                                               |
+| `isVisible`, `isEnabled`, `isEditable`, `isChecked` | what they say, now                                               |
 | `count`, `all`                        | how many elements match, and a locator for each                  |
-| `page.title`, `page.readHtml`         | the document's title, and its HTML                               |
+| `page.title`, `page.readHtml()`       | the document's title, and its HTML                               |
+
+`isEditable` reads the same state as `toBeEditable`: a text or settable input, textarea, or
+contenteditable element must be enabled and not read-only. Hidden or inert elements can still read true.
+Other kinds, including selects and ARIA-only textboxes, read false; Playwright accepts more kinds and
+throws for unsupported elements. The `readonly` attribute on a textarea, or on a text, number, date, or time
+input, and the element's `aria-readonly="true"` prevent editing; as in HTML, `readonly` doesn't apply to a
+`color` or `range` input, which stays editable; ARIA tokens are case-sensitive. Contenteditable follows the browser’s `isContentEditable`
+property; WebKit can report false for hidden or inert contenteditable elements.
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const canRename = Effect.fn("canRename")(function*(page: Page.ReadonlyPage) {
+  return yield* page.getByRole("textbox", { name: "Name" }).isEditable
+})
+```
 
 Reads need [exactly one match](/docs/errors#strictness); one that hasn't rendered yet fails with `NoMatch`, so
 expect it first. `count` and `all` take any number, so count what may not be there:
@@ -190,8 +581,9 @@ const savedSettings = Effect.fn("savedSettings")(function*(page: Page.Page) {
 
 ## Watchables
 
-A URL read once misses the redirect after it. A page's status, URL and frames, a download's progress and a
-browser's pages are `Watchable`s, which read the value now, stream its `changes`, or wait for one with `waitFor`:
+A `Watchable` is a read-only view of state that changes, such as a page's URL. Yield it to read the value now,
+stream its `changes`, or wait for a value with `waitFor`, so a redirect after a read isn't missed. A page's status,
+URL, and frames, a download's progress, and a browser's pages are watchables:
 
 ```ts
 import { Page } from "@usestrider/browser"
@@ -242,5 +634,50 @@ const viewport = Effect.fn("viewport")(function*(page: Page.Page) {
 - The function must be self-contained; pass values as arguments:
   `page.evaluate((id) => document.getElementById(id)?.textContent, "total")`.
 - The result comes back by value, typed as what arrives.
-- A DOM node can't come back by value: [`evaluateHandle`](/docs/api/browser/Page#Page.evaluateHandle) gives a
-  handle, released with its scope.
+- A DOM node or an Error can't come back by value: [`evaluateHandle`](/docs/api/browser/Page#Page.evaluateHandle)
+  gives a handle, released with its scope. For an Error, you can also return `{ name, message, stack }` yourself.
+
+A handle is a reference to a value that stays in the page, in one realm. `page.evaluateHandle` and
+`locator.evaluateHandle` make one in the isolated world, `evaluateHandleInMainWorld` makes one among the page's
+scripts, on WebKit too, and `handle.properties` gives a handle for each of a value's own enumerable properties:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const cartItems = Effect.fn("cartItems")(function*(page: Page.Page) {
+  const cart = yield* page.evaluateHandleInMainWorld(() =>
+    Reflect.get(window, "cart") as Record<string, number>
+  )
+  const items = yield* cart.properties
+  const quantities: Array<readonly [string, number]> = []
+  for (const [name, item] of items) {
+    quantities.push([name, (yield* item.read) as number])
+  }
+  return quantities
+})
+```
+
+- A handle passes into calls in its own realm only: a main-world handle given to `page.evaluate` fails with
+  `NotSerializable`. On WebKit, `page.evaluate` fails with `Unsupported` before it looks at its arguments.
+- Its string previews the value it held when it was made, such as `JSHandle(R3 node <p>)`.
+
+To read every locator match together, use `evaluateAll`. It passes an empty array when nothing matches:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const names = Effect.fn("names")(function*(page: Page.ReadonlyPage) {
+  return yield* page.getByRole("listitem").evaluateAll((items) =>
+    items.map((item) => item.textContent)
+  )
+})
+```
+
+Membership is resolved once before the callback is dispatched, without waiting for matches. The elements remain
+live: they may change or detach before the callback runs. Synchronous callback code runs in one JavaScript turn;
+changes can occur across an async callback's awaits. The promise is awaited within the operation's deadline, but
+a timeout cannot stop code already running in the page. Arguments and results cross by value as with `evaluate`;
+no array handle is retained. This needs inspect access and isolated-world support; stock WebKit refuses it with
+`Unsupported`.

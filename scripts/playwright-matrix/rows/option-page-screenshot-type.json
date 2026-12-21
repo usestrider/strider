@@ -1,0 +1,40 @@
+{
+  "id": "option-page-screenshot-type",
+  "upstream": [
+    "method:Page.screenshot"
+  ],
+  "option": "type",
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "ScreenshotOptions",
+      "url": "/docs/api/browser/Page#ScreenshotOptions"
+    }
+  ],
+  "notes": "Full-page, clip and element capture use area; quality sits beside format: \"jpeg\" and format: \"webp\".",
+  "capabilities": [
+    "screenshot.format"
+  ],
+  "requirements": [],
+  "gaps": [
+    "option-page-screenshot-type-value-jpeg-on-stock-webkit",
+    "option-page-screenshot-type-value-webp-on-stock-webkit"
+  ],
+  "valueCoverage": [
+    {
+      "value": "png",
+      "status": "has"
+    },
+    {
+      "value": "webp",
+      "status": "missing",
+      "gap": "option-page-screenshot-type-value-webp-on-stock-webkit"
+    },
+    {
+      "value": "jpeg",
+      "status": "missing",
+      "gap": "option-page-screenshot-type-value-jpeg-on-stock-webkit"
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "id": "method-browser-browsertype",
+  "upstream": [
+    "method:Browser.browserType"
+  ],
+  "status": "different",
+  "api": [
+    {
+      "module": "Browser",
+      "symbol": "Info",
+      "url": "/docs/api/browser/Browser#Info"
+    }
+  ],
+  "notes": "Browser.info names the product and protocol; there is no browser-type object.",
+  "capabilities": [],
+  "decision": {
+    "file": "docs/decisions.md",
+    "anchor": "handles-dont-lead-back-to-their-browser",
+    "quote": "Code reaches its browser through the `Browser` service (`yield* Browser.Browser`), and `browser.info` names the product",
+    "revision": "1cfff25ae81875021127281bc4ec70cb4942216e"
+  },
+  "audit": {
+    "sources": [
+      "packages/browser/src/Browser.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

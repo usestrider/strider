@@ -1,22 +1,52 @@
 # The browser integration tests: every night and on demand. They run in `devShells.integration`,
 # a file at a time, as on a maintainer's machine, with the browsers the flake pins, from the Nix binary cache. On Linux,
-# a job per browser, and one for the other files (`vitest.integration.config.ts`).
+# a job per browser, and one for the other files (`vitest.integration.config.ts`); on macOS, one for Chromium and one
+# for Firefox (`vitest.integration.macos.config.ts`).
+#
+# A dispatched run also measures what the branch's new and changed cases add to the nightly, and reports it on the
+# branch's pull request (`scripts/integration-cost.ts`; `cost: false` skips it). That costs a planning job of about
+# two minutes (an install, and `vitest list` at the head and the merge base), and, for each Linux job with cases to
+# measure, a job of an install, then `cost_runs` times one Vitest and browser startup for the new files together and
+# one for each file with new or changed cases, plus those cases' time. It never fails the run.
 name: Integration
 
 on:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
+    inputs:
+      retain_diagnostics:
+        description: Run macOS only and keep bounded diagnostic traces even on success
+        type: boolean
+        default: false
+      macos:
+        description: Run the macOS jobs too; a change that doesn't touch what differs on macOS can skip it
+        type: boolean
+        default: true
+      cost:
+        description: Measure what the branch's new and changed integration cases add, and report it on its pull request
+        type: boolean
+        default: true
+      cost_runs:
+        description: How many times to run each new or changed case or file
+        type: number
+        default: 5
+      cost_base:
+        description: Compare with this commit (or origin/<branch>) instead of the pull request's base
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
+# One run at a time per branch, so branches validate side by side
 concurrency:
-  group: integration
+  group: integration-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   integration:
+    if: ${{ !inputs.retain_diagnostics }}
     name: integration (${{ matrix.job }})
     strategy:
       fail-fast: false
@@ -49,24 +79,52 @@ jobs:
       - name: Integration tests
         env:
           STRIDER_INTEGRATION_JOB: ${{ matrix.job }}
-        run: nix develop --command pnpm test:integration --no-file-parallelism 2>&1 | tee integration.log
-      # Failure-only protocol and owned browser process traces accompany the log.
-      - name: Keep the log
-        if: failure() || cancelled()
+        run: nix develop --command pnpm test:integration:full --no-file-parallelism 2>&1 | tee integration.log
+      # Retain timings on green runs too; failure-only traces still accompany failed runs.
+      - name: Keep the log and timings
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: integration-log-${{ matrix.job }}
           path: |
             integration.log
+            .data/integration-timings/
             .data/integration-failures/
           include-hidden-files: true
           retention-days: 14
 
+  integration-budget:
+    name: Linux integration budget summary
+    needs: integration
+    # A diagnostics run is macOS only, so it has no Linux measurements to report
+    if: ${{ always() && !inputs.retain_diagnostics }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Report Linux operating goals (informational)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/integration-budget.ts
+
   integration-macos:
-    # Run independently of Linux; respect workflow cancellation.
-    if: ${{ !cancelled() }}
+    # Run independently of Linux; respect workflow cancellation. Every scheduled run includes macOS.
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.macos || inputs.retain_diagnostics) }}
+    name: integration-macos (${{ matrix.job }})
+    strategy:
+      fail-fast: false
+      # Request one hosted macOS arm64 runner at a time so Chromium and Firefox don't compete for scarce capacity
+      max-parallel: 1
+      matrix:
+        job: [chromium, firefox]
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -85,15 +143,148 @@ jobs:
         run: pnpm install --frozen-lockfile
       # No AppArmor, /proc core handler or Xvfb on macOS. Headed cases use WindowServer.
       # The entry point verifies pinned browser, ffmpeg and ffprobe downloads before running real video tests.
+      - name: Start native crash report capture
+        run: |
+          echo "STRIDER_MACOS_CRASH_DATABASE=$RUNNER_TEMP/strider-crashpad" >> "$GITHUB_ENV"
+          node scripts/macos-crash-reports.mjs start
+      - name: Record investigation metadata
+        if: inputs.retain_diagnostics
+        run: |
+          {
+            git rev-parse HEAD
+            sw_vers
+            uname -a
+            node --version
+            cat packages/browser/test/integration/browsers.macos.json
+          } > integration-macos-metadata.txt
       - name: Install verified macOS browsers and video tools, then run integration tests
+        id: macos-suite
+        env:
+          STRIDER_INTEGRATION_JOB: ${{ matrix.job }}
+          STRIDER_MACOS_WORKER_DIAGNOSTICS: "1"
+          STRIDER_TRACE_RETAIN_PASSES: ${{ inputs.retain_diagnostics && '1' || '0' }}
         run: pnpm test:integration:macos --no-file-parallelism 2>&1 | tee integration-macos.log
+      - name: Collect native crash reports
+        if: always()
+        # Firefox's job runs no deliberate Chromium crash, so the collector needs to know which job it's in
+        env:
+          STRIDER_INTEGRATION_JOB: ${{ matrix.job }}
+          STRIDER_MACOS_SUITE_OUTCOME: ${{ steps.macos-suite.outcome }}
+        run: node scripts/macos-crash-reports.mjs finish
       - name: Keep the macOS log
-        if: failure() || cancelled()
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: integration-macos-log
+          name: integration-macos-log-${{ matrix.job }}
           path: |
             integration-macos.log
+            integration-macos-metadata.txt
+            .data/macos-crash-reports/
             .data/integration-failures/
           include-hidden-files: true
           retention-days: 14
+
+  # What the branch's new and changed cases cost: plan, measure in each Linux job that has any, then report
+  cost-plan:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.cost && !inputs.retain_diagnostics }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # 31.11.3
+      - name: Install
+        run: nix develop --command pnpm install --frozen-lockfile
+      - name: Plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COST_BASE: ${{ inputs.cost_base }}
+        run: nix develop --command node scripts/integration-cost.ts plan ${COST_BASE:+--base "$COST_BASE"}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-cost-plan
+          path: integration-cost-plan.json
+          retention-days: 14
+
+  cost-measure:
+    name: integration cost (${{ matrix.job }})
+    needs: cost-plan
+    if: ${{ needs.cost-plan.outputs.jobs != '' && needs.cost-plan.outputs.jobs != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.cost-plan.outputs.jobs) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    continue-on-error: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # 31.11.3
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install
+        run: nix develop --command pnpm install --frozen-lockfile
+      - name: Respect core limits
+        run: sudo sysctl -w "kernel.core_pattern=$(sed 's/ 9223372036854775808 / %c /' /proc/sys/kernel/core_pattern)"
+      - name: Build the documentation for layout tests
+        if: matrix.job == 'other'
+        run: nix develop --command pnpm website:dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: integration-cost-plan
+      - name: Measure
+        run: nix develop --command node scripts/integration-cost.ts measure --job ${{ matrix.job }} --runs ${{ inputs.cost_runs }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: integration-cost-${{ matrix.job }}
+          path: .data/integration-cost/
+          include-hidden-files: true
+          retention-days: 14
+
+  # Runs whatever the plan and measurements did, so a missing plan or measurement is reported as unavailable rather
+  # than leaving an earlier comment standing
+  cost-report:
+    needs: [cost-plan, cost-measure]
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.cost && !inputs.retain_diagnostics }}
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: integration-cost-plan
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: integration-cost-*
+          path: .data/integration-cost
+          merge-multiple: true
+      - name: Report on the pull request (informational)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/integration-cost.ts report --runs ${{ inputs.cost_runs }}

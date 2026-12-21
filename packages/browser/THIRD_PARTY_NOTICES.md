@@ -1,8 +1,9 @@
 # Third-party notices
 
 `@usestrider/browser` is under the MIT license (`LICENSE`). Some of its modules are generated from the work of
-others: the protocol modules from each protocol's definition, and the keyboard layouts from Unicode CLDR. Their
-notices follow; each covers the modules named and their compiled output in `dist/`.
+others: the protocol modules from each protocol's definition, the keyboard layouts from Unicode CLDR, the device
+descriptors from Chrome DevTools, and the time zone names from the IANA time zone database. Their notices follow;
+each covers the modules named and their compiled output in `dist/`.
 
 ## The Chrome DevTools Protocol
 
@@ -194,4 +195,52 @@ Except as contained in this notice, the name of a copyright holder
 shall not be used in advertising or otherwise to promote the sale,
 use or other dealings in these Data Files or Software without prior
 written authorization of the copyright holder.
+```
+
+## Chrome DevTools' emulated devices
+
+`src/internal/deviceDescriptors.ts` is generated from Chrome DevTools' list of emulated devices,
+`front_end/models/emulation/EmulatedDevices.ts` in devtools-frontend at commit
+`d4b8b247c71d560bd4c229c9c9efca67cb8d9cc3`.
+
+```
+// Copyright 2014 The Chromium Authors
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are
+// met:
+//
+//    * Redistributions of source code must retain the above copyright
+// notice, this list of conditions and the following disclaimer.
+//    * Redistributions in binary form must reproduce the above
+// copyright notice, this list of conditions and the following disclaimer
+// in the documentation and/or other materials provided with the
+// distribution.
+//    * Neither the name of Google Inc. nor the names of its
+// contributors may be used to endorse or promote products derived from
+// this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+## The IANA time zone database
+
+`src/internal/timeZones.ts` is generated from the names in the IANA time zone database, release 2026c.
+
+```
+Unless specified below, all files in the tz code and data (including
+this LICENSE file) are in the public domain.
+
+If the files date.c, newstrftime.3, and strftime.c are present, they
+contain material derived from BSD and use the BSD 3-clause license.
 ```

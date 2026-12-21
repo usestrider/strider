@@ -12,15 +12,21 @@
  *   creation);
  * - a release is cleanup, never bounded by an operation, so a page or context still closes after a deadline passed.
  *
+ * A call the browser leaves unanswered at the deadline, whether it timed out or was interrupted once the deadline had
+ * passed, is noted on the operation's record with its `Timeout`'s hint. A `Timeout` the operation builds later, as an
+ * action does from what it observed, keeps that hint where it has none of its own.
+ *
  * Outside an operation, as in the model's own fibers and finalizers, a call is the adapter's, under
  * `CommandTimeout`.
  */
 import * as Cause from "effect/Cause"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
-import type * as Deadline from "../Deadline.ts"
+import * as Deadline from "../Deadline.ts"
+import type * as Dialog from "../Dialog.ts"
 import type * as Target from "../Target.ts"
 import type * as UserContext from "../UserContext.ts"
 import * as Adapter from "./adapter.ts"
@@ -35,7 +41,14 @@ type Method = {
 }[keyof Connection]
 
 /** The methods that are cleanup. */
-type Release = "releaseAuthenticator" | "removeUserContext" | "closePage" | "releaseHandles" | "resetPermissions"
+type Release =
+  | "releaseNodes"
+  | "closing"
+  | "releaseAuthenticator"
+  | "removeUserContext"
+  | "closePage"
+  | "releaseHandles"
+  | "resetPermissions"
 
 /** What a call does to the browser, and what a `Timeout`'s hint calls it. */
 type Kind =
@@ -53,20 +66,28 @@ const methods: { readonly [K in Method]: K extends Release ? typeof release : Ki
   removeUserContext: release,
   createPage: { _tag: "Create", what: "creating the page" },
   closePage: release,
+  closing: release,
+  viewportSize: read("the configured viewport"),
   activatePage: write("bringing the page forward"),
+  collectGarbage: write("the garbage collection"),
   navigate: write("the navigation"),
   reload: write("the reload"),
   traverse: write("the move through history"),
   realm: read("the document's realm"),
+  settled: read("the round trip"),
+  closeBrowser: write("closing the browser"),
   // A call into the page is a write only as its caller knows: the caller marks one that may change the page
   evaluate: read("the call into the page"),
   releaseHandles: release,
+  releaseNodes: release,
   dispatchInput: write("the input"),
   contentFrame: read("the iframe's frame"),
+  geometry: read("the element's geometry"),
   resolve: write("the decision"),
   declare: write("the declaration"),
   screenshot: read("the screenshot"),
   pdf: read("the PDF"),
+  pdfStream: read("the PDF"),
   accessibilityTree: read("the accessibility tree"),
   screencast: write("starting the screencast"),
   video: write("starting the video"),
@@ -76,10 +97,12 @@ const methods: { readonly [K in Method]: K extends Release ? typeof release : Ki
   updateAuthenticator: write("updating the virtual authenticator"),
   cookies: read("the cookie read"),
   setCookies: write("setting the cookies"),
+  deleteCookies: write("deleting the cookies"),
   clearCookies: write("clearing the cookies"),
   grantPermissions: write("the grant"),
   resetPermissions: release,
   responseBody: read("the response body"),
+  captureRequestBody: read("the request body"),
   requestBody: read("the request body"),
   pausedRequestBody: read("the paused request's body"),
   pausedResponseBody: read("the paused response's body"),
@@ -98,9 +121,10 @@ const closes = {
 /** The adapter as L1 calls it: every method but a release can fail with the operation's `Timeout` too. */
 export type Bounded = {
   readonly [K in keyof Connection]: K extends "claims" ? BoundedClaims | undefined : K extends Release ? Connection[K]
-  : Connection[K] extends (...args: infer P) => infer Call ? (
-      ...args: P
-    ) => Effect.Effect<Effect.Success<Call>, Effect.Error<Call> | Deadline.Timeout, Effect.Services<Call>>
+  : K extends Method ? Connection[K] extends (...args: infer P) => infer Call ? (
+        ...args: P
+      ) => Effect.Effect<Effect.Success<Call>, Effect.Error<Call> | Deadline.Timeout, Effect.Services<Call>>
+    : never
   : Connection[K]
 }
 
@@ -126,6 +150,24 @@ const hint = (kind: Kind) => (): Option.Option<string> =>
   )
 
 /**
+ * `call`, noting on the record when the browser leaves it unanswered at the deadline: when it gets no reply by then,
+ * or is interrupted once the deadline has passed, as when the operation's own wait for the deadline ends first. An
+ * error the operation builds then, with nothing more specific to say, says what the browser didn't answer.
+ */
+const noting = <A, E, R>(record: Operation.Record, kind: Kind, call: Effect.Effect<A, E, R>) =>
+  call.pipe(
+    Effect.onExit((exit) =>
+      Effect.sync(() => {
+        if (Exit.isSuccess(exit)) return
+        const unanswered = Cause.hasInterrupts(exit.cause)
+          ? record.left() <= 0
+          : exit.cause.reasons.some((reason) => Cause.isFailReason(reason) && Deadline.isTimeout(reason.error))
+        if (unanswered) record.noteUnanswered(Option.getOrThrow(hint(kind)()))
+      })
+    )
+  )
+
+/**
  * A creation, bounded: it runs in a fiber of its own, which the operation waits for until its deadline. If the
  * operation stops waiting first, what the creation makes is closed once it exists.
  */
@@ -137,15 +179,23 @@ const creating = <A, E, R>(
 ): Effect.Effect<A, E | Deadline.Timeout, R> =>
   Effect.gen(function*() {
     record.markSent()
-    const fiber = yield* Effect.forkDetach(call)
-    return yield* record.bound(Operation.answered(record, Fiber.join(fiber)), () => {
-      record.noteCleanup({ _tag: "Pending" })
-      return hint(kind)()
-    }).pipe(
+    const abandoned = yield* Deferred.make<void>()
+    const fiber = yield* Effect.forkDetach(
+      Effect.provideService(call, ProtocolClient.CreationAbandoned, Option.some(abandoned))
+    )
+    return yield* noting(
+      record,
+      kind,
+      record.bound(Operation.answered(record, Fiber.join(fiber)), () => {
+        record.noteCleanup({ _tag: "Pending" })
+        return hint(kind)()
+      })
+    ).pipe(
       Effect.onExit((exit) =>
         Exit.isSuccess(exit)
           ? Effect.void
           : Effect.sync(() => {
+            Deferred.doneUnsafe(abandoned, Effect.void)
             if (Cause.hasInterrupts(exit.cause)) record.noteCleanup({ _tag: "Pending" })
           }).pipe(
             Effect.andThen(
@@ -155,6 +205,9 @@ const creating = <A, E, R>(
       )
     )
   })
+
+/** The writes that apply an action's input to the page, which a trace captures the action phase of first. */
+const appliesInput: ReadonlySet<Method> = new Set<Method>(["dispatchInput", "setInputFiles"])
 
 /** The adapter as L1 calls it, its calls bounded by the operation they run in. */
 export const make = (adapter: Connection): Bounded => {
@@ -182,12 +235,13 @@ export const make = (adapter: Connection): Bounded => {
         )
         switch (kind._tag) {
           case "Read":
-            return record.bound(unbounded, hint(kind))
+            return noting(record, kind, record.bound(unbounded, hint(kind)))
           case "Write":
-            return Effect.suspend(() => {
-              record.markSent()
-              return record.bound(Operation.answered(record, unbounded), hint(kind))
-            })
+            return (appliesInput.has(name) ?
+              Effect.andThen(Operation.applyingInput, Operation.sending(record)) :
+              Operation.sending(record)).pipe(
+                Effect.andThen(noting(record, kind, record.bound(Operation.answered(record, unbounded), hint(kind))))
+              )
           case "Create":
             return creating(record, kind, unbounded, (made) => close!(adapter, made as never))
         }
@@ -201,17 +255,21 @@ export const make = (adapter: Connection): Bounded => {
         if (Option.isNone(current)) return call
         const record = current.value
         if (kind._tag === "Write") record.markSent()
-        return record.bound(
-          (kind._tag === "Write" ? Operation.answered(record, call) : call).pipe(
-            Effect.provideService(ProtocolClient.CommandDeadline, Option.some(record.budget.at)),
-            Effect.mapError((error) => noReply(error) ? record.timeout(hint(kind)()) : error)
-          ),
-          hint(kind)
+        return noting(
+          record,
+          kind,
+          record.bound(
+            (kind._tag === "Write" ? Operation.answered(record, call) : call).pipe(
+              Effect.provideService(ProtocolClient.CommandDeadline, Option.some(record.budget.at)),
+              Effect.mapError((error) => noReply(error) ? record.timeout(hint(kind)()) : error)
+            ),
+            hint(kind)
+          )
         )
       })
     bounded.claims = {
       browser: claims.browser,
-      dismiss: (id: Target.NavigableId, prompt: import("../Dialog.ts").PromptId) =>
+      dismiss: (id: Target.NavigableId, prompt: Dialog.PromptId) =>
         bound(claims.dismiss(id, prompt), write("handoff dialog dismissal")),
       dialogs: (id: Target.NavigableId) => bound(claims.dialogs(id)),
       page: (id: Target.NavigableId) => bound(claims.page(id)),

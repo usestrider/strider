@@ -1,0 +1,31 @@
+{
+  "id": "method-screencast-showactions",
+  "upstream": [
+    "method:Screencast.showActions"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "Capability",
+      "symbol": "Overlay",
+      "url": "/docs/api/browser/Capability#Overlay"
+    },
+    {
+      "module": "Capability",
+      "symbol": "OverlayControl",
+      "url": "/docs/api/browser/Capability#OverlayControl"
+    }
+  ],
+  "notes": "Through Capability.Overlay, on every backend. overlay.actions annotates each locator action that sends input while its scope lives; trials and page.mouse or page.keyboard input aren't annotated.",
+  "capabilities": [
+    "capability.overlay"
+  ],
+  "requirements": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Capability.ts",
+      "packages/browser/src/internal/overlays.ts"
+    ],
+    "scope": "Overlay declarations and their implementation inspected."
+  }
+}

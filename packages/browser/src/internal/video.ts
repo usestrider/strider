@@ -1,6 +1,7 @@
 /** Shared image timing, writer backpressure and bounded finish for native and polled video. */
-import * as Cause from "effect/Cause"
+import type * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -8,12 +9,13 @@ import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
+import * as Deadline from "../Deadline.ts"
 import * as Reason from "../Reason.ts"
 import type * as VideoWriter from "../VideoWriter.ts"
 import * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Operation from "./operation.ts"
-import * as ProtocolClient from "./protocolClient.ts"
+import * as VideoOptions from "./videoOptions.ts"
 
 export interface Delivery {
   readonly frame: VideoWriter.Frame
@@ -24,19 +26,31 @@ export interface Source {
   readonly frames: Stream.Stream<Delivery, Adapter.AdapterError>
   /** Observed independently of pulls, including when a writer blocks. */
   readonly ended: Effect.Effect<void, Adapter.AdapterError>
+  /**
+   * A picture of the page now, for a recording that ends before `frames` sent one, or `undefined` when the source
+   * has ended; without it, `frames` is awaited.
+   */
+  readonly still?: Effect.Effect<VideoWriter.Frame | undefined, Adapter.AdapterError> | undefined
 }
 
 export const record = Effect.fnUntraced(function*(
   source: Effect.Effect<Source, Adapter.AdapterError, Scope.Scope>,
   writer: VideoWriter.VideoWriter,
-  directory: string
+  directory: string,
+  /** The file's size and frame rate; without a size, the first image's fitted into 800 by 800; variable-rate when not given. */
+  output?: {
+    readonly size: Option.Option<{ readonly width: number; readonly height: number }>
+    readonly fps: Option.Option<number>
+  } | undefined
 ) {
   const clock = yield* BrowserClock.CurrentClock
+  // The writer's finish is bounded so a hung writer can't hang scope close; how long it may take is the caller's.
+  const finishBudget = yield* Deadline.DefaultBudget
   const started = clock.now()
   let stopped = started
   const scope = yield* Effect.acquireRelease(Scope.make(), (scope) => Scope.close(scope, Exit.void))
   const sourceScope = yield* Scope.fork(scope)
-  const { frames, ended: termination } = yield* source.pipe(
+  const { frames, ended: termination, still } = yield* source.pipe(
     Scope.provide(sourceScope),
     Effect.onError(() => Scope.close(sourceScope, Exit.void))
   )
@@ -61,19 +75,21 @@ export const record = Effect.fnUntraced(function*(
     Deferred.doneUnsafe(ended, Effect.void)
   })
   let latest: VideoWriter.Frame | undefined
+  const deliver = Effect.fnUntraced(function*(delivery: Delivery) {
+    const accepted = Deferred.makeUnsafe<void>()
+    const at = Math.max(latest?.at ?? 0, delivery.frame.at - started)
+    // An image obtained after the recording stopped, while waiting for its first, shows the page at stop: the
+    // capture's latency is not recording time.
+    latest = { ...delivery.frame, at: stopping ? Math.min(at, stopped - started) : at }
+    yield* Queue.offer(input, {
+      frame: latest,
+      accept: delivery.take.pipe(Effect.andThen(Deferred.succeed(accepted, undefined)), Effect.asVoid)
+    })
+    Deferred.doneUnsafe(first, Effect.succeed(delivery.frame))
+    yield* Deferred.await(accepted)
+  })
   yield* frames.pipe(
-    Stream.runForEach((delivery) =>
-      Effect.gen(function*() {
-        const accepted = Deferred.makeUnsafe<void>()
-        latest = { ...delivery.frame, at: Math.max(latest?.at ?? 0, delivery.frame.at - started) }
-        yield* Queue.offer(input, {
-          frame: latest,
-          accept: delivery.take.pipe(Effect.andThen(Deferred.succeed(accepted, undefined)), Effect.asVoid)
-        })
-        Deferred.doneUnsafe(first, Effect.succeed(delivery.frame))
-        yield* Deferred.await(accepted)
-      })
-    ),
+    Stream.runForEach(deliver),
     Effect.catch((error) =>
       Effect.sync(() => {
         Deferred.doneUnsafe(first, Effect.fail(error))
@@ -82,7 +98,6 @@ export const record = Effect.fnUntraced(function*(
     ),
     Effect.ensuring(end),
     Operation.detached,
-    Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
     Effect.forkIn(sourceScope)
   )
   // Observe the session separately: a blocked writer may prevent the frame consumer from pulling again.
@@ -132,13 +147,21 @@ export const record = Effect.fnUntraced(function*(
               : original
           })
         ),
-        { path, width: initial.width, height: initial.height }
+        {
+          path,
+          ...(output === undefined
+            ? { width: initial.width, height: initial.height }
+            : Option.getOrElse(output.size, () => VideoOptions.defaultSize(initial))),
+          ...(output !== undefined && Option.isSome(output.fps) ? { fps: output.fps.value } : {})
+        }
       ).pipe(
         Effect.mapError((error) => backendFailure(error.message)),
         Effect.raceFirst(
           Deferred.await(ended).pipe(
-            Effect.andThen(clock.sleep(5000)),
-            Effect.andThen(Effect.fail(backendFailure("The writer did not finish within 5 seconds")))
+            Effect.andThen(clock.sleep(Duration.toMillis(finishBudget))),
+            Effect.andThen(
+              Effect.fail(backendFailure(`The writer did not finish within ${Duration.format(finishBudget)}`))
+            )
           )
         ),
         Effect.tap(() =>
@@ -154,12 +177,57 @@ export const record = Effect.fnUntraced(function*(
     Effect.exit,
     Effect.flatMap((exit) => Deferred.done(result, exit)),
     Operation.detached,
-    Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
     Effect.interruptible,
     Effect.forkIn(scope)
   )
+  // A recording that ends before its first image while its source is still live gets one before it gives up: a
+  // static page paints none on its own, and a capture already in flight completes. The source's still, where it has
+  // one, is taken now, and the wait is bounded by the finish budget. Only a source that ended has no picture to give.
+  const firstImage = Effect.suspend(() => {
+    if (stopping) return Effect.void
+    stopping = true
+    stopped = clock.now()
+    return Effect.gen(function*() {
+      if (still !== undefined && latest === undefined) {
+        yield* still.pipe(
+          Effect.flatMap((frame) =>
+            Effect.suspend(() =>
+              frame === undefined
+                ? Effect.sync(() => Deferred.doneUnsafe(first, Effect.succeed(undefined)))
+                : latest === undefined
+                ? deliver({ frame, take: Effect.void })
+                : Effect.void
+            )
+          ),
+          Effect.catch((error) => Effect.sync(() => Deferred.doneUnsafe(first, Effect.fail(error)))),
+          Operation.detached,
+          Effect.forkIn(sourceScope)
+        )
+      }
+      yield* Deferred.await(first).pipe(
+        Effect.ignore,
+        Effect.raceFirst(
+          clock.sleep(Duration.toMillis(finishBudget)).pipe(
+            Effect.andThen(Effect.sync(() =>
+              Deferred.doneUnsafe(
+                first,
+                Effect.fail(
+                  backendFailure(
+                    `The recording ended before receiving a frame, and none arrived within ${
+                      Duration.format(finishBudget)
+                    }; no writer was started`
+                  )
+                )
+              )
+            ))
+          )
+        )
+      )
+    })
+  })
   yield* Effect.addFinalizer(() =>
     Effect.gen(function*() {
+      yield* firstImage
       yield* end
       yield* Scope.close(sourceScope, Exit.void)
       yield* Fiber.await(running)

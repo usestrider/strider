@@ -1,0 +1,23 @@
+{
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "Page.addScriptTag",
+      "url": "/docs/api/browser/Page#Page.addScriptTag"
+    },
+    {
+      "module": "ScriptTag",
+      "symbol": "Source",
+      "url": "/docs/api/browser/ScriptTag#Source"
+    }
+  ],
+  "notes": "Waits for the element's load event; error fails with ResourceFailed, or RefusedByPolicy when the page's CSP refused it.",
+  "capabilities": [],
+  "id": "option-page-addscripttag-url",
+  "upstream": [
+    "method:Page.addScriptTag"
+  ],
+  "option": "url",
+  "requirements": []
+}

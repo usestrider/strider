@@ -1,12 +1,12 @@
 # Using @usestrider/browser
 
-Instructions for agents writing code that uses Strider. `INDEX.md` in this package lists every declaration and member.
+Instructions for agents writing code that uses Strider. `INDEX.md` in this package lists every declaration and member. In a source checkout, run `pnpm index` first; the generated file is ignored.
 The design and its reasons are in the repository: https://github.com/usestrider/strider.
 
 Strider is pre-release, and the API can still change before 1.0. Launching,
 `Browser.newPage`, navigation, the queries, frames (`page.frame`, `locator.frame`, `page.frames`), every locator
 action (`click`, `dblclick`, `tap`, `hover`, `check`, `uncheck`, `focus`, `clear`, `fill`, `press`,
-`pressSequentially`, `selectOption`, `setInputFiles`, `dragTo`, `scrollIntoView`), the one-shot reads,
+`pressSequentially`, `dispatchEvent`, `selectOption`, `setInputFiles`, `dragTo`, `drop`, `scrollIntoView`), the one-shot reads,
 `page.keyboard` and `page.mouse`, every `Expect` matcher, `Condition`, `Deadline`, evaluation (`page.evaluate`,
 `evaluateInMainWorld`, `evaluateHandle`, `JSHandle`, `Locator.evaluate`), snapshots with refs and `AriaPattern`,
 `screenshot`, `pdf` and `readHtml`, cookies, `localStorage` and `sessionStorage`, storage state with IndexedDB
@@ -16,16 +16,18 @@ context, `inspect` and `control` for a scope,
 every event module (`Popup`, `Dialog`, `FileChooser`, `Download`, `ConsoleMessage`,
 `UncaughtException`, `PageNavigation`, `NetworkRequest`, `NetworkResponse`, `BrowserWorker`, `NetworkConnection`,
 `AutoResolution`), `Dialog.handle` and `FileChooser.handle`, and the declarations (`route`, `addInitScript`,
-`emulate`, `grant`, `clock`, and the context options `emulation`, `permissions` and `focus`), `FileInput.bytes`,
+`emulate`, `grant`, `deny`, `clock`, and the context options `emulation`, `permissions` and `focus`), `FileInput.bytes`,
 `goto({ accept })`, `close({ runBeforeUnload: true })`, `Page.capability`, the span references
 (`Browser.SpanNameGenerator`, `TracerDisabledWhen`, `TraceProtocolCommands`) and `Diagnostics.withPreset`, and the
 test layers (`Browser.layerTest`, and `VitestBrowser.layer` from `@usestrider/vitest`), recordings (`Har.record`, `Trace.record`), the agent toolkit
 (`BrowserToolkit`, `CapturePolicy`) and the `strider` command work on every backend. What a backend can't do or report
-fails with `Unsupported`, naming the capability: an HTML drag anywhere but Chromium, a CSS-pixel or transparent
-screenshot and a PDF's header on Firefox, a partitioned cookie anywhere but Chromium, `Capability.AxTree` anywhere but
-Chromium, `Capability.Screencast` on Firefox, and on WebKit, which is stock WebKit, `evaluate`, a PDF, a screencast,
-waiting for a popup, a download or a file chooser, and most emulation; attached, input, dialogs and new pages too
-(`WebKit.layer`'s and `WebKit.layerAttach`'s documentation list them). Every member the API declares is built.
+fails with `Unsupported`, naming the capability: an HTML drag anywhere but Chromium, a transparent screenshot, a
+CSS-pixel screenshot at a device pixel ratio below 1 (`screenshot.cssScale` is partial on Firefox, which takes one at a
+ratio of 1 or more), and a PDF's header on Firefox, a partitioned cookie anywhere but Chromium, `Capability.AxTree` anywhere but
+Chromium, `Capability.Screencast` on Firefox, and on WebKit, which is stock WebKit, `evaluate`,
+`close({ runBeforeUnload: true })`, a PDF, a screencast,
+waiting for a popup or a download, choosing files for a chooser whose input is in a closed shadow root, and most
+emulation; attached, input, dialogs, file choosers and new pages too (`WebKit.layer`'s and `WebKit.layerAttach`'s documentation list them). Every member the API declares is built.
 
 ## Shape
 
@@ -58,7 +60,8 @@ waiting for a popup, a download or a file chooser, and most emulation; attached,
 - **Access is typed, and held by a scope.** A `Page.ReadonlyPage` can read but not act. A page you didn't open
   (`browser.pages`, an attached browser's tabs, a launched browser's first tab) is observed: `yield* page.inspect` or
   `yield* page.control` inside `Effect.scoped` gains access for the scope, after which the handle fails with
-  `TargetGone{AccessReleased}` and its routes are removed. Attach with `Chromium.layerConnect("http://127.0.0.1:9222")`
+  `TargetGone{AccessReleased}` and its routes are removed. A launch with `defaultContext: { … }` controls its
+  default context, first tab included, for the layer's life instead. Attach with `Chromium.layerConnect("http://127.0.0.1:9222")`
   or `Firefox.layerConnect("ws://127.0.0.1:9222")`; Firefox takes one client at a time. A WebKitGTK or WPE browser
   started with `WEBKIT_INSPECTOR_HTTP_SERVER=127.0.0.1:9333` attaches with `WebKit.layerAttach("http://127.0.0.1:9333")`
   for looking, not driving: no clicks or typing, so script the page with `evaluateInMainWorld`, which is also the
@@ -66,11 +69,20 @@ waiting for a popup, a download or a file chooser, and most emulation; attached,
 - **Stock WebKit launched** is `WebKit.layer({ executablePath: ".../MiniBrowser" })`, which needs a display
   (`DISPLAY`; there is no headless mode) and a `SocketConnector` (`@usestrider/browser/protocol`):
   `SocketConnector.layer((endpoint) => NodeSocket.makeNet({ host: endpoint.host, port: endpoint.port }))`. Clicks
-  and typing work, and frame locators; `evaluate` doesn't (use `evaluateInMainWorld`); dialogs arrive as
-  `Dialog.Unknown`, so a `Dialog.handle` handler matching on `_tag` needs that case; `back` and `forward` are refused,
-  and `Popup`, `Download` and `FileChooser` waits fail at once with `SubscriptionError{Unsupported}`: a page another
-  opens has no opener there. A context's cookie list is what its open pages are sent. A MiniBrowser from Nix needs
-  `GIO_EXTRA_MODULES` naming `glib-networking`'s modules, or HTTPS fails with "TLS support is not available".
+  and typing work, and frame locators; `evaluate` doesn't (use `evaluateInMainWorld`); `alert`, `confirm`, and `prompt`
+  dialogs arrive as `Dialog.Unknown`, so a `Dialog.handle` handler matching on `_tag` needs that case, while
+  `beforeunload` prompts never open (on navigation, reload, or close, because WebKit answers leave for every automated
+  page) and `close({ runBeforeUnload: true })` fails with `Unsupported`; `back` and `forward` are refused,
+  and `Popup` and `Download` waits fail at once with `SubscriptionError{Unsupported}`: a page another opens has no
+  opener there. File choosers are reported, but the browser cancels each as it opens, so the input gets `cancel`
+  before a handler's files arrive; files for a chooser whose input is in a closed shadow root are refused. A context's cookie list is what its open pages are sent. A MiniBrowser from Nix needs
+  `GIO_EXTRA_MODULES` naming `glib-networking`'s modules, or HTTPS fails with "TLS support is not available",
+  `shared-mime-info`'s `share` on `XDG_DATA_DIRS`, or a file set from a local path has an empty `type`,
+  Mesa's driver paths (`LIBGL_DRIVERS_PATH`, `__EGL_VENDOR_LIBRARY_FILENAMES`, `GBM_BACKENDS_PATH`, with `LIBGL_ALWAYS_SOFTWARE=1` and `GALLIUM_DRIVER=llvmpipe` for software GL) when no host OpenGL driver is installed, or WebGL hangs,
+  and GStreamer plugins (`gstreamer.out`, `gst-plugins-base`, `gst-plugins-good`, and `gst-libav` on `GST_PLUGIN_SYSTEM_PATH_1_0`), or `<audio>` and `<video>` playback hangs.
+  With software GL, `GSK_RENDERER=cairo` keeps the MiniBrowser's GTK4 window renderer on Cairo and
+  `WEBKIT_SKIA_ENABLE_CPU_RENDERING=1` makes WebKit paint pages with Skia's CPU backend. The web process
+  still uses llvmpipe for WebGL and WebGL2.
 - **Errors are per module, with a reason.** Recover with
   `Effect.catchReason("LocatorError", "StrictViolation", …)`. Any operation can also fail with `TargetGone` or
   `Timeout`, which says how far it got (`timeout.phase`); a `waitFor` on a value that settled for good, such as a
@@ -81,8 +93,8 @@ waiting for a popup, a download or a file chooser, and most emulation; attached,
 - **Reads are strict.** `readText`, `readValue` and the other reads need exactly one match and never wait: none is
   `NoMatch`, several `StrictViolation`. To wait for a value, expect it: `field.pipe(Expect.toHaveValue("Ada"))`.
 - **Held input is scoped.** `yield* page.keyboard.hold("Shift")` inside `Effect.scoped`; the scope releases it.
-- **A popup's opener on Chromium renders nothing while the popup is in front,** so actions on it time out: call
-  `page.activate` on it first, or make the context with `newContext({ focus: "emulated" })` when many pages act
+- **A popup's opener on Chromium renders nothing while the popup is in front,** so rendering and stability waits
+  can time out: call `page.activate` on it first, or make the context with `newContext({ focus: "emulated" })` when many pages act
   at once. Firefox opens every page, popups too, as a window, which keeps rendering; WebKit renders them all.
 - **A route has one phase.** `page.route(pattern, handler)` sees requests before they are sent; pass
   `{ phase: "response" }` or `{ phase: "auth" }` for the others. Return a `Route` decision valid for it
@@ -102,7 +114,8 @@ waiting for a popup, a download or a file chooser, and most emulation; attached,
 - **Record, then export.** `const har = yield* Har.record(page, { content: "embed" })`, act, then
   `har.exportHar("run.har")`; `Trace.record(page, { screenshots: "perAction" })` and `exportTrace("trace.zip")`
   write a trace trace.playwright.dev opens; `domSnapshots: true` with `network: true` adds DOM snapshots before and
-  after each action, which the viewer renders. Exports are redacted unless `include` names a class of secret;
+  after each action, navigation, and `page.screenshot`, and as an action writes its input, which the viewer renders.
+  Exports are redacted unless `include` names a class of secret;
   requests' bodies are left out unless it names `"requestBodies"`. Trace exports also include available caller locations
   and local source files, read at export time and copied unchanged under every diagnostics preset; unreadable files
   are omitted. A request event's `headers` can lack `Cookie`:

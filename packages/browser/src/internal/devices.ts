@@ -4,7 +4,6 @@
  * its input permit, as actions do, and hold keys and buttons as scoped acquisitions, released in the scope's
  * finalizer, so a failed step never leaves Shift held down.
  */
-import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
@@ -17,11 +16,12 @@ import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as DurationInput from "./durationInput.ts"
 import * as Input from "./input.ts"
 import * as Keys from "./keys.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
-import type * as Runtime from "./runtime.ts"
+import * as Runtime from "./runtime.ts"
 
 type Failure = Reason.InvalidInput | Reason.Unsupported | Reason.BackendFailure
 
@@ -64,7 +64,42 @@ const sending = <E>(
       }
       const events = build(state)
       if (!Array.isArray(events)) return yield* Effect.fail(fail(events as Failure, id))
+      const inserted = Runtime.insertsInPage(owner.runtime, events as ReadonlyArray<Adapter.InputEvent>)
+      if (Option.isSome(inserted)) {
+        // Where the focus can't take text, the text goes nowhere, as a native insertion's does
+        return yield* Runtime.insertText(owner.runtime, owner.page, inserted.value.text, inserted.value.beforeInput, id)
+          .pipe(
+            Effect.asVoid,
+            Effect.mapError((failure) =>
+              failure._tag === "Gone"
+                ? failure.error
+                : failure._tag === "Deadline"
+                ? record.timeout(Option.fromUndefinedOr(failure.hint))
+                : fail(
+                  failure.reason._tag === "PromptBlocking"
+                    ? new Reason.BackendFailure({ kind: "Rejected", method: "insertText", hint: failure.reason.hint })
+                    : failure.reason,
+                  id
+                )
+            )
+          )
+      }
       yield* owner.runtime.model.adapter.dispatchInput(owner.page.id, events as ReadonlyArray<Adapter.InputEvent>).pipe(
+        Effect.tapError((error) =>
+          Effect.sync(() => {
+            // A page that is gone took its input with it, and input refused before any of it was written left
+            // nothing pressed; otherwise the gesture may have left input pressed
+            if (Deadline.isTimeout(error) || (error.reason._tag !== "Gone" && error.unsent !== true)) {
+              Input.uncertain(state, `${operation}: ${error.message}`, events as ReadonlyArray<Adapter.InputEvent>)
+            }
+          }).pipe(Effect.andThen(restoring(owner, events as ReadonlyArray<Adapter.InputEvent>)))
+        ),
+        // Cut short, by a deadline or a dialog, it may still have pressed something
+        Effect.onInterrupt(() =>
+          Effect.sync(() =>
+            Input.uncertain(state, `${operation}: interrupted`, events as ReadonlyArray<Adapter.InputEvent>)
+          ).pipe(Effect.andThen(restoring(owner, events as ReadonlyArray<Adapter.InputEvent>)))
+        ),
         Effect.catch((error) => {
           const mapped = Operation.fromAdapter(error, id, owner.runtime.backend)
           return Effect.fail(mapped._tag !== "Reason" ? mapped.error : fail(mapped.reason, id))
@@ -81,6 +116,21 @@ const sending = <E>(
     )
   }).pipe(Operation.named(operation, { attributes: { "browser.page.id": owner.page.id } }))
 
+/** Starts pressing again at once the held keys a failed gesture lifted, with what else the page is owed. */
+export const restoring = (owner: Owner, events: ReadonlyArray<Adapter.InputEvent>) =>
+  Input.restore(
+    owner.page.inputState,
+    events,
+    (owed) => owner.runtime.model.adapter.dispatchInput(owner.page.id, owed)
+  )
+
+/** Fails with `Unsupported`, before anything is sent, for a side button the backend can't deliver. */
+const sideButton = Effect.fnUntraced(function*(owner: Owner, operation: string, button: Mouse.Button | undefined) {
+  if (button !== "back" && button !== "forward") return
+  const missing = yield* unsupported(owner, "input.sideButtons")
+  if (Option.isSome(missing)) return yield* Effect.fail(mouseError(operation)(missing.value, Operation.idNow()))
+})
+
 /** Whether the backend reports a capability as unsupported, with its limitations. */
 const unsupported = (owner: Owner, capability: string) =>
   Effect.map(SubscriptionRef.get(owner.runtime.model.adapter.capabilities), (capabilities) => {
@@ -96,6 +146,52 @@ const unsupported = (owner: Owner, capability: string) =>
       )
   })
 
+/**
+ * What refuses a key the backend can't send as asked, read from its capability table before the input permit and
+ * applied to the input state under it, with the modifiers the gesture holds:
+ *
+ * - a code naming a layout's place where a US keyboard types its character, with Shift or not, on another key, on
+ *   a backend that sends characters rather than places, which would type it at its US place (`input.keyboardLayout`);
+ * - a modifier's one side while its other side is held, or pressed by the same gesture as a modifier it asks for,
+ *   on a backend that tracks a held key by its value, which would release both at the first release
+ *   (`input.modifierSides`).
+ */
+export const keyRefusal = (owner: Owner) =>
+  Effect.map(SubscriptionRef.get(owner.runtime.model.adapter.capabilities), (capabilities) => {
+    const entryOf = (name: string) => capabilities.entries.find((each) => each.name === name)
+    const layoutEntry = entryOf("input.keyboardLayout")
+    const sidesEntry = entryOf("input.modifierSides")
+    const refusal = (capability: string, hint: string) =>
+      new Reason.Unsupported({ capability, backend: owner.runtime.backend, hint })
+    return (
+      state: Input.State,
+      key: string,
+      layout: Keyboard.Layout,
+      wanted?: ReadonlyArray<Keyboard.Modifier> | undefined
+    ): Reason.Unsupported | undefined => {
+      const shift = Input.gestureModifiers(state, wanted).shift
+      if (
+        layoutEntry !== undefined && layoutEntry.status !== "supported" && Keys.placedOffUs(key, layout, shift)
+      ) {
+        return refusal(
+          "input.keyboardLayout",
+          `${key}${shift ? " with Shift" : ""} on the ${layout} layout: ${layoutEntry.limitations.join("; ")}`
+        )
+      }
+      const definition = Keys.definition(key, layout)
+      if (
+        sidesEntry !== undefined && sidesEntry.status === "unsupported" && definition !== undefined &&
+        Keys.otherSideHeld(Input.gestureKeys(state, wanted), definition)
+      ) {
+        return refusal(
+          "input.modifierSides",
+          `${key} while its other side is held: ${sidesEntry.limitations.join("; ")}`
+        )
+      }
+      return undefined
+    }
+  })
+
 /** Releases a held input in its scope's finalizer; a release that fails on a live page breaks its input state. */
 const releasing = (
   owner: Owner,
@@ -104,26 +200,34 @@ const releasing = (
   forget: (state: Input.State) => void
 ) => {
   let released = false
+  // A failed gesture's restore still in flight goes first, so the release follows the keys it presses again. Only
+  // once the input is forgotten is it released: a call interrupted before then, while it waits, leaves the release to
+  // the next call, such as its scope's finalizer, and one past it runs to the end.
   const release = Effect.suspend(() => {
     if (released) return Effect.void
-    released = true
-    return owner.page.input.withPermit(Effect.suspend(() => {
-      const state = owner.page.inputState
-      const sent = events(state)
-      forget(state)
-      return owner.runtime.model.adapter.dispatchInput(owner.page.id, sent).pipe(
-        Effect.catch((error) =>
-          Effect.sync(() => {
-            // A page that is gone took its input with it
-            if (Deadline.isTimeout(error) || error.reason._tag !== "Gone") {
-              state.broken = Option.some({ description: `${describe}: ${error.message}`, release: sent })
-            }
-          })
-        ),
-        // A release is cleanup, which no operation's deadline ends
-        Operation.detached
-      )
-    }))
+    return owner.page.input.withPermit(Effect.andThen(
+      Input.settle(owner.page.inputState),
+      Effect.uninterruptible(Effect.suspend(() => {
+        if (released) return Effect.void
+        released = true
+        const state = owner.page.inputState
+        const sent = events(state)
+        forget(state)
+        return owner.runtime.model.adapter.dispatchInput(owner.page.id, sent).pipe(
+          Effect.catch((error) =>
+            Effect.sync(() => {
+              // A page that is gone took its input with it, and a release the browser already accepted before a
+              // delivery wait failed left no input held
+              if (!Input.isAcknowledged(sent) && (Deadline.isTimeout(error) || error.reason._tag !== "Gone")) {
+                Input.owe(state, `${describe}: ${error.message}`, Input.owing(sent))
+              }
+            })
+          ),
+          // A release is cleanup, which no operation's deadline ends
+          Operation.detached
+        )
+      }))
+    ))
   })
   return release
 }
@@ -133,6 +237,15 @@ const keyboardError = (operation: string) => (reason: Failure, id: Diagnostics.O
 
 const mouseError = (operation: string) => (reason: Failure, id: Diagnostics.OperationId) =>
   new Mouse.MouseError({ operation, reason, diagnostics: Operation.diagnostics(id) })
+
+/**
+ * The keyboard's refusal of an input to one of its operations on a page, in an operation of its own, as the
+ * keyboard refuses a bad key; it dispatches nothing.
+ */
+export const keyboardRefusal = (page: string, operation: string, reason: Failure) =>
+  Effect.flatMap(Operation.record, (record) => Effect.fail(keyboardError(operation)(reason, record.id))).pipe(
+    Operation.named(operation, { attributes: { "browser.page.id": page } })
+  )
 
 const unknownKey = (key: string) =>
   new Reason.InvalidInput({
@@ -146,31 +259,46 @@ export const layoutOf = (_runtime: Runtime.Runtime, page: Model.PageEntry): Keyb
   page.contextEntry.state.getUnsafe().settings.keyboardLayout
 
 export const keyboard = (owner: Owner): Keyboard.Keyboard => ({
-  press: (key, options) =>
-    sending(
+  press: Effect.fnUntraced(function*(key: Keyboard.Key | string, options?: Keyboard.PressOptions) {
+    const layout = layoutOf(owner.runtime, owner.page)
+    const refused = yield* keyRefusal(owner)
+    const wanted = options?.modifiers
+    yield* sending(
       owner,
       "Keyboard.press",
       keyboardError("Keyboard.press"),
-      (state) =>
-        Input.type(state, key, layoutOf(owner.runtime, owner.page), options?.modifiers ?? []) ?? unknownKey(key)
-    ),
+      (state) => refused(state, key, layout, wanted) ?? Input.type(state, key, layout, wanted) ?? unknownKey(key)
+    )
+  }),
   pressSequentially: (text, options) => {
+    const operation = "Keyboard.pressSequentially"
+    const delay = options?.delay === undefined ? Option.some(0) : DurationInput.toNonNegativeMillis(options.delay)
+    if (Option.isNone(delay)) {
+      return keyboardRefusal(
+        owner.page.id,
+        operation,
+        new Reason.InvalidInput({
+          input: "delay",
+          expected: "a finite, non-negative duration",
+          hint: "The delay between keys must fit in milliseconds"
+        })
+      )
+    }
     const characters = Array.from(Redacted.isRedacted(text) ? Redacted.value(text) : text)
-    const delay = options?.delay === undefined ? Duration.zero : Duration.fromInputUnsafe(options.delay)
     return Effect.forEach(characters, (character, index) =>
       Effect.andThen(
         // On the browser's clock: Effect's would stop under TestClock (QUIRKS.md, Q235)
-        index > 0 && Duration.isGreaterThan(delay, Duration.zero)
-          ? BrowserClock.sleep(Duration.toMillis(delay))
+        index > 0 && delay.value > 0
+          ? BrowserClock.sleep(delay.value)
           : Effect.void,
         sending(
           owner,
-          "Keyboard.pressSequentially",
-          keyboardError("Keyboard.pressSequentially"),
+          operation,
+          keyboardError(operation),
           (state) => Input.type(state, character, layoutOf(owner.runtime, owner.page))!
         )
       ), { discard: true }).pipe(
-        Operation.named("Keyboard.pressSequentially", {
+        Operation.named(operation, {
           attributes: { "browser.page.id": owner.page.id, "browser.action.redacted": Redacted.isRedacted(text) }
         })
       )
@@ -181,20 +309,31 @@ export const keyboard = (owner: Owner): Keyboard.Keyboard => ({
       text: Redacted.isRedacted(text) ? Redacted.value(text) : text
     }]),
   hold: Effect.fnUntraced(function*(key: Keyboard.Key | string) {
-    const definition = Keys.definition(key, layoutOf(owner.runtime, owner.page))
-    if (definition === undefined) {
+    const layout = layoutOf(owner.runtime, owner.page)
+    const unshifted = Keys.definition(key, layout)
+    if (unshifted === undefined) {
       return yield* Effect.fail(keyboardError("Keyboard.hold")(unknownKey(key), Operation.idNow()))
     }
+    const refused = yield* keyRefusal(owner)
+    // The key Shift held makes of it, as a press would: the one held, and the one its release sends
+    let definition = unshifted
     yield* sending(
       owner,
       "Keyboard.hold",
       keyboardError("Keyboard.hold"),
-      (state) => [Input.keyDown(state, definition)],
+      (state) => {
+        const refusal = refused(state, key, layout)
+        if (refusal !== undefined) return refusal
+        definition = Input.modifiers(state).shift ? Keys.withShift(unshifted, layout) : unshifted
+        return [Input.keyDown(state, definition)]
+      },
       (state) => state.keys.push(definition)
     )
     const release = releasing(owner, `the ${key} key`, (state) => [Input.keyUp(state, definition)], (state) => {
       const index = state.keys.indexOf(definition)
       if (index >= 0) state.keys.splice(index, 1)
+      // A failed gesture that lifted the key owes pressing it again, which would now leave it down
+      if (!state.keys.some((held) => held.code === definition.code)) Input.released(state, definition)
     })
     yield* Effect.addFinalizer(() => release)
     return { release } satisfies Keyboard.HeldKey
@@ -214,25 +353,34 @@ export const mouse = (owner: Owner): Mouse.Mouse => ({
       }
     ),
   click: Effect.fnUntraced(function*(at: Mouse.Point, options?: Mouse.ClickOptions) {
-    const modifiers = options?.modifiers ?? []
+    const modifiers = options?.modifiers
     if (Input.anyModifier(owner.page.inputState, modifiers)) {
       const missing = yield* unsupported(owner, "input.pointerModifiers")
       if (Option.isSome(missing)) {
         return yield* Effect.fail(mouseError("Mouse.click")(missing.value, Operation.idNow()))
       }
     }
+    yield* sideButton(owner, "Mouse.click", options?.button)
     yield* sending(
       owner,
       "Mouse.click",
       mouseError("Mouse.click"),
       (state) =>
-        Input.click(state, { x: at.x, y: at.y }, options?.button ?? "left", options?.clickCount ?? 1, modifiers),
+        Input.click(
+          state,
+          { x: at.x, y: at.y },
+          options?.button ?? "left",
+          options?.clickCount ?? 1,
+          modifiers,
+          options?.steps ?? 1
+        ),
       (state) => {
         state.position = { x: at.x, y: at.y }
       }
     )
   }),
   hold: Effect.fnUntraced(function*(button: Mouse.Button) {
+    yield* sideButton(owner, "Mouse.hold", button)
     yield* sending(
       owner,
       "Mouse.hold",

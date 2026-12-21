@@ -20,13 +20,32 @@ import {
   type NavigationEntry,
   type PageEntry,
   type RealmEntry,
-  type State
+  type RequestEntry,
+  retiredTransferKey,
+  settleInitialization,
+  type State,
+  type TargetEntry
 } from "./state.ts"
 
 // ── Ending things ─────────────────────────────────────────────────────────────────────────────────────────
 
+const deleteOwnedCollectors = (context: ContextEntry, owner: string) => {
+  if (context.requestTiming !== undefined) {
+    for (const [hop, timing] of context.requestTiming) {
+      if (timing.owner === owner) context.requestTiming.delete(hop)
+    }
+  }
+  if (context.requestSizes !== undefined) {
+    for (const [hop, sizes] of context.requestSizes) {
+      if (sizes.owner === owner) context.requestSizes.delete(hop)
+    }
+  }
+}
+
 export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason) =>
   Kit.removeRealm(state.buffer, realm, reason, (realm) => {
+    // A worker realm owns its requests' timing and size collectors, so ending it drops any still in flight
+    if (realm.document === undefined) deleteOwnedCollectors(realm.target.page.context, realm.id)
     state.realms.delete(realm.id)
     if (realm.contextId !== undefined) state.realmsByContext.delete(contextKey(realm.target, realm.contextId))
     realm.document?.realms.delete(realm)
@@ -45,6 +64,21 @@ export const endNavigation = (
     if (state.navigations.get(navigation.loaderId) === navigation) state.navigations.delete(navigation.loaderId)
   })
 
+/**
+ * Ends a page's dedicated workers, with those they started, as its main document is replaced. WebKit can omit
+ * `Worker.workerTerminated` then, and doesn't say which frame started a worker, so all of them end with the main
+ * document. The wire ends their sessions at the same commit (`webkitWire.ts`), but a session's end waits for the
+ * worker's gate, which can outlast the commit, so the model doesn't wait for it: once a worker is dropped from
+ * `state.workers`, its session's end, and the events held for its gate, find no worker and do nothing.
+ */
+const endWorkers = (state: State, page: PageEntry, reason: L1Target.CloseReason) => {
+  for (const [session, worker] of Array.from(state.workers)) {
+    if (worker.target.page !== page) continue
+    state.workers.delete(session)
+    if (worker.realm !== undefined) removeRealm(state, worker.realm, reason)
+  }
+}
+
 const dropDocument = (state: State, document: DocumentEntry, reason: L1Target.CloseReason) => {
   for (const realm of Array.from(document.realms)) removeRealm(state, realm, reason)
   state.documents.delete(document.id)
@@ -53,14 +87,62 @@ const dropDocument = (state: State, document: DocumentEntry, reason: L1Target.Cl
 /** Ends a frame and everything below it, deepest first. */
 export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.CloseReason, evidence: string) =>
   Kit.removeNavigable(state.buffer, frame, reason, evidence, (frame, reason) => {
+    deleteOwnedCollectors(frame.page.context, frame.id)
+    state.errorPageFor.delete(frame)
     if (state.frames.get(frame.frameId) === frame) state.frames.delete(frame.frameId)
     state.navigables.delete(frame.id)
     if (frame.document !== undefined) dropDocument(state, frame.document, reason)
   })
 
+/**
+ * Drops the frameless requests a context holds, a service worker's script downloads, and their timing and sizes,
+ * once what they belong to ends: WebKit reports no end for one still loading as its target, page or context goes.
+ */
+export const releaseContextRequests = (state: State, belongs: (request: RequestEntry) => boolean) => {
+  for (const [key, request] of Array.from(state.requests)) {
+    if (request.frame !== undefined || request.context === undefined || !belongs(request)) continue
+    request.context.requestTiming?.delete(request.hop)
+    request.context.requestSizes?.delete(request.hop)
+    Deferred.doneUnsafe(request.finished, Effect.fail("Target ended"))
+    state.requests.delete(key)
+    for (let hop = 0; hop <= request.redirects; hop++) state.hops.delete(state.ids.hop(request.id, hop))
+  }
+}
+
+/**
+ * Drops a parked transferred document load without emitting facts, as when the page is already closing:
+ * fails `finished`, retires its hops under a unique key so `state.hops` stays bounded, and removes its navigation.
+ */
+export const discardTransferred = (state: State, target: TargetEntry | undefined) => {
+  const transferred = target?.transferred
+  if (target === undefined || transferred === undefined) return
+  target.transferred = undefined
+  transferred.request.context?.requestTiming?.delete(transferred.request.hop)
+  transferred.request.context?.requestSizes?.delete(transferred.request.hop)
+  Deferred.doneUnsafe(transferred.request.finished, Effect.fail(transferred.errorText))
+  const retiredKey = retiredTransferKey(transferred.request)
+  state.requests.set(retiredKey, transferred.request)
+  state.retire(retiredKey)
+  transferred.navigation.ended = true
+  if (transferred.navigation.frame.navigations.get(transferred.navigation.loaderId) === transferred.navigation) {
+    transferred.navigation.frame.navigations.delete(transferred.navigation.loaderId)
+  }
+  if (state.navigations.get(transferred.navigation.loaderId) === transferred.navigation) {
+    state.navigations.delete(transferred.navigation.loaderId)
+  }
+}
+
 export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseReason, evidence: string) => {
   if (page.ended) return
   page.ended = true
+  const sessions = [page.target?.session, page.provisional?.session]
+  releaseContextRequests(state, (request) => sessions.includes(request.session))
+  discardTransferred(state, page.provisional)
+  if (state.targets !== undefined) {
+    for (const target of state.targets.values()) {
+      if (target.page === page) discardTransferred(state, target)
+    }
+  }
   for (const [frameId, frame] of Array.from(state.frames)) {
     if (frame === page.main) state.frames.delete(frameId)
   }
@@ -69,13 +151,18 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   state.endedPages.set(page.id, reason)
   state.pagesByProxy.delete(page.pageProxyId)
   for (const [id, obligation] of state.obligations) {
-    const owner = obligation._tag === "Prompt" ? obligation.page : obligation.target.page
+    const owner = obligation._tag === "PausedRequest" ? obligation.target.page : obligation.page
     if (owner === page) {
       state.obligations.delete(id)
       state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
     }
   }
   Deferred.doneUnsafe(page.ready, Effect.fail(Kit.gone({ _tag: "Page", id: page.id }, reason)))
+  // An operation waiting on the page's setup fails as the page has gone, whenever its setup unwinds
+  settleInitialization(page, Kit.gone({ _tag: "Page", id: page.id }, reason))
+  if (page.setup !== undefined) {
+    Deferred.doneUnsafe(page.setup, Effect.fail(Kit.gone({ _tag: "Page", id: page.id }, reason)))
+  }
 }
 
 // ── Documents ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -83,7 +170,13 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
 export const commit = (
   state: State,
   frame: FrameEntry,
-  snapshot: { readonly loaderId: string; readonly url: string; readonly origin: string },
+  snapshot: {
+    readonly loaderId: string
+    readonly url: string
+    readonly origin: string
+    /** The frame's name, as `Page.Frame` reports it: the page's main frame has none, an unnamed frame `""`. */
+    readonly name?: string | undefined
+  },
   createdBy: Adapter.DocumentCreatedBy,
   evidence: string
 ): DocumentEntry => {
@@ -91,7 +184,9 @@ export const commit = (
   for (const child of Array.from(frame.children)) {
     removeFrame(state, child, new L1Target.FrameDetached({}), "webkit: the parent's document was replaced")
   }
+  if (createdBy._tag !== "ErrorPage") state.errorPageFor.delete(frame)
   const old = frame.document
+  if (old !== undefined && frame.parent === undefined) endWorkers(state, frame.page, new L1Target.RealmDestroyed({}))
   const document: DocumentEntry = {
     id: state.ids.document(),
     frame,
@@ -110,6 +205,7 @@ export const commit = (
     navigable: frame.id,
     url: Urls.reported(snapshot.url),
     origin: snapshot.origin === "" ? "null" : snapshot.origin,
+    name: Option.fromUndefinedOr(snapshot.name).pipe(Option.filter((name) => name !== "")),
     createdBy,
     replaced: Option.fromUndefinedOr(old?.id),
     evidence
@@ -164,17 +260,33 @@ export const errorPage = (
   return refused.id
 }
 
+/**
+ * Whether a URL's commit may be a command's though no `Network.requestWillBeSent` started it: an `about:` URL. The
+ * `about:` scheme is the only one WebKit loads on its empty-document path (`DocumentLoader::maybeLoadEmpty`,
+ * through `LegacySchemeRegistry::shouldLoadURLSchemeAsEmptyDocument`), which makes no resource load, as for
+ * `about:blank`. WebKitGTK 2.54.1 cancels `about:` URLs other than `about:blank` and `about:srcdoc` before that
+ * path (`shouldCancelLoadingAboutURL`), and loads an iframe's `srcdoc` from substitute data instead.
+ */
+const loadsWithoutRequest = (url: string) => /^about:/i.test(url)
+
 export const startNavigation = (
   state: State,
   frame: FrameEntry,
   loaderId: string,
   url: string,
   type: Adapter.InitiatedAs,
-  sameDocument: boolean
+  sameDocument: boolean,
+  /**
+   * Whether its start was seen. One first seen as it commits takes a command's expectation only for a URL WebKit
+   * loads without a request, whose commit is the only evidence there is; any other load's request would have started
+   * it, so its URL alone isn't evidence that it is the command's.
+   */
+  started = true
 ): NavigationEntry => {
   // A blank document takes only an expectation to about:blank: it's the error page, or a frame's first document
-  const expected = Kit.normalize(url) === "about:blank" &&
-      !frame.expected.list.some((expected) => Kit.normalize(expected.url) === "about:blank")
+  const expected = (!started && !loadsWithoutRequest(url)) ||
+      (Kit.normalize(url) === "about:blank" &&
+        !frame.expected.list.some((expected) => Kit.normalize(expected.url) === "about:blank"))
     ? undefined
     : Kit.take(frame.expected, url)
   return startNavigationAs(
@@ -184,7 +296,8 @@ export const startNavigation = (
     loaderId,
     url,
     expected?.initiatedAs ?? type,
-    sameDocument
+    sameDocument,
+    started
   )
 }
 
@@ -195,7 +308,9 @@ export const startNavigationAs = (
   loaderId: string,
   url: string,
   type: Adapter.InitiatedAs,
-  sameDocument: boolean
+  sameDocument: boolean,
+  /** Whether its start was seen. One first seen as it commits supersedes nothing: a missing start isn't evidence. */
+  started = true
 ): NavigationEntry => {
   const navigation: NavigationEntry = {
     id,
@@ -208,7 +323,7 @@ export const startNavigationAs = (
     attachment: false,
     ended: false
   }
-  if (!sameDocument) {
+  if (!sameDocument && started) {
     // A frame has one cross-document navigation at a time: a new one replaces the one in flight
     for (const pending of Array.from(frame.navigations.values())) {
       if (!pending.sameDocument) {
@@ -223,7 +338,8 @@ export const startNavigationAs = (
     navigation: navigation.id,
     navigable: frame.id,
     url: Urls.reported(url),
-    initiatedAs: type
+    initiatedAs: type,
+    sameDocument
   })
   return navigation
 }

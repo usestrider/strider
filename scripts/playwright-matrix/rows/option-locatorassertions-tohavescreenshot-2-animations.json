@@ -1,0 +1,22 @@
+{
+  "status": "missing",
+  "api": [],
+  "notes": "ScreenshotBaseline.toMatch captures through page.screenshot, which has no option to stop animations yet.",
+  "capabilities": [],
+  "id": "option-locatorassertions-tohavescreenshot-2-animations",
+  "upstream": [
+    "method:LocatorAssertions.toHaveScreenshot#2"
+  ],
+  "option": "animations",
+  "requirements": [],
+  "valueCoverage": [
+    {
+      "value": "allow",
+      "status": "missing"
+    },
+    {
+      "value": "disabled",
+      "status": "missing"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "method-frame-addscripttag",
+  "upstream": [
+    "method:Frame.addScriptTag"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "Locator",
+      "symbol": "FrameLocator.addScriptTag",
+      "url": "/docs/api/browser/Locator#FrameLocator.addScriptTag"
+    }
+  ],
+  "notes": "On FrameLocator, in the iframe's current document and main world, cross-site frames included; the iframe must be present when called. Otherwise as Page.addScriptTag.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Locator.ts",
+      "packages/browser/src/ScriptTag.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

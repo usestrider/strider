@@ -1,0 +1,18 @@
+{
+  "status": "has",
+  "api": [
+    {
+      "module": "Expect",
+      "symbol": "toHaveText",
+      "url": "/docs/api/browser/Expect#toHaveText"
+    }
+  ],
+  "notes": "useInnerText reads an HTML element's rendered innerText instead of its text content, with whitespace collapsed alike; it depends on layout, so browsers can differ.",
+  "capabilities": [],
+  "id": "option-locatorassertions-tohavetext-useinnertext",
+  "upstream": [
+    "method:LocatorAssertions.toHaveText"
+  ],
+  "option": "useInnerText",
+  "requirements": []
+}

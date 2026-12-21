@@ -1,19 +1,31 @@
 /**
  * What only the BiDi adapter does, against the pinned Firefox: what names a page, realm or handle of its own that
- * ended.
+ * ended, what a profile directory keeps when the layer closes, and canceling a download through the privileged
+ * channel a launch with system access opens.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
+import { Browser } from "@usestrider/browser"
+import { Firefox } from "@usestrider/browser/firefox"
 import * as Effect from "effect/Effect"
+import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as SubscriptionRef from "effect/SubscriptionRef"
+import { afterAll } from "vitest"
 import type * as Adapter from "../../../src/internal/adapter.ts"
 import * as BidiAdapter from "../../../src/internal/bidiAdapter.ts"
 import * as FirefoxLauncher from "../../../src/internal/firefoxLauncher.ts"
 import * as Target from "../../../src/Target.ts"
 import { assertPinned, firefox } from "../browsers.ts"
-import { makeRecorder, site } from "./harness.ts"
+import * as FirefoxCrashReports from "../firefoxCrashReports.ts"
+import { cancelsDownload } from "./conformance.ts"
+import { type Backend, makeRecorder, site } from "./harness.ts"
+
+// This file's Firefox writes the crash reports of a content process it kills, kept when a test fails
+// (`firefoxCrashReports.ts`); the file undoes it when it ends, so later files launch Firefox as usual
+afterAll(FirefoxCrashReports.optIn())
 
 const executable = firefox.executable
 const timeout = 60_000
@@ -31,7 +43,10 @@ describe("Firefox adapter, BiDi only", () => {
             const adapter = yield* BidiAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
             assertPinned("Firefox", adapter.info.version, firefox.version)
             const page = yield* adapter.createPage(adapter.defaultContext)
-            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, { referrer: Option.none() })
+            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
             assert(ended.outcome._tag === "Committed")
             const document = ended.outcome.document
@@ -67,6 +82,103 @@ describe("Firefox adapter, BiDi only", () => {
           }),
         timeout
       )
+      it.effect(
+        "persists a cookie and a localStorage item in a supplied profile when the browser layer closes before the page scope",
+        () =>
+          Effect.gen(function*() {
+            const fs = yield* FileSystem.FileSystem
+            const served = yield* site
+            const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-profile-storage-test-" })
+            // Keep the page alive until the browser layer shuts down; closing it first can flush storage.
+            for (const round of [0, 1]) {
+              yield* Effect.scoped(
+                Effect.gen(function*() {
+                  const browser = yield* Browser.Browser
+                  assertPinned("Firefox", browser.info.version, firefox.version)
+                  const context = yield* browser.defaultContext.control
+                  const page = yield* context.newPage
+                  yield* page.goto(`${served.origin}/hello`, { waitUntil: "load" })
+                  if (round === 0) {
+                    yield* page.evaluateInMainWorld(() => {
+                      document.cookie = "scope-shutdown=kept; expires=Fri, 31 Dec 9999 23:59:59 GMT; path=/"
+                      localStorage.setItem("scope-shutdown", "kept")
+                    })
+                  } else {
+                    assert.deepStrictEqual(
+                      yield* page.evaluateInMainWorld(() => [document.cookie, localStorage.getItem("scope-shutdown")]),
+                      ["scope-shutdown=kept", "kept"]
+                    )
+                  }
+                }).pipe(Effect.provide(Firefox.layer({ executablePath: executable, userDataDir: directory })))
+              )
+              assert.isTrue(yield* fs.exists(directory))
+            }
+          }),
+        timeout
+      )
+
+      it.effect(
+        "cancels a download through the privileged channel, and leaves no partial file",
+        () =>
+          Effect.gen(function*() {
+            const backend = privileged((adapter) =>
+              Effect.gen(function*() {
+                const capabilities = yield* SubscriptionRef.get(adapter.capabilities)
+                assert.isTrue(capabilities.has("downloads.cancel"), "a launch with system access cancels downloads")
+              })
+            )
+            yield* cancelsDownload(backend)
+            const fs = yield* FileSystem.FileSystem
+            const directory = (yield* Effect.promise(() => import("node:os"))).tmpdir() +
+              `/strider-canceled-${process.pid}`
+            assert.deepStrictEqual(
+              yield* fs.readDirectory(directory),
+              [],
+              "Firefox removes the canceled download's data"
+            )
+          }),
+        timeout
+      )
+
+      it.effect(
+        "refuses to cancel a download it can't tell from another, and cancels nothing",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const facts = makeRecorder()
+            const { adapter } = yield* privileged(() => Effect.void).connect(facts.sink)
+            // No download behavior declared: Firefox picks the folder, so Strider has none to match the download by
+            const page = yield* adapter.createPage(adapter.defaultContext)
+            yield* adapter.navigate(page, `${served.origin}/slow-download`, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
+            const started = yield* facts.when("DownloadStarted")
+            const refused = yield* Effect.flip(adapter.cancelDownload(started.download))
+            assert(refused.reason._tag === "BackendFailure", String(refused))
+            assert.include(refused.reason.hint, "nothing was canceled")
+            const ended = yield* facts.when("DownloadEnded", (fact) => fact.download === started.download)
+            assert.strictEqual(ended.outcome._tag, "Completed")
+          }),
+        timeout
+      )
     }
   )
+})
+
+/** Firefox launched with `allowSystemAccess`, checked by `connected` once its adapter connects. */
+const privileged = (
+  connected: (adapter: Adapter.AdapterConnection) => Effect.Effect<void>
+): Backend => ({
+  name: "Firefox (BiDi, system access)",
+  connect: Effect.fnUntraced(function*(sink) {
+    const { launched, transport } = yield* FirefoxLauncher.launch({
+      executablePath: executable,
+      allowSystemAccess: true
+    })
+    const adapter = yield* BidiAdapter.connect(transport, { sink, ownership: "launched", allowSystemAccess: true })
+    assertPinned("Firefox", adapter.info.version, firefox.version)
+    yield* connected(adapter)
+    return { adapter, kill: launched.handle.kill({ killSignal: "SIGKILL" }).pipe(Effect.ignore) }
+  })
 })

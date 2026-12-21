@@ -1,37 +1,141 @@
+import { bindings } from "./bindings.ts"
+import { locatorHandlers } from "./locatorHandlers.ts"
 /**
  * The slices against Chromium, through the public layer: the pinned Chromium (`browsers.ts`), in the Nix
  * environment `pnpm test:integration` enters.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
+import { assert, describe, layer } from "@effect/vitest"
+import { Browser, Deadline, Expect, Page } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
+import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import { site } from "../adapter/harness.ts"
 import { assertPinned, chromium } from "../browsers.ts"
+import { anyFrame } from "./anyFrame.ts"
 import { attaching, chromiumAttachable } from "./attaching.ts"
+import { baseUrl } from "./baseUrl.ts"
+import { childFrames } from "./childFrames.ts"
+import { clientCertificates } from "./clientCertificates.ts"
 import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
 import { declarations } from "./declarations.ts"
 import { events } from "./events.ts"
+import { fulfilledBodies } from "./fulfilledBodies.ts"
 import { interaction } from "./interaction.ts"
 import { modules } from "./modules.ts"
+import { navigationFailure } from "./navigationFailure.ts"
+import { pendingNavigation } from "./pendingNavigation.ts"
 import { recordings } from "./recordings.ts"
+import { repeatedHeaders } from "./repeatedHeaders.ts"
+import { requestBodies } from "./requestBodies.ts"
+import { requestSizes } from "./requestSizes.ts"
+import { requestTiming } from "./requestTiming.ts"
+import { responseSecurityCases } from "./responseSecurity.ts"
+import { responseStreams } from "./responseStreams.ts"
+import { screenshotBaselines } from "./screenshotBaselines.ts"
+import { serviceWorkerBlocking } from "./serviceWorkerBlocking.ts"
+import { serviceWorkers } from "./serviceWorkers.ts"
+import { sharedContextChecks } from "./sharedContextChecks.ts"
 import { slice } from "./slice.ts"
+import { stalledNavigation } from "./stalledNavigation.ts"
+import { stalledReadProbes } from "./stalledReadProbes.ts"
+import { storageExport } from "./storageExport.ts"
+import { storageReplacement } from "./storageReplacement.ts"
+import { styleTags } from "./styleTags.ts"
 import { tooling } from "./tooling.ts"
 import { toolkit } from "./toolkit.ts"
 import { webauthn } from "./webauthn.ts"
 
 const backend = Chromium.layer({ executablePath: chromium.executable }).pipe(Layer.provide(NodeServices.layer))
+// For the suites with cases about the launched browser's own first tab, which Chromium opens only when asked
+const windowed = Chromium.layer({ executablePath: chromium.executable, startupWindow: true }).pipe(
+  Layer.provide(NodeServices.layer)
+)
 
 slice("Chromium", backend, (info) => assertPinned("Chromium", info.version, chromium.version))
 events("Chromium", backend)
 modules("Chromium", backend)
 interaction("Chromium", backend)
-declarations("Chromium", backend)
+anyFrame("Chromium", backend)
+declarations("Chromium", windowed)
 contents("Chromium", backend)
 tooling("Chromium", backend)
 recordings("Chromium", backend)
-toolkit("Chromium", backend)
+toolkit("Chromium", windowed)
 deadlines("Chromium", backend)
-attaching("Chromium", backend, Option.some(chromiumAttachable((endpoint) => Chromium.layerConnect(endpoint))))
+attaching(
+  "Chromium",
+  windowed,
+  Option.some(chromiumAttachable((endpoint) => Chromium.layerConnect(endpoint))),
+  Option.some((userDataDir) =>
+    Chromium.layer({ executablePath: chromium.executable, userDataDir, startupWindow: true }).pipe(
+      Layer.provide(NodeServices.layer)
+    )
+  )
+)
 
 webauthn("Chromium", backend)
+
+locatorHandlers("Chromium", backend)
+requestBodies("Chromium", backend)
+requestTiming("Chromium", backend)
+
+storageExport("Chromium", windowed)
+storageReplacement("Chromium", windowed)
+requestSizes("Chromium", backend)
+repeatedHeaders("Chromium", backend)
+responseStreams("Chromium", backend)
+fulfilledBodies("Chromium", backend)
+sharedContextChecks("Chromium", backend)
+
+stalledReadProbes("Chromium", backend)
+styleTags("Chromium", backend)
+
+bindings("Chromium", windowed)
+clientCertificates("Chromium", backend)
+screenshotBaselines("Chromium", backend)
+responseSecurityCases("Chromium", backend)
+serviceWorkers("Chromium", backend)
+serviceWorkerBlocking("Chromium", backend)
+baseUrl("Chromium", backend)
+stalledNavigation("Chromium", backend)
+childFrames("Chromium", backend)
+pendingNavigation("Chromium", backend)
+
+describe("Chromium error document reload", () => {
+  layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
+    it.effect("commits the response when reloading an empty HTTP 404", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* Browser.newPage()
+        yield* page.goto(`${origin}/empty-status?status=404`)
+        yield* page.pipe(Expect.toHaveURL("chrome-error://chromewebdata/"), Deadline.within("5 seconds"))
+
+        const reloaded = yield* page.reload().pipe(Deadline.within("2 seconds"))
+        assert(reloaded._tag === "Committed" && Option.isSome(reloaded.response), String(reloaded))
+        assert.strictEqual(reloaded.response.value.status, 404)
+
+        const nextUrl = `${origin}/fixture`
+        yield* page.goto(nextUrl)
+        const next = yield* page.reload({ bypassCache: true }).pipe(Deadline.within("2 seconds"))
+        assert.strictEqual(next._tag, "Committed")
+        yield* page.pipe(Expect.toHaveURL(nextUrl))
+      })))
+
+    it.effect("reports a navigation failure when reloading a failed load", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* navigationFailure
+        const page = yield* Browser.newPage()
+        const failed = yield* page.goto(`${origin}/failed-load`).pipe(Effect.flip)
+        assert(Page.isPageError(failed) && failed.reason._tag === "NavigationFailed", String(failed))
+        // The failed request can settle before Chromium commits its error document.
+        yield* page.pipe(Expect.toHaveURL("chrome-error://chromewebdata/"), Deadline.within("5 seconds"))
+
+        const reloaded = yield* page.reload().pipe(Deadline.within("2 seconds"), Effect.flip)
+        assert(Page.isPageError(reloaded) && reloaded.reason._tag === "NavigationFailed", String(reloaded))
+        assert.strictEqual(reloaded.reason.netError, failed.reason.netError)
+      })))
+  })
+})

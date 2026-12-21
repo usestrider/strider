@@ -1,0 +1,34 @@
+{
+  "id": "option-page-consolemessages-filter",
+  "upstream": [
+    "method:Page.consoleMessages"
+  ],
+  "option": "filter",
+  "status": "has",
+  "api": [
+    {
+      "module": "ConsoleMessage",
+      "symbol": "HistoryOptions",
+      "url": "/docs/api/browser/ConsoleMessage#HistoryOptions"
+    }
+  ],
+  "notes": "sinceNavigation: true reads only what came after the page's main frame last loaded a new document; omitted, history reads the whole log.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/ConsoleMessage.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": [],
+  "valueCoverage": [
+    {
+      "value": "all",
+      "status": "has"
+    },
+    {
+      "value": "since-navigation",
+      "status": "has"
+    }
+  ]
+}

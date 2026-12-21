@@ -4,9 +4,14 @@
  * by `uniqueContextId`. Values come back in WebDriver BiDi's serialization, which CDP produces with
  * `serialization: "deep"`.
  */
+import * as Cause from "effect/Cause"
+import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as DOM from "../../cdp/DOM.ts"
+import * as Log from "../../cdp/Log.ts"
 import * as Page from "../../cdp/Page.ts"
 import * as Runtime from "../../cdp/Runtime.ts"
 import * as ConsoleMessage from "../../ConsoleMessage.ts"
@@ -15,10 +20,33 @@ import * as L1Target from "../../Target.ts"
 import * as UncaughtException from "../../UncaughtException.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as BrowserClock from "../browserClock.ts"
 import * as ConsoleFormat from "../consoleFormat.ts"
+import * as EpochTime from "../epochTime.ts"
+import * as Argument from "../evaluationArgument.ts"
 import * as Groups from "../objectGroups.ts"
+import * as Operation from "../operation.ts"
+import * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
-import { contextKey, documentOf, type Event, frameOf, realmOf, type State } from "./state.ts"
+import * as WorldNames from "../worldNames.ts"
+import * as HostBridge from "./hostBridge.ts"
+import * as Responses from "./responses.ts"
+import {
+  canRestore,
+  closingOf,
+  contextKey,
+  documentOf,
+  type Event,
+  frameById,
+  frameOf,
+  placement,
+  placementOf,
+  realmEnd,
+  type RealmEntry,
+  realmOf,
+  rendererGone,
+  type State
+} from "./state.ts"
 import { addRealm, removeRealm } from "./tree.ts"
 
 // ── Remote values ─────────────────────────────────────────────────────────────────────────────────────────
@@ -42,6 +70,7 @@ type Opaque =
   | "typedarray"
   | "arraybuffer"
   | "window"
+  | "platformobject"
 
 const opaque: ReadonlySet<string> = new Set<Opaque>([
   "symbol",
@@ -54,7 +83,8 @@ const opaque: ReadonlySet<string> = new Set<Opaque>([
   "promise",
   "typedarray",
   "arraybuffer",
-  "window"
+  "window",
+  "platformobject"
 ])
 
 const isOpaque = (type: string): type is Opaque => opaque.has(type)
@@ -65,6 +95,18 @@ const numberValue = (value: unknown): number | "NaN" | "-0" | "Infinity" | "-Inf
     : value === "NaN" || value === "-0" || value === "Infinity" || value === "-Infinity"
     ? value
     : Number(value)
+
+/**
+ * A remote object CDP didn't serialize deeply, such as a thrown exception, as a serialized value: `null` is an
+ * object whose subtype is `null`, and a value JSON can't hold, such as `NaN` or `7n`, is in `unserializableValue`.
+ */
+const shallow = (object: Runtime.RemoteObject): Runtime.DeepSerializedValue =>
+  object.subtype === "null" ? { type: "null" } : {
+    type: object.type as Runtime.DeepSerializedValueType,
+    value: object.value ?? (object.type === "bigint"
+      ? object.unserializableValue?.replace(/n$/, "")
+      : object.unserializableValue)
+  }
 
 /** A value CDP serialized deeply, as the contract's `RemoteValue`; a node names its document by loader id. */
 const toRemoteValue = (
@@ -135,91 +177,150 @@ const toRemoteValue = (
   }
 }
 
-/** An argument by value, as `Runtime.callFunctionOn` takes it. */
-const callValue = (value: Adapter.RemoteValue): Runtime.CallArgument => {
+/**
+ * Whether native CDP would lose data inside this value, or can't carry it, as a handle nested in it. Top-level
+ * undefined has a native argument form.
+ */
+const requiresDecoder = (value: Adapter.RemoteValue, nested = false): boolean => {
+  // A handle nested in the value crosses beside it, for the decoder to put in place
+  if ("handle" in value && value.handle !== undefined) return true
   switch (value.type) {
     case "undefined":
-      return {}
+      return nested
     case "null":
-      return { value: null }
-    case "number":
-      return typeof value.value === "number" ? { value: value.value } : { unserializableValue: value.value }
-    case "bigint":
-      return { unserializableValue: `${value.value}n` }
     case "string":
     case "boolean":
-      return { value: value.value }
+      return false
+    case "number":
+      return typeof value.value !== "number" || !Number.isFinite(value.value) || Object.is(value.value, -0)
+    case "array":
+      return (value.value ?? []).some((item) => requiresDecoder(item, true))
+    case "object":
+      return (value.value ?? []).some(([key, item]) =>
+        typeof key !== "string" || key === "__proto__" || requiresDecoder(item, true)
+      )
     default:
-      return { value: Kit.plain(value) }
+      return true
   }
 }
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
+/** Folds a native context, as its `Runtime.executionContextCreated` event arrives in sequence. */
+export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, { state, target }: Event): void => {
+  if (target === undefined) return
+  const context = params.context
+  const auxData = (context.auxData ?? {}) as { frameId?: string; isDefault?: boolean; type?: string }
+  const base = {
+    uniqueId: context.uniqueId ?? contextKey(target, context.id as number),
+    contextId: context.id as number,
+    target,
+    origin: context.origin
+  }
+  if (target.kind === "worker" || target.kind === "service_worker" || target.kind === "shared_worker") {
+    const realm = addRealm(state, { ...base, frame: undefined, world: { _tag: "Main" } })
+    target.realm = realm
+    state.buffer.emit({
+      _tag: "RealmAdded",
+      realm: realm.id,
+      origin: context.origin,
+      kind: {
+        _tag: "Worker",
+        worker: target.kind === "worker"
+          ? { _tag: "Dedicated", owner: Option.none() }
+          : target.kind === "shared_worker"
+          ? { _tag: "Shared" }
+          : { _tag: "Service", scope: Option.none() },
+        url: Urls.reported(target.url),
+        page: Option.fromUndefinedOr(target.page?.id),
+        context: Option.fromUndefinedOr((target.page?.context ?? state.workerContexts.get(target))?.id)
+      }
+    })
+    state.buffer.onDelivered(() => {
+      if (realm.ended) return
+      realm.delivered = true
+      HostBridge.flush(state, target)
+    })
+    return
+  }
+  const frame = frameOf(state, auxData.frameId)
+  const document = frame?.document
+  if (frame === undefined || document === undefined) return
+  // Another connection's world is its own, not this one's
+  const name = auxData.isDefault === true ? undefined : WorldNames.logical(state.worlds, context.name)
+  if (auxData.isDefault !== true && name === undefined) return
+  const realm = addRealm(state, {
+    ...base,
+    frame,
+    world: name === undefined ? { _tag: "Main" } : { _tag: "Isolated", name }
+  })
+  if (realm.world._tag === "Main") {
+    const pending = Array.from(frame.navigations.values())
+    // Chromium reannounces the restored main context before its pageshow can start another traversal.
+    // The later frameNavigated confirms the context belongs to the cached document under its old loader.
+    const latest = pending.findLast((navigation) => !navigation.sameDocument)
+    if (latest !== undefined && canRestore(latest) && context.uniqueId !== undefined) {
+      latest.incomingMainContext = context.uniqueId
+    }
+    if (pending.some((navigation) => navigation.traversal)) {
+      realm.pending = true
+      frame.pendingRealms.push(realm)
+      return
+    }
+    document.mainContextUniqueId = context.uniqueId
+  }
+  document.realms.add(realm)
+  state.buffer.emit({
+    _tag: "RealmAdded",
+    realm: realm.id,
+    origin: context.origin,
+    kind: { _tag: "Window", navigable: frame.id, document: document.id, world: realm.world }
+  })
+  state.buffer.onDelivered(() => {
+    if (realm.ended) return
+    realm.delivered = true
+    HostBridge.flush(state, target)
+  })
+}
+
+/** The categories of the `Log.entryAdded` sources that name one; the application cache's count as `storage`. */
+const logCategories: Readonly<Record<string, ConsoleMessage.Category>> = {
+  network: "network",
+  security: "security",
+  deprecation: "deprecation",
+  intervention: "intervention",
+  violation: "violation",
+  rendering: "rendering",
+  storage: "storage",
+  appcache: "storage"
+}
+
+/**
+ * What a `Log.entryAdded` entry is about. A CORS failure comes on the `javascript` source with the `cors` category,
+ * and counts as `security`, where WebKit puts its own; the failed load it causes comes on `network`, with the same
+ * category, and stays `network`, as on WebKit.
+ */
+const categoryOf = (entry: Log.LogEntry): ConsoleMessage.Category =>
+  entry.source === "javascript" && entry.category === "cors"
+    ? "security"
+    : Object.hasOwn(logCategories, entry.source)
+    ? logCategories[entry.source]!
+    : "other"
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
-    .on(Runtime.executionContextCreated, (params, { state, target }) => {
-      if (target === undefined) return
-      const context = params.context
-      const auxData = (context.auxData ?? {}) as { frameId?: string; isDefault?: boolean; type?: string }
-      const base = {
-        uniqueId: context.uniqueId ?? contextKey(target, context.id as number),
-        contextId: context.id as number,
-        target,
-        origin: context.origin
-      }
-      if (target.kind === "worker" || target.kind === "service_worker" || target.kind === "shared_worker") {
-        const realm = addRealm(state, { ...base, frame: undefined, world: { _tag: "Main" } })
-        target.realm = realm
-        state.buffer.emit({
-          _tag: "RealmAdded",
-          realm: realm.id,
-          origin: context.origin,
-          kind: {
-            _tag: "Worker",
-            worker: target.kind === "worker"
-              ? { _tag: "Dedicated", owner: Option.none() }
-              : target.kind === "shared_worker"
-              ? { _tag: "Shared" }
-              : { _tag: "Service", scope: Option.none() },
-            url: Urls.reported(target.url),
-            page: Option.fromUndefinedOr(target.page?.id),
-            context: Option.fromUndefinedOr((target.page?.context ?? state.workerContexts.get(target))?.id)
-          }
-        })
-        return
-      }
-      const frame = frameOf(state, auxData.frameId)
-      const document = frame?.document
-      if (frame === undefined || document === undefined) return
-      const realm = addRealm(state, {
-        ...base,
-        frame,
-        world: auxData.isDefault === true ? { _tag: "Main" } : { _tag: "Isolated", name: context.name }
-      })
-      // During a traversal, Chromium creates a restored document's realm before its commit
-      if (realm.world._tag === "Main" && [...frame.navigations.values()].some((pending) => pending.traversal)) {
-        realm.pending = true
-        frame.pendingRealms.push(realm)
-        return
-      }
-      document.realms.add(realm)
-      state.buffer.emit({
-        _tag: "RealmAdded",
-        realm: realm.id,
-        origin: context.origin,
-        kind: { _tag: "Window", navigable: frame.id, document: document.id, world: realm.world }
-      })
-    })
+    .on(Runtime.executionContextCreated, contextCreated)
     .on(Runtime.executionContextDestroyed, (params, { state, target }) => {
       if (target === undefined || params.executionContextUniqueId === undefined) return
       const realm = state.realmsByUnique.get(params.executionContextUniqueId)
-      if (realm !== undefined) removeRealm(state, realm, new L1Target.RealmDestroyed({}))
+      // Chromium destroys a closing page's realms before its session ends, and they end with the page
+      if (realm !== undefined) removeRealm(state, realm, realmEnd(state, realm))
     })
+    // A worker's realm goes too: a service worker started again on its session clears it before its new one
     .on(Runtime.executionContextsCleared, (_params, { state, target }) => {
       for (const realm of Array.from(state.realms.values())) {
-        if (realm.target === target && realm.frame !== undefined) {
-          removeRealm(state, realm, new L1Target.RealmDestroyed({}))
+        if (realm.target === target) {
+          removeRealm(state, realm, realmEnd(state, realm))
         }
       }
     })
@@ -227,26 +328,90 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target === undefined) return
       const realm = state.realmsByContext.get(contextKey(target, params.executionContextId as number))
       if (realm === undefined) return
-      const top = params.stackTrace?.callFrames[0]
+      const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames, 0)
+      // Only where a subscriber asked for them does a message keep its arguments, each object as a handle: a
+      // service or shared worker's messages where its context's subscriber did
+      const where = realm.frame !== undefined ? placement(realm.frame.page) : placementOf(state, realm.target)
+      const args = where !== undefined && state.registry.consoleArguments(where)
+        ? {
+          values: params.args.map((object): Adapter.RemoteValue => {
+            const value = toRemoteValue(shallow(object), (loaderId) => state.documentsByLoader.get(loaderId)?.id)
+            if (object.objectId === undefined) return value
+            const handle = state.ids.handle()
+            state.handles.set(handle, { target: realm.target, realm, objectId: object.objectId, group: undefined })
+            return withHandle(value, handle)
+          }),
+          release: (handles: ReadonlyArray<Adapter.HandleId>) => releaseHandles(state, handles)
+        }
+        : undefined
       state.buffer.emitFrom(realm, {
         _tag: "ConsoleMessage",
-        realm: realm.id,
+        realm: Option.some(realm.id),
+        args,
         message: new ConsoleMessage.ConsoleMessage({
           level: Kit.consoleLevel(params.type),
-          text: ConsoleFormat.format(params.args.map(Kit.argumentOf)),
-          // CDP's lines and columns are 0-based; a location is 1-based, as stack traces print it. A script with no URL,
-          // or one named by a string that isn't a URL, has no location
-          location: top === undefined ? Option.none() : Option.map(Urls.reportedOption(top.url), (url) => ({
-            url,
-            line: top.lineNumber + 1,
-            column: top.columnNumber + 1
-          })),
+          text: ConsoleFormat.format(params.args.map(Kit.argumentOf("v8"))),
+          location: Kit.topLocation(stackTrace),
+          stackTrace,
           origin: realm.frame !== undefined
             ? { _tag: "Page", page: realm.frame.page.id }
             : { _tag: "Worker", realm: realm.id },
+          frame: Option.fromUndefinedOr(realm.frame?.id),
+          source: { _tag: "Page", method: Kit.consoleMethod(params.type) },
+          timestamp: EpochTime.fromMillis(params.timestamp),
           at: Adapter.now()
         })
       })
+    })
+    // What the browser itself writes to the console, such as a CSP violation, a blocked or failed load, or a
+    // deprecation. An entry names no execution context, so it belongs to its worker or else to its page
+    .on(Log.entryAdded, (params, { state, target }) => {
+      if (target === undefined) return
+      const entry = params.entry
+      if (entry.args !== undefined && entry.args.length > 0) {
+        const on = Protocol.on(target.session)
+        for (const arg of entry.args) {
+          if (arg.objectId !== undefined) {
+            state.buffer.later(Runtime.releaseObject({ objectId: arg.objectId }).pipe(on, Effect.ignore))
+          }
+        }
+      }
+      // A worker's own console calls come again on its page's session as `worker` entries
+      if (entry.source === "worker") return
+      // Only a worker's target has a realm of its own
+      const realm = target.realm
+      const page = target.page
+      if (realm === undefined && page === undefined) return
+      const stackTrace = Kit.stackFrames(entry.stackTrace?.callFrames, 0)
+      // CDP's lines are 0-based; a location is 1-based. An entry with no stack names only a line
+      const location = stackTrace.length > 0
+        ? Kit.topLocation(stackTrace)
+        : Option.map(Urls.reportedOption(entry.url ?? ""), (url) => ({
+          url,
+          line: (entry.lineNumber ?? 0) + 1,
+          column: 1,
+          scriptId: Option.none()
+        }))
+      const fact: Adapter.Fact = {
+        _tag: "ConsoleMessage",
+        realm: Option.fromUndefinedOr(realm?.id),
+        message: new ConsoleMessage.ConsoleMessage({
+          level: entry.level === "verbose" ? "debug" : Kit.consoleLevel(entry.level),
+          text: entry.text,
+          location,
+          stackTrace,
+          origin: realm !== undefined
+            ? { _tag: "Worker", realm: realm.id }
+            : { _tag: "Page", page: page!.id },
+          // An entry names no frame: it is its session's, an out-of-process frame's or else the page's main frame's
+          frame: realm !== undefined ? Option.none() : Option.some(target.frame?.id ?? page!.id),
+          source: { _tag: "Browser", category: categoryOf(entry) },
+          timestamp: EpochTime.fromMillis(entry.timestamp),
+          at: Adapter.now()
+        })
+      }
+      if (realm === undefined) state.buffer.emit(fact)
+      else state.buffer.emitFrom(realm, fact)
     })
     .on(Runtime.exceptionThrown, (params, { state, target }) => {
       if (target === undefined) return
@@ -255,23 +420,30 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         ? target.realm
         : state.realmsByContext.get(contextKey(target, details.executionContextId as number))
       const exception = details.exception
-      // `Uncaught TypeError: …`, or with no exception object, as for a timer an evaluation set, `Uncaught a string`
+      // `Uncaught TypeError: …`, or with no exception object, as for a script from another origin without CORS or a
+      // timer an evaluation set, `Uncaught a string`
       const text = details.text.replace(/^Uncaught (\(in promise\) )?/, "")
-      // A thrown value that isn't an Error, such as a string, reads as an Error whose message is the value
-      const primitive = exception !== undefined && exception.type !== "object" && exception.type !== "function"
-      const description = primitive
-        ? exception.description ?? String(exception.value ?? exception.unserializableValue ?? "")
-        : exception?.description ?? text
-      const [first = text, ...rest] = description.split("\n")
-      const colon = primitive ? -1 : first.indexOf(": ")
+      const stackTrace = Kit.stackFrames(details.stackTrace?.callFrames, 0)
+      const thrown = exceptionParts(exception, text, details.stackTrace?.callFrames)
+      // A script that doesn't parse has no frames, and the details name its script and where it failed, 0-based
+      const location = stackTrace.length > 0
+        ? Kit.topLocation(stackTrace)
+        : Option.map(Urls.reportedOption(details.url ?? ""), (url) => ({
+          url,
+          line: details.lineNumber + 1,
+          column: details.columnNumber + 1,
+          scriptId: details.scriptId === undefined ? Option.none() : Option.some(details.scriptId as string)
+        }))
       const fact: Adapter.Fact = {
         _tag: "UncaughtException",
         realm: Option.fromUndefinedOr(realm?.id),
         exception: new UncaughtException.UncaughtException({
           kind: details.text.startsWith("Uncaught (in promise)") ? "unhandledRejection" : "thrown",
-          name: primitive ? "Error" : exception?.className ?? (colon > 0 ? first.slice(0, colon) : "Error"),
-          message: colon > 0 ? first.slice(colon + 2) : first,
-          stack: !primitive && rest.length > 0 ? Option.some(description) : Option.none(),
+          name: thrown.name,
+          message: thrown.message,
+          stack: thrown.stack,
+          stackTrace,
+          location,
           origin: realm?.frame !== undefined
             ? { _tag: "Page", page: realm.frame.page.id }
             : realm !== undefined
@@ -280,19 +452,499 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           at: Adapter.now()
         })
       }
+      // Read from the event alone: a read in the page would wait while it shows a dialog or runs a busy loop
+      const objectId = exception?.objectId
+      if (objectId !== undefined) {
+        state.buffer.later(Runtime.releaseObject({ objectId }).pipe(Protocol.on(target.session), Effect.ignore))
+      }
       if (realm === undefined) state.buffer.emit(fact)
       else state.buffer.emitFrom(realm, fact)
     })
 
+/**
+ * The name, message and stack of an uncaught exception, from the event alone. For an Error, `name` and `message` are
+ * the preview's own properties where it has them whole. Otherwise they come from the description, whose first line
+ * V8 makes `name: message` from the error's current `name`, inherited or its own, whatever its `stack` reads, or from
+ * its class's name where that `name` is empty, not a string, or the `Error` a subclass inherits. With no exception
+ * object, as for a cross-origin script loaded without CORS or a timer started by evaluated code, `name` and `message`
+ * come from the event's text (`name: message`, or `Error` and the text) and `stack` is built from `callFrames` under
+ * that text, since nothing distinguishes an Error from another thrown value. When an exception object is sent, a thrown
+ * value that isn't an Error, such as a string, `undefined`, a function or a plain object, reads as an Error whose
+ * message is the value and has no stack.
+ */
+const exceptionParts = (
+  exception: Runtime.RemoteObject | undefined,
+  text: string,
+  callFrames: ReadonlyArray<Runtime.CallFrame> | undefined
+): {
+  readonly name: string
+  readonly message: string
+  readonly stack: Option.Option<string>
+} => {
+  if (exception === undefined) {
+    const colon = text.indexOf(": ")
+    return {
+      name: colon >= 0 ? text.slice(0, colon) : "Error",
+      message: colon >= 0 ? text.slice(colon + 2) : text,
+      stack: callFrames !== undefined && callFrames.length > 0
+        ? Option.some(Kit.v8Stack(text, Kit.v8Frames(callFrames, 0)))
+        : Option.none()
+    }
+  }
+  if (exception.type !== "object" && exception.type !== "function") {
+    return {
+      name: "Error",
+      message: exception.description ??
+        (exception.type === "undefined" ? "undefined" : String(exception.value ?? exception.unserializableValue)),
+      stack: Option.none()
+    }
+  }
+  if (exception.subtype === "null") return { name: "Error", message: "null", stack: Option.none() }
+  if (exception.type !== "object" || exception.subtype !== "error") {
+    return { name: "Error", message: exception.description ?? "", stack: Option.none() }
+  }
+  const description = exception.description ?? text
+  const ownProperty = (key: string) => exception.preview?.properties.find((each) => each.name === key)
+  const own = (key: string) => {
+    const property = ownProperty(key)
+    return property !== undefined && property.type !== "object" && property.type !== "function" &&
+        property.type !== "accessor" && property.value !== undefined
+      ? property
+      : undefined
+  }
+  const ownName = own("name")?.value
+  const name = ownName !== undefined && !shortened(ownName) ? ownName : undefined
+  const ownMessageProperty = own("message")
+  const ownMessage = ownMessageProperty?.value
+  const hint = stackHint(description, ownProperty("stack"))
+  const message = ownMessageProperty !== undefined && ownMessageProperty.type === "string" && ownMessage !== undefined
+    ? messageAt(description, ownMessage, name, hint, callFrames)
+    : undefined
+  if (message !== undefined) {
+    return {
+      name: name ?? description.slice(0, message.start - 2),
+      message: description.slice(message.start, message.end),
+      stack: description.startsWith(frameLine, message.end) ? Option.some(description) : Option.none()
+    }
+  }
+  const frames = stackStart(description, name, hint, callFrames)
+  const head = description.slice(0, frames)
+  const stack = frames < description.length ? Option.some(description) : Option.none()
+  // An empty or non-string own message isn't in the description, so `head` is the bare name and must not split on `: `
+  if (ownMessage !== undefined && !shortened(ownMessage)) {
+    return { name: name ?? head, message: ownMessage, stack }
+  }
+  if (ownMessage === undefined && name !== undefined && head === name) {
+    return { name, message: "", stack }
+  }
+  const colon = head.indexOf(": ")
+  // An Error with no message renders as its bare name
+  return {
+    name: name ?? (colon >= 0 ? head.slice(0, colon) : head),
+    message: colon >= 0 ? head.slice(colon + 2) : "",
+    stack
+  }
+}
+
+const frameLine = "\n    at "
+const v8FrameLine = /^    at .+(?::\d+:\d+\)?| \((?:<anonymous>|native)\))$/
+
+/**
+ * Whether a preview string has V8's shortened shape (100 UTF-16 code units with `…` at index 50), which covers both
+ * strings past 100 code units and a literal 100-code-unit string with `…` at index 50.
+ */
+const shortened = (value: string): boolean => value.length === 100 && value[50] === "…"
+
+type StackHint =
+  | { readonly _tag: "Exact"; readonly index: number }
+  | {
+    readonly _tag: "Prefix"
+    readonly header: string
+    readonly prefix: string
+    readonly exact: string
+    readonly maxIndex: number
+  }
+  | {
+    readonly _tag: "Unknown"
+    readonly headerPrefix: string | undefined
+    readonly maxIndex: number | undefined
+  }
+
+/**
+ * Whether `description` at `index` can be the appended tail of a shortened `ownStack` `Prefix` hint: an actual
+ * over-100-character stack starts before `hint.maxIndex` with `hint.prefix`, while a literal 100-character stack
+ * with `…` at index 50 starts at `hint.maxIndex` and matches `hint.exact` verbatim.
+ */
+const matchesPrefix = (
+  description: string,
+  hint: Extract<StackHint, { readonly _tag: "Prefix" }>,
+  index: number
+): boolean =>
+  index < hint.maxIndex
+    ? description.startsWith(hint.prefix, index)
+    : index === hint.maxIndex && description.startsWith(hint.exact, index)
+
+/** Whether `index` in `description` is a valid boundary for V8's appended stack frames under `hint`. */
+const matchesStackBoundary = (
+  description: string,
+  hint: StackHint,
+  index: number
+): boolean => {
+  switch (hint._tag) {
+    case "Exact":
+      return index === hint.index
+    case "Prefix":
+      return matchesPrefix(description, hint, index)
+    case "Unknown":
+      return hint.maxIndex !== undefined
+        ? index <= hint.maxIndex && description.startsWith(frameLine, index)
+        : index === description.length || description.startsWith(frameLine, index)
+  }
+}
+
+/**
+ * What an Error preview's own `stack` property tells us about where V8 appended stack frames to `description`: V8
+ * appends `e.stack.slice(e.stack.indexOf("\n    at "))` only when `e.stack` is a primitive string containing
+ * `"\n    at "`. Any non-string own `stack` (objects including `null` and boxed strings, functions, user accessors,
+ * and non-string primitives) causes V8 to append no frames (`Exact` at `description.length`). For a shortened-shape
+ * string `stack`, `!description.endsWith(stackSuffix)` still yields `Exact` when `stackPrefix` has no `"\n    at "`
+ * and `stackSuffix` either has no `"\n    at "` or ends `description` from its first `"\n    at "`. Otherwise,
+ * `Prefix` carries the header before its first `"\n    at "` alongside the frame prefix, and `Unknown` retains both
+ * the 50-character `headerPrefix` and the upper bound `maxIndex` of any `"\n    at "` visible in `stackSuffix`.
+ */
+const stackHint = (
+  description: string,
+  ownStackProperty: Runtime.PropertyPreview | undefined
+): StackHint => {
+  if (ownStackProperty === undefined) return { _tag: "Unknown", headerPrefix: undefined, maxIndex: undefined }
+  if (ownStackProperty.type !== "string") return { _tag: "Exact", index: description.length }
+  const ownStack = ownStackProperty.value
+  if (ownStack === undefined) return { _tag: "Unknown", headerPrefix: undefined, maxIndex: undefined }
+  if (!shortened(ownStack)) {
+    const at = ownStack.indexOf(frameLine)
+    if (at < 0) return { _tag: "Exact", index: description.length }
+    const tail = ownStack.slice(at)
+    return description.endsWith(tail)
+      ? { _tag: "Exact", index: description.length - tail.length }
+      : { _tag: "Unknown", headerPrefix: undefined, maxIndex: undefined }
+  }
+  const stackPrefix = ownStack.slice(0, 50)
+  const stackSuffix = ownStack.slice(51)
+  const at = stackPrefix.indexOf(frameLine)
+  const suffixAt = stackSuffix.indexOf(frameLine)
+  if (!description.endsWith(stackSuffix)) {
+    if (at >= 0) return { _tag: "Unknown", headerPrefix: undefined, maxIndex: undefined }
+    if (suffixAt < 0) return { _tag: "Exact", index: description.length }
+    const tail = stackSuffix.slice(suffixAt)
+    return description.endsWith(tail)
+      ? { _tag: "Exact", index: description.length - tail.length }
+      : { _tag: "Unknown", headerPrefix: undefined, maxIndex: undefined }
+  }
+  if (at >= 0) {
+    return {
+      _tag: "Prefix",
+      header: stackPrefix.slice(0, at),
+      prefix: stackPrefix.slice(at),
+      exact: ownStack.slice(at),
+      maxIndex: description.length - (100 - at)
+    }
+  }
+  return {
+    _tag: "Unknown",
+    headerPrefix: stackPrefix,
+    maxIndex: suffixAt >= 0 ? description.length - (stackSuffix.length - suffixAt) : undefined
+  }
+}
+
+/**
+ * Whether `e.stack` could have included the error's message before its first `"\n    at "` so that V8's
+ * `description` repeats the message's tail after `firstFrame`. When `ownStack`'s header disagrees with the message
+ * prefix in `description` (for example, an inherited `E.prototype.message` whose V8 `stack` starts with bare
+ * `"Error\n    at ..."`, or a rewritten stack with an unrelated header), no repeated tail can exist.
+ */
+const canRepeatTail = (
+  description: string,
+  hint: StackHint,
+  firstFrame: number,
+  messageStart: number | undefined
+): boolean => {
+  if (messageStart === undefined || messageStart > firstFrame || hint._tag === "Exact") return false
+  if (hint._tag === "Prefix") {
+    const msgBefore = description.slice(messageStart, firstFrame)
+    return hint.header === msgBefore || hint.header.endsWith(`: ${msgBefore}`)
+  }
+  if (hint.headerPrefix === undefined) return true
+  const msg = description.slice(messageStart)
+  if (msg.startsWith(hint.headerPrefix) || description.startsWith(hint.headerPrefix)) return true
+  for (
+    let colon = hint.headerPrefix.indexOf(": ");
+    colon >= 0;
+    colon = hint.headerPrefix.indexOf(": ", colon + 1)
+  ) {
+    if (msg.startsWith(hint.headerPrefix.slice(colon + 2))) return true
+  }
+  return false
+}
+
+const isNativeFrameLine = (line: string): boolean => line.endsWith(" (<anonymous>)") || line.endsWith(" (native)")
+
+const matchesCallFrame = (line: string, frame: Runtime.CallFrame): boolean => {
+  const lineNumber = frame.lineNumber + 1
+  const columnNumber = frame.columnNumber + 1
+  if (lineNumber <= 0 && columnNumber <= 0) return line.startsWith("    at ")
+  const place = `${frame.url === "" ? "<anonymous>" : frame.url}:${lineNumber}:${columnNumber}`
+  return line.endsWith(` ${place}`) || line.endsWith(`(${place})`) || line.endsWith(`, ${place})`)
+}
+
+/**
+ * Offset in `description` where the real V8 stack frames matching `details.stackTrace.callFrames` begin. Walks
+ * backward over trailing contiguous `"\n    at "` lines, skipping native frames omitted from `callFrames` after the
+ * top frame matches. Prefers the earliest trailing offset matching every frame in `callFrames`; falls back to
+ * `firstFrame` when `description`'s complete frame list starts at `firstFrame` and matches either a prefix of
+ * `callFrames` (e.g. `Error.stackTraceLimit` truncation) or a trailing suffix of `callFrames` (e.g. a stack captured
+ * with `Error.captureStackTrace(tmp, leaf)` that omits leading throw-site frames).
+ */
+const realFramesStart = (
+  description: string,
+  firstFrame: number,
+  callFrames: ReadonlyArray<Runtime.CallFrame> | undefined
+): number | undefined => {
+  if (callFrames === undefined || callFrames.length === 0) return undefined
+  const offsets: Array<number> = []
+  const lines: Array<string> = []
+  let lineEnd = description.length
+  while (lineEnd > 0) {
+    const nl = description.lastIndexOf("\n", lineEnd - 1)
+    if (nl < 0 || !description.startsWith(frameLine, nl)) break
+    offsets.push(nl)
+    lines.push(description.slice(nl + 1, lineEnd))
+    lineEnd = nl
+  }
+  if (offsets.length === 0) return undefined
+  offsets.reverse()
+  lines.reverse()
+  const matchFrom = (start: number, frameOffset = 0): number | undefined => {
+    let frameIndex = frameOffset
+    for (let i = start; i < lines.length; i++) {
+      const line = lines[i]!
+      if (frameIndex < callFrames.length && matchesCallFrame(line, callFrames[frameIndex]!)) {
+        frameIndex++
+        continue
+      }
+      if (frameIndex > frameOffset && isNativeFrameLine(line)) continue
+      return undefined
+    }
+    return frameIndex > frameOffset ? frameIndex : undefined
+  }
+  for (let start = 0; start < lines.length; start++) {
+    if (matchFrom(start) === callFrames.length) return offsets[start]
+  }
+  if (offsets[0] === firstFrame) {
+    if (matchFrom(0) !== undefined) return offsets[0]
+    for (let frameOffset = 1; frameOffset < callFrames.length; frameOffset++) {
+      if (matchFrom(0, frameOffset) === callFrames.length) return offsets[0]
+    }
+  }
+  return undefined
+}
+
+/** Whether every line in a candidate repeated tail has V8's location-frame or native-frame shape. */
+const allV8Frames = (tail: string): boolean =>
+  tail.startsWith(frameLine) && tail.slice(1).split("\n").every((line) => v8FrameLine.test(line))
+
+/**
+ * Where V8's appended stack frames start in `description` when `message` wasn't matched from the preview (`0` to
+ * `description.length`, where `description.length` means no frames were appended). Uses `stackHint`, `callFrames`,
+ * and `canRepeatTail` so repeated recursive frames are not absorbed into `message`, while genuine V8 repeated-tail
+ * messages split at the boundary between the message and its echoed tail: when `realFramesStart` cannot locate the
+ * real frames and `stackHint` resolves to neither a known boundary (`Exact`, whether unshortened or resolved from
+ * `!description.endsWith(stackSuffix)`) nor a shortened `Prefix` reaching past the first frame, a repeated tail of V8
+ * location-frame lines is byte-for-byte indistinguishable on the wire from a copied recursive stack, so
+ * `!allV8Frames(tail)` resolves the tie by treating those lines as stack frames (`firstFrame`).
+ */
+const stackStart = (
+  description: string,
+  name: string | undefined,
+  hint: StackHint,
+  callFrames: ReadonlyArray<Runtime.CallFrame> | undefined
+): number => {
+  if (hint._tag === "Exact") return hint.index
+  const firstFrame = description.indexOf(frameLine)
+  if (firstFrame < 0) return description.length
+  const colon = name !== undefined && description.startsWith(`${name}: `)
+    ? name.length
+    : description.indexOf(": ")
+  const messageStart = colon >= 0 && colon + 2 <= firstFrame ? colon + 2 : undefined
+  const boundary = hint._tag === "Prefix" ? hint.prefix : frameLine
+  const maxStart = hint.maxIndex ?? description.length
+  const matchesHint = (index: number): boolean => matchesStackBoundary(description, hint, index)
+  const repeatable = canRepeatTail(description, hint, firstFrame, messageStart)
+  const realStart = realFramesStart(description, firstFrame, callFrames)
+  if (realStart !== undefined) {
+    if (repeatable && firstFrame < realStart) {
+      const length = realStart - firstFrame
+      if (length % 2 === 0) {
+        const half = length / 2
+        const end = firstFrame + half
+        if (
+          description.slice(firstFrame, end) === description.slice(end, realStart) &&
+          matchesHint(end)
+        ) {
+          return end
+        }
+      }
+    }
+    if (matchesHint(realStart)) return realStart
+  }
+  if (repeatable) {
+    // V8 builds an Error's description as `name: message` plus `stack` from its first `\n    at `; when `message`
+    // itself contains `\n    at `, the tail from that line repeats verbatim right after the message.
+    for (
+      let end = description.indexOf(boundary, firstFrame + frameLine.length);
+      end >= 0 && end <= maxStart;
+      end = description.indexOf(boundary, end + 1)
+    ) {
+      if (!matchesHint(end)) continue
+      const tail = description.slice(firstFrame, end)
+      const after = end + tail.length
+      if (
+        !allV8Frames(tail) &&
+        description.startsWith(tail, end) &&
+        (after === description.length || description.startsWith(frameLine, after)) &&
+        !description.startsWith(tail, after)
+      ) {
+        return end
+      }
+    }
+  }
+  if (hint._tag === "Prefix") {
+    const at = description.indexOf(hint.prefix)
+    if (at >= 0 && matchesPrefix(description, hint, at)) return at
+  }
+  return firstFrame
+}
+
+/**
+ * Where an Error's message is in its description, after `name: `, from the preview's message, whole or shortened: it
+ * ends where the frames start, or at the end, so a message line that looks like a frame stays in it. Combines
+ * `stackHint`, `callFrames`, `canRepeatTail`, and `allV8Frames` so duplicated top frames are not absorbed into a
+ * shortened message while genuine repeated-tail messages keep their full text: when `realFramesStart` and
+ * `ownStack`'s preview cannot disambiguate a shortened message where both `firstFrame` and a later repeated V8
+ * location-frame boundary produce the same shortened 100-character message preview (over 100 characters, or an exact
+ * 100-character literal with `…` at index 50), `!allV8Frames(tail)` resolves the wire-ambiguous tie by treating
+ * those repeated frame lines as stack frames rather than message text.
+ */
+const messageAt = (
+  description: string,
+  message: string,
+  name: string | undefined,
+  hint: StackHint,
+  callFrames: ReadonlyArray<Runtime.CallFrame> | undefined
+): { readonly start: number; readonly end: number } | undefined => {
+  // An empty message leaves nothing to find; the description is then the bare name
+  if (message === "") return undefined
+  const [prefix, suffix] = shortened(message) ? [message.slice(0, 50), message.slice(51)] : [message, undefined]
+  const match = (found: number): { readonly start: number; readonly end: number } | undefined => {
+    const start = found + 2
+    if (suffix === undefined) {
+      const end = start + prefix.length
+      return matchesStackBoundary(description, hint, end) ? { start, end } : undefined
+    }
+    const fitsMessage = (end: number): boolean =>
+      end - start > 100
+        ? description.startsWith(suffix, end - suffix.length)
+        : end - start === 100 && description.startsWith(message, start)
+    if (hint._tag === "Exact") {
+      return fitsMessage(hint.index) ? { start, end: hint.index } : undefined
+    }
+    const fitsBoundary = (end: number): boolean => matchesStackBoundary(description, hint, end)
+    const maxEnd = hint.maxIndex ?? description.length
+    const firstFrame = description.indexOf(frameLine, start)
+    if (firstFrame >= 0) {
+      const firstFrameFits = fitsMessage(firstFrame) && fitsBoundary(firstFrame)
+      const repeatable = canRepeatTail(description, hint, firstFrame, start)
+      const realStart = realFramesStart(description, firstFrame, callFrames)
+      if (realStart !== undefined) {
+        if (repeatable && firstFrame < realStart) {
+          const length = realStart - firstFrame
+          if (length % 2 === 0) {
+            const half = length / 2
+            const end = firstFrame + half
+            if (
+              fitsMessage(end) &&
+              fitsBoundary(end) &&
+              description.slice(firstFrame, end) === description.slice(end, realStart)
+            ) {
+              return { start, end }
+            }
+          }
+        }
+        if (fitsMessage(realStart) && fitsBoundary(realStart)) {
+          return { start, end: realStart }
+        }
+      }
+      if (repeatable) {
+        // V8 builds an Error's description as `name: message` plus `stack` from its first `\n    at `; when `message`
+        // itself contains `\n    at `, the tail from that line repeats verbatim right after the message.
+        const searchFrom = Math.min(maxEnd, description.length) - suffix.length
+        if (searchFrom >= start + prefix.length + 1) {
+          for (
+            let at = description.lastIndexOf(suffix, searchFrom);
+            at >= start + prefix.length + 1;
+            at = description.lastIndexOf(suffix, at - 1)
+          ) {
+            const end = at + suffix.length
+            if (end <= firstFrame) break
+            if (!fitsMessage(end) || !fitsBoundary(end)) continue
+            const tail = description.slice(firstFrame, end)
+            const after = end + tail.length
+            if (
+              (!firstFrameFits || !allV8Frames(tail)) &&
+              description.startsWith(tail, end) &&
+              (after === description.length || description.startsWith(frameLine, after))
+            ) {
+              return { start, end }
+            }
+          }
+        }
+      }
+    }
+    const maxAt = maxEnd - suffix.length
+    for (
+      let at = description.indexOf(suffix, start + prefix.length + 1);
+      at >= 0 && at <= maxAt;
+      at = description.indexOf(suffix, at + 1)
+    ) {
+      const end = at + suffix.length
+      if (fitsMessage(end) && fitsBoundary(end)) return { start, end }
+    }
+    return undefined
+  }
+  if (name !== undefined && description.startsWith(`${name}: ${prefix}`)) {
+    const atName = match(name.length)
+    if (atName !== undefined) return atName
+  }
+  for (
+    let found = description.indexOf(`: ${prefix}`);
+    found >= 0;
+    found = description.indexOf(`: ${prefix}`, found + 1)
+  ) {
+    const hit = match(found)
+    if (hit !== undefined) return hit
+  }
+  return undefined
+}
+
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────
 
-export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.DocumentId, world: Adapter.World) {
+const matchesWorld = (realm: RealmEntry, world: Adapter.World): boolean =>
+  realm.world._tag === world._tag &&
+  (world._tag === "Main" || (realm.world._tag === "Isolated" && realm.world.name === world.name))
+
+/** Finds or creates a document's realm without waiting for held facts to reach the model. */
+export const ensureRealm = Effect.fnUntraced(function*(state: State, id: L1Target.DocumentId, world: Adapter.World) {
   const document = yield* documentOf(state, id)
-  const find = () =>
-    [...document.realms].find((realm) =>
-      !realm.ended && realm.world._tag === world._tag &&
-      (world._tag === "Main" || (realm.world._tag === "Isolated" && realm.world.name === world.name))
-    )
+  const find = () => [...document.realms].find((realm) => !realm.ended && matchesWorld(realm, world))
   const replaced = () => Kit.gone({ _tag: "Document", id }, new L1Target.DocumentReplaced({}))
   if (world._tag === "Main") {
     // The main world's realm is reported a moment after the document commits: wait for it, or the document's end
@@ -305,88 +957,296 @@ export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.Docu
   if (existing !== undefined) return existing.id
   const frame = document.frame
   const { executionContextId } = yield* Kit.protocol(
-    Page.createIsolatedWorld({ frameId: frame.frameId as Page.FrameId, worldName: world.name }).pipe(
+    Page.createIsolatedWorld({
+      frameId: frame.frameId as Page.FrameId,
+      worldName: WorldNames.wire(state.worlds, world.name)
+    }).pipe(
       Protocol.on(frame.owner.session)
     )
   )
   yield* frame.owner.session.drainObserved
   const created = state.realmsByContext.get(contextKey(frame.owner, executionContextId as number))
-  if (created === undefined) return yield* Effect.fail(replaced())
+  // The creation is addressed to the frame, not the document: a commit meanwhile makes the new realm the
+  // replacement's, which is not the realm asked for, and the requested document is gone.
+  if (created === undefined || created.ended || !state.documents.has(id) || !document.realms.has(created)) {
+    return yield* Effect.fail(replaced())
+  }
   return created.id
 })
 
-export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) {
+export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.DocumentId, world: Adapter.World) {
+  const found = yield* ensureRealm(state, id, world)
+  yield* Responses.waitDelivered(
+    state,
+    world._tag === "Main" ? "Runtime.executionContextCreated" : "Page.createIsolatedWorld"
+  )
+  const document = yield* documentOf(state, id)
+  const entry = yield* realmOf(state, found)
+  if (!document.realms.has(entry) || !matchesWorld(entry, world)) {
+    return yield* Effect.fail(Kit.gone({ _tag: "Document", id }, new L1Target.DocumentReplaced({})))
+  }
+  return entry.id
+})
+
+const runEvaluate = Effect.fnUntraced(function*(
+  state: State,
+  id: L1Target.RealmId,
+  call: Adapter.EvaluationCall,
+  waitForDelivery: boolean
+) {
+  // A dedicated worker's evaluations wait until its script has loaded or it has ended (`attached` / `workerGate` in
+  // targets.ts); the operation's deadline bounds the wait, and an ended worker's realm is gone when looked up again
+  const held = (yield* realmOf(state, id)).target.scriptLoaded
+  if (held !== undefined) yield* Deferred.await(held)
   const realm = yield* realmOf(state, id)
   const on = Protocol.on(realm.target.session)
-  const failed = Kit.realmFailure(id, () => realm.ended)
-  // A node crosses into this realm by its binding, from whichever world returned it
+  const deadline = yield* ProtocolClient.CommandDeadline
+  const timeout = Option.isSome(deadline)
+    ? Duration.millis(yield* BrowserClock.left(deadline.value))
+    : yield* Protocol.CommandTimeout
+  const at = Option.isSome(deadline) ? deadline.value : yield* BrowserClock.after(Duration.toMillis(timeout))
+  const failed = Kit.realmFailure(realm, closingOf(state, realm))
+  // Install cleanup before acquiring the first node. Each interruptible wire wait returns into the mask,
+  // so its object ids are recorded before interruption can skip ownership registration.
   const nodes = new Map<string, string>()
-  for (const argument of call.arguments) {
-    if (argument._tag !== "Node" || nodes.has(argument.node.binding)) continue
-    const { object } = yield* DOM.resolveNode({
-      backendNodeId: Number(argument.node.binding) as DOM.BackendNodeId,
-      executionContextId: realm.contextId as Runtime.ExecutionContextId
-    }).pipe(on, Effect.mapError(failed))
-    if (object.objectId !== undefined) nodes.set(argument.node.binding, object.objectId)
-  }
-  const released = Effect.forEach(
-    nodes.values(),
-    (objectId) => Runtime.releaseObject({ objectId: objectId as Runtime.RemoteObjectId }).pipe(on, Effect.ignore),
-    { discard: true }
-  )
-  const reply = yield* Effect.forEach(call.arguments, (local) =>
-    Kit.argument<Runtime.CallArgument>(local, {
-      ids: state.ids,
-      realm: id,
-      value: callValue,
-      handle: (handle) => {
+  const resultIds = new Set<string>()
+  let cleanup: Fiber.Fiber<void> | undefined
+  const releaseObjects = (ids: ReadonlySet<string>): Effect.Effect<Fiber.Fiber<void> | undefined> =>
+    Effect.suspend(() => {
+      // A closing connection owns teardown of its realms; never start unowned work or wait here.
+      if (ids.size === 0 || state.cleanupScope.state._tag === "Closed") return Effect.succeed(undefined)
+      const work = Effect.forEach(
+        ids,
+        (objectId) => Runtime.releaseObject({ objectId: objectId as Runtime.RemoteObjectId }).pipe(on, Effect.ignore),
+        { discard: true }
+      ).pipe(
+        Operation.detached,
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.void
+            : Effect.logWarning("CDP evaluation object cleanup failed", cause)
+        ),
+        Effect.interruptible
+      )
+      return Effect.forkIn(work, state.cleanupScope, { startImmediately: true })
+    })
+  const handoff = Effect.suspend(() => {
+    const ids = new Set([...nodes.values(), ...resultIds])
+    return releaseObjects(ids).pipe(
+      Effect.tap((fiber) =>
+        Effect.sync(() => {
+          cleanup = fiber
+        })
+      ),
+      Effect.asVoid
+    )
+  })
+  return yield* Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function*() {
+      for (const argument of call.arguments) {
+        if (argument._tag !== "Node" || nodes.has(argument.node.binding)) continue
+        const { object } = yield* DOM.resolveNode({
+          backendNodeId: Number(argument.node.binding) as DOM.BackendNodeId,
+          executionContextId: realm.contextId as Runtime.ExecutionContextId
+        }).pipe(on, Effect.mapError(failed), restore)
+        if (object.objectId !== undefined) nodes.set(argument.node.binding, object.objectId)
+      }
+      // Decide from values, never callback source: ordinary engine requests are strings (or have no arguments).
+      const reconstruct = call.arguments.some((local) => local._tag === "Value" && requiresDecoder(local.value))
+      const handle = (handle: Adapter.HandleId): Runtime.CallArgument | undefined => {
         const entry = state.handles.get(handle)
         return entry === undefined ? undefined : { objectId: entry.objectId as Runtime.RemoteObjectId }
-      },
-      node: (node) => {
-        const objectId = nodes.get(node.binding)
-        return objectId === undefined ? undefined : { objectId: objectId as Runtime.RemoteObjectId }
       }
-    })).pipe(
-      Effect.flatMap((args) =>
-        Runtime.callFunctionOn({
-          functionDeclaration: call.functionDeclaration,
-          uniqueContextId: realm.uniqueId,
-          arguments: args,
-          awaitPromise: call.awaitPromise,
-          userGesture: call.userActivation,
-          ...(call.group === undefined ? {} : { objectGroup: call.group }),
-          returnByValue: false,
-          serializationOptions: call.result === "value"
-            ? { serialization: "deep", maxDepth: 64 }
-            : { serialization: "idOnly" }
-        }).pipe(on, Effect.mapError(failed))
-      ),
-      Effect.ensuring(released)
+      // The handles nested in values, passed after the arguments
+      const references: Array<Runtime.CallArgument> = []
+      const reply = yield* Effect.forEach(call.arguments, (local) =>
+        Kit.argument<Runtime.CallArgument>(local, {
+          ids: state.ids,
+          realm: id,
+          value: (value) => {
+            if (!reconstruct) return value.type === "undefined" ? {} : { value: Kit.plain(value) }
+            const decoded = Kit.withReferences(value, references.length)
+            for (const nested of decoded.handles) references.push(handle(nested) ?? {})
+            return { value: decoded.value }
+          },
+          handle,
+          node: (node) => {
+            const objectId = nodes.get(node.binding)
+            return objectId === undefined ? undefined : { objectId: objectId as Runtime.RemoteObjectId }
+          }
+        })).pipe(
+          Effect.flatMap((args) =>
+            Runtime.callFunctionOn({
+              functionDeclaration: reconstruct ? Argument.call(call.functionDeclaration) : call.functionDeclaration,
+              uniqueContextId: realm.uniqueId,
+              arguments: reconstruct ?
+                [
+                  { value: call.arguments.map((argument) => argument._tag === "Value" ? "v" : "h") },
+                  ...args,
+                  ...references
+                ] :
+                args,
+              awaitPromise: call.awaitPromise,
+              userGesture: call.userActivation,
+              ...(call.group === undefined ? {} : { objectGroup: call.group }),
+              returnByValue: false,
+              serializationOptions: call.result === "value"
+                ? { serialization: "deep", maxDepth: 64 }
+                : { serialization: "idOnly" }
+            }).pipe(
+              on,
+              Effect.catch((error) => {
+                const reason = error.reason
+                if (
+                  reason._tag !== "Rejected" || reason.method !== "Runtime.callFunctionOn" ||
+                  !((reason.code === -32000 &&
+                    (reason.description === "Inspected target navigated or closed" ||
+                      reason.description === "Execution context was destroyed.")) ||
+                    // A call naming a context a frame's process swap destroyed before it ran
+                    (reason.code === -32602 && reason.description === "uniqueContextId not found"))
+                ) return Effect.fail(error)
+                // CDP can reject before contexts-cleared or target-detached reaches the fold. Wait for that
+                // evidence before reporting Gone; only the engine's caller may reroute, never this evaluation.
+                // Keep the command's original deadline while those lifecycle events catch up.
+                if (reason.description === "Inspected target navigated or closed") {
+                  return state.buffer.waitFor(() => realm.ended ? true : undefined).pipe(
+                    BrowserClock.until(at),
+                    Effect.flatMap((ended) =>
+                      Effect.fail(
+                        Option.isSome(ended) ? error : new Protocol.ProtocolError({
+                          reason: new Protocol.NoReply({ method: reason.method, timeout })
+                        })
+                      )
+                    )
+                  )
+                }
+                // "Execution context was destroyed." and "uniqueContextId not found" arrive after the destroy event
+                // on the wire, and are no evidence by themselves: fold the events received before the reply, then
+                // fail at once. `failed` reports Gone only if the realm ended, and the rejection otherwise.
+                return state.buffer.run(() => {}).pipe(
+                  BrowserClock.until(at),
+                  Effect.flatMap((folded) =>
+                    Effect.fail(
+                      Option.isSome(folded) ? error : new Protocol.ProtocolError({
+                        reason: new Protocol.NoReply({ method: reason.method, timeout })
+                      })
+                    )
+                  )
+                )
+              }),
+              Effect.mapError(failed),
+              restore
+            )
+          )
+        )
+      if (call.result === "handle" || (call.result === "value" && call.releaseResult === true)) {
+        if (reply.result.objectId !== undefined) resultIds.add(reply.result.objectId)
+        const exception = reply.exceptionDetails?.exception?.objectId
+        if (exception !== undefined) resultIds.add(exception)
+      }
+      if (waitForDelivery && state.buffer.hasPending()) {
+        // Any facts folded before the reply that a held document response kept back must reach the model before the
+        // evaluation returns. Handle objects stay in `resultIds` until ownership transfers below, so a deadline,
+        // interruption, or realm end releases any un-handed object through `handoff` without registering a handle.
+        yield* Responses.waitDelivered(state, "Runtime.callFunctionOn", { at, timeout }).pipe(restore)
+      }
+      const transferred = call.result === "handle"
+        ? reply.exceptionDetails !== undefined
+          ? reply.exceptionDetails.exception?.objectId
+          : reply.result.objectId
+        : undefined
+      if (transferred !== undefined) {
+        if (realm.ended || !state.realms.has(id)) {
+          return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
+        }
+        resultIds.delete(transferred)
+      }
+      return { reply, transferred }
+    }).pipe(
+      // Un-handed objects are released while masked; the caller's finalizer never waits for the browser.
+      Effect.ensuring(handoff),
+      Effect.flatMap(({ reply, transferred }) =>
+        Effect.gen(function*() {
+          if (cleanup !== undefined) {
+            yield* restore(Fiber.await(cleanup)).pipe(
+              Effect.onInterrupt(() =>
+                transferred === undefined ? Effect.void : Effect.asVoid(releaseObjects(new Set([transferred])))
+              )
+            )
+          }
+          if (transferred !== undefined && (realm.ended || !state.realms.has(id))) {
+            yield* releaseObjects(new Set([transferred]))
+            return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
+          }
+          const documentOf = (loaderId: string) => state.documentsByLoader.get(loaderId)?.id
+          const value = (object: Runtime.RemoteObject): Adapter.RemoteValue => {
+            const serialized = object.deepSerializedValue ?? shallow(object)
+            if (call.result === "handle" && object.objectId !== undefined) {
+              const handle = state.ids.handle()
+              state.handles.set(handle, { target: realm.target, realm, objectId: object.objectId, group: call.group })
+              if (call.group !== undefined) Groups.join(state.groups, call.group, handle)
+              const held = withHandle(
+                toRemoteValue(object.deepSerializedValue ?? { type: heldType(object) }, documentOf),
+                handle
+              )
+              // `idOnly` serializes no node: its description names it, for the handle's preview
+              return held.type === "node" && held.value === undefined
+                ? { ...held, value: Adapter.describedNode(object.description) }
+                : held
+            }
+            return toRemoteValue(serialized, documentOf)
+          }
+          if (reply.exceptionDetails !== undefined) {
+            const details = reply.exceptionDetails
+            return {
+              _tag: "Exception",
+              text: details.exception?.description ?? details.text,
+              exception: details.exception === undefined ? { type: "undefined" } : value(details.exception),
+              stack: Option.fromUndefinedOr(details.exception?.description)
+            } satisfies Adapter.RemoteResult
+          }
+          return { _tag: "Value", value: value(reply.result) } satisfies Adapter.RemoteResult
+        })
+      )
     )
-  const documentOf = (loaderId: string) => state.documentsByLoader.get(loaderId)?.id
-  const value = (object: Runtime.RemoteObject): Adapter.RemoteValue => {
-    const serialized = object.deepSerializedValue ??
-      { type: object.type as Runtime.DeepSerializedValueType, value: object.value }
-    if (call.result === "handle" && object.objectId !== undefined) {
-      const handle = state.ids.handle()
-      state.handles.set(handle, { target: realm.target, realm, objectId: object.objectId, group: call.group })
-      if (call.group !== undefined) Groups.join(state.groups, call.group, handle)
-      return withHandle(toRemoteValue(object.deepSerializedValue ?? { type: object.type }, documentOf), handle)
-    }
-    return toRemoteValue(serialized, documentOf)
-  }
-  if (reply.exceptionDetails !== undefined) {
-    const details = reply.exceptionDetails
-    return {
-      _tag: "Exception",
-      text: details.exception?.description ?? details.text,
-      exception: details.exception === undefined ? { type: "undefined" } : value(details.exception),
-      stack: Option.fromUndefinedOr(details.exception?.description)
-    } satisfies Adapter.RemoteResult
-  }
-  return { _tag: "Value", value: value(reply.result) } satisfies Adapter.RemoteResult
+  )
 })
+
+/** Evaluates in a realm without waiting for held facts to reach the model; for adapter-internal callers. */
+export const evaluateNow = (state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) =>
+  runEvaluate(state, id, call, false)
+
+export const evaluate = (state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) =>
+  runEvaluate(state, id, call, true)
+
+/**
+ * The kind of an object an `idOnly` call holds, which CDP gives as a type and a subtype (`object`, `array`), as a
+ * deep-serialized value's type (`array`).
+ */
+const heldType = (object: Runtime.RemoteObject): string => {
+  if (object.type !== "object") return object.type
+  switch (object.subtype) {
+    case "array":
+    case "node":
+    case "regexp":
+    case "date":
+    case "map":
+    case "set":
+    case "weakmap":
+    case "weakset":
+    case "error":
+    case "proxy":
+    case "promise":
+    case "typedarray":
+    case "arraybuffer":
+    case "generator":
+      return object.subtype
+    case "null":
+      return "null"
+    default:
+      return "object"
+  }
+}
 
 /** A value with the handle the caller holds on it; a primitive, which has no object id, has none to hold. */
 const withHandle = (value: Adapter.RemoteValue, handle: Adapter.HandleId): Adapter.RemoteValue => {
@@ -407,7 +1267,7 @@ const withHandle = (value: Adapter.RemoteValue, handle: Adapter.HandleId): Adapt
 export const releaseHandles = (state: State, list: ReadonlyArray<Adapter.HandleId>) =>
   Effect.forEach(Groups.release(state.groups, state.handles, list), (released) => {
     const target = released._tag === "Group" ? released.first.target : released.handle.target
-    if (target.ended) return Effect.void
+    if (target.ended || rendererGone(target)) return Effect.void
     const on = Protocol.on(target.session)
     return (released._tag === "Group"
       ? Runtime.releaseObjectGroup({ objectGroup: released.group }).pipe(on)
@@ -415,3 +1275,20 @@ export const releaseHandles = (state: State, list: ReadonlyArray<Adapter.HandleI
         Effect.ignore
       )
   }, { concurrency: "unbounded", discard: true })
+
+/**
+ * A round trip on the frame's session: `Runtime.getIsolateId` changes nothing, and once its reply is in, the
+ * worker folds every event received before it, on any session of the connection, and waits for any held facts to
+ * reach the model. Because `settled` has error type `never`, inside an operation `boundedAdapter.ts` interrupts the
+ * delivery wait at the active operation's deadline (`ProtocolClient.CommandDeadline`); outside an operation, the wait
+ * runs under `Protocol.CommandTimeout` and ignores expiry so it still returns cleanly.
+ */
+export const settled = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId) {
+  const frame = yield* Effect.option(frameById(state, id))
+  if (Option.isSome(frame)) yield* Effect.ignore(Runtime.getIsolateId().pipe(Protocol.on(frame.value.owner.session)))
+  yield* state.buffer.run(() => {})
+  if (!state.buffer.hasPending()) return
+  const deadline = yield* ProtocolClient.CommandDeadline
+  if (Option.isSome(deadline)) yield* state.buffer.delivered
+  else yield* Effect.ignore(Responses.waitDelivered(state, "Runtime.getIsolateId"))
+})

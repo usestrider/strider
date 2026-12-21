@@ -1,18 +1,18 @@
 ---
-title: Navigations, popups, dialogs and downloads
-description: The navigation an action causes, popups, handlers for dialogs and file choosers, and downloads and their files.
+title: Navigations, popups, dialogs, and downloads
+description: The events an action most often causes.
 order: 2
 ---
 
-A navigation can end on an error page, a popup is a page to act on, a dialog blocks its page until something
-decides it, and a download's file isn't whole when its event comes. Their modules add what each needs to the
-[`next`, `stream` and `history`](/docs/events/events#next-stream-and-history) every event module has.
+These kinds of event have modules that add what each needs to the
+[`next`, `stream`, and `history`](/docs/events/events#next-stream-and-history) every event module has: a
+navigation's response, a popup's page, a handler for dialogs and file choosers, and a download's file.
 
 ## Navigations
 
-[`Expect.toHaveURL`](/docs/pages/expectations#the-matchers) says where the page is, not what got it there.
-`PageNavigation.next` gives the navigation the action caused, with its response, so an error page or a
-same-document change can be told apart:
+`PageNavigation.next` gives the navigation an action caused, with its response, so you can see whether it landed
+on an error page or only changed the current document.
+[`Expect.toHaveURL`](/docs/pages/expectations#the-matchers) says only where the page is, not what got it there:
 
 ```ts
 import { Page, PageNavigation } from "@usestrider/browser"
@@ -32,8 +32,51 @@ const openOrders = Effect.fn("openOrders")(function*(page: Page.Page) {
 
 The navigation is data: `Committed` with its response, `SameDocument` for a fragment or the History API, which
 WebKit doesn't report, `Restored` from the back/forward cache, and the rest of
-[`PageNavigation`'s variants](/docs/api/browser/PageNavigation#PageNavigation). `waitUntil: "load"` also waits for
-the document to load.
+[`PageNavigation`'s variants](/docs/api/browser/PageNavigation#PageNavigation). A committed navigation's response
+is an `Option`, with `None` for `about:` URLs (including `about:blank` and `about:srcdoc`), `data:` URLs, and
+`blob:` URLs, because these loads don't use the network. In `PageNavigation.next`, `waitUntil: "load"` also waits for
+the document to load. An invalid load state fails the subscription with `InvalidInput` naming `filter.waitUntil`.
+
+On a context, `PageNavigation` takes the navigations of every page in it, and each navigation's `page` says which:
+
+```ts
+import { PageNavigation, UserContext } from "@usestrider/browser"
+import { Effect, Stream } from "effect"
+
+const logVisits = Effect.fn("logVisits")(
+  function*(context: UserContext.ObservedUserContext) {
+    const navigations = yield* PageNavigation.stream(context)
+    yield* navigations.pipe(
+      Stream.runForEach((navigation) =>
+        Effect.log(`${navigation.page}: ${navigation.url}`)
+      ),
+      Effect.forkScoped
+    )
+  }
+)
+```
+
+## Frames, loads, and closes
+
+`PageLifecycle` reports each frame added and removed, each document reaching `domContentLoaded` and `load`, and
+each page closing, on a page or on every page of a context. A page's `frames` and `status` say only where it is
+now, so a frame added and removed between two reads is missed there, and seen here:
+
+```ts
+import { Page, PageLifecycle } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const previewFrames = Effect.fn("previewFrames")(function*(page: Page.Page) {
+  yield* page.getByRole("button", { name: "Show preview" }).click()
+  const log = yield* PageLifecycle.history(page, {
+    events: ["FrameAdded", "FrameRemoved"]
+  })
+  return log.entries.map((event) => `${event._tag} ${event.frame}`)
+})
+```
+
+`frames: "all"` takes frames' loads as well as the page's own. A page's `Closed` comes with its reason, and on a
+context each page's `Closed` comes before the context's stream ends.
 
 ## Popups
 
@@ -56,17 +99,77 @@ Here [`Dialog.handle`](#dialogs-and-file-choosers) accepts every dialog the popu
 before its first document loads, so a handler or route registered on it applies to that document; a Chromium you
 attached to doesn't hold a popup back, so there its first document may load before either.
 
-On Chromium, a popup's opener stops rendering, and actions on it time out with a hint saying so. Call
-[`page.activate`](/docs/api/browser/Page#Page.activate) on the opener first, or make the context with
-[`focus: "emulated"`](/docs/tools/testing#concurrent-pages). Firefox and WebKit keep rendering it, but WebKit
+The popup's initial `about:blank` document can already be `interactive` or `complete` before the requested URL
+commits. To wait until the destination document has been parsed, match its URL and readiness together in
+`popup.status.waitFor`.
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const waitForReceipt = Effect.fn("waitForReceipt")(function*(popup: Page.ObservedPage) {
+  return yield* popup.status.waitFor((status) =>
+    status._tag === "Open" &&
+    status.url === "https://shop.example.com/receipt" &&
+    (status.document.readiness === "interactive" ||
+      status.document.readiness === "complete")
+  )
+})
+```
+
+If you only need the destination URL, use [`popup.url.waitFor`](/docs/api/browser/Page#ObservedPage.url).
+To capture the navigation at commit, subscribe with `PageNavigation.next` on the opener's context before the
+action that opens the popup, then await the matching navigation.
+
+```ts
+import { Page, PageNavigation, UserContext } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const openReceipt = Effect.fn("openReceipt")(
+  function*(context: UserContext.ObservedUserContext, opener: Page.Page) {
+    const receipt = yield* PageNavigation.next(context, {
+      url: "https://shop.example.com/receipt",
+      waitUntil: "commit"
+    })
+    yield* opener.getByRole("link", { name: "Receipt" }).click()
+    return yield* receipt
+  }
+)
+```
+
+On Chromium, a popup's opener keeps rendering, since a context Strider creates there emulates focus by default
+([`focus: "emulated"`](/docs/tools/testing#concurrent-pages)). In a context made with `focus: "system"`, it stops
+rendering, and actions on it time out with a hint saying so: call
+[`page.activate`](/docs/api/browser/Page#Page.activate) on the opener first. Firefox and WebKit keep rendering it, but WebKit
 names no opener, so `Popup.next` fails there with `Unsupported`:
 [wait for the context's new page](/docs/browsers/webkit#differences) instead.
 
+A popup's size follows its context's viewport, or on Chromium the width and height its opener asked for:
+[Settings for a context's life](/docs/pages/contexts#settings-for-a-contexts-life) says when.
+
+`Popup.opener` goes the other way, from a page to the page that opened it. It gives `Option.none()` for a page no
+page opened, and once the opener closed:
+
+```ts
+import { Page, Popup } from "@usestrider/browser"
+import { Effect, Option } from "effect"
+
+const openedBy = Effect.fn("openedBy")(
+  function*(popup: Page.ObservedPage, page: Page.ObservedPage) {
+    const opener = yield* Popup.opener(popup)
+    return Option.isSome(opener) && opener.value.id === page.id
+  }
+)
+```
+
+The opener comes back as an observed page, which reads but doesn't act; if you made the opener, you already hold it
+as a `Page`. A crashed opener is still given, and its `closed` gives `PageCrashed`. On WebKit, `Popup.opener` fails
+with `Unsupported` too.
+
 ## Dialogs and file choosers
 
-A dialog blocks its page until it's decided, and the action that opened it doesn't return until then, so a wait
-collected after the action would come too late. Register a handler before it opens; the handler lasts until its
-scope closes:
+A handler decides each dialog as it opens, until its scope closes. Register it before the action, since a dialog
+blocks its page, and the action that opened it doesn't return until the dialog is decided:
 
 ```ts
 import { Dialog, Page } from "@usestrider/browser"
@@ -96,9 +199,17 @@ const deleteAccount = Effect.fn("deleteAccount")(function*(page: Page.Page) {
 - Each decision is an Effect: return it directly, or end a generator with `return yield* dialog.accept`
   after other work.
 - Each kind offers only its own decisions: an alert can only be accepted, a prompt can be answered.
+- Every kind has a `message`. A `BeforeUnload`'s is the browser's own text, not the page's: empty on Chromium,
+  and a fixed sentence on Firefox.
 - `Dialog.acceptAll` and [`Dialog.dismissAll`](/docs/api/browser/Dialog#dismissAll) are ready-made handlers.
-- On WebKit every dialog is `Unknown`, since WebKit doesn't say which kind is open: a handler meant for WebKit
-  [decides from the message](/docs/browsers/webkit#differences) in its `Unknown` branch.
+- On launched stock WebKit (`WebKit.layer`), `alert`, `confirm`, and `prompt` dialogs arrive as `Unknown`, since
+  WebKit's Automation session doesn't say which kind is open: a handler meant for launched WebKit
+  [decides from the message](/docs/browsers/webkit#differences) in its `Unknown` branch. `beforeunload` prompts never
+  open on launched stock WebKit on navigation, reload, or close (WebKit answers leave for every automated page per
+  WebDriver), so no dialog is reported, neither `Dialog.next` nor a handler's `BeforeUnload` or `Unknown` branch sees
+  one, and `page.close({ runBeforeUnload: true })` fails with `Unsupported` (`close.runBeforeUnload`). With
+  inspector-only attachment (`WebKit.layerAttach`), no Automation session runs: `Dialog` fails with `Unsupported`, and
+  dialogs block the page unreported.
 
 A dialog no handler decides goes to the context's
 [`dialogs` policy](/docs/pages/contexts#settings-for-a-contexts-life), `"dismiss"` by default, at once. Under
@@ -119,6 +230,23 @@ const undecidedDialogs = Effect.fn("undecidedDialogs")(function*(page: Page.Page
 })
 ```
 
+Each close the browser reports is a `DialogClose` event, however the dialog was decided: it says how it closed and
+who decided, a handler, the policy, or something outside Strider, such as the user. A dialog still open when its
+page closes or crashes reports no close:
+
+```ts
+import { DialogClose, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const confirmed = Effect.fn("confirmed")(function*(page: Page.Page) {
+  const closed = yield* DialogClose.next(page, { kind: "Confirm" })
+  yield* page.getByRole("button", { name: "Delete account" }).click()
+  const close = yield* closed
+  yield* Effect.log(`${close.outcome._tag}, decided by ${close.decidedBy._tag}`)
+  return close.outcome._tag === "Accepted"
+})
+```
+
 File choosers work the same way: register a handler with `FileChooser.handle` before the click that opens one:
 
 ```ts
@@ -131,12 +259,17 @@ const uploadPhoto = Effect.fn("uploadPhoto")(function*(page: Page.Page) {
 })
 ```
 
-A chooser no handler answers is canceled, and reported as an `AutoResolution` too. On WebKit,
-`FileChooser.handle` fails with `Unsupported`, and the browser cancels each chooser itself.
+A chooser no handler answers is canceled, and reported as an `AutoResolution` too. A
+[`FileChooser`](/docs/api/browser/FileChooser) handler's decision that fails, such as choosing an unreadable or
+missing local path, is reported and cancels the chooser as an `AutoResolution`. On WebKit that Strider launches,
+the browser cancels each chooser as it opens, so the input gets a `cancel` event before the handler's files arrive,
+and files for a chooser whose input is inside a closed shadow root are refused
+([WebKit's differences](/docs/browsers/webkit#differences)). On WebKit that Strider attaches to,
+`FileChooser.handle` fails with `Unsupported`, and no chooser is reported.
 
 ## Downloads
 
-A download's event comes when it starts, before its file is complete. The handle, with its file, status and
+A download's event comes when it starts, before its file is complete. The handle, with its file, status, and
 suggested name, follows it to the end, so you save or read the file once it's whole:
 
 ```ts
@@ -166,3 +299,23 @@ const exportedHeader = Effect.fn("exportedHeader")(function*(page: Page.Page) {
   The default, a temporary directory, is removed with the context; a `{ directory }` of yours never is.
 - `saveAs` copies it out once complete; `stream` gives its bytes; `finished` waits for it to end.
 - WebKit reports no downloads: `Download.next` fails there with `Unsupported`.
+
+A download's `page` is the page it came from, and its `path` names the file once complete. `delete` removes the
+file before its context closes, or after it in a `{ directory }` of yours, which keeps the file. Running it again
+does nothing, and `path`, `saveAs`, and `stream` then fail with `DownloadDeleted`:
+
+```ts
+import { Download, Page } from "@usestrider/browser"
+import { Effect, FileSystem } from "effect"
+
+const exportSize = Effect.fn("exportSize")(function*(page: Page.Page) {
+  const fs = yield* FileSystem.FileSystem
+  const csv = yield* Download.next(page)
+  yield* page.getByRole("button", { name: "Export CSV" }).click()
+  const download = yield* csv
+  const info = yield* fs.stat(yield* download.path)
+  yield* Effect.log(`${info.size} bytes from ${yield* download.page.url}`)
+  yield* download.delete
+  return info.size
+})
+```

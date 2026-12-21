@@ -1,9 +1,9 @@
 /**
- * A context's cookies: reading, setting and removing them.
+ * A context's cookies: reading, setting, and removing them.
  *
  * The jar is `context.cookies`. A `Cookie` is what a browser stores: Effect's cookie attributes, plus a partition
  * key and a priority. Cookie values are secrets, so they arrive `Redacted`; `toCookie` converts a cookie to
- * `effect/http`'s `Cookie`, unredacting its value.
+ * `effect/http`'s `Cookie`, unredacting its value, where its name is one `effect/http` can represent.
  *
  * @stability unstable
  * @since 0.1.0
@@ -14,6 +14,7 @@ import * as Cookies from "effect/http/Cookies"
 import * as Option from "effect/Option"
 import * as Predicate from "effect/Predicate"
 import * as Redacted from "effect/Redacted"
+import type * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
 import type * as Deadline from "./Deadline.ts"
 import * as Diagnostics from "./Diagnostics.ts"
@@ -69,12 +70,22 @@ export const PartitionKey = Schema.Union([
   Schema.TaggedStruct("Unpartitioned", {}),
   Schema.TaggedStruct("Partitioned", {
     topLevelSite: Url.Site,
+    /**
+     * Whether a cross-site frame set the cookie; `None` reads as `false` when setting or removing one.
+     *
+     * @default false
+     */
     crossSiteAncestor: Schema.Option(Schema.Boolean)
   })
 ])
 
 /**
  * Which storage partition a cookie belongs to.
+ *
+ * **Details**
+ *
+ * A `Partitioned` key's `crossSiteAncestor` says whether a cross-site frame set the cookie. Setting or removing a
+ * cookie with it `None` reads it as `false`, so one key sets and removes the same partition.
  *
  * @stability unstable
  * @category models
@@ -114,14 +125,28 @@ export class Cookie extends Schema.Class<Cookie>("@usestrider/browser/CookieJar/
  * @since 0.1.0
  */
 export interface Input {
+  /**
+   * The cookie's name, without whitespace, `;`, `=`, or `,`. It may be empty: a browser sends a cookie with an empty
+   * name as its value alone (`value`, not `=value`), and `remove({ name: "" })` removes it.
+   */
   readonly name: Name | string
   readonly value: string | Redacted.Redacted<string>
   /**
-   * Where the cookie applies: a URL, or a domain and path.
+   * Where the cookie applies: `{ url }`, or `{ domain, path }`. A `{ url }` scope accepts only `http:` and `https:`
+   * URLs (taking the URL's host and RFC 6265's default path), and fails with `InvalidInput` for any other scheme or
+   * an unparseable URL.
    */
   readonly scope:
-    | { readonly _tag: "Url"; readonly url: Url.Url | string }
-    | { readonly _tag: "Domain"; readonly domain: Domain | string; readonly path: string }
+    | {
+      /**
+       * An `http:` or `https:` URL. Any other scheme (such as `about:blank`, `data:`, `file:`, `ftp:`, or `ws:`) or an
+       * unparseable URL fails with `InvalidInput`.
+       */
+      readonly url: Url.Url | string
+      readonly domain?: never
+      readonly path?: never
+    }
+    | { readonly domain: Domain | string; readonly path: string; readonly url?: never }
   /**
    * When it expires.
    *
@@ -135,15 +160,19 @@ export interface Input {
    */
   readonly httpOnly?: boolean | undefined
   /**
-   * Send the cookie over HTTPS only.
+   * Send the cookie over HTTPS only. A cookie with `sameSite: "none"` must be `Secure`.
    *
-   * @default false
+   * @default true for a cookie scoped by an `https:` URL, false otherwise
    */
   readonly secure?: boolean | undefined
   /**
-   * Which cross-site requests send the cookie.
+   * Which cross-site requests send the cookie. Left out, the cookie has no SameSite, as one a page sets without
+   * saying, and the browser's own default applies, which differs by browser. `list` reports such a cookie with no
+   * `sameSite`, except on WebKit, which reports `"lax"`. `"none"` sends it on every cross-site request, and needs the
+   * cookie to be `Secure`: browsers refuse a `SameSite=None` cookie that isn't, so `set` fails with `InvalidInput`
+   * for one.
    *
-   * @default "lax"
+   * @default unset, so the browser's own default applies
    */
   readonly sameSite?: "strict" | "lax" | "none" | undefined
   /**
@@ -155,26 +184,73 @@ export interface Input {
 }
 
 /**
- * Which cookies to remove.
+ * Which cookies to remove: those that match every field given.
+ *
+ * **Details**
+ *
+ * A pattern is tested against the cookie's name, domain, or path as the browser stores it, and a `g` or `y` flag
+ * doesn't carry from one cookie to the next. A match that gives no field matches every cookie.
+ *
+ * **Gotchas**
+ *
+ * WebKit can't remove by partition, so there `partitionKey` fails as `Unsupported` (`cookies.partitioned`), even
+ * `Unpartitioned`. Firefox's cookie list doesn't say which partition a cookie is in, and its list of one partition
+ * holds the top-level site's own unpartitioned cookies too. There `Unpartitioned` fails as `Unsupported`
+ * (`cookies.partitioned.reported`), and so does a `Partitioned` key when a cookie that matches may be the site's own:
+ * one whose domain shares its last two labels with the site's. A `crossSiteAncestor` of `true` fails there as
+ * `Unsupported` (`cookies.partitioned.crossSiteAncestor`).
+ *
+ * **Example** (Removing an embedded widget's cookies on one site)
+ *
+ * ```ts import.meta.vitest
+ * import { CookieJar, Page, Url } from "@usestrider/browser"
+ * import { Effect, Option } from "effect"
+ *
+ * const widgetOnNews: CookieJar.Match = {
+ *   domain: "widget.example",
+ *   partitionKey: {
+ *     _tag: "Partitioned",
+ *     topLevelSite: Url.Site.make("https://news.example"),
+ *     crossSiteAncestor: Option.none()
+ *   }
+ * }
+ *
+ * const forgetWidget = Effect.fn("forgetWidget")(function*(page: Page.Page) {
+ *   yield* page.context.cookies.remove(widgetOnNews)
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
  * @since 0.1.0
  */
 export interface Match {
-  readonly name: Name | string
   /**
-   * Remove only cookies for this domain.
+   * Remove only cookies with this name, or whose name the pattern matches.
+   *
+   * @default any name
+   */
+  readonly name?: Name | string | RegExp | undefined
+  /**
+   * Remove only cookies for this domain, or whose domain the pattern matches. A string matches the domain with or
+   * without its leading dot: `example.com` matches `example.com` and `.example.com`.
    *
    * @default any domain
    */
-  readonly domain?: Domain | string | undefined
+  readonly domain?: Domain | string | RegExp | undefined
   /**
-   * Remove only cookies for this path.
+   * Remove only cookies for this path, or whose path the pattern matches.
    *
    * @default any path
    */
-  readonly path?: string | undefined
+  readonly path?: string | RegExp | undefined
+  /**
+   * Remove only cookies in this partition: `Unpartitioned` matches only cookies that aren't partitioned, and a
+   * `Partitioned` key whose `crossSiteAncestor` is `None` matches it as `false`, as `set` does.
+   *
+   * @default every partition
+   */
+  readonly partitionKey?: PartitionKey | undefined
 }
 
 /**
@@ -184,6 +260,10 @@ export interface Match {
  *
  * On WebKit, `list` and `listFor` give only the cookies the context's open pages were sent, and `remove` and
  * `clear` remove only those (`cookies` is partial there).
+ *
+ * Only Chromium says which partition a listed cookie is in (`cookies.partitioned.reported`); Firefox and WebKit list
+ * every cookie as `Unpartitioned`. Firefox lists every partition's cookies, so a partitioned cookie set there is
+ * listed, and a `remove` without a partition removes it.
  *
  * @stability unstable
  * @category models
@@ -210,6 +290,13 @@ export interface CookieJar {
   /**
    * The cookies a request to `url` would send.
    *
+   * **Details**
+   *
+   * A `Secure` cookie is sent to an `https:` or `wss:` URL, and, as browsers send it, to any URL on a local host, such
+   * as plain http: `localhost`, a host under `localhost`, either written with a final dot (`localhost.`),
+   * 127.0.0.0/8 and `[::1]`. A URL that doesn't parse fails with `InvalidInput`, formatted under
+   * `Diagnostics.CurrentPreset`.
+   *
    * **Example** (Listing what a request would send)
    *
    * ```ts import.meta.vitest
@@ -228,6 +315,23 @@ export interface CookieJar {
   /**
    * Sets a cookie. A change, not a declaration: it isn't undone when a scope closes.
    *
+   * **Gotchas**
+   *
+   * A `{ url }` scope accepts only `http:` and `https:` URLs; any other scheme (such as `about:blank`, `data:`,
+   * `file:`, `ftp:`, or `ws:`) or an unparseable URL fails with `InvalidInput` before reaching the browser. The
+   * rejected URL in the error hint is redacted under `Diagnostics.CurrentPreset`: under `"strict"` (the default),
+   * every `data:` URL is replaced with `data:REDACTED`, only non-authority `about:blank` and `about:srcdoc` keep their
+   * names, other authority URLs (excluding `javascript:`) drop credentials, fragments, and query values, and
+   * `javascript:`, other `about:`, unparseable, and other non-authority URLs are omitted.
+   *
+   * A cookie with an empty name is set on Chromium and sent as its value alone. Firefox and stock WebKit refuse it
+   * with `Unsupported` (`cookies.nameless`). A cookie whose name and value are both empty is `InvalidInput`, since a
+   * browser ignores one, and so is a `sameSite: "none"` cookie that isn't `secure`, which browsers refuse.
+   *
+   * A partitioned cookie is `Unsupported` on WebKit (`cookies.partitioned`). Firefox sets one in its top-level site's
+   * partition, but lists it as `Unpartitioned`, and refuses a `crossSiteAncestor` of `true`
+   * (`cookies.partitioned.crossSiteAncestor`), since its partitions are named by the top-level site alone.
+   *
    * **Example** (Turning on a beta flag)
    *
    * ```ts import.meta.vitest
@@ -238,7 +342,7 @@ export interface CookieJar {
    *   yield* page.context.cookies.set({
    *     name: "beta",
    *     value: "1",
-   *     scope: { _tag: "Url", url: "https://app.example.com" }
+   *     scope: { url: "https://app.example.com" }
    *   })
    *   yield* page.goto("https://app.example.com")
    * })
@@ -246,7 +350,12 @@ export interface CookieJar {
    */
   set(cookie: Input): Effect.Effect<void, CookieJarError | Target.TargetGone | Deadline.Timeout>
   /**
-   * Removes the cookies that match.
+   * Removes the cookies that match: by name, domain, or path, each exact or a pattern, and by partition.
+   *
+   * **Details**
+   *
+   * A match that gives no field matches every listed cookie. On stock WebKit, if any match has an empty name,
+   * the operation fails with `Unsupported` (`cookies.nameless`) before deleting any cookie.
    *
    * **Example** (Forgetting a cookie consent)
    *
@@ -259,10 +368,29 @@ export interface CookieJar {
    *   yield* page.goto("https://shop.example.com")
    * })
    * ```
+   *
+   * **Example** (Signing out of every subdomain)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const signOut = Effect.fn("signOut")(function*(page: Page.Page) {
+   *   yield* page.context.cookies.remove({
+   *     name: /^session/,
+   *     domain: /(^|\.)example\.com$/
+   *   })
+   *   yield* page.goto("https://app.example.com")
+   * })
+   * ```
    */
   remove(match: Match): Effect.Effect<void, CookieJarError | Target.TargetGone | Deadline.Timeout>
   /**
    * Removes every cookie in the context.
+   *
+   * **Details**
+   *
+   * On stock WebKit, clears the cookies listed for the context's open pages, including cookies with empty names.
    *
    * **Example** (Visiting an account page signed out)
    *
@@ -280,19 +408,27 @@ export interface CookieJar {
 }
 
 /**
- * Converts a browser cookie to `effect/http`'s `Cookie`, unredacting its value.
+ * Converts a browser cookie to `effect/http`'s `Cookie`, unredacting its value, or fails with the `CookiesError`
+ * `effect/http` gives for a cookie it can't represent.
+ *
+ * **Gotchas**
+ *
+ * Browsers store cookies whose names `effect/http` refuses, which allows only the HTTP token characters: an empty
+ * name, or one such as `cart[item]` or `a:b`, fails with the reason `InvalidCookieName`.
  *
  * **Example** (Calling an API with the page's session)
  *
  * ```ts import.meta.vitest
  * import { CookieJar, Page } from "@usestrider/browser"
- * import { Effect } from "effect"
+ * import { Array, Effect } from "effect"
  * import { Cookies, HttpClient, HttpClientRequest } from "effect/http"
  *
  * const fetchAccount = Effect.fn("fetchAccount")(function*(page: Page.Page) {
  *   const url = "https://app.example.com/api/account"
+ *   const listed = yield* page.context.cookies.listFor(url)
+ *   // Skips a cookie whose name effect/http can't represent
  *   const cookies = Cookies.fromIterable(
- *     (yield* page.context.cookies.listFor(url)).map(CookieJar.toCookie)
+ *     Array.filterMap(listed, (cookie) => CookieJar.toCookie(cookie))
  *   )
  *   const header = Cookies.toCookieHeader(cookies)
  *   return yield* HttpClient.execute(
@@ -305,8 +441,8 @@ export interface CookieJar {
  * @category converting
  * @since 0.1.0
  */
-export const toCookie = (cookie: Cookie): Cookies.Cookie =>
-  Cookies.makeCookieUnsafe(cookie.name, Redacted.value(cookie.value), {
+export const toCookie = (cookie: Cookie): Result.Result<Cookies.Cookie, Cookies.CookiesError> =>
+  Cookies.makeCookie(cookie.name, Redacted.value(cookie.value), {
     domain: cookie.domain,
     path: cookie.path,
     httpOnly: cookie.httpOnly,

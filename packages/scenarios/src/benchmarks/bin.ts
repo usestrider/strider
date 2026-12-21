@@ -14,14 +14,40 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { chromium } from "playwright-core"
 import { start } from "../site.ts"
-import { captureCases, cases as ordinaryCases, viewport } from "./cases.ts"
+import {
+  captureCases,
+  cases as ordinaryCases,
+  handlerMeasurementNames,
+  queryMeasurementNames,
+  transferMeasurementNames,
+  viewport,
+  viewportMeasurementNames
+} from "./cases.ts"
+import { lifecycleRunners } from "./lifecycle.ts"
 import { compare, elapsed, measure, options } from "./measure.ts"
 
 const cases = [...ordinaryCases, ...captureCases]
 const config = options(process.argv.slice(2))
 const lifecycleNames = ["launch-first-page", "launch", "first-page", "shutdown", "page-lifecycle", "repeated-lifecycle"]
-const networkNames = ["navigate", "resources", "response-body-small", "response-body-large"]
-const names = ["network", "lifecycle", ...lifecycleNames, ...cases.map((entry) => entry.name)]
+const directTransferNames = ["response-body-small", "response-body-large"]
+const networkNames = [
+  "navigate",
+  "resources",
+  "routed-scripts",
+  "routed-workers",
+  ...directTransferNames
+]
+const names = [
+  "network",
+  "transfer",
+  "transfer-direct",
+  "lifecycle",
+  "queries",
+  "handler-default-path",
+  "viewport-install",
+  ...lifecycleNames,
+  ...cases.map((entry) => entry.name)
+]
 if (config.help) {
   process.stdout.write(`Usage: pnpm bench [options]
   --runs N          measured pairs per case (default 20)
@@ -138,13 +164,19 @@ const save = () => {
 
 const chosen = (name: string) =>
   config.only === undefined || config.only === name || (config.only === "lifecycle" && lifecycleNames.includes(name)) ||
-  (config.only === "network" && networkNames.includes(name))
+  (config.only === "network" && networkNames.includes(name)) ||
+  (config.only === "transfer" && transferMeasurementNames.includes(name)) ||
+  (config.only === "transfer-direct" && directTransferNames.includes(name)) ||
+  (config.only === "queries" && queryMeasurementNames.includes(name)) ||
+  (config.only === "handler-default-path" && handlerMeasurementNames.includes(name)) ||
+  (config.only === "viewport-install" && viewportMeasurementNames.includes(name))
 const record = async (
   name: string,
   description: string,
   run: Parameters<typeof measure>[0]
 ) => {
   process.stdout.write(`${name} ... `)
+  process.send?.({ type: "case", name })
   const samples = await measure(run, config.runs, config.warmup)
   const comparison = compare(samples.strider, samples.playwright, config.maxRatio)
   results.push({ name, description, samples, comparison })
@@ -194,7 +226,7 @@ const makeRuntime = () =>
     Chromium.layer({
       executablePath,
       headless: true,
-      profile: LaunchProfile[config.striderProfile],
+      profile: config.striderProfile === "automation" ? LaunchProfile.automation : LaunchProfile.concurrent,
       args: config.striderArgs
     }).pipe(
       Layer.provideMerge(NodeServices.layer)
@@ -230,9 +262,11 @@ try {
             assert.deepEqual(state, { url: "about:blank", width: viewport.width, height: viewport.height, dpr: 1 })
             const defaultPages = (await runtime.runPromise(browser.defaultContext.pages)).length
             const pages = (await runtime.runPromise(browser.pages)).length
-            assert.equal(defaultPages, config.striderArgs.includes("--no-startup-window") ? 0 : 1)
             assert.equal(pages, defaultPages + 1)
             captureArguments("strider")
+            // A launch without the startup window, Strider's default, starts with no page in the default context
+            const argv = report.launchArguments.at(-1)?.argv ?? []
+            assert.equal(defaultPages, argv.includes("--no-startup-window") ? 0 : 1)
             report.lifecyclePhases.strider.push({
               launch: t1 - t0,
               firstPage: t2 - t1,
@@ -321,43 +355,40 @@ try {
       name === "first-page"
         ? "Acquire the first isolated context/page after Browser availability; launch and cleanup excluded; Strider initial-page setup may overlap"
         : "Shutdown after Browser availability; Strider signals its process with an initial page possibly still setting up; Playwright closes its browser with no targets; launch excluded",
-      {
-        strider: async () => {
+      lifecycleRunners(name, {
+        strider: () => {
           const runtime = makeRuntime()
           const scope = Scope.makeUnsafe()
-          try {
-            const browser = await runtime.runPromise(Browser.Browser)
-            assert.ok(browser.info.product.includes(pins.chromium.version))
-            if (name === "shutdown") return (await elapsed(() => runtime.dispose())).ms
-            const sample = await elapsed(() =>
-              runtime.runPromise(Browser.newPage(pageOptions).pipe(Scope.provide(scope)))
-            )
-            assert.equal(await runtime.runPromise(sample.value.evaluateInMainWorld(() => document.URL)), "about:blank")
-            return sample.ms
-          } finally {
-            try {
-              if (name !== "shutdown") await runtime.runPromise(Scope.close(scope, Exit.void))
-            } finally {
-              await runtime.dispose()
+          return {
+            acquire: async () => {
+              const browser = await runtime.runPromise(Browser.Browser)
+              assert.ok(browser.info.product.includes(pins.chromium.version))
+            },
+            firstPage: () => runtime.runPromise(Browser.newPage(pageOptions).pipe(Scope.provide(scope))),
+            readUrl: (page) => runtime.runPromise(page.evaluateInMainWorld(() => document.URL)),
+            closePage: () => runtime.runPromise(Scope.close(scope, Exit.void)),
+            shutdown: () => runtime.dispose()
+          }
+        },
+        playwright: () => {
+          let browser: Awaited<ReturnType<typeof launchPlaywright>> | undefined
+          return {
+            acquire: async () => {
+              browser = await launchPlaywright()
+              assert.equal(browser.version(), pins.chromium.version)
+            },
+            firstPage: async () => {
+              const context = await browser!.newContext({ viewport, deviceScaleFactor: 1 })
+              return context.newPage()
+            },
+            readUrl: (page) => page.evaluate(() => document.URL),
+            shutdown: async () => {
+              if (browser !== undefined) await browser.close()
             }
           }
         },
-        playwright: async () => {
-          const browser = await launchPlaywright()
-          try {
-            assert.equal(browser.version(), pins.chromium.version)
-            if (name === "shutdown") return (await elapsed(() => browser.close())).ms
-            const sample = await elapsed(async () => {
-              const context = await browser.newContext({ viewport, deviceScaleFactor: 1 })
-              return context.newPage()
-            })
-            assert.equal(await sample.value.evaluate(() => document.URL), "about:blank")
-            return sample.ms
-          } finally {
-            await browser.close()
-          }
-        }
-      }
+        captureArguments
+      })
     )
   }
   if (config.only === undefined || !["launch-first-page", "launch", "first-page", "shutdown"].includes(config.only)) {
@@ -465,17 +496,23 @@ try {
                 }))),
               playwright: async () => {
                 const context = await browser.newContext({ viewport, deviceScaleFactor: 1 })
+                let page: Awaited<ReturnType<typeof context.newPage>> | undefined
                 try {
+                  page = await context.newPage()
                   context.setDefaultTimeout(30_000)
                   context.setDefaultNavigationTimeout(30_000)
-                  const page = await context.newPage()
                   await page.goto(`${site.origin}${entry.fixture ?? "/benchmark"}`, { waitUntil: "load" })
                   if (entry.preparePlaywright) await entry.preparePlaywright(page)
-                  const sample = await elapsed(() => entry.playwright(page, site.origin))
+                  const measuredPage = page
+                  const sample = await elapsed(() => entry.playwright(measuredPage, site.origin))
                   entry.verify(sample.value)
                   return sample.ms
                 } finally {
-                  await context.close()
+                  try {
+                    if (page && entry.cleanupPlaywright) await entry.cleanupPlaywright(page)
+                  } finally {
+                    await context.close()
+                  }
                 }
               }
             })

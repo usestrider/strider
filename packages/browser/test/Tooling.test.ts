@@ -16,9 +16,10 @@ import {
   LaunchProfile,
   NetworkResponse,
   Operation as PublicOperation,
-  Page,
+  type Page,
   PageNavigation,
   Popup,
+  Reason,
   Target,
   Trace
 } from "@usestrider/browser"
@@ -35,13 +36,16 @@ import * as Tracer from "effect/Tracer"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import { inspect } from "node:util"
 import * as Chromium from "../src/internal/chromiumLauncher.ts"
 import * as ExportTest from "../src/internal/cli/exportTest.ts"
 import * as CliSession from "../src/internal/cli/session.ts"
 import * as Fake from "../src/internal/fake.ts"
 import * as Firefox from "../src/internal/firefoxLauncher.ts"
+import * as Handles from "../src/internal/handles.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as Recorders from "../src/internal/recorders.ts"
+import * as Redaction from "../src/internal/redaction.ts"
 import * as Spans from "../src/internal/spans.ts"
 import * as ToolkitImpl from "../src/internal/toolkit.ts"
 
@@ -71,35 +75,48 @@ describe("LaunchProfile", () => {
     assert.notInclude(LaunchProfile.automation.args, "--disable-renderer-backgrounding")
   })
 
-  it("shares the screenshot surface feature with concurrent", () => {
-    const feature = "--enable-features=CDPScreenshotNewSurface"
-    for (const profile of [LaunchProfile.automation, LaunchProfile.concurrent]) {
-      assert.strictEqual(profile.args.filter((arg) => arg === feature).length, 1)
-    }
+  it("builds concurrent on automation without enabling CDPScreenshotNewSurface", () => {
     assert.deepStrictEqual(
       LaunchProfile.concurrent.args.slice(0, LaunchProfile.automation.args.length),
       LaunchProfile.automation.args
     )
-    assert.notInclude(LaunchProfile.stock.args, feature)
+    for (const profile of [LaunchProfile.stock, LaunchProfile.automation, LaunchProfile.concurrent]) {
+      assert.isFalse(profile.args.some((arg) => arg.includes("CDPScreenshotNewSurface")))
+    }
   })
 
   it("keeps caller feature switches verbatim after the preset", () => {
     const caller = [
-      "--enable-features=Other",
-      "--disable-features=CDPScreenshotNewSurface",
+      "--enable-features=CDPScreenshotNewSurface",
+      "--disable-features=Other",
       "--enable-features=Final"
     ] as const
-    const args = Chromium.argsFor({ profile: "automation", args: [...caller] }, "/tmp/profile", "pipe")
+    const args = Chromium.argsFor(
+      { startupWindow: true, profile: "automation", args: [...caller] },
+      "/tmp/profile",
+      "pipe"
+    )
+    const presetDisable = LaunchProfile.automation.args.find((arg) => arg.startsWith("--disable-features="))
+    assert.isDefined(presetDisable)
     const index = args.indexOf(caller[0])
+    assert.isAtLeast(index, 0)
     assert.deepStrictEqual(args.slice(index, index + caller.length), [...caller])
-    assert.isBelow(args.indexOf("--enable-features=CDPScreenshotNewSurface"), index)
+    assert.strictEqual(args.filter((arg) => arg === "--enable-features=CDPScreenshotNewSurface").length, 1)
+    const presetIndex = args.indexOf(presetDisable!)
+    assert.isAtLeast(presetIndex, 0)
+    assert.isBelow(presetIndex, index)
   })
 
   it("launches with a profile value's own arguments, in place of its name's", () => {
-    const args = Chromium.argsFor({ profile: "automation", profileArgs: ["--custom"] }, "/tmp/profile", "pipe")
+    const args = Chromium.argsFor(
+      { startupWindow: true, profile: "automation", profileArgs: ["--custom"] },
+      "/tmp/profile",
+      "pipe"
+    )
     assert.strictEqual(args[0], "--custom")
-    assert.notInclude(args, LaunchProfile.automation.args[0])
-    assert.notInclude(args, "--enable-features=CDPScreenshotNewSurface")
+    for (const arg of LaunchProfile.automation.args) {
+      assert.notInclude(args, arg)
+    }
   })
 })
 
@@ -112,6 +129,271 @@ describe("Diagnostics presets", () => {
       "https://shop.example.com/cart?token=REDACTED&id=REDACTED"
     )
     assert.strictEqual(Spans.redactUrl("not a url", "strict"), "REDACTED")
+  })
+
+  it("shows an endpoint with no // after its scheme only locally", () => {
+    const endpoint = "user:secret@host/?token=abc"
+    assert.strictEqual(Redaction.attribute("browser.endpoint", endpoint, "local"), endpoint)
+    assert.strictEqual(Redaction.attribute("browser.endpoint", endpoint, "strict"), "REDACTED")
+    assert.strictEqual(
+      Redaction.attribute("browser.endpoint", "ws://user:secret@host/p?token=abc", "strict"),
+      "ws://host/p?token=REDACTED"
+    )
+    assert.strictEqual(Redaction.attribute("url.full", "about:blank", "strict"), "about:blank")
+  })
+
+  it("describes rejected URLs by preset across authority, special, non-authority, and runtime inputs", () => {
+    const authority = "https://reader:secret@shop.example.com/cart?token=abc#frag"
+    assert.strictEqual(Redaction.describeUrl(authority, "local"), JSON.stringify(authority))
+    assert.strictEqual(
+      Redaction.describeUrl(authority, "strict"),
+      JSON.stringify("https://shop.example.com/cart?token=REDACTED")
+    )
+    assert.strictEqual(Redaction.describeUrl("http://reader:secret@host:badport/", "strict"), "the URL")
+    assert.strictEqual(
+      Redaction.describeUrl("http://reader:secret@host:badport/", "strict", "the origin"),
+      "the origin"
+    )
+    assert.strictEqual(Redaction.describeUrl("user:secret@host", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("data:text/plain,secret", "strict"), JSON.stringify("data:REDACTED"))
+    assert.strictEqual(Redaction.describeUrl("data:///,secret", "strict"), JSON.stringify("data:REDACTED"))
+    assert.strictEqual(Redaction.describeUrl("javascript:alert('secret')", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("javascript://user:secret@host/%0aalert(1)", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("about:blank?token=secret#frag", "strict"), JSON.stringify("about:blank"))
+    assert.strictEqual(
+      Redaction.describeUrl("about:srcdoc?token=secret#frag", "strict"),
+      JSON.stringify("about:srcdoc")
+    )
+    assert.strictEqual(Redaction.describeUrl("about://user:secret@host/blank", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("about:config", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("blob:https://user:secret@host/uuid", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("view-source:https://user:secret@host/a?token=1", "strict"), "the URL")
+    const runtimeUrl = new URL(authority)
+    assert.strictEqual(Redaction.describeUrl(runtimeUrl, "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl(runtimeUrl, "local"), authority)
+    const throwing = {
+      toString(): string {
+        throw new Error("secret")
+      }
+    }
+    assert.strictEqual(Redaction.describeUrl(throwing, "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl(throwing, "local"), "[Unreadable]")
+  })
+
+  it("redacts route patterns and browser.route.pattern attributes across structured snapshots, authority strings, and opaque forms", () => {
+    const parseable = "https://reader:secret@*.shop.example.com/api/**?token=abc#frag"
+    const asString = (value: string): Redaction.RoutePattern => Redaction.makeRoutePattern({ _tag: "String", value })
+    const asUrlPattern = (
+      entries: ReadonlyArray<readonly [Redaction.PatternComponent, string]>
+    ): Redaction.RoutePattern => Redaction.makeRoutePattern({ _tag: "URLPattern", entries })
+
+    assert.strictEqual(Redaction.attribute("browser.route.pattern", parseable, "local"), parseable)
+    assert.strictEqual(
+      Redaction.attribute("browser.route.pattern", parseable, "strict"),
+      "https://*.shop.example.com/api/**?token=REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.attribute("browser.route.pattern", asString(parseable), "strict"),
+      "https://*.shop.example.com/api/**?token=REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.routePattern(asString("http://reader:secret@host/:id("), "strict"),
+      "http://host/:id("
+    )
+    assert.strictEqual(Redaction.routePattern(asString("//reader:secret@host/api?token=abc"), "strict"), "REDACTED")
+    assert.strictEqual(Redaction.routePattern(asString("/api?token=abc"), "strict"), "REDACTED")
+    assert.strictEqual(Redaction.routePattern(asString("user:secret@host"), "strict"), "REDACTED")
+    assert.strictEqual(
+      Redaction.routePattern({ _tag: "RegExp", source: "reader:secret", flags: "i" }, "strict"),
+      "REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.routePattern({ _tag: "RegExp", source: "reader:secret", flags: "i" }, "local"),
+      "/reader:secret/i"
+    )
+    assert.strictEqual(Redaction.routePattern({ _tag: "Other", description: "[Unreadable]" }, "strict"), "REDACTED")
+    assert.strictEqual(Redaction.routePattern({ _tag: "Other", description: "[Unreadable]" }, "local"), "[Unreadable]")
+    assert.strictEqual(Redaction.routePattern(asString("data:text/plain,secret"), "strict"), "data:REDACTED")
+    assert.strictEqual(Redaction.routePattern(asString("data:///,secret"), "strict"), "data:REDACTED")
+    assert.strictEqual(Redaction.routePattern(asString("javascript:alert(1)"), "strict"), "REDACTED")
+    assert.strictEqual(Redaction.routePattern(asString("about:blank?token=abc#frag"), "strict"), "about:blank")
+    assert.strictEqual(Redaction.routePattern(asString("about://reader:secret@host/blank"), "strict"), "REDACTED")
+    // A raw string resembling a displayed URLPattern is never parsed as a structured URLPattern object
+    assert.strictEqual(
+      Redaction.routePattern(asString(`URLPattern { protocol: "https", pathname: "/items" }`), "strict"),
+      "REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.attribute("browser.route.pattern", `URLPattern { protocol: "https", pathname: "/items" }`, "strict"),
+      "REDACTED"
+    )
+
+    assert.strictEqual(Redaction.routePattern(asUrlPattern([]), "strict"), "URLPattern {}")
+    assert.strictEqual(
+      Redaction.routePattern(
+        asUrlPattern([
+          ["protocol", "https"],
+          ["username", "reader"],
+          ["password", "secret"],
+          ["hostname", "shop.example.com"],
+          ["port", "443"],
+          ["pathname", `/api/a, "b": "c"`],
+          ["search", "token=abc"],
+          ["hash", "frag"]
+        ]),
+        "strict"
+      ),
+      `URLPattern { protocol: "https", hostname: "shop.example.com", port: "443", pathname: "/api/a, \\"b\\": \\"c\\"", search: "REDACTED" }`
+    )
+    assert.strictEqual(
+      Redaction.routePattern(asUrlPattern([["protocol", "data"], ["pathname", "text/plain,secret"]]), "strict"),
+      `URLPattern { protocol: "data", pathname: "REDACTED" }`
+    )
+    assert.strictEqual(
+      Redaction.routePattern(asUrlPattern([["protocol", "javascript"], ["pathname", "alert(1)"]]), "strict"),
+      "REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.routePattern(
+        asUrlPattern([
+          ["protocol", "about"],
+          ["pathname", "blank"],
+          ["search", "token=abc"],
+          ["hash", "frag"]
+        ]),
+        "strict"
+      ),
+      `URLPattern { protocol: "about", pathname: "blank", search: "REDACTED" }`
+    )
+    assert.strictEqual(
+      Redaction.routePattern(asUrlPattern([["protocol", "about"], ["hostname", ""], ["pathname", "srcdoc"]]), "strict"),
+      `URLPattern { protocol: "about", hostname: "", pathname: "srcdoc" }`
+    )
+    assert.strictEqual(
+      Redaction.routePattern(
+        asUrlPattern([["protocol", "about"], ["hostname", "host"], ["pathname", "blank"]]),
+        "strict"
+      ),
+      "REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.routePattern(asUrlPattern([["protocol", "about"], ["pathname", "config"]]), "strict"),
+      "REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.routePattern(asUrlPattern([["username", "reader"], ["password", "secret"]]), "strict"),
+      "URLPattern {}"
+    )
+    for (
+      const entries of [
+        [["pathname", "sample-payload"]] as const,
+        [["protocol", "data*"], ["pathname", "sample-payload"]] as const,
+        [["protocol", "javascript*"], ["pathname", "sample-payload"]] as const,
+        [["protocol", "blob"], ["pathname", "sample-payload"]] as const,
+        [["protocol", "user"], ["pathname", "sample-payload"]] as const,
+        [["protocol", "http*"], ["pathname", "sample-payload"]] as const
+      ]
+    ) {
+      assert.strictEqual(Redaction.routePattern(asUrlPattern(entries), "strict"), "REDACTED")
+    }
+    const unbranded = { _tag: "URLPattern" }
+    assert.strictEqual(Redaction.attribute("browser.route.pattern", unbranded, "strict"), unbranded)
+    const { proxy, revoke } = Proxy.revocable({}, {})
+    revoke()
+    assert.strictEqual(Redaction.attribute("browser.route.pattern", proxy, "strict"), proxy)
+  })
+
+  it.effect("a caller's tagged operation attribute cannot be mistaken for an internal route snapshot", () =>
+    Effect.gen(function*() {
+      const result = yield* Effect.succeed(42).pipe(
+        PublicOperation.named("user.step", { attributes: { "browser.route.pattern": { _tag: "URLPattern" } } })
+      )
+      assert.strictEqual(result, 42)
+    }))
+
+  it("shows an error whole only locally, and otherwise a redacted copy of all it holds", () => {
+    const url = "http://user:secret@a.example/?token=abc"
+    const inner = Object.assign(new Error(`refused ${url}`), { code: "ECONNREFUSED", port: 80, url })
+    const outer = new AggregateError([inner, url], "fetch failed", { cause: inner })
+    inner.cause = outer
+    assert.strictEqual(Redaction.error(outer, "local"), outer)
+
+    const copy = Redaction.error(outer, "strict") as AggregateError
+    const cause = copy.cause as typeof inner
+    assert.instanceOf(copy, Error)
+    assert.strictEqual(copy.name, "AggregateError")
+    assert.strictEqual(copy.message, "fetch failed")
+    assert.strictEqual(cause.message, "refused http://a.example/?token=REDACTED")
+    assert.deepStrictEqual([cause.code, cause.port, cause.url], [
+      "ECONNREFUSED",
+      80,
+      "http://a.example/?token=REDACTED"
+    ])
+    assert.strictEqual(copy.errors[0], cause)
+    assert.strictEqual(copy.errors[1], "http://a.example/?token=REDACTED")
+    assert.strictEqual(cause.cause, copy, "the cycle ends at the copy")
+    assert.notInclude(inspect(copy, { depth: null, showHidden: true }), "secret")
+    assert.strictEqual(inner.url, url, "the original is unchanged")
+  })
+
+  describe("an error that can't all be read", () => {
+    const url = "http://user:secret@a.example/?token=secret"
+    const unreadable = (): never => {
+      throw new Error(`Can't read ${url}`)
+    }
+    const strict = (error: unknown) => {
+      const copy = Redaction.error(error, "strict") as Error & Record<string, unknown>
+      assert.instanceOf(copy, Error)
+      assert.notInclude(inspect(copy, { depth: null, showHidden: true }), "secret")
+      return copy
+    }
+
+    it("keeps the rest when its message throws", () => {
+      const error = Object.assign(new TypeError("x", { cause: new Error(`refused ${url}`) }), { code: "ECONNREFUSED" })
+      const copy = strict(Object.defineProperty(error, "message", { get: unreadable }))
+      assert.strictEqual(copy.message, "[Unreadable]")
+      assert.deepStrictEqual([copy.name, copy.code], ["TypeError", "ECONNREFUSED"])
+      assert.strictEqual((copy.cause as Error).message, "refused http://a.example/?token=REDACTED")
+    })
+
+    it("keeps the rest when a field, a string's conversion, or an item throws", () => {
+      const tried = Object.defineProperty(["a", "b"], 0, { get: unreadable })
+      const error = Object.assign(new Error("fetch failed"), {
+        code: "ECONNREFUSED",
+        tried,
+        name: { toString: unreadable }
+      })
+      const copy = strict(Object.defineProperty(error, "address", { enumerable: true, get: unreadable }))
+      assert.deepStrictEqual([copy.message, copy.name, copy.code], ["fetch failed", "[Unreadable]", "ECONNREFUSED"])
+      assert.deepStrictEqual([copy.address, copy.tried], ["[Unreadable]", ["[Unreadable]", "b"]])
+    })
+
+    it("shows a fixed text for a Proxy whose traps throw", () => {
+      const proxy = new Proxy(new Error(url), {
+        get: unreadable,
+        getOwnPropertyDescriptor: unreadable,
+        getPrototypeOf: unreadable,
+        has: unreadable,
+        ownKeys: unreadable
+      })
+      assert.strictEqual(strict(proxy).message, "[Unreadable]")
+      const copy = strict(new Error("fetch failed", { cause: proxy }))
+      assert.deepStrictEqual([copy.message, copy.cause], ["fetch failed", "[Unreadable]"])
+      const revoked = Proxy.revocable([], {})
+      revoked.revoke()
+      assert.strictEqual(strict(new Error("fetch failed", { cause: revoked.proxy })).cause, "[Unreadable]")
+    })
+  })
+
+  it("shows the URLs inside a text the same way, up to the text's own punctuation", () => {
+    const text =
+      "Can't open 'WSS://user:secret@a.example/it's?token=x'y)z', then (GET http://b.example/?token=abc). Done"
+    assert.strictEqual(Redaction.text(text, "local"), text)
+    assert.strictEqual(
+      Redaction.text(text, "strict"),
+      "Can't open 'wss://a.example/it's?token=REDACTED', then (GET http://b.example/?token=REDACTED). Done"
+    )
+    assert.strictEqual(Redaction.text("no https://host:port/?token=abc", "strict"), "no REDACTED")
   })
 
   it.effect("is strict unless set", () =>
@@ -158,6 +440,31 @@ describe("Spans", () => {
       assert.isDefined(spans.find((span) => span.name === "strider Browser.newPage"))
     }))
 
+  it.effect("records a toolkit bad modifier as a Keyboard.press failure like a bad key", () =>
+    Effect.gen(function*() {
+      const { spans, tracer } = recording()
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const session = yield* ToolkitImpl.makeSession({
+          context: page.context,
+          secrets: {},
+          capture: CapturePolicy.local
+        })
+        for (const key of ["NotAKey", "Ctrl+k"]) {
+          const start = spans.length
+          const last = yield* session.toolkit.handle("press", { page: "p1", key }).pipe(
+            Effect.flatMap(Stream.runLast),
+            Effect.map(Option.getOrThrow)
+          )
+          assert.isTrue(last.isFailure)
+          const press = spans.slice(start).find((span) => span.attributes.get("browser.operation") === "Keyboard.press")
+          assert.isDefined(press, `${key}: ${spans.slice(start).map((span) => span.name).join(", ")}`)
+          assert.strictEqual(press!.attributes.get("error.type"), "KeyboardError.InvalidInput")
+          assert.strictEqual(press!.attributes.get("browser.page.id"), page.id)
+        }
+      })).pipe(Effect.provide(Browser.layerTest("")), Effect.withTracer(tracer))
+    }))
+
   it.effect("names a failed operation's error by its tag and its reason's", () =>
     Effect.gen(function*() {
       const { spans, tracer } = recording()
@@ -194,7 +501,7 @@ describe("Spans", () => {
 describe("Browser.layerTest", () => {
   it("fails at once on a step it can't read, naming where", () => {
     assert.throws(() => Fake.parse("--resp(cart)--wat"), /"wat" at 14/)
-    assert.throws(() => Fake.parse("dialog(popup)"), /isn't alert, confirm, prompt or beforeunload/)
+    assert.throws(() => Fake.parse("dialog(popup)"), /isn't alert, confirm, prompt, or beforeunload/)
     assert.deepStrictEqual(Fake.parse(" - | ").map((step) => step._tag), ["Tick", "Close"])
   })
 
@@ -231,6 +538,19 @@ describe("Browser.layerTest", () => {
       yield* TestClock.adjust("10 millis")
       assert.deepStrictEqual(yield* page.closed, new Target.PageCrashed({}))
     })).pipe(Effect.provide(Browser.layerTest("-dialog(confirm)-popup-crash"))))
+
+  it.effect("reports a beforeunload dialog with its message", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const handler = yield* Dialog.handle(page, Dialog.acceptAll)
+      yield* TestClock.adjust("10 millis")
+      assert.strictEqual(yield* handler.handled, 1)
+      const [dialog] = (yield* Dialog.history(page)).entries
+      assert.deepStrictEqual(dialog && { _tag: dialog._tag, message: dialog.message }, {
+        _tag: "BeforeUnload",
+        message: ""
+      })
+    })).pipe(Effect.provide(Browser.layerTest("-dialog(beforeunload)"))))
 
   it.effect("has no DOM: the engine is unsupported", () =>
     Effect.scoped(Effect.gen(function*() {
@@ -280,6 +600,100 @@ describe("Recordings", () => {
       assert.strictEqual(entry.response.content.text, "")
       assert.isUndefined(entry._incomplete)
       assert.strictEqual(entry._resourceType, "fetch")
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("writes an attached HAR's bodies into resourcesDir, named relative to the HAR", () =>
+    Effect.gen(function*() {
+      const root = directory()
+      const out = path.join(root, "cart.har")
+      const resources = path.join(root, "bodies", "cart")
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const har = yield* Har.record(page, { content: "attach", resourcesDir: resources })
+        yield* TestClock.adjust("20 millis")
+        yield* har.entries.waitFor((count) => count === 1)
+        yield* har.exportHar(out)
+        // A resourcesDir outside the HAR's directory couldn't be replayed, so it is refused
+        const outside = yield* Effect.flip(har.exportHar(path.join(root, "nested", "cart.har")))
+        assert.strictEqual(outside.reason._tag, "WriteFailed")
+        assert.include(outside.message, resources)
+      })).pipe(Effect.provide(Browser.layerTest("--resp(cart)--")))
+      // The HAR is plain JSON, not a zip
+      const { log } = JSON.parse(fs.readFileSync(out, "utf8"))
+      const file: string = log.entries[0].response.content._file
+      assert.match(file, /^bodies\/cart\/[^/]+$/)
+      assert.isTrue(fs.existsSync(path.join(root, file)))
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("validates the HAR before writing attached body files", () =>
+    Effect.gen(function*() {
+      const root = directory()
+      const out = path.join(root, "cart.har")
+      const resources = path.join(root, "bodies")
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        // Invalid adapter metadata makes the generated log fail its schema.
+        const info = Handles.target(page).behind.runtime.model.adapter.info
+        Object.defineProperty(info, "version", { value: undefined, configurable: true })
+        const har = yield* Har.record(page, { content: "attach", resourcesDir: resources })
+        yield* TestClock.adjust("20 millis")
+        yield* har.entries.waitFor((count) => count === 1)
+        const error = yield* Effect.flip(har.exportHar(out))
+        assert.strictEqual(error.reason._tag, "WriteFailed")
+        assert.include(error.message, "The HAR couldn't be encoded")
+        assert.isFalse(fs.existsSync(resources), "schema failure must precede body-file writes")
+        assert.isFalse(fs.existsSync(out))
+      })).pipe(Effect.provide(Browser.layerTest("--resp(cart)--")))
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("refuses resourcesDir that is a symlink outside the HAR directory", () =>
+    Effect.gen(function*() {
+      const root = directory()
+      const outside = directory()
+      const resources = path.join(root, "bodies")
+      fs.symlinkSync(outside, resources, "dir")
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const har = yield* Har.record(page, { content: "attach", resourcesDir: resources })
+        yield* TestClock.adjust("20 millis")
+        yield* har.entries.waitFor((count) => count === 1)
+        const error = yield* Effect.flip(har.exportHar(path.join(root, "cart.har")))
+        assert.strictEqual(error.reason._tag, "WriteFailed")
+        assert.deepStrictEqual(fs.readdirSync(outside), [])
+      })).pipe(Effect.provide(Browser.layerTest("--resp(cart)--")))
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("refuses an attached body symlink whose outside target does not exist yet", () =>
+    Effect.gen(function*() {
+      const root = directory()
+      const out = path.join(root, "cart.har")
+      const outside = path.join(directory(), "new-body.txt")
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const har = yield* Har.record(page, { content: "attach", resourcesDir: path.join(root, "bodies") })
+        yield* TestClock.adjust("20 millis")
+        yield* har.entries.waitFor((count) => count === 1)
+        yield* har.exportHar(out)
+        const { log } = JSON.parse(fs.readFileSync(out, "utf8"))
+        const body = path.join(root, log.entries[0].response.content._file)
+        fs.unlinkSync(body)
+        fs.symlinkSync(outside, body)
+        const result = yield* har.exportHar(out).pipe(Effect.exit)
+        assert.isFalse(fs.existsSync(outside), "export must not create the dangling link's outside target")
+        assert.strictEqual(result._tag, "Failure")
+      })).pipe(Effect.provide(Browser.layerTest("--resp(cart)--")))
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("refuses resourcesDir unless bodies are attached", () =>
+    Effect.gen(function*() {
+      for (const content of ["embed", "omit"] as const) {
+        const error = yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          return yield* Effect.flip(Har.record(page, { content, resourcesDir: directory() }))
+        })).pipe(Effect.provide(Browser.layerTest("")))
+        assert.strictEqual(error._tag, "HarError")
+        assert.strictEqual(error._tag === "HarError" ? error.reason._tag : "", "InvalidInput")
+      }
     }).pipe(Effect.provide(NodeServices.layer)))
 
   it.effect("exports expectation evidence in the viewer's error message", () =>
@@ -375,6 +789,51 @@ describe("Recordings", () => {
       assert.deepStrictEqual(failures[3], { name: "Error", message: "ordinary failure" })
     }).pipe(Effect.provide(NodeServices.layer)))
 
+  it.effect("projects locator handler failures into trace messages without serializing original callback data", () =>
+    Effect.gen(function*() {
+      const out = path.join(directory(), "handler-error.zip")
+      const original: { message: string; custom: string; self?: unknown } = {
+        message: "dismiss callback failed",
+        custom: "private-custom-payload"
+      }
+      original.self = original
+      const handlerFailure = new Reason.LocatorHandlerFailed({
+        error: original,
+        trigger: "#overlay",
+        hint: original.message
+      })
+      const error = new Expect.ExpectationFailed({
+        subject: "cart",
+        condition: "to be visible",
+        handlerFailure,
+        last: Option.none(),
+        history: [],
+        elapsed: Duration.millis(1),
+        checks: { count: 1, triggeredBy: ["initial"] },
+        nearest: Option.none(),
+        suggestions: [],
+        diagnostics: Operation.diagnostics("OP-handler" as Diagnostics.OperationId)
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const trace = yield* Trace.record(page)
+        const received = yield* Recorders.observe(
+          "Expect.toBeVisible",
+          { "browser.page.id": page.id },
+          false,
+          Effect.fail(error)
+        ).pipe(Effect.flip)
+        assert.strictEqual(received, error)
+        assert.strictEqual(error.handlerFailure!.error, original)
+        yield* trace.exportTrace(out)
+      })).pipe(Effect.provide(Browser.layerTest("")))
+      const content = (yield* unzip(out)).get("trace.trace")!
+      assert.include(content, "dismiss callback failed")
+      assert.include(content, "#overlay")
+      assert.notInclude(content, "private-custom-payload")
+      assert.strictEqual(original.self, original)
+    }).pipe(Effect.provide(NodeServices.layer)))
+
   it.effect("strips classified value evidence from exported expectation errors", () =>
     Effect.gen(function*() {
       const out = path.join(directory(), "value.zip")
@@ -414,6 +873,10 @@ describe("Recordings", () => {
 
   for (
     const [matcher, condition, observed, secrets] of [
+      ["toHaveValues", "to have the values [\"expected-password-secret\"]", ["typed-password-secret"], [
+        "expected-password-secret",
+        "typed-password-secret"
+      ]],
       ["toHaveValue", "to have the value \"expected-password-secret\"", "typed-password-secret", [
         "expected-password-secret",
         "typed-password-secret"
@@ -482,9 +945,11 @@ describe("Recordings", () => {
                   assert.notInclude(failures[0].message, "History:")
                 }
                 if (matcher !== "toHaveURL") {
-                  const hidden = matcher === "toHaveValue" || preset === "strict"
+                  const hidden = (matcher === "toHaveValue" || matcher === "toHaveValues") || preset === "strict"
                   const expectedCondition = hidden
-                    ? matcher === "toHaveValue" ? "to have the value REDACTED" : "to have the title REDACTED"
+                    ? (matcher === "toHaveValue" || matcher === "toHaveValues")
+                      ? "to have the value REDACTED"
+                      : "to have the title REDACTED"
                     : condition
                   const expectedValue = hidden ? "REDACTED" : observed
                   assert.strictEqual(
@@ -498,8 +963,9 @@ describe("Recordings", () => {
                   )
                 }
                 for (const secret of secrets) {
-                  if (matcher === "toHaveValue" || preset === "strict") assert.notInclude(content, secret)
-                  else if (delivered || condition.includes(secret)) assert.include(failures[0].message, secret)
+                  if ((matcher === "toHaveValue" || matcher === "toHaveValues") || preset === "strict") {
+                    assert.notInclude(content, secret)
+                  } else if (delivered || condition.includes(secret)) assert.include(failures[0].message, secret)
                   else assert.notInclude(content, secret)
                 }
               }
@@ -604,71 +1070,81 @@ describe("Recordings", () => {
       assert.isDefined(failure, JSON.stringify(failures))
     }).pipe(Effect.provide(NodeServices.layer)))
 
-  it.effect("redacts observed URLs in an exported expectation message under the strict preset", () =>
-    Effect.gen(function*() {
-      const folder = directory()
-      const actual =
-        "https://observed-user:observed-password@shop.example.com/account?token=secret-token#observed-fragment"
-      const expected =
-        "https://expected-user:expected-password@shop.example.com/done?token=expected-token#expected-fragment"
-      const earlier = Operation.observed("https://shop.example.com/start?token=earlier-token#earlier-fragment")
-      const url = Operation.observed(actual)
-      const error = new Expect.ExpectationFailed({
-        subject: "page N1",
-        condition: `to have the URL ${JSON.stringify(expected)}`,
-        last: Option.some(url),
-        history: [earlier, url],
-        elapsed: Duration.millis(100),
-        checks: { count: 2, triggeredBy: ["initial", "change"] },
-        nearest: Option.none(),
-        suggestions: [],
-        diagnostics: Operation.diagnostics("OP-test" as Diagnostics.OperationId)
-      })
-      yield* Effect.scoped(Effect.gen(function*() {
-        const page = yield* Browser.newPage()
-        const trace = yield* Trace.record(page)
-        const original = yield* Recorders.observe(
-          "Expect.toHaveURL",
-          { "browser.page.id": page.id },
-          false,
-          Effect.fail(error)
-        ).pipe(Effect.flip)
-        assert.strictEqual(original, error)
-        for (const [index, preset] of (["strict", "local", "strict"] as const).entries()) {
-          const out = path.join(folder, `${index}.zip`)
-          yield* trace.exportTrace(out).pipe(Diagnostics.withPreset(preset))
-          const files = yield* unzip(out)
-          const content = files.get("trace.trace")!
-          const failure = content.trim().split("\n").map((line) => JSON.parse(line))
-            .find((event) => event.type === "after" && event.error)?.error
-          if (preset === "local") {
-            assert.include(failure.message, actual)
-            assert.include(failure.message, expected)
-            assert.include(failure.message, "earlier-token#earlier-fragment")
-          } else {
-            assert.include(failure.message, "https://shop.example.com/account?token=REDACTED")
-            assert.include(failure.message, "https://shop.example.com/done?token=REDACTED")
-            assert.include(failure.message, "https://shop.example.com/start?token=REDACTED")
-            for (
-              const secret of [
-                "secret-token",
-                "expected-token",
-                "earlier-token",
-                "observed-user",
-                "observed-password",
-                "expected-user",
-                "expected-password",
-                "observed-fragment",
-                "expected-fragment",
-                "earlier-fragment"
-              ]
-            ) assert.notInclude(content, secret)
+  for (const loadState of [false, true]) {
+    it.effect(`redacts observed URLs in an exported expectation message under the strict preset (load state: ${loadState})`, () =>
+      Effect.gen(function*() {
+        const folder = directory()
+        const actual =
+          "https://observed-user:observed-password@shop.example.com/account?token=secret-token#observed-fragment"
+        const expected =
+          "https://expected-user:expected-password@shop.example.com/done?token=expected-token#expected-fragment"
+        const observedURL = (url: string) => loadState ? { url, readiness: "loading" } : url
+        const suffix = loadState ? " once its document is loaded" : ""
+        const earlier = Operation.observed(
+          observedURL("https://shop.example.com/start?token=earlier-token#earlier-fragment")
+        )
+        const url = Operation.observed(observedURL(actual))
+        const error = new Expect.ExpectationFailed({
+          subject: "page N1",
+          condition: `to have the URL ${JSON.stringify(expected)}${suffix}`,
+          last: Option.some(url),
+          history: [earlier, url],
+          elapsed: Duration.millis(100),
+          checks: { count: 2, triggeredBy: ["initial", "change"] },
+          nearest: Option.none(),
+          suggestions: [],
+          diagnostics: Operation.diagnostics("OP-test" as Diagnostics.OperationId)
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const trace = yield* Trace.record(page)
+          const original = yield* Recorders.observe(
+            "Expect.toHaveURL",
+            { "browser.page.id": page.id },
+            false,
+            Effect.fail(error)
+          ).pipe(Effect.flip)
+          assert.strictEqual(original, error)
+          for (const [index, preset] of (["strict", "local", "strict"] as const).entries()) {
+            const out = path.join(folder, `${index}.zip`)
+            yield* trace.exportTrace(out).pipe(Diagnostics.withPreset(preset))
+            const files = yield* unzip(out)
+            const content = files.get("trace.trace")!
+            const failure = content.trim().split("\n").map((line) => JSON.parse(line))
+              .find((event) => event.type === "after" && event.error)?.error
+            if (loadState) {
+              assert.include(failure.message, "once its document is loaded")
+              assert.include(failure.message, "loading")
+            }
+            if (preset === "local") {
+              assert.include(failure.message, actual)
+              assert.include(failure.message, expected)
+              assert.include(failure.message, "earlier-token#earlier-fragment")
+            } else {
+              assert.include(failure.message, "https://shop.example.com/account?token=REDACTED")
+              assert.include(failure.message, "https://shop.example.com/done?token=REDACTED")
+              assert.include(failure.message, "https://shop.example.com/start?token=REDACTED")
+              for (
+                const secret of [
+                  "secret-token",
+                  "expected-token",
+                  "earlier-token",
+                  "observed-user",
+                  "observed-password",
+                  "expected-user",
+                  "expected-password",
+                  "observed-fragment",
+                  "expected-fragment",
+                  "earlier-fragment"
+                ]
+              ) assert.notInclude(content, secret)
+            }
           }
-        }
-        assert.deepStrictEqual(error.last, Option.some(url))
-        assert.strictEqual(error.condition, `to have the URL ${JSON.stringify(expected)}`)
-      })).pipe(Effect.provide(Browser.layerTest("")))
-    }).pipe(Effect.provide(NodeServices.layer)))
+          assert.deepStrictEqual(error.last, Option.some(url))
+          assert.strictEqual(error.condition, `to have the URL ${JSON.stringify(expected)}${suffix}`)
+        })).pipe(Effect.provide(Browser.layerTest("")))
+      }).pipe(Effect.provide(NodeServices.layer)))
+  }
 
   it.effect("records a trace whose steps nest in the caller's spans", () =>
     Effect.gen(function*() {
@@ -697,6 +1173,38 @@ describe("Recordings", () => {
       assert.strictEqual(failed.error.name, "PageError")
       const groupEnd = events.find((event) => event.type === "after" && event.callId === group.callId)
       assert.isAtLeast(groupEnd.endTime, group.startTime)
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("records the emulation a context was created with in the trace's header, without its headers", () =>
+    Effect.gen(function*() {
+      const emulated = path.join(directory(), "test-results", "emulated.zip")
+      const plain = path.join(directory(), "test-results", "plain.zip")
+      yield* Effect.scoped(Effect.gen(function*() {
+        const context = yield* Browser.newContext({
+          emulation: {
+            viewport: { width: 500, height: 600, deviceScaleFactor: 2, mobile: false },
+            userAgent: "custom-ua",
+            extraHTTPHeaders: { "x-secret": "secret-header" }
+          }
+        })
+        const page = yield* context.newPage
+        const trace = yield* Trace.record(page)
+        yield* trace.exportTrace(emulated)
+        const other = yield* Browser.newContext()
+        const recorded = yield* Trace.record(other)
+        yield* recorded.exportTrace(plain)
+      })).pipe(Effect.provide(Browser.layerTest("")))
+      const files = yield* unzip(emulated)
+      const header = JSON.parse(files.get("trace.trace")!.split("\n")[0]!)
+      assert.deepStrictEqual(header.options, {
+        viewport: { width: 500, height: 600 },
+        deviceScaleFactor: 2,
+        isMobile: false,
+        userAgent: "custom-ua"
+      })
+      for (const [name, content] of files) assert.notInclude(content, "secret-header", name)
+      const other = JSON.parse((yield* unzip(plain)).get("trace.trace")!.split("\n")[0]!)
+      assert.deepStrictEqual(other.options, {})
     }).pipe(Effect.provide(NodeServices.layer)))
 })
 

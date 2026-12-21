@@ -5,14 +5,18 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as vm from "node:vm"
 import * as Adapter from "../src/internal/adapter.ts"
+import * as Kit from "../src/internal/adapterKit.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as Declarations from "../src/internal/declarations.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as WebKitAutomation from "../src/internal/webkitAdapter/automation.ts"
 import type * as State from "../src/internal/webkitAdapter/state.ts"
 import * as Viewport from "../src/internal/webkitAdapter/viewport.ts"
+import type * as WebKitProcess from "../src/internal/webkitAutomation.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import * as Target from "../src/Target.ts"
 import type * as Automation from "../src/webkit-automation-protocol/Automation.ts"
@@ -28,6 +32,63 @@ const timeout = new Protocol.ProtocolError({
   })
 })
 
+const navigating = new Protocol.ProtocolError({
+  reason: new Protocol.Rejected({
+    method: "Automation.evaluateJavaScriptFunction",
+    reason: "Unrecognized",
+    code: -32000,
+    description: "FrameNotFound"
+  })
+})
+
+const popupViewport = (
+  windowSize:
+    | { readonly width: number; readonly height: number }
+    | (() => { readonly width: number; readonly height: number }),
+  evaluate: (params: Automation.EvaluateJavaScriptFunctionParams) => Effect.Effect<unknown, Protocol.ProtocolError>
+) => {
+  const ids = Kit.makeIds()
+  const context = { id: ids.userContext(), browserContextId: "context" } as State.ContextEntry
+  const page = { id: ids.navigable(), popup: true, context } as State.PageEntry
+  const override = { _tag: "Viewport", ...requested, mobile: false, deviceScaleFactor: 1 } as const
+  const registry = Declarations.make()
+  registry.add({ _tag: "UserContext", context: context.id }, { _tag: "Override", override }, ids.registration())
+  const steps: Array<string> = []
+  const frames: Array<unknown> = []
+  const process = {
+    key: "context",
+    automation: {
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.suspend(() => {
+          steps.push(command.method)
+          switch (command.method) {
+            case "Automation.getBrowsingContext":
+              return Effect.succeed({
+                context: { windowSize: typeof windowSize === "function" ? windowSize() : windowSize }
+              })
+            case "Automation.evaluateJavaScriptFunction":
+              return evaluate(command.params as Automation.EvaluateJavaScriptFunctionParams)
+            case "Automation.setWindowFrameOfBrowsingContext":
+              frames.push(command.params)
+              return Effect.void
+            default:
+              return Effect.die(new Error(`Unexpected command: ${command.method}`))
+          }
+        })
+    }
+  } as unknown as WebKitProcess.Process
+  const state = {
+    registry,
+    automation: { process: () => process },
+    pageHandles: new Map([[page, handle]]),
+    chrome: new Map([[process.key, { width: 20, height: 80 }]]),
+    naturalWindows: new Map(),
+    naturalViewports: new Map(),
+    buffer: { start: () => steps.push("watchDialogs") }
+  } as unknown as State.State
+  return { state, page, process, override, frames, steps }
+}
+
 const processFor = (
   send: (
     params: Automation.EvaluateJavaScriptFunctionParams
@@ -40,6 +101,106 @@ const processFor = (
 })
 
 const measure = (size = requested) => Effect.succeed({ result: JSON.stringify(size) })
+
+describe("WebKit popup viewport setup", () => {
+  it.effect("resizes a navigating popup using cached window chrome", () =>
+    Effect.gen(function*() {
+      const windowSize = { width: 1024, height: 768 }
+      const { frames, override, page, process, state } = popupViewport(windowSize, () => Effect.fail(navigating))
+      yield* WebKitAutomation.resizeWindow(state, page, override)
+      assert.deepStrictEqual(state.chrome.get(process.key), { width: 20, height: 80 })
+      assert.isFalse(state.naturalViewports.has(page))
+      assert.deepStrictEqual(state.naturalWindows.get(page), windowSize)
+      assert.deepStrictEqual(frames, [{ handle, size: { width: 660, height: 560 } }])
+    }))
+
+  for (const change of [false, true]) {
+    it.effect(
+      change
+        ? "restores an initially unrealized popup after its viewport is changed and removed"
+        : "gives a popup paired before its window is realized its own window back when its viewport is removed",
+      () =>
+        Effect.gen(function*() {
+          const natural = { width: 1024, height: 768 }
+          let reads = 0
+          const { frames, override, page, state, steps } = popupViewport(
+            () => reads++ === 0 ? { width: 0, height: 0 } : natural,
+            () => Effect.succeed({ result: "[1004,688]" })
+          )
+          yield* WebKitAutomation.resizeWindow(state, page, override)
+          if (change) yield* WebKitAutomation.resizeWindow(state, page, { ...override, width: 800, height: 600 })
+          yield* WebKitAutomation.resizeWindow(state, page, undefined)
+          assert.strictEqual(reads, 2)
+          assert.deepStrictEqual(steps.slice(0, 3), [
+            "Automation.getBrowsingContext",
+            "Automation.getBrowsingContext",
+            "Automation.evaluateJavaScriptFunction"
+          ])
+          const first = { handle, size: { width: 660, height: 560 } }
+          const restored = { handle, size: natural }
+          assert.deepStrictEqual(
+            frames,
+            change ? [first, { handle, size: { width: 820, height: 680 } }, restored] : [
+              first,
+              restored
+            ]
+          )
+        })
+    )
+  }
+
+  it.effect("stops viewport setup if a popup closes while its window is unrealized", () =>
+    Effect.gen(function*() {
+      let reads = 0
+      const { frames, page, process, state, steps } = popupViewport(
+        () => {
+          if (++reads === 2) page.ended = true
+          return { width: 0, height: 0 }
+        },
+        () => Effect.die(new Error("The closed popup's viewport should not be read"))
+      )
+      yield* WebKitAutomation.afterPairing(state, page, handle, process)
+      assert.deepStrictEqual(steps, ["watchDialogs", "Automation.getBrowsingContext", "Automation.getBrowsingContext"])
+      assert.isEmpty(frames)
+      assert.isFalse(state.naturalWindows.has(page))
+    }))
+
+  for (const outcome of ["navigation", "mismatch"] as const) {
+    it.effect(
+      outcome === "navigation"
+        ? "retries popup viewport confirmation once on navigation"
+        : "warns and continues when popup viewport confirmation finds a mismatch",
+      () =>
+        Effect.gen(function*() {
+          let attempts = 0
+          const warnings: Array<unknown> = []
+          const { page, process, state, steps } = popupViewport({ width: 1024, height: 768 }, (params) => {
+            if (params.expectsImplicitCallbackArgument) {
+              attempts++
+              if (outcome === "mismatch") return Effect.fail(timeout)
+              return attempts === 1 ? Effect.fail(navigating) : Effect.succeed({ result: "\"matched\"" })
+            }
+            if (params.function.includes("[innerWidth")) return Effect.succeed({ result: "[1004,688]" })
+            return measure({ width: 1004, height: 688 })
+          })
+          yield* WebKitAutomation.afterPairing(state, page, handle, process).pipe(
+            Effect.provide(Logger.layer([Logger.make(({ logLevel, message }) => {
+              if (logLevel === "Warn") warnings.push((message as ReadonlyArray<unknown>)[0])
+            })]))
+          )
+          assert.strictEqual(steps[0], "watchDialogs")
+          assert.strictEqual(attempts, outcome === "navigation" ? 2 : 1)
+          assert.deepStrictEqual(
+            warnings,
+            outcome === "navigation"
+              ? []
+              : ["A stock WebKit popup's declared viewport could not be confirmed"]
+          )
+          assert.isUndefined(page.viewportFailure)
+        })
+    )
+  }
+})
 
 describe("WebKit viewport confirmation", () => {
   for (const [name, final] of [["late match", requested], ["mismatch", { width: 1280, height: 762 }]] as const) {
@@ -283,7 +444,7 @@ describe("WebKit viewport confirmation", () => {
   it.effect("doesn't wait for a popup another page opened while a failed creation closes", () =>
     Effect.gen(function*() {
       const context = { browserContextId: "context" } as State.ContextEntry
-      // A popup pairs only when something first uses it, so it can stay unpaired for as long as it lives
+      // A popup without window overrides can stay unpaired for as long as it lives
       const popup = { id: "popup", context, ended: false, popup: true } as State.PageEntry
       let answer: unknown
       const state = {
@@ -394,7 +555,9 @@ describe("WebKit viewport confirmation", () => {
           description: "WindowNotFound"
         })
       })
-      const state = {} as Parameters<typeof WebKitAutomation.closeFailedPage>[0]
+      const state = { pageHandles: new Map() } as unknown as Parameters<
+        typeof WebKitAutomation.closeFailedPage
+      >[0]
       yield* WebKitAutomation.closeFailedPage(
         state,
         {} as State.ContextEntry,

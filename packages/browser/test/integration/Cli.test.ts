@@ -15,6 +15,7 @@ import { WebKit } from "@usestrider/browser/webkit"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Scope from "effect/Scope"
 import { execFile, spawn } from "node:child_process"
@@ -136,6 +137,33 @@ const mcpTools = (
     Effect.map((answers) => calls.map((_, index) => answers.find((answer) => answer.id === index + 2)))
   )
 
+type Run = (...args: ReadonlyArray<string>) => ReturnType<typeof strider>
+
+const popupPage = `data:text/html,<button onclick="window.open('about:blank')">Open</button>`
+
+/** Opens the popup a page's button opens, and names it: a window a script opened, which a script may close. */
+const openPopup = Effect.fnUntraced(function*(run: Run, page: string, name: string) {
+  const before = names(yield* run("pages"))
+  const opened = yield* run("-p", page, "click", "css=button")
+  assert.strictEqual(opened.code, 0, opened.err)
+  let popup: string | undefined
+  while (popup === undefined) popup = names(yield* run("pages")).find((each) => !before.includes(each))
+  assert.strictEqual((yield* run("-p", popup, "page", "name", name)).code, 0)
+})
+
+/** Closes a popup from its own script, and waits until the session knows. */
+const closePopup = Effect.fnUntraced(function*(run: Run, name: string) {
+  assert.strictEqual((yield* run("-p", name, "eval", "--main-world", "setTimeout(() => window.close(), 100)")).code, 0)
+  while (names(yield* run("pages")).includes(name)) yield* Effect.sleep("50 millis")
+})
+
+/** A finished WebM: an EBML header, then more than an empty recording would hold. */
+const assertWebM = (file: string) => {
+  const bytes = fs.readFileSync(file)
+  assert.strictEqual(bytes.subarray(0, 4).toString("hex"), "1a45dfa3", file)
+  assert.isAbove(bytes.length, 500, file)
+}
+
 /** The page names `strider pages` lists, one a line before its URL. */
 const names = (listing: { readonly out: string }) =>
   listing.out.split("\n").filter((line) => line.includes("  ")).map((line) => line.split("  ")[0]!)
@@ -167,6 +195,44 @@ const app = `<title>shop</title>
 </script>`
 
 describe("strider", () => {
+  it.live(
+    "reports a failed call's digest through MCP and only once with JSON",
+    () =>
+      Effect.scoped(Effect.gen(function*() {
+        const env = environment()
+        const run = (...args: ReadonlyArray<string>) => strider(env, "-s", "failure-digest", ...args)
+        const started = yield* strider(env, "start", "--name", "failure-digest", "--chromium", chromium.executable)
+        assert.strictEqual(started.code, 0, started.err)
+        try {
+          assert.strictEqual((yield* run("page", "new", "--name", "main", "about:blank")).code, 0)
+          const emit = () => run("-p", "main", "eval", "console.error('pending failure event')")
+          assert.strictEqual((yield* emit()).code, 0)
+          const [answer] = yield* mcpTools(env, ["-s", "failure-digest", "mcp"], [{
+            name: "goto",
+            arguments: { page: "missing", url: "https://example.test/%typo%" }
+          }])
+          assert.isTrue(answer.result.isError)
+          const failure = JSON.parse(answer.result.content[0].text)
+          assert.strictEqual(failure.error, "PageNotFound")
+          assert.include(failure.message, "%typo% names no secret")
+          assert.deepStrictEqual(failure.sinceLast, ["console error on main: pending failure event"])
+          assert.notInclude((yield* run("pages")).out, "pending failure event")
+          assert.strictEqual((yield* emit()).code, 0)
+          const json = yield* run("-p", "missing", "--json", "goto", "https://example.test/%typo%")
+          assert.strictEqual(json.code, 16, json.err)
+          const outcome = JSON.parse(json.out).outcome
+          assert.strictEqual(outcome.error, "PageNotFound")
+          assert.include(outcome.message, "%typo% names no secret")
+          assert.deepStrictEqual(outcome.sinceLast, ["console error on main: pending failure event"])
+          assert.notInclude((yield* run("pages")).out, "pending failure event")
+          assert.notInclude(json.err, "pending failure event")
+        } finally {
+          yield* run("stop")
+        }
+      })),
+    timeout
+  )
+
   it.live("evaluates browser expressions and function files", () =>
     Effect.scoped(Effect.gen(function*() {
       const env = environment()
@@ -217,6 +283,34 @@ describe("strider", () => {
         assert.strictEqual((yield* run("export", "test", exported)).code, 0)
         assert.include(fs.readFileSync(exported, "utf8"), "TODO strider eval")
         assert.notInclude(fs.readFileSync(exported, "utf8"), "onlyMain")
+      } finally {
+        yield* run("stop")
+      }
+    })), timeout)
+
+  it.live("launches its browser with the arguments --browser-arg adds", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const env = environment()
+      const run = (...args: ReadonlyArray<string>) => strider(env, "-s", "french", ...args)
+      const started = yield* strider(
+        env,
+        "start",
+        "--name",
+        "french",
+        "--chromium",
+        chromium.executable,
+        "--browser-arg=--accept-lang=fr"
+      )
+      assert.strictEqual(started.code, 0, started.err)
+      try {
+        assert.include(started.out, " · browser args --accept-lang=fr · ")
+        assert.strictEqual((yield* run("page", "new", "--name", "main", "about:blank")).code, 0)
+        const language = yield* run("-p", "main", "--json", "eval", "navigator.language")
+        assert.strictEqual(language.code, 0, language.err)
+        assert.strictEqual(JSON.parse(language.out).value, "fr")
+        const exported = path.join(env.XDG_RUNTIME_DIR, "french.ts")
+        assert.strictEqual((yield* run("export", "test", exported)).code, 0)
+        assert.include(fs.readFileSync(exported, "utf8"), `args: ["--accept-lang=fr"]`)
       } finally {
         yield* run("stop")
       }
@@ -511,6 +605,7 @@ describe("strider", () => {
           )
           const browser = yield* Browser.Browser.pipe(Effect.provideContext(services))
           const page = yield* (yield* browser.pages)[0]!.control
+          yield* page.url.waitFor((url) => url === `${served.origin}/`)
           const before = yield* page.evaluateInMainWorld(() => [innerWidth, innerHeight])
           const previous = yield* Scope.make()
           let closed = false
@@ -586,11 +681,12 @@ describe("strider", () => {
                   assert.notInclude(result.out, "private-labeled")
                   assert.notInclude(result.out, "private-explicit")
                 }
+                // The label holds its text, so its generic node is the nearest ref for that text, beside the field it names
                 for (
                   const [query, extra, expected] of [
                     ["password", ["--exact"], 2],
                     ["Password", ["--exact"], 0],
-                    ["Account password", ["--exact"], 1],
+                    ["Account password", ["--exact"], 2],
                     ["password", ["--role", "textbox"], 0],
                     ["password", ["--role", "editable"], 2],
                     ["private-unlabeled", [], 0],
@@ -605,7 +701,7 @@ describe("strider", () => {
                 const matches = JSON.parse(found.out).outcome.value as ReadonlyArray<unknown>
                 assert.strictEqual(
                   matches.length,
-                  2,
+                  3,
                   JSON.stringify({ snapshot: snapshot.out, all: all.out, found: found.out, labeled: labeled.out })
                 )
               } finally {
@@ -749,56 +845,86 @@ describe("strider", () => {
       ), timeout)
   }
 
-  it.live("starts a stock WebKit session, drives a page, refuses download waits, and stops", () =>
-    Effect.scoped(
-      Effect.gen(function*() {
-        yield* useXvfb()
-        const served = yield* site
-        const env = environment()
-        const run = (...args: ReadonlyArray<string>) => strider(env, ...args)
-        const session = (...args: ReadonlyArray<string>) => run("-s", "webkit", ...args)
-        const removed = yield* Deferred.make<void>()
-        const directory = path.join(env.XDG_RUNTIME_DIR, "strider", "webkit")
-        try {
-          const started = yield* run("start", "--name", "webkit", "--webkit", webkitgtk.executable)
-          assert.strictEqual(started.code, 0, started.err)
-          yield* Effect.acquireRelease(
-            Effect.sync(() =>
-              fs.watch(path.dirname(directory), () => {
-                if (!fs.existsSync(directory)) Deferred.doneUnsafe(removed, Exit.void)
-              })
-            ),
-            (watcher) => Effect.sync(() => watcher.close())
-          )
-          assert.include(started.out, "focus system")
-          const url = `${served.origin}/fixture?html=${
-            encodeURIComponent(`<button onclick="this.textContent = 'Done'">Go</button>`)
-          }`
-          const opened = yield* session("page", "new", "--name", "home", url)
-          assert.strictEqual(opened.code, 0, opened.err)
-          const isolated = yield* session("-p", "home", "--json", "eval", "1")
-          assert.notStrictEqual(isolated.code, 0)
-          assert.strictEqual(JSON.parse(isolated.err).reason, "Unsupported")
-          const evaluated = yield* session("-p", "home", "--json", "eval", "--main-world", "Promise.resolve(42)")
-          assert.strictEqual(evaluated.code, 0, evaluated.err)
-          assert.strictEqual(JSON.parse(evaluated.out).value, 42)
-          const clicked = yield* session("-p", "home", "click", "role=button[name=\"Go\"]")
-          assert.strictEqual(clicked.code, 0, clicked.err)
-          const checked = yield* session("-p", "home", "expect", "css=button", "visible", "--text", "Done")
-          assert.strictEqual(checked.code, 0, checked.err)
-          const download = yield* session("-p", "home", "next", "download")
-          assert.notStrictEqual(download.code, 0, download.out)
-          assert.include(download.err, "SubscriptionError")
-          assert.include(download.err, "downloads is unsupported")
-        } finally {
-          yield* session("stop")
-        }
-        // Stop acknowledges the request before the daemon finishes releasing its resources.
-        yield* Deferred.await(removed).pipe(Effect.timeout("10 seconds"))
-        assert.isFalse(fs.existsSync(directory))
-        assert.strictEqual((yield* session("pages")).code, 20)
-      }).pipe(Effect.provide(NodeServices.layer))
-    ), timeout)
+  it.live(
+    "starts a stock WebKit session, drives and records a page, refuses download waits, and stops",
+    () =>
+      Effect.scoped(
+        Effect.gen(function*() {
+          yield* useXvfb()
+          const served = yield* site
+          const env = environment()
+          const run = (...args: ReadonlyArray<string>) => strider(env, ...args)
+          const session = (...args: ReadonlyArray<string>) => run("-s", "webkit", ...args)
+          const removed = yield* Deferred.make<void>()
+          const directory = path.join(env.XDG_RUNTIME_DIR, "strider", "webkit")
+          try {
+            const started = yield* run(
+              "start",
+              "--name",
+              "webkit",
+              "--webkit",
+              webkitgtk.executable,
+              "--ffmpeg",
+              process.env["STRIDER_FFMPEG"]!
+            )
+            assert.strictEqual(started.code, 0, started.err)
+            yield* Effect.acquireRelease(
+              Effect.sync(() =>
+                fs.watch(path.dirname(directory), () => {
+                  if (!fs.existsSync(directory)) Deferred.doneUnsafe(removed, Exit.void)
+                })
+              ),
+              (watcher) => Effect.sync(() => watcher.close())
+            )
+            assert.include(started.out, "focus system")
+            const url = `${served.origin}/fixture?html=${
+              encodeURIComponent(`<button onclick="this.textContent = 'Done'">Go</button>`)
+            }`
+            const opened = yield* session("page", "new", "--name", "home", url)
+            assert.strictEqual(opened.code, 0, opened.err)
+            const isolated = yield* session("-p", "home", "--json", "eval", "1")
+            assert.notStrictEqual(isolated.code, 0)
+            assert.strictEqual(JSON.parse(isolated.err).reason, "Unsupported")
+            const evaluated = yield* session("-p", "home", "--json", "eval", "--main-world", "Promise.resolve(42)")
+            assert.strictEqual(evaluated.code, 0, evaluated.err)
+            assert.strictEqual(JSON.parse(evaluated.out).value, 42)
+            const recording = yield* session("-p", "home", "video", "start")
+            assert.strictEqual(recording.code, 0, recording.err)
+            const clicked = yield* session("-p", "home", "click", "role=button[name=\"Go\"]")
+            assert.strictEqual(clicked.code, 0, clicked.err)
+            const recorded = yield* session("-p", "home", "--json", "video", "stop")
+            assert.strictEqual(recorded.code, 0, recorded.err)
+            assertWebM(JSON.parse(recorded.out).files[0])
+            const checked = yield* session("-p", "home", "expect", "css=button", "visible", "--text", "Done")
+            assert.strictEqual(checked.code, 0, checked.err)
+            const download = yield* session("-p", "home", "next", "download")
+            assert.notStrictEqual(download.code, 0, download.out)
+            assert.include(download.err, "SubscriptionError")
+            assert.include(download.err, "downloads is unsupported")
+
+            // A page name is a label. The default output belongs directly in artifacts.
+            const label = "checkout/receipt"
+            const labelled = yield* session("page", "new", "--name", label)
+            assert.strictEqual(labelled.code, 0, labelled.err)
+            const recordingLabel = yield* session("-p", label, "video", "start")
+            assert.strictEqual(recordingLabel.code, 0, recordingLabel.err)
+            const finished = yield* session("-p", label, "--json", "video", "stop")
+            assert.strictEqual(finished.code, 0, finished.err)
+            assert.strictEqual(path.dirname(JSON.parse(finished.out).files[0]), path.join(directory, "artifacts"))
+            const shot = yield* session("-p", label, "--json", "screenshot")
+            assert.strictEqual(shot.code, 0, shot.err)
+            assert.isTrue(fs.existsSync(JSON.parse(shot.out).files[0]))
+          } finally {
+            yield* session("stop")
+          }
+          // Stop acknowledges the request before the daemon finishes releasing its resources.
+          yield* Deferred.await(removed).pipe(Effect.timeout("10 seconds"))
+          assert.isFalse(fs.existsSync(directory))
+          assert.strictEqual((yield* session("pages")).code, 20)
+        }).pipe(Effect.provide(NodeServices.layer))
+      ),
+    timeout
+  )
   for (const idle of ["15 minutes", "90.125 seconds", "Infinity"]) {
     it.live(`accepts the idle duration printed by start and sessions (${idle})`, () =>
       Effect.gen(function*() {
@@ -921,6 +1047,123 @@ describe("strider", () => {
       assert.strictEqual(result.err, "InvalidInput: --idle 15m isn't a duration, such as \"30 minutes\"\n")
     }), timeout)
 
+  for (const navigation of ["page new", "goto"] as const) {
+    it.live(
+      `does not repeat ${navigation}'s own navigation in the next snapshot`,
+      () =>
+        Effect.scoped(Effect.gen(function*() {
+          const served = yield* site
+          const url = `${served.origin}/fixture?html=${
+            encodeURIComponent("<title>digest boundary</title><p>ready</p>")
+          }`
+          const env = environment()
+          const run = (...args: ReadonlyArray<string>) => strider(env, "-s", "digest", "-p", "main", ...args)
+          const started = yield* strider(env, "start", "--name", "digest", "--chromium", chromium.executable)
+          assert.strictEqual(started.code, 0, started.err)
+          try {
+            if (navigation === "goto") {
+              const opened = yield* run("page", "new", "--name", "main", "about:blank")
+              assert.strictEqual(opened.code, 0, opened.err)
+              assert.strictEqual((yield* run("snapshot")).code, 0)
+            }
+            const navigated = navigation === "page new"
+              ? yield* run("page", "new", "--name", "main", url)
+              : yield* run("goto", url)
+            assert.strictEqual(navigated.code, 0, navigated.err)
+            assert.include(navigated.out, `at ${url}`)
+            const snapshot = yield* run("snapshot")
+            assert.strictEqual(snapshot.code, 0, snapshot.err)
+            assert.include(snapshot.out, "document \"digest boundary\"")
+            assert.notInclude(snapshot.out, `main navigated to ${url}`)
+          } finally {
+            yield* run("stop")
+          }
+        })),
+      timeout
+    )
+  }
+
+  // The document's head arrives at once and its body three seconds later, so the document commits well before
+  // it is parsed: page new waits for domContentLoaded unless told to return at commit
+  for (const waitUntil of [undefined, "commit"] as const) {
+    it.live(
+      `page new ${
+        waitUntil === undefined
+          ? "waits for the parsed document by default"
+          : "--wait-until commit returns before the body"
+      }`,
+      () =>
+        Effect.scoped(Effect.gen(function*() {
+          const server = http.createServer((_, response) => {
+            response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+            response.write(`<!doctype html><title>delayed</title>${" ".repeat(2048)}`)
+            const timer = setTimeout(() => response.end("<body><button>Delayed</button></body>"), 3000)
+            response.on("close", () => clearTimeout(timer))
+          })
+          yield* Effect.acquireRelease(
+            Effect.callback<void>((resume) => void server.listen(0, "127.0.0.1", () => resume(Effect.void))),
+            () =>
+              Effect.promise(() =>
+                new Promise<void>((resolve) => {
+                  server.closeAllConnections()
+                  server.close(() => resolve())
+                })
+              )
+          )
+          const { port } = server.address() as { readonly port: number }
+          const env = environment()
+          const run = (...args: ReadonlyArray<string>) => strider(env, "-s", "delayed", ...args)
+          const started = yield* strider(env, "start", "--name", "delayed", "--chromium", chromium.executable)
+          assert.strictEqual(started.code, 0, started.err)
+          try {
+            const opened = yield* run(
+              "page",
+              "new",
+              "--name",
+              "main",
+              ...(waitUntil === undefined ? [] : ["--wait-until", waitUntil]),
+              `http://127.0.0.1:${port}/`
+            )
+            assert.strictEqual(opened.code, 0, opened.err)
+            const found = yield* run("-p", "main", "find", "Delayed")
+            assert.strictEqual(found.code, 0, found.err)
+            if (waitUntil === undefined) assert.include(found.out, "button \"Delayed\"")
+            else assert.include(found.out, "nothing in the latest snapshot matches \"Delayed\"")
+          } finally {
+            yield* run("stop")
+          }
+        })),
+      timeout
+    )
+  }
+
+  // The CLI's click has the default 30 second deadline: there is no flag to shorten it
+  it.live(
+    "a click that timed out on an inert page prints the inert element and the open dialog",
+    () =>
+      Effect.scoped(Effect.gen(function*() {
+        const served = yield* site
+        const html =
+          `<div id="app" inert><button>Pay</button></div><div role="dialog" aria-modal="true" aria-label="Choose a hospital"><p>Pick one</p></div>`
+        const url = `${served.origin}/fixture?html=${encodeURIComponent(html)}`
+        const env = environment()
+        const run = (...args: ReadonlyArray<string>) => strider(env, ...args)
+        const started = yield* run("start", "--name", "inert", "--chromium", chromium.executable)
+        assert.strictEqual(started.code, 0, started.err)
+        try {
+          assert.strictEqual((yield* run("-s", "inert", "page", "new", "--name", "p", url)).code, 0)
+          const clicked = yield* run("-s", "inert", "-p", "p", "click", "css=#app button")
+          assert.strictEqual(clicked.code, 12, clicked.err)
+          assert.include(clicked.err, "inert")
+          assert.include(clicked.err, "div#app")
+          assert.include(clicked.err, `a modal dialog, div "Pick one", is open`)
+        } finally {
+          yield* run("-s", "inert", "stop")
+        }
+      })),
+    timeout
+  )
+
   it.live("starts a session, drives its pages by name, and ends it", () =>
     Effect.scoped(Effect.gen(function*() {
       const served = yield* site
@@ -1036,8 +1279,7 @@ describe("strider", () => {
         assert.include(typoFailure.err, "%pasword% names no secret")
         assert.notInclude(typoFailure.out + typoFailure.err, "hunter2")
         assert.notInclude(hintedError.message, "was sent")
-        // It names the URL it was going to, with the secret's name back in
-        assert.include(refused.err, "Navigation to http://127.0.0.1:9/?pw=%password%&typo=%pasword% failed")
+        assert.include(refused.err, "Navigation to http://127.0.0.1:9/?pw=REDACTED&typo=REDACTED failed")
         // Its page is closed again, so the session holds no page the exported test leaves out
         const held = names(yield* run("-s", "shop", "pages"))
         assert.notInclude(held, "refused")
@@ -1066,6 +1308,23 @@ describe("strider", () => {
         assert.strictEqual(warnedJson.code, 0, warnedJson.err)
         assert.include(JSON.parse(warnedJson.out).sinceLast.join("\n"), "%pasword% names no secret")
         assert.strictEqual((yield* shop("expect", "css=#word", "visible", "--text", "café")).code, 0)
+        // A failed command reports the events since the last one, and the next command doesn't repeat them
+        const noisy = `<button onclick="setTimeout(() => console.error('late boom'), 200)">Go</button>`
+        assert.strictEqual((yield* shop("goto", `${served.origin}/fixture?html=${encodeURIComponent(noisy)}`)).code, 0)
+        assert.strictEqual((yield* shop("click", "css=button")).code, 0)
+        const missed = yield* shop("expect", "css=#absent", "visible")
+        assert.strictEqual(missed.code, 14, missed.err)
+        assert.include(missed.err, "ExpectationFailed")
+        assert.include(missed.err, "since last: console error on shop: late boom")
+        const after = yield* shop("find", "Go", "--role", "button")
+        assert.strictEqual(after.code, 0, after.err)
+        assert.notInclude(after.out, "late boom")
+        assert.strictEqual((yield* shop("click", "css=button")).code, 0)
+        const missedJson = yield* shop("--json", "expect", "css=#absent", "visible")
+        assert.strictEqual(missedJson.code, 14, missedJson.err)
+        const failed = JSON.parse(missedJson.out)
+        assert.strictEqual(failed.outcome._tag, "Failed")
+        assert.include(failed.outcome.sinceLast.join("\n"), "console error on shop: late boom")
         // State for a program, and a test of what ran, into directories that don't exist yet
         const state = path.join(env.XDG_RUNTIME_DIR, "auth", "shop.state")
         assert.strictEqual((yield* run("-s", "shop", "state", "save", state)).code, 0)
@@ -1094,7 +1353,7 @@ describe("strider", () => {
         assert.strictEqual((yield* run("-s", "shop", "export", "test", test)).code, 0)
         const exported = fs.readFileSync(test, "utf8")
         // The test's context is made as the session's was, with every page rendering
-        assert.include(exported, `const context = yield* Browser.newContext({ focus: "emulated" })`)
+        assert.include(exported, `const context = yield* Browser.newContext()`)
         assert.include(exported, `const shop = yield* context.newPage`)
         assert.include(exported, `shop.getByRole("button", { name: "Sign in", exact: true }).click()`)
         assert.include(exported, `.fill(yield* Config.Redacted("SECRET_PW"))`)
@@ -1129,19 +1388,23 @@ describe("strider", () => {
         assert.include(exported, `yield* ${returned}.locator("p").pipe(Expect.toBeVisible)\n`)
         assert.include(
           exported,
-          `const side = yield* context.newPage\n        yield* side.goto(${JSON.stringify(url)})\n`
+          `const side = yield* context.newPage\n        yield* side.goto(${
+            JSON.stringify(url)
+          }, { waitUntil: "domContentLoaded" })\n`
         )
         // The URL's secret is built in from its config, where the session put it
         const password = `\${Redacted.value(yield* Config.Redacted("SECRET_PW"))}`
         assert.include(
           exported,
-          `yield* shop.goto(\`${html(`<p id="pw">`, "</p>").replace("%password%", () => password)}\`)\n`
+          `yield* shop.goto(\`${
+            html(`<p id="pw">`, "</p>").replace("%password%", () => password)
+          }\`, { waitUntil: "domContentLoaded" })\n`
         )
         assert.include(
           exported,
           `const vault = yield* context.newPage\n        yield* vault.goto(\`${
             html(`<p id="pw">`, "</p>").replace("%password%", () => password)
-          }\`)\n`
+          }\`, { waitUntil: "domContentLoaded" })\n`
         )
         // The check of the secret's text is left out, since a failure would print it
         assert.include(
@@ -1150,7 +1413,7 @@ describe("strider", () => {
         )
         assert.notInclude(exported, `Expect.toContainText("%password%")`)
         // A percent-escaped URL is the text the session sent
-        assert.include(exported, `yield* shop.goto(${JSON.stringify(cafe)})\n`)
+        assert.include(exported, `yield* shop.goto(${JSON.stringify(cafe)}, { waitUntil: "domContentLoaded" })\n`)
         assert.include(exported, "// %pasword% names no secret")
         assert.notInclude(exported, "%C3% names no secret")
         // The page's own script holds the password it checks, so the statement is what is checked
@@ -1184,7 +1447,7 @@ describe("strider", () => {
         try {
           const failure = yield* run("-s", "once", "page", "new", "http://127.0.0.1:9/?pw=%password%&typo=%pasword%")
           assert.strictEqual(failure.code, 11, failure.err)
-          assert.include(failure.err, "Navigation to http://127.0.0.1:9/?pw=%password%&typo=%pasword% failed")
+          assert.include(failure.err, "Navigation to http://127.0.0.1:9/?pw=REDACTED&typo=REDACTED failed")
           assert.include(failure.err, "%pasword% names no secret")
           assert.notInclude(failure.err, "pw=password")
           assert.notInclude(failure.err, "was sent")
@@ -1195,6 +1458,195 @@ describe("strider", () => {
       })),
     timeout
   )
+
+  it.live(
+    "records pages to WebM files, one recording a page, finished by video stop, the page closing, or the session's stop",
+    () =>
+      Effect.gen(function*() {
+        const env = environment()
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-cli-video-"))
+        const started = yield* strider(
+          env,
+          "start",
+          "--name",
+          "film",
+          "--chromium",
+          chromium.executable,
+          "--ffmpeg",
+          process.env["STRIDER_FFMPEG"]!
+        )
+        assert.strictEqual(started.code, 0, started.err)
+        const run = (...args: ReadonlyArray<string>) => strider(env, "-s", "film", ...args)
+        const left = path.join(directory, "new", "left.webm")
+        try {
+          for (const name of ["main", "left"]) {
+            assert.strictEqual((yield* run("page", "new", "--name", name, popupPage)).code, 0)
+          }
+          const idle = yield* run("-p", "main", "video", "stop")
+          assert.strictEqual(idle.code, 15, idle.err)
+          assert.include(idle.err, "main isn't being recorded")
+
+          // In the session's artifacts by default, and whole once stop answers, while the session goes on
+          const recording = yield* run("-p", "main", "video", "start")
+          assert.strictEqual(recording.code, 0, recording.err)
+          const again = yield* run("-p", "main", "video", "start")
+          assert.strictEqual(again.code, 15, again.err)
+          assert.include(again.err, "main is already being recorded")
+          assert.strictEqual(
+            (yield* run("-p", "main", "eval", "document.body.style.background = 'teal'")).code,
+            0
+          )
+          const stopped = yield* run("-p", "main", "--json", "video", "stop")
+          assert.strictEqual(stopped.code, 0, stopped.err)
+          const [file] = JSON.parse(stopped.out).files
+          assert.strictEqual(path.dirname(file), path.join(env.XDG_RUNTIME_DIR, "strider", "film", "artifacts"))
+          assert.include(recording.out, file)
+          assertWebM(file)
+
+          // A page that closes finishes its file, which video stop then names
+          const closing = path.join(directory, "closing.webm")
+          yield* openPopup(run, "main", "closing")
+          assert.strictEqual((yield* run("-p", "closing", "video", "start", "--path", closing)).code, 0)
+          yield* closePopup(run, "closing")
+          const closed = yield* run("-p", "closing", "video", "stop")
+          assert.strictEqual(closed.code, 0, closed.err)
+          assert.include(closed.out, closing)
+          assertWebM(closing)
+
+          assert.strictEqual((yield* run("-p", "left", "video", "start", "--path", left)).code, 0)
+          // The caller's relative path can reach the same file through another name for its directory.
+          const alias = path.join(directory, "captures")
+          fs.symlinkSync(path.dirname(left), alias, "dir")
+          const duplicate = yield* run(
+            "-p",
+            "main",
+            "video",
+            "start",
+            "--path",
+            path.relative(process.cwd(), path.join(alias, "left.webm"))
+          )
+          assert.strictEqual(duplicate.code, 15, duplicate.out)
+          const exported = path.join(directory, "film.test.ts")
+          assert.strictEqual((yield* run("export", "test", exported)).code, 0)
+          assert.notInclude(fs.readFileSync(exported, "utf8"), "ideo")
+        } finally {
+          const ended = yield* run("stop")
+          assert.strictEqual(ended.code, 0, ended.err)
+          assert.include(ended.out, left)
+        }
+        assertWebM(left)
+        fs.rmSync(directory, { recursive: true })
+      }),
+    timeout
+  )
+
+  it.live("denies video under strict capture, unless --allow-video allows it", () =>
+    Effect.gen(function*() {
+      const env = environment()
+      const session = Effect.fnUntraced(function*(name: string, ...flags: ReadonlyArray<string>) {
+        const started = yield* strider(env, "start", "--name", name, "--capture", "strict", ...flags)
+        assert.strictEqual(started.code, 0, started.err)
+        const run = (...args: ReadonlyArray<string>) => strider(env, "-s", name, ...args)
+        yield* Effect.addFinalizer(() => run("stop"))
+        assert.strictEqual((yield* run("page", "new", "--name", "main", popupPage)).code, 0)
+        return { started, run }
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const denied = yield* session(
+          "denied",
+          "--chromium",
+          chromium.executable,
+          "--ffmpeg",
+          process.env["STRIDER_FFMPEG"]!
+        )
+        assert.notInclude(denied.started.out, "video allowed")
+        const refused = yield* denied.run("-p", "main", "video", "start")
+        assert.strictEqual(refused.code, 17, refused.err)
+        assert.include(refused.err, "--allow-video")
+      }))
+      // Past the policy, Chromium without a writer says which flag gives it one
+      yield* Effect.scoped(Effect.gen(function*() {
+        const allowed = yield* session("allowed", "--chromium", chromium.executable, "--allow-video")
+        assert.include(allowed.started.out, "capture strict · video allowed")
+        const missing = yield* allowed.run("-p", "main", "--json", "video", "start")
+        assert.notStrictEqual(missing.code, 0)
+        assert.strictEqual(JSON.parse(missing.out).outcome.reason, "Unsupported")
+        assert.include(missing.err, "--ffmpeg")
+      }))
+      // Firefox writes its own files, with no --ffmpeg
+      yield* Effect.scoped(Effect.gen(function*() {
+        const native = yield* session("native", "--firefox", firefox.executable, "--allow-video")
+        const recording = yield* native.run("-p", "main", "video", "start")
+        assert.strictEqual(recording.code, 0, recording.err)
+        const stopped = yield* native.run("-p", "main", "--json", "video", "stop")
+        assert.strictEqual(stopped.code, 0, stopped.err)
+        assertWebM(JSON.parse(stopped.out).files[0])
+        // It leaves the file of a popup that closes first empty, which is no video
+        yield* openPopup(native.run, "main", "closing")
+        assert.strictEqual((yield* native.run("-p", "closing", "video", "start")).code, 0)
+        yield* closePopup(native.run, "closing")
+        const empty = yield* native.run("-p", "closing", "video", "stop")
+        assert.notStrictEqual(empty.code, 0, empty.out)
+        assert.include(empty.err, "Firefox wrote no frame")
+
+        // The session's stop must report a failure if the finished file cannot be placed at its destination.
+        const blocked = path.join(env.XDG_RUNTIME_DIR, "strider", "native", "artifacts", "blocked.webm")
+        const pending = yield* native.run("-p", "main", "video", "start", "--path", blocked)
+        assert.strictEqual(pending.code, 0, pending.err)
+        fs.mkdirSync(blocked)
+
+        // The temporary file's directory name may span multiple lines in a write failure.
+        const second = path.join(path.dirname(blocked), "take\n2", "film.webm")
+        const opened = yield* native.run("page", "new", "--name", "second", "about:blank")
+        assert.strictEqual(opened.code, 0, opened.err)
+        const another = yield* native.run("-p", "second", "video", "start", "--path", second)
+        assert.strictEqual(another.code, 0, another.err)
+        fs.mkdirSync(second)
+
+        // Outside the session's directory, the recording that couldn't be moved outlives the cleanup
+        const outside = path.join(env.XDG_RUNTIME_DIR, "outside", "film.webm")
+        assert.strictEqual((yield* native.run("page", "new", "--name", "third", "about:blank")).code, 0)
+        assert.strictEqual((yield* native.run("-p", "third", "video", "start", "--path", outside)).code, 0)
+        fs.mkdirSync(outside)
+        const shutdown = yield* native.run("stop")
+        assert.notStrictEqual(shutdown.code, 0, shutdown.err)
+        assert.include(shutdown.err, blocked)
+        assert.include(shutdown.err, second)
+        const survivors = fs.readdirSync(path.dirname(outside), { withFileTypes: true }).filter((entry) =>
+          entry.isFile()
+        )
+        assert.lengthOf(survivors, 1)
+        const surviving = path.join(path.dirname(outside), survivors[0]!.name)
+        assertWebM(surviving)
+        assert.lengthOf([...shutdown.err.matchAll(/stays at /g)], 1)
+        assert.include(shutdown.err, `the file stays at ${surviving}`)
+        assert.isFalse(fs.existsSync(path.dirname(blocked)))
+      }))
+    }), timeout)
+
+  it.live("reports a video deleted at session stop when its path used a directory alias", () =>
+    Effect.gen(function*() {
+      const env = environment()
+      const session = (...args: ReadonlyArray<string>) => strider(env, "-s", "film", ...args)
+      const started = yield* strider(env, "start", "--name", "film", "--firefox", firefox.executable)
+      assert.strictEqual(started.code, 0, started.err)
+      try {
+        const alias = path.join(env.XDG_RUNTIME_DIR, "captures")
+        fs.symlinkSync(path.join(env.XDG_RUNTIME_DIR, "strider", "film", "artifacts"), alias, "dir")
+        const output = path.join(alias, "checkout.webm")
+        const page = yield* session("page", "new", "--name", "checkout", "about:blank")
+        assert.strictEqual(page.code, 0, page.err)
+        const started = yield* session("-p", "checkout", "video", "start", "--path", output)
+        assert.strictEqual(started.code, 0, started.err)
+        const stopped = yield* session("stop")
+        assert.strictEqual(stopped.code, 0, stopped.err)
+        assert.isFalse(fs.existsSync(output))
+        assert.notInclude(stopped.out, output)
+        assert.include(stopped.err, "deleted with the session")
+      } finally {
+        yield* session("stop")
+      }
+    }), timeout)
 
   it.live("finishes stop cleanup while keeping the session directory", () =>
     Effect.gen(function*() {
@@ -1497,7 +1949,7 @@ describe("strider", () => {
             assert.strictEqual((yield* run("-s", "second", "export", "test", test)).code, 0)
             assert.include(
               fs.readFileSync(test, "utf8"),
-              `// The session started from session first's state (start --fork), which no file holds: this test's context starts empty\n        const context = yield* Browser.newContext({ focus: "emulated" })\n`
+              `// The session started from session first's state (start --fork), which no file holds: this test's context starts empty\n        const context = yield* Browser.newContext()\n`
             )
             const repo = path.join(env.XDG_RUNTIME_DIR, "export-repo")
             fs.mkdirSync(repo)
@@ -1678,7 +2130,7 @@ describe("strider", () => {
             )
           )
           assert.include(exported, `: a segment runs only in a session; put its steps here, declaring kept\n`)
-          assert.include(exported, `yield* kept.goto(${JSON.stringify(url)})\n`)
+          assert.include(exported, `yield* kept.goto(${JSON.stringify(url)}, { waitUntil: "domContentLoaded" })\n`)
           // Downloads go to the session's own directory
           const downloads = path.join(env.XDG_RUNTIME_DIR, "strider", "tools", "downloads")
           yield* tools(
@@ -1829,7 +2281,7 @@ describe("strider", () => {
             const server = http.createServer((_, response) => {
               response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
               response.end(
-                `<div role="textbox" aria-label="Rich" contenteditable="true"><h1>rich-heading<a href="#x">rich-link</a></h1><button onclick="document.getElementById('status').textContent = 'clicked'">rich-button</button><img alt="rich-image" src="data:,"></div><div contenteditable="true">roleless-field</div><div contenteditable="true" aria-label="Labeled">labeled-private</div><article contenteditable="true" aria-label="Article">article-private</article><h2 contenteditable="true">heading-private</h2><p contenteditable="plaintext-only">paragraph-private</p><input aria-label="Native" value="native-private"><button onclick="const error = new Error('exception-private'); error.name = 'exception-name-private'; error.stack = 'exception-stack-private'; throw error">Throw</button><p id="status">ready</p>`
+                `<div role="textbox" aria-label="Rich" contenteditable="true"><h1>rich-heading<a href="#x">rich-link</a></h1><button onclick="document.getElementById('status').textContent = 'clicked'">rich-button</button><img alt="rich-image" src="data:,"></div><div contenteditable="true">roleless-field</div><div role="textbox" contenteditable="true" aria-label="Labeled">labeled-private</div><article contenteditable="true" aria-label="Article">article-private</article><h2 contenteditable="true">heading-private</h2><p contenteditable="plaintext-only">paragraph-private</p><input aria-label="Native" value="native-private"><button onclick="const error = new Error('exception-private'); error.name = 'exception-name-private'; error.stack = 'exception-stack-private'; throw error">Throw</button><p id="status">ready</p>`
               )
             })
             yield* Effect.acquireRelease(
@@ -2131,9 +2583,14 @@ describe("strider", () => {
           const before = yield* inspectorTargetIds(endpoint, backend)
           assert.isNotEmpty(before, "the external browser has tabs before attachment")
           try {
-            const started = yield* run("start", "--name", "remote", "--attach", endpoint)
+            // A hosted endpoint's query carries its token, which the session connects with and its ready line hides
+            const given = backend === "Chromium" ? new URL("/?token=TOKEN-SECRET", endpoint).href : endpoint
+            const started = yield* run("start", "--name", "remote", "--attach", given)
             assert.strictEqual(started.code, 0, started.err)
+            assert.include(started.out, `attached to ${new URL("/", endpoint).href}`)
+            assert.notInclude(started.out, "TOKEN-SECRET")
             const sessions = yield* run("sessions")
+            assert.notInclude(sessions.out, "TOKEN-SECRET")
             assert.include(sessions.out, `attached ${backend === "Chromium" ? "chromium" : "webkit"}`)
             const tabs = yield* run("-s", "remote", "tabs")
             assert.strictEqual(tabs.code, 0, tabs.err)
@@ -2174,20 +2631,62 @@ describe("strider", () => {
       Effect.gen(function*() {
         const served = yield* site
         const env = environment()
-        const run = (...args: ReadonlyArray<string>) => strider(env, ...args)
+        const output = path.join(env.XDG_RUNTIME_DIR, "video")
+        const barrier = path.join(env.XDG_RUNTIME_DIR, "lookup.sock")
+        const entered = yield* Deferred.make<net.Socket>()
+        const server = net.createServer((socket) => Deferred.doneUnsafe(entered, Exit.succeed(socket)))
+        yield* Effect.acquireRelease(
+          Effect.callback<void>((resume) => void server.listen(barrier, () => resume(Effect.void))),
+          () => Effect.sync(() => server.close())
+        )
+        const run = (...args: ReadonlyArray<string>) =>
+          strider({
+            ...env,
+            STRIDER_VIDEO_DIRECTORY: output,
+            STRIDER_VIDEO_BARRIER: barrier,
+            NODE_OPTIONS: `--import=${path.join(fixtures, "video-directory-barrier.mjs")}`
+          }, ...args)
         const tab = `${served.origin}/fixture?html=${encodeURIComponent("<title>remote</title>")}`
         const { endpoint } = yield* startMiniBrowser(tab)
         const before = yield* inspectorTargetIds(endpoint, "stock WebKit")
         assert.isNotEmpty(before)
         try {
-          assert.strictEqual((yield* run("start", "--name", "remote", "--attach", endpoint)).code, 0)
+          assert.strictEqual(
+            (yield* run("start", "--name", "remote", "--attach", endpoint, "--ffmpeg", process.env["STRIDER_FFMPEG"]!))
+              .code,
+            0
+          )
           const tabs = yield* run("-s", "remote", "tabs")
           const id = tabs.out.split("\n")[0]!.split("  ")[0]!
           const taken = yield* run("-s", "remote", "control", id, "--name", "own")
           assert.strictEqual(taken.code, 0, taken.err)
           assert.include((yield* run("-s", "remote", "pages")).out, "own")
           assert.strictEqual((yield* run("-s", "remote", "-p", "own", "snapshot")).code, 0)
+          const recording = yield* run("-s", "remote", "-p", "own", "video", "start")
+          assert.strictEqual(recording.code, 0, recording.err)
           assert.strictEqual((yield* run("-s", "remote", "release", "-p", "own")).code, 0)
+          // The tab stays open, and is recorded no more
+          const recorded = yield* run("-s", "remote", "-p", "own", "--json", "video", "stop")
+          assert.strictEqual(recorded.code, 0, recorded.err)
+          assertWebM(JSON.parse(recorded.out).files[0])
+          // A second start has found the tab, but hasn't reserved its output when release lands.
+          const retaken = yield* run("-s", "remote", "control", id, "--name", "own")
+          assert.strictEqual(retaken.code, 0, retaken.err)
+          const file = path.join(output, "early.webm")
+          const starting = yield* run("-s", "remote", "-p", "own", "video", "start", "--path", file).pipe(
+            Effect.forkChild
+          )
+          const waiting = yield* Deferred.await(entered).pipe(Effect.timeout("5 seconds"))
+          try {
+            const released = yield* run("-s", "remote", "-p", "own", "release")
+            assert.strictEqual(released.code, 0, released.err)
+          } finally {
+            waiting.end()
+          }
+          const refused = yield* Fiber.join(starting)
+          assert.isFalse(fs.existsSync(file))
+          assert.strictEqual(refused.code, 16, refused.err)
+          assert.include(refused.err, "PageNotFound")
           assert.include((yield* run("-s", "remote", "tabs")).out, tab)
           assert.includeMembers(
             yield* inspectorTargetIds(endpoint, "stock WebKit"),
@@ -2260,15 +2759,17 @@ describe("strider", () => {
         const served = yield* site
         const env = environment()
         const run = (...args: ReadonlyArray<string>) => strider(env, "-s", "remote", ...args)
+        // Each tab asks the site for `/signed-in?<name>` once its cookie and storage are written
         const signingIn = (name: string) =>
           `/fixture?html=${
             encodeURIComponent(
-              `<title>${name}</title><script>document.cookie = "${name}=abc; path=/"; localStorage.setItem("${name}", "v")</script>`
+              `<title>${name}</title><script>document.cookie = "${name}=abc; path=/"; localStorage.setItem("${name}", "v"); fetch("/signed-in?${name}")</script>`
             )
           }`
         const app = `${served.origin}${signingIn("app")}`
         const elsewhere = `${served.crossSite}${signingIn("elsewhere")}`
         const { endpoint } = yield* chromiumAttachable(Chromium.layerConnect).start(app, elsewhere)
+        yield* Effect.all([served.requested("/signed-in?app"), served.requested("/signed-in?elsewhere")])
         const state = path.join(env.XDG_RUNTIME_DIR, "held.state")
         const saved = () => fs.readFileSync(state, "utf8")
         try {
@@ -2336,6 +2837,49 @@ describe("strider", () => {
         } finally {
           yield* run("-s", "remote", "stop")
         }
+        // One that may hold a credential is read from the variable the command names
+        const hosted = new URL(endpoint)
+        hosted.search = "?token=SECRET"
+        try {
+          const started = yield* run("start", "--name", "hosted", "--attach", hosted.href)
+          assert.strictEqual(started.code, 0, started.err)
+          const written = yield* run("-s", "hosted", "export", "test", file)
+          assert.strictEqual(written.code, 0, written.err)
+          assert.include(written.out, "set BROWSER_WS_ENDPOINT to the attached browser's endpoint")
+          assert.notInclude(started.out + started.err + written.out + written.err, "SECRET")
+          const text = fs.readFileSync(file, "utf8")
+          assert.include(text, `Config.Redacted("BROWSER_WS_ENDPOINT")`)
+          assert.notInclude(text, "SECRET")
+        } finally {
+          yield* run("-s", "hosted", "stop")
+        }
+        // A browser's WebSocket has its connection id in the path.
+        const discovery = yield* Effect.promise(async () => {
+          const response = await fetch(new URL("/json/version", endpoint))
+          return await response.json() as { webSocketDebuggerUrl: string }
+        })
+        const socket = new URL(discovery.webSocketDebuggerUrl)
+        try {
+          const started = yield* strider(
+            { ...env, REMOTE_BROWSER: socket.href },
+            "start",
+            "--name",
+            "private",
+            "--attach-env",
+            "REMOTE_BROWSER"
+          )
+          assert.strictEqual(started.code, 0, started.err)
+          const sessions = yield* run("sessions")
+          assert.strictEqual(sessions.code, 0, sessions.err)
+          assert.notInclude(sessions.out, socket.pathname)
+          const log = path.join(env.XDG_RUNTIME_DIR, "strider", "private", "daemon.log")
+          assert.notInclude(fs.readFileSync(log, "utf8"), socket.pathname)
+          assert.notInclude(started.out + started.err, socket.pathname)
+          assert.include(started.out, "attached to the endpoint in REMOTE_BROWSER")
+          assert.notInclude(started.out + started.err, socket.host)
+        } finally {
+          yield* run("-s", "private", "stop")
+        }
       }).pipe(Effect.provide(NodeServices.layer))
     ), timeout)
 
@@ -2393,7 +2937,7 @@ describe("strider", () => {
       assert.include(unnamed.err, "Every command names its session")
       const two = yield* run("start", "--name", "x", "--chromium", chromium.executable, "--firefox", firefox.executable)
       assert.strictEqual(two.code, 15)
-      assert.include(two.err, "exactly one of --chromium, --firefox or --webkit")
+      assert.include(two.err, "exactly one of --chromium, --firefox, or --webkit")
       const badName = yield* run("start", "--name", "Bad Name", "--chromium", chromium.executable)
       assert.strictEqual(badName.code, 15)
       assert.strictEqual(

@@ -1,0 +1,20 @@
+{
+  "id": "option-page-pdf-outline",
+  "upstream": [
+    "method:Page.pdf"
+  ],
+  "option": "outline",
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "PdfOptions",
+      "url": "/docs/api/browser/Page#PdfOptions"
+    }
+  ],
+  "notes": "Needs tagged: true, since the outline is built from the tags; Unsupported on Firefox and WebKit.",
+  "capabilities": [
+    "pdf.outline"
+  ],
+  "requirements": []
+}

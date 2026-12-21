@@ -11,8 +11,14 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import type { TargetKind } from "./state.ts"
 
-// CDP carries the fragment separately, including its leading #; preserve its exact encoding.
-export const frameUrl = (frame: Page.Frame): string => frame.url + (frame.urlFragment ?? "")
+export const frameDocument = (frame: Page.Frame) => ({
+  loaderId: frame.loaderId,
+  // CDP carries the fragment separately, including its leading #; preserve its exact encoding.
+  url: frame.url + (frame.urlFragment ?? ""),
+  unreachableUrl: frame.unreachableUrl,
+  origin: frame.securityOrigin,
+  name: frame.name
+})
 
 export const targetKind = (type: string): TargetKind =>
   type === "page" || type === "iframe" || type === "worker" || type === "service_worker" || type === "shared_worker"
@@ -34,9 +40,13 @@ export const resourceTypes: Readonly<Record<string, NetworkRequest.ResourceType>
   Ping: "ping"
 }
 
-export const initiatedAs = (type: string): Adapter.InitiatedAs =>
+export type ReloadKind = "reload" | "reloadBypassingCache"
+
+export type NavigationKind = Adapter.InitiatedAs | ReloadKind
+
+export const navigationKind = (type: string): NavigationKind =>
   type === "reload" || type === "reloadBypassingCache"
-    ? "reload"
+    ? type
     : type === "historyDifferentDocument" || type === "historySameDocument" || type === "restore" ||
         type === "restoreWithPost"
     ? "traversal"
@@ -83,8 +93,27 @@ const keyCodes: Readonly<Record<string, number>> = {
   F12: 123
 }
 
-export const keyCode = (key: string): number | undefined => {
-  const known = keyCodes[key]
+// The same for the keys a code tells apart from their key: the numeric keypad's, the right-hand Meta, and the media keys
+const codeKeyCodes: Readonly<Record<string, number>> = {
+  ...Object.fromEntries(Array.from({ length: 10 }, (_, digit) => [`Numpad${digit}`, 96 + digit])),
+  NumpadMultiply: 106,
+  NumpadAdd: 107,
+  NumpadSubtract: 109,
+  NumpadDecimal: 110,
+  NumpadDivide: 111,
+  NumpadEnter: 13,
+  MetaRight: 92,
+  AudioVolumeMute: 173,
+  AudioVolumeDown: 174,
+  AudioVolumeUp: 175,
+  MediaTrackNext: 176,
+  MediaTrackPrevious: 177,
+  MediaPlayPause: 179
+}
+
+/** The Windows virtual key code of a key at `code`: by its code where that tells it apart, else by its key. */
+export const keyCode = (key: string, code: string): number | undefined => {
+  const known = codeKeyCodes[code] ?? keyCodes[key]
   if (known !== undefined) return known
   if (key.length === 1) {
     const upper = key.toUpperCase()
@@ -93,12 +122,32 @@ export const keyCode = (key: string): number | undefined => {
   return undefined
 }
 
+/**
+ * The `KeyboardEvent.location` of the key at `code`, as UI Events places it: 1 and 2 for the left and right
+ * modifier keys, 3 for the numeric keypad, and 0 for the rest, such as `BracketLeft` or `ArrowRight`. Chromium
+ * reports 0 for a key it isn't sent a location for.
+ */
+export const keyLocation = (code: string): number => {
+  const side = /^(?:Shift|Control|Alt|Meta)(Left|Right)$/.exec(code)?.[1]
+  return side === "Left" ? 1 : side === "Right" ? 2 : code.startsWith("Numpad") ? 3 : 0
+}
+
 export const modifierBits = (modifiers: Adapter.Modifiers): number =>
   (modifiers.alt ? 1 : 0) | (modifiers.control ? 2 : 0) | (modifiers.meta ? 4 : 0) | (modifiers.shift ? 8 : 0)
 
 /** The first button `MouseEvent.buttons` says is held, or none. */
-export const heldButton = (buttons: number): "none" | "left" | "right" | "middle" =>
-  buttons & 1 ? "left" : buttons & 2 ? "right" : buttons & 4 ? "middle" : "none"
+export const heldButton = (buttons: number): "none" | "left" | "right" | "middle" | "back" | "forward" =>
+  buttons & 1
+    ? "left"
+    : buttons & 2
+    ? "right"
+    : buttons & 4
+    ? "middle"
+    : buttons & 8
+    ? "back"
+    : buttons & 16
+    ? "forward"
+    : "none"
 
 /** Each reason a request can fail with, as `Network.ErrorReason` names it: CDP's are the full list. */
 export const failReasons: Readonly<

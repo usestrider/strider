@@ -1,0 +1,20 @@
+{
+  "status": "has",
+  "api": [
+    {
+      "module": "Capability",
+      "symbol": "OverlayControl",
+      "url": "/docs/api/browser/Capability#OverlayControl"
+    }
+  ],
+  "notes": "duration removes the overlay once it passes, unless its scope closes first.",
+  "capabilities": [
+    "capability.overlay"
+  ],
+  "id": "option-screencast-showoverlay-duration",
+  "upstream": [
+    "method:Screencast.showOverlay"
+  ],
+  "option": "duration",
+  "requirements": []
+}

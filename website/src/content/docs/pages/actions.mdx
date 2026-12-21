@@ -1,11 +1,10 @@
 ---
 title: Actions
-description: The actions, the checks each makes first and turning them off, typing, keys and keyboard layouts, files, dragging, and the keyboard and the mouse.
+description: Clicking, typing, and dragging, as a person would.
 order: 2
 ---
 
-Input sent to an element that's hidden, moving or covered misses it or lands on something else, and a sleep before
-each step only makes that less likely. An action waits until its element can take the input, then sends it once.
+An action waits until the element a locator finds can take input, then sends it once.
 
 ## The actions
 
@@ -17,6 +16,7 @@ import { Effect } from "effect"
 
 const editProfile = Effect.fn("editProfile")(function*(page: Page.Page) {
   yield* page.getByLabel("Name").fill("Ada Lovelace")
+  yield* page.getByLabel("Name").blur()
   yield* page.getByLabel("Country").selectOption({ label: "United Kingdom" })
   yield* page.getByLabel("Send me the newsletter").check()
   yield* page.getByRole("button", { name: "Save" }).click()
@@ -26,22 +26,80 @@ const openRowMenu = Effect.fn("openRowMenu")(function*(page: Page.Page, name: st
   const row = page.getByRole("row").filter({ hasText: name })
   yield* row.click({ button: "right" })
 })
+
+const selectIntro = Effect.fn("selectIntro")(function*(page: Page.Page) {
+  yield* page.locator("article p").first.click({ clickCount: 3, steps: 5 })
+})
 ```
+
+A click's `clickCount` presses that many times, so 3 selects a paragraph, and its `steps` moves the pointer there in
+that many moves first. The `"back"` and `"forward"` buttons reach the page as `MouseEvent.button` 3 and 4; Chromium
+then goes back or forward in the page's history unless a `mouseup` listener cancels it, and WebKit can't send them,
+so a click with either fails with `Unsupported` there.
 
 | Action                        | Does                                                                      |
 | ----------------------------- | ------------------------------------------------------------------------- |
-| `click()`, [`dblclick()`](/docs/api/browser/Locator#Locator.dblclick) | moves the pointer to the element, presses and releases                     |
+| `click()`, [`dblclick()`](/docs/api/browser/Locator#Locator.dblclick) | moves the pointer to the element, presses, and releases                    |
 | [`tap()`](/docs/api/browser/Locator#Locator.tap) | a touch start and end; on WebKit, which has no touch, fails with `Unsupported` |
 | [`hover()`](/docs/api/browser/Locator#Locator.hover) | moves the pointer over the element                                         |
 | `check()`, [`uncheck()`](/docs/api/browser/Locator#Locator.uncheck) | clicks a checkable unless it's already in that state, then confirms the change |
-| `fill(value)`                 | focuses a field, selects its contents and inserts the value; `""` empties it |
+| `fill(value)`                 | focuses a field, selects its contents, and inserts the value; `""` empties it |
+| [`selectText()`](/docs/api/browser/Locator#Locator.selectText) | selects a control value or an element’s contents and attempts to focus it |
 | `clear()`                     | empties a field                                                            |
 | `press(key)`                  | focuses the element and presses a key                                      |
 | `pressSequentially(text)`     | focuses the element and types the text key by key                         |
-| `selectOption(choice)`        | chooses a `<select>`'s option by `value`, `label` or `index`                |
+| `selectOption(choice)`        | chooses a `<select>`'s options by `value`, `label`, or `index`, and returns the values it selected |
+| [`dispatchEvent(type, options)`](/docs/api/browser/Locator#Locator.dispatchEvent) | dispatches an untrusted DOM event without focus or scrolling |
 | `setInputFiles(files)`        | sets a file input's files                                                  |
 | `dragTo(target)`              | presses on the element, moves to the target with the button held, releases |
+| `drop({ files, data })`      | drops files or data onto the element, with no element dragged              |
 | [`focus()`](/docs/api/browser/Locator#Locator.focus), [`scrollIntoView()`](/docs/api/browser/Locator#Locator.scrollIntoView) | focuses it, or scrolls it into view                                        |
+
+On Chromium, a page doesn't see the pointer move into a cross-site frame: its element keeps `:hover` and gets no
+`mouseleave` ([Chromium's differences](/docs/browsers/chromium#differences)).
+
+`selectOption` succeeds with the values of the options it selected that are still selected once its `input` and `change` events have run, in document order. On a `<select>` without `multiple` the action selects only the matching option that comes first in the document, and an empty list of choices deselects everything, leaving no option selected, and gives `[]`. It still waits until each choice matches an option and, unless `checks.enabled` is false, until no matched option is disabled, the ones it won't select included. An event handler that selects another option leaves that option out, so the list can be empty:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const chooseToppings = Effect.fn("chooseToppings")(function*(page: Page.Page) {
+  const selected = yield* page.getByLabel("Toppings").selectOption([
+    { value: "olives" },
+    { label: "Basil" }
+  ])
+  yield* Effect.log(`Toppings: ${selected.join(", ")}`)
+})
+```
+
+Select text to inspect a selection or prepare it for the next key without replacing the contents:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const selectName = Effect.fn("selectName")(function*(page: Page.Page) {
+  yield* page.getByLabel("Name").selectText()
+})
+```
+
+Inputs and textareas use native selection of their value; other elements select their contents with a DOM range.
+Labels and their noninteractive descendants select the associated control. Descendants of buttons and button,
+checkbox, or radio roles target that interactive ancestor. The action attempts to focus the target; unfocusable
+elements can still have a selection. Number inputs support selection, while inputs without selectable text,
+such as checkboxes, can succeed without selecting text. Strider preserves native browser behavior.
+Selection waits for exactly one visible match under the current [deadline](/docs/deadlines), checking the matched
+element's visibility before label retargeting, without requiring viewport position or checking enabled, editable,
+inert, or pointer coverage. Native focus may scroll. The settings below apply: trial preserves focus and selection,
+and the visibility check can be turned off. Focus and selection handlers can change what remains selected.
+
+[`blur()`](/docs/api/browser/Locator#Locator.blur) removes focus without pressing keys or moving the pointer.
+Events follow the browser's native behavior. In stock WebKitGTK's MiniBrowser, a page you create starts with focus,
+but when it has lost it (`document.hasFocus()` is false), as to a later window where a window manager runs, the
+element gets `focusout` but no `blur` event.
+It waits for one match, accepts hidden, disabled, and inert elements by default, and leaves an unfocused element
+unchanged.
 
 In a design-mode document, filling a paragraph blurs a previously focused input or textarea, including one
 inside open shadow roots, and checks the target again after its blur handlers. If refocusing prevents preparation
@@ -49,8 +107,64 @@ until the deadline, the timeout's history reports the focus preparation. Firefox
 filling one can insert text into the document body instead. This is a known browser limitation of
 [`fill`](/docs/api/browser/Locator#Locator.fill).
 
+The step that focuses the element in `fill`, `clear`, `focus`, `press`, `pressSequentially`, and `selectText` runs
+as a user gesture, since a browser may refuse focus from a script without one, as stock WebKit does in a
+cross-origin frame. The page sees user activation from that step, and it may outlast the step.
+
+Before `fill` or `clear` sends any text or key, the focus must be on the element, inside it, or on the editing host or
+design-mode document it edits in. For an element in a frame, each document above it must also have the focus on the
+frame that leads to it. When the focus is elsewhere, as for an element with `visibility: hidden`, an inert one, or a
+disabled one whose check was turned off, or when a focus handler moved the focus out of the element's frame, the
+action fails with `WrongElement` and sends nothing, so the input never reaches another field. A zero-size element
+keeps the focus, so it can still be filled with the `visible` check off:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const fillHidden = Effect.fn("fillHidden")(function*(page: Page.Page) {
+  // Fails with WrongElement: an input with visibility: hidden can't keep the focus
+  yield* page.locator("#hidden-code").fill("1234", { checks: { visible: false } })
+})
+```
+
+`press` and `pressSequentially` fail with `WrongElement`, sending nothing, only when another element has the focus. When
+nothing specific has it, as when the target is a plain `<div>`, which can't take it, the keys are sent and go where the
+browser sends them: usually the page's `body`, or the root element (`<html>`) when it has the focus. For an element in a
+frame, the same holds in each document above it, where the frame that leads to the element may have the focus. To send keys to whichever element has the focus, use the page's keyboard:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const closePanel = Effect.fn("closePanel")(function*(page: Page.Page) {
+  // Fails with WrongElement if another element, such as an input, has the focus
+  yield* page.locator("#panel").press("Escape")
+  // Sends the key to whichever element has the focus
+  yield* page.keyboard.press("Escape")
+})
+```
+
+On Firefox and stock WebKit, `fill` also fails with `BackendFailure` (`method: "insertText"`) when the page's
+editing command reports that it inserted nothing; a canceled `beforeinput` isn't a failure while the page stays open. Chromium's command
+reports nothing, and stock WebKit's can report an insertion into an element that took none, such as one a
+`beforeinput` handler made uneditable, so there such a fill succeeds with the element unchanged.
+
 An action sends its input at most once. If it fails after the input may have reached the page, the error's
 [`diagnostics.dispatch`](/docs/errors#diagnostics) says so.
+
+An action whose own input closes its page completes: a click on a button whose handler calls `window.close()`
+succeeds, and the page's `closed` reports the close. That holds for `click`, `dblclick`, `tap`, `hover`, `dragTo`, `check`, `uncheck`, `fill`, `clear`, `press`, and `pressSequentially`. `selectOption`,
+which returns the values it selected, fails with `TargetGone` when its page closes, as does any action whose page
+closes before the browser takes all of its input ([Errors](/docs/errors)). In a field that `clear` empties by pressing
+Delete, such as a text input, `input` fires before the key's release: when an `input` handler closes the page, `clear`
+completes on Chromium, and fails with `TargetGone` on Firefox and stock WebKit, though the contents were deleted. A
+field whose value `clear` sets directly, such as a date input, presses no key, and `clear` completes on all three. On
+stock WebKit, a guarded `fill` (a non-input, non-textarea element in a `designMode` document) in an unbootstrapped
+initial document (such as an initial `window.open()` popup before navigation) that already has undo history also fails
+with `TargetGone` and the page's close reason if earlier capture listeners hide both `beforeinput` and `input` via a
+saved or non-configurable (or non-function/accessor) `Event.prototype.stopImmediatePropagation` and the page closes
+during the fill, since Strider cannot confirm that the browser rather than a canceled handler wrote the text.
 
 Unchecking a checked native radio fails with `WrongElement` before input, including with
 `uncheck({ trial: true })`. Check another radio in the group instead. An already-unchecked native
@@ -71,7 +185,22 @@ const acceptTerms = Effect.fn("acceptTerms")(function*(page: Page.Page) {
 
 If a label covers its control, targeting the control times out because the label receives the pointer.
 Target the label's text instead, as `getByText("Accept terms").check()` above does; Strider clicks that
-text and checks the associated control's state.
+text and checks the associated control's state. When a state change is needed, both the selected text
+and the associated control must be enabled, including native disabled, disabled fieldsets and ARIA-disabled
+state. A disabled control waits until the deadline without sending input. Trial actions check the same
+readiness; the enabled check can be skipped explicitly:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const accept = Effect.fn("accept")(function*(page: Page.Page) {
+  yield* page.getByText("Accept terms").check({ checks: { enabled: false } })
+})
+```
+
+With Enabled skipped, input reaches the selected label text. If a state change was needed and the
+checkbox stays natively disabled, it remains unchanged and the action fails with `StateUnchanged`.
 
 The click stays on the text you selected, and a box already in the right state gets no input. If the text
 sits inside something interactive of its own, such as a link or a button, the action fails with
@@ -81,33 +210,93 @@ click can land on it, and the action then fails with `StateUnchanged`. The full 
 
 ## Checks
 
-Before sending anything, an action waits, checking at each animation frame, until its element is ready:
+Before sending anything, an action checks whether its element is ready and retries at each animation frame when it is not:
 
 | Action                                                            | Checks                                                                   |
 | ----------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `click`, `dblclick`, `tap`, `check`, `uncheck`, `dragTo`, `hover` | visible, stable, enabled, not inert, in the viewport, receives the pointer |
+| `click`, `dblclick`, `tap`, `check`, `uncheck`, `dragTo` | rendered, visible, stable, enabled, not inert, in the viewport, receives the pointer |
+| `hover` | rendered, visible, stable, not inert, in the viewport, receives the pointer |
 | `fill`, `clear`                                                   | visible, enabled, editable, not inert                                    |
-| `focus`, `press`, `pressSequentially`                             | visible, not inert                                                       |
-| `scrollIntoView`                                                  | visible, stable                                                          |
+| `blur` | none (still requires exactly one match) |
+| `focus`, `press`, `pressSequentially`                             | not inert                                                                |
+| `selectText` | visible |
+| `scrollIntoView`                                                  | stable, and a layout box                                                 |
 | `selectOption`                                                    | visible, enabled                                                         |
+| `drop`                                                            | visible, enabled, not inert, in the viewport                             |
 | `setInputFiles`                                                   | none                                                                     |
+
+Pointer actions (`click`, `dblclick`, `tap`, `check`, `uncheck`, `dragTo`, and `hover`) default to
+`checks.rendered: true`: they wait for a drawn frame because pointer routing uses what the browser last drew.
+A drag waits at both endpoints. Other actions with checks, including `clear` and `selectText`, default to `checks.rendered: false` and
+check current layout immediately. Stability still waits for its requested frames, independently of this setting.
+Actions with checks check again after acquiring the page's input permit, with the same rendering choice.
+`dispatchEvent` waits only for an attached match and has no rendering or other readiness checks.
+
+A server-rendered input can accept a fill before the framework hydrates it, then lose that value during hydration.
+Wait for an app-defined readiness condition, or enable the frame wait for one call; Playwright has the same race.
+A drawn frame alone does not guarantee hydration has finished:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const enterName = Effect.fn("enterName")(function*(page: Page.Page) {
+  yield* page.getByLabel("Name").fill("Ada", { checks: { rendered: true } })
+})
+```
+
+With `rendered: false`, an action can succeed even when the page is not drawing. If another check keeps it
+waiting, its timeout reports that readiness reason without the “page rendered no frame” hint. You can also
+set `rendered: false` on a pointer action when your application can tolerate routing against the last drawn frame.
 
 An action needs its element reachable; visible means a person can see it. Actions accept an element with `opacity: 0` on itself or any ancestor. For that element, `isVisible` returns false, `Expect.toBeVisible` waits, and `filter({ visible: true })` excludes that element; `filter({ visible: false })` includes it. Opacity alone does not make an action wait for a fade-in.
 
-An action's `visible` check requires CSS visibility, content visibility and a nonempty box. Pointer actions require their action point to receive the pointer, so a covering element blocks them. Non-pointer actions accept transparency without a pointer hit test: `fill` and `clear` require enabled, editable and not inert; `focus`, `press` and `pressSequentially` require not inert; `selectOption` requires enabled; `scrollIntoView` requires stability. `setInputFiles` runs no readiness checks.
+Inside a frame, an element is visible only when every iframe on the way to it is visible in the page around it, including cross-origin iframes. If an iframe has `visibility: hidden`, `display: none`, or an empty box, `isVisible` returns false for its contents. An action waits with `NotVisible` when its `visible` check is on. An iframe with `opacity: 0` hides its content from `isVisible`, expectations, and `filter({ visible })`. Actions can still reach that content when their checks pass. An iframe can override inherited `visibility: hidden` with `visibility: visible`. A wait blocked by an iframe checks again promptly when the iframe's visibility changes.
 
-- "Stable": stopped moving. "In the viewport": scrolled there. "Receives the pointer": nothing covers the point.
-  "Not inert": not under an `inert` attribute, nor outside an open modal dialog.
-- After the checks pass, it checks once more and sends. If something covers a click's target in between, the page
-  never sees the click, and the action checks again.
+An action's `visible` check requires CSS visibility, content visibility, and a nonempty box. An element with `display: contents` has no box, so it needs a visible child element or visible text instead, and its action point, its scrolling, and its viewport checks use what it renders: its children's boxes and its text's lines. Its text may not be scrolled into reach inside a container that is skewed and scrolls on one axis only. Pointer actions require their action point to receive the pointer. The element that must receive it is the target's nearest enclosing `button`, `[role=button]`, `a`, or `[role=link]`, found through shadow roots and slots, or else the target itself; an `input`, `textarea`, `select`, or editable target must receive it itself. A covering element blocks the action unless it is inside that element, which receives the click either way. Non-pointer actions accept transparency without a pointer hit test: `fill` and `clear` require enabled, editable, and not inert; `focus`, `press`, and `pressSequentially` require not inert; `selectOption` requires enabled, every option a choice matches included; `selectText` requires only visibility; `scrollIntoView` requires stability. `setInputFiles` runs no readiness checks.
+
+Pointer actions, `scrollIntoView`, and the `inViewport` and `receivesPointer` checks require a layout box on the target
+and on each ancestor iframe. They wait with `NotVisible` while a box is missing, as under `display: none`, even with
+`checks: { visible: false }`. A `display: contents` target can use the boxes of its rendered content. With `inViewport`
+on, a zero-size box still reports `OutsideViewport` when no nonempty fragment is in view.
+
+Two checks scroll, and both only while the viewport check is enabled. The viewport check scrolls a target wholly clipped by a scrollable container, including containers around a frame in its parent page; clipping by a container that cannot scroll doesn't trigger it. The pointer check scrolls a target that is in view but covered, as by a fixed header the page was scrolled under: it scrolls the target instantly to the next of `end`, `center`, and `start`, on both axes, and checks again, going round the three until the point is clear or the deadline passes. A cover no alignment escapes, such as a full-page overlay or a container that clips the target without scrolling, still fails with `Covered`, after scrolling the page or an outer container while the action waits. Turning off the pointer check keeps the viewport check's scrolling and stops the pointer check's; turning off the viewport check stops both.
+
+With an explicit `position`, both checks scroll the point rather than the whole target. On a canvas larger than the viewport and partly in view, a click at a point still out of view scrolls that point to the centre of the visible part of the page, and of each scrollable container that moves it:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const clickFarCorner = Effect.fn("clickFarCorner")(function*(page: Page.Page) {
+  yield* page.locator("canvas").click({ position: { x: 1900, y: 1910 } })
+})
+```
+
+A point already in view scrolls nothing. Otherwise the action finds the containers that move the point by scrolling each one, and puts back any that brings it no closer, so a container's `scroll` listeners can run even when it ends where it started.
+
+- "Stable": stopped moving. "In the viewport": scrolled there. "Receives the pointer": nothing outside the element that must receive the pointer covers the point.
+  "Not inert": not under an `inert` attribute, nor outside the topmost open modal dialog, the one last in the
+  document. That dialog and its content aren't inert even when an ancestor has `inert`.
+- After the checks pass, it checks once more and sends. With `receivesPointer` on, if something outside the element
+  that must receive the pointer covers the point in between, the page never sees the click, and the action checks again.
+- If a cross-document navigation is already pending in the target frame (or an ancestor, including the main frame),
+  the action waits on every browser for that navigation to end before checking and acting on the resulting document,
+  naming the pending navigation on `Timeout` if the deadline passes first. A child frame's navigation doesn't block
+  the main frame or sibling frames, same-document navigations don't wait, and a click that starts a navigation still
+  returns once its input is sent.
 - A timeout's hint names the last failed check:
   `Another element covers the element's action point: div.toast "Saved"`.
 
 ## Turning checks off
 
 An element that never passes a check, such as a button that pulses forever, times out. Turn single checks off with
-`checks`, by key: `visible`, `stable`, `enabled`, `editable`, `notInert`, `inViewport` and `receivesPointer`.
-There's no blanket `force`: turning off one check rather than all keeps the rest guarding the action. `trial: true`
+`checks`, by key: `visible`, `stable`, `enabled`, `editable`, `notInert`, `inViewport`, and `receivesPointer`.
+There's no blanket `force`: turning off one check rather than all keeps the rest guarding the action.
+Turning off `receivesPointer` also turns off the guard that stops a click when something covers the point after
+the checks pass, so the click lands on whatever is at the point.
+On Chromium, a pointer action into a cross-site frame goes to that frame without the browser hit-testing the page
+around it, so with `receivesPointer` off, a click reaches the frame's element even where the parent page covers it. `trial: true`
 does the reverse, running the checks and sending nothing, to learn whether an action would go through without
 causing it:
 
@@ -134,11 +323,15 @@ A trial that passes succeeds; one whose checks never pass times out, like the ac
 
 ## Typing
 
-- `fill` inserts text as pasting would: the page sees input events, not key presses. A date, color or range input
+- `fill` inserts text as pasting would: the page sees input events, not key presses. A date, color, or range input
   has its value set, and a value it refuses fails with [`InvalidInput`](/docs/errors#three-kinds-of-failure).
 - `pressSequentially` sends a key per character, for fields that react to each keystroke. `delay` spaces them, for
-  a field that drops keys typed faster than it handles them.
-- Pass secrets as `Redacted`. The value is typed, and never appears in errors, spans, logs or traces:
+  a field that drops keys typed faster than it handles them. The delay can be zero and must fit in finite
+  milliseconds. A negative or otherwise invalid delay fails with `InvalidInput` before the locator resolves.
+- `press` and `pressSequentially` type at the caret. An `<input>` that wasn't focused gets its caret at the start of
+  its value first; a focused input, a textarea, and editable content keep their caret and selection. On Firefox, a
+  `number`, `email`, or other input without a selection API keeps its caret where it last was.
+- Pass secrets as `Redacted`. The value is typed, and never appears in errors, spans, logs, or traces:
 
 ```ts
 import { Page } from "@usestrider/browser"
@@ -181,9 +374,36 @@ const copyAll = Effect.fn("copyAll")(function*(page: Page.Page) {
 })
 ```
 
+A key's `code`, as in `event.code`, names its place on the keyboard instead: `"ControlRight"`, `"Numpad1"`,
+`"KeyW"`. The page gets what the layout types there, so `"KeyW"` is `z` on a French layout. `"Shift"`, `"Control"`,
+`"Alt"`, and `"Meta"` are the left-hand keys, and the keypad types with Num Lock on:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const moveForward = Effect.fn("moveForward")(function*(page: Page.Page) {
+  const game = page.getByRole("application", { name: "Game" })
+  yield* game.press("KeyW")
+  yield* game.press("ShiftRight")
+  yield* game.press("Numpad8")
+})
+```
+
+Only Chromium sends every code. Firefox and WebKit fail with `Unsupported`, before anything is sent, at:
+
+- the media keys, such as `"MediaPlayPause"`;
+- a code whose character a US keyboard types elsewhere, since they send the character, not the place: `"KeyW"` on
+  a French layout, which types `z`, or `"Digit2"` with Shift on a German one, which types `"`;
+- one side of a modifier while its other side is held, such as `"ShiftRight"` under `"ShiftLeft"`, unless the
+  press names `modifiers` that leave the held side out, which releases it first.
+
+WebKit also refuses `"NumpadEnter"`, having only the main Enter, and Firefox reports the keypad's Enter at the left,
+as WebDriver's own key table places it.
+
 Typing uses a US layout unless the context sets another. A character the layout has no key for, such as `ß`, is
 typed as a key of its own with an empty `code`, which a page that reads `code` won't expect. Set the layout the
-page's users have, and Shift, AltGr and dead keys type as they would:
+page's users have, and Shift, AltGr, and dead keys type as they would:
 
 ```ts
 import { Browser } from "@usestrider/browser"
@@ -226,12 +446,30 @@ const importReport = Effect.fn("importReport")(function*(page: Page.Page, csv: s
 
 A launched browser receives local paths directly. Absolute paths need no caller services; relative paths need the
 path [platform service](/docs/installation#platform-services). A launch through a container or wrapper with a
-different file system needs `FileInput.bytes` instead.
+different file system needs `FileInput.bytes` instead. When the file-system platform service is captured, a launched
+browser's [`FileInput.local`](/docs/api/browser/FileInput#local) path with no file is refused as `FileUnreadable`
+naming the path, through `setInputFiles` and a file chooser alike, before the input changes; without it the browser
+decides (Firefox refuses as `FileUnreadable`, while Chromium and stock WebKit put the missing file on the input so the
+page's read fails).
 
 Attached connections copy local contents using captured file-system and path
 [platform services](/docs/installation#platform-services), including for absolute paths. Local files can combine
 with bytes on attached connections, or with [remote paths](/docs/api/browser/FileInput#remote) on launched ones.
 A selection cannot combine native paths and transferred contents; it fails before replacing the previous files.
+
+Only Chromium, launched, takes a folder, for an input with `webkitdirectory`: it selects the files under it.
+Launched Firefox and stock WebKit take files only, so a folder there, local or remote, through `setInputFiles` or a
+file chooser and regardless of the input, is refused as `Unsupported` naming `upload.folders` before the input
+changes. Attached browsers take files only, so a local folder there fails with `InvalidInput` before anything is read.
+
+Once folder support has been checked, `setInputFiles`, and file choosers when the browser identifies the input, check
+that a selection fits its input before applying it. A selection that does not fit fails with `InvalidInput` without
+changing the existing selection or firing `input` or `change` events: on launched Chromium, a local folder on an input
+without `webkitdirectory` or more than one local folder on an input with `webkitdirectory`; and on any browser, a local
+file, bytes, or multiple [`FileInput.remote`](/docs/api/browser/FileInput#remote) paths on an input with
+`webkitdirectory`, and multiple files on an input without `multiple`. Local paths are checked through the captured
+file-system [platform service](/docs/installation#platform-services), while `FileInput.remote` paths have their kind
+left to the browser.
 
 An upload through a file chooser, not an input, is answered with
 [`FileChooser.handle`](/docs/events/kinds#dialogs-and-file-choosers).
@@ -239,9 +477,17 @@ An upload through a file chooser, not an input, is answered with
 ## Dragging
 
 `dragTo` drags with the pointer. A native HTML drag (`draggable="true"`) works only on Chromium, and fails
-elsewhere with `Unsupported` before anything is sent; `html: "synthetic"` has the page dispatch the drag's events
-instead, on every browser. They're untrusted: their `isTrusted` is `false`, so a page that checks it can tell them
-from a user's:
+elsewhere with `Unsupported` before anything is sent. On Chromium, the target sees `dragenter` on the first move
+that reaches it, `dragover` on each move after, and `dragover` then `drop` at the release: the events of a drag
+Chromium runs itself, in the same number, with the first `dragover` one move later. Pressing Escape before
+the release cancels the drag: the target sees `dragleave`, the source `dragend`,
+and nothing sees a `drop`. On Chromium, a native HTML drag between a page and a cross-site iframe is incomplete. The
+document it leaves fires no `dragleave` or `dragend`. From the page into the iframe, the drag doesn't start with one
+move (the default `steps`), and with more the iframe fires no `dragenter`, `dragover`, or `drop`. From the iframe
+onto the page, one move drops, but with more the page fires none of the three. Pointer events, and HTML drags within
+one document, are unaffected. `html: "synthetic"` has the page dispatch the
+drag's events instead, on every browser. They're untrusted: their `isTrusted` is `false`, so a page that checks it
+can tell them from a user's:
 
 ```ts
 import { Page } from "@usestrider/browser"
@@ -254,11 +500,56 @@ const moveToDone = Effect.fn("moveToDone")(function*(page: Page.Page, title: str
 })
 ```
 
+On macOS Chromium, Blink requires at least 150 ms between pressing on selected text and the first move with the
+button held. `dragTo` can move sooner and extend the selection. To drag the selected text, move onto it, press with
+`page.mouse.hold("left")`, wait 200 ms, then move to the drop target. Closing the scope releases the button at the
+target. Both points are in CSS pixels relative to the main frame's viewport.
+
+```ts
+import { Mouse, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const dragSelectedText = Effect.fn("dragSelectedText")(function*(
+  page: Page.Page,
+  selectedText: Mouse.Point,
+  dropTarget: Mouse.Point
+) {
+  yield* Effect.scoped(Effect.gen(function*() {
+    yield* page.mouse.move(selectedText)
+    yield* page.mouse.hold("left")
+    yield* Effect.sleep("200 millis")
+    yield* page.mouse.move(dropTarget)
+  }))
+})
+```
+
+`drop` drops files or data onto an element, as a drop from outside the page arrives, for upload zones and
+editors. The page dispatches `dragenter` and `dragover` there, with a `DataTransfer` holding the files and the
+data, then `drop` if a `dragover` handler accepted it. If none did, the element gets `dragleave` and `drop` fails
+with `DropRefused`. Files are read by Strider and built in the page, so a `FileInput.remote` path can't be
+dropped:
+
+```ts
+import { FileInput, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const attachNotes = Effect.fn("attachNotes")(function*(page: Page.Page) {
+  yield* page.getByText("Drop files here").drop({
+    files: [
+      FileInput.local("./notes.txt"),
+      FileInput.bytes("todo.txt", "text/plain", new TextEncoder().encode("ship"))
+    ],
+    data: { "text/plain": "From the clipboard" }
+  })
+})
+```
+
 ## The keyboard and the mouse
 
 `page.keyboard` types into whatever has focus, for a shortcut the page itself handles. Its `insertText` adds text
-at the caret with no key events, as an input method would, where `fill` replaces the field's contents; on Firefox,
-which has no command for it, each character is typed as a key.
+at the caret with no key events, as an input method would, where `fill` replaces the field's contents. The page
+gets a `beforeinput` it can cancel, then `input`. On Firefox, which has no command for it, Strider dispatches that
+`beforeinput` itself, so its `isTrusted` is `false`.
 `page.mouse` acts at coordinates, for canvases and maps. Neither checks anything. Holding a key or button is
 scoped, so a failed step never leaves it held:
 
@@ -300,6 +591,44 @@ const zoomMap = Effect.fn("zoomMap")(function*(page: Page.Page) {
 })
 ```
 
-A click while Shift is held is a Shift-click; moves while a button is held are a drag. Input to one page goes one
+A click while Shift is held is a Shift-click, unless it names its own `modifiers`: `modifiers: []` makes it a plain
+click, and Shift is held again after it. Moves while a button is held are a drag. A drag that starts in a frame
+stays with that frame until the button is released, as a real pointer's does; on Firefox, moves outside a cross-site
+frame aren't sent, and the release lands at the last point inside it
+([Firefox](/docs/browsers/firefox)). The wheel always goes to what is under the pointer. Input to one page goes one
 gesture at a time, so two fibers acting on one page never interleave their presses: the second
 [waits its turn](/docs/deadlines#setting-a-deadline), within its deadline.
+
+
+## DOM events
+
+`dispatchEvent` dispatches an untrusted DOM event on one attached element, for an application event that keyboard
+or pointer input can't produce:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const notifySaved = Effect.fn("notifySaved")(function*(page: Page.Page) {
+  yield* page.locator("#editor").dispatchEvent("saved", {
+    eventClass: "CustomEvent",
+    init: { detail: { revision: 3 }, bubbles: false }
+  })
+})
+```
+
+The constructor is explicit: the default is `Event`, even for a name such as `click`. Choose
+[`eventClass`](/docs/api/browser/Locator#DispatchEventOptions) for fields belonging to another native event
+class. Bubbles, cancelable, and composed default to true. Initialization crosses by value using the
+[rules for evaluation arguments](/docs/api/browser/Page#ReadonlyPage.evaluate). A handle from the realm the event
+is constructed in, a handle to a DOM node included, crosses as itself anywhere in `init`, but a DOM node itself
+can't cross.
+The browser must provide the constructor: missing constructors fail with `Unsupported`, rejected initialization
+with `InvalidInput`, and values that cannot cross with `NotSerializable`. Stock WebKit (WebKitGTK, built without device
+orientation) has no `DeviceOrientationEvent` or `DeviceMotionEvent`, so selecting either there fails with
+`Unsupported`.
+
+The action polls for attachment every 50 milliseconds, requires a single match, and shares the operation deadline. It performs no
+readiness checks, focus, or scrolling. Listener cancellation
+still succeeds. A trial resolves and checks without constructing or dispatching. After dispatch may have
+started, a failure reports its dispatch state and the action never sends the event again.

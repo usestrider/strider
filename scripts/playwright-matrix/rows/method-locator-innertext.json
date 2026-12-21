@@ -1,0 +1,23 @@
+{
+  "id": "method-locator-innertext",
+  "upstream": [
+    "method:Locator.innerText"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "Locator",
+      "symbol": "ReadonlyLocator.readInnerText",
+      "url": "/docs/api/browser/Locator#ReadonlyLocator.readInnerText"
+    }
+  ],
+  "notes": "readInnerText returns the one match’s innerText, untrimmed and uncollapsed, as Playwright’s innerText does, and fails WrongElement on an element that isn’t an HTML element, such as an SVG one. Reads are immediate and fail NoMatch; wait explicitly before reading when needed.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Locator.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

@@ -3,40 +3,66 @@
  * ended gets `Gone`, never `Foreign`; a handle it doesn't hold fails as `Gone` rather than being sent empty; and
  * base64 the browser sent that doesn't decode fails rather than giving empty bytes.
  */
+import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
+import { Browser, type WebSocketRoute } from "@usestrider/browser"
+import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as FileSystem from "effect/FileSystem"
+import * as Headers from "effect/http/Headers"
+import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
-import type * as BrowsingContext from "../src/bidi-protocol/BrowsingContext.ts"
+import * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
+import * as TestClock from "effect/testing/TestClock"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import * as BrowsingContext from "../src/bidi-protocol/BrowsingContext.ts"
 import * as Script from "../src/bidi-protocol/Script.ts"
 import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Capture from "../src/internal/bidiAdapter/capture.ts"
+import * as CaptureGuard from "../src/internal/bidiAdapter/captureGuard.ts"
 import * as Contexts from "../src/internal/bidiAdapter/contexts.ts"
+import * as Declare from "../src/internal/bidiAdapter/declare.ts"
 import * as Evaluation from "../src/internal/bidiAdapter/evaluation.ts"
+import * as Geometry from "../src/internal/bidiAdapter/geometry.ts"
+import * as HostBridge from "../src/internal/bidiAdapter/hostBridge.ts"
 import * as Navigation from "../src/internal/bidiAdapter/navigation.ts"
 import * as Network from "../src/internal/bidiAdapter/network.ts"
 import * as Obligations from "../src/internal/bidiAdapter/obligations.ts"
+import * as Preloads from "../src/internal/bidiAdapter/preloads.ts"
 import * as State from "../src/internal/bidiAdapter/state.ts"
 import * as Tree from "../src/internal/bidiAdapter/tree.ts"
+import * as Windows from "../src/internal/bidiAdapter/windows.ts"
 import * as BidiWire from "../src/internal/bidiWire.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Fold from "../src/internal/fold.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as WorldNames from "../src/internal/worldNames.ts"
 import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
+import * as Request from "../src/NetworkRequest.ts"
 import type * as PageNavigation from "../src/PageNavigation.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import * as Target from "../src/Target.ts"
 import { makeBrowser } from "./utils/FakeBrowser.ts"
+import { harness as webSocketHarness } from "./utils/WebSocketHostHarness.ts"
 
 const control: ProtocolClient.FoldControl = {
   sync: () => {},
+  settled: () => Effect.void,
   session: () => undefined,
+  received: () => undefined,
+  end: () => {},
+  failPending: () => {},
   run: (effect) => effect
 }
 
@@ -74,13 +100,27 @@ const withPage = Effect.fnUntraced(function*(
   const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void facts.push(fact)))
   buffer.connect(control)
   const { root, sent, commands } = session(replies, failures)
+  // The page's first document asks its readiness as it's added: answered here, still loading, before the case's
+  // own session takes the commands
+  const asked = yield* Deferred.make<void>()
+  const setup = {
+    key: undefined,
+    send: () =>
+      Effect.as(Deferred.succeed(asked, undefined), {
+        type: "success",
+        realm: "R0",
+        result: { type: "string", value: "loading" }
+      }),
+    drainObserved: Effect.void
+  } as unknown as ProtocolClient.Session
+  let setupDone = false
   const state = State.make({
     cleanupScope: yield* Effect.scope,
     connect: { sink: () => Effect.void, ownership: "launched" },
     ids: Kit.makeIds(),
     buffer,
     control,
-    root: () => protocolRoot ?? root
+    root: () => setupDone ? protocolRoot ?? root : setup
   })
   const page = Tree.addNavigable(state, {
     context: "C1" as BrowsingContext.BrowsingContext,
@@ -88,16 +128,25 @@ const withPage = Effect.fnUntraced(function*(
     originalOpener: null,
     url: "about:blank"
   }, false)!
+  yield* buffer.flush
+  yield* Deferred.await(asked)
+  setupDone = true
   const document = page.document!
   const realm: State.RealmEntry = {
     id: state.ids.realm(),
     bidi: "R1" as Script.Realm,
+    aliases: new Set(),
+    aliasIds: new Set(),
     navigable: page,
     world: { _tag: "Main" },
     origin: "null",
     ended: false,
     pending: false,
-    held: []
+    delivered: true,
+    held: [],
+    workers: new Set(),
+    heldRegain: new Map(),
+    regainedLogDedupe: new Map()
   }
   state.realms.set(realm.bidi, realm)
   state.realmsById.set(realm.id, realm)
@@ -123,6 +172,5204 @@ const errorNavigation = (
 }
 
 describe("BidiAdapter state", () => {
+  it.effect("keeps a stopped recording when the connection ends during the file read", () =>
+    Effect.gen(function*() {
+      const reading = yield* Deferred.make<void>()
+      const resume = yield* Deferred.make<void>()
+      const { state: original, page } = yield* withPage({
+        "browsingContext.startScreencast": { screencast: "video" },
+        "browsingContext.stopScreencast": { path: "/video.webm" }
+      })
+      const state = {
+        ...original,
+        fileSystem: FileSystem.makeNoop({
+          stream: () =>
+            Stream.fromEffect(Effect.gen(function*() {
+              yield* Deferred.succeed(reading, undefined)
+              yield* Deferred.await(resume)
+              return readFileSync(new URL("./fixtures/firefox-video-with-frames.webm", import.meta.url))
+            }))
+        })
+      }
+      const file = yield* Capture.video(state, page.id, {
+        directory: Option.some("/"),
+        size: Option.none(),
+        fps: Option.none()
+      })
+      const stop = yield* Capture.stopScreencasts(state).pipe(Effect.forkChild)
+      yield* Deferred.await(reading)
+      Capture.screencastsLost(state)
+      yield* Deferred.succeed(resume, undefined)
+      yield* Fiber.join(stop)
+      assert.deepStrictEqual(yield* Effect.exit(file), Exit.succeed("/video.webm"))
+    }))
+
+  it.effect("does not mistake a TrackUID for a frame in a header-only recording", () =>
+    Effect.gen(function*() {
+      // Firefox 158 output from stopping before the first frame. TrackUID is a four-byte integer, not an
+      // element ID: choosing this valid UID must not make a file with no Cluster look like it has a frame.
+      const header = readFileSync(new URL("./fixtures/firefox-video-no-frame.webm", import.meta.url))
+      assert.deepStrictEqual(Array.from(header.subarray(176, 179)), [0x73, 0xc5, 0x84])
+      header.set([0x1f, 0x43, 0xb6, 0x75], 179)
+      const { state: original, page } = yield* withPage({
+        "browsingContext.startScreencast": { screencast: "video" },
+        "browsingContext.stopScreencast": { path: "/video.webm" }
+      })
+      const state = {
+        ...original,
+        fileSystem: FileSystem.makeNoop({
+          stream: () => Stream.succeed(header),
+          remove: () => Effect.void
+        })
+      }
+      const file = yield* Capture.video(state, page.id, {
+        directory: Option.some("/"),
+        size: Option.none(),
+        fps: Option.none()
+      })
+      yield* Capture.stopScreencasts(state)
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(file)))
+    }))
+
+  it.effect("rejects a screencast stop that reports an encoder error", () =>
+    Effect.gen(function*() {
+      const { state: original, page } = yield* withPage({
+        "browsingContext.startScreencast": { screencast: "video" },
+        "browsingContext.stopScreencast": { path: "/video.webm", error: "Encoder failed" }
+      })
+      const state = {
+        ...original,
+        fileSystem: FileSystem.makeNoop({
+          stream: () =>
+            Stream.succeed(readFileSync(new URL("./fixtures/firefox-video-with-frames.webm", import.meta.url)))
+        })
+      }
+      const file = yield* Capture.video(state, page.id, {
+        directory: Option.some("/"),
+        size: Option.none(),
+        fps: Option.none()
+      })
+      yield* Capture.stopScreencasts(state)
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(file)))
+    }))
+
+  describe("the duration of a Firefox recording", () => {
+    const frames = readFileSync(new URL("./fixtures/firefox-video-with-frames.webm", import.meta.url))
+    /** Where the fixture's Duration element starts, and its data: a float of eight zero bytes. */
+    const durationElement = 86
+    const durationData = 89
+    assert.deepStrictEqual(
+      Array.from(frames.subarray(durationElement, durationData + 8)),
+      [0x44, 0x89, 0x88, 0, 0, 0, 0, 0, 0, 0, 0]
+    )
+
+    /** `frames` with its 11-byte Duration element replaced by as many bytes. */
+    const withInfo = (replacement: ReadonlyArray<number>) => {
+      assert.strictEqual(replacement.length, 11)
+      const bytes = Uint8Array.from(frames)
+      bytes.set(replacement, durationElement)
+      return bytes
+    }
+
+    /** What a recording leaves of `bytes`, written as Firefox's file before its stop is answered. */
+    const recorded = Effect.fnUntraced(function*(
+      bytes: Uint8Array,
+      options: {
+        readonly fps?: number
+        readonly wrap?: (fs: FileSystem.FileSystem) => FileSystem.FileSystem
+      } = {}
+    ) {
+      const directory = yield* Effect.acquireRelease(
+        Effect.sync(() => mkdtempSync(join(tmpdir(), "strider-webm-"))),
+        (made) => Effect.sync(() => rmSync(made, { recursive: true, force: true }))
+      )
+      const path = join(directory, "video.webm")
+      writeFileSync(path, bytes)
+      const { state: original, page } = yield* withPage({
+        "browsingContext.startScreencast": { screencast: "video" },
+        "browsingContext.stopScreencast": { path }
+      })
+      const fileSystem = yield* FileSystem.FileSystem
+      const state = { ...original, fileSystem: options.wrap?.(fileSystem) ?? fileSystem }
+      const file = yield* Capture.video(state, page.id, {
+        directory: Option.some(directory),
+        size: Option.none(),
+        fps: Option.fromUndefinedOr(options.fps)
+      })
+      yield* Capture.stopScreencasts(state)
+      assert.deepStrictEqual(yield* Effect.exit(file), Exit.succeed(path))
+      return Uint8Array.from(readFileSync(path))
+    }, Effect.provide(NodeServices.layer))
+
+    /** Asserts that `after` is `before` but for its Duration, and gives that. */
+    const duration = (before: Uint8Array, after: Uint8Array, width: 4 | 8 = 8) => {
+      const view = new DataView(after.buffer, after.byteOffset + durationData, width)
+      const value = width === 4 ? view.getFloat32(0) : view.getFloat64(0)
+      const restored = Uint8Array.from(after)
+      restored.set(before.subarray(durationData, durationData + width), durationData)
+      assert.deepStrictEqual(restored, Uint8Array.from(before))
+      return value
+    }
+
+    it.effect("is the last frame's time and the interval before it, in place of Firefox's zero", () =>
+      Effect.gen(function*() {
+        // The last two frames are at 762 and 801 ms
+        assert.strictEqual(duration(frames, yield* recorded(frames)), 840)
+      }))
+
+    it.effect("keeps a 4-byte Duration's width", () =>
+      Effect.gen(function*() {
+        const bytes = withInfo([0x44, 0x89, 0x84, 0, 0, 0, 0, 0xec, 0x82, 0, 0])
+        assert.strictEqual(duration(bytes, yield* recorded(bytes), 4), 840)
+      }))
+
+    it.effect("ends with a last frame's own BlockDuration, at its signed time in its Cluster", () =>
+      Effect.gen(function*() {
+        // A Cluster of unknown size at 1000 ms
+        const cluster = [0x1f, 0x43, 0xb6, 0x75, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xe7, 0x82, 0x03, 0xe8]
+        // A BlockGroup of a Block 50 ms before it, and a BlockDuration of 10 ms
+        const group = [0xa0, 0x8a, 0xa1, 0x85, 0x81, 0xff, 0xce, 0x00, 0x00, 0x9b, 0x81, 0x0a]
+        const bytes = Uint8Array.from([...frames, ...cluster, ...group])
+        assert.strictEqual(duration(bytes, yield* recorded(bytes)), 960)
+      }))
+
+    it.effect("preserves an existing positive Duration from the muxer", () =>
+      Effect.gen(function*() {
+        const bytes = Uint8Array.from(frames)
+        new DataView(bytes.buffer).setFloat64(durationData, 900)
+        assert.strictEqual(duration(bytes, yield* recorded(bytes)), 900)
+      }))
+
+    it.effect("uses a BlockDuration that precedes its Block in the same group", () =>
+      Effect.gen(function*() {
+        const cluster = [0x1f, 0x43, 0xb6, 0x75, 0xff, 0xe7, 0x82, 0x03, 0xe8]
+        const group = [0xa0, 0x8a, 0x9b, 0x81, 0x0a, 0xa1, 0x85, 0x81, 0xff, 0xce, 0x00, 0x00]
+        const bytes = Uint8Array.from([...frames, ...cluster, ...group])
+        assert.strictEqual(duration(bytes, yield* recorded(bytes)), 960)
+      }))
+
+    it.effect("counts up to the last complete frame of a file that ends within one", () =>
+      Effect.gen(function*() {
+        // The last whole frames are at 740 and 762 ms
+        const bytes = frames.subarray(0, frames.length - 1)
+        assert.strictEqual(duration(bytes, yield* recorded(bytes)), 784)
+      }))
+
+    it.effect("is one frame at the recording's rate, or at 30 a second, for a single frame at 0", () =>
+      Effect.gen(function*() {
+        const bytes = frames.subarray(0, 1633)
+        assert.closeTo(duration(bytes, yield* recorded(bytes)), 1000 / 30, 1e-9)
+        assert.strictEqual(duration(bytes, yield* recorded(bytes, { fps: 25 })), 40)
+      }))
+
+    it.effect("leaves a file without a Duration it can overwrite as Firefox wrote it", () =>
+      Effect.gen(function*() {
+        const none = withInfo([0xec, 0x89, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        assert.deepStrictEqual(yield* recorded(none), none)
+        const narrow = withInfo([0x44, 0x89, 0x82, 0, 0, 0xec, 0x84, 0, 0, 0, 0])
+        assert.deepStrictEqual(yield* recorded(narrow), narrow)
+      }))
+
+    it.effect("leaves a file it can't walk to the end as Firefox wrote it", () =>
+      Effect.gen(function*() {
+        const bytes = Uint8Array.from([...frames, ...new Uint8Array(32)])
+        assert.deepStrictEqual(yield* recorded(bytes), bytes)
+      }))
+
+    it.effect("puts Firefox's bytes back when the write fails partway", () =>
+      Effect.gen(function*() {
+        let failed = false
+        const after = yield* recorded(frames, {
+          wrap: (fs) => ({
+            ...fs,
+            open: (path, options) =>
+              Effect.map(fs.open(path, options), (file) =>
+                new Proxy(file, {
+                  get: (target, key) => {
+                    if (key !== "writeAll" || failed) {
+                      const value = Reflect.get(target, key, target)
+                      return typeof value === "function" ? value.bind(target) : value
+                    }
+                    return (buffer: Uint8Array) =>
+                      Effect.suspend(() => {
+                        failed = true
+                        return Effect.andThen(target.writeAll(buffer.subarray(0, 4)), fs.access(`${path}.missing`))
+                      })
+                  }
+                }))
+          })
+        })
+        assert.isTrue(failed)
+        assert.deepStrictEqual(after, Uint8Array.from(frames))
+      }))
+  })
+
+  it.effect("hides a window's blank tab when a tree rebuild precedes its create reply", () =>
+    Effect.gen(function*() {
+      const closed = yield* Deferred.make<void>()
+      let state!: State.State
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const world = yield* withPage({
+        "browsingContext.create": Effect.sync(() => {
+          // The browser already has the blank tab, but its creation has not answered yet.
+          Tree.reconcile(state, { contexts: [info("C1"), info("blank")] })
+          return { context: "blank" }
+        }),
+        "browsingContext.close": Deferred.succeed(closed, undefined)
+      })
+      state = world.state
+      Windows.of(state).pages.set("C1", undefined)
+      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      yield* Deferred.await(closed)
+      assert.isTrue(Windows.hidden(state, "blank"))
+      assert.isFalse(state.navigables.has("blank"), "the adapter's blank tab entered the model")
+    }))
+
+  it.effect("preserves a genuine page's frames when held by a rebuild during blank creation", () =>
+    Effect.gen(function*() {
+      const closed = yield* Deferred.make<void>()
+      let state!: State.State
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const world = yield* withPage({
+        "browsingContext.create": Effect.sync(() => {
+          // The browser already has the blank tab, but its creation has not answered yet.
+          Tree.reconcile(state, {
+            contexts: [
+              info("C1"),
+              info("blank"),
+              { ...info("real"), children: [{ ...info("frame"), parent: "real" as BrowsingContext.BrowsingContext }] }
+            ]
+          })
+          return { context: "blank" }
+        }),
+        "browsingContext.close": Deferred.succeed(closed, undefined)
+      })
+      state = world.state
+      Windows.of(state).pages.set("C1", undefined)
+      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      yield* Deferred.await(closed)
+      assert.isTrue(state.navigables.has("real"), "the genuine page must be adopted")
+      assert.isTrue(state.navigables.has("frame"), "the held page's frame was lost")
+      assert.strictEqual(state.navigables.get("frame")!.parent, state.navigables.get("real"))
+    }))
+
+  it.effect("refreshes a held page's frames when a rebuild follows its creation event", () =>
+    Effect.gen(function*() {
+      const closed = yield* Deferred.make<void>()
+      let state!: State.State
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const world = yield* withPage({
+        "browsingContext.create": Effect.sync(() => {
+          // The browser already has the blank tab, but its creation has not answered yet.
+          Contexts.register(Kit.handlers<State.Event>()).apply(
+            "browsingContext.contextCreated",
+            info("real"),
+            { state }
+          )
+          assert.isFalse(state.navigables.has("real"), "the page must be held before the rebuild")
+          Tree.reconcile(state, {
+            contexts: [
+              info("C1"),
+              info("blank"),
+              { ...info("real"), children: [{ ...info("frame"), parent: "real" as BrowsingContext.BrowsingContext }] }
+            ]
+          })
+          return { context: "blank" }
+        }),
+        "browsingContext.close": Deferred.succeed(closed, undefined)
+      })
+      state = world.state
+      Windows.of(state).pages.set("C1", undefined)
+      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      yield* Deferred.await(closed)
+      assert.isTrue(state.navigables.has("real"), "the genuine page must be adopted")
+      assert.isTrue(state.navigables.has("frame"), "the held page's frame was lost")
+      assert.strictEqual(state.navigables.get("frame")!.parent, state.navigables.get("real"))
+    }))
+
+  it.effect("drops a held context destroyed before the blank creation replies", () =>
+    Effect.gen(function*() {
+      const closed = yield* Deferred.make<void>()
+      let state!: State.State
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const world = yield* withPage({
+        "browsingContext.create": Effect.sync(() => {
+          // The browser already has the blank tab, but its creation has not answered yet.
+          Tree.reconcile(state, { contexts: [info("C1"), info("blank"), info("gone")] })
+          assert.isFalse(state.navigables.has("gone"), "the context must be held before destruction")
+          Contexts.register(Kit.handlers<State.Event>()).apply(
+            "browsingContext.contextDestroyed",
+            info("gone"),
+            { state }
+          )
+          return { context: "blank" }
+        }),
+        "browsingContext.close": Deferred.succeed(closed, undefined)
+      })
+      state = world.state
+      Windows.of(state).pages.set("C1", undefined)
+      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      yield* Deferred.await(closed)
+      assert.isFalse(state.navigables.has("gone"), "the destroyed held context must not be revived")
+      assert.isTrue(Windows.hidden(state, "blank"))
+      assert.isFalse(state.navigables.has("blank"), "the adapter's blank tab entered the model")
+    }))
+
+  describe("Firefox's hidden new-tab preloads", () => {
+    const info = (context: string, url = "about:newtab") => ({
+      context: context as BrowsingContext.BrowsingContext,
+      userContext: "default" as BrowsingContext.Info["userContext"],
+      originalOpener: null,
+      clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+      url,
+      children: null,
+      parent: null
+    })
+    /**
+     * A state with one page, C1, whose fold's handlers are applied by `event`, whose `getTree` replies are given by
+     * `tree`, and whose `script.getRealms` replies by `realms`, each with the receive sequence number it was received at.
+     */
+    const preloads = Effect.fnUntraced(function*(create?: Effect.Effect<{ context: string }>) {
+      const requests: Array<{
+        readonly method: string
+        readonly params: { readonly context?: string }
+        readonly reply: Deferred.Deferred<{ result: unknown; received: number }, Protocol.ProtocolError>
+      }> = []
+      const installed: Array<string> = []
+      const root = {
+        key: undefined,
+        subscribe: () => Effect.succeed(Stream.never),
+        send: (command: { method: string; params: { target?: { realm?: string } } }) => {
+          if (command.method === "script.callFunction" && command.params.target?.realm !== undefined) {
+            installed.push(command.params.target.realm)
+          }
+          return command.method === "browsingContext.create" && create !== undefined
+            ? create
+            : Effect.succeed({ type: "success", realm: "R0", result: { type: "string", value: "loading" } })
+        },
+        sendSequenced: (command: { readonly method: string; readonly params: { readonly context?: string } }) =>
+          Effect.suspend(() => {
+            const reply = Deferred.makeUnsafe<{ result: unknown; received: number }, Protocol.ProtocolError>()
+            requests.push({ method: command.method, params: command.params, reply })
+            return Deferred.await(reply)
+          }),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const world = yield* withPage({}, {}, root)
+      const handlers = Kit.handlers<State.Event>()
+      Contexts.register(handlers)
+      Navigation.register(handlers)
+      Evaluation.register(handlers)
+      Network.register(handlers)
+      Obligations.register(handlers)
+      const event = (method: string, params: unknown, received: number) =>
+        Effect.suspend(() => {
+          handlers.apply(method, params, { state: world.state, received })
+          return world.state.buffer.flush
+        })
+      const tree = Effect.fnUntraced(
+        function*(contexts: ReadonlyArray<string | BrowsingContext.Info>, received: number) {
+          // The settle the announcement started asks for its tree after the flush
+          yield* Effect.yieldNow
+          const at = requests.findIndex((request) => request.method === "browsingContext.getTree")
+          assert(at !== -1, "no tree was asked for")
+          const reply = requests.splice(at, 1)[0]!.reply
+          yield* Deferred.succeed(reply, {
+            result: { contexts: contexts.map((each) => typeof each === "string" ? info(each) : each) },
+            received
+          })
+          yield* Effect.yieldNow
+        }
+      )
+      const realms = Effect.fnUntraced(
+        function*(byContext: Record<string, ReadonlyArray<Record<string, unknown>>>, received: number) {
+          yield* Effect.yieldNow
+          const asked = requests.filter((request) => request.method === "script.getRealms")
+          assert(asked.length > 0, "no realms were asked for")
+          for (const request of asked) {
+            requests.splice(requests.indexOf(request), 1)
+            yield* Deferred.succeed(request.reply, {
+              result: { realms: byContext[request.params.context!] ?? [] },
+              received
+            })
+          }
+          yield* Effect.yieldNow
+        }
+      )
+      const refuse = Effect.fnUntraced(function*(method: string) {
+        yield* Effect.yieldNow
+        const at = requests.findIndex((request) => request.method === method)
+        assert(at >= 0, method)
+        yield* Deferred.fail(
+          requests.splice(at, 1)[0]!.reply,
+          new Protocol.ProtocolError({
+            reason: method === "script.getRealms"
+              ? new Protocol.Unsupported({
+                method,
+                description: "does not support browsing contexts in privileged scope"
+              })
+              : new Protocol.Rejected({
+                method,
+                reason: "NoSuchFrame",
+                code: "no such frame",
+                description: "context unavailable"
+              })
+          })
+        )
+        yield* Effect.yieldNow
+      })
+      const pages = () =>
+        world.facts.flatMap((fact) => fact._tag === "PageAdded" ? [fact.url] : []).filter((url) =>
+          url !== "about:blank"
+        )
+      return { ...world, event, tree, realms, pages, refuse, installed, requests }
+    })
+
+    const windowRealm = (realm: string, context = "P1") => ({ type: "window", context, realm, origin: "null" })
+
+    it.effect("releases a hidden preload's ended frame and realm identities", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* tree(["C1"], 2)
+        const frame = { ...info("F1"), parent: "P1" }
+        yield* event("browsingContext.contextCreated", frame, 3)
+        yield* event("script.realmCreated", windowRealm("frame-main", "F1"), 4)
+        yield* event("script.realmDestroyed", { realm: "frame-main" }, 5)
+        yield* event("browsingContext.contextDestroyed", frame, 6)
+        assert.deepStrictEqual([
+          Preloads.defer(state, "frame-main", () => {}),
+          Preloads.claim(state, "browsingContext.load", { context: "F1" }, 7, () => {})
+        ], [false, false])
+      }))
+
+    it.effect("hides a settling candidate when its settle tree is rejected, keeping only its live realms", () =>
+      Effect.gen(function*() {
+        const { event, refuse, state, tree } = yield* preloads()
+        const ran: Array<string> = []
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("script.realmCreated", windowRealm("privileged"), 2)
+        assert.isTrue(Preloads.defer(state, "privileged", () => ran.push("before-failure")))
+        yield* refuse("browsingContext.getTree")
+        // Already hidden after the rejected settle, so further deferred work is dropped instead of recorded.
+        assert.isTrue(Preloads.defer(state, "privileged", () => ran.push("after-failure")))
+        yield* event("browsingContext.contextCreated", info("P2"), 3)
+        yield* tree(["C1", "P1"], 4)
+        // Adopted from a snapshot (not replayed from a recording), using the kept live realm on Unsupported.
+        assert.isFalse(state.navigables.has("P1"))
+        yield* tree(["P1"], 5)
+        yield* refuse("script.getRealms")
+        assert.isTrue(state.navigables.has("P1"))
+        assert.isTrue(state.realms.has("privileged"))
+        assert.deepStrictEqual(ran, [])
+      }))
+
+    it.effect("publishes the replacement realm on the document committed during a preload snapshot", () =>
+      Effect.gen(function*() {
+        const { event, facts, realms, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("script.realmCreated", windowRealm("old"), 2)
+        yield* tree(["C1"], 3)
+        yield* event("browsingContext.contextCreated", info("P2"), 4)
+        yield* tree(["C1", "P1"], 5)
+        yield* tree(["P1"], 6)
+        const navigation = { context: "P1", navigation: "N1", timestamp: 0, url: "https://example.com/" }
+        yield* event("browsingContext.navigationStarted", navigation, 7)
+        yield* event("script.realmDestroyed", { realm: "old" }, 8)
+        yield* event("browsingContext.navigationCommitted", navigation, 9)
+        const main = { ...windowRealm("new"), origin: "https://example.com" }
+        yield* event("script.realmCreated", main, 10)
+        yield* realms({ P1: [main] }, 11)
+        const realm = state.realms.get("new")!
+        assert.deepStrictEqual(
+          facts.flatMap((fact) =>
+            fact._tag === "RealmAdded" && fact.realm === realm.id && fact.kind._tag === "Window"
+              ? [fact.kind.document]
+              : []
+          ),
+          [state.navigables.get("P1")!.document!.id]
+        )
+      }))
+
+    it.effect("keeps privileged realm replacements across a failed preload snapshot", () =>
+      Effect.gen(function*() {
+        const { event, refuse, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("script.realmCreated", windowRealm("old"), 2)
+        yield* tree(["C1"], 3)
+        yield* event("browsingContext.contextCreated", info("P2"), 4)
+        yield* tree(["C1", "P1"], 5)
+        yield* event("script.realmDestroyed", { realm: "old" }, 6)
+        yield* event("script.realmCreated", windowRealm("current"), 7)
+        yield* refuse("browsingContext.getTree")
+        yield* event("browsingContext.contextCreated", info("P3"), 8)
+        yield* tree(["C1", "P1"], 9)
+        yield* tree(["P1"], 10)
+        yield* refuse("script.getRealms")
+        assert.deepStrictEqual([state.realms.has("old"), state.realms.has("current")], [false, true])
+      }))
+
+    it.effect("keeps a privileged preload's live realm when a resync adopts its tab", () =>
+      Effect.gen(function*() {
+        const { event, refuse, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("script.realmCreated", windowRealm("privileged"), 2)
+        yield* tree(["C1"], 3)
+        Tree.reconcile(state, { contexts: [info("C1"), info("P1")] })
+        yield* state.buffer.flush
+        yield* refuse("script.getRealms")
+        assert.isTrue(state.realms.has("privileged"))
+      }))
+
+    it.effect("returns a created page whose preload adoption still awaits its snapshot", () =>
+      Effect.gen(function*() {
+        const reply = yield* Deferred.make<{ context: string }>()
+        const { event, state, page, tree, realms } = yield* preloads(Deferred.await(reply))
+        const creating = yield* Contexts.createPage(state, page.context.id).pipe(Effect.forkChild)
+        yield* event("browsingContext.contextCreated", info("P1", "about:blank"), 1)
+        yield* tree(["C1"], 2)
+        yield* Deferred.succeed(reply, { context: "P1" })
+        yield* tree(["P1"], 3)
+        yield* realms({}, 4)
+        assert.strictEqual(yield* Fiber.join(creating), state.navigables.get("P1")!.id)
+      }))
+
+    it.effect("preserves the realm of a genuine tab parked during spare creation", () =>
+      Effect.gen(function*() {
+        const reply = yield* Deferred.make<{ context: string }>()
+        const { event, page, state, tree } = yield* preloads(Deferred.await(reply))
+        Windows.of(state).pages.set("C1", undefined)
+        const closing = yield* Contexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+        yield* Effect.yieldNow
+        yield* event("browsingContext.contextCreated", info("T1", "about:blank"), 1)
+        yield* event("script.realmCreated", windowRealm("parked-main", "T1"), 2)
+        yield* Deferred.succeed(reply, { context: "spare" })
+        yield* Fiber.join(closing)
+        yield* state.buffer.flush
+        yield* tree(["T1", "spare"], 3)
+        assert.isTrue(state.navigables.has("T1"))
+        assert.isTrue(state.realms.has("parked-main"))
+      }))
+
+    it.effect("leaves a parked tab for the first tree received after its announcement", () =>
+      Effect.gen(function*() {
+        const reply = yield* Deferred.make<{ context: string }>()
+        const { event, page, state, tree } = yield* preloads(Deferred.await(reply))
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        Windows.of(state).pages.set("C1", undefined)
+        const closing = yield* Contexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+        yield* Effect.yieldNow
+        yield* event("browsingContext.contextCreated", info("T1", "about:blank"), 3)
+        yield* Deferred.succeed(reply, { context: "spare" })
+        yield* Fiber.join(closing)
+        yield* state.buffer.flush
+        // An earlier query's response reaches the worker after the spare's reply releases T1.
+        yield* tree(["C1"], 2)
+        yield* tree(["spare", "T1"], 4)
+        assert.isTrue(state.navigables.has("T1"))
+      }))
+
+    it.effect("does not revive a realm destroyed after a rebuild's realm reply", () =>
+      Effect.gen(function*() {
+        const { event, realms, state } = yield* preloads()
+        Tree.reconcile(state, { contexts: [info("C1"), info("T1")] })
+        yield* state.buffer.flush
+        const main = windowRealm("rebuilt-main", "T1")
+        yield* event("script.realmCreated", main, 2)
+        yield* event("script.realmDestroyed", { realm: main.realm }, 4)
+        // The worker has folded the destruction by the time buffer.run installs the reply.
+        yield* realms({ T1: [main] }, 3)
+        assert.isFalse(state.realms.has(main.realm))
+      }))
+
+    it.effect("does not revive a realm destroyed before a stale rebuild realm reply", () =>
+      Effect.gen(function*() {
+        const { event, realms, state } = yield* preloads()
+        Tree.reconcile(state, { contexts: [info("C1"), info("T1")] })
+        yield* state.buffer.flush
+        const main = windowRealm("rebuilt-main", "T1")
+        yield* event("script.realmCreated", main, 2)
+        yield* event("script.realmDestroyed", { realm: main.realm }, 3)
+        // A stale script.getRealms reply received after the destruction still lists the realm.
+        yield* realms({ T1: [main] }, 5)
+        assert.isFalse(state.realms.has(main.realm))
+      }))
+
+    it.effect("does not adopt a parked context early when a superseded preload snapshot succeeds", () =>
+      Effect.gen(function*() {
+        const reply = yield* Deferred.make<{ context: string }>()
+        const { event, page, realms, state, tree } = yield* preloads(Deferred.await(reply))
+        yield* event("browsingContext.contextCreated", info("P1", "about:blank"), 1)
+        yield* tree(["C1"], 2)
+        yield* event("browsingContext.contextCreated", info("P2"), 3)
+        yield* tree(["C1", "P1"], 4)
+        const listing = yield* Preloads.listed(state, "P1").pipe(Effect.forkChild)
+        yield* Effect.yieldNow
+        Windows.of(state).pages.set("C1", undefined)
+        const closing = yield* Contexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+        yield* Effect.yieldNow
+        Tree.reconcile(state, { contexts: [info("C1", "about:blank"), info("P1", "about:blank")] })
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+        const resolvedOnPark = listing.pollUnsafe() !== undefined
+        // The stale snapshot reply must not adopt P1 while it is still parked.
+        yield* tree([info("P1", "about:blank")], 5)
+        yield* realms({}, 6)
+        assert.isTrue(resolvedOnPark, "parking a superseded snapshot must resolve its adopted waiter")
+        assert.isFalse(state.navigables.has("P1"))
+        yield* Fiber.join(listing)
+        yield* Deferred.succeed(reply, { context: "spare" })
+        yield* Fiber.join(closing)
+        yield* state.buffer.flush
+        yield* realms({}, 7)
+        assert.isTrue(state.navigables.has("P1"))
+      }))
+
+    it.effect("does not clobber a parked context or its events when a superseded preload snapshot fails", () =>
+      Effect.gen(function*() {
+        const reply = yield* Deferred.make<{ context: string }>()
+        const { event, facts, page, realms, refuse, state, tree } = yield* preloads(Deferred.await(reply))
+        yield* event("browsingContext.contextCreated", info("P1", "about:blank"), 1)
+        yield* tree(["C1"], 2)
+        yield* event("browsingContext.contextCreated", info("P2"), 3)
+        yield* tree(["C1", "P1"], 4)
+        Windows.of(state).pages.set("C1", undefined)
+        const closing = yield* Contexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+        yield* Effect.yieldNow
+        Tree.reconcile(state, { contexts: [info("C1", "about:blank"), info("P1", "about:blank")] })
+        yield* state.buffer.flush
+        yield* event("script.realmCreated", windowRealm("parked-main", "P1"), 5)
+        yield* event("log.entryAdded", {
+          type: "console",
+          method: "log",
+          level: "info",
+          text: "before-fail",
+          args: [],
+          timestamp: 0,
+          source: { context: "P1", realm: "parked-main" }
+        }, 6)
+        // The stale snapshot rejects while P1 is parked.
+        yield* refuse("browsingContext.getTree")
+        yield* event("log.entryAdded", {
+          type: "console",
+          method: "log",
+          level: "info",
+          text: "after-fail",
+          args: [],
+          timestamp: 1,
+          source: { context: "P1", realm: "parked-main" }
+        }, 7)
+        yield* Deferred.succeed(reply, { context: "spare" })
+        yield* Fiber.join(closing)
+        yield* state.buffer.flush
+        yield* realms({}, 8)
+        assert.isTrue(state.navigables.has("P1"))
+        assert.isTrue(state.realms.has("parked-main"))
+        assert.deepStrictEqual(
+          facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [fact.message.text] : []),
+          ["before-fail", "after-fail"]
+        )
+      }))
+
+    it.effect("delivers post-tree events for a preload realm destroyed before getRealms replies", () =>
+      Effect.gen(function*() {
+        const { event, facts, realms, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        const initial = windowRealm("initial", "P1")
+        yield* event("script.realmCreated", initial, 2)
+        yield* tree(["C1"], 3)
+        yield* event("browsingContext.contextCreated", info("P2"), 4)
+        yield* tree(["C1", "P1"], 5)
+        yield* tree(["P1"], 6)
+        yield* event("log.entryAdded", {
+          type: "console",
+          method: "log",
+          level: "info",
+          text: "post-tree-before-destroy",
+          args: [],
+          timestamp: 0,
+          source: { context: "P1", realm: "initial" }
+        }, 7)
+        yield* event("script.realmDestroyed", { realm: "initial" }, 8)
+        yield* realms({ P1: [initial] }, 9)
+        assert.deepStrictEqual(
+          facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [fact.message.text] : []),
+          ["post-tree-before-destroy"]
+        )
+        assert.isFalse(state.realms.has("initial"))
+      }))
+
+    it.effect("replays a console message from a realm already absent from the adoption lookup", () =>
+      Effect.gen(function*() {
+        const { event, facts, realms, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("script.realmCreated", windowRealm("initial"), 2)
+        yield* tree(["C1"], 3)
+        yield* event("browsingContext.contextCreated", info("P2"), 4)
+        yield* tree(["C1", "P1"], 5)
+        yield* tree(["P1"], 6)
+        yield* event("log.entryAdded", {
+          type: "console",
+          method: "log",
+          level: "info",
+          text: "before navigation",
+          args: [],
+          timestamp: 0,
+          source: { context: "P1", realm: "initial" }
+        }, 7)
+        const navigation = { context: "P1", navigation: "N1", timestamp: 0, url: "https://example.com/" }
+        yield* event("browsingContext.navigationStarted", navigation, 8)
+        yield* event("script.realmDestroyed", { realm: "initial" }, 9)
+        yield* event("browsingContext.navigationCommitted", navigation, 10)
+        const current = { ...windowRealm("current"), origin: "https://example.com" }
+        yield* event("script.realmCreated", current, 11)
+        yield* realms({ P1: [current] }, 12)
+        assert.isTrue(state.realms.has("current"))
+        assert.isFalse(state.realms.has("initial"))
+        assert.deepStrictEqual(
+          facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [fact.message.text] : []),
+          ["before navigation"]
+        )
+      }))
+
+    it.effect("replays a console message and keeps a pre-commit replacement realm on the committed document", () =>
+      Effect.gen(function*() {
+        const { event, facts, realms, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("script.realmCreated", windowRealm("initial"), 2)
+        yield* tree(["C1"], 3)
+        yield* event("browsingContext.contextCreated", info("P2"), 4)
+        yield* tree(["C1", "P1"], 5)
+        yield* tree(["P1"], 6)
+        yield* event("log.entryAdded", {
+          type: "console",
+          method: "log",
+          level: "info",
+          text: "before navigation",
+          args: [],
+          timestamp: 0,
+          source: { context: "P1", realm: "initial" }
+        }, 7)
+        const navigation = { context: "P1", navigation: "N1", timestamp: 0, url: "https://example.com/" }
+        yield* event("browsingContext.navigationStarted", navigation, 8)
+        yield* event("script.realmDestroyed", { realm: "initial" }, 9)
+        const current = { ...windowRealm("current"), origin: "https://example.com" }
+        yield* event("script.realmCreated", current, 10)
+        yield* event("browsingContext.navigationCommitted", navigation, 11)
+        yield* realms({ P1: [current] }, 12)
+        assert.isFalse(state.realms.has("initial"))
+        const realm = state.realms.get("current")!
+        assert.isDefined(realm)
+        assert.deepStrictEqual(
+          facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [fact.message.text] : []),
+          ["before navigation"]
+        )
+        assert.deepStrictEqual(
+          facts.flatMap((fact) =>
+            fact._tag === "RealmAdded" && fact.realm === realm.id && fact.kind._tag === "Window"
+              ? [fact.kind.document]
+              : []
+          ),
+          [state.navigables.get("P1")!.document!.id]
+        )
+      }))
+
+    it.effect("replays a console message from a child frame destroyed before its snapshot realm lookup fails", () =>
+      Effect.gen(function*() {
+        const { event, facts, realms, requests, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        const frame = { ...info("F1", "https://example.com/frame"), parent: "P1" as BrowsingContext.BrowsingContext }
+        const { parent: _parent, ...nestedFrame } = frame
+        yield* event("browsingContext.contextCreated", frame, 2)
+        const frameRealm = { ...windowRealm("frame-main", "F1"), origin: "https://example.com" }
+        yield* event("script.realmCreated", frameRealm, 3)
+        yield* tree(["C1"], 4)
+        yield* event("browsingContext.contextCreated", info("P2"), 5)
+        yield* tree(["C1", "P1"], 6)
+        yield* tree([{ ...info("P1"), children: [nestedFrame] }], 7)
+        yield* event("log.entryAdded", {
+          type: "console",
+          method: "log",
+          level: "info",
+          text: "from-child",
+          args: [],
+          timestamp: 0,
+          source: { context: "F1", realm: "frame-main" }
+        }, 8)
+        yield* event("browsingContext.contextDestroyed", frame, 9)
+        yield* Effect.yieldNow
+        const failed = requests.findIndex((request) =>
+          request.method === "script.getRealms" && request.params.context === "F1"
+        )
+        assert(failed >= 0, "no script.getRealms request for F1")
+        yield* Deferred.fail(
+          requests.splice(failed, 1)[0]!.reply,
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "script.getRealms",
+              reason: "NoSuchFrame",
+              code: "no such frame",
+              description: "context unavailable"
+            })
+          })
+        )
+        yield* realms({ P1: [] }, 10)
+        assert.deepStrictEqual(
+          facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [fact.message.text] : []),
+          ["from-child"]
+        )
+        assert.isFalse(state.navigables.has("F1"))
+        assert.isFalse(state.realms.has("frame-main"))
+      }))
+
+    it.effect("does not hold or settle a late contextCreated for an adapter blank tab", () =>
+      Effect.gen(function*() {
+        const { event, requests, state } = yield* preloads()
+        Windows.of(state).blanks.add("B1")
+        let settles = 0
+        assert.isFalse(
+          Preloads.claim(state, "browsingContext.contextCreated", info("B1", "about:blank"), 1, () => {
+            settles++
+          })
+        )
+        assert.strictEqual(settles, 0)
+        assert.isFalse(Preloads.holding(state))
+        yield* event("browsingContext.contextCreated", info("B1", "about:blank"), 2)
+        yield* Effect.yieldNow
+        assert.isFalse(Preloads.holding(state))
+        assert.isFalse(state.navigables.has("B1"))
+        assert.strictEqual(requests.filter((request) => request.method === "browsingContext.getTree").length, 0)
+      }))
+
+    it.effect("reports a reconcile-refreshed parked tab at a non-blank URL as adopted on release", () =>
+      Effect.gen(function*() {
+        const reply = yield* Deferred.make<{ context: string }>()
+        const { event, facts, page, realms, state } = yield* preloads(Deferred.await(reply))
+        state.adopting = false
+        Windows.of(state).pages.set("C1", undefined)
+        const closing = yield* Contexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+        yield* Effect.yieldNow
+        yield* event("browsingContext.contextCreated", info("T1", "about:blank"), 1)
+        Tree.reconcile(state, { contexts: [info("C1", "about:blank"), info("T1", "https://example.com/loaded")] })
+        yield* state.buffer.flush
+        yield* Deferred.succeed(reply, { context: "spare" })
+        yield* Fiber.join(closing)
+        yield* state.buffer.flush
+        yield* realms({}, 2)
+        const id = state.navigables.get("T1")!.id
+        assert.deepStrictEqual(
+          facts.flatMap((fact) =>
+            fact._tag === "DocumentCommitted" && fact.navigable === id ? [fact.createdBy._tag] : []
+          ),
+          ["Adopted"]
+        )
+      }))
+
+    it.effect("keeps a privileged replacement announced before the rooted tree reply", () =>
+      Effect.gen(function*() {
+        const { event, refuse, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("script.realmCreated", windowRealm("previous"), 2)
+        yield* tree(["C1"], 3)
+        yield* event("browsingContext.contextCreated", info("P2"), 4)
+        yield* tree(["C1", "P1"], 5)
+        yield* event("script.realmDestroyed", { realm: "previous" }, 6)
+        yield* event("script.realmCreated", windowRealm("current"), 7)
+        yield* tree(["P1"], 8)
+        yield* refuse("script.getRealms")
+        assert.deepStrictEqual([state.realms.has("previous"), state.realms.has("current")], [false, true])
+      }))
+
+    it.effect("settles a parked tab on spare release without a later browser event", () =>
+      Effect.gen(function*() {
+        const reply = yield* Deferred.make<{ context: string }>()
+        const { event, page, state, tree } = yield* preloads(Deferred.await(reply))
+        Windows.of(state).pages.set("C1", undefined)
+        const closing = yield* Contexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+        yield* Effect.yieldNow
+        yield* event("browsingContext.contextCreated", info("T1", "about:blank"), 1)
+        yield* Deferred.succeed(reply, { context: "spare" })
+        yield* Fiber.join(closing)
+        yield* tree(["spare", "T1"], 2)
+        assert.isTrue(state.navigables.has("T1"))
+      }))
+
+    it.effect("installs a new host bridge on an existing tab whose rebuild realm query is pending", () =>
+      Effect.gen(function*() {
+        const { installed, realms, state } = yield* preloads()
+        Tree.reconcile(state, { contexts: [info("C1"), info("T1")] })
+        yield* state.buffer.flush
+        const preparing = yield* HostBridge.prepare(state, { _tag: "Browser" }, {
+          name: "new-channel",
+          token: "token",
+          scope: yield* Effect.scope,
+          captured: () => Effect.void,
+          receive: () => false,
+          ended: () => {},
+          failed: () => {}
+        }).pipe(Effect.forkChild)
+        yield* Effect.yieldNow
+        yield* realms({ T1: [windowRealm("existing-main", "T1")] }, 2)
+        yield* Fiber.join(preparing)
+        assert.include(installed, "existing-main")
+      }))
+
+    // Firefox's getBrowsingContextInfo serializes nested children with includeParentId: false.
+    const nestedTree = () => {
+      const { parent: _parent, ...frame } = info("F1", "https://example.com/frame")
+      return { ...info("P1"), children: [frame] }
+    }
+
+    it.effect("adopts the nested entries of a rooted preload tree as frames", () =>
+      Effect.gen(function*() {
+        const { event, realms, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* tree(["C1"], 2)
+        yield* event("browsingContext.contextCreated", info("P2"), 3)
+        yield* tree(["C1", "P1"], 4)
+        yield* tree([nestedTree()], 5)
+        yield* realms({}, 6)
+        assert.strictEqual(state.navigables.get("F1")?.parent?.bidi, "P1")
+      }))
+
+    it.effect("restores a nested frame's parent from its position in the resync tree", () =>
+      Effect.gen(function*() {
+        const { state } = yield* preloads()
+        Tree.reconcile(state, { contexts: [info("C1"), nestedTree()] })
+        assert.strictEqual(state.navigables.get("F1")?.parent?.bidi, "P1")
+      }))
+
+    it.effect("reports the existing nonblank document of an adopted preload as adopted", () =>
+      Effect.gen(function*() {
+        const { event, facts, realms, state, tree } = yield* preloads()
+        // The connection's initial rebuild is over before Firefox makes this tab.
+        state.adopting = false
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* tree(["C1"], 2)
+        yield* event("browsingContext.contextCreated", info("P2"), 3)
+        yield* tree(["C1", "P1"], 4)
+        yield* tree(["P1"], 5)
+        yield* realms({}, 6)
+        const id = state.navigables.get("P1")!.id
+        assert.deepStrictEqual(
+          facts.flatMap((fact) =>
+            fact._tag === "DocumentCommitted" && fact.navigable === id ? [fact.createdBy._tag] : []
+          ),
+          ["Adopted"]
+        )
+      }))
+
+    it.effect("hides a preload the tree doesn't list, and adds it once a later tree lists it as a tab", () =>
+      Effect.gen(function*() {
+        const { event, pages, realms, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        assert.isFalse(state.navigables.has("P1"), "a possible preload entered the model before its tree")
+        yield* tree(["C1"], 2)
+        yield* event("browsingContext.load", { context: "P1", navigation: null, timestamp: 0, url: "about:newtab" }, 3)
+        assert.isFalse(state.navigables.has("P1"), "the hidden preload entered the model")
+        // Firefox's new-tab command makes P1 a tab without an event, and preloads the window's next browser
+        yield* event("browsingContext.contextCreated", info("P2"), 4)
+        yield* tree(["C1", "P1"], 5)
+        // Adopted from a snapshot of its own
+        yield* tree([info("P1")], 6)
+        yield* realms({}, 7)
+        assert.isTrue(state.navigables.has("P1"), "the preload a tab took wasn't added")
+        assert.isFalse(state.navigables.has("P2"))
+        assert.deepStrictEqual(pages(), ["about:newtab"])
+      }))
+
+    it.effect("asks for a tree when a hidden preload navigates away from its own page, and adds it at its snapshot's document", () =>
+      Effect.gen(function*() {
+        const { event, realms, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* tree(["C1"], 2)
+        const navigation = { context: "P1", navigation: "N1", timestamp: 0, url: "https://example.com/" }
+        yield* event("browsingContext.navigationStarted", navigation, 3)
+        assert.isFalse(state.navigables.has("P1"), "a navigation alone added the hidden preload")
+        yield* event("browsingContext.navigationCommitted", navigation, 4)
+        yield* tree(["C1", "P1"], 5)
+        yield* tree([info("P1", navigation.url)], 6)
+        yield* realms({}, 7)
+        assert.strictEqual(state.navigables.get("P1")?.document?.url, navigation.url)
+      }))
+
+    it.effect("adds a real default-context blank tab with its navigation and main realm once its tree lists it", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("T1", "about:blank"), 1)
+        assert.isFalse(state.navigables.has("T1"), "a possible preload entered the model before its tree")
+        yield* event("script.realmCreated", { realm: "T1-blank", type: "window", context: "T1", origin: "null" }, 2)
+        const navigation = { context: "T1", navigation: "N1", timestamp: 0, url: "https://example.com/" }
+        yield* event("browsingContext.navigationStarted", navigation, 4)
+        yield* event("script.realmDestroyed", { realm: "T1-blank" }, 5)
+        yield* event("script.realmCreated", {
+          realm: "T1-main",
+          type: "window",
+          context: "T1",
+          origin: "https://example.com"
+        }, 6)
+        yield* event("browsingContext.navigationCommitted", navigation, 7)
+        // Received before the navigation, applied after it
+        yield* tree(["C1", info("T1", "about:blank")], 3)
+        const tab = state.navigables.get("T1")
+        assert.strictEqual(tab?.document?.url, navigation.url)
+        assert.isTrue(state.realms.has("T1-main"), "the tab lost its main realm")
+        assert.isFalse(state.realms.get("T1-blank")?.ended === false, "the tab kept its replaced realm")
+      }))
+
+    it.effect("adds a context announced at about:newtab that the tree lists", () =>
+      Effect.gen(function*() {
+        const { event, pages, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("T1"), 1)
+        yield* tree(["C1", "T1"], 2)
+        assert.isTrue(state.navigables.has("T1"))
+        assert.deepStrictEqual(pages(), ["about:newtab"])
+      }))
+
+    it.effect("leaves a candidate announced after the tree was received for its own tree", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("browsingContext.contextCreated", info("T2"), 3)
+        // P1's tree, received before T2's announcement, can't settle T2
+        yield* tree(["C1"], 2)
+        yield* tree(["C1", "T2"], 4)
+        assert.isFalse(state.navigables.has("P1"))
+        assert.isTrue(state.navigables.has("T2"), "a tab announced after a tree was hidden by it")
+      }))
+
+    it.effect("ignores a preload destroyed while held, and a hidden one's end", () =>
+      Effect.gen(function*() {
+        const { event, facts, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("browsingContext.contextDestroyed", info("P1"), 2)
+        yield* tree(["C1"], 3)
+        yield* event("browsingContext.contextCreated", info("P2"), 4)
+        yield* tree(["C1"], 5)
+        yield* event("browsingContext.contextDestroyed", info("P2"), 6)
+        // A rebuild that no longer lists P2 doesn't revive or end it
+        Tree.reconcile(state, { contexts: [info("C1", "about:blank")] })
+        assert.isFalse(state.navigables.has("P1"))
+        assert.isFalse(state.navigables.has("P2"))
+        assert.deepStrictEqual(
+          facts.filter((fact) => fact._tag === "PageAdded" || fact._tag === "NavigableRemoved").map((fact) =>
+            fact._tag
+          ),
+          ["PageAdded"]
+        )
+      }))
+
+    it.effect("holds a preload announced at about:blank after its new-tab navigation starts", () =>
+      Effect.gen(function*() {
+        const { event, state } = yield* preloads()
+        // Firefox can start the preload's navigation before announcing its still-blank context.
+        yield* event("browsingContext.navigationStarted", {
+          context: "P1",
+          navigation: "N1",
+          timestamp: 0,
+          url: "about:newtab",
+          userContext: null
+        }, 1)
+        yield* event("browsingContext.contextCreated", info("P1", "about:blank"), 2)
+        assert.isFalse(state.navigables.has("P1"), "a still-blank hidden preload entered the model")
+      }))
+
+    it.effect("ignores the unannounced startup preload's navigation and realm events", () =>
+      Effect.gen(function*() {
+        const { event, state } = yield* preloads()
+        const navigation = {
+          context: "startup-preload",
+          navigation: "N1",
+          timestamp: 0,
+          url: "about:newtab",
+          userContext: null
+        }
+        yield* event("browsingContext.navigationStarted", navigation, 1)
+        yield* event("script.realmCreated", {
+          realm: "startup-realm",
+          type: "window",
+          context: "startup-preload",
+          origin: "null"
+        }, 2)
+        yield* event("browsingContext.navigationCommitted", navigation, 3)
+        yield* event("browsingContext.domContentLoaded", navigation, 4)
+        yield* event("browsingContext.load", navigation, 5)
+        assert.isFalse(state.navigables.has("startup-preload"))
+        assert.isFalse(state.realms.has("startup-realm"))
+      }))
+
+    it.effect("adopts the main realm a hidden preload's snapshot reports when a tab takes it", () =>
+      Effect.gen(function*() {
+        const { event, realms, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* tree(["C1"], 2)
+        yield* event("script.realmCreated", {
+          realm: "preload-realm",
+          type: "window",
+          context: "P1",
+          origin: "null"
+        }, 3)
+        yield* event("browsingContext.contextCreated", info("P2"), 4)
+        yield* tree(["C1", "P1"], 5)
+        yield* tree([info("P1")], 6)
+        // Announced while hidden, so dropped, and reported by the snapshot
+        yield* realms({ P1: [{ realm: "preload-realm", type: "window", context: "P1", origin: "null" }] }, 7)
+        assert.isTrue(state.realms.has("preload-realm"), "the adopted tab lost its existing main realm")
+      }))
+
+    it.effect("drops a hidden preload's recording, and adopts it from a snapshot with its realms and later events", () =>
+      Effect.gen(function*() {
+        const { event, realms, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        // Recorded while it settles, dropped once the tree hides it
+        yield* event("script.realmCreated", { realm: "recorded", type: "window", context: "P1", origin: "null" }, 2)
+        yield* tree(["C1"], 3)
+        yield* event("browsingContext.contextCreated", info("P2"), 4)
+        yield* tree(["C1", "P1"], 5)
+        assert.isFalse(state.navigables.has("P1"), "a hidden preload was adopted before its snapshot")
+        yield* tree([info("P1")], 6)
+        // Received after the snapshot's tree, while its realms are asked for
+        const navigation = { context: "P1", navigation: "N1", timestamp: 0, url: "https://example.com/" }
+        yield* event("browsingContext.navigationStarted", navigation, 7)
+        yield* event("browsingContext.navigationCommitted", navigation, 8)
+        assert.isFalse(state.navigables.has("P1"), "a context was adopted before its snapshot's realms")
+        yield* realms({ P1: [{ realm: "snapshot", type: "window", context: "P1", origin: "null" }] }, 9)
+        assert.isTrue(state.realms.has("snapshot"), "the snapshot's realm wasn't added")
+        assert.isFalse(state.realms.has("recorded"), "a hidden preload's recording was replayed")
+        assert.strictEqual(state.navigables.get("P1")?.document?.url, navigation.url)
+      }))
+
+    it.effect("adds a context first seen in a rebuild's tree with its realms", () =>
+      Effect.gen(function*() {
+        const { realms, state } = yield* preloads()
+        Tree.reconcile(state, { contexts: [info("C1", "about:blank"), info("T1", "https://example.com/")] })
+        yield* state.buffer.flush
+        yield* realms({
+          T1: [{ realm: "rebuilt", type: "window", context: "T1", origin: "https://example.com" }]
+        }, 1)
+        assert.strictEqual(state.realms.get("rebuilt")?.navigable, state.navigables.get("T1"))
+      }))
+
+    it.effect("does not revive a held frame destroyed after the settle tree was received", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        const frame = { ...info("F1", "about:blank"), parent: "T1" as BrowsingContext.BrowsingContext }
+        yield* event("browsingContext.contextCreated", info("T1"), 1)
+        yield* event("browsingContext.contextCreated", frame, 2)
+        // buffer.run applies after events received since the tree reply as well.
+        yield* event("browsingContext.contextDestroyed", frame, 4)
+        yield* tree(["C1", { ...info("T1"), children: [frame] }], 3)
+        assert.isTrue(state.navigables.has("T1"))
+        assert.isFalse(state.navigables.has("F1"), "the stale tree revived the destroyed frame")
+      }))
+
+    it.effect("keeps a real tab's navigation folded after the settle tree was received", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("T1"), 1)
+        const navigation = { context: "T1", navigation: "N1", timestamp: 0, url: "https://example.com/" }
+        yield* event("browsingContext.navigationStarted", navigation, 3)
+        yield* event("browsingContext.navigationCommitted", navigation, 4)
+        yield* tree(["C1", "T1"], 2)
+        assert.strictEqual(state.navigables.get("T1")!.document!.url, navigation.url)
+      }))
+
+    it.effect("does not revive a held tab destroyed after the settle tree was received", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("T1"), 1)
+        yield* event("browsingContext.contextDestroyed", info("T1"), 3)
+        yield* tree(["C1", "T1"], 2)
+        assert.isFalse(state.navigables.has("T1"))
+      }))
+
+    it.effect("replays held network, console and prompt events exactly once", () =>
+      Effect.gen(function*() {
+        const { event, state, tree, facts } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("script.realmCreated", {
+          realm: "held-main",
+          type: "window",
+          context: "P1",
+          origin: "null"
+        }, 2)
+        yield* event("network.beforeRequestSent", {
+          context: "P1",
+          navigation: null,
+          timestamp: 0,
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: "held-request", url: "https://example.com/", method: "GET", headers: [], bodySize: 0 }
+        }, 3)
+        yield* event("log.entryAdded", {
+          type: "console",
+          method: "log",
+          level: "info",
+          text: "held-log",
+          args: [],
+          timestamp: 0,
+          source: { context: "P1", realm: "held-main" }
+        }, 4)
+        yield* event("browsingContext.userPromptOpened", {
+          context: "P1",
+          type: "alert",
+          message: "held-prompt",
+          defaultValue: ""
+        }, 5)
+        const selected = () =>
+          facts.filter((fact) => ["RequestSent", "ConsoleMessage", "ObligationOpened"].includes(fact._tag))
+        assert.isEmpty(selected())
+        yield* tree(["C1", "P1"], 6)
+        assert.deepStrictEqual(selected().map((fact) => fact._tag), [
+          "RequestSent",
+          "ConsoleMessage",
+          "ObligationOpened"
+        ])
+        Tree.reconcile(state, { contexts: [info("C1", "about:blank"), info("P1")] })
+        assert.strictEqual(selected().length, 3)
+      }))
+
+    it.effect("holds a dedicated worker until its recorded owner is adopted", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("script.realmCreated", {
+          realm: "held-main",
+          type: "window",
+          context: "P1",
+          origin: "https://example.com"
+        }, 2)
+        yield* event("script.realmCreated", {
+          realm: "held-worker",
+          type: "dedicated-worker",
+          owners: ["held-main"],
+          origin: "https://example.com/worker.js"
+        }, 3)
+        assert.isFalse(state.realms.has("held-worker"), "the worker escaped before its page was adopted")
+        yield* tree(["C1", "P1"], 4)
+        const worker = state.realms.get("held-worker")!
+        assert.strictEqual(worker.owner, state.realms.get("held-main"))
+        assert.strictEqual(state.workerPages.get(worker), state.navigables.get("P1"))
+      }))
+
+    it.effect("records a held page's blank frame while an internal blank tab is being created", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        Windows.of(state).pending = 1
+        yield* event("browsingContext.contextCreated", {
+          ...info("F1", "about:blank"),
+          parent: "P1"
+        }, 2)
+        Windows.of(state).pending = 0
+        yield* tree(["C1", "P1"], 3)
+        assert.isTrue(state.navigables.has("F1"), "the pending internal tab bypassed recording of the frame")
+      }))
+
+    it.effect("uses the resync tree's current document when adopting a recorded context", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* tree(["C1"], 2)
+        // A lost resync discards events through its snapshot; the snapshot has the later navigation.
+        Tree.reconcile(state, { contexts: [info("C1", "about:blank"), info("P1", "https://example.com/current")] })
+        assert.strictEqual(state.navigables.get("P1")!.document!.url, "https://example.com/current")
+      }))
+
+    it.effect("adds a hidden preload a rebuild from the tree lists", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* tree(["C1"], 2)
+        Tree.reconcile(state, { contexts: [info("C1", "about:blank"), info("P1")] })
+        assert.isTrue(state.navigables.has("P1"))
+        // Its end now closes it as a page
+        yield* event("browsingContext.contextDestroyed", info("P1"), 3)
+        assert.isFalse(state.navigables.has("P1"))
+      }))
+  })
+
+  it.effect("does not add two spares when a popup closes during its owned window's spare creation", () =>
+    Effect.gen(function*() {
+      const requested = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      const secondStarted = yield* Deferred.make<void>()
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const popup = { ...info("C2"), originalOpener: "C1" as BrowsingContext.BrowsingContext }
+      const tabs = [info("C1"), popup]
+      let creates = 0
+      const world = yield* withPage({
+        "browsingContext.getTree": Effect.sync(() => ({ contexts: [...tabs] })),
+        "browsingContext.create": Effect.gen(function*() {
+          const context = `blank-${++creates}`
+          if (creates === 1) {
+            yield* Deferred.succeed(requested, undefined)
+            yield* Deferred.await(answer)
+          }
+          tabs.push(info(context))
+          return { context }
+        }),
+        "browsingContext.close": {}
+      })
+      const { state } = world
+      // An attached Firefox can open popups as tabs in their opener's window.
+      const opened = Tree.addNavigable(state, popup, false)!
+      Windows.of(state).pages.set("C1", undefined)
+      const first = yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      yield* Deferred.await(requested)
+      const second = yield* Effect.gen(function*() {
+        yield* Deferred.succeed(secondStarted, undefined)
+        yield* Contexts.closePage(state, opened.id, { runBeforeUnload: false })
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(secondStarted)
+      yield* Effect.yieldNow
+      yield* Deferred.succeed(answer, undefined)
+      yield* Fiber.join(first)
+      yield* Fiber.join(second)
+      assert.strictEqual(creates, 1, "one physical window must not acquire two reusable spare tabs")
+    }))
+
+  it.effect("does not add two spares when an owned window's page closes during its popup's tab count", () =>
+    Effect.gen(function*() {
+      const counting = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const popup = { ...info("C2"), originalOpener: "C1" as BrowsingContext.BrowsingContext }
+      const tabs = [info("C1"), popup]
+      let creates = 0
+      const world = yield* withPage({
+        "browsingContext.getTree": Effect.gen(function*() {
+          const contexts = [...tabs]
+          yield* Deferred.succeed(counting, undefined)
+          yield* Deferred.await(answer)
+          return { contexts }
+        }),
+        "browsingContext.create": Effect.sync(() => {
+          const context = `blank-${++creates}`
+          tabs.push(info(context))
+          return { context }
+        }),
+        "browsingContext.close": {}
+      })
+      const { state } = world
+      const opened = Tree.addNavigable(state, popup, false)!
+      Windows.of(state).pages.set("C1", undefined)
+      const first = yield* Contexts.closePage(state, opened.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      yield* Deferred.await(counting)
+      const second = yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      while (state.navigables.get("C1")!.closePreparing !== true) yield* Effect.yieldNow
+      yield* Deferred.succeed(answer, undefined)
+      yield* Fiber.join(first)
+      yield* Fiber.join(second)
+      assert.strictEqual(creates, 1, "one physical window must not acquire two reusable spare tabs")
+      assert.strictEqual(Windows.of(state).pages.get("C1"), "blank-1", "the owned page keeps its window")
+    }))
+
+  it.effect("closes a window's blank tab whose creation is in flight as Strider disconnects", () =>
+    Effect.gen(function*() {
+      const requested = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      const world = yield* withPage({
+        "browsingContext.create": Deferred.succeed(requested, undefined).pipe(
+          Effect.andThen(Deferred.await(answer)),
+          Effect.as({ context: "blank" })
+        )
+      })
+      const { commands, state } = world
+      Windows.of(state).pages.set("C1", undefined)
+      // The close waits for the blank tab's creation, and then for its own reply
+      const page = yield* Effect.forkChild(
+        Contexts.closePage(state, world.page.id, { runBeforeUnload: false }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(requested)
+      const closing = yield* Effect.forkChild(Windows.closeAll(state))
+      yield* Effect.yieldNow
+      const closed = () =>
+        commands.flatMap((command) =>
+          command.method === "browsingContext.close" ? [(command.params as { context: string }).context] : []
+        )
+      assert.isUndefined(closing.pollUnsafe(), "the disconnect must wait for the blank tab's creation")
+      assert.notInclude(closed(), "blank")
+      yield* Deferred.succeed(answer, undefined)
+      yield* Fiber.join(closing)
+      yield* Fiber.join(page)
+      assert.include(closed(), "blank", "the blank tab created during the disconnect must close")
+    }))
+
+  it.effect("returns from a close without the beforeunload prompt once the browser answers it", () =>
+    Effect.gen(function*() {
+      const requested = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      const world = yield* withPage({
+        // The browser has another tab, so the page's close isn't of its last one
+        "browsingContext.getTree": { contexts: [{ context: "C1" }, { context: "other" }] },
+        "browsingContext.close": Deferred.succeed(requested, undefined).pipe(Effect.andThen(Deferred.await(answer)))
+      })
+      const closing = yield* Effect.forkChild(
+        Contexts.closePage(world.state, world.page.id, { runBeforeUnload: false }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(requested)
+      yield* Effect.yieldNow
+      assert.isUndefined(closing.pollUnsafe(), "the close returned before the browser answered it")
+      yield* Deferred.succeed(answer, undefined)
+      yield* Fiber.join(closing)
+    }))
+
+  it.effect("keeps the active document usable after prospective realms are destroyed without commit", () =>
+    Effect.gen(function*() {
+      const { document, page, realm, state } = yield* withPage({
+        "script.evaluate": { type: "success", realm: "active-tools", result: { type: "number", value: 0 } }
+      })
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      const created = (id: string, sandbox?: string) =>
+        handlers.apply("script.realmCreated", {
+          realm: id,
+          context: page.bidi,
+          type: "window",
+          origin: "null",
+          sandbox
+        }, { state })
+      const navigation = { context: page.bidi, navigation: "aborted", url: "http://next.example/", timestamp: 1 }
+      handlers.apply("browsingContext.navigationStarted", navigation, { state })
+      // A lifecycle boundary probe, not a replay of the recorded navigation.
+      created("prospective-main")
+      created("prospective-tools", "tools")
+      handlers.apply("script.realmDestroyed", { realm: "prospective-main" }, { state })
+      handlers.apply("script.realmDestroyed", { realm: "prospective-tools" }, { state })
+      handlers.apply("browsingContext.navigationAborted", navigation, { state })
+      created("active-tools", "tools")
+      yield* state.buffer.flush
+      assert.strictEqual(page.document, document)
+      assert.isEmpty(page.pendingRealms)
+      assert.strictEqual(yield* Evaluation.realm(state, document.id, { _tag: "Main" }), realm.id)
+      assert.strictEqual(
+        yield* Evaluation.realm(state, document.id, { _tag: "Isolated", name: "tools" }),
+        state.realms.get("active-tools")!.id
+      )
+    }))
+
+  it.effect("takes a main realm for the same window when nothing could commit another document", () =>
+    Effect.gen(function*() {
+      const { document, page, realm, state } = yield* withPage({
+        "script.evaluate": { type: "success", realm: "tools-again", result: { type: "number", value: 0 } }
+      })
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const created = (id: string, sandbox?: string) =>
+        handlers.apply("script.realmCreated", {
+          realm: id,
+          context: page.bidi,
+          type: "window",
+          origin: "null",
+          sandbox
+        }, { state })
+      created("tools", "tools")
+      // A link navigation that became a download, then Firefox's new realm for the same window
+      const navigation = { context: page.bidi, navigation: "N1", url: "http://127.0.0.1/download", timestamp: 1 }
+      handlers.apply("browsingContext.navigationStarted", navigation, { state })
+      handlers.apply("browsingContext.downloadWillBegin", {
+        ...navigation,
+        download: "D1",
+        suggestedFilename: "file.txt"
+      }, { state })
+      created("same-window")
+      created("tools-again", "tools")
+      yield* state.buffer.flush
+      assert.strictEqual(page.document, document)
+      assert.isEmpty(page.pendingRealms)
+      assert.isTrue(realm.ended)
+      assert.isTrue(state.realms.get("tools") === undefined)
+      assert.strictEqual(
+        yield* Evaluation.realm(state, document.id, { _tag: "Main" }),
+        state.realms.get("same-window")!.id
+      )
+      assert.strictEqual(
+        yield* Evaluation.realm(state, document.id, { _tag: "Isolated", name: "tools" }),
+        state.realms.get("tools-again")!.id
+      )
+    }))
+
+  /** Announces a dedicated worker as Firefox does, naming the realm that started it. */
+  const startWorker = (handlers: Kit.Handlers<State.Event>, state: State.State, realm: string, owner: string) =>
+    handlers.apply("script.realmCreated", {
+      realm,
+      type: "dedicated-worker",
+      origin: `http://127.0.0.1/${realm}.js`,
+      owners: [owner]
+    }, { state })
+
+  for (
+    const [ending, reason] of [
+      ["realm is destroyed", new Target.RealmDestroyed({})],
+      ["page's context is destroyed", new Target.PageClosed({ by: "script" })]
+    ] as const
+  ) {
+    it.effect(`ends a realm's dedicated workers, and theirs, once when its ${ending}`, () =>
+      Effect.gen(function*() {
+        const { facts, page, realm, state } = yield* withPage()
+        const handlers = Contexts.register(Evaluation.register(Kit.handlers<State.Event>()))
+        startWorker(handlers, state, "outer", realm.bidi)
+        startWorker(handlers, state, "nested", "outer")
+        // Its owner is a realm the adapter never heard of
+        startWorker(handlers, state, "stranger", "unknown")
+        const outer = state.realms.get("outer")!
+        const nested = state.realms.get("nested")!
+        const stranger = state.realms.get("stranger")!
+        if (ending === "realm is destroyed") {
+          handlers.apply("script.realmDestroyed", { realm: realm.bidi }, { state })
+        } else {
+          handlers.apply("browsingContext.contextDestroyed", {
+            context: page.bidi,
+            url: "about:blank",
+            userContext: "default",
+            originalOpener: null,
+            children: null
+          }, { state })
+        }
+        // Firefox can still report one's end after its owner's
+        handlers.apply("script.realmDestroyed", { realm: "nested" }, { state })
+        handlers.apply("script.realmDestroyed", { realm: "outer" }, { state })
+        yield* state.buffer.flush
+        assert.deepStrictEqual(
+          facts.flatMap((fact) => fact._tag === "RealmRemoved" ? [[fact.realm, fact.reason]] : []),
+          [[nested.id, reason], [outer.id, reason], [realm.id, reason]]
+        )
+        assert.isFalse(stranger.ended)
+        assert.deepStrictEqual([...state.realms.keys()], ["stranger"])
+        assert.strictEqual(state.workerPages.size, 0)
+      }))
+  }
+
+  it.effect("ends a dedicated worker whose owner ends before its document commits", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = Evaluation.register(Kit.handlers<State.Event>())
+      handlers.apply("script.realmCreated", {
+        realm: "next",
+        context: page.bidi,
+        type: "window",
+        origin: "http://next.example"
+      }, { state })
+      startWorker(handlers, state, "worker", "next")
+      const worker = state.realms.get("worker")!
+      handlers.apply("script.realmDestroyed", { realm: "next" }, { state })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.flatMap((fact) => fact._tag === "RealmRemoved" ? [fact.realm] : []),
+        [worker.id]
+      )
+      assert.isFalse(realm.ended)
+    }))
+
+  it.effect("keeps a window's dedicated workers when a download leaves it under a new realm", () =>
+    Effect.gen(function*() {
+      const { page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      startWorker(handlers, state, "worker", realm.bidi)
+      const worker = state.realms.get("worker")!
+      const navigation = { context: page.bidi, navigation: "N1", url: "http://127.0.0.1/download", timestamp: 1 }
+      handlers.apply("browsingContext.navigationStarted", navigation, { state })
+      handlers.apply("browsingContext.downloadWillBegin", {
+        ...navigation,
+        download: "D1",
+        suggestedFilename: "file.txt"
+      }, { state })
+      handlers.apply("script.realmCreated", {
+        realm: "same-window",
+        context: page.bidi,
+        type: "window",
+        origin: "null"
+      }, { state })
+      assert.isTrue(realm.ended)
+      assert.isFalse(worker.ended)
+      handlers.apply("script.realmDestroyed", { realm: "same-window" }, { state })
+      assert.isTrue(worker.ended)
+    }))
+
+  it.effect("keeps a worker when a download gives its window a new realm before navigate replies", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<void>()
+      const url = "http://127.0.0.1/download"
+      const { page, realm, state } = yield* withPage({
+        "browsingContext.navigate": Deferred.succeed(sent, undefined).pipe(
+          Effect.andThen(Deferred.await(reply)),
+          Effect.as({ navigation: "N1", url })
+        )
+      }, {
+        "script.callFunction": () =>
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "script.callFunction",
+              reason: "NoSuchFrame",
+              code: "no such frame",
+              description: "Realm with id R1 not found"
+            })
+          })
+      })
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      startWorker(handlers, state, "worker", realm.bidi)
+      const worker = state.realms.get("worker")!
+      const navigate = yield* Navigation.navigate(state, page.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(sent)
+      const navigation = { context: page.bidi, navigation: "N1", url, timestamp: 1 }
+      handlers.apply("browsingContext.navigationStarted", navigation, { state })
+      handlers.apply("browsingContext.downloadWillBegin", {
+        ...navigation,
+        download: "D1",
+        suggestedFilename: "file.txt"
+      }, { state })
+      handlers.apply("script.realmCreated", {
+        realm: "same-window",
+        context: page.bidi,
+        type: "window",
+        origin: "null"
+      }, { state })
+      yield* Deferred.succeed(reply, undefined)
+      yield* Fiber.join(navigate)
+      // Firefox rejects a call addressed to the old window id while the worker continues running.
+      yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => document.URL",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.flip)
+      assert.isFalse(worker.ended, "the download left the worker running")
+      handlers.apply("script.realmDestroyed", { realm: "same-window" }, { state })
+      assert.isTrue(worker.ended, "the worker ends with the surviving window")
+    }))
+
+  for (const outcome of ["a download", "no content"] as const) {
+    it.effect(`takes a window's new realm that came during a navigation that ended as ${outcome}`, () =>
+      Effect.gen(function*() {
+        const { document, page, realm, state } = yield* withPage()
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        startWorker(handlers, state, "worker", realm.bidi)
+        const worker = state.realms.get("worker")!
+        const start = (navigation: string, url: string, timestamp: number) => {
+          const params = { context: page.bidi, navigation, url, timestamp }
+          handlers.apply("browsingContext.navigationStarted", params, { state })
+          return params
+        }
+        const download = (params: ReturnType<typeof start>) =>
+          handlers.apply("browsingContext.downloadWillBegin", {
+            ...params,
+            download: params.navigation,
+            suggestedFilename: "file.txt"
+          }, { state })
+        download(start("N1", "http://127.0.0.1/download", 1))
+        const second = start("N2", "http://127.0.0.1/second", 2)
+        handlers.apply("script.realmCreated", {
+          realm: "same-window",
+          context: page.bidi,
+          type: "window",
+          origin: "null"
+        }, { state })
+        const next = state.realms.get("same-window")!
+        assert.isTrue(next.pending, "the second navigation could commit the realm's document")
+        if (outcome === "a download") download(second)
+        else {
+          Tree.endNavigation(
+            state,
+            state.navigations.get("N2")!,
+            { _tag: "NoContent", status: 204, response: Option.none() },
+            "test"
+          )
+        }
+        assert.isEmpty(page.pendingRealms)
+        assert.deepStrictEqual([...document.realms], [next])
+        assert.isTrue(realm.ended)
+        assert.isFalse(worker.ended)
+        assert.strictEqual(worker.owner, next)
+        handlers.apply("script.realmDestroyed", { realm: "same-window" }, { state })
+        assert.isTrue(worker.ended)
+      }))
+  }
+
+  for (const outcome of ["a fragment navigation", "a 204 response"] as const) {
+    it.effect(`keeps the window and its worker when a download listener starts a goto ending in ${outcome}`, () =>
+      Effect.gen(function*() {
+        const sent = yield* Deferred.make<void>()
+        const { document, page, realm, state } = yield* withPage({
+          "browsingContext.navigate": Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+        }, {
+          "script.callFunction": () =>
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: "script.callFunction",
+                reason: "NoSuchFrame",
+                code: "no such frame",
+                description: "Realm with id R1 not found"
+              })
+            })
+        })
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        startWorker(handlers, state, "worker", realm.bidi)
+        const worker = state.realms.get("worker")!
+        const first = { context: page.bidi, navigation: "N1", url: "http://127.0.0.1/download", timestamp: 1 }
+        event("browsingContext.navigationStarted", first)
+        event("browsingContext.downloadWillBegin", { ...first, download: "D1", suggestedFilename: "file.txt" })
+
+        // A Download.next listener starts a second goto before the adapter folds the window's new realm.
+        const url = outcome === "a fragment navigation" ? "about:blank#second" : "http://127.0.0.1/204"
+        const second = yield* Navigation.navigate(state, page.id, url, {
+          referrer: Option.none(),
+          referrerPolicy: Option.none()
+        }).pipe(Effect.forkChild)
+        yield* Deferred.await(sent)
+        event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+        const navigation = { context: page.bidi, navigation: "N2", url, timestamp: 2 }
+        if (outcome === "a fragment navigation") {
+          event("browsingContext.fragmentNavigated", navigation)
+        } else {
+          event("browsingContext.navigationStarted", navigation)
+          yield* Evaluation.evaluate(state, realm.id, {
+            functionDeclaration: "() => document.URL",
+            arguments: [],
+            awaitPromise: true,
+            result: "value",
+            userActivation: false
+          }).pipe(Effect.flip)
+          Tree.endNavigation(state, state.navigations.get("N2")!, {
+            _tag: "NoContent",
+            status: 204,
+            response: Option.none()
+          }, "bidi:network.fetchError")
+        }
+        yield* Fiber.join(second)
+        assert.isFalse(worker.ended, "the window kept its dedicated worker")
+        assert.strictEqual(
+          yield* Evaluation.realm(state, document.id, { _tag: "Main" }),
+          state.realms.get("same-window")!.id
+        )
+        event("script.realmDestroyed", { realm: "same-window" })
+        assert.isTrue(worker.ended)
+      }))
+  }
+
+  const noSuchFrameCall = {
+    "script.callFunction": () =>
+      new Protocol.ProtocolError({
+        reason: new Protocol.Rejected({
+          method: "script.callFunction",
+          reason: "NoSuchFrame",
+          code: "no such frame",
+          description: "Realm with id R1 not found"
+        })
+      })
+  }
+
+  const rejectCall = (state: State.State, realm: Target.RealmId) =>
+    Evaluation.evaluate(state, realm, {
+      functionDeclaration: "() => document.URL",
+      arguments: [],
+      awaitPromise: true,
+      result: "value",
+      userActivation: false
+    }).pipe(Effect.flip)
+
+  for (const timing of ["while the window is displaced", "after the window recovers"] as const) {
+    it.effect(`attributes a new worker to its page when Firefox names the old window ${timing}`, () =>
+      Effect.gen(function*() {
+        const { page, realm, state } = yield* withPage({}, noSuchFrameCall)
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+        event("browsingContext.navigationStarted", download)
+        event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+        if (timing === "while the window is displaced") {
+          event("browsingContext.navigationStarted", {
+            context: page.bidi,
+            navigation: "second",
+            url: "http://example.test/204",
+            timestamp: 2
+          })
+        }
+        event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+        if (timing === "while the window is displaced") yield* rejectCall(state, realm.id)
+
+        // Firefox still uses the first realm ID in owners, even for a worker created by evaluating in the new realm.
+        startWorker(handlers, state, "late", realm.bidi)
+        startWorker(handlers, state, "nested", "late")
+        const late = state.realms.get("late")!
+        const nested = state.realms.get("nested")!
+        assert.strictEqual(state.workerPages.get(late)?.id, page.id)
+        assert.strictEqual(state.workerPages.get(nested)?.id, page.id)
+        if (timing === "while the window is displaced") {
+          Tree.endNavigation(state, state.navigations.get("second")!, {
+            _tag: "NoContent",
+            status: 204,
+            response: Option.none()
+          }, "bidi:network.fetchError")
+        }
+        assert.isFalse(late.ended)
+        event("script.realmDestroyed", { realm: "same-window" })
+        assert.isTrue(late.ended)
+        assert.isTrue(nested.ended)
+      }))
+  }
+
+  it.effect("preserves older worker owner aliases across chained download displacements and recoveries", () =>
+    Effect.gen(function*() {
+      const { document, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const firstDownload = { context: page.bidi, navigation: "d1", url: "http://example.test/file1", timestamp: 1 }
+      event("browsingContext.navigationStarted", firstDownload)
+      event("browsingContext.downloadWillBegin", { ...firstDownload, download: "D1", suggestedFilename: "file1.txt" })
+      event("script.realmCreated", { realm: "same-window-1", context: page.bidi, type: "window", origin: "null" })
+      const firstRecovered = state.realms.get("same-window-1")!
+      assert.isTrue(firstRecovered.aliases.has(realm.bidi))
+      assert.strictEqual(state.realmAliases.get(realm.bidi), firstRecovered)
+
+      // A second download overlaps a 204 navigation and displaces the first recovered realm.
+      const secondDownload = { context: page.bidi, navigation: "d2", url: "http://example.test/file2", timestamp: 2 }
+      event("browsingContext.navigationStarted", secondDownload)
+      event("browsingContext.downloadWillBegin", { ...secondDownload, download: "D2", suggestedFilename: "file2.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "n204",
+        url: "http://example.test/204",
+        timestamp: 3
+      })
+      event("script.realmCreated", { realm: "same-window-2", context: page.bidi, type: "window", origin: "null" })
+      yield* rejectCall(state, firstRecovered.id)
+
+      // A delayed destruction for the first alias must not end the currently displaced realm.
+      event("script.realmDestroyed", { realm: realm.bidi })
+      assert.isTrue(state.displacedRealms.has(firstRecovered.bidi))
+      assert.isTrue(state.displacedRealms.has(realm.bidi))
+
+      startWorker(handlers, state, "while-displaced", realm.bidi)
+      const whileDisplaced = state.realms.get("while-displaced")!
+      assert.strictEqual(state.workerPages.get(whileDisplaced)?.id, page.id)
+
+      Tree.endNavigation(state, state.navigations.get("n204")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      const secondRecovered = state.realms.get("same-window-2")!
+      assert.strictEqual(yield* Evaluation.realm(state, document.id, { _tag: "Main" }), secondRecovered.id)
+      assert.isTrue(secondRecovered.aliases.has(realm.bidi))
+      assert.isTrue(secondRecovered.aliases.has(firstRecovered.bidi))
+      assert.strictEqual(state.realmAliases.get(realm.bidi), secondRecovered)
+      assert.strictEqual(state.realmAliases.get(firstRecovered.bidi), secondRecovered)
+      assert.isEmpty([...state.displacedRealms.keys()])
+
+      startWorker(handlers, state, "after-first-alias", realm.bidi)
+      startWorker(handlers, state, "after-second-alias", firstRecovered.bidi)
+      const afterFirst = state.realms.get("after-first-alias")!
+      const afterSecond = state.realms.get("after-second-alias")!
+      assert.strictEqual(state.workerPages.get(afterFirst)?.id, page.id)
+      assert.strictEqual(state.workerPages.get(afterSecond)?.id, page.id)
+      assert.strictEqual(afterFirst.owner, secondRecovered)
+      assert.strictEqual(afterSecond.owner, secondRecovered)
+
+      event("script.realmDestroyed", { realm: "same-window-2" })
+      assert.isTrue(whileDisplaced.ended)
+      assert.isTrue(afterFirst.ended)
+      assert.isTrue(afterSecond.ended)
+      assert.isEmpty([...state.realmAliases.keys()])
+    }))
+
+  it.effect("ignores delayed realmDestroyed and duplicate log entries for an aliased old id after recovery", () =>
+    Effect.gen(function*() {
+      const { document, facts, page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+      const recovered = state.realms.get("same-window")!
+      startWorker(handlers, state, "late", realm.bidi)
+      const late = state.realms.get("late")!
+
+      // A delayed destruction for the aliased old id must leave the recovered window and its workers alive.
+      event("script.realmDestroyed", { realm: realm.bidi })
+      assert.isFalse(recovered.ended)
+      assert.isFalse(late.ended)
+      assert.isTrue(document.realms.has(recovered))
+
+      // Firefox emits both the retired alias and the recovered live realm for console and javascript log entries.
+      const baseLog = {
+        level: "info",
+        text: "from-worker",
+        timestamp: 10,
+        type: "console",
+        method: "log",
+        args: [{ type: "string", value: "from-worker" }]
+      }
+      event("log.entryAdded", { ...baseLog, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...baseLog, source: { realm: recovered.bidi, context: page.bidi } })
+      const baseError = { level: "error", text: "Error: boom", timestamp: 11, type: "javascript" }
+      event("log.entryAdded", { ...baseError, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...baseError, source: { realm: recovered.bidi, context: page.bidi } })
+      yield* state.buffer.flush
+
+      const consoles = facts.filter((fact) => fact._tag === "ConsoleMessage")
+      assert.strictEqual(consoles.length, 1)
+      assert.strictEqual(Option.getOrUndefined(consoles[0]!.realm), recovered.id)
+      assert.isTrue(Option.isNone(consoles[0]!.message.frame), "frame stays suppressed while worker is live")
+      const exceptions = facts.filter((fact) => fact._tag === "UncaughtException")
+      assert.strictEqual(exceptions.length, 1)
+      assert.strictEqual(Option.getOrUndefined(exceptions[0]!.realm), recovered.id)
+    }))
+
+  it.effect("reports a displaced window's exception once and leaves its worker's console frame unknown", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      startWorker(handlers, state, "first", realm.bidi)
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 2
+      })
+      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+      yield* rejectCall(state, realm.id)
+      startWorker(handlers, state, "second", realm.bidi)
+
+      // Firefox 158 reports each entry under both window IDs while the 204 response is held.
+      const log = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "from worker" }],
+        text: "from worker",
+        timestamp: 3
+      }
+      const old = { realm: realm.bidi, context: page.bidi }
+      const next = { realm: "same-window", context: page.bidi }
+      event("log.entryAdded", { ...log, source: old })
+      event("log.entryAdded", { ...log, source: next })
+      const error = { type: "javascript", level: "error", text: "Error: from page", timestamp: 4 }
+      event("log.entryAdded", { ...error, source: next })
+      event("log.entryAdded", { ...error, source: old })
+      Tree.endNavigation(state, state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* state.buffer.flush
+      const recovered = state.realms.get("same-window")!
+      assert.deepStrictEqual({
+        frames: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => fact.message.frame),
+        exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => fact.realm)
+      }, { frames: [Option.none()], exceptions: [Option.some(recovered.id)] })
+    }))
+
+  it.effect("deduplicates paired logs and exceptions while the old window is still live and the replacement is pending", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      startWorker(handlers, state, "first", realm.bidi)
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 2
+      })
+      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+
+      const log = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "live overlap" }],
+        text: "live overlap",
+        timestamp: 3
+      }
+      const error = { type: "javascript", level: "error", text: "Error: live overlap", timestamp: 4 }
+      event("log.entryAdded", { ...log, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...log, source: { realm: "same-window", context: page.bidi } })
+      event("log.entryAdded", { ...error, source: { realm: "same-window", context: page.bidi } })
+      event("log.entryAdded", { ...error, source: { realm: realm.bidi, context: page.bidi } })
+
+      Tree.endNavigation(state, state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* state.buffer.flush
+      const recovered = state.realms.get("same-window")!
+      assert.strictEqual(recovered.heldRegain.size, 0)
+      assert.deepStrictEqual({
+        consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          text: fact.message.text,
+          realm: fact.realm,
+          frame: fact.message.frame
+        })),
+        exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => ({
+          message: fact.exception.message,
+          realm: fact.realm
+        }))
+      }, {
+        consoles: [{ text: "live overlap", realm: Option.some(realm.id), frame: Option.none() }],
+        exceptions: [{ message: "live overlap", realm: Option.some(realm.id) }]
+      })
+    }))
+
+  it.effect("keeps an exception when the old realm is displaced between Firefox's paired entries", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 2
+      })
+      event("script.realmCreated", { realm: "replacement", context: page.bidi, type: "window", origin: "null" })
+
+      // Firefox 158 can send the replacement's exception first. The evaluation targets the old realm.
+      const error = { type: "javascript", level: "error", text: "Error: from page", timestamp: 3 }
+      event("log.entryAdded", { ...error, source: { realm: "replacement", context: page.bidi } })
+      yield* rejectCall(state, realm.id)
+      event("log.entryAdded", { ...error, source: { realm: realm.bidi, context: page.bidi } })
+      Tree.endNavigation(state, state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => fact.exception.message),
+        ["from page"]
+      )
+    }))
+
+  it.effect("keeps console logs when R2 arrives before displacement and suppresses frame only while a worker is alive", () =>
+    Effect.gen(function*() {
+      for (const withWorker of [true, false]) {
+        const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        if (withWorker) startWorker(handlers, state, "w1", realm.bidi)
+        const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+        event("browsingContext.navigationStarted", download)
+        event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+        event("browsingContext.navigationStarted", {
+          context: page.bidi,
+          navigation: "no-content",
+          url: "http://example.test/204",
+          timestamp: 2
+        })
+        event("script.realmCreated", { realm: "replacement", context: page.bidi, type: "window", origin: "null" })
+
+        const pageLog = {
+          type: "console",
+          level: "info",
+          method: "log",
+          args: [{ type: "string", value: "from-page" }],
+          text: "from-page",
+          timestamp: 3
+        }
+        const workerLog = {
+          type: "console",
+          level: "info",
+          method: "log",
+          args: [{ type: "string", value: "from-worker" }],
+          text: "from-worker",
+          timestamp: 4,
+          stackTrace: {
+            callFrames: [{ url: "blob:null/worker", functionName: "onmessage", lineNumber: 1, columnNumber: 1 }]
+          }
+        }
+        // R2 arrives first, then R1 is displaced, then R1's copies arrive and are dropped
+        event("log.entryAdded", { ...pageLog, source: { realm: "replacement", context: page.bidi } })
+        if (withWorker) {
+          event("log.entryAdded", { ...workerLog, source: { realm: "replacement", context: page.bidi } })
+        }
+        yield* rejectCall(state, realm.id)
+        event("log.entryAdded", { ...pageLog, source: { realm: realm.bidi, context: page.bidi } })
+        if (withWorker) event("log.entryAdded", { ...workerLog, source: { realm: realm.bidi, context: page.bidi } })
+
+        Tree.endNavigation(state, state.navigations.get("no-content")!, {
+          _tag: "NoContent",
+          status: 204,
+          response: Option.none()
+        }, "bidi:network.fetchError")
+        yield* state.buffer.flush
+        const expectedFrame = withWorker ? Option.none() : Option.some(page.id)
+        const expected = withWorker
+          ? [
+            { text: "from-page", frame: expectedFrame },
+            { text: "from-worker", frame: expectedFrame }
+          ]
+          : [{ text: "from-page", frame: expectedFrame }]
+        assert.deepStrictEqual(
+          facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+            text: fact.message.text,
+            frame: fact.message.frame
+          })),
+          expected
+        )
+      }
+    }))
+
+  it.effect("deduplicates console and exception pairs when R1 emits before displacement and R2 arrives after", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 2
+      })
+      event("script.realmCreated", { realm: "replacement", context: page.bidi, type: "window", origin: "null" })
+
+      const log = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "before-displace" }],
+        text: "before-displace",
+        timestamp: 3
+      }
+      const error = { type: "javascript", level: "error", text: "Error: before-displace", timestamp: 4 }
+      event("log.entryAdded", { ...log, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...error, source: { realm: realm.bidi, context: page.bidi } })
+      yield* rejectCall(state, realm.id)
+      event("log.entryAdded", { ...log, source: { realm: "replacement", context: page.bidi } })
+      event("log.entryAdded", { ...error, source: { realm: "replacement", context: page.bidi } })
+
+      Tree.endNavigation(state, state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* state.buffer.flush
+      assert.deepStrictEqual({
+        consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          text: fact.message.text,
+          realm: fact.realm
+        })),
+        exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => ({
+          message: fact.exception.message,
+          realm: fact.realm
+        }))
+      }, {
+        consoles: [{ text: "before-displace", realm: Option.some(realm.id) }],
+        exceptions: [{ message: "before-displace", realm: Option.some(realm.id) }]
+      })
+    }))
+
+  it.effect("keeps R2 entries when regainWindow runs before R1's late copies arrive on the alias", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 2
+      })
+      event("script.realmCreated", { realm: "replacement", context: page.bidi, type: "window", origin: "null" })
+
+      const log = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "r2-first" }],
+        text: "r2-first",
+        timestamp: 3
+      }
+      const error = { type: "javascript", level: "error", text: "Error: r2-first", timestamp: 4 }
+      event("log.entryAdded", { ...log, source: { realm: "replacement", context: page.bidi } })
+      event("log.entryAdded", { ...error, source: { realm: "replacement", context: page.bidi } })
+
+      Tree.endNavigation(state, state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+
+      // R1's paired copies arrive late after regainWindow aliased R1 onto replacement
+      event("log.entryAdded", { ...log, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...error, source: { realm: realm.bidi, context: page.bidi } })
+      yield* state.buffer.flush
+
+      const recovered = state.realms.get("replacement")!
+      assert.deepStrictEqual({
+        consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          text: fact.message.text,
+          realm: fact.realm
+        })),
+        exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => ({
+          message: fact.exception.message,
+          realm: fact.realm
+        }))
+      }, {
+        consoles: [{ text: "r2-first", realm: Option.some(recovered.id) }],
+        exceptions: [{ message: "r2-first", realm: Option.some(recovered.id) }]
+      })
+    }))
+
+  it.effect("drops late post-recovery R2 copies without interfering with identical same-ms logs on a chained download", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const download1 = { context: page.bidi, navigation: "download-1", url: "http://example.test/file1", timestamp: 1 }
+      event("browsingContext.navigationStarted", download1)
+      event("browsingContext.downloadWillBegin", { ...download1, download: "D1", suggestedFilename: "file1.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "no-content-1",
+        url: "http://example.test/204-1",
+        timestamp: 2
+      })
+      event("script.realmCreated", { realm: "same-window-1", context: page.bidi, type: "window", origin: "null" })
+
+      const log = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "ping" }],
+        text: "ping",
+        timestamp: 10
+      }
+      const error = { type: "javascript", level: "error", text: "Error: ping", timestamp: 11 }
+      // R1 emits before regainWindow; R2's copies arrive only after regainWindow makes R2 live
+      event("log.entryAdded", { ...log, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...error, source: { realm: realm.bidi, context: page.bidi } })
+      Tree.endNavigation(state, state.navigations.get("no-content-1")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      const second = state.realms.get("same-window-1")!
+      assert.strictEqual(second.regainedLogDedupe.size, 2)
+
+      // Late R2 copies consume regainedLogDedupe and are dropped without emitting
+      event("log.entryAdded", { ...log, source: { realm: second.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...error, source: { realm: second.bidi, context: page.bidi } })
+      assert.strictEqual(second.regainedLogDedupe.size, 0)
+
+      // Chained download R2 -> R3 with two identical same-ms logs emitted on R2 and paired on pending R3
+      const download2 = {
+        context: page.bidi,
+        navigation: "download-2",
+        url: "http://example.test/file2",
+        timestamp: 12
+      }
+      event("browsingContext.navigationStarted", download2)
+      event("browsingContext.downloadWillBegin", { ...download2, download: "D2", suggestedFilename: "file2.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "no-content-2",
+        url: "http://example.test/204-2",
+        timestamp: 13
+      })
+      event("script.realmCreated", { realm: "same-window-2", context: page.bidi, type: "window", origin: "null" })
+      const repeatLog = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "ping" }],
+        text: "ping",
+        timestamp: 10
+      }
+      event("log.entryAdded", { ...repeatLog, source: { realm: second.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...repeatLog, source: { realm: second.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...repeatLog, source: { realm: "same-window-2", context: page.bidi } })
+      event("log.entryAdded", { ...repeatLog, source: { realm: "same-window-2", context: page.bidi } })
+      Tree.endNavigation(state, state.navigations.get("no-content-2")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* state.buffer.flush
+
+      assert.deepStrictEqual({
+        consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          text: fact.message.text,
+          realm: fact.realm
+        })),
+        exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => ({
+          message: fact.exception.message,
+          realm: fact.realm
+        }))
+      }, {
+        consoles: [
+          { text: "ping", realm: Option.some(realm.id) },
+          { text: "ping", realm: Option.some(second.id) },
+          { text: "ping", realm: Option.some(second.id) }
+        ],
+        exceptions: [{ message: "ping", realm: Option.some(realm.id) }]
+      })
+    }))
+
+  it.effect("reconciles two identical same-ms logs split across displacement so both are emitted once", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 2
+      })
+      event("script.realmCreated", { realm: "replacement", context: page.bidi, type: "window", origin: "null" })
+
+      const log = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "dup" }],
+        text: "dup",
+        timestamp: 5
+      }
+      // R1 emits 1st copy, is displaced, and drops 2nd copy; R2 holds both copies
+      event("log.entryAdded", { ...log, source: { realm: realm.bidi, context: page.bidi } })
+      yield* rejectCall(state, realm.id)
+      event("log.entryAdded", { ...log, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...log, source: { realm: "replacement", context: page.bidi } })
+      event("log.entryAdded", { ...log, source: { realm: "replacement", context: page.bidi } })
+
+      Tree.endNavigation(state, state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* state.buffer.flush
+      const recovered = state.realms.get("replacement")!
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          text: fact.message.text,
+          realm: fact.realm
+        })),
+        [
+          { text: "dup", realm: Option.some(realm.id) },
+          { text: "dup", realm: Option.some(recovered.id) }
+        ]
+      )
+    }))
+
+  it.effect("deduplicates pre-download console messages and exceptions replayed after immediate regainWindow", () =>
+    Effect.gen(function*() {
+      const { document, facts, page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      startWorker(handlers, state, "worker-1", realm.bidi)
+
+      const pageLog = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "before-download" }],
+        text: "before-download",
+        timestamp: 10
+      }
+      const pageError = {
+        type: "javascript",
+        level: "error",
+        text: "Error: before-download",
+        timestamp: 11,
+        stackTrace: {
+          callFrames: [{ url: "about:blank", functionName: "", lineNumber: 1, columnNumber: 1 }]
+        }
+      }
+      const workerLog = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "worker-before-download" }],
+        text: "worker-before-download",
+        timestamp: 12,
+        stackTrace: {
+          callFrames: [{ url: "blob:null/worker", functionName: "onmessage", lineNumber: 1, columnNumber: 1 }]
+        }
+      }
+      // Emitted before any download or pending replacement realm exists
+      event("log.entryAdded", { ...pageLog, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...pageError, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...workerLog, source: { realm: realm.bidi, context: page.bidi } })
+      assert.strictEqual(document.emittedLogs.console.size, 2)
+      assert.strictEqual(document.emittedLogs.javascript.size, 1)
+
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 20 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+      const recovered = state.realms.get("same-window")!
+      assert.strictEqual(recovered.pending, false)
+      assert.strictEqual(recovered.regainedLogDedupe.size, 3)
+
+      // Firefox 158 replays the pre-download cached entries under R2 immediately after realm creation
+      event("log.entryAdded", { ...pageLog, source: { realm: recovered.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...workerLog, source: { realm: recovered.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...pageError, source: { realm: recovered.bidi, context: page.bidi } })
+      assert.strictEqual(recovered.regainedLogDedupe.size, 0)
+      assert.strictEqual(document.emittedLogs.console.size, 2)
+      assert.strictEqual(document.emittedLogs.javascript.size, 1)
+
+      yield* state.buffer.flush
+      assert.deepStrictEqual({
+        consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          text: fact.message.text,
+          realm: fact.realm
+        })),
+        exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => ({
+          message: fact.exception.message,
+          realm: fact.realm
+        }))
+      }, {
+        consoles: [
+          { text: "before-download", realm: Option.some(realm.id) },
+          { text: "worker-before-download", realm: Option.some(realm.id) }
+        ],
+        exceptions: [{ message: "before-download", realm: Option.some(realm.id) }]
+      })
+    }))
+
+  it.effect("deduplicates pre-download logs held on a pending replacement realm during an overlapping 204", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+
+      const log = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "pre-204" }],
+        text: "pre-204",
+        timestamp: 5
+      }
+      const error = { type: "javascript", level: "error", text: "Error: pre-204", timestamp: 6 }
+      event("log.entryAdded", { ...log, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...error, source: { realm: realm.bidi, context: page.bidi } })
+
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 10 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 11
+      })
+      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+      const pending = state.realms.get("same-window")!
+      assert.strictEqual(pending.pending, true)
+
+      // Pre-download entries replayed while R2 is held pending
+      event("log.entryAdded", { ...log, source: { realm: pending.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...error, source: { realm: pending.bidi, context: page.bidi } })
+
+      Tree.endNavigation(state, state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* state.buffer.flush
+      assert.strictEqual(pending.regainedLogDedupe.size, 0)
+      assert.deepStrictEqual({
+        consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          text: fact.message.text,
+          realm: fact.realm
+        })),
+        exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => ({
+          message: fact.exception.message,
+          realm: fact.realm
+        }))
+      }, {
+        consoles: [{ text: "pre-204", realm: Option.some(realm.id) }],
+        exceptions: [{ message: "pre-204", realm: Option.some(realm.id) }]
+      })
+    }))
+
+  it.effect("deduplicates pre-download and unmatched displaced logs across chained downloads R1 -> R2 -> R3", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+
+      const preLog = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "from-r1" }],
+        text: "from-r1",
+        timestamp: 1
+      }
+      const preError = { type: "javascript", level: "error", text: "Error: from-r1", timestamp: 2 }
+      event("log.entryAdded", { ...preLog, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...preError, source: { realm: realm.bidi, context: page.bidi } })
+
+      // First download with overlapping 204: R2 arrives, receives an unmatched log before R1 is displaced
+      const d1 = { context: page.bidi, navigation: "d1", url: "http://example.test/file1", timestamp: 5 }
+      event("browsingContext.navigationStarted", d1)
+      event("browsingContext.downloadWillBegin", { ...d1, download: "D1", suggestedFilename: "file1.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "nc1",
+        url: "http://example.test/204-1",
+        timestamp: 6
+      })
+      event("script.realmCreated", { realm: "r2", context: page.bidi, type: "window", origin: "null" })
+      const displacedLog = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "from-r2-before-displace" }],
+        text: "from-r2-before-displace",
+        timestamp: 7
+      }
+      const displacedError = {
+        type: "javascript",
+        level: "error",
+        text: "Error: from-r2-before-displace",
+        timestamp: 8
+      }
+      event("log.entryAdded", { ...displacedLog, source: { realm: "r2", context: page.bidi } })
+      event("log.entryAdded", { ...displacedError, source: { realm: "r2", context: page.bidi } })
+      yield* rejectCall(state, realm.id)
+      // R1's late displaced copies are dropped
+      event("log.entryAdded", { ...displacedLog, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...displacedError, source: { realm: realm.bidi, context: page.bidi } })
+      Tree.endNavigation(state, state.navigations.get("nc1")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      const r2 = state.realms.get("r2")!
+      // R2 replays pre-download entries after recovery
+      event("log.entryAdded", { ...preLog, source: { realm: r2.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...preError, source: { realm: r2.bidi, context: page.bidi } })
+
+      // Second chained download R2 -> R3 replays both pre-download entries and R2's kept displaced entries
+      const d2 = { context: page.bidi, navigation: "d2", url: "http://example.test/file2", timestamp: 20 }
+      event("browsingContext.navigationStarted", d2)
+      event("browsingContext.downloadWillBegin", { ...d2, download: "D2", suggestedFilename: "file2.txt" })
+      event("script.realmCreated", { realm: "r3", context: page.bidi, type: "window", origin: "null" })
+      const r3 = state.realms.get("r3")!
+      event("log.entryAdded", { ...preLog, source: { realm: r3.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...preError, source: { realm: r3.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...displacedLog, source: { realm: r3.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...displacedError, source: { realm: r3.bidi, context: page.bidi } })
+      assert.strictEqual(r3.regainedLogDedupe.size, 0)
+
+      yield* state.buffer.flush
+      assert.deepStrictEqual({
+        consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          text: fact.message.text,
+          realm: fact.realm
+        })),
+        exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => ({
+          message: fact.exception.message,
+          realm: fact.realm
+        }))
+      }, {
+        consoles: [
+          { text: "from-r1", realm: Option.some(realm.id) },
+          { text: "from-r2-before-displace", realm: Option.some(r2.id) }
+        ],
+        exceptions: [
+          { message: "from-r1", realm: Option.some(realm.id) },
+          { message: "from-r2-before-displace", realm: Option.some(r2.id) }
+        ]
+      })
+    }))
+
+  it.effect("retains document.emittedLogs across transient pending realm destruction and clears on commit or navigable removal", () =>
+    Effect.gen(function*() {
+      const { document, facts, page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+
+      const log = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "before-cancelled-nav" }],
+        text: "before-cancelled-nav",
+        timestamp: 5
+      }
+      const error = {
+        type: "javascript",
+        level: "error",
+        text: "Error: before-cancelled-nav",
+        timestamp: 5
+      }
+      event("log.entryAdded", { ...log, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...error, source: { realm: realm.bidi, context: page.bidi } })
+      assert.strictEqual(document.emittedLogs.console.size, 1)
+      assert.strictEqual(document.emittedLogs.javascript.size, 1)
+
+      // A cancelled navigation creates and destroys a transient pending realm before the download
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "nav-cancelled",
+        url: "http://example.test/204",
+        timestamp: 6
+      })
+      event("script.realmCreated", { realm: "transient", context: page.bidi, type: "window", origin: "null" })
+      event("script.realmDestroyed", { realm: "transient" })
+      assert.strictEqual(document.emittedLogs.console.size, 1)
+      assert.strictEqual(document.emittedLogs.javascript.size, 1)
+
+      // A later replacement realm replaying both pre-download entries is still deduplicated
+      event("script.realmCreated", { realm: "later", context: page.bidi, type: "window", origin: "null" })
+      event("log.entryAdded", { ...log, source: { realm: "later", context: page.bidi } })
+      event("log.entryAdded", { ...error, source: { realm: "later", context: page.bidi } })
+      Tree.endNavigation(state, state.navigations.get("nav-cancelled")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* state.buffer.flush
+      assert.strictEqual(document.emittedLogs.console.size, 1)
+      assert.strictEqual(document.emittedLogs.javascript.size, 1)
+      assert.deepStrictEqual({
+        consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          text: fact.message.text,
+          realm: fact.realm
+        })),
+        exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => ({
+          message: fact.exception.message,
+          realm: fact.realm
+        }))
+      }, {
+        consoles: [{ text: "before-cancelled-nav", realm: Option.some(realm.id) }],
+        exceptions: [{ message: "before-cancelled-nav", realm: Option.some(realm.id) }]
+      })
+
+      // Removing the navigable clears both document.emittedLogs caches
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
+      assert.strictEqual(document.emittedLogs.console.size, 0)
+      assert.strictEqual(document.emittedLogs.javascript.size, 0)
+    }))
+
+  it.effect("bounds console and javascript emittedLogs caches independently FIFO to maxEmittedLogs", () =>
+    Effect.gen(function*() {
+      const { document, facts, page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+
+      const earlyError = {
+        type: "javascript",
+        level: "error",
+        text: "Error: before-console-burst",
+        timestamp: 1
+      }
+      event("log.entryAdded", { ...earlyError, source: { realm: realm.bidi, context: page.bidi } })
+
+      const total = State.maxEmittedLogs + 5
+      for (let i = 0; i < total; i++) {
+        event("log.entryAdded", {
+          type: "console",
+          level: "info",
+          method: "log",
+          args: [{ type: "string", value: `msg-${i}` }],
+          text: `msg-${i}`,
+          timestamp: i + 10,
+          source: { realm: realm.bidi, context: page.bidi }
+        })
+      }
+      assert.strictEqual(document.emittedLogs.console.size, State.maxEmittedLogs)
+      assert.strictEqual(document.emittedLogs.javascript.size, 1)
+      const consoleKeys = [...document.emittedLogs.console.keys()]
+      assert.isFalse(consoleKeys.some((key) => key.includes("\"msg-0\"")))
+      assert.isFalse(consoleKeys.some((key) => key.includes("\"msg-4\"")))
+      assert.isTrue(consoleKeys[0]!.includes("\"msg-5\""))
+      assert.isTrue(consoleKeys.at(-1)!.includes(`"msg-${total - 1}"`))
+
+      // A download recovery still deduplicates the pre-burst exception despite > maxEmittedLogs console messages
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 5000 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+      const recovered = state.realms.get("same-window")!
+      event("log.entryAdded", { ...earlyError, source: { realm: recovered.bidi, context: page.bidi } })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => ({
+          message: fact.exception.message,
+          realm: fact.realm
+        })),
+        [{ message: "before-console-burst", realm: Option.some(realm.id) }]
+      )
+    }))
+
+  it.effect("keeps console emittedLogs intact when javascript exceptions exceed maxEmittedLogs", () =>
+    Effect.gen(function*() {
+      const { document, facts, page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+
+      const earlyLog = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "before-error-burst" }],
+        text: "before-error-burst",
+        timestamp: 1
+      }
+      event("log.entryAdded", { ...earlyLog, source: { realm: realm.bidi, context: page.bidi } })
+
+      const total = State.maxEmittedLogs + 5
+      for (let i = 0; i < total; i++) {
+        event("log.entryAdded", {
+          type: "javascript",
+          level: "error",
+          text: `Error: err-${i}`,
+          timestamp: i + 10,
+          source: { realm: realm.bidi, context: page.bidi }
+        })
+      }
+      assert.strictEqual(document.emittedLogs.console.size, 1)
+      assert.strictEqual(document.emittedLogs.javascript.size, State.maxEmittedLogs)
+      const jsKeys = [...document.emittedLogs.javascript.keys()]
+      assert.isFalse(jsKeys.some((key) => key.includes("\"Error: err-0\"")))
+      assert.isFalse(jsKeys.some((key) => key.includes("\"Error: err-4\"")))
+      assert.isTrue(jsKeys[0]!.includes("\"Error: err-5\""))
+      assert.isTrue(jsKeys.at(-1)!.includes(`"Error: err-${total - 1}"`))
+
+      // A download recovery still deduplicates the pre-burst console entry
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 5000 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+      const recovered = state.realms.get("same-window")!
+      event("log.entryAdded", { ...earlyLog, source: { realm: recovered.bidi, context: page.bidi } })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          text: fact.message.text,
+          realm: fact.realm
+        })),
+        [{ text: "before-error-burst", realm: Option.some(realm.id) }]
+      )
+    }))
+
+  it.effect("refreshes FIFO recency order when recordEmittedLog increments a repeated key", () =>
+    Effect.gen(function*() {
+      for (const kind of ["console", "javascript"] as const) {
+        const { document, page, realm, state } = yield* withPage()
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const emit = (label: string, timestamp: number) => {
+          if (kind === "console") {
+            event("log.entryAdded", {
+              type: "console",
+              level: "info",
+              method: "log",
+              args: [{ type: "string", value: label }],
+              text: label,
+              timestamp,
+              source: { realm: realm.bidi, context: page.bidi }
+            })
+          } else {
+            event("log.entryAdded", {
+              type: "javascript",
+              level: "error",
+              text: `Error: ${label}`,
+              timestamp,
+              source: { realm: realm.bidi, context: page.bidi }
+            })
+          }
+        }
+
+        // Fill up to maxEmittedLogs: "hot" is inserted first, then "cold-1" .. "cold-(max-1)"
+        emit("hot", 1)
+        for (let i = 1; i < State.maxEmittedLogs; i++) emit(`cold-${i}`, i + 1)
+        // Re-emit "hot" with the exact same key (same timestamp), refreshing its recency to newest
+        emit("hot", 1)
+        // One more distinct entry evicts "cold-1" (the oldest untouched key), not "hot"
+        emit("after-hot", State.maxEmittedLogs + 10)
+
+        const bucket = document.emittedLogs[kind]
+        assert.strictEqual(bucket.size, State.maxEmittedLogs)
+        const keys = [...bucket.keys()]
+        assert.isFalse(keys.some((key) => key.includes("cold-1\"")))
+        assert.isTrue(keys[0]!.includes("cold-2\""))
+        assert.isTrue(keys.at(-2)!.includes("hot\""))
+        assert.isTrue(keys.at(-1)!.includes("after-hot\""))
+        assert.strictEqual(bucket.get(keys.at(-2)!)?.count, 2)
+      }
+    }))
+
+  it.effect("keeps matching same-ms logs on both R1 and R2 across a real navigation commit", () =>
+    Effect.gen(function*() {
+      const { document, facts, page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      startWorker(handlers, state, "old-worker", realm.bidi)
+
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "nav-next",
+        url: "about:blank",
+        timestamp: 1
+      })
+      event("script.realmCreated", { realm: "next-doc", context: page.bidi, type: "window", origin: "null" })
+      const pending = state.realms.get("next-doc")!
+      const log = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "boot" }],
+        text: "boot",
+        timestamp: 2
+      }
+      const error = { type: "javascript", level: "error", text: "Error: boot", timestamp: 2 }
+      event("log.entryAdded", { ...log, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...log, source: { realm: pending.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...error, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...error, source: { realm: pending.bidi, context: page.bidi } })
+      assert.strictEqual(document.emittedLogs.console.size, 1)
+      assert.strictEqual(document.emittedLogs.javascript.size, 1)
+
+      event("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "nav-next",
+        url: "about:blank",
+        timestamp: 3
+      })
+      yield* state.buffer.flush
+      assert.strictEqual(document.emittedLogs.console.size, 0)
+      assert.strictEqual(document.emittedLogs.javascript.size, 0)
+      assert.strictEqual(pending.heldRegain.size, 0)
+      assert.strictEqual(pending.regainedLogDedupe.size, 0)
+      assert.deepStrictEqual({
+        consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          text: fact.message.text,
+          realm: fact.realm,
+          frame: fact.message.frame
+        })),
+        exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => ({
+          message: fact.exception.message,
+          realm: fact.realm
+        }))
+      }, {
+        consoles: [
+          { text: "boot", realm: Option.some(realm.id), frame: Option.none() },
+          { text: "boot", realm: Option.some(pending.id), frame: Option.some(page.id) }
+        ],
+        exceptions: [
+          { message: "boot", realm: Option.some(realm.id) },
+          { message: "boot", realm: Option.some(pending.id) }
+        ]
+      })
+    }))
+
+  it.effect("deduplicates across live overlap followed by displacement before window recovery", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      startWorker(handlers, state, "first", realm.bidi)
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 2
+      })
+      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+      const old = { realm: realm.bidi, context: page.bidi }
+      const next = { realm: "same-window", context: page.bidi }
+
+      // Entry #1 while R1 is still live in document.realms
+      const log1 = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "while-live" }],
+        text: "while-live",
+        timestamp: 3
+      }
+      const err1 = { type: "javascript", level: "error", text: "Error: while-live", timestamp: 4 }
+      event("log.entryAdded", { ...log1, source: old })
+      event("log.entryAdded", { ...log1, source: next })
+      event("log.entryAdded", { ...err1, source: next })
+      event("log.entryAdded", { ...err1, source: old })
+
+      // Displace R1 via NoSuchFrame, then entry #2 arrives under both IDs
+      yield* rejectCall(state, realm.id)
+      const log2 = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "while-displaced" }],
+        text: "while-displaced",
+        timestamp: 5
+      }
+      const err2 = { type: "javascript", level: "error", text: "Error: while-displaced", timestamp: 6 }
+      event("log.entryAdded", { ...log2, source: old })
+      event("log.entryAdded", { ...log2, source: next })
+      event("log.entryAdded", { ...err2, source: next })
+      event("log.entryAdded", { ...err2, source: old })
+
+      Tree.endNavigation(state, state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* state.buffer.flush
+      const recovered = state.realms.get("same-window")!
+      assert.deepStrictEqual({
+        consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          text: fact.message.text,
+          realm: fact.realm,
+          frame: fact.message.frame
+        })),
+        exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => ({
+          message: fact.exception.message,
+          realm: fact.realm
+        }))
+      }, {
+        consoles: [
+          { text: "while-live", realm: Option.some(realm.id), frame: Option.none() },
+          { text: "while-displaced", realm: Option.some(recovered.id), frame: Option.none() }
+        ],
+        exceptions: [
+          { message: "while-live", realm: Option.some(realm.id) },
+          { message: "while-displaced", realm: Option.some(recovered.id) }
+        ]
+      })
+    }))
+
+  it.effect("keeps console frame on a displaced window without workers and suppresses it only while a worker is alive", () =>
+    Effect.gen(function*() {
+      // (a) Displaced window with no workers at all keeps Option.some(page.id)
+      const noWorkers = yield* withPage({}, noSuchFrameCall)
+      const handlersA = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const eventA = (method: string, params: unknown) => handlersA.apply(method, params, { state: noWorkers.state })
+      const downloadA = {
+        context: noWorkers.page.bidi,
+        navigation: "download",
+        url: "http://example.test/file",
+        timestamp: 1
+      }
+      eventA("browsingContext.navigationStarted", downloadA)
+      eventA("browsingContext.downloadWillBegin", { ...downloadA, download: "D1", suggestedFilename: "file.txt" })
+      eventA("browsingContext.navigationStarted", {
+        context: noWorkers.page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 2
+      })
+      eventA("script.realmCreated", {
+        realm: "same-window",
+        context: noWorkers.page.bidi,
+        type: "window",
+        origin: "null"
+      })
+      yield* rejectCall(noWorkers.state, noWorkers.realm.id)
+      const pageOnlyLog = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "page-only" }],
+        text: "page-only",
+        timestamp: 3
+      }
+      eventA("log.entryAdded", {
+        ...pageOnlyLog,
+        source: { realm: noWorkers.realm.bidi, context: noWorkers.page.bidi }
+      })
+      eventA("log.entryAdded", { ...pageOnlyLog, source: { realm: "same-window", context: noWorkers.page.bidi } })
+      Tree.endNavigation(noWorkers.state, noWorkers.state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* noWorkers.state.buffer.flush
+      assert.deepStrictEqual(
+        noWorkers.facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => fact.message.frame),
+        [Option.some(noWorkers.page.id)]
+      )
+
+      // (b) Log before worker starts keeps Option.some(page.id); log while worker is alive gets Option.none()
+      // even if that worker ends before regainWindow
+      const mixed = yield* withPage({}, noSuchFrameCall)
+      const handlersB = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const eventB = (method: string, params: unknown) => handlersB.apply(method, params, { state: mixed.state })
+      const downloadB = {
+        context: mixed.page.bidi,
+        navigation: "download",
+        url: "http://example.test/file",
+        timestamp: 1
+      }
+      eventB("browsingContext.navigationStarted", downloadB)
+      eventB("browsingContext.downloadWillBegin", { ...downloadB, download: "D2", suggestedFilename: "file.txt" })
+      eventB("browsingContext.navigationStarted", {
+        context: mixed.page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 2
+      })
+      eventB("script.realmCreated", {
+        realm: "same-window",
+        context: mixed.page.bidi,
+        type: "window",
+        origin: "null"
+      })
+      yield* rejectCall(mixed.state, mixed.realm.id)
+      const beforeWorker = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "before-worker" }],
+        text: "before-worker",
+        timestamp: 3
+      }
+      eventB("log.entryAdded", { ...beforeWorker, source: { realm: mixed.realm.bidi, context: mixed.page.bidi } })
+      eventB("log.entryAdded", { ...beforeWorker, source: { realm: "same-window", context: mixed.page.bidi } })
+
+      startWorker(handlersB, mixed.state, "transient", mixed.realm.bidi)
+      const duringWorker = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "during-worker" }],
+        text: "during-worker",
+        timestamp: 4
+      }
+      eventB("log.entryAdded", { ...duringWorker, source: { realm: mixed.realm.bidi, context: mixed.page.bidi } })
+      eventB("log.entryAdded", { ...duringWorker, source: { realm: "same-window", context: mixed.page.bidi } })
+
+      // Worker ends before regainWindow runs
+      eventB("script.realmDestroyed", { realm: "transient" })
+      Tree.endNavigation(mixed.state, mixed.state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* mixed.state.buffer.flush
+      assert.deepStrictEqual(
+        mixed.facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          text: fact.message.text,
+          frame: fact.message.frame
+        })),
+        [
+          { text: "before-worker", frame: Option.some(mixed.page.id) },
+          { text: "during-worker", frame: Option.none() }
+        ]
+      )
+    }))
+
+  it.effect("deduplicates logs across chained download displacements and clears console frame on the final realm", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      startWorker(handlers, state, "w1", realm.bidi)
+
+      // First download recovery: R1 -> R2
+      const download1 = { context: page.bidi, navigation: "download-1", url: "http://example.test/file1", timestamp: 1 }
+      event("browsingContext.navigationStarted", download1)
+      event("browsingContext.downloadWillBegin", { ...download1, download: "D1", suggestedFilename: "file1.txt" })
+      event("script.realmCreated", { realm: "same-window-1", context: page.bidi, type: "window", origin: "null" })
+      const second = state.realms.get("same-window-1")!
+
+      // Second download + held 204 + displacement of R2 while R3 is pending
+      const download2 = { context: page.bidi, navigation: "download-2", url: "http://example.test/file2", timestamp: 2 }
+      event("browsingContext.navigationStarted", download2)
+      event("browsingContext.downloadWillBegin", { ...download2, download: "D2", suggestedFilename: "file2.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 3
+      })
+      event("script.realmCreated", { realm: "same-window-2", context: page.bidi, type: "window", origin: "null" })
+      yield* rejectCall(state, second.id)
+
+      const log = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "chained" }],
+        text: "chained",
+        timestamp: 4
+      }
+      const err = { type: "javascript", level: "error", text: "Error: chained", timestamp: 5 }
+      for (const bidi of [realm.bidi, second.bidi, "same-window-2"]) {
+        event("log.entryAdded", { ...log, source: { realm: bidi, context: page.bidi } })
+        event("log.entryAdded", { ...err, source: { realm: bidi, context: page.bidi } })
+      }
+
+      Tree.endNavigation(state, state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* state.buffer.flush
+      const third = state.realms.get("same-window-2")!
+      assert.deepStrictEqual({
+        consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          realm: fact.realm,
+          frame: fact.message.frame
+        })),
+        exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => fact.realm)
+      }, {
+        consoles: [{ realm: Option.some(third.id), frame: Option.none() }],
+        exceptions: [Option.some(third.id)]
+      })
+    }))
+
+  it.effect(
+    "keeps in-flight evaluations on R1 and sandbox S1 alive across chained regainWindow until NoSuchFrame marks them unsent",
+    () =>
+      Effect.gen(function*() {
+        const sentMain = yield* Deferred.make<void>()
+        const sentSandbox = yield* Deferred.make<void>()
+        const replyMain = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+        const replySandbox = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+        const root = {
+          key: undefined,
+          send: (command: Protocol.Command<string, unknown, unknown>) => {
+            if (command.method !== "script.callFunction") return Effect.succeed({})
+            const target = (command.params as { target: { realm: string } }).target.realm
+            if (target === "R1") {
+              return Deferred.succeed(sentMain, undefined).pipe(Effect.andThen(Deferred.await(replyMain)))
+            }
+            if (target === "S1") {
+              return Deferred.succeed(sentSandbox, undefined).pipe(Effect.andThen(Deferred.await(replySandbox)))
+            }
+            return Effect.succeed({ type: "success", realm: target, result: { type: "undefined" } })
+          },
+          drainObserved: Effect.void
+        } as unknown as ProtocolClient.Session
+        const { page, realm, state } = yield* withPage({}, {}, root)
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        event("script.realmCreated", {
+          realm: "S1",
+          context: page.bidi,
+          type: "window",
+          origin: "null",
+          sandbox: WorldNames.wire(state.worlds, "__strider_isolated__")
+        })
+        const sandbox = state.realms.get("S1")!
+        const call: Adapter.EvaluationCall = {
+          functionDeclaration: "() => 1",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }
+        const mainFiber = yield* Effect.forkChild(Evaluation.evaluate(state, realm.id, call), {
+          startImmediately: true
+        })
+        const sandboxFiber = yield* Effect.forkChild(Evaluation.evaluate(state, sandbox.id, call), {
+          startImmediately: true
+        })
+        yield* Deferred.await(sentMain)
+        yield* Deferred.await(sentSandbox)
+
+        // First recovery: R1/S1 -> R2
+        const dl1 = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+        event("browsingContext.navigationStarted", dl1)
+        event("browsingContext.downloadWillBegin", { ...dl1, download: "D1", suggestedFilename: "f1.txt" })
+        event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+        assert.isUndefined(mainFiber.pollUnsafe(), "R1 call must wait for wire reply across R1 -> R2")
+        assert.isUndefined(sandboxFiber.pollUnsafe(), "S1 call must wait for wire reply across S1 -> R2")
+
+        // Chained second recovery: R2 -> R3
+        const dl2 = { context: page.bidi, navigation: "dl-2", url: "http://example.test/f2", timestamp: 2 }
+        event("browsingContext.navigationStarted", dl2)
+        event("browsingContext.downloadWillBegin", { ...dl2, download: "D2", suggestedFilename: "f2.txt" })
+        event("script.realmCreated", { realm: "R3", context: page.bidi, type: "window", origin: "null" })
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+        assert.isUndefined(mainFiber.pollUnsafe(), "R1 call must stay alive across chained R2 -> R3")
+        assert.isUndefined(sandboxFiber.pollUnsafe(), "S1 call must stay alive across chained R2 -> R3")
+
+        const missing = (id: string) =>
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "script.callFunction",
+              reason: "NoSuchFrame",
+              code: "no such frame",
+              description: `Realm with id ${id} not found`
+            })
+          })
+        yield* Deferred.fail(replyMain, missing("R1"))
+        yield* Deferred.fail(replySandbox, missing("S1"))
+        const mainError = yield* Fiber.join(mainFiber).pipe(Effect.flip)
+        const sandboxError = yield* Fiber.join(sandboxFiber).pipe(Effect.flip)
+        for (const [error, id] of [[mainError, realm.id], [sandboxError, sandbox.id]] as const) {
+          assert.strictEqual(error.reason._tag, "Gone")
+          if (error.reason._tag === "Gone") {
+            assert.deepStrictEqual(error.reason.target, { _tag: "Realm", id })
+            assert.strictEqual(error.reason.reason._tag, "RealmDestroyed")
+          }
+          assert.strictEqual(error.unsent, true)
+        }
+      })
+  )
+
+  it.effect("marks post-regainWindow evaluate lookups on retired realm ids as unsent without sending a command", () =>
+    Effect.gen(function*() {
+      const { commands, page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      event("script.realmCreated", {
+        realm: "S1",
+        context: page.bidi,
+        type: "window",
+        origin: "null",
+        sandbox: WorldNames.wire(state.worlds, "__strider_isolated__")
+      })
+      const sandbox = state.realms.get("S1")!
+      const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+      event("browsingContext.navigationStarted", dl)
+      event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+      event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+      yield* state.buffer.flush
+      const before = commands.length
+      const call: Adapter.EvaluationCall = {
+        functionDeclaration: "() => 1",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }
+      for (const id of [realm.id, sandbox.id]) {
+        const error = yield* Evaluation.evaluate(state, id, call).pipe(Effect.flip)
+        assert.strictEqual(error.reason._tag, "Gone")
+        if (error.reason._tag === "Gone") {
+          assert.deepStrictEqual(error.reason.target, { _tag: "Realm", id })
+          assert.strictEqual(error.reason.reason._tag, "RealmDestroyed")
+        }
+        assert.strictEqual(error.unsent, true)
+      }
+      assert.strictEqual(commands.length, before, "realmOf miss must not send script.callFunction")
+    }))
+
+  it.effect("lets already-running evaluations on R1 and S1 resolve with a primitive after regainWindow", () =>
+    Effect.gen(function*() {
+      const sentMain = yield* Deferred.make<void>()
+      const sentSandbox = yield* Deferred.make<void>()
+      const replyMain = yield* Deferred.make<Script.EvaluateResult>()
+      const replySandbox = yield* Deferred.make<Script.EvaluateResult>()
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          if (command.method !== "script.callFunction") return Effect.succeed({})
+          const target = (command.params as { target: { realm: string } }).target.realm
+          if (target === "R1") {
+            return Deferred.succeed(sentMain, undefined).pipe(Effect.andThen(Deferred.await(replyMain)))
+          }
+          if (target === "S1") {
+            return Deferred.succeed(sentSandbox, undefined).pipe(Effect.andThen(Deferred.await(replySandbox)))
+          }
+          return Effect.succeed({ type: "success", realm: target, result: { type: "undefined" } })
+        },
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { page, realm, state } = yield* withPage({}, {}, root)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      event("script.realmCreated", {
+        realm: "S1",
+        context: page.bidi,
+        type: "window",
+        origin: "null",
+        sandbox: WorldNames.wire(state.worlds, "__strider_isolated__")
+      })
+      const sandbox = state.realms.get("S1")!
+      const call: Adapter.EvaluationCall = {
+        functionDeclaration: "() => new Promise(() => {})",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }
+      const mainFiber = yield* Effect.forkChild(Evaluation.evaluate(state, realm.id, call), {
+        startImmediately: true
+      })
+      const sandboxFiber = yield* Effect.forkChild(Evaluation.evaluate(state, sandbox.id, call), {
+        startImmediately: true
+      })
+      yield* Deferred.await(sentMain)
+      yield* Deferred.await(sentSandbox)
+
+      const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+      event("browsingContext.navigationStarted", dl)
+      event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+      event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+
+      yield* Deferred.succeed(replyMain, {
+        type: "success",
+        realm: "R1" as Script.Realm,
+        result: { type: "number", value: 42 }
+      })
+      yield* Deferred.succeed(replySandbox, {
+        type: "success",
+        realm: "S1" as Script.Realm,
+        result: { type: "string", value: "alive" }
+      })
+      assert.deepStrictEqual(yield* Fiber.join(mainFiber), {
+        _tag: "Value",
+        value: { type: "number", value: 42 }
+      })
+      assert.deepStrictEqual(yield* Fiber.join(sandboxFiber), {
+        _tag: "Value",
+        value: { type: "string", value: "alive" }
+      })
+    }))
+
+  it.effect("wakes a pending R1 evaluation immediately with BrowserClosed (not unsent) when recovered R2 ends", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          command.method === "script.callFunction"
+            ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+            : Effect.succeed({}),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { page, realm, state } = yield* withPage({}, {}, root)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const fiber = yield* Effect.forkChild(
+        Evaluation.evaluate(state, realm.id, {
+          functionDeclaration: "() => new Promise(() => {})",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(sent)
+
+      const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+      event("browsingContext.navigationStarted", dl)
+      event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+      event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.isUndefined(fiber.pollUnsafe())
+
+      Tree.removeNavigable(state, page, new Target.BrowserClosed({}), "test")
+      yield* state.buffer.flush
+      const error = yield* Fiber.join(fiber).pipe(Effect.flip)
+      assert.strictEqual(error.reason._tag, "Gone")
+      if (error.reason._tag === "Gone") {
+        assert.deepStrictEqual(error.reason.target, { _tag: "Realm", id: realm.id })
+        assert.strictEqual(error.reason.reason._tag, "BrowserClosed")
+      }
+      assert.isUndefined(error.unsent)
+    }))
+
+  for (const outcome of ["result", "refusal", "timeout"] as const) {
+    it.effect(
+      `waits for Firefox's late reply (${outcome}) on a by-value R1 call when recovered R2's page closes`,
+      () =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const replyClock = yield* Effect.service(Clock.Clock)
+          const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, { replyClock })
+          const { page, realm, state } = yield* withPage({}, {}, client.root)
+          const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+          const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+          const evaluate = Evaluation.evaluate(state, realm.id, {
+            functionDeclaration: "() => { window.close(); return 'ran' }",
+            arguments: [],
+            awaitPromise: true,
+            result: "value",
+            userActivation: false
+          })
+          const running = yield* (outcome === "timeout"
+            ? evaluate.pipe(Protocol.withCommandTimeout("100 millis"))
+            : evaluate).pipe(Effect.result, Effect.forkChild)
+          const sent = yield* browser.next
+
+          const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+          event("browsingContext.navigationStarted", dl)
+          event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+          event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+          yield* state.buffer.flush
+          yield* Effect.yieldNow
+          assert.isUndefined(running.pollUnsafe(), "call must stay alive across regainWindow")
+
+          Tree.removeNavigable(state, page, new Target.PageClosed({ by: "script" }), "test")
+          yield* state.buffer.flush
+          yield* Effect.yieldNow
+          assert.isUndefined(running.pollUnsafe(), "by-value call must wait for Firefox's late reply after PageClosed")
+
+          if (outcome === "result") {
+            yield* browser.receive({
+              type: "success",
+              id: sent.id,
+              result: { type: "success", realm: realm.bidi, result: { type: "string", value: "ran" } }
+            })
+            const settled = yield* Fiber.join(running).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
+            assert(Option.isSome(settled), "the browser's late result must resolve the call")
+            assert(settled.value._tag === "Success")
+            assert.deepStrictEqual(settled.value.success, { _tag: "Value", value: { type: "string", value: "ran" } })
+          } else if (outcome === "refusal") {
+            yield* browser.receive({
+              type: "error",
+              id: sent.id,
+              error: "no such frame",
+              message: "BrowsingContext does no longer exist"
+            })
+            const settled = yield* Fiber.join(running).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
+            assert(Option.isSome(settled), "the browser's late refusal must fail the call")
+            assert(settled.value._tag === "Failure")
+            assert.strictEqual(settled.value.failure.reason._tag, "Gone")
+            if (settled.value.failure.reason._tag === "Gone") {
+              assert.deepStrictEqual(settled.value.failure.reason.target, { _tag: "Realm", id: realm.id })
+              assert.deepStrictEqual(settled.value.failure.reason.reason, new Target.PageClosed({ by: "script" }))
+            }
+            assert.isUndefined(settled.value.failure.unsent)
+          } else {
+            yield* TestClock.adjust("100 millis")
+            const settled = yield* Fiber.join(running)
+            yield* browser.receive({
+              type: "error",
+              id: sent.id,
+              error: "no such frame",
+              message: "BrowsingContext does no longer exist"
+            })
+            assert(settled._tag === "Failure")
+            assert.strictEqual(settled.failure.reason._tag, "Protocol")
+            if (settled.failure.reason._tag === "Protocol") {
+              assert.strictEqual(settled.failure.reason.error.reason._tag, "NoReply")
+            }
+            assert.isUndefined(settled.failure.unsent)
+          }
+        })
+    )
+  }
+
+  it.effect(
+    "fails an initial handle R1 call immediately with RealmDestroyed (not unsent) when regainWindow retires R1 -> R2",
+    () =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire)
+        const { page, realm, state } = yield* withPage({}, {}, client.root)
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const running = yield* Evaluation.evaluate(state, realm.id, {
+          functionDeclaration: "() => new Promise(() => {})",
+          arguments: [],
+          awaitPromise: true,
+          result: "handle",
+          userActivation: false
+        }).pipe(Effect.result, Effect.forkChild)
+        const sent = yield* browser.next
+
+        const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+        event("browsingContext.navigationStarted", dl)
+        event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+        event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+        yield* state.buffer.flush
+
+        const settled = yield* Fiber.join(running).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
+        assert(Option.isSome(settled), "handle call must fail immediately when regainWindow retires R1")
+        assert(settled.value._tag === "Failure")
+        assert.strictEqual(settled.value.failure.reason._tag, "Gone")
+        if (settled.value.failure.reason._tag === "Gone") {
+          assert.deepStrictEqual(settled.value.failure.reason.target, { _tag: "Realm", id: realm.id })
+          assert.strictEqual(settled.value.failure.reason.reason._tag, "RealmDestroyed")
+        }
+        assert.isUndefined(settled.value.failure.unsent)
+
+        yield* browser.receive({
+          type: "success",
+          id: sent.id,
+          result: { type: "success", realm: realm.bidi, result: { type: "number", value: 42 } }
+        })
+      })
+  )
+
+  for (
+    const scenario of [
+      { name: "sync primitive", awaitPromise: false, kind: "primitive" },
+      { name: "sync object", awaitPromise: false, kind: "object" },
+      { name: "awaited primitive", awaitPromise: true, kind: "primitive" },
+      { name: "awaited object before settle", awaitPromise: true, kind: "object" },
+      { name: "awaited object after settle", awaitPromise: true, kind: "settled" }
+    ] as const
+  ) {
+    it.effect(
+      `rejects a handle R1 success reply (${scenario.name}) after realm.ended without unsent and disowns root handles`,
+      () =>
+        Effect.gen(function*() {
+          const disowned: Array<{ readonly handles: ReadonlyArray<string>; readonly realm: string }> = []
+          const disownDone = yield* Deferred.make<void>()
+          let calls = 0
+          let triggerRegain: (() => void) | undefined
+          const root = {
+            key: undefined,
+            send: (command: Protocol.Command<string, unknown, unknown>) => {
+              if (command.method === "script.disown") {
+                const params = command.params as { handles: ReadonlyArray<string>; target: { realm: string } }
+                disowned.push({ handles: params.handles, realm: params.target.realm })
+                return Deferred.succeed(disownDone, undefined).pipe(Effect.as({}))
+              }
+              if (command.method !== "script.callFunction") return Effect.succeed({})
+              calls++
+              if (scenario.kind === "settled" && calls === 1) {
+                return Effect.succeed({
+                  type: "success",
+                  realm: "R1",
+                  result: { type: "object", handle: "H1" }
+                })
+              }
+              return Effect.sync(() => {
+                triggerRegain?.()
+                if (scenario.kind === "primitive") {
+                  return { type: "success", realm: "R1", result: { type: "number", value: 42 } }
+                }
+                return {
+                  type: "success",
+                  realm: "R1",
+                  result: { type: "object", handle: scenario.kind === "settled" ? "H2" : "H1" }
+                }
+              })
+            },
+            drainObserved: Effect.void
+          } as unknown as ProtocolClient.Session
+          const { page, realm, state } = yield* withPage({}, {}, root)
+          const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+          const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+          triggerRegain = () => {
+            const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+            event("browsingContext.navigationStarted", dl)
+            event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+            event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+          }
+
+          const error = yield* Evaluation.evaluate(state, realm.id, {
+            functionDeclaration: "() => 42",
+            arguments: [],
+            awaitPromise: scenario.awaitPromise,
+            result: "handle",
+            userActivation: false
+          }).pipe(Effect.flip)
+
+          assert.strictEqual(error.reason._tag, "Gone")
+          if (error.reason._tag === "Gone") {
+            assert.deepStrictEqual(error.reason.target, { _tag: "Realm", id: realm.id })
+            assert.strictEqual(error.reason.reason._tag, "RealmDestroyed")
+          }
+          assert.isUndefined(error.unsent)
+          assert.strictEqual(state.handles.size, 0, "no handle may be retained for a retired realm")
+
+          if (scenario.kind === "primitive") {
+            yield* Effect.yieldNow
+            assert.deepStrictEqual(disowned, [])
+            assert.strictEqual(calls, 1)
+          } else if (scenario.kind === "object") {
+            yield* Deferred.await(disownDone)
+            assert.deepStrictEqual(disowned, [{ handles: ["H1"], realm: "R1" }])
+            assert.strictEqual(calls, 1)
+          } else {
+            yield* Deferred.await(disownDone)
+            assert.deepStrictEqual(disowned, [{ handles: ["H1", "H2"], realm: "R1" }])
+            assert.strictEqual(calls, 2)
+          }
+        })
+    )
+  }
+
+  it.effect(
+    "marks an initial handle R1 NoSuchFrame rejection as unsent when drainObserved folds regainWindow",
+    () =>
+      Effect.gen(function*() {
+        let triggerRegain: Effect.Effect<void> | undefined
+        const root = {
+          key: undefined,
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            command.method === "script.callFunction"
+              ? Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.Rejected({
+                    method: "script.callFunction",
+                    reason: "NoSuchFrame",
+                    code: "no such frame",
+                    description: "Realm with id R1 not found"
+                  })
+                })
+              )
+              : Effect.succeed({}),
+          drainObserved: Effect.suspend(() => triggerRegain ?? Effect.void)
+        } as unknown as ProtocolClient.Session
+        const { page, realm, state } = yield* withPage({}, {}, root)
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        triggerRegain = Effect.gen(function*() {
+          const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+          event("browsingContext.navigationStarted", dl)
+          event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+          event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+          yield* state.buffer.flush
+        })
+
+        const error = yield* Evaluation.evaluate(state, realm.id, {
+          functionDeclaration: "() => ({ a: 1 })",
+          arguments: [],
+          awaitPromise: true,
+          result: "handle",
+          userActivation: false
+        }).pipe(Effect.flip)
+
+        assert.strictEqual(error.reason._tag, "Gone")
+        if (error.reason._tag === "Gone") {
+          assert.deepStrictEqual(error.reason.target, { _tag: "Realm", id: realm.id })
+          assert.strictEqual(error.reason.reason._tag, "RealmDestroyed")
+        }
+        assert.strictEqual(error.unsent, true)
+      })
+  )
+
+  it.effect("never marks DiscardedBrowsingContextError or settle-phase NoSuchFrame rejections as unsent", () =>
+    Effect.gen(function*() {
+      // (a) Initial callFunction rejected with DiscardedBrowsingContextError after regainWindow
+      const sentDiscarded = yield* Deferred.make<void>()
+      const replyDiscarded = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+      const rootA = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          command.method === "script.callFunction"
+            ? Deferred.succeed(sentDiscarded, undefined).pipe(Effect.andThen(Deferred.await(replyDiscarded)))
+            : Effect.succeed({}),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const worldA = yield* withPage({}, {}, rootA)
+      const handlersA = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const eventA = (method: string, params: unknown) => handlersA.apply(method, params, { state: worldA.state })
+      const fiberA = yield* Effect.forkChild(
+        Evaluation.evaluate(worldA.state, worldA.realm.id, {
+          functionDeclaration: "() => window.close()",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(sentDiscarded)
+      const dlA = { context: worldA.page.bidi, navigation: "dl-a", url: "http://example.test/f1", timestamp: 1 }
+      eventA("browsingContext.navigationStarted", dlA)
+      eventA("browsingContext.downloadWillBegin", { ...dlA, download: "D1", suggestedFilename: "f1.txt" })
+      eventA("script.realmCreated", { realm: "R2", context: worldA.page.bidi, type: "window", origin: "null" })
+      yield* worldA.state.buffer.flush
+      yield* Deferred.fail(
+        replyDiscarded,
+        new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: "script.callFunction",
+            reason: "NoSuchFrame",
+            code: "no such frame",
+            description: "DiscardedBrowsingContextError: BrowsingContext does no longer exist"
+          })
+        })
+      )
+      const errorA = yield* Fiber.join(fiberA).pipe(Effect.flip)
+      assert.strictEqual(errorA.reason._tag, "Gone")
+      assert.isUndefined(errorA.unsent)
+
+      // (b) settle-phase NoSuchFrame after the initial call already returned an object handle on R1
+      let calls = 0
+      let triggerRegain: (() => void) | undefined
+      const rootB = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          if (command.method !== "script.callFunction") return Effect.succeed({})
+          calls++
+          if (calls === 1) {
+            return Effect.succeed({
+              type: "success",
+              realm: "R1",
+              result: { type: "object", handle: "H1" }
+            })
+          }
+          // Second call is `settle`: simulate regainWindow folding during drainObserved on NoSuchFrame
+          return Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: "script.callFunction",
+                reason: "NoSuchFrame",
+                code: "no such frame",
+                description: "Realm with id R1 not found"
+              })
+            })
+          )
+        },
+        drainObserved: Effect.sync(() => {
+          triggerRegain?.()
+        })
+      } as unknown as ProtocolClient.Session
+      const worldB = yield* withPage({}, {}, rootB)
+      const handlersB = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const eventB = (method: string, params: unknown) => handlersB.apply(method, params, { state: worldB.state })
+      triggerRegain = () => {
+        const dlB = { context: worldB.page.bidi, navigation: "dl-b", url: "http://example.test/f2", timestamp: 1 }
+        eventB("browsingContext.navigationStarted", dlB)
+        eventB("browsingContext.downloadWillBegin", { ...dlB, download: "D2", suggestedFilename: "f2.txt" })
+        eventB("script.realmCreated", { realm: "R2", context: worldB.page.bidi, type: "window", origin: "null" })
+      }
+      const errorB = yield* Evaluation.evaluate(worldB.state, worldB.realm.id, {
+        functionDeclaration: "() => ({ a: 1 })",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.flip)
+      assert.strictEqual(calls, 2)
+      assert.strictEqual(errorB.reason._tag, "Gone")
+      assert.isUndefined(errorB.unsent, "settle failure must never be marked unsent")
+    }))
+
+  it.effect("cleans up state.regainedIds on removeRealm, displaceRealm, commit, and removeNavigable", () =>
+    Effect.gen(function*() {
+      const setupRecovered = Effect.fnUntraced(function*() {
+        const world = yield* withPage({}, noSuchFrameCall)
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state: world.state })
+        event("script.realmCreated", {
+          realm: "S1",
+          context: world.page.bidi,
+          type: "window",
+          origin: "null",
+          sandbox: WorldNames.wire(world.state.worlds, "__strider_isolated__")
+        })
+        const s1 = world.state.realms.get("S1")!
+        const dl = { context: world.page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+        event("browsingContext.navigationStarted", dl)
+        event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+        event("script.realmCreated", { realm: "R2", context: world.page.bidi, type: "window", origin: "null" })
+        yield* world.state.buffer.flush
+        const r2 = world.state.realms.get("R2")!
+        assert.strictEqual(world.state.regainedIds.get(world.realm.id), r2)
+        assert.strictEqual(world.state.regainedIds.get(s1.id), r2)
+        return { ...world, event, s1, r2 }
+      })
+
+      // 1. removeRealm clears state.regainedIds and aliasIds
+      const a = yield* setupRecovered()
+      Tree.removeRealm(a.state, a.r2, new Target.RealmDestroyed({}))
+      assert.strictEqual(a.state.regainedIds.size, 0)
+      assert.strictEqual(a.r2.aliasIds.size, 0)
+      assert.isUndefined((yield* State.realmOf(a.state, a.realm.id).pipe(Effect.flip)).unsent)
+
+      // 2. displaceRealm clears state.regainedIds while displaced and carries ids onto R3 if recovered
+      const b = yield* setupRecovered()
+      b.event("browsingContext.navigationStarted", {
+        context: b.page.bidi,
+        navigation: "nav-204",
+        url: "http://example.test/204",
+        timestamp: 2
+      })
+      b.event("script.realmCreated", { realm: "R3", context: b.page.bidi, type: "window", origin: "null" })
+      assert.isTrue(Tree.displaceRealm(b.state, b.r2))
+      assert.strictEqual(b.state.regainedIds.size, 0)
+      assert.strictEqual(b.r2.aliasIds.size, 0)
+      assert.isUndefined((yield* State.realmOf(b.state, b.realm.id).pipe(Effect.flip)).unsent)
+      Tree.endNavigation(b.state, b.state.navigations.get("nav-204")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* b.state.buffer.flush
+      const r3 = b.state.realms.get("R3")!
+      assert.strictEqual(b.state.regainedIds.get(b.realm.id), r3)
+      assert.strictEqual(b.state.regainedIds.get(b.s1.id), r3)
+      assert.strictEqual(b.state.regainedIds.get(b.r2.id), r3)
+
+      // 3. commit clears state.regainedIds even when R2 is still awaiting delayed realmDestroyed or reused
+      for (const withPendingReplacement of [true, false]) {
+        const c = yield* setupRecovered()
+        c.event("browsingContext.navigationStarted", {
+          context: c.page.bidi,
+          navigation: "nav-next",
+          url: "about:blank",
+          timestamp: 2
+        })
+        if (withPendingReplacement) {
+          c.event("script.realmCreated", { realm: "R3", context: c.page.bidi, type: "window", origin: "null" })
+        }
+        c.event("browsingContext.navigationCommitted", {
+          context: c.page.bidi,
+          navigation: "nav-next",
+          url: "about:blank",
+          timestamp: 3
+        })
+        yield* c.state.buffer.flush
+        assert.strictEqual(c.state.regainedIds.size, 0)
+        assert.strictEqual(c.r2.aliasIds.size, 0)
+        assert.isUndefined((yield* State.realmOf(c.state, c.realm.id).pipe(Effect.flip)).unsent)
+      }
+
+      // 4. removeNavigable clears state.regainedIds
+      const d = yield* setupRecovered()
+      Tree.removeNavigable(d.state, d.page, new Target.PageClosed({ by: "command" }), "test")
+      assert.strictEqual(d.state.regainedIds.size, 0)
+      assert.strictEqual(d.r2.aliasIds.size, 0)
+    }))
+
+  it.effect("keeps Protocol(NoReply) on an already-running R1 evaluation after regainWindow while R2 is live", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          command.method === "script.callFunction"
+            ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+            : Effect.succeed({}),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { page, realm, state } = yield* withPage({}, {}, root)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const fiber = yield* Effect.forkChild(
+        Evaluation.evaluate(state, realm.id, {
+          functionDeclaration: "() => new Promise(() => {})",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(sent)
+
+      const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+      event("browsingContext.navigationStarted", dl)
+      event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+      event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.isTrue(realm.ended)
+      assert.isFalse(state.realms.get("R2")!.ended)
+      assert.isUndefined(fiber.pollUnsafe())
+
+      yield* Deferred.fail(
+        reply,
+        new Protocol.ProtocolError({
+          reason: new Protocol.NoReply({ method: "script.callFunction", timeout: Duration.seconds(1) })
+        })
+      )
+      const error = yield* Fiber.join(fiber).pipe(Effect.flip)
+      assert.strictEqual(error.reason._tag, "Protocol")
+      if (error.reason._tag === "Protocol") {
+        assert.strictEqual(error.reason.error.reason._tag, "NoReply")
+      }
+      assert.isUndefined(error.unsent)
+    }))
+
+  it.effect("never marks an in-flight R1 NoSuchFrame as unsent after commit while R2 is still live", () =>
+    Effect.gen(function*() {
+      for (const withPendingReplacement of [true, false]) {
+        const sent = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+        const root = {
+          key: undefined,
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            command.method === "script.callFunction"
+              ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+              : Effect.succeed({}),
+          drainObserved: Effect.void
+        } as unknown as ProtocolClient.Session
+        const { page, realm, state } = yield* withPage({}, {}, root)
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const fiber = yield* Effect.forkChild(
+          Evaluation.evaluate(state, realm.id, {
+            functionDeclaration: "() => 1",
+            arguments: [],
+            awaitPromise: true,
+            result: "value",
+            userActivation: false
+          }),
+          { startImmediately: true }
+        )
+        yield* Deferred.await(sent)
+
+        const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+        event("browsingContext.navigationStarted", dl)
+        event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+        event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+        yield* state.buffer.flush
+        const r2 = state.realms.get("R2")!
+
+        event("browsingContext.navigationStarted", {
+          context: page.bidi,
+          navigation: "nav-next",
+          url: "about:blank",
+          timestamp: 2
+        })
+        if (withPendingReplacement) {
+          event("script.realmCreated", { realm: "R3", context: page.bidi, type: "window", origin: "null" })
+        }
+        event("browsingContext.navigationCommitted", {
+          context: page.bidi,
+          navigation: "nav-next",
+          url: "about:blank",
+          timestamp: 3
+        })
+        yield* state.buffer.flush
+        assert.isFalse(r2.ended)
+        assert.strictEqual(state.regainedIds.size, 0)
+
+        yield* Deferred.fail(
+          reply,
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "script.callFunction",
+              reason: "NoSuchFrame",
+              code: "no such frame",
+              description: "Realm with id R1 not found"
+            })
+          })
+        )
+        const error = yield* Fiber.join(fiber).pipe(Effect.flip)
+        assert.strictEqual(error.reason._tag, "Gone")
+        if (error.reason._tag === "Gone") {
+          assert.deepStrictEqual(error.reason.target, { _tag: "Realm", id: realm.id })
+          assert.strictEqual(error.reason.reason._tag, "RealmDestroyed")
+        }
+        assert.isUndefined(error.unsent)
+      }
+    }))
+
+  it.effect(
+    "reports PageClosed without unsent for realmOf and in-flight R1 NoSuchFrame while R2's page is closing",
+    () =>
+      Effect.gen(function*() {
+        const sent = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+        const root = {
+          key: undefined,
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            command.method === "script.callFunction"
+              ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+              : Effect.succeed({}),
+          drainObserved: Effect.void
+        } as unknown as ProtocolClient.Session
+        const { page, realm, state } = yield* withPage({}, {}, root)
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const fiber = yield* Effect.forkChild(
+          Evaluation.evaluate(state, realm.id, {
+            functionDeclaration: "() => 1",
+            arguments: [],
+            awaitPromise: true,
+            result: "value",
+            userActivation: false
+          }),
+          { startImmediately: true }
+        )
+        yield* Deferred.await(sent)
+
+        const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+        event("browsingContext.navigationStarted", dl)
+        event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+        event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+        yield* state.buffer.flush
+        const r2 = state.realms.get("R2")!
+        assert.isFalse(r2.ended)
+
+        page.closing = new Target.PageClosed({ by: "command" })
+
+        const lookupError = yield* State.realmOf(state, realm.id).pipe(Effect.flip)
+        assert.strictEqual(lookupError.reason._tag, "Gone")
+        if (lookupError.reason._tag === "Gone") {
+          assert.deepStrictEqual(lookupError.reason.target, { _tag: "Realm", id: realm.id })
+          assert.strictEqual(lookupError.reason.reason._tag, "PageClosed")
+        }
+        assert.isUndefined(lookupError.unsent)
+
+        yield* Deferred.fail(
+          reply,
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "script.callFunction",
+              reason: "NoSuchFrame",
+              code: "no such frame",
+              description: "Realm with id R1 not found"
+            })
+          })
+        )
+        const callError = yield* Fiber.join(fiber).pipe(Effect.flip)
+        assert.strictEqual(callError.reason._tag, "Gone")
+        if (callError.reason._tag === "Gone") {
+          assert.deepStrictEqual(callError.reason.target, { _tag: "Realm", id: realm.id })
+          assert.strictEqual(callError.reason.reason._tag, "PageClosed")
+        }
+        assert.isUndefined(callError.unsent)
+      })
+  )
+
+  it.effect("keeps all held logs and preserves frame on a real navigation commit even when the old document had workers", () =>
+    Effect.gen(function*() {
+      for (const displaceOld of [false, true]) {
+        const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        startWorker(handlers, state, "old-worker", realm.bidi)
+
+        event("browsingContext.navigationStarted", {
+          context: page.bidi,
+          navigation: "nav-next",
+          url: "about:blank",
+          timestamp: 1
+        })
+        event("script.realmCreated", { realm: "next-doc-realm", context: page.bidi, type: "window", origin: "null" })
+        if (displaceOld) yield* rejectCall(state, realm.id)
+
+        const pending = state.realms.get("next-doc-realm")!
+        const log = {
+          type: "console",
+          level: "info",
+          method: "log",
+          args: [{ type: "string", value: "from-new-doc" }],
+          text: "from-new-doc",
+          timestamp: 2
+        }
+        const err = { type: "javascript", level: "error", text: "Error: from-new-doc", timestamp: 3 }
+        event("log.entryAdded", { ...log, source: { realm: pending.bidi, context: page.bidi } })
+        event("log.entryAdded", { ...err, source: { realm: pending.bidi, context: page.bidi } })
+        assert.isTrue(pending.heldRegain.size > 0, "regain metadata is staged while pending")
+
+        event("browsingContext.navigationCommitted", {
+          context: page.bidi,
+          navigation: "nav-next",
+          url: "about:blank",
+          timestamp: 4
+        })
+        yield* state.buffer.flush
+        assert.strictEqual(pending.heldRegain.size, 0, "commit clears regain metadata")
+        assert.deepStrictEqual({
+          consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+            text: fact.message.text,
+            realm: fact.realm,
+            frame: fact.message.frame
+          })),
+          exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => ({
+            message: fact.exception.message,
+            realm: fact.realm
+          }))
+        }, {
+          consoles: [{ text: "from-new-doc", realm: Option.some(pending.id), frame: Option.some(page.id) }],
+          exceptions: [{ message: "from-new-doc", realm: Option.some(pending.id) }]
+        })
+      }
+    }))
+
+  it.effect("clears owner aliases when the recovered window ends so a late worker stays unassociated", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+      assert.isTrue(state.realmAliases.has(realm.bidi))
+
+      event("script.realmDestroyed", { realm: "same-window" })
+      assert.isEmpty([...state.realmAliases.keys()])
+
+      startWorker(handlers, state, "orphan", realm.bidi)
+      yield* state.buffer.flush
+      const orphan = state.realms.get("orphan")!
+      assert.isUndefined(orphan.owner)
+      assert.isUndefined(orphan.displacedOwner)
+      assert.isUndefined(state.workerPages.get(orphan))
+      const added = facts.findLast((fact) => fact._tag === "RealmAdded" && fact.realm === orphan.id)
+      assert(added?._tag === "RealmAdded" && added.kind._tag === "Worker" && added.kind.worker._tag === "Dedicated")
+      assert.isTrue(Option.isNone(added.kind.worker.owner))
+      assert.isTrue(Option.isNone(added.kind.page))
+      assert.isTrue(Option.isNone(added.kind.context))
+    }))
+
+  it.effect("ends a displaced realm's workers and withholds old sandboxes when an opaque-origin navigation commits", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      event("script.realmCreated", {
+        realm: "old-tools",
+        context: page.bidi,
+        type: "window",
+        origin: "null",
+        sandbox: "tools"
+      })
+      const oldTools = state.realms.get("old-tools")!
+      startWorker(handlers, state, "worker", realm.bidi)
+      startWorker(handlers, state, "nested", "worker")
+      const worker = state.realms.get("worker")!
+      const nested = state.realms.get("nested")!
+      const nav = { context: page.bidi, navigation: "N1", url: "data:text/html,next", timestamp: 1 }
+      event("browsingContext.navigationStarted", nav)
+      event("script.realmCreated", { realm: "destination", context: page.bidi, type: "window", origin: "null" })
+      yield* rejectCall(state, realm.id)
+      assert.isTrue(realm.ended)
+      assert.isFalse(worker.ended, "worker stays open while the navigation is unresolved")
+      assert.isTrue(state.displacedRealms.has(realm.bidi))
+
+      event("browsingContext.navigationCommitted", nav)
+      // Late destruction events for the displaced realm or its workers must be no-ops.
+      event("script.realmDestroyed", { realm: realm.bidi })
+      event("script.realmDestroyed", { realm: "worker" })
+      yield* state.buffer.flush
+      assert.isTrue(worker.ended)
+      assert.isTrue(nested.ended)
+      assert.isEmpty([...state.displacedRealms.keys()])
+      assert.isFalse(page.document!.realms.has(oldTools), "old sandbox must not be reused")
+      assert.strictEqual(
+        yield* Evaluation.realm(state, page.document!.id, { _tag: "Main" }),
+        state.realms.get("destination")!.id
+      )
+      assert.deepStrictEqual(
+        facts.flatMap((fact) =>
+          fact._tag === "RealmRemoved" && (fact.realm === worker.id || fact.realm === nested.id)
+            ? [[fact.realm, fact.reason]]
+            : []
+        ),
+        [[nested.id, new Target.RealmDestroyed({})], [worker.id, new Target.RealmDestroyed({})]]
+      )
+    }))
+
+  it.effect("ends a displaced realm's worker on explicit realmDestroyed and blocks window recovery", () =>
+    Effect.gen(function*() {
+      const { document, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      startWorker(handlers, state, "worker", realm.bidi)
+      const worker = state.realms.get("worker")!
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "N1",
+        url: "http://127.0.0.1/204",
+        timestamp: 1
+      })
+      event("script.realmCreated", { realm: "next", context: page.bidi, type: "window", origin: "null" })
+      yield* rejectCall(state, realm.id)
+      assert.isFalse(worker.ended)
+      assert.isTrue(state.displacedRealms.has(realm.bidi))
+
+      event("script.realmDestroyed", { realm: realm.bidi })
+      assert.isTrue(worker.ended)
+      assert.isEmpty([...state.displacedRealms.keys()])
+
+      // Once Firefox explicitly destroyed the old realm, a 204 must not adopt the pending realm as the same window.
+      Tree.endNavigation(state, state.navigations.get("N1")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      assert.strictEqual(page.pendingRealms[0], state.realms.get("next"))
+      assert.isEmpty([...document.realms])
+    }))
+
+  it.effect("ends a displaced realm's worker with the navigable's reason on removeNavigable", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      startWorker(handlers, state, "worker", realm.bidi)
+      const worker = state.realms.get("worker")!
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "N1",
+        url: "http://127.0.0.1/next",
+        timestamp: 1
+      })
+      event("script.realmCreated", { realm: "next", context: page.bidi, type: "window", origin: "null" })
+      yield* rejectCall(state, realm.id)
+      assert.isFalse(worker.ended)
+
+      event("browsingContext.contextDestroyed", {
+        context: page.bidi,
+        url: "about:blank",
+        userContext: "default",
+        originalOpener: null,
+        children: null
+      })
+      yield* state.buffer.flush
+      assert.isTrue(worker.ended)
+      assert.isEmpty([...state.displacedRealms.keys()])
+      assert.strictEqual(state.workerPages.size, 0)
+      assert.deepStrictEqual(
+        facts.flatMap((fact) => fact._tag === "RealmRemoved" && fact.realm === worker.id ? [fact.reason] : []),
+        [new Target.PageClosed({ by: "script" })]
+      )
+    }))
+
+  it.effect("ends a displaced realm's worker when every pending same-origin main realm is destroyed before commit", () =>
+    Effect.gen(function*() {
+      const { page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      event("script.realmCreated", {
+        realm: "old-tools",
+        context: page.bidi,
+        type: "window",
+        origin: "null",
+        sandbox: "tools"
+      })
+      const oldTools = state.realms.get("old-tools")!
+      startWorker(handlers, state, "worker", realm.bidi)
+      const worker = state.realms.get("worker")!
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "N1",
+        url: "http://127.0.0.1/next",
+        timestamp: 1
+      })
+      event("script.realmCreated", { realm: "next", context: page.bidi, type: "window", origin: "null" })
+      yield* rejectCall(state, realm.id)
+      assert.isFalse(worker.ended)
+
+      event("script.realmDestroyed", { realm: "next" })
+      assert.isTrue(worker.ended, "displaced worker must not be stranded once no pending same-origin main remains")
+      assert.isEmpty([...state.displacedRealms.keys()])
+
+      // A later commit with no pending realms still treats the displaced main realm as replacement evidence.
+      const committed = Tree.commit(
+        state,
+        page,
+        "http://127.0.0.1/next",
+        "http://127.0.0.1",
+        { _tag: "Navigation", navigation: state.navigations.get("N1")!.id },
+        "N1",
+        "test"
+      )
+      assert.isFalse(committed.realms.has(oldTools))
+    }))
+
+  for (const mode of ["no workers", "displaced worker ended first"] as const) {
+    it.effect(`recovers a displaced window after a 204 when ${mode}`, () =>
+      Effect.gen(function*() {
+        const { document, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+        const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        let worker: State.RealmEntry | undefined
+        if (mode === "displaced worker ended first") {
+          startWorker(handlers, state, "worker", realm.bidi)
+          worker = state.realms.get("worker")!
+        }
+        event("browsingContext.navigationStarted", {
+          context: page.bidi,
+          navigation: "N1",
+          url: "http://127.0.0.1/204",
+          timestamp: 1
+        })
+        event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+        yield* rejectCall(state, realm.id)
+        if (worker !== undefined) {
+          event("script.realmDestroyed", { realm: worker.bidi })
+          assert.isTrue(worker.ended)
+        }
+        Tree.endNavigation(state, state.navigations.get("N1")!, {
+          _tag: "NoContent",
+          status: 204,
+          response: Option.none()
+        }, "bidi:network.fetchError")
+        const regained = state.realms.get("same-window")!
+        assert.strictEqual(yield* Evaluation.realm(state, document.id, { _tag: "Main" }), regained.id)
+        assert.strictEqual(regained.workers.size, 0)
+        assert.isEmpty([...state.displacedRealms.keys()])
+      }))
+  }
+
+  for (const traversalOutcome of ["no such history entry", "same-document fragment"] as const) {
+    it.effect(`reconsiders regainWindow when a traversal ends in ${traversalOutcome}`, () =>
+      Effect.gen(function*() {
+        const sent = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<void>()
+        const { document, page, realm, state } = yield* withPage({
+          "browsingContext.traverseHistory": Deferred.succeed(sent, undefined).pipe(
+            Effect.andThen(Deferred.await(reply)),
+            Effect.andThen(
+              traversalOutcome === "same-document fragment"
+                ? Effect.succeed({})
+                : Effect.fail(
+                  new Protocol.ProtocolError({
+                    reason: new Protocol.Rejected({
+                      method: "browsingContext.traverseHistory",
+                      reason: "Unrecognized",
+                      code: "no such history entry",
+                      description: "No history entry"
+                    })
+                  })
+                )
+            )
+          )
+        })
+        const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        startWorker(handlers, state, "worker", realm.bidi)
+        const worker = state.realms.get("worker")!
+        const traversal = yield* Navigation.traverse(state, page.id, -1).pipe(Effect.forkChild)
+        yield* Deferred.await(sent)
+        event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+        assert.isTrue(state.realms.get("same-window")!.pending, "held while traversal is in flight")
+        if (traversalOutcome === "same-document fragment") {
+          event("browsingContext.fragmentNavigated", {
+            context: page.bidi,
+            navigation: "N-frag",
+            url: "about:blank#prev",
+            timestamp: 1
+          })
+          // Still held until traverseHistory replies and clears traversalCommands.
+          assert.isTrue(state.realms.get("same-window")!.pending)
+        }
+        yield* Deferred.succeed(reply, undefined)
+        yield* Fiber.join(traversal)
+        assert.isFalse(worker.ended)
+        assert.strictEqual(
+          yield* Evaluation.realm(state, document.id, { _tag: "Main" }),
+          state.realms.get("same-window")!.id
+        )
+        event("script.realmDestroyed", { realm: "same-window" })
+        assert.isTrue(worker.ended)
+      }))
+  }
+
+  it.effect("folds a window's new realm before a call to the old one, rejected after it, ends that", () =>
+    Effect.gen(function*() {
+      let fold = () => {}
+      const root = {
+        key: undefined,
+        send: () =>
+          Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: "script.callFunction",
+                reason: "NoSuchFrame",
+                code: "no such frame",
+                description: "Realm with id R1 not found"
+              })
+            })
+          ),
+        drainObserved: Effect.sync(() => fold())
+      } as unknown as ProtocolClient.Session
+      const { document, page, realm, state } = yield* withPage({}, {}, root)
+      const handlers = Evaluation.register(Kit.handlers<State.Event>())
+      startWorker(handlers, state, "worker", realm.bidi)
+      fold = () =>
+        handlers.apply("script.realmCreated", {
+          realm: "same-window",
+          context: page.bidi,
+          type: "window",
+          origin: "null"
+        }, { state })
+      yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => document.URL",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.flip)
+      assert.isTrue(realm.ended)
+      assert.deepStrictEqual([...document.realms], [state.realms.get("same-window")!])
+      assert.isFalse(state.realms.get("worker")!.ended)
+    }))
+
+  it.effect("holds a main realm for the next document while a navigation is in flight", () =>
+    Effect.gen(function*() {
+      const { page, realm, state } = yield* withPage()
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      handlers.apply("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "N1",
+        url: "about:blank#next",
+        timestamp: 1
+      }, { state })
+      handlers.apply("script.realmCreated", { realm: "next", context: page.bidi, type: "window", origin: "null" }, {
+        state
+      })
+      yield* state.buffer.flush
+      assert.isFalse(realm.ended)
+      assert.strictEqual(page.pendingRealms[0], state.realms.get("next"))
+    }))
+
+  it.effect("ends the old window's worker when a reply-bound navigation commits before its start was seen", () =>
+    Effect.gen(function*() {
+      const url = "data:text/html,next"
+      const { page, realm, state } = yield* withPage({ "browsingContext.navigate": { navigation: "N1", url } })
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      startWorker(handlers, state, "worker", realm.bidi)
+      const worker = state.realms.get("worker")!
+      yield* Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+      // The command has replied with the navigation's id. Neither document's opaque origin identifies its window.
+      handlers.apply("script.realmCreated", {
+        realm: "destination",
+        context: page.bidi,
+        type: "window",
+        origin: "null"
+      }, { state })
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "N1",
+        url,
+        timestamp: 1
+      }, { state })
+      handlers.apply("script.realmDestroyed", { realm: realm.bidi }, { state })
+      assert.isTrue(worker.ended, "the old document's worker cannot belong to the destination")
+    }))
+
+  it.effect("keeps a destination realm pending when the caller interrupts an unanswered navigate", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const { page, realm, state } = yield* withPage({
+        "browsingContext.navigate": Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+      })
+      const handlers = Network.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const origin = "http://example.test"
+      const first = { context: page.bidi, navigation: "first", url: origin + "/first", timestamp: 1 }
+      event("browsingContext.navigationStarted", first)
+      event("script.realmDestroyed", { realm: realm.bidi })
+      event("browsingContext.navigationCommitted", first)
+      event("script.realmCreated", { context: page.bidi, realm: "old", type: "window", origin })
+      startWorker(handlers, state, "worker", "old")
+      const worker = state.realms.get("worker")!
+
+      const url = origin + "/second"
+      const command = yield* Navigation.navigate(state, page.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(sent)
+      const navigation = { context: page.bidi, navigation: "second", url, timestamp: 2 }
+      // Firefox can report a document request before the navigation start. Unsubscribing from the reply
+      // cancels the caller's wait; the browser can still commit that document.
+      event("network.beforeRequestSent", {
+        ...navigation,
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      })
+      event("script.realmCreated", { context: page.bidi, realm: "destination", type: "window", origin })
+      yield* Fiber.interrupt(command)
+      event("browsingContext.navigationCommitted", navigation)
+      event("script.realmDestroyed", { realm: "old" })
+      assert.isTrue(worker.ended, "the destination cannot inherit the old document's worker")
+    }))
+
+  for (const requestState of ["unfinished", "finished"] as const) {
+    it.effect(
+      `handles an ${requestState} early document request when realmCreated arrives after navigate interruption`,
+      () =>
+        Effect.gen(function*() {
+          const sent = yield* Deferred.make<void>()
+          const { page, realm, state } = yield* withPage({
+            "browsingContext.navigate": Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+          })
+          const handlers = Network.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+          const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+          const origin = "http://example.test"
+          const first = { context: page.bidi, navigation: "first", url: origin + "/first", timestamp: 1 }
+          event("browsingContext.navigationStarted", first)
+          event("script.realmDestroyed", { realm: realm.bidi })
+          event("browsingContext.navigationCommitted", first)
+          event("script.realmCreated", { context: page.bidi, realm: "old", type: "window", origin })
+          startWorker(handlers, state, "worker", "old")
+          const worker = state.realms.get("worker")!
+
+          const url = origin + "/second"
+          const command = yield* Navigation.navigate(state, page.id, url, {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          }).pipe(Effect.forkChild)
+          yield* Deferred.await(sent)
+          const navigation = { context: page.bidi, navigation: "second", url, timestamp: 2 }
+          event("network.beforeRequestSent", {
+            ...navigation,
+            redirectCount: 0,
+            isBlocked: false,
+            request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+          })
+          if (requestState === "finished") {
+            event("network.fetchError", {
+              ...navigation,
+              redirectCount: 0,
+              isBlocked: false,
+              request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 },
+              errorText: "NS_BINDING_ABORTED"
+            })
+            assert.isTrue(page.earlyDocumentRequests.has("second"), "finished entry stays until LRU retirement")
+          }
+          yield* Fiber.interrupt(command)
+          event("script.realmCreated", { context: page.bidi, realm: "next", type: "window", origin })
+          const next = state.realms.get("next")!
+          if (requestState === "unfinished") {
+            assert.isTrue(next.pending, "unfinished early document request must block regainWindow")
+            event("browsingContext.navigationCommitted", navigation)
+            event("script.realmDestroyed", { realm: "old" })
+            assert.isTrue(worker.ended, "the destination cannot inherit the old document's worker")
+          } else {
+            assert.isFalse(next.pending, "finished early document request must not stall regainWindow")
+            assert.isFalse(worker.ended)
+            assert.strictEqual(worker.owner, next)
+            event("script.realmDestroyed", { realm: "next" })
+            assert.isTrue(worker.ended)
+          }
+        })
+    )
+  }
+
+  it.effect("reconsiders regainWindow when reload replies with no navigation, never when traverse is interrupted", () =>
+    Effect.gen(function*() {
+      const reloadSent = yield* Deferred.make<void>()
+      const reloadReply = yield* Deferred.make<void>()
+      const traverseSent = yield* Deferred.make<void>()
+      const { document, page, realm, state } = yield* withPage({
+        "browsingContext.reload": Deferred.succeed(reloadSent, undefined).pipe(
+          Effect.andThen(Deferred.await(reloadReply)),
+          Effect.andThen(Effect.succeed({ navigation: null, url: "about:blank" }))
+        ),
+        "browsingContext.traverseHistory": Deferred.succeed(traverseSent, undefined).pipe(Effect.andThen(Effect.never))
+      })
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      startWorker(handlers, state, "worker", realm.bidi)
+      const worker = state.realms.get("worker")!
+
+      // A reload replying with navigation: null proves no navigation started and reconsiders regainWindow.
+      const reload = yield* Navigation.reload(state, page.id, { ignoreCache: false }).pipe(Effect.forkChild)
+      yield* Deferred.await(reloadSent)
+      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+      assert.isTrue(state.realms.get("same-window")!.pending)
+      yield* Deferred.succeed(reloadReply, undefined)
+      yield* Fiber.join(reload)
+      const regained = state.realms.get("same-window")!
+      assert.strictEqual(yield* Evaluation.realm(state, document.id, { _tag: "Main" }), regained.id)
+      assert.isFalse(worker.ended)
+
+      // Interrupting a traversal whose restoration already finished must not reconsider regainWindow.
+      const traversal = yield* Navigation.traverse(state, page.id, -1).pipe(Effect.forkChild)
+      yield* Deferred.await(traverseSent)
+      event("browsingContext.fragmentNavigated", {
+        context: page.bidi,
+        navigation: "frag",
+        url: "about:blank#same",
+        timestamp: 1
+      })
+      event("script.realmCreated", { realm: "destination", context: page.bidi, type: "window", origin: "null" })
+      yield* Fiber.interrupt(traversal)
+      assert.isTrue(state.realms.get("destination")!.pending, "interrupted traversal must not adopt pending realm")
+    }))
+
+  it.effect("holds another origin's main realm for the next document", () =>
+    Effect.gen(function*() {
+      const { page, realm, state } = yield* withPage()
+      const handlers = Evaluation.register(Kit.handlers<State.Event>())
+      handlers.apply("script.realmCreated", {
+        realm: "next",
+        context: page.bidi,
+        type: "window",
+        origin: "http://next.example"
+      }, { state })
+      yield* state.buffer.flush
+      assert.isFalse(realm.ended)
+      assert.strictEqual(page.pendingRealms[0], state.realms.get("next"))
+    }))
+
+  it.effect("closing a replaced page preserves another page's current and pending realms", () =>
+    Effect.gen(function*() {
+      const { page, state } = yield* withPage()
+      const sibling = Tree.addNavigable(state, {
+        context: "sibling" as BrowsingContext.BrowsingContext,
+        userContext: "default",
+        originalOpener: page.bidi,
+        url: "about:blank"
+      }, false)!
+      const handlers = Evaluation.register(Kit.handlers<State.Event>())
+      for (
+        const [context, realm, origin] of [
+          [page.bidi, "replacement", "null"],
+          [sibling.bidi, "sibling-main", "null"],
+          // Another origin's main realm is the next document's
+          [sibling.bidi, "sibling-pending", "http://next.example"]
+        ]
+      ) {
+        handlers.apply("script.realmCreated", { context, realm, type: "window", origin }, { state })
+      }
+      Tree.commit(state, page, "http://next.example/", "http://next.example", { _tag: "InitialBlank" }, "next", "test")
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
+      yield* state.buffer.flush
+      assert.deepStrictEqual([...state.realms.keys()], ["sibling-main", "sibling-pending"])
+      assert.isFalse(state.realms.get("sibling-pending")!.ended)
+      assert.strictEqual(
+        yield* Evaluation.realm(state, sibling.document!.id, { _tag: "Main" }),
+        state.realms.get("sibling-main")!.id
+      )
+      assert.strictEqual(sibling.pendingRealms[0], state.realms.get("sibling-pending"))
+    }))
+
+  it.effect("selects the destination main realm when the initial realm survives past commit", () =>
+    Effect.gen(function*() {
+      const url = "http://127.0.0.1:50796/cookie"
+      const { page, realm: initial, state } = yield* withPage({
+        "browsingContext.navigate": { navigation: "N1", url }
+      })
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      yield* Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+      const navigation = { context: page.bidi, navigation: "N1", url, timestamp: 0 }
+      handlers.apply("browsingContext.navigationStarted", navigation, { state })
+      // Captured Firefox 158 macOS ordering: a transient null-origin realm is replaced before
+      // commit, while the original about:blank realm is not destroyed until after evaluation.
+      handlers.apply("script.realmCreated", {
+        realm: "transient",
+        context: page.bidi,
+        type: "window",
+        origin: "null"
+      }, { state })
+      handlers.apply("script.realmDestroyed", { realm: "transient" }, { state })
+      handlers.apply("script.realmCreated", {
+        realm: "destination",
+        context: page.bidi,
+        type: "window",
+        origin: "http://127.0.0.1:50796"
+      }, { state })
+      handlers.apply("browsingContext.navigationCommitted", navigation, { state })
+      yield* state.buffer.flush
+      assert.isFalse(initial.ended)
+      const selected = yield* Evaluation.realm(state, page.document!.id, { _tag: "Main" })
+      assert.strictEqual(selected, state.realms.get("destination")!.id)
+    }))
+
+  it.effect("publishes only replacement realms at commit, including pending isolated worlds", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm: initial, state } = yield* withPage()
+      const handlers = Evaluation.register(Kit.handlers<State.Event>())
+      const created = (realm: string, sandbox?: string) =>
+        handlers.apply("script.realmCreated", {
+          realm,
+          context: page.bidi,
+          type: "window",
+          origin: "http://next.example",
+          sandbox
+        }, { state })
+      created("old-isolated", "tools")
+      const oldIsolated = state.realms.get("old-isolated")!
+      // A duplicate sandbox can precede the replacement main realm; a new sandbox can follow it.
+      created("next-isolated", "tools")
+      created("next-main")
+      created("next-extra", "extra")
+      yield* state.buffer.flush
+      assert.isFalse(facts.some((fact) =>
+        fact._tag === "RealmAdded" &&
+        fact.realm === state.realms.get("next-isolated")!.id
+      ))
+      const document = Tree.commit(
+        state,
+        page,
+        "http://next.example/",
+        "http://next.example",
+        { _tag: "InitialBlank" },
+        "next",
+        "test"
+      )
+      yield* state.buffer.flush
+      assert.deepStrictEqual([...document.realms].map((realm) => realm.bidi), [
+        "next-isolated",
+        "next-main",
+        "next-extra"
+      ])
+      assert.isFalse(facts.some((fact) => fact._tag === "RealmDocumentAdded" && fact.document === document.id))
+      assert.strictEqual(
+        yield* Evaluation.realm(state, document.id, { _tag: "Isolated", name: "tools" }),
+        state.realms.get("next-isolated")!.id
+      )
+      handlers.apply("script.realmDestroyed", { realm: initial.bidi }, { state })
+      handlers.apply("script.realmDestroyed", { realm: oldIsolated.bidi }, { state })
+      assert.strictEqual(document.realms.size, 3)
+    }))
+
+  it.effect("uses sandbox replacement evidence when the main realm arrives after commit", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm: initial, state } = yield* withPage()
+      const handlers = Evaluation.register(Kit.handlers<State.Event>())
+      const created = (realm: string, sandbox?: string) =>
+        handlers.apply("script.realmCreated", {
+          realm,
+          context: page.bidi,
+          type: "window",
+          origin: "http://next.example",
+          sandbox
+        }, { state })
+      created("old-tools", "tools")
+      created("new-tools", "tools")
+      const document = Tree.commit(
+        state,
+        page,
+        "http://next.example/",
+        "http://next.example",
+        { _tag: "InitialBlank" },
+        "next",
+        "test"
+      )
+      created("late-main")
+      yield* state.buffer.flush
+      assert.isFalse(initial.ended)
+      assert.deepStrictEqual([...document.realms].map((realm) => realm.bidi), ["new-tools", "late-main"])
+      assert.strictEqual(
+        yield* Evaluation.realm(state, document.id, { _tag: "Main" }),
+        state.realms.get("late-main")!.id
+      )
+      assert.isEmpty(page.pendingRealms)
+      assert.isFalse(facts.some((fact) => fact._tag === "RealmDocumentAdded" && fact.document === document.id))
+    }))
+
+  it.effect("releases delayed old-document realms when their page closes", () =>
+    Effect.gen(function*() {
+      const { page, realm, state } = yield* withPage()
+      const handlers = Evaluation.register(Kit.handlers<State.Event>())
+      handlers.apply("script.realmCreated", {
+        realm: "next",
+        context: page.bidi,
+        type: "window",
+        origin: "http://next.example"
+      }, { state })
+      Tree.commit(state, page, "http://next.example/", "http://next.example", { _tag: "InitialBlank" }, "next", "test")
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
+      assert.isTrue(realm.ended)
+      assert.isEmpty([...state.realms.values()])
+    }))
+
+  it.effect("transfers genuinely reused realms and reports their new document", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const document = Tree.commit(state, page, "about:blank", "null", { _tag: "InitialBlank" }, "next", "test")
+      yield* state.buffer.flush
+      assert.deepStrictEqual([...document.realms], [realm])
+      assert.deepStrictEqual(facts.filter((fact) => fact._tag === "RealmDocumentAdded"), [
+        { _tag: "RealmDocumentAdded", realm: realm.id, document: document.id }
+      ])
+      assert.strictEqual(yield* Evaluation.realm(state, document.id, { _tag: "Main" }), realm.id)
+    }))
+
+  it.effect("publishes a late main realm directly when no realm survived commit", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = Evaluation.register(Kit.handlers<State.Event>())
+      handlers.apply("script.realmDestroyed", { realm: realm.bidi }, { state })
+      const document = Tree.commit(
+        state,
+        page,
+        "http://next.example/",
+        "http://next.example",
+        { _tag: "InitialBlank" },
+        "next",
+        "test"
+      )
+      handlers.apply("script.realmCreated", {
+        realm: "late",
+        context: page.bidi,
+        type: "window",
+        origin: "http://next.example"
+      }, { state })
+      yield* state.buffer.flush
+      assert.strictEqual(yield* Evaluation.realm(state, document.id, { _tag: "Main" }), state.realms.get("late")!.id)
+      assert.isEmpty(page.pendingRealms)
+      assert.isTrue(facts.some((fact) =>
+        fact._tag === "RealmAdded" && fact.realm === state.realms.get("late")!.id &&
+        fact.kind._tag === "Window" && fact.kind.document === document.id
+      ))
+    }))
+
+  for (
+    const boundary of [
+      "event-before-reply",
+      "reply-before-event",
+      "interrupted",
+      "overlap",
+      "newer",
+      "url",
+      "identity"
+    ] as const
+  ) {
+    it.effect(`correlates same-document traversal with ${boundary} ownership`, () =>
+      Effect.gen(function*() {
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const url = "about:blank#destination"
+        const { facts, page, state } = yield* withPage({
+          "browsingContext.traverseHistory": Effect.andThen(
+            Deferred.succeed(entered, undefined),
+            Deferred.await(release)
+          ),
+          "browsingContext.navigate": { navigation: "exact", url }
+        })
+        const handlers = Navigation.register(Kit.handlers<State.Event>())
+        const fiber = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
+        yield* Deferred.await(entered)
+        const traversal = page.expected.list[0]!.id
+        let other: PageNavigation.Id | undefined
+        let overlapping: Fiber.Fiber<Option.Option<PageNavigation.Id>, Adapter.AdapterError> | undefined
+        if (boundary === "interrupted") yield* Fiber.interrupt(fiber)
+        if (boundary === "overlap") {
+          overlapping = yield* Effect.forkChild(Navigation.traverse(state, page.id, 1))
+          yield* Effect.yieldNow
+        }
+        if (boundary === "newer" || boundary === "identity") {
+          other = yield* Navigation.navigate(state, page.id, url, {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          })
+        }
+        if (boundary === "url") other = Kit.expect(state.ids, page.expected, url)
+        if (boundary === "reply-before-event") {
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.join(fiber)
+        }
+        handlers.apply(
+          boundary === "identity" ? "browsingContext.fragmentNavigated" : "browsingContext.historyUpdated",
+          {
+            context: page.bidi,
+            navigation: "exact",
+            url,
+            timestamp: 1
+          },
+          { state }
+        )
+        yield* Deferred.succeed(release, undefined)
+        if (boundary !== "interrupted") yield* Fiber.join(fiber)
+        if (overlapping !== undefined) yield* Fiber.join(overlapping)
+        yield* state.buffer.flush
+        const starts = facts.filter((fact) => fact._tag === "NavigationStarted")
+        assert.lengthOf(starts, 1)
+        assert.isTrue(starts[0]!.sameDocument)
+        const ends = facts.filter((fact) => fact._tag === "NavigationEnded")
+        assert.lengthOf(ends, 1)
+        const end = ends[0]!
+        assert(end._tag === "NavigationEnded")
+        if (boundary === "event-before-reply") {
+          assert.strictEqual(end.navigation, traversal)
+        } else {
+          assert.notStrictEqual(end.navigation, traversal)
+          if (boundary === "url" || boundary === "identity") assert.strictEqual(end.navigation, other)
+        }
+        assert.deepStrictEqual(end.outcome, {
+          _tag: "SameDocument",
+          document: page.document!.id,
+          via: boundary === "identity" ? "fragment" : "historyApi"
+        })
+        assert.strictEqual(page.document!.url, url)
+        assert.isEmpty(page.expected.list)
+        assert.isUndefined(page.restoring)
+        assert.isEmpty(page.traversalCommands)
+      }))
+  }
+
+  for (const event of ["historyUpdated", "fragmentNavigated"] as const) {
+    it.effect(`leaves a later page-initiated ${event} to the page once a traversal has replied`, () =>
+      Effect.gen(function*() {
+        const { facts, page, state } = yield* withPage({ "browsingContext.traverseHistory": {} })
+        const handlers = Navigation.register(Kit.handlers<State.Event>())
+        // Synthetic ownership boundary, not captured Firefox traffic: the traversal replies without
+        // a same-document event or a new realm. An unrelated later event cannot identify that traversal.
+        const traversal = yield* Navigation.traverse(state, page.id, -1)
+        assert(Option.isSome(traversal))
+        handlers.apply(
+          `browsingContext.${event}`,
+          { context: page.bidi, navigation: "later", url: "about:blank#later", timestamp: 1 },
+          { state }
+        )
+        yield* state.buffer.flush
+        const ends = facts.filter((fact) => fact._tag === "NavigationEnded")
+        assert.lengthOf(ends, 1)
+        assert.notStrictEqual(ends[0]!.navigation, traversal.value)
+        const starts = facts.filter((fact) => fact._tag === "NavigationStarted")
+        assert.lengthOf(starts, 1)
+        assert(starts[0]!._tag === "NavigationStarted")
+        assert.notStrictEqual(starts[0]!.initiatedAs, "traversal")
+        assert.isEmpty(page.expected.list)
+        assert.isUndefined(page.restoring)
+      }))
+  }
+
+  for (const event of ["historyUpdated", "fragmentNavigated"] as const) {
+    it.effect(`correlates two consecutive same-document traversals through ${event}`, () =>
+      Effect.gen(function*() {
+        const urls = ["about:blank#first", "about:blank#second"]
+        let step = 0
+        const { facts, page, state } = yield* withPage({
+          // Each traversal's own event arrives before its reply, as Firefox sends them.
+          "browsingContext.traverseHistory": Effect.sync(() => {
+            handlers.apply(
+              `browsingContext.${event}`,
+              { context: page.bidi, url: urls[step++]!, timestamp: step },
+              { state }
+            )
+            return {}
+          })
+        })
+        const handlers = Navigation.register(Kit.handlers<State.Event>())
+        const first = yield* Navigation.traverse(state, page.id, -1)
+        const second = yield* Navigation.traverse(state, page.id, -1)
+        yield* state.buffer.flush
+        assert(Option.isSome(first) && Option.isSome(second))
+        for (const [index, traversal] of [first.value, second.value].entries()) {
+          const ends = facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === traversal)
+          assert.lengthOf(ends, 1, `traversal ${index + 1} ended under its own id`)
+          assert.deepStrictEqual(ends[0]!._tag === "NavigationEnded" && ends[0]!.outcome, {
+            _tag: "SameDocument",
+            document: page.document!.id,
+            via: event === "fragmentNavigated" ? "fragment" : "historyApi"
+          })
+        }
+        assert.strictEqual(page.document!.url, urls[1])
+        assert.isEmpty(page.expected.list)
+      }))
+  }
+
+  it.effect("claims a same-document event received before the traversal's reply but folded after it", () =>
+    Effect.gen(function*() {
+      // The protocol client resolves a reply in its reader, but folds the events received before it in a
+      // separate worker: the reply can wake the command first. drainObserved completes once those are folded.
+      let queued: (() => void) | undefined
+      const fold = () => {
+        const event = queued
+        queued = undefined
+        event?.()
+      }
+      const root = {
+        send: () =>
+          Effect.flatMap(ProtocolClient.ReplyReceived, (received) =>
+            Effect.sync(() => {
+              received?.(10)
+              return {}
+            })),
+        drainObserved: Effect.sync(fold)
+      } as unknown as ProtocolClient.Session
+      const { facts, page, state } = yield* withPage({}, {}, root)
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      queued = () =>
+        handlers.apply(
+          "browsingContext.historyUpdated",
+          { context: page.bidi, url: "about:blank#earlier", timestamp: 1 },
+          { state, received: 9 }
+        )
+      const traversal = yield* Navigation.traverse(state, page.id, -1)
+      // The worker reaches the event at last, if the command did not wait for it.
+      fold()
+      yield* state.buffer.flush
+      assert(Option.isSome(traversal))
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded")
+      assert.lengthOf(ends, 1)
+      assert.strictEqual(ends[0]!.navigation, traversal.value)
+      assert.isEmpty(page.expected.list)
+    }))
+
+  for (const event of ["historyUpdated", "fragmentNavigated"] as const) {
+    it.effect(`rejects a queued ${event} received after the traversal reply while draining`, () =>
+      Effect.gen(function*() {
+        const root = {
+          send: () =>
+            Effect.flatMap(ProtocolClient.ReplyReceived, (received) =>
+              Effect.sync(() => {
+                received?.(10)
+                return {}
+              })),
+          drainObserved: Effect.sync(() => {
+            handlers.apply(`browsingContext.${event}`, {
+              context: page.bidi,
+              navigation: "later",
+              url: "about:blank#later",
+              timestamp: 1
+            }, { state, received: 11 })
+          })
+        } as unknown as ProtocolClient.Session
+        const { facts, page, state } = yield* withPage({}, {}, root)
+        const handlers = Navigation.register(Kit.handlers<State.Event>())
+        const traversal = yield* Navigation.traverse(state, page.id, -1)
+        assert(Option.isSome(traversal))
+        yield* state.buffer.flush
+        const ends = facts.filter((fact) => fact._tag === "NavigationEnded")
+        assert.lengthOf(ends, 1)
+        assert.notStrictEqual(ends[0]!.navigation, traversal.value)
+        assert.isEmpty(page.expected.list)
+        assert.isEmpty(page.traversalCommands)
+      }))
+  }
+
+  it.effect("drains a real client observation queued before the traversal reply", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      let state: State.State
+      const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, {
+        fold: () => ({
+          events: handlers.events,
+          apply: Effect.fnUntraced(function*(_session, method, params, received) {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            handlers.apply(method, params, { state, received })
+          }),
+          lost: () => Effect.void,
+          ended: () => Effect.void
+        })
+      })
+      const fixture = yield* withPage({}, {}, client.root)
+      state = fixture.state
+      const fiber = yield* Effect.forkChild(Navigation.traverse(state, fixture.page.id, -1))
+      const sent = yield* browser.next
+      const reserved = fixture.page.expected.list[0]!.id
+      yield* browser.receive({
+        type: "event",
+        method: "browsingContext.historyUpdated",
+        params: {
+          context: fixture.page.bidi,
+          url: "about:blank#earlier",
+          timestamp: 1
+        }
+      })
+      yield* Deferred.await(entered)
+      yield* browser.receive({ type: "success", id: sent.id, result: {} })
+      yield* browser.delivered
+      assert.isUndefined(fiber.pollUnsafe(), "the command must wait for the queued observation")
+      yield* Deferred.succeed(release, undefined)
+      const traversal = yield* Fiber.join(fiber)
+      assert.deepStrictEqual(traversal, Option.some(reserved))
+      yield* state.buffer.flush
+      const ends = fixture.facts.filter((fact) => fact._tag === "NavigationEnded")
+      assert.lengthOf(ends, 1)
+      assert.strictEqual(ends[0]!.navigation, reserved)
+      assert.isEmpty(fixture.page.traversalCommands)
+    }))
+
+  for (const completion of ["interrupted drain", "rejection", "connection failure"] as const) {
+    it.effect(`releases traversal ownership on ${completion}`, () =>
+      Effect.gen(function*() {
+        const draining = yield* Deferred.make<void>()
+        let drains = 0
+        const root = {
+          send: () =>
+            completion === "interrupted drain" ? Effect.succeed({}) : Effect.fail(
+              new Protocol.ProtocolError({
+                reason: completion === "rejection"
+                  ? new Protocol.Rejected({
+                    method: "browsingContext.traverseHistory",
+                    code: "no such history entry",
+                    reason: "Unrecognized",
+                    description: "end"
+                  })
+                  : new Protocol.SessionEnded({ why: "connectionLost" })
+              })
+            ),
+          drainObserved: Effect.gen(function*() {
+            drains++
+            yield* Deferred.succeed(draining, undefined)
+            return yield* Effect.never
+          })
+        } as unknown as ProtocolClient.Session
+        const { page, state } = yield* withPage({}, {}, root)
+        if (completion === "interrupted drain") {
+          const fiber = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
+          yield* Deferred.await(draining)
+          yield* Fiber.interrupt(fiber)
+          assert.strictEqual(drains, 1)
+        } else {
+          assert(Option.isNone(yield* Navigation.traverse(state, page.id, -1)))
+          assert.strictEqual(drains, 0)
+        }
+        assert.isEmpty(page.expected.list)
+        assert.isEmpty(page.traversalCommands)
+        assert.isUndefined(page.restoring)
+      }))
+  }
+
   for (const arrival of ["before", "after"] as const) {
     it.effect(`ends an unannounced traversal when its realm arrives ${arrival} the reply`, () =>
       Effect.gen(function*() {
@@ -134,7 +5381,7 @@ describe("BidiAdapter state", () => {
         const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
         // Synthetic ordering, not captured Firefox traffic: no navigationStarted or commit is sent.
         // The adapter already supports this unannounced restoration when the realm precedes the reply.
-        handlers.apply("script.realmDestroyed", { realm: realm.bidi }, { state })
+        // Keep the old realm live: restoration must not publish it in the restored document.
         const arrived = () =>
           handlers.apply("script.realmCreated", {
             realm: "R2",
@@ -159,6 +5406,8 @@ describe("BidiAdapter state", () => {
         )
         const ended = facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === navigation.value)
         assert.lengthOf(started, 1, "the returned traversal must start")
+        assert(started[0]!._tag === "NavigationStarted")
+        assert.isFalse(started[0]!.sameDocument)
         assert.lengthOf(ended, 1, "the returned traversal must end")
         assert(ended[0]!._tag === "NavigationEnded")
         assert.deepStrictEqual(ended[0]!.outcome, {
@@ -167,6 +5416,9 @@ describe("BidiAdapter state", () => {
           response: Option.none()
         })
         assert.strictEqual(page.document!.url, url)
+        assert.isFalse(realm.ended)
+        assert.deepStrictEqual([...page.document!.realms].map((entry) => entry.bidi), ["R2"])
+        assert.isFalse(facts.some((fact) => fact._tag === "RealmDocumentAdded" && fact.document === page.document!.id))
         assert.lengthOf(page.pendingRealms, 0)
       }))
   }
@@ -176,13 +5428,14 @@ describe("BidiAdapter state", () => {
       Effect.gen(function*() {
         const entered = yield* Deferred.make<void>()
         const release = yield* Deferred.make<void>()
+        const url = "http://past.example/"
         const { facts, page, realm, state, sent } = yield* withPage({
           "browsingContext.traverseHistory": Effect.andThen(
             Deferred.succeed(entered, undefined),
             Deferred.await(release)
-          )
+          ),
+          "script.evaluate": { type: "success", realm: "R2", result: { type: "string", value: url } }
         })
-        const url = "http://past.example/"
         const from = page.document!.id
         page.past.set(url, from)
         const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
@@ -191,7 +5444,8 @@ describe("BidiAdapter state", () => {
         handlers.apply("browsingContext.navigationStarted", {
           context: page.bidi,
           navigation: "announced",
-          url,
+          // Firefox 158 announces a restore at the history entry's original URL, before its redirect
+          url: "http://requested.example/",
           timestamp: 1
         }, { state })
         handlers.apply("script.realmDestroyed", { realm: realm.bidi }, { state })
@@ -229,7 +5483,11 @@ describe("BidiAdapter state", () => {
           facts.filter((fact) => fact._tag === "NavigationStarted" && fact.navigation === navigation.value),
           1
         )
-        assert.isFalse(sent.includes("script.evaluate"))
+        const started = facts.find((fact) => fact._tag === "NavigationStarted" && fact.navigation === navigation.value)
+        assert(started?._tag === "NavigationStarted")
+        assert.isFalse(started.sameDocument)
+        assert.strictEqual(page.document!.url, url)
+        assert.isTrue(sent.includes("script.evaluate"))
       }))
   }
 
@@ -487,7 +5745,10 @@ describe("BidiAdapter state", () => {
         yield* Deferred.await(entered)
         let owned: PageNavigation.Id | undefined
         if (newer === "command") {
-          owned = yield* Navigation.navigate(state, page.id, "http://newer.example/", { referrer: Option.none() })
+          owned = yield* Navigation.navigate(state, page.id, "http://newer.example/", {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          })
         } else if (newer === "event") {
           // The traversal was positively announced before the subsequent navigation replaced it.
           handlers.apply("browsingContext.navigationStarted", {
@@ -708,7 +5969,10 @@ describe("BidiAdapter state", () => {
           )
         })
       })
-      const owned = yield* Navigation.navigate(state, page.id, "http://owned.example/", { referrer: Option.none() })
+      const owned = yield* Navigation.navigate(state, page.id, "http://owned.example/", {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
       const first = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
       yield* Deferred.await(entered[0])
       const second = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
@@ -805,6 +6069,55 @@ describe("BidiAdapter state", () => {
         facts.filter((fact) => fact._tag === "NavigationStarted" && fact.navigation === navigation.value),
         0,
         "the second traversal must not claim a realm the announced one may own"
+      )
+    }))
+
+  it.effect("does not give a failed traversal's pending error realm to the next traversal", () =>
+    Effect.gen(function*() {
+      // Synthetic ordering: failure can precede an error document's realm and commit. A second command
+      // does not establish that a pending realm belongs to it rather than that failed navigation.
+      const url = "http://failed.example/"
+      const errorUrl = "about:neterror?e=dnsNotFound&u=http%3A//failed.example/"
+      let calls = 0
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.traverseHistory": Effect.sync(() => {
+          if (calls++ === 0) {
+            handlers.apply("browsingContext.navigationStarted", {
+              context: page.bidi,
+              navigation: "failed",
+              url,
+              timestamp: 1
+            }, { state })
+            handlers.apply("browsingContext.navigationFailed", {
+              context: page.bidi,
+              navigation: "failed",
+              url,
+              timestamp: 2
+            }, { state })
+          } else {
+            handlers.apply("script.realmCreated", {
+              realm: "error-realm",
+              context: page.bidi,
+              type: "window",
+              origin: "null"
+            }, { state })
+          }
+          return {}
+        }),
+        "script.evaluate": { type: "success", realm: "error-realm", result: { type: "string", value: errorUrl } }
+      })
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      const first = yield* Navigation.traverse(state, page.id, -1)
+      const second = yield* Navigation.traverse(state, page.id, -1)
+      assert(Option.isSome(first) && Option.isSome(second))
+      yield* state.buffer.flush
+      const failed = facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === first.value)
+      assert.lengthOf(failed, 1)
+      assert(failed[0]!._tag === "NavigationEnded" && failed[0]!.outcome._tag === "Failed")
+      assert.lengthOf(
+        facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === second.value),
+        0,
+        "a failed navigation's error realm cannot prove the next traversal committed"
       )
     }))
 
@@ -931,13 +6244,18 @@ describe("BidiAdapter state", () => {
         const event = (method: string, navigation: string, url: string) =>
           handlers.apply(method, { context: "C1", navigation, url, timestamp: 1 }, { state })
         // Identical wire prefix in both cases: the reply has not yet established ownership.
-        const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, first, { referrer: Option.none() }))
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, first, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
         yield* Deferred.await(entered)
         const reserved = page.expected.list[0]!.id
         event("browsingContext.navigationCommitted", "error", errorUrl)
         // Unknown identity alone must not hide the actual current error document.
         assert.strictEqual(page.document!.url, errorUrl)
-        const newer = yield* Navigation.navigate(state, page.id, second, { referrer: Option.none() })
+        const newer = yield* Navigation.navigate(state, page.id, second, {
+          referrer: Option.none(),
+          referrerPolicy: Option.none()
+        })
         event("browsingContext.navigationStarted", "newer", second)
         event("browsingContext.navigationCommitted", "newer", second)
         yield* state.buffer.flush
@@ -1008,11 +6326,16 @@ describe("BidiAdapter state", () => {
         )
       })
       const handlers = Navigation.register(Kit.handlers<State.Event>())
-      const prior = yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+      const prior = yield* Navigation.navigate(state, page.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
       yield* state.buffer.flush
       const published = JSON.stringify(facts)
       const count = facts.length
-      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, { referrer: Option.none() }))
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
       yield* Deferred.await(entered)
       handlers.apply("browsingContext.navigationCommitted", {
         context: "C1",
@@ -1030,6 +6353,1218 @@ describe("BidiAdapter state", () => {
       assert.include(facts.map((fact) => fact._tag as string), "ErrorDocumentAttributed")
       assert.deepInclude(facts, { _tag: "ErrorDocumentAttributed", document, navigation: prior })
       assert.isEmpty(page.pendingTerminals)
+    }))
+
+  // Reduced from Firefox 158's recorded 204, download, HAR and November nightly traffic.
+  // The load predates A's start although Firefox assigns it A; B has no document request.
+  for (const outcome of ["NoContent", "Download", "Committed", "nightly", "Failed"] as const) {
+    it.effect(`correlates Firefox's stale load and replacement identity for ${outcome}`, () =>
+      Effect.gen(function*() {
+        const url = "http://example.test/fixture"
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const { facts, page, state } = yield* withPage({
+          "browsingContext.navigate": Effect.gen(function*() {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            if (outcome === "NoContent" || outcome === "Download") {
+              return yield* Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.Rejected({
+                    method: "browsingContext.navigate",
+                    reason: "Unrecognized",
+                    code: "unknown error",
+                    description: "NS_BINDING_ABORTED"
+                  })
+                })
+              )
+            }
+            return { navigation: "A", url }
+          })
+        })
+        const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const info = (navigation: string, timestamp: number) => ({ context: "C1", navigation, url, timestamp })
+        // The complete nightly trace has an earlier successful command, then a second command.
+        // Its initial "failure" names the already committed first navigation, not the second one.
+        if (outcome === "nightly") {
+          event("browsingContext.navigationStarted", info("prior", 1))
+          event("browsingContext.navigationCommitted", info("prior", 2))
+        }
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
+        yield* Deferred.await(entered)
+        const reserved = page.expected.list[0]!.id
+        if (outcome === "nightly") event("browsingContext.navigationFailed", info("prior", 9))
+        event("browsingContext.navigationStarted", info("A", 10))
+        const params = {
+          ...info("A", 11),
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+        }
+        event("network.beforeRequestSent", params)
+        event("browsingContext.load", { ...info("A", 9), url: outcome === "nightly" ? url : "about:blank" })
+        event("browsingContext.navigationStarted", info("B", 12))
+        event("network.responseStarted", {
+          ...params,
+          response: {
+            url,
+            status: outcome === "NoContent" ? 204 : 200,
+            statusText: "",
+            protocol: "HTTP/1.1",
+            headers: [],
+            fromCache: false
+          }
+        })
+        if (outcome === "NoContent") event("network.fetchError", { ...params, errorText: "NS_BINDING_ABORTED" })
+        else if (outcome === "Download") {
+          event("browsingContext.downloadWillBegin", {
+            ...info("A", 13),
+            download: "download",
+            suggestedFilename: "file.txt"
+          })
+        } else if (outcome === "Failed") event("network.fetchError", { ...params, errorText: "connection refused" })
+        else event("browsingContext.navigationCommitted", info("B", 13))
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(running)
+        event("browsingContext.navigationFailed", info("B", 14))
+        if (outcome === "Committed" || outcome === "nightly") {
+          event("browsingContext.load", info("A", 9))
+          event("browsingContext.load", info("A", 16))
+        }
+        if (outcome === "Failed") {
+          event("browsingContext.navigationCommitted", {
+            ...info("B", 15),
+            url: "about:neterror?e=connectionFailure&u=" + encodeURIComponent(url)
+          })
+        }
+        yield* state.buffer.flush
+        if (outcome === "Failed") {
+          const document = facts.findLast((fact) => fact._tag === "DocumentCommitted")!
+          assert.deepStrictEqual(document.createdBy, { _tag: "ErrorPage", navigation: reserved })
+        }
+        const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+          fact.navigation === reserved
+        )
+        assert.lengthOf(ends, 1)
+        assert.strictEqual(ends[0]!.outcome._tag, outcome === "nightly" ? "Committed" : outcome)
+        assert.strictEqual(state.requests.get("request")!.navigation!.id, reserved)
+        if (ends[0]!.outcome._tag === "Committed") {
+          assert.deepStrictEqual(ends[0]!.outcome.response, Option.some(state.requests.get("request")!.hop))
+          const readiness = facts.filter((fact) => fact._tag === "DocumentReadiness")
+          assert.lengthOf(readiness, 1)
+          assert.strictEqual(readiness[0]!.document, ends[0]!.outcome.document)
+        }
+        assert.isEmpty(page.navigations)
+        assert.isEmpty(state.navigations)
+        assert.isEmpty(page.expected.list)
+        assert.isEmpty(page.commandNavigations)
+        assert.isEmpty(page.pendingTerminals)
+      }))
+  }
+
+  // Reduced from Firefox 158's recorded traffic: a navigate sent as the previous document's load fires, to a host
+  // that doesn't resolve, never gets its reply. Firefox restarts the navigation under a second identity, or tags the
+  // old load with an identity it never starts, and commits the error page; the command stays unanswered.
+  for (const sequence of ["restarted", "single start", "replied"] as const) {
+    it.effect(`ends a navigation to an unresolvable host from its error page when Firefox ${sequence === "replied" ? "replies" : `never replies, ${sequence}`}`, () =>
+      Effect.gen(function*() {
+        const prior = "http://proxy.test/apex"
+        const url = "http://sub.proxy.test/subdomain"
+        const errorUrl = "about:neterror?e=dnsNotFound&u=" + encodeURIComponent(url)
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const { facts, page, state } = yield* withPage({
+          "browsingContext.navigate": Effect.gen(function*() {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            if (sequence !== "replied") return yield* Effect.never
+            return yield* Effect.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.Rejected({
+                  method: "browsingContext.navigate",
+                  reason: "Unrecognized",
+                  code: "unknown error",
+                  description: "NS_ERROR_UNKNOWN_HOST"
+                })
+              })
+            )
+          })
+        })
+        const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const info = (navigation: string, timestamp: number, at = url) => ({
+          context: "C1",
+          navigation,
+          url: at,
+          timestamp
+        })
+        // The previous goto resolved at its commit, before its document's load
+        event("browsingContext.navigationStarted", info("prior", 1, prior))
+        event("browsingContext.navigationCommitted", info("prior", 2, prior))
+        event("browsingContext.domContentLoaded", info("prior", 3, prior))
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
+        yield* Deferred.await(entered)
+        const reserved = page.expected.list[0]!.id
+        event("browsingContext.navigationFailed", info("prior", 9, prior))
+        const request = {
+          ...info("A", 11),
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+        }
+        if (sequence === "restarted") {
+          event("browsingContext.navigationStarted", info("A", 10))
+          event("network.beforeRequestSent", request)
+          event("browsingContext.load", info("A", 8, prior))
+          event("browsingContext.navigationStarted", info("B", 12))
+          event("network.fetchError", { ...request, timestamp: 13, errorText: "NS_ERROR_UNKNOWN_HOST" })
+          event("browsingContext.navigationCommitted", info("B", 14, errorUrl))
+          event("browsingContext.domContentLoaded", info("B", 15, errorUrl))
+        } else {
+          event("browsingContext.load", info("unseen", 8, prior))
+          event("browsingContext.navigationStarted", info("A", 10))
+          event("network.beforeRequestSent", request)
+          event("network.fetchError", { ...request, timestamp: 13, errorText: "NS_ERROR_UNKNOWN_HOST" })
+          event("browsingContext.navigationCommitted", info("A", 14, errorUrl))
+          event("browsingContext.domContentLoaded", info("A", 15, errorUrl))
+        }
+        if (sequence === "replied") yield* Deferred.succeed(release, undefined)
+        yield* state.buffer.flush
+        // The command settles without its reply, or with it, and waits on nothing else: no clock advances here
+        const settled = yield* Fiber.await(running).pipe(Effect.timeoutOption("1 second"), Effect.forkChild)
+        yield* TestClock.adjust("1 second")
+        const exit = yield* Fiber.join(settled)
+        assert.isTrue(Option.isSome(exit) && Exit.isSuccess(exit.value))
+        assert.strictEqual(Option.isSome(exit) && Exit.isSuccess(exit.value) && exit.value.value, reserved)
+        const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+          fact.navigation === reserved
+        )
+        assert.lengthOf(ends, 1)
+        assert.strictEqual(ends[0]!.outcome._tag, "Failed")
+        assert.strictEqual(page.document!.url, errorUrl)
+        const errorDocument = facts.findLast((fact) => fact._tag === "DocumentCommitted")!
+        assert.strictEqual(errorNavigation(facts, errorDocument), reserved)
+        assert.isEmpty(page.expected.list)
+        assert.isEmpty(page.navigationCommands)
+        assert.isEmpty(page.pendingTerminals)
+      }))
+  }
+
+  // Reduced from Firefox 158's recorded 204 sent before the previous page's load: the stale load,
+  // tagged A, arrives before A's start, and B then starts the same navigation again.
+  it.effect("correlates Firefox's stale load that arrives before the start it names", () =>
+    Effect.gen(function*() {
+      const prior = "http://example.test/start"
+      const url = "http://example.test/204"
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.gen(function*() {
+          yield* Deferred.succeed(entered, undefined)
+          yield* Deferred.await(release)
+          return yield* Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: "browsingContext.navigate",
+                reason: "Unrecognized",
+                code: "unknown error",
+                description: "NS_BINDING_ABORTED"
+              })
+            })
+          )
+        })
+      })
+      const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const info = (navigation: string, timestamp: number) => ({ context: "C1", navigation, url, timestamp })
+      event("browsingContext.navigationStarted", { ...info("prior", 1), url: prior })
+      event("browsingContext.navigationCommitted", { ...info("prior", 2), url: prior })
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
+      yield* Deferred.await(entered)
+      const reserved = page.expected.list[0]!.id
+      event("browsingContext.navigationFailed", { ...info("prior", 8), url: prior })
+      event("browsingContext.load", { ...info("A", 9), url: prior })
+      event("browsingContext.navigationStarted", info("A", 10))
+      const params = {
+        ...info("A", 11),
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      }
+      event("network.beforeRequestSent", params)
+      event("browsingContext.navigationStarted", info("B", 12))
+      event("network.responseStarted", {
+        ...params,
+        response: { url, status: 204, statusText: "", protocol: "HTTP/1.1", headers: [], fromCache: false }
+      })
+      event("network.fetchError", { ...params, errorText: "NS_BINDING_ABORTED" })
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(running)
+      event("browsingContext.navigationFailed", info("B", 14))
+      yield* state.buffer.flush
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+        fact.navigation === reserved
+      )
+      assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), ["NoContent"])
+      assert.strictEqual(state.requests.get("request")!.navigation!.id, reserved)
+      assert.isEmpty(page.navigations)
+      assert.isEmpty(state.navigations)
+      assert.isEmpty(page.expected.list)
+      assert.isEmpty(page.commandNavigations)
+      assert.isEmpty(page.pendingTerminals)
+    }))
+
+  for (const pendingReply of [true, false]) {
+    it.effect(`keeps same-millisecond committed document readiness with the command reply ${pendingReply ? "pending" : "received"}`, () =>
+      Effect.gen(function*() {
+        const url = "data:text/html,Ready"
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const { facts, page, state } = yield* withPage({
+          "browsingContext.navigate": Effect.gen(function*() {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            return { navigation: "fast", url }
+          })
+        })
+        const handlers = Navigation.register(Kit.handlers<State.Event>())
+        const event = (method: string) =>
+          handlers.apply(method, { context: "C1", navigation: "fast", url, timestamp: 10 }, { state })
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
+        yield* Deferred.await(entered)
+        event("browsingContext.navigationStarted")
+        event("browsingContext.navigationCommitted")
+        if (!pendingReply) {
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.join(running)
+        }
+        event("browsingContext.domContentLoaded")
+        event("browsingContext.load")
+        yield* state.buffer.flush
+        assert.deepStrictEqual(
+          facts.filter((fact) => fact._tag === "DocumentReadiness"),
+          [
+            { _tag: "DocumentReadiness", document: page.document!.id, readiness: "interactive" },
+            { _tag: "DocumentReadiness", document: page.document!.id, readiness: "complete" }
+          ]
+        )
+        assert.isTrue(page.document!.complete)
+        if (pendingReply) {
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.join(running)
+        }
+      }))
+  }
+
+  // Reduced from Firefox 158's recorded 204: its timestamps are whole milliseconds, so the stale load tagged A can carry
+  // A's start time exactly, whether it arrives after that start or before it. B then starts the same navigation again.
+  for (const order of ["after", "before"] as const) {
+    it.effect(`correlates Firefox's stale load stamped in the same millisecond as the start it names, ${order} it`, () =>
+      Effect.gen(function*() {
+        const prior = "http://example.test/start"
+        const url = "http://example.test/204"
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const { facts, page, state } = yield* withPage({
+          "browsingContext.navigate": Effect.gen(function*() {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            return yield* Effect.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.Rejected({
+                  method: "browsingContext.navigate",
+                  reason: "Unrecognized",
+                  code: "unknown error",
+                  description: "NS_BINDING_ABORTED"
+                })
+              })
+            )
+          })
+        })
+        const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const info = (navigation: string, timestamp: number) => ({ context: "C1", navigation, url, timestamp })
+        event("browsingContext.navigationStarted", { ...info("prior", 1), url: prior })
+        event("browsingContext.navigationCommitted", { ...info("prior", 2), url: prior })
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
+        yield* Deferred.await(entered)
+        const reserved = page.expected.list[0]!.id
+        event("browsingContext.navigationFailed", { ...info("prior", 8), url: prior })
+        const params = {
+          ...info("A", 10),
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+        }
+        if (order === "before") event("browsingContext.load", { ...info("A", 10), url: prior })
+        event("browsingContext.navigationStarted", info("A", 10))
+        event("network.beforeRequestSent", params)
+        if (order === "after") event("browsingContext.load", { ...info("A", 10), url: prior })
+        event("browsingContext.navigationStarted", info("B", 19))
+        event("network.responseStarted", {
+          ...params,
+          response: { url, status: 204, statusText: "", protocol: "HTTP/1.1", headers: [], fromCache: false }
+        })
+        event("network.fetchError", { ...params, errorText: "NS_BINDING_ABORTED" })
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(running)
+        event("browsingContext.navigationFailed", info("B", 21))
+        yield* state.buffer.flush
+        const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+          fact.navigation === reserved
+        )
+        assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), ["NoContent"])
+        assert.strictEqual(state.requests.get("request")!.navigation!.id, reserved)
+        assert.isEmpty(page.navigations)
+        assert.isEmpty(state.navigations)
+        assert.isEmpty(page.expected.list)
+        assert.isEmpty(page.commandNavigations)
+        assert.isEmpty(page.pendingTerminals)
+      }))
+  }
+
+  // Captured from Firefox 158 on macOS: a popup opened on a slow page announces that first load only after a goto was
+  // sent to it, and fails it when the goto replaces it. The late start is for another URL than the goto's.
+  it.effect("leaves a command's navigation to its own URL when another URL's start arrives first", () =>
+    Effect.gen(function*() {
+      const slow = "http://example.test/slow-page"
+      const url = "http://example.test/fixture?html=Arrived"
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.gen(function*() {
+          yield* Deferred.succeed(entered, undefined)
+          yield* Deferred.await(release)
+          return { navigation: "goto", url }
+        })
+      })
+      const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const info = (navigation: string, timestamp: number) => ({ context: "C1", navigation, url, timestamp })
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
+      yield* Deferred.await(entered)
+      const reserved = page.expected.list[0]!.id
+      event("browsingContext.navigationStarted", { ...info("first", 1), url: slow })
+      event("browsingContext.navigationFailed", { ...info("first", 2), url: slow })
+      event("browsingContext.navigationStarted", info("goto", 3))
+      event("browsingContext.navigationCommitted", info("goto", 4))
+      yield* Deferred.succeed(release, undefined)
+      assert.strictEqual(yield* Fiber.join(running), reserved)
+      event("browsingContext.load", info("goto", 5))
+      yield* state.buffer.flush
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded")
+      assert.deepStrictEqual(
+        ends.filter((fact) => fact.navigation === reserved).map((fact) => fact.outcome._tag),
+        ["Committed"]
+      )
+      const started = facts.filter((fact) => fact._tag === "NavigationStarted")
+      const first = started.find((fact) => fact.url === slow)!
+      assert.notStrictEqual(first.navigation, reserved)
+      // It failed with no document error while the command waited for its navigation to start: the command replaced it
+      assert.deepStrictEqual(
+        ends.filter((fact) => fact.navigation === first.navigation).map((fact) => fact.outcome),
+        [{ _tag: "Superseded", by: reserved }]
+      )
+      assert.isEmpty(page.expected.list)
+      assert.isEmpty(page.commandNavigations)
+    }))
+
+  // Synthetic ordering: the failure is received before the second command even exists. Resolving the
+  // first command's identity later cannot make that second command the cause of its already observed failure.
+  it.effect("keeps a failure received before another command was sent when its reply resolves attribution", () =>
+    Effect.gen(function*() {
+      const first = "http://example.test/refused"
+      const second = "http://example.test/later"
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      let calls = 0
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.suspend(() =>
+          ++calls === 1
+            ? Effect.gen(function*() {
+              yield* Deferred.succeed(entered, undefined)
+              yield* Deferred.await(release)
+              return { navigation: "first", url: first }
+            })
+            : Effect.succeed({ navigation: "second", url: second })
+        )
+      })
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, first, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
+      yield* Deferred.await(entered)
+      handlers.apply("browsingContext.navigationFailed", {
+        context: "C1",
+        navigation: "first",
+        url: first,
+        timestamp: 1
+      }, { state })
+      assert.lengthOf(page.pendingTerminals, 1)
+      yield* Navigation.navigate(state, page.id, second, { referrer: Option.none(), referrerPolicy: Option.none() })
+      yield* Deferred.succeed(release, undefined)
+      const failed = yield* Fiber.join(running)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === failed)
+          .map((fact) => fact.outcome._tag),
+        ["Failed"]
+      )
+    }))
+
+  // The terminal handler already recognizes a received 204 as NoContent, including before fetchError arrives.
+  it.effect("keeps a 204 navigation's no-content outcome while another command waits to start", () =>
+    Effect.gen(function*() {
+      const url = "http://example.test/204"
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": { navigation: "later", url: "http://example.test/later" }
+      })
+      const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const info = { context: "C1", navigation: "first", url, timestamp: 1 }
+      event("browsingContext.navigationStarted", info)
+      const first = state.navigations.get("first")!.id
+      const request = {
+        ...info,
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      }
+      event("network.beforeRequestSent", request)
+      event("network.responseStarted", {
+        ...request,
+        response: { url, status: 204, statusText: "", protocol: "HTTP/1.1", headers: [], fromCache: false }
+      })
+      yield* Navigation.navigate(state, page.id, "http://example.test/later", {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      event("browsingContext.navigationFailed", { ...info, timestamp: 2 })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === first)
+          .map((fact) => fact.outcome._tag),
+        ["NoContent"]
+      )
+    }))
+
+  // Synthetic ordering: a wait:none reply binds a navigation before its start is observed. The reply
+  // ends the command call, but its reservation still waits for that start when the old load fails.
+  it.effect("keeps a replied command waiting for its start ahead of a later unanswered command", () =>
+    Effect.gen(function*() {
+      const old = "http://example.test/old"
+      const first = "http://example.test/first"
+      const second = "http://example.test/second"
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      let calls = 0
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.suspend(() =>
+          ++calls === 1
+            ? Effect.succeed({ navigation: "first", url: first })
+            : Effect.gen(function*() {
+              yield* Deferred.succeed(entered, undefined)
+              yield* Deferred.await(release)
+              return { navigation: "second", url: second }
+            })
+        )
+      })
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      const event = (method: string) =>
+        handlers.apply(method, {
+          context: "C1",
+          navigation: "old",
+          url: old,
+          timestamp: 1
+        }, { state })
+      event("browsingContext.navigationStarted")
+      const previous = state.navigations.get("old")!.id
+      const earliest = yield* Navigation.navigate(state, page.id, first, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      assert.strictEqual(page.commandNavigations.get("first")!.id, earliest)
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, second, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
+      yield* Deferred.await(entered)
+      event("browsingContext.navigationFailed")
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(running)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === previous)
+          .map((fact) => fact.outcome),
+        [{ _tag: "Superseded", by: earliest }]
+      )
+    }))
+
+  // Reduced from Firefox 158 navigating twice to the same fixture before its first load:
+  // the delayed load names A before A starts, B commits, and the successful command replies with A.
+  it.effect("correlates an early stale load when the replacement commits and the command replies with the first identity", () =>
+    Effect.gen(function*() {
+      const url = "http://example.test/fixture"
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.gen(function*() {
+          yield* Deferred.succeed(entered, undefined)
+          yield* Deferred.await(release)
+          return { navigation: "A", url }
+        })
+      })
+      const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const info = (navigation: string, timestamp: number) => ({ context: "C1", navigation, url, timestamp })
+      event("browsingContext.navigationStarted", info("prior", 762))
+      event("browsingContext.navigationCommitted", info("prior", 818))
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
+      yield* Deferred.await(entered)
+      const reserved = page.expected.list[0]!.id
+      event("browsingContext.domContentLoaded", info("prior", 823))
+      event("browsingContext.navigationFailed", info("prior", 833))
+      event("browsingContext.load", info("A", 832))
+      event("browsingContext.navigationStarted", info("A", 835))
+      const params = {
+        ...info("A", 835),
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      }
+      event("network.beforeRequestSent", params)
+      event("browsingContext.navigationStarted", info("B", 837))
+      const response = { url, status: 200, statusText: "OK", protocol: "HTTP/1.1", headers: [], fromCache: false }
+      event("network.responseStarted", { ...params, timestamp: 839, response })
+      event("network.responseCompleted", { ...params, timestamp: 846, response })
+      event("browsingContext.navigationCommitted", info("B", 859))
+      event("browsingContext.domContentLoaded", info("B", 855))
+      event("browsingContext.load", info("B", 856))
+      yield* Deferred.succeed(release, undefined)
+      assert.strictEqual(yield* Fiber.join(running), reserved)
+      yield* state.buffer.flush
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+        fact.navigation === reserved
+      )
+      assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), ["Committed"])
+      const outcome = ends[0]!.outcome
+      if (outcome._tag === "Committed") {
+        assert.strictEqual(outcome.document, page.document!.id)
+        assert.deepStrictEqual(outcome.response, Option.some(state.requests.get("request")!.hop))
+      }
+      assert.strictEqual(state.requests.get("request")!.navigation!.id, reserved)
+      assert.isEmpty(page.navigations)
+      assert.isEmpty(state.navigations)
+      assert.isEmpty(page.expected.list)
+      assert.isEmpty(page.commandNavigations)
+      assert.isEmpty(page.pendingTerminals)
+    }))
+
+  it.effect("releases an early document request when it is evicted without a navigation start", () =>
+    Effect.gen(function*() {
+      const { page, state } = yield* withPage()
+      const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+      const request = (key: string, navigation: string | null) => {
+        const params = {
+          context: "C1",
+          navigation,
+          timestamp: 1,
+          redirectCount: 0,
+          isBlocked: false,
+          request: {
+            request: key,
+            url: "http://example.test/next",
+            method: "GET",
+            headers: [],
+            destination: navigation === null ? "" : "document",
+            bodySize: 0
+          }
+        }
+        handlers.apply("network.beforeRequestSent", params, { state })
+        handlers.apply("network.fetchError", { ...params, errorText: "NS_BINDING_ABORTED" }, { state })
+      }
+      request("early", "never-started")
+      assert.isTrue(page.earlyDocumentRequests.has("never-started"))
+      for (let index = 0; index < 1000; index++) request(`later-${index}`, null)
+      assert.isFalse(state.requests.has("early"))
+      assert.isFalse(page.earlyDocumentRequests.has("never-started"))
+    }))
+
+  for (const order of ["before", "after"] as const) {
+    it.effect(`separates a same-URL navigation whose own document request arrives ${order} its start`, () =>
+      Effect.gen(function*() {
+        const { facts, state } = yield* withPage()
+        const url = "http://example.test/next"
+        const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+        const event = (method: string, navigation: string, timestamp: number) =>
+          handlers.apply(method, {
+            context: "C1",
+            navigation,
+            url,
+            timestamp,
+            redirectCount: 0,
+            isBlocked: false,
+            request: { request: navigation, url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+          }, { state })
+        event("browsingContext.navigationStarted", "A", 10)
+        const first = state.navigations.get("A")!.id
+        event("network.beforeRequestSent", "A", 11)
+        if (order === "before") event("network.beforeRequestSent", "B", 21)
+        event("browsingContext.navigationStarted", "B", 20)
+        if (order === "after") event("network.beforeRequestSent", "B", 21)
+        event("browsingContext.navigationCommitted", "B", 30)
+        yield* state.buffer.flush
+        const ended = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+          fact.navigation === first
+        )
+        assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Superseded"])
+      }))
+  }
+
+  it.effect("attributes a redirected error page to the new navigation even when an earlier navigation failed at that URL", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const failing = "https://example.test/untrusted"
+      const url = "http://example.test/redirect"
+      const errorUrl = "about:certerror?e=nssBadCert&u=" + encodeURIComponent(failing)
+      const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, navigation: string, eventUrl: string, timestamp: number) =>
+        handlers.apply(method, { context: "C1", navigation, url: eventUrl, timestamp }, { state })
+      event("browsingContext.navigationStarted", "old", failing, 1)
+      event("browsingContext.navigationFailed", "old", failing, 2)
+      event("browsingContext.navigationStarted", "new", url, 3)
+      const navigation = state.navigations.get("new")!.id
+      const request = {
+        context: "C1",
+        navigation: "new",
+        timestamp: 4,
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: "redirect", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      }
+      handlers.apply("network.beforeRequestSent", request, { state })
+      handlers.apply("network.responseStarted", {
+        ...request,
+        response: { url, status: 302, statusText: "Found", protocol: "HTTP/1.1", headers: [], fromCache: false }
+      }, { state })
+      handlers.apply("network.beforeRequestSent", {
+        ...request,
+        timestamp: 5,
+        redirectCount: 1,
+        request: { ...request.request, url: failing }
+      }, { state })
+      event("browsingContext.navigationCommitted", "new", errorUrl, 6)
+      yield* state.buffer.flush
+      const committed = facts.find((fact) => fact._tag === "DocumentCommitted" && fact.document === page.document!.id)
+      assert.deepStrictEqual(committed?._tag === "DocumentCommitted" && committed.createdBy, {
+        _tag: "ErrorPage",
+        navigation
+      })
+      const ended = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+        fact.navigation === navigation
+      )
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Failed"])
+    }))
+
+  // Reduced from Firefox 158 following a goto that failed on a self-signed certificate with a second goto: the
+  // interrupted command rejects, A starts with its document request and response, and B starts the same URL again
+  // with no request of its own and no stale load before it. B commits A's document, and the command replies with A.
+  it.effect("correlates Firefox's restart of a navigation that follows an interrupted one, with no stale load", () =>
+    Effect.gen(function*() {
+      const prior = "http://proxy.test/socket"
+      const failing = "https://proxy.test/"
+      const url = "http://127.0.0.1/socks5-loopback"
+      const entered = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
+      const release = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
+      let calls = 0
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.suspend(() => {
+          const call = calls++
+          return Effect.gen(function*() {
+            yield* Deferred.succeed(entered[call]!, undefined)
+            yield* Deferred.await(release[call]!)
+            if (call === 1) return { navigation: "A", url }
+            return yield* Effect.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.Rejected({
+                  method: "browsingContext.navigate",
+                  reason: "Unrecognized",
+                  code: "unknown error",
+                  description: "A new navigation interrupted an unfinished navigation"
+                })
+              })
+            )
+          })
+        })
+      })
+      const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const info = (navigation: string, timestamp: number, eventUrl = url) => ({
+        context: "C1",
+        navigation,
+        url: eventUrl,
+        timestamp
+      })
+      const request = (navigation: string, id: string, timestamp: number, eventUrl = url) => ({
+        ...info(navigation, timestamp, eventUrl),
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: id, url: eventUrl, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      })
+      event("browsingContext.navigationStarted", info("prior", 100, prior))
+      event("browsingContext.navigationCommitted", info("prior", 110, prior))
+      const options = { referrer: Option.none(), referrerPolicy: Option.none() }
+      const interrupted = yield* Effect.forkChild(Navigation.navigate(state, page.id, failing, options))
+      yield* Deferred.await(entered[0])
+      event("browsingContext.navigationStarted", info("failing", 395, failing))
+      event("network.beforeRequestSent", request("failing", "certificate", 396, failing))
+      event("network.fetchError", {
+        ...request("failing", "certificate", 403, failing),
+        errorText: "SEC_ERROR_UNKNOWN_ISSUER"
+      })
+      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, options))
+      yield* Deferred.await(entered[1])
+      const reserved = page.expected.list.at(-1)!.id
+      event("browsingContext.navigationFailed", info("failing", 410, failing))
+      yield* Deferred.succeed(release[0], undefined)
+      yield* Fiber.join(interrupted)
+      event("browsingContext.navigationStarted", info("A", 424))
+      event("network.beforeRequestSent", request("A", "document", 425))
+      const response = { url, status: 200, statusText: "OK", protocol: "HTTP/1.1", headers: [], fromCache: false }
+      event("network.responseStarted", { ...request("A", "document", 433), response })
+      event("browsingContext.navigationStarted", info("B", 472))
+      event("network.responseCompleted", { ...request("A", "document", 475), response })
+      event("browsingContext.navigationCommitted", info("B", 486))
+      yield* Deferred.succeed(release[1], undefined)
+      assert.strictEqual(yield* Fiber.join(running), reserved)
+      yield* state.buffer.flush
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+        fact.navigation === reserved
+      )
+      assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), ["Committed"])
+      const outcome = ends[0]!.outcome
+      if (outcome._tag === "Committed") {
+        assert.strictEqual(outcome.document, page.document!.id)
+        assert.deepStrictEqual(outcome.response, Option.some(state.requests.get("document")!.hop))
+      }
+      assert.strictEqual(page.document!.url, url)
+      assert.isEmpty(page.expected.list)
+      assert.isEmpty(page.commandNavigations)
+    }))
+
+  // Firefox 158 over BiDi: a goto overlapping the certificate error page the previous goto is still loading. Firefox
+  // fails the interrupted navigation, commits its error page under the new navigation's identity, replies with it, then commits the new document
+  // under the same identity.
+  it.effect("keeps a navigation pending past an error page committed under its identity for another URL", () =>
+    Effect.gen(function*() {
+      const prior = "http://proxy.test/socket"
+      const failing = "https://proxy.test/"
+      const url = "http://127.0.0.1/socks5-loopback"
+      const certificateError = "about:certerror?e=nssBadCert&u=https%3A//proxy.test/&c=UTF-8&d=%20&a="
+      const entered = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
+      const release = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
+      let calls = 0
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.suspend(() => {
+          const call = calls++
+          return Effect.gen(function*() {
+            yield* Deferred.succeed(entered[call]!, undefined)
+            yield* Deferred.await(release[call]!)
+            return call === 0 ? { navigation: "F", url: failing } : { navigation: "E", url: certificateError }
+          })
+        })
+      })
+      const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const info = (navigation: string, timestamp: number, eventUrl = url) => ({
+        context: "C1",
+        navigation,
+        url: eventUrl,
+        timestamp
+      })
+      const request = (navigation: string, id: string, timestamp: number, eventUrl = url) => ({
+        ...info(navigation, timestamp, eventUrl),
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: id, url: eventUrl, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      })
+      event("browsingContext.navigationStarted", info("prior", 100, prior))
+      event("browsingContext.navigationCommitted", info("prior", 110, prior))
+      const options = { referrer: Option.none(), referrerPolicy: Option.none() }
+      const first = yield* Effect.forkChild(Navigation.navigate(state, page.id, failing, options))
+      yield* Deferred.await(entered[0])
+      event("browsingContext.navigationStarted", info("F", 337, failing))
+      event("network.beforeRequestSent", request("F", "certificate", 337, failing))
+      event("network.fetchError", {
+        ...request("F", "certificate", 337, failing),
+        errorText: "SEC_ERROR_UNKNOWN_ISSUER"
+      })
+      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, options))
+      yield* Deferred.await(entered[1])
+      const reserved = page.expected.list.at(-1)!.id
+      // Firefox fails the navigation the new one interrupts before starting the new one
+      event("browsingContext.navigationFailed", info("F", 388, failing))
+      event("browsingContext.navigationStarted", info("E", 389))
+      event("network.beforeRequestSent", request("E", "document", 389))
+      event("browsingContext.navigationCommitted", info("E", 389, certificateError))
+      yield* Deferred.succeed(release[1], undefined)
+      const response = { url, status: 200, statusText: "OK", protocol: "HTTP/1.1", headers: [], fromCache: false }
+      event("network.responseStarted", { ...request("E", "document", 391), response })
+      event("network.responseCompleted", { ...request("E", "document", 392), response })
+      event("browsingContext.navigationCommitted", info("E", 422))
+      yield* Deferred.succeed(release[0], undefined)
+      yield* Fiber.join(first)
+      assert.strictEqual(yield* Fiber.join(running), reserved)
+      yield* state.buffer.flush
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+        fact.navigation === reserved
+      )
+      assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), ["Committed"])
+      const outcome = ends[0]!.outcome
+      if (outcome._tag === "Committed") {
+        assert.strictEqual(outcome.document, page.document!.id)
+        assert.deepStrictEqual(outcome.response, Option.some(state.requests.get("document")!.hop))
+      }
+      assert.strictEqual(page.document!.url, url)
+      assert.isEmpty(page.expected.list)
+      assert.isEmpty(page.commandNavigations)
+    }))
+
+  // Firefox's network.failRequest cancels the document with NS_ERROR_ABORT. A clicked link has no
+  // browsingContext.navigate reply; Firefox stops this load without an error-page commit or navigationFailed.
+  it.effect("ends a clicked navigation whose intercepted document request is failed", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+      const url = "http://site.test/abort"
+      const info = { context: "C1", navigation: "clicked", url, timestamp: 10 }
+      handlers.apply("browsingContext.navigationStarted", info, { state })
+      const navigation = state.navigations.get("clicked")!.id
+      const request = {
+        ...info,
+        redirectCount: 0,
+        isBlocked: true,
+        intercepts: [],
+        request: { request: "clicked-document", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      }
+      handlers.apply("network.beforeRequestSent", request, { state })
+      handlers.apply("network.fetchError", {
+        ...request,
+        timestamp: 11,
+        isBlocked: false,
+        errorText: "NS_ERROR_ABORT"
+      }, { state })
+      yield* state.buffer.flush
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+        fact.navigation === navigation
+      )
+      assert.deepStrictEqual(ends.map((fact) => fact.outcome), [{
+        _tag: "Failed",
+        error: "NS_ERROR_ABORT",
+        errorDocument: Option.none()
+      }])
+      assert.strictEqual(page.document!.url, "about:blank")
+    }))
+
+  // Firefox 158: clicking an HTTP link whose 302 points to an unknown protocol ends with fetchError alone.
+  // Firefox suppresses the error page for page-triggered unknown protocols and sends no navigationFailed.
+  it.effect("ends a clicked navigation redirected to an unknown protocol without an error page", () =>
+    Effect.gen(function*() {
+      const { facts, document, page, state } = yield* withPage()
+      const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+      const url = "http://site.test/redirect"
+      const info = { context: "C1", navigation: "clicked", url, timestamp: 10 }
+      handlers.apply("browsingContext.navigationStarted", info, { state })
+      const navigation = state.navigations.get("clicked")!.id
+      const request = {
+        ...info,
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: "clicked-document", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      }
+      handlers.apply("network.beforeRequestSent", request, { state })
+      handlers.apply("network.responseStarted", {
+        ...request,
+        response: {
+          url,
+          status: 302,
+          statusText: "Found",
+          protocol: "HTTP/1.1",
+          headers: [{ name: "location", value: { type: "string", value: "strider-unknown-protocol://example/" } }],
+          fromCache: false
+        }
+      }, { state })
+      handlers.apply("network.fetchError", {
+        ...request,
+        timestamp: 11,
+        errorText: "NS_ERROR_UNKNOWN_PROTOCOL"
+      }, { state })
+      yield* state.buffer.flush
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+        fact.navigation === navigation
+      )
+      assert.deepStrictEqual(ends.map((fact) => fact.outcome), [{
+        _tag: "Failed",
+        error: "NS_ERROR_UNKNOWN_PROTOCOL",
+        errorDocument: Option.none()
+      }])
+      assert.strictEqual(page.document, document)
+    }))
+
+  // Firefox 158 over BiDi, from a launched context's proxy case: a goto to a host that doesn't resolve, then a goto
+  // sent a millisecond after its fetch error, before Firefox has loaded the error page or answered the command. Firefox
+  // fails the first navigation as interrupted, starts the second, aborts its document request after a 200, commits the
+  // first one's error page under the second's identity, and fails the second command with the first one's error.
+  // Nothing else arrives for the context.
+  it.effect("settles a failed navigation and the goto overlapping it when Firefox's error page wins the race", () =>
+    Effect.gen(function*() {
+      const prior = "http://127.0.0.1/"
+      const failing = "http://proxied.test/"
+      const url = "http://127.0.0.1/again"
+      const dnsError = "about:neterror?e=dnsNotFound&u=http%3A//proxied.test/&c=UTF-8&captivePortalState=unknown&a="
+      const entered = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
+      const release = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
+      const rejected = (description: string) =>
+        new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: "browsingContext.navigate",
+            reason: "Unrecognized",
+            code: "unknown error",
+            description
+          })
+        })
+      let calls = 0
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.suspend(() => {
+          const call = calls++
+          return Effect.gen(function*() {
+            yield* Deferred.succeed(entered[call]!, undefined)
+            yield* Deferred.await(release[call]!)
+            return yield* Effect.fail(
+              rejected(
+                call === 0 ? "A new navigation interrupted an unfinished navigation" : "NS_ERROR_UNKNOWN_HOST"
+              )
+            )
+          })
+        })
+      })
+      const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const info = (navigation: string, timestamp: number, eventUrl = url) => ({
+        context: "C1",
+        navigation,
+        url: eventUrl,
+        timestamp
+      })
+      const request = (navigation: string, id: string, timestamp: number, eventUrl = url) => ({
+        ...info(navigation, timestamp, eventUrl),
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: id, url: eventUrl, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      })
+      const endsOf = (navigation: PageNavigation.Id) =>
+        facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === navigation)
+      event("browsingContext.navigationStarted", info("prior", 100, prior))
+      event("browsingContext.navigationCommitted", info("prior", 110, prior))
+      const options = { referrer: Option.none(), referrerPolicy: Option.none() }
+      const first = yield* Effect.forkChild(Navigation.navigate(state, page.id, failing, options))
+      yield* Deferred.await(entered[0])
+      const failed = page.expected.list.at(-1)!.id
+      event("browsingContext.navigationStarted", info("F", 702, failing))
+      event("network.beforeRequestSent", request("F", "dns", 743, failing))
+      event("network.fetchError", { ...request("F", "dns", 840, failing), errorText: "NS_ERROR_UNKNOWN_HOST" })
+      yield* state.buffer.flush
+      // Firefox is still running the navigation: its error page hasn't loaded, its command hasn't answered
+      assert.isEmpty(endsOf(failed))
+      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, options))
+      yield* Deferred.await(entered[1])
+      const reserved = page.expected.list.at(-1)!.id
+      event("browsingContext.navigationFailed", info("F", 842, failing))
+      yield* Deferred.succeed(release[0], undefined)
+      yield* Fiber.join(first)
+      event("browsingContext.navigationStarted", info("E", 843))
+      event("network.beforeRequestSent", request("E", "document", 843))
+      const response = { url, status: 200, statusText: "OK", protocol: "HTTP/1.1", headers: [], fromCache: false }
+      event("network.responseStarted", { ...request("E", "document", 844), response })
+      event("network.fetchError", { ...request("E", "document", 845), errorText: "NS_BINDING_ABORTED" })
+      event("browsingContext.navigationCommitted", info("E", 950, dnsError))
+      yield* Deferred.succeed(release[1], undefined)
+      assert.strictEqual(yield* Fiber.join(running), reserved)
+      yield* state.buffer.flush
+      const failedEnds = endsOf(failed)
+      assert.deepStrictEqual(failedEnds.map((fact) => fact.outcome._tag), ["Failed"])
+      const failedOutcome = failedEnds[0]!.outcome
+      if (failedOutcome._tag === "Failed") assert.strictEqual(failedOutcome.error, "NS_ERROR_UNKNOWN_HOST")
+      const errorDocument = facts.findLast((fact) => fact._tag === "DocumentCommitted")!
+      assert.strictEqual(errorNavigation(facts, errorDocument), failed)
+      // The overlapping goto's own request was aborted and its command failed: it ends with that failure
+      const ends = endsOf(reserved)
+      assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), ["Failed"])
+      const outcome = ends[0]!.outcome
+      if (outcome._tag === "Failed") {
+        assert.include(outcome.error, "NS_ERROR_UNKNOWN_HOST")
+        assert.isTrue(Option.isNone(outcome.errorDocument))
+      }
+      assert.strictEqual(page.document!.url, dnsError)
+      assert.isEmpty(page.expected.list)
+      assert.isEmpty(page.commandNavigations)
+      assert.isEmpty(page.pendingTerminals)
+    }))
+
+  for (const initial of [true, false]) {
+    it.effect(`correlates a same-URL restart after an early load ${initial ? "on the initial document" : "and a known identity's repeated start"}`, () =>
+      Effect.gen(function*() {
+        const { facts, page, state } = yield* withPage()
+        const url = "http://example.test/next"
+        const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+        const event = (method: string, navigation: string, timestamp: number, eventUrl = url) =>
+          handlers.apply(method, { context: "C1", navigation, url: eventUrl, timestamp }, { state })
+        if (!initial) {
+          event("browsingContext.navigationStarted", "prior", 1)
+          event("browsingContext.navigationCommitted", "prior", 2)
+          event("browsingContext.navigationStarted", "known", 3)
+        }
+        event("browsingContext.load", "A", 9, page.document!.url)
+        if (!initial) event("browsingContext.navigationStarted", "known", 3)
+        event("browsingContext.navigationStarted", "A", 10)
+        const navigation = state.navigations.get("A")!
+        handlers.apply("network.beforeRequestSent", {
+          context: "C1",
+          navigation: "A",
+          url,
+          timestamp: 11,
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+        }, { state })
+        event("browsingContext.navigationStarted", "B", 12)
+        event("browsingContext.navigationCommitted", "B", 13)
+        yield* state.buffer.flush
+        const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+          fact.navigation === navigation.id
+        )
+        assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), ["Committed"])
+      }))
+  }
+
+  it.effect("ignores a delayed start older than the active navigation after a load naming it", () =>
+    Effect.gen(function*() {
+      const { page, state } = yield* withPage()
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      const event = (method: string, navigation: string, timestamp: number) =>
+        handlers.apply(method, { context: "C1", navigation, url: "http://example.test/", timestamp }, { state })
+      event("browsingContext.navigationStarted", "prior", 1)
+      event("browsingContext.navigationCommitted", "prior", 2)
+      event("browsingContext.navigationStarted", "current", 20)
+      const current = state.navigations.get("current")!
+      event("browsingContext.load", "old", 9)
+      event("browsingContext.navigationStarted", "old", 10)
+      assert.isFalse(state.navigations.has("old"))
+      assert.isFalse(current.ended)
+      assert.strictEqual(page.document!.url, "http://example.test/")
+    }))
+
+  for (
+    const competition of ["same-URL command", "page request", "fresh load", "other context", "no request"] as const
+  ) {
+    it.effect(`decides a same-URL second start after a load with ${competition}`, () =>
+      Effect.gen(function*() {
+        const { facts, page, state } = yield* withPage()
+        const url = "http://example.test/fixture"
+        const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const info = (navigation: string, timestamp: number) => ({ context: "C1", navigation, url, timestamp })
+        const reserved = Kit.expect(state.ids, page.expected, url)
+        event("browsingContext.navigationStarted", info("A", 10))
+        const request = (navigation: string, id: string) => ({
+          ...info(navigation, 11),
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: id, url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+        })
+        if (competition !== "no request") event("network.beforeRequestSent", request("A", "first"))
+        event("browsingContext.load", {
+          ...info("A", competition === "fresh load" ? 11 : 9),
+          context: competition === "other context" ? "other" : "C1",
+          url: "about:blank"
+        })
+        const second = competition === "same-URL command" ? Kit.expect(state.ids, page.expected, url) : undefined
+        event("browsingContext.navigationStarted", info("B", 12))
+        if (competition === "page request") event("network.beforeRequestSent", request("B", "second"))
+        event("browsingContext.navigationCommitted", info("B", 13))
+        event("browsingContext.navigationFailed", info("A", 14))
+        yield* state.buffer.flush
+        const ended = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+          fact.navigation === reserved
+        )
+        assert.lengthOf(ended, 1)
+        // Only a second start that commits with no document request of its own is the first one restarted.
+        assert.strictEqual(
+          ended[0]!.outcome._tag,
+          competition === "fresh load" || competition === "other context" ? "Committed" : "Superseded"
+        )
+        if (second !== undefined && ended[0]!.outcome._tag === "Superseded") {
+          assert.strictEqual(ended[0]!.outcome.by, second)
+        }
+        assert.isEmpty(page.navigations)
+        assert.isEmpty(state.navigations)
+      }))
+  }
+
+  it.effect("ignores a delayed start older than the active navigation", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      const event = (method: string, navigation: string, timestamp: number) =>
+        handlers.apply(method, { context: "C1", navigation, url: "http://example.test/", timestamp }, { state })
+      event("browsingContext.navigationStarted", "current", 20)
+      const current = state.navigations.get("current")!
+      event("browsingContext.navigationStarted", "old", 10)
+      assert.isFalse(current.ended)
+      assert.isFalse(state.navigations.has("old"))
+      event("browsingContext.navigationCommitted", "current", 30)
+      event("browsingContext.navigationStarted", "old", 10)
+      yield* state.buffer.flush
+      assert.lengthOf(facts.filter((fact) => fact._tag === "NavigationStarted"), 1)
+      assert.isEmpty(state.navigations)
+      assert.isEmpty(current.starts)
+      assert.isEmpty(page.navigations)
+    }))
+
+  it.effect("releases navigation identity evidence when its context is removed", () =>
+    Effect.gen(function*() {
+      const { page, state } = yield* withPage()
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      handlers.apply("browsingContext.navigationStarted", {
+        context: "C1",
+        navigation: "active",
+        url: "http://example.test/",
+        timestamp: 10
+      }, { state })
+      const navigation = state.navigations.get("active")!
+      handlers.apply("browsingContext.load", {
+        context: "C1",
+        navigation: "active",
+        url: "about:blank",
+        timestamp: 9
+      }, { state })
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
+      assert.isEmpty(navigation.starts)
+      assert.isEmpty(state.navigations)
     }))
 
   for (const status of [204, 205, 500]) {
@@ -1060,7 +7595,9 @@ describe("BidiAdapter state", () => {
           })
           const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
           const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
-          const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, { referrer: Option.none() }))
+          const running = yield* Effect.forkChild(
+            Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+          )
           yield* Deferred.await(entered)
           const reserved = page.expected.list[0]!.id
           // An unrelated unidentified terminal event must not hold this start or its network consumers.
@@ -1182,10 +7719,13 @@ describe("BidiAdapter state", () => {
           const event = (method: string, navigation: string, url: string) =>
             handlers.apply(method, { context: target.bidi, navigation, url, timestamp: 1 }, { state })
           const prior = association
-            ? yield* Navigation.navigate(state, target.id, first, { referrer: Option.none() })
+            ? yield* Navigation.navigate(state, target.id, first, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             : undefined
           const running = yield* Effect.forkChild(
-            Navigation.navigate(state, target.id, first, { referrer: Option.none() })
+            Navigation.navigate(state, target.id, first, { referrer: Option.none(), referrerPolicy: Option.none() })
           )
           yield* Deferred.await(entered)
           const reserved = target.expected.list[0]!.id
@@ -1196,7 +7736,10 @@ describe("BidiAdapter state", () => {
           const oldDocument = Option.getOrThrow(fold.document(oldId))
           assert.strictEqual((yield* oldDocument.state.get).url, errorUrl)
           assert.strictEqual(Option.getOrThrow(yield* fold.documentOf(target.id)), oldId)
-          yield* Navigation.navigate(state, target.id, second, { referrer: Option.none() })
+          yield* Navigation.navigate(state, target.id, second, {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          })
           event("browsingContext.navigationStarted", "newer", second)
           event("browsingContext.navigationCommitted", "newer", second)
           event("browsingContext.load", "newer", second)
@@ -1271,10 +7814,15 @@ describe("BidiAdapter state", () => {
       const handlers = Navigation.register(Kit.handlers<State.Event>())
       const event = (method: string, navigation: string) =>
         handlers.apply(method, { context: "C1", navigation, url, timestamp: 1 }, { state })
-      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, { referrer: Option.none() }))
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
       yield* Deferred.await(entered)
       const first = page.expected.list[0]!.id
-      const second = yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+      const second = yield* Navigation.navigate(state, page.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
       event("browsingContext.fragmentNavigated", "second")
       yield* Deferred.succeed(release, undefined)
       assert.strictEqual(yield* Fiber.join(running), first)
@@ -1318,15 +7866,20 @@ describe("BidiAdapter state", () => {
             timestamp: 1
           }, { state })
         const live = source === "live"
-          ? yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() }) :
+          ? yield* Navigation.navigate(state, page.id, url, {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          }) :
           undefined
         if (source === "live") event("browsingContext.navigationStarted", "first")
-        const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, { referrer: Option.none() }))
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
         yield* Deferred.await(entered)
         const held = page.expected.list[0]!.id
         const bound = source === "live" ?
           undefined
-          : yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+          : yield* Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
         if (source === "history") {
           // History carries no protocol navigation identity: it can claim one matching expectation,
           // while the exact reply binding for the other command remains its own.
@@ -1494,7 +8047,7 @@ describe("BidiAdapter state", () => {
     const scenario of [
       { name: "matches an ordinary error-page commit to its command reply id", started: false, matches: true },
       { name: "keeps a started navigation correlated through a redirected error page", started: true, matches: false },
-      { name: "keeps redirect URL fallback on navigationStarted", started: true, matches: true }
+      { name: "keeps a started navigation correlated through its own error page", started: true, matches: true }
     ]
   ) {
     it.effect(scenario.name, () =>
@@ -1506,16 +8059,17 @@ describe("BidiAdapter state", () => {
         const url = "http://example.com/"
         const reserved = scenario.started
           ? Kit.expect(state.ids, page.expected, url)
-          : yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+          : yield* Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
         const next = Kit.expect(state.ids, page.expected, "http://next.example/")
         const errorUrl = "about:neterror?e=dnsNotFound&u=" +
           encodeURIComponent(scenario.matches ? url : "http://redirect.example/")
         if (scenario.started) {
+          // The start names the URL the command asked for; a redirect shows only in the network events and the commit
           handlers.apply("browsingContext.navigationStarted", {
             context: "C1",
             navigation: "N1",
             timestamp: 1,
-            url: "http://redirect.example/"
+            url
           }, { state })
           assert.strictEqual(state.navigations.get("N1")?.id, reserved)
         }
@@ -1578,9 +8132,15 @@ describe("BidiAdapter state", () => {
             event("browsingContext.navigationCommitted", "own", late ? url : errorUrl)
           }
           const refused = late
-            ? yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+            ? yield* Navigation.navigate(state, page.id, url, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             : undefined
-          const reserved = yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+          const reserved = yield* Navigation.navigate(state, page.id, url, {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          })
           if (!beforeReply) deliver()
           yield* state.buffer.flush
           const ended = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
@@ -1635,7 +8195,10 @@ describe("BidiAdapter state", () => {
         handlers.apply(method, { context: "C1", timestamp: 1, ...params }, { state })
       // Synthesized ordering, not captured protocol traffic.
       // The first navigation becomes a download, which ends it before the next command is sent.
-      const first = yield* Navigation.navigate(state, page.id, noContent, { referrer: Option.none() })
+      const first = yield* Navigation.navigate(state, page.id, noContent, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
       event("browsingContext.navigationStarted", { navigation: "n1", url: noContent })
       event("browsingContext.downloadWillBegin", {
         navigation: "n1",
@@ -1646,7 +8209,7 @@ describe("BidiAdapter state", () => {
       // The next command's reply is held. A late terminal event for the ended first navigation arrives,
       // then the download navigation starts, and its download begins.
       const running = yield* Effect.forkChild(
-        Navigation.navigate(state, page.id, download, { referrer: Option.none() })
+        Navigation.navigate(state, page.id, download, { referrer: Option.none(), referrerPolicy: Option.none() })
       )
       yield* Deferred.await(entered)
       event("browsingContext.navigationFailed", { navigation: "n1", url: noContent })
@@ -1713,11 +8276,13 @@ describe("BidiAdapter state", () => {
       const handlers = Navigation.register(Kit.handlers<State.Event>())
       const event = (method: string, navigation: string, url: string) =>
         handlers.apply(method, { context: "C1", navigation, url, timestamp: 1 }, { state })
-      yield* Navigation.navigate(state, page.id, refusedUrl, { referrer: Option.none() })
+      yield* Navigation.navigate(state, page.id, refusedUrl, { referrer: Option.none(), referrerPolicy: Option.none() })
       // Synthesized ordering, not captured protocol traffic.
       // The first command's reply is held. Its navigation starts, the refused navigation's late error page
       // arrives and is held, and the first navigation commits behind it.
-      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, first, { referrer: Option.none() }))
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, first, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
       yield* Deferred.await(entered)
       event("browsingContext.navigationStarted", "na", first)
       event(
@@ -1727,7 +8292,10 @@ describe("BidiAdapter state", () => {
       )
       event("browsingContext.navigationCommitted", "na", first)
       // On the wire the first navigation has committed when the second starts.
-      const reserved = yield* Navigation.navigate(state, page.id, second, { referrer: Option.none() })
+      const reserved = yield* Navigation.navigate(state, page.id, second, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
       event("browsingContext.navigationStarted", "nb", second)
       yield* Deferred.succeed(release, undefined)
       const firstId = yield* Fiber.join(running)
@@ -1788,9 +8356,12 @@ describe("BidiAdapter state", () => {
           const event = (method: string, navigation: string, url: string) =>
             handlers.apply(method, { context: "C1", navigation, url, timestamp: 1 }, { state })
           startSecond = () => event("browsingContext.navigationStarted", "nb", second)
-          const refused = yield* Navigation.navigate(state, page.id, refusedUrl, { referrer: Option.none() })
+          const refused = yield* Navigation.navigate(state, page.id, refusedUrl, {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          })
           const running = yield* Effect.forkChild(
-            Navigation.navigate(state, page.id, first, { referrer: Option.none() })
+            Navigation.navigate(state, page.id, first, { referrer: Option.none(), referrerPolicy: Option.none() })
           )
           yield* Deferred.await(entered)
           const firstReserved = page.expected.list.find((entry) => entry.url === first)!.id
@@ -1799,7 +8370,7 @@ describe("BidiAdapter state", () => {
           event("browsingContext.navigationCommitted", "browser-refused", errorUrl)
           if (commitFirst) event("browsingContext.navigationCommitted", "na", first)
           const secondRunning = yield* Effect.forkChild(
-            Navigation.navigate(state, page.id, second, { referrer: Option.none() })
+            Navigation.navigate(state, page.id, second, { referrer: Option.none(), referrerPolicy: Option.none() })
           )
           yield* Deferred.await(secondEntered)
           if (!commitFirst) event("browsingContext.navigationCommitted", "na", first)
@@ -1864,12 +8435,17 @@ describe("BidiAdapter state", () => {
       const handlers = Navigation.register(Kit.handlers<State.Event>())
       const event = (method: string, navigation: string, url: string) =>
         handlers.apply(method, { context: "C1", navigation, url, timestamp: 1 }, { state })
-      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, first, { referrer: Option.none() }))
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, first, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
       yield* Deferred.await(entered)
       const firstReserved = page.expected.list[0]!.id
       event("browsingContext.navigationStarted", "na", first)
       event("browsingContext.navigationCommitted", "older", "about:neterror?e=dnsNotFound&u=http://older.example/")
-      const secondReserved = yield* Navigation.navigate(state, page.id, second, { referrer: Option.none() })
+      const secondReserved = yield* Navigation.navigate(state, page.id, second, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
       event("browsingContext.navigationStarted", "nb", second)
       assert.strictEqual(state.navigations.get("nb")?.id, secondReserved)
       assert.isNotEmpty(page.pendingTerminals)
@@ -1915,11 +8491,16 @@ describe("BidiAdapter state", () => {
         handlers.apply(method, { context: "C1", navigation, url, timestamp: 1 }, { state })
       // Synthesized ordering, not captured protocol traffic.
       // The first command's error page commits, unannounced, before the first command's reply.
-      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, first, { referrer: Option.none() }))
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, first, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
       yield* Deferred.await(entered)
       event("browsingContext.navigationCommitted", "na", errorUrl)
       // A second command overlaps it; its navigation starts before the first command's reply.
-      const reserved = yield* Navigation.navigate(state, page.id, second, { referrer: Option.none() })
+      const reserved = yield* Navigation.navigate(state, page.id, second, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
       event("browsingContext.navigationStarted", "nb", second)
       yield* Deferred.succeed(release, undefined)
       const refused = yield* Fiber.join(running)
@@ -1972,7 +8553,7 @@ describe("BidiAdapter state", () => {
             const event = (method: string, navigation: string, url: string) =>
               handlers.apply(method, { context: "C1", navigation, url, timestamp: 1 }, { state })
             const running = yield* Effect.forkChild(
-              Navigation.navigate(state, page.id, first, { referrer: Option.none() })
+              Navigation.navigate(state, page.id, first, { referrer: Option.none(), referrerPolicy: Option.none() })
             )
             yield* Deferred.await(entered)
             const firstReserved = page.expected.list[0]!.id
@@ -1984,7 +8565,10 @@ describe("BidiAdapter state", () => {
               )
             }
             event("browsingContext.navigationCommitted", "na", errorUrl)
-            const secondReserved = yield* Navigation.navigate(state, page.id, second, { referrer: Option.none() })
+            const secondReserved = yield* Navigation.navigate(state, page.id, second, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             event("browsingContext.navigationStarted", "nb", second)
             assert.isNotEmpty(page.pendingTerminals)
             if (newerCommitsFirst) {
@@ -2075,7 +8659,7 @@ describe("BidiAdapter state", () => {
             url: "about:neterror?e=dnsNotFound&u=" + encodeURIComponent(url)
           }, { state })
         const running = yield* Effect.forkChild(Effect.exit(
-          Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
         ))
         yield* Deferred.await(entered)
         if (mode === "interrupted") yield* Fiber.interrupt(running)
@@ -2128,14 +8712,17 @@ describe("BidiAdapter state", () => {
           event("browsingContext.navigationFailed", url)
           event("browsingContext.navigationCommitted", "about:neterror?e=dnsNotFound&u=" + encodeURIComponent(url))
         }
-        const reserved = yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+        const reserved = yield* Navigation.navigate(state, page.id, url, {
+          referrer: Option.none(),
+          referrerPolicy: Option.none()
+        })
         if (!beforeReply) deliver()
         yield* state.buffer.flush
         const ended = facts.filter((fact) => fact._tag === "NavigationEnded")
         assert.lengthOf(ended, 1)
         assert.strictEqual(ended[0]!.navigation, reserved)
         assert.strictEqual(ended[0]!.outcome._tag, "Failed")
-        const document = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+        const document = facts.findLast((fact) => fact._tag === "DocumentCommitted")!
         assert.strictEqual(errorNavigation(facts, document), reserved)
         assert.isEmpty(page.commandNavigations)
         assert.isEmpty(page.pendingTerminals)
@@ -2184,7 +8771,10 @@ describe("BidiAdapter state", () => {
       const { page, state } = yield* withPage({
         "browsingContext.navigate": { navigation: "own", url: "http://example.com/" }
       })
-      yield* Navigation.navigate(state, page.id, "http://example.com/", { referrer: Option.none() })
+      yield* Navigation.navigate(state, page.id, "http://example.com/", {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
       assert.strictEqual(page.commandNavigations.size, 1)
       Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
       assert.isEmpty(page.commandNavigations)
@@ -2231,12 +8821,18 @@ describe("BidiAdapter state", () => {
       const pending: State.RealmEntry = {
         id: state.ids.realm(),
         bidi: "R2" as Script.Realm,
+        aliases: new Set(),
+        aliasIds: new Set(),
         navigable: page,
         world: { _tag: "Main" },
         origin: "null",
         ended: false,
         pending: true,
-        held: []
+        delivered: false,
+        held: [],
+        workers: new Set(),
+        heldRegain: new Map(),
+        regainedLogDedupe: new Map()
       }
       state.realms.set(pending.bidi, pending)
       state.realmsById.set(pending.id, pending)
@@ -2411,6 +9007,19 @@ describe("BidiAdapter state", () => {
         })
         yield* browser.delivered
         if (ending === "reply") {
+          // An awaited object might be a thenable: a second call settles it, and the first result's handle goes
+          const settle = yield* browser.next
+          assert.strictEqual(settle.method, "script.callFunction")
+          assert.deepStrictEqual((settle.params as { this: unknown }).this, { handle: "LATE" })
+          yield* browser.receive({
+            type: "success",
+            id: settle.id,
+            result: { type: "success", realm: realm.bidi, result: { type: "object", handle: "SETTLED" } }
+          })
+          const disown = yield* browser.next
+          assert.strictEqual(disown.method, "script.disown")
+          assert.deepStrictEqual((disown.params as { handles: unknown }).handles, ["LATE"])
+          yield* browser.receive({ type: "success", id: disown.id, result: {} })
           const result = yield* Fiber.join(running)
           assert.strictEqual(result._tag, "Success")
           assert.strictEqual(state.handles.size, 1)
@@ -2425,6 +9034,96 @@ describe("BidiAdapter state", () => {
         }
       }))
   }
+
+  for (const answer of ["result", "refusal"] as const) {
+    it.effect(`a call whose page closed under it takes the browser's ${answer}, which comes after the realm's end`, () =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire)
+        const { page, realm, state } = yield* withPage({}, {}, client.root)
+        const running = yield* Evaluation.evaluate(state, realm.id, {
+          functionDeclaration: "() => { window.close(); return 'ran' }",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }).pipe(Effect.result, Effect.forkChild)
+        const sent = yield* browser.next
+        Tree.removeNavigable(state, page, new Target.PageClosed({ by: "script" }), "test")
+        yield* state.buffer.flush
+        yield* browser.receive(
+          answer === "result"
+            ? {
+              type: "success",
+              id: sent.id,
+              result: { type: "success", realm: realm.bidi, result: { type: "string", value: "ran" } }
+            }
+            : { type: "error", id: sent.id, error: "no such frame", message: "BrowsingContext does no longer exist" }
+        )
+        const settled = yield* Fiber.join(running).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
+        assert(Option.isSome(settled), "the browser's answer must end the call")
+        if (answer === "result") {
+          assert(settled.value._tag === "Success")
+          assert.deepStrictEqual(settled.value.success, { _tag: "Value", value: { type: "string", value: "ran" } })
+        } else {
+          assert(settled.value._tag === "Failure")
+          const reason = settled.value.failure.reason
+          assert(reason._tag === "Gone")
+          assert.deepStrictEqual(reason.reason, new Target.PageClosed({ by: "script" }))
+        }
+      }))
+  }
+
+  it.effect("preserves the command timeout when a closed page's evaluation reply misses its deadline", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const replyClock = yield* Effect.service(Clock.Clock)
+      const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, { replyClock })
+      const { page, realm, state } = yield* withPage({}, {}, client.root)
+      const running = yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => { window.close(); return new Promise(() => {}) }",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }).pipe(Protocol.withCommandTimeout("100 millis"), Effect.flip, Effect.forkChild)
+      const sent = yield* browser.next
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "script" }), "test")
+      yield* state.buffer.flush
+      assert.isUndefined(running.pollUnsafe())
+      yield* TestClock.adjust("100 millis")
+      const failure = yield* Fiber.join(running)
+      yield* browser.receive({
+        type: "error",
+        id: sent.id,
+        error: "no such frame",
+        message: "BrowsingContext does no longer exist"
+      })
+      assert.strictEqual(failure.reason._tag, "Protocol")
+      if (failure.reason._tag === "Protocol") assert.strictEqual(failure.reason.error.reason._tag, "NoReply")
+    }))
+
+  it.effect("refuses a call in a realm that ended before it, sending nothing", () =>
+    Effect.gen(function*() {
+      const methods: Array<string> = []
+      const { page, realm, state } = yield* withPage({}, {
+        "script.callFunction": () => {
+          methods.push("script.callFunction")
+          return new Protocol.ProtocolError({ reason: new Protocol.Unsupported({ method: "script.callFunction" }) })
+        }
+      })
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "script" }), "test")
+      yield* state.buffer.flush
+      const failure = yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => 1",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.flip)
+      assert.strictEqual(failure.reason._tag, "Gone")
+      assert.deepStrictEqual(methods, [])
+    }))
 
   it.effect("disowns a root-owned handle returned after evaluation was interrupted", () =>
     Effect.gen(function*() {
@@ -2486,9 +9185,22 @@ describe("BidiAdapter state", () => {
           }
         }
       })
+      const read = yield* browser.next
+      assert.deepStrictEqual(read.params?.this, { handle: "E1" })
+      // The declaration has 33 characters, so Firefox's call of it is at column 37 of its one line
+      const stack = "run@https://example.test/app.js:3:9\n@https://example.test/:1:36\n@https://example.test/:1:37\n"
+      yield* browser.receive({
+        type: "success",
+        id: read.id,
+        result: { type: "success", realm: realm.bidi, result: { type: "string", value: stack } }
+      })
       yield* browser.delivered
       const result = yield* Fiber.join(evaluation)
       assert.strictEqual(result._tag, "Exception")
+      assert.deepStrictEqual(
+        result._tag === "Exception" ? result.stack : undefined,
+        Option.some("Error: boom\n    at run (https://example.test/app.js:3:9)\n    at https://example.test/:1:36")
+      )
       // The caller gets no handle for the exception, so nothing else can ever release it.
       assert.deepStrictEqual(result._tag === "Exception" ? result.exception : undefined, {
         type: "error",
@@ -2554,7 +9266,10 @@ describe("BidiAdapter state", () => {
                     realm: "R2",
                     exceptionDetails: {
                       text: "Error: boom",
-                      exception: kind === "handleless" ? { type: "error" } : { type: "error", handle: "E1" }
+                      exception: kind === "handleless" ? { type: "error" } : { type: "error", handle: "E1" },
+                      lineNumber: 0,
+                      columnNumber: 0,
+                      stackTrace: { callFrames: [] }
                     }
                   },
                 "script.disown": cleanup
@@ -2589,12 +9304,13 @@ describe("BidiAdapter state", () => {
             if (kind === "interruption") yield* Deferred.await(entered)
             yield* Effect.yieldNow
             if (kind === "release" || kind === "failure" || kind === "interruption") {
-              assert.deepStrictEqual(commands[1]?.params, { handles: ["E1"], target: { realm: "R2" } })
+              assert.deepStrictEqual(commands[2]?.params, { handles: ["E1"], target: { realm: "R2" } })
             }
+            // The second call reads the Error's stack, before its handle goes
             assert.deepStrictEqual(
               sent,
               kind === "release" || kind === "failure" || kind === "interruption"
-                ? ["script.callFunction", "script.disown"]
+                ? ["script.callFunction", "script.callFunction", "script.disown"]
                 : ["script.callFunction"]
             )
           }).pipe(Effect.provideService(
@@ -2676,11 +9392,163 @@ describe("BidiAdapter state", () => {
         clip: Option.none(),
         fullPage: false,
         scale: "device",
-        omitBackground: false
+        omitBackground: false,
+        clipScale: 1
       }).pipe(Effect.flip)
       assert.strictEqual(error.reason._tag, "Protocol")
     }))
+
+  it.effect("ignores omitBackground for JPEG screenshots and keeps refusing it for PNG and WebP", () =>
+    Effect.gen(function*() {
+      const { commands, page, sent, state } = yield* withPage({
+        "browsingContext.captureScreenshot": { data: "AA==" }
+      })
+      const jpeg = yield* Capture.screenshot(state, page.id, {
+        format: "jpeg",
+        quality: Option.some(90),
+        clip: Option.none(),
+        fullPage: false,
+        scale: "device",
+        omitBackground: true,
+        clipScale: 1
+      })
+      assert.deepStrictEqual(Array.from(jpeg), [0])
+      assert.deepStrictEqual(sent, ["browsingContext.captureScreenshot"])
+      assert.deepInclude(commands[0]!.params as Record<string, unknown>, {
+        format: { type: "image/jpeg", quality: 0.9 }
+      })
+      for (
+        const [format, quality] of [
+          ["png", Option.none()],
+          ["webp", Option.some(90)]
+        ] as const
+      ) {
+        const error = yield* Capture.screenshot(state, page.id, {
+          format,
+          quality,
+          clip: Option.none(),
+          fullPage: false,
+          scale: "device",
+          omitBackground: true,
+          clipScale: 1
+        }).pipe(Effect.flip)
+        assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "screenshot.omitBackground" })
+      }
+      assert.lengthOf(sent, 1)
+    }))
 })
+
+it.effect("does not reuse a blank tab missing with its page from a rebuilt tree", () =>
+  Effect.gen(function*() {
+    const { page, state } = yield* withPage()
+    const windows = Windows.of(state)
+    // A reused window was closed while events were lost. The fresh tree has neither tab.
+    windows.pages.set(page.bidi, "blank")
+    windows.blanks.add("blank")
+    Tree.reconcile(state, { contexts: [] })
+    assert.isTrue(page.removed)
+    assert.isUndefined(Windows.take(state), "the next page must not reference a blank tab absent from the tree")
+  }))
+
+it.effect("keeps reusing a blank tab a rebuilt tree lists, though its page is missing", () =>
+  Effect.gen(function*() {
+    const { page, state } = yield* withPage()
+    const windows = Windows.of(state)
+    windows.pages.set(page.bidi, "blank")
+    windows.blanks.add("blank")
+    Tree.reconcile(state, {
+      contexts: [{
+        context: "blank" as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: [],
+        parent: null
+      }]
+    })
+    assert.isTrue(page.removed)
+    assert.isFalse(state.navigables.has("blank"), "the blank tab stays hidden")
+    assert.strictEqual(Windows.take(state), "blank", "the window it keeps is idle")
+  }))
+
+it.effect("keeps a blank tab whose creation answered after the rebuilt tree was asked for", () =>
+  Effect.gen(function*() {
+    const { state } = yield* withPage()
+    const windows = Windows.of(state)
+    windows.blanks.add("blank")
+    windows.idle.push("blank")
+    Tree.reconcile(state, { contexts: [] }, new Set())
+    assert.isTrue(windows.blanks.has("blank"))
+    assert.strictEqual(Windows.take(state), "blank")
+  }))
+
+it.effect("forgets a page's window when its context's removal answers before the page's contextDestroyed", () =>
+  Effect.gen(function*() {
+    let state!: State.State
+    const handlers = Contexts.register(Kit.handlers<State.Event>())
+    const info = {
+      context: "alone" as BrowsingContext.BrowsingContext,
+      userContext: "removed" as BrowsingContext.Info["userContext"],
+      originalOpener: null,
+      clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+      url: "about:blank",
+      children: null,
+      parent: null
+    }
+    const world = yield* withPage({
+      "browser.createUserContext": { userContext: "removed" },
+      "browsingContext.create": Effect.sync(() => {
+        handlers.apply("browsingContext.contextCreated", info, { state })
+        return { context: "alone" }
+      }),
+      // Firefox 158 answers before the page alone in its window reports its end, about 40 ms later
+      "browser.removeUserContext": {}
+    })
+    state = world.state
+    const id = yield* Contexts.createUserContext(state, { proxy: Option.none(), acceptInsecureCerts: false })
+    yield* Contexts.createPage(state, id)
+    assert.isTrue(Windows.of(state).pages.has("alone"), "the page is alone in a window Strider opened")
+    yield* Contexts.removeUserContext(state, id)
+    handlers.apply("browsingContext.contextDestroyed", info, { state })
+    assert.isFalse(state.navigables.has("alone"))
+    assert.isFalse(Windows.of(state).pages.has("alone"), "the removed page's window is still recorded")
+  }))
+
+it.effect("idles a reused window's blank tab when its page's context removal answers before the page's contextDestroyed", () =>
+  Effect.gen(function*() {
+    let state!: State.State
+    const handlers = Contexts.register(Kit.handlers<State.Event>())
+    const info = {
+      context: "reusing" as BrowsingContext.BrowsingContext,
+      userContext: "removed" as BrowsingContext.Info["userContext"],
+      originalOpener: null,
+      clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+      url: "about:blank",
+      children: null,
+      parent: null
+    }
+    const world = yield* withPage({
+      "browser.createUserContext": { userContext: "removed" },
+      "browsingContext.create": Effect.sync(() => {
+        handlers.apply("browsingContext.contextCreated", info, { state })
+        return { context: "reusing" }
+      }),
+      "browser.removeUserContext": {}
+    })
+    state = world.state
+    // An idle window, kept by its blank tab, which the page reuses
+    Windows.of(state).blanks.add("blank")
+    Windows.of(state).idle.push("blank")
+    const id = yield* Contexts.createUserContext(state, { proxy: Option.none(), acceptInsecureCerts: false })
+    yield* Contexts.createPage(state, id)
+    assert.strictEqual(Windows.of(state).pages.get("reusing"), "blank", "the page reuses the idle window")
+    assert.deepStrictEqual(Windows.of(state).idle, [])
+    yield* Contexts.removeUserContext(state, id)
+    handlers.apply("browsingContext.contextDestroyed", info, { state })
+    assert.isFalse(Windows.of(state).pages.has("reusing"))
+    assert.deepStrictEqual(Windows.of(state).idle, ["blank"], "the window is idle again")
+  }))
 
 it.effect("removes a context's proxy auth interceptor and attempts, retaining only the browser-cache binding", () =>
   Effect.gen(function*() {
@@ -2690,6 +9558,7 @@ it.effect("removes a context's proxy auth interceptor and attempts, retaining on
     })
     const id = yield* Contexts.createUserContext(state, {
       proxy: Option.some({
+        scheme: "http",
         server: "proxy.test:8080",
         bypass: [],
         credentials: { username: "user", password: Redacted.make("fixture-password") }
@@ -2708,7 +9577,7 @@ it.effect("removes a context's proxy auth interceptor and attempts, retaining on
         (command.params as { intercept: string }).intercept === "proxy-intercept"
       )
     )
-    assert.isTrue(state.proxyBindings.has("proxy.test:8080"))
+    assert.isTrue(state.proxyBindings.has("http://proxy.test:8080"))
     State.releaseProxy(state)
     assert.strictEqual(state.proxyBindings.size, 0)
   }))
@@ -2731,6 +9600,7 @@ it.effect("releases a Firefox proxy credential binding when its context is never
     const create = (password: string) =>
       Contexts.createUserContext(state, {
         proxy: Option.some({
+          scheme: "http",
           server: "proxy.test:8080",
           bypass: [],
           credentials: { username: "user", password: Redacted.make(password) }
@@ -2761,6 +9631,7 @@ for (const configured of [true, false]) {
       const { state, page, commands, facts } = yield* withPage()
       if (configured) {
         page.context.proxy = {
+          scheme: "http",
           server: "proxy.test:8080",
           bypass: [],
           credentials: { username: "proxy-user", password: Redacted.make("proxy-password") }
@@ -2810,6 +9681,7 @@ for (const configured of [true, false]) {
       const fact = facts.find((fact) => fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest")
       assert.isDefined(fact)
       if (fact?._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest") {
+        assert.isUndefined(fact.subject.authSource, "conflicting 407 headers cannot identify a website")
         assert.deepStrictEqual(
           fact.subject.challenge,
           configured ? Option.some({ origin: "http://site.test", scheme: "Basic", realm: "website" }) : Option.none()
@@ -2819,9 +9691,120 @@ for (const configured of [true, false]) {
     }))
 }
 
+for (
+  const sample of [
+    {
+      name: "a website 401 with only a proxy header",
+      status: 401,
+      proxy: true,
+      website: false,
+      attempted: false,
+      source: undefined
+    },
+    {
+      name: "a proxy 407 with conflicting headers",
+      status: 407,
+      proxy: true,
+      website: true,
+      attempted: true,
+      source: undefined
+    },
+    {
+      name: "an unconfirmed 407 with only a website header",
+      status: 407,
+      proxy: false,
+      website: true,
+      attempted: false,
+      source: undefined
+    },
+    {
+      name: "a website 401 with an extra proxy header",
+      status: 401,
+      proxy: true,
+      website: true,
+      attempted: false,
+      source: "server"
+    },
+    {
+      name: "a stale 407 after this request's proxy authentication",
+      status: 407,
+      proxy: false,
+      website: true,
+      attempted: true,
+      source: "server"
+    }
+  ] as const
+) {
+  it.effect(`classifies conservatively: ${sample.name}`, () =>
+    Effect.gen(function*() {
+      const { state, page, commands, facts } = yield* withPage()
+      page.context.proxy = {
+        scheme: "http",
+        server: "proxy.test:8080",
+        bypass: [],
+        credentials: { username: "proxy-user", password: Redacted.make("proxy-secret") }
+      }
+      if (sample.attempted) page.context.proxyAttempts = new Set(["challenge"])
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "auth" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [],
+        phases: ["auth"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const params = {
+        context: "C1",
+        userContext: "default",
+        navigation: null,
+        timestamp: 1,
+        redirectCount: 0,
+        isBlocked: false,
+        request: {
+          request: "challenge",
+          url: "http://site.test/",
+          method: "GET",
+          headers: [],
+          destination: "document",
+          bodySize: 0
+        }
+      }
+      handlers.apply("network.beforeRequestSent", params, { state })
+      handlers.apply("network.authRequired", {
+        ...params,
+        isBlocked: true,
+        intercepts: ["auth"],
+        response: {
+          status: sample.status,
+          headers: [
+            ...(sample.proxy
+              ? [{ name: "Proxy-Authenticate", value: { type: "string", value: "Basic realm=\"proxy\"" } }]
+              : []),
+            ...(sample.website
+              ? [{ name: "WWW-Authenticate", value: { type: "string", value: "Basic realm=\"website\"" } }]
+              : [])
+          ],
+          authChallenges: sample.proxy ? [{ scheme: "Basic", realm: "proxy" }] : []
+        }
+      }, { state })
+      yield* state.buffer.flush
+      assert.isFalse(commands.some((command) =>
+        command.method === "network.continueWithAuth" &&
+        (command.params as { action?: string }).action === "provideCredentials"
+      ))
+      const fact = facts.find((fact) => fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest")
+      assert.isDefined(fact)
+      if (fact?._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest") {
+        assert.strictEqual(fact.subject.authSource, sample.source)
+      }
+    }))
+}
+
 describe("Firefox proxy reservation lifetime", () => {
   const options = (password: string): Adapter.UserContextOptions => ({
     proxy: Option.some({
+      scheme: "http",
       server: "proxy.test:8080",
       bypass: [],
       credentials: { username: "user", password: Redacted.make(password) }
@@ -2974,6 +9957,7 @@ for (const kind of ["InvalidArgument", "Encode", "Decode", "Unrecognized"] as co
       const create = (password: string) =>
         Contexts.createUserContext(state, {
           proxy: Option.some({
+            scheme: "http",
             server: "proxy.test:8080",
             bypass: [],
             credentials: { username: "user", password: Redacted.make(password) }
@@ -2989,3 +9973,4636 @@ for (const kind of ["InvalidArgument", "Encode", "Decode", "Unrecognized"] as co
       }
     }))
 }
+
+describe("BiDi request body identity", () => {
+  it.effect("refuses a redirect during getData and does not read ambiguous later-hop data", () =>
+    Effect.gen(function*() {
+      const called = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<{ bytes: { type: string; value: string } }>()
+      const { page, state, sent } = yield* withPage({
+        "network.getData": Deferred.succeed(called, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+      })
+      state.registry.add({ _tag: "Page", page: page.id }, {
+        _tag: "BodyCollection",
+        bodies: ["request"],
+        maxBytes: 100
+      }, state.ids.registration())
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const params = {
+        context: "C1",
+        userContext: "default",
+        navigation: null,
+        timestamp: 1,
+        redirectCount: 0,
+        isBlocked: false,
+        request: {
+          request: "body",
+          url: "http://site.test/send",
+          method: "POST",
+          headers: [],
+          destination: "",
+          bodySize: 3
+        }
+      }
+      handlers.apply("network.beforeRequestSent", params, { state })
+      const entry = [...state.requests.values()][0]!
+      const snapshot = new Request.NetworkRequest({
+        hop: entry.hop,
+        method: "POST",
+        url: "http://site.test/send" as Request.NetworkRequest["url"],
+        headerFields: [],
+        headers: Headers.empty,
+        resourceType: "fetch",
+        cause: Option.none(),
+        initiator: { _tag: "Unattributed" },
+        wallTime: 0,
+        at: 0 as Request.NetworkRequest["at"]
+      })
+      const reading = yield* Network.captureRequestBody(state, snapshot, 100).pipe(Effect.forkChild)
+      yield* Deferred.await(called)
+      handlers.apply("network.beforeRequestSent", { ...params, redirectCount: 1 }, { state })
+      yield* Deferred.succeed(reply, { bytes: { type: "base64", value: "bmV3" } })
+      assert.deepStrictEqual(yield* Fiber.join(reading), { _tag: "Unavailable", why: "redirect" })
+      const later = new Request.NetworkRequest({ ...snapshot, hop: entry.hop })
+      assert.deepStrictEqual(yield* Network.captureRequestBody(state, later, 100), {
+        _tag: "Unavailable",
+        why: "redirect"
+      })
+      assert.deepStrictEqual(sent, ["network.getData"])
+    }))
+})
+
+describe("BiDi request collector limits", () => {
+  it.effect("preserves legacy encoded limits while reserving native encoding overhead only for decoded subscriptions", () =>
+    Effect.gen(function*() {
+      for (const decoded of [false, true]) {
+        const { state, page, commands } = yield* withPage({
+          "network.addDataCollector": { collector: "body-collector" }
+        })
+        yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+          _tag: "BodyCollection",
+          bodies: ["request"],
+          maxBytes: 4,
+          ...(decoded ? { decodedRequestBytes: true } : {})
+        })
+        const command = commands.find((command) => command.method === "network.addDataCollector")!
+        assert.deepInclude(command.params, { maxEncodedDataSize: decoded ? 8 : 4 })
+      }
+    }))
+})
+
+const preload = (source: string): Adapter.Declaration => ({
+  _tag: "InitScript",
+  source,
+  world: { _tag: "Main" },
+  phase: "user",
+  workers: false,
+  timing: "beforeAuthorScript",
+  after: []
+})
+
+it.effect("serializes overlapping preload addition and removal against the latest registry", () =>
+  Effect.gen(function*() {
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    const native = new Map<string, string>()
+    let serial = 0
+    let hold = false
+    const root = {
+      send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+        if (command.method === "script.addPreloadScript") {
+          const script = `P${++serial}`
+          native.set(script, (command.params as { functionDeclaration: string }).functionDeclaration)
+          if (hold) {
+            hold = false
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+          }
+          return { script }
+        }
+        if (command.method === "script.removePreloadScript") {
+          native.delete((command.params as { script: string }).script)
+        }
+        return {}
+      })
+    } as unknown as ProtocolClient.Session
+    const { state } = yield* withPage({}, {}, root)
+    const firstScope = yield* Scope.fork(yield* Effect.scope)
+    const nextScope = yield* Scope.fork(yield* Effect.scope)
+    yield* Declare.declare(state, { _tag: "Browser" }, preload("first")).pipe(Scope.provide(firstScope))
+    hold = true
+    const adding = yield* Declare.declare(state, { _tag: "Browser" }, preload("next")).pipe(
+      Scope.provide(nextScope),
+      Effect.forkChild
+    )
+    yield* Deferred.await(entered)
+    const removing = yield* Scope.close(firstScope, Exit.void).pipe(Effect.forkChild)
+    yield* Effect.yieldNow
+    yield* Deferred.succeed(release, undefined)
+    yield* Fiber.join(adding)
+    yield* Fiber.join(removing)
+    assert.strictEqual(native.size, 1)
+    assert([...native.values()].every((body) => body.includes("next") && !body.includes("first")))
+    yield* Scope.close(nextScope, Exit.void)
+    assert.strictEqual(native.size, 0)
+  }))
+
+it.effect("rolls back every staged preload after a partial replacement fails", () =>
+  Effect.gen(function*() {
+    const native = new Map<string, string>()
+    let serial = 0
+    let failNext = false
+    const root = {
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.suspend(() => {
+          if (command.method === "script.addPreloadScript") {
+            if (
+              failNext && (command.params as { functionDeclaration: string }).functionDeclaration.includes("second")
+            ) {
+              return Effect.fail(
+                new Protocol.ProtocolError({ reason: new Protocol.Unsupported({ method: command.method }) })
+              )
+            }
+            const script = `P${++serial}`
+            native.set(script, (command.params as { functionDeclaration: string }).functionDeclaration)
+            return Effect.succeed({ script })
+          }
+          if (command.method === "script.removePreloadScript") {
+            native.delete((command.params as { script: string }).script)
+          }
+          return Effect.succeed({})
+        })
+    } as unknown as ProtocolClient.Session
+    const { state } = yield* withPage({}, {}, root)
+    const firstScope = yield* Scope.fork(yield* Effect.scope)
+    const secondScope = yield* Scope.fork(yield* Effect.scope)
+    yield* Declare.declare(state, { _tag: "Browser" }, preload("first")).pipe(Scope.provide(firstScope))
+    const previous = [...native.keys()]
+    failNext = true
+    const result = yield* Declare.declare(state, { _tag: "Browser" }, preload("second")).pipe(
+      Scope.provide(secondScope),
+      Effect.exit
+    )
+    assert(Exit.isFailure(result))
+    assert.deepStrictEqual([...native.keys()], previous)
+    failNext = false
+    yield* Scope.close(secondScope, Exit.void)
+    yield* Scope.close(firstScope, Exit.void)
+    assert.strictEqual(native.size, 0)
+  }))
+
+it.effect("retires a Firefox missing realm without a handler error and reclaims every route lease", () =>
+  Effect.gen(function*() {
+    const errors: Array<unknown> = []
+    const ready = yield* Deferred.make<void>()
+    const trigger = yield* Deferred.make<void>()
+    const replaced = yield* Deferred.make<void>()
+    const tail = yield* Deferred.make<void>()
+    let rejected = 0
+    const root = {
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.suspend(() => {
+          const params = command.params as { functionDeclaration: string; target: { realm: string } }
+          if (params.target.realm === "R1" && params.functionDeclaration.includes("\"type\":\"send\"")) {
+            return Effect.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.Rejected({
+                  method: command.method,
+                  reason: "NoSuchFrame",
+                  code: "no such frame",
+                  description: "Realm with id R1 not found"
+                })
+              })
+            )
+          }
+          if (params.functionDeclaration.includes("\"reason\":\"constructor admission\"")) rejected++
+          return Effect.succeed({ type: "success", realm: params.target.realm, result: { type: "undefined" } })
+        }),
+      drainObserved: Effect.void
+    } as unknown as ProtocolClient.Session
+    const { state, realm, facts } = yield* withPage({}, {}, root)
+    const replacement: State.RealmEntry = {
+      ...realm,
+      id: state.ids.realm(),
+      bidi: "R2" as Script.Realm,
+      aliases: new Set(),
+      aliasIds: new Set(),
+      held: [],
+      workers: new Set(),
+      heldRegain: new Map(),
+      regainedLogDedupe: new Map()
+    }
+    state.realms.set(replacement.bidi, replacement)
+    state.realmsById.set(replacement.id, replacement)
+    yield* webSocketHarness(
+      (getBridge) =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const old: Array<WebSocketRoute.Connection> = []
+          const next: Array<WebSocketRoute.Connection> = []
+          const registration = yield* context.routeWebSocket(
+            "**",
+            Effect.fnUntraced(function*(socket) {
+              const decision = yield* socket.open({})
+              if (socket.realm === realm.id) {
+                old.push(socket)
+                if (old.length === 14) yield* Deferred.succeed(ready, undefined)
+                if (socket.id.endsWith(":1")) {
+                  yield* Deferred.await(trigger)
+                  yield* socket.page.send({ _tag: "Text", data: "after realm destruction" })
+                }
+              } else {
+                next.push(socket)
+                if (next.length === 14) yield* Deferred.succeed(replaced, undefined)
+              }
+              return decision
+            }),
+            { implementation: "script" }
+          )
+          const bridge = getBridge()
+          for (const target of [realm, replacement]) {
+            const handle = state.ids.handle()
+            state.handles.set(handle, { handle: "shim" as Script.Handle, realm: target.bidi })
+            yield* bridge.captured(target.id, handle)
+          }
+          const create = (target: State.RealmEntry, id: number) =>
+            bridge.receive(
+              target.id,
+              Effect.succeed(
+                JSON.stringify({
+                  token: bridge.token,
+                  type: "create",
+                  id: String(id),
+                  url: "ws://example.com/",
+                  protocols: []
+                })
+              ),
+              { _tag: "Worker", realm: target.id },
+              { isAlive: () => !target.ended }
+            )
+          for (let id = 1; id <= 14; id++) assert.isTrue(create(realm, id))
+          yield* Deferred.await(ready)
+          yield* Deferred.succeed(trigger, undefined)
+          yield* old[0]!.status.changes.pipe(Stream.filter((status) => status === "closed"), Stream.runHead)
+          assert.deepStrictEqual(errors, [], "ordinary realm loss is not a failed user handler")
+          assert.isTrue(realm.ended)
+          assert.isFalse(state.realmsById.has(realm.id))
+          assert.strictEqual(facts.filter((fact) => fact._tag === "RealmRemoved" && fact.realm === realm.id).length, 1)
+          for (const socket of old) {
+            yield* socket.status.changes.pipe(Stream.filter((status) => status === "closed"), Stream.runHead)
+          }
+          bridge.ended(realm.id)
+          bridge.ended(realm.id)
+          for (let id = 1; id <= 15; id++) {
+            assert.isTrue(create(replacement, id))
+          }
+          assert.isTrue(
+            bridge.receive(
+              replacement.id,
+              Effect.yieldNow.pipe(
+                Effect.andThen(Deferred.succeed(tail, undefined)),
+                Effect.as(JSON.stringify({ token: "ignored", type: "ready", id: "" }))
+              ),
+              { _tag: "Worker", realm: replacement.id },
+              { isAlive: () => !replacement.ended }
+            )
+          )
+          yield* Deferred.await(replaced)
+          yield* Deferred.await(tail)
+          assert.strictEqual(next.length, 14, "all fourteen reservations must be usable again")
+          assert.strictEqual(rejected, 1, "duplicate death must not grant a fifteenth reservation")
+          assert.isFalse(replacement.ended)
+          yield* registration.remove
+        }),
+      (id, call) => Evaluation.evaluate(state, id, call),
+      { capture: false }
+    ).pipe(
+      Effect.provideService(
+        Logger.CurrentLoggers,
+        new Set([Logger.make((entry) => {
+          if (entry.logLevel === "Error") errors.push(entry.message)
+        })])
+      )
+    )
+  }))
+
+it.effect("removes an obsolete preload even when reinstalling its survivor fails", () =>
+  Effect.gen(function*() {
+    const native = new Map<string, string>()
+    let serial = 0
+    let failing = false
+    const root = {
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.suspend(() => {
+          if (command.method === "script.addPreloadScript") {
+            if (failing) {
+              return Effect.fail(
+                new Protocol.ProtocolError({ reason: new Protocol.Unsupported({ method: command.method }) })
+              )
+            }
+            const script = `P${++serial}`
+            native.set(script, (command.params as { functionDeclaration: string }).functionDeclaration)
+            return Effect.succeed({ script })
+          }
+          if (command.method === "script.removePreloadScript") {
+            native.delete((command.params as { script: string }).script)
+          }
+          return Effect.succeed({})
+        })
+    } as unknown as ProtocolClient.Session
+    const { state } = yield* withPage({}, {}, root)
+    const first = yield* Scope.fork(yield* Effect.scope)
+    const survivor = yield* Scope.fork(yield* Effect.scope)
+    yield* Declare.declare(state, { _tag: "Browser" }, preload("removed")).pipe(Scope.provide(first))
+    yield* Declare.declare(state, { _tag: "Browser" }, preload("survivor")).pipe(Scope.provide(survivor))
+    failing = true
+    yield* Scope.close(first, Exit.void)
+    assert.strictEqual(native.size, 1)
+    assert([...native.values()].every((body) => body.includes("survivor") && !body.includes("removed")))
+    failing = false
+    yield* Scope.close(survivor, Exit.void)
+    assert.strictEqual(native.size, 0)
+  }))
+
+it.effect("bounds the whole preload-removal loop once, not once per preload", () =>
+  Effect.gen(function*() {
+    const clock = yield* Clock.clockWith(Effect.succeed)
+    let stalled = false
+    const root = {
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.suspend(() => {
+          if (command.method === "script.addPreloadScript") return Effect.succeed({ script: `P${Math.random()}` })
+          if (command.method === "script.removePreloadScript" && stalled) return Effect.never
+          return Effect.succeed({})
+        })
+    } as unknown as ProtocolClient.Session
+    yield* Effect.gen(function*() {
+      const { state } = yield* withPage({}, {}, root)
+      const scopes = yield* Effect.forEach(["a", "b", "c"], () => Scope.fork(Scope.makeUnsafe()))
+      for (const [index, scope] of scopes.entries()) {
+        yield* Declare.declare(state, { _tag: "Browser" }, preload(`s${index}`)).pipe(Scope.provide(scope))
+      }
+      stalled = true
+      const closing = yield* Scope.close(scopes[0]!, Exit.void).pipe(Effect.forkChild)
+      yield* TestClock.adjust(Duration.millis(5001))
+      for (let index = 0; index < 20; index++) yield* Effect.yieldNow
+      assert.isDefined(closing.pollUnsafe(), "three stalled removals must share one five-second budget")
+    }).pipe(Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(clock)))
+  }))
+
+describe("BiDi response body completion", () => {
+  for (const successor of ["none", "waiting", "reading"] as const) {
+    it.effect(`keeps terminal completion and body identity with successor ${successor}`, () =>
+      Effect.gen(function*() {
+        const called = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<{ bytes: { type: string; value: string } }>()
+        const { state, page, sent } = yield* withPage({
+          "network.getData": Deferred.succeed(called, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+        })
+        const retired: Array<string> = []
+        const tracked = {
+          ...state,
+          retire: (key: string) => {
+            retired.push(key)
+            state.retire(key)
+          }
+        }
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const params = {
+          context: "C1",
+          userContext: "default",
+          navigation: null,
+          timestamp: 1,
+          redirectCount: 0,
+          isBlocked: false,
+          request: {
+            request: "response-body",
+            url: "http://site.test/",
+            method: "GET",
+            headers: [],
+            destination: "",
+            bodySize: 0
+          }
+        }
+        const apply = (method: string, extra: object = {}) =>
+          handlers.apply(method, { ...params, ...extra }, { state: tracked })
+        const complete = () =>
+          apply("network.responseCompleted", {
+            response: { status: 200, bytesReceived: 8, headers: [] }
+          })
+        apply("network.beforeRequestSent")
+        page.context.proxyAttempts = new Set(["response-body"])
+        const entry = state.requests.get("response-body")!
+        const hop = entry.hop
+        const reading = yield* Network.responseBody(state, hop).pipe(Effect.result, Effect.forkChild)
+        yield* Effect.yieldNow
+        if (successor === "waiting") apply("network.beforeRequestSent", { redirectCount: 1 })
+        complete()
+        // Isolate the in-flight identity check even on an adapter whose completion latch is broken.
+        if (successor === "reading") Deferred.doneUnsafe(entry.finished, Effect.void)
+        assert.isTrue(Deferred.isDoneUnsafe(entry.finished), "completed responses release body reads")
+        if (successor !== "waiting") {
+          yield* Deferred.await(called)
+          if (successor === "reading") apply("network.beforeRequestSent", { redirectCount: 1 })
+        }
+        yield* Deferred.succeed(reply, { bytes: { type: "string", value: "terminal" } })
+        const result = yield* Fiber.join(reading)
+        if (successor === "none") {
+          assert.strictEqual(result._tag, "Success")
+          if (result._tag === "Success") assert.strictEqual(new TextDecoder().decode(result.success), "terminal")
+        } else {
+          assert.strictEqual(result._tag, "Failure")
+          if (result._tag === "Failure") {
+            assert.strictEqual(result.failure.reason._tag, "Unsupported")
+            if (result.failure.reason._tag === "Unsupported") {
+              assert.strictEqual(result.failure.reason.capability, "body.redirect")
+            }
+          }
+        }
+        assert.deepStrictEqual(sent, successor === "waiting" ? [] : ["network.getData"])
+        assert.isFalse(page.context.proxyAttempts.has("response-body"))
+        assert.deepStrictEqual(retired, ["response-body"])
+      }))
+  }
+})
+
+it.effect("retires terminal BiDi responses without evicting an active redirect successor", () =>
+  Effect.gen(function*() {
+    const { state } = yield* withPage({ "network.getData": { bytes: { type: "string", value: "final" } } })
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const apply = (method: string, key: string, redirectCount = 0) =>
+      handlers.apply(method, {
+        context: "C1",
+        userContext: "default",
+        navigation: null,
+        timestamp: 1,
+        redirectCount,
+        isBlocked: false,
+        request: { request: key, url: "http://site.test/", method: "GET", headers: [], destination: "", bodySize: 0 },
+        response: { status: redirectCount === 1 ? 200 : 302, bytesReceived: 5, headers: [] }
+      }, { state })
+    apply("network.beforeRequestSent", "active")
+    apply("network.responseCompleted", "active")
+    const active = state.requests.get("active")!
+    const first = active.hop
+    apply("network.beforeRequestSent", "active", 1)
+    assert.isFalse(Deferred.isDoneUnsafe(active.finished), "each successor waits for its own completion")
+    for (let i = 0; i < 1001; i++) {
+      apply("network.beforeRequestSent", `terminal-${i}`)
+      apply("network.responseCompleted", `terminal-${i}`)
+    }
+    assert.strictEqual(state.requests.get("active"), active)
+    assert.isFalse(state.requests.has("terminal-0"))
+    assert.strictEqual(state.requests.size, 1001)
+    apply("network.responseCompleted", "active", 1)
+    assert.strictEqual(new TextDecoder().decode(yield* Network.responseBody(state, active.hop)), "final")
+    for (let i = 0; i < 1000; i++) {
+      apply("network.beforeRequestSent", `later-${i}`)
+      apply("network.responseCompleted", `later-${i}`)
+    }
+    assert.isFalse(state.requests.has("active"))
+    assert.isFalse(state.hops.has(first))
+    assert.isFalse(state.hops.has(active.hop))
+    assert.strictEqual(state.requests.size, 1000)
+  }))
+
+describe("BiDi site icon lifetime", () => {
+  for (const ending of ["terminal redirect", "context close"] as const) {
+    it.effect(`forgets a hidden icon after ${ending}`, () =>
+      Effect.gen(function*() {
+        const { state, page } = yield* withPage()
+        page.document!.url = "http://site.test/"
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const params = {
+          context: "C1",
+          userContext: "default",
+          navigation: null,
+          timestamp: 1,
+          redirectCount: 0,
+          isBlocked: false,
+          request: {
+            request: "icon",
+            url: "http://site.test/favicon.ico",
+            method: "GET",
+            headers: [],
+            initiatorType: null,
+            destination: "image",
+            bodySize: 0
+          },
+          response: {
+            url: "http://site.test/favicon.ico",
+            status: 302,
+            statusText: "Found",
+            protocol: "HTTP/1.1",
+            headers: [],
+            fromCache: false,
+            bytesReceived: 0
+          }
+        }
+        handlers.apply("network.beforeRequestSent", params, { state })
+        assert.isTrue(state.siteIcons.has("icon"))
+        if (ending === "terminal redirect") {
+          // A 302 without Location ends here, as in the terminal redirect body cases below.
+          handlers.apply("network.responseStarted", params, { state })
+          handlers.apply("network.responseCompleted", params, { state })
+        } else {
+          Tree.removeNavigable(
+            state,
+            page,
+            new Target.PageClosed({ by: "command" }),
+            "bidi:browsingContext.contextDestroyed"
+          )
+        }
+        assert.isFalse(state.siteIcons.has("icon"))
+      }))
+  }
+})
+
+describe("BiDi terminal redirect body refusal", () => {
+  for (
+    const sample of [
+      { status: 299, headers: [], refused: false },
+      { status: 300, headers: [], refused: false },
+      { status: 301, headers: [], refused: true },
+      { status: 302, headers: [], refused: true },
+      { status: 303, headers: [], refused: true },
+      { status: 304, headers: [], refused: false },
+      { status: 306, headers: [], refused: false },
+      { status: 307, headers: [], refused: true },
+      { status: 308, headers: [], refused: true },
+      { status: 309, headers: [], refused: false },
+      { status: 399, headers: [], refused: false },
+      { status: 400, headers: [], refused: false },
+      { status: 302, headers: [{ name: "lOcAtIoN", value: { type: "string", value: "/next" } }], refused: false },
+      { status: 302, headers: [{ name: "Location", value: { type: "string", value: "" } }], refused: false }
+    ]
+  ) {
+    it.effect(`bounds refusal to status ${sample.status} with ${sample.headers.length} Location headers (${sample.headers[0]?.value.value ?? "absent"})`, () =>
+      Effect.gen(function*() {
+        const { state, sent } = yield* withPage({ "network.getData": { bytes: { type: "string", value: "body" } } })
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const params = {
+          context: "C1",
+          userContext: "default",
+          navigation: null,
+          timestamp: 1,
+          redirectCount: 0,
+          isBlocked: false,
+          request: {
+            request: "terminal",
+            url: "http://site.test/",
+            method: "GET",
+            headers: [],
+            destination: "",
+            bodySize: 0
+          },
+          response: {
+            url: "http://site.test/",
+            status: sample.status,
+            statusText: "",
+            protocol: "HTTP/1.1",
+            headers: sample.headers,
+            fromCache: false,
+            bytesReceived: 4
+          }
+        }
+        handlers.apply("network.beforeRequestSent", params, { state })
+        handlers.apply("network.responseStarted", params, { state })
+        const entry = state.requests.get("terminal")!
+        if (sample.refused) {
+          // No completion event is needed to identify this unsupported native read.
+          const reading = yield* Network.responseBody(state, entry.hop).pipe(Effect.result, Effect.forkChild)
+          yield* Effect.yieldNow
+          assert.isDefined(reading.pollUnsafe(), "refusal must not wait for response completion")
+          const result = yield* Fiber.join(reading)
+          assert.strictEqual(result._tag, "Failure")
+          if (result._tag === "Failure") {
+            assert.deepStrictEqual(result.failure.reason, {
+              _tag: "Unsupported",
+              capability: "network.responseBody.terminalRedirect",
+              hint:
+                "Firefox does not answer network.getData for a terminal response with status 301, 302, 303, 307, or 308 without a Location header"
+            })
+          }
+          assert.deepStrictEqual(sent, [])
+          // A followed successor must clear the refusal and wait for its own completion.
+          const next = { ...params, redirectCount: 1, response: { ...params.response, status: 200 } }
+          handlers.apply("network.beforeRequestSent", next, { state })
+          handlers.apply("network.responseStarted", next, { state })
+          assert.isFalse(Deferred.isDoneUnsafe(entry.finished))
+          handlers.apply("network.responseCompleted", next, { state })
+          assert.strictEqual(new TextDecoder().decode(yield* Network.responseBody(state, entry.hop)), "body")
+        } else {
+          handlers.apply("network.responseCompleted", params, { state })
+          assert.strictEqual(new TextDecoder().decode(yield* Network.responseBody(state, entry.hop)), "body")
+        }
+      }))
+  }
+})
+
+it.effect("refuses a terminal BiDi response learned while a body read waits", () =>
+  Effect.gen(function*() {
+    const { state, sent } = yield* withPage({ "network.getData": { bytes: { type: "string", value: "wrong" } } })
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const params = {
+      context: "C1",
+      userContext: "default",
+      navigation: null,
+      timestamp: 1,
+      redirectCount: 0,
+      isBlocked: false,
+      request: {
+        request: "late-response",
+        url: "http://site.test/",
+        method: "GET",
+        headers: [],
+        destination: "",
+        bodySize: 0
+      },
+      response: {
+        url: "http://site.test/",
+        status: 302,
+        statusText: "",
+        protocol: "HTTP/1.1",
+        headers: [],
+        fromCache: false,
+        bytesReceived: 4
+      }
+    }
+    handlers.apply("network.beforeRequestSent", params, { state })
+    const entry = state.requests.get("late-response")!
+    const reading = yield* Network.responseBody(state, entry.hop).pipe(Effect.result, Effect.forkChild)
+    yield* Effect.yieldNow
+    handlers.apply("network.responseStarted", params, { state })
+    handlers.apply("network.responseCompleted", params, { state })
+    const result = yield* Fiber.join(reading)
+    assert.strictEqual(result._tag, "Failure")
+    if (result._tag === "Failure") {
+      assert.deepInclude(result.failure.reason, {
+        _tag: "Unsupported",
+        capability: "network.responseBody.terminalRedirect"
+      })
+    }
+    assert.deepStrictEqual(sent, [])
+  }))
+
+it.effect("rejects a sandbox realm created in a replacement document while acquisition is pending", () =>
+  Effect.gen(function*() {
+    let create: Effect.Effect<unknown> = Effect.void
+    const { document, page, state } = yield* withPage({
+      "script.evaluate": Effect.suspend(() => create)
+    })
+    const handlers = Evaluation.register(Kit.handlers<State.Event>())
+    create = Effect.sync(() => {
+      Tree.commit(state, page, "https://example.test/", "https://example.test", { _tag: "Adopted" }, undefined, "test")
+      handlers.apply("script.realmCreated", {
+        realm: "replacement-utility",
+        type: "window",
+        context: "C1",
+        origin: "https://example.test",
+        sandbox: "utility"
+      }, { state })
+      return { type: "success", realm: "replacement-utility", result: { type: "number", value: 0 } }
+    })
+    const result = yield* Evaluation.realm(state, document.id, { _tag: "Isolated", name: "utility" }).pipe(Effect.exit)
+    assert(
+      Exit.isFailure(result),
+      "realm acquisition must refuse the ended document instead of returning its replacement's realm"
+    )
+    if (Exit.isFailure(result)) {
+      const error = yield* Effect.failCause(result.cause).pipe(Effect.flip)
+      assert.strictEqual(error.reason._tag, "Gone")
+      if (error.reason._tag === "Gone") {
+        assert.deepStrictEqual(error.reason.target, { _tag: "Document", id: document.id })
+      }
+    }
+  }).pipe(Effect.scoped))
+
+it.effect("keeps the browser's closing reason when Firefox rejects a pending call before realmDestroyed", () =>
+  Effect.gen(function*() {
+    const browser = yield* makeBrowser
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire)
+    const { realm, state } = yield* withPage({}, {}, client.root)
+    const running = yield* Evaluation.evaluate(state, realm.id, {
+      functionDeclaration: "() => new Promise(() => {})",
+      arguments: [],
+      awaitPromise: true,
+      result: "value",
+      userActivation: false
+    }).pipe(Effect.flip, Effect.forkChild)
+    const sent = yield* browser.next
+    yield* Kit.closing(state)(new Target.BrowserClosed({}))
+    // Firefox can reject a call naming a destroyed realm before its realmDestroyed event arrives.
+    yield* browser.receive({
+      type: "error",
+      id: sent.id,
+      error: "no such frame",
+      message: `Realm with id ${realm.bidi} not found`
+    })
+    const error = yield* Fiber.join(running)
+    assert.strictEqual(error.reason._tag, "Gone")
+    if (error.reason._tag === "Gone") {
+      assert.deepStrictEqual(error.reason.reason, new Target.BrowserClosed({}))
+    }
+    assert.deepStrictEqual(realm.endedWith, new Target.BrowserClosed({}))
+  }))
+
+const replayBridge = Effect.fnUntraced(function*(until: "adoption" | "scope closes" | "realm ends") {
+  const browser = yield* makeBrowser
+  const handlers = Evaluation.register(Contexts.register(Kit.handlers<State.Event>()))
+  let state: State.State
+  const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, {
+    fold: () => ({
+      events: handlers.events,
+      apply: (_session, method, params, received) =>
+        Effect.sync(() => handlers.apply(method, params, { state, received })).pipe(
+          Effect.andThen(Effect.suspend(() => state.buffer.flush))
+        ),
+      lost: () => Effect.void,
+      ended: () => Effect.void
+    })
+  })
+  const fixture = yield* withPage({}, {}, client.root)
+  state = fixture.state
+  const barrier = yield* Deferred.make<void>()
+  const captureBarrier = yield* Deferred.make<void>()
+  const received: Array<string> = []
+  const scope = yield* Scope.make()
+  yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+  const bridge: Adapter.HostBridge = {
+    name: "test-channel",
+    token: "test-token",
+    scope,
+    captured: (_realm, _handle, alive) =>
+      Effect.sync(() => {
+        received.push(alive?.() ? "captured-live" : "captured-ended")
+      }),
+    receive: (_realm, payload) => {
+      // The payloads below are Effect.succeed values, delivered through the normal subscriber.
+      state.buffer.start(Effect.flatMap(payload, (value) =>
+        Effect.sync(() => {
+          received.push(value)
+          if (value === "capture-barrier") Deferred.doneUnsafe(captureBarrier, Effect.void)
+          if (value === "barrier") Deferred.doneUnsafe(barrier, Effect.void)
+        })))
+      return true
+    },
+    ended: () => {
+      received.push("ended")
+    },
+    failed: () => {}
+  }
+  const preparing = yield* HostBridge.prepare(state, { _tag: "Browser" }, bridge).pipe(Effect.forkChild)
+  const command = yield* browser.next
+  yield* browser.receive({
+    type: "success",
+    id: command.id,
+    result: { type: "success", realm: fixture.realm.bidi, result: { type: "undefined" } }
+  })
+  yield* Fiber.join(preparing)
+  const info = {
+    context: "held-tab",
+    userContext: "default",
+    originalOpener: null,
+    parent: null,
+    children: null,
+    clientWindow: "window",
+    url: "about:blank"
+  }
+  yield* browser.receive({ type: "event", method: "browsingContext.contextCreated", params: info })
+  const tree = yield* browser.next
+  assert.strictEqual(tree.method, "browsingContext.getTree")
+  // Its realm and message come while its tree is pending
+  yield* browser.receive({
+    type: "event",
+    method: "script.realmCreated",
+    params: {
+      realm: "held-main",
+      type: "window",
+      context: "held-tab",
+      origin: "null"
+    }
+  })
+  for (
+    const [realm, context, value] of [
+      ["held-main", "held-tab", "held-message"],
+      [fixture.realm.bidi, fixture.page.bidi, "barrier"]
+    ]
+  ) {
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "string", value },
+        source: { realm, context }
+      }
+    })
+  }
+  yield* Deferred.await(barrier)
+  if (until !== "adoption") {
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "object", handle: "installation" },
+        source: { realm: "held-main", context: "held-tab" }
+      }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "string", value: "capture-barrier" },
+        source: { realm: fixture.realm.bidi, context: fixture.page.bidi }
+      }
+    })
+    yield* Deferred.await(captureBarrier)
+    if (until === "realm ends") {
+      yield* browser.receive({ type: "event", method: "script.realmDestroyed", params: { realm: "held-main" } })
+    } else {
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          assert.strictEqual(command.method, "script.disown")
+          assert.deepStrictEqual(command.params, { handles: ["installation"], target: { realm: "held-main" } })
+          received.push("disown")
+          yield* browser.receive({ type: "success", id: command.id, result: {} })
+        }
+      }).pipe(Effect.forkScoped)
+      yield* Scope.close(scope, Exit.void)
+    }
+  }
+  assert.notInclude(received, "held-message", "a held realm's message was delivered before a tab held it")
+  yield* browser.receive({
+    type: "success",
+    id: tree.id,
+    result: { contexts: [{ ...info, context: fixture.page.bidi }, info] }
+  })
+  for (let turn = 0; turn < 10 && !received.includes("held-message"); turn++) yield* Effect.yieldNow
+  assert.isTrue(state.navigables.has("held-tab"), "the tree reply must have been folded")
+  return received
+})
+
+it.effect("delivers a held tab's host-bridge message when its realm is adopted", () =>
+  Effect.map(replayBridge("adoption"), (received) => assert.include(received, "held-message")))
+
+it.effect("drops a held tab's queued message and disowns its capture when the bridge closes before adoption", () =>
+  Effect.map(replayBridge("scope closes"), (received) => {
+    assert.notInclude(received, "held-message")
+    assert.deepStrictEqual(received.filter((event) => event === "disown"), ["disown"])
+  }))
+
+it.effect("delivers a held bridge capture before ending its realm in the same replay", () =>
+  Effect.map(
+    replayBridge("realm ends"),
+    (received) =>
+      assert.deepStrictEqual(received.filter((value) => value.startsWith("captured-") || value === "ended"), [
+        "captured-live",
+        "ended"
+      ])
+  ))
+
+it.effect("passes a closing page's reason to the WebSocket bridge after the realm is folded away", () =>
+  Effect.gen(function*() {
+    const browser = yield* makeBrowser
+    const handlers = Evaluation.register(Kit.handlers<State.Event>())
+    let state: State.State
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, {
+      fold: () => ({
+        events: handlers.events,
+        apply: (_session, method, params) => Effect.sync(() => handlers.apply(method, params, { state })),
+        lost: () => Effect.void,
+        ended: () => Effect.void
+      })
+    })
+    const fixture = yield* withPage({}, {}, client.root)
+    state = fixture.state
+    const received = yield* Deferred.make<void>()
+    const ended = yield* Deferred.make<Target.CloseReason | undefined>()
+    const bridge: Adapter.HostBridge = {
+      name: "test-channel",
+      token: "test-token",
+      scope: yield* Effect.scope,
+      captured: () => Effect.void,
+      receive: () => {
+        Deferred.doneUnsafe(received, Effect.void)
+        return true
+      },
+      ended: (_realm, reason) => {
+        Deferred.doneUnsafe(ended, Effect.succeed(reason))
+      },
+      failed: () => {}
+    }
+    const preparing = yield* HostBridge.prepare(state, { _tag: "Browser" }, bridge).pipe(Effect.forkChild)
+    const command = yield* browser.next
+    yield* browser.receive({
+      type: "success",
+      id: command.id,
+      result: { type: "success", realm: fixture.realm.bidi, result: { type: "undefined" } }
+    })
+    yield* Fiber.join(preparing)
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "string", value: "payload" },
+        source: { realm: fixture.realm.bidi, context: fixture.page.bidi }
+      }
+    })
+    yield* Deferred.await(received)
+    fixture.page.closing = new Target.PageClosed({ by: "command" })
+    yield* browser.receive({
+      type: "event",
+      method: "script.realmDestroyed",
+      params: { realm: fixture.realm.bidi }
+    })
+    const reason = yield* Deferred.await(ended)
+    assert.isFalse(state.realms.has(fixture.realm.bidi))
+    assert.deepStrictEqual(reason, new Target.PageClosed({ by: "command" }))
+  }))
+
+it.effect("ends the WebSocket bridge when a download gives the same window a new realm", () =>
+  Effect.gen(function*() {
+    const browser = yield* makeBrowser
+    const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+    const folded = yield* Deferred.make<void>()
+    let state: State.State
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, {
+      fold: () => ({
+        events: handlers.events,
+        apply: (_session, method, params) =>
+          Effect.sync(() => {
+            handlers.apply(method, params, { state })
+            if (method === "script.realmCreated") Deferred.doneUnsafe(folded, Effect.void)
+          }),
+        lost: () => Effect.void,
+        ended: () => Effect.void
+      })
+    })
+    const fixture = yield* withPage({}, {}, client.root)
+    state = fixture.state
+    const received = yield* Deferred.make<void>()
+    const ended = yield* Deferred.make<Target.CloseReason | undefined>()
+    const bridge: Adapter.HostBridge = {
+      name: "test-channel",
+      token: "test-token",
+      scope: yield* Effect.scope,
+      captured: () => Effect.void,
+      receive: () => {
+        Deferred.doneUnsafe(received, Effect.void)
+        return true
+      },
+      ended: (_realm, reason) => {
+        Deferred.doneUnsafe(ended, Effect.succeed(reason))
+      },
+      failed: () => {}
+    }
+    const preparing = yield* HostBridge.prepare(state, { _tag: "Browser" }, bridge).pipe(Effect.forkChild)
+    const command = yield* browser.next
+    yield* browser.receive({
+      type: "success",
+      id: command.id,
+      result: { type: "success", realm: fixture.realm.bidi, result: { type: "undefined" } }
+    })
+    yield* Fiber.join(preparing)
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "string", value: "payload" },
+        source: { realm: fixture.realm.bidi, context: fixture.page.bidi }
+      }
+    })
+    yield* Deferred.await(received)
+    // Firefox's download sequence: the old realm is never reported destroyed.
+    const navigation = { context: fixture.page.bidi, navigation: "N1", url: "http://127.0.0.1/download", timestamp: 1 }
+    for (
+      const [method, params] of [
+        ["browsingContext.navigationStarted", navigation],
+        ["browsingContext.downloadWillBegin", { ...navigation, download: "D1", suggestedFilename: "file.txt" }],
+        ["script.realmCreated", { realm: "same-window", context: fixture.page.bidi, type: "window", origin: "null" }]
+      ] as const
+    ) {
+      yield* browser.receive({ type: "event", method, params })
+    }
+    yield* Deferred.await(folded)
+    yield* state.buffer.flush
+    yield* Effect.yieldNow
+    assert.isTrue(fixture.realm.ended)
+    assert.isFalse(state.realms.has(fixture.realm.bidi))
+    assert.isTrue(Deferred.isDoneUnsafe(ended), "the bridge must release the old realm without a realmDestroyed event")
+    assert.deepStrictEqual(yield* Deferred.await(ended), new Target.RealmDestroyed({}))
+  }))
+
+it.effect("holds a pending window realm's host-bridge messages until RealmAdded reaches the sink on commit", () =>
+  Effect.gen(function*() {
+    const browser = yield* makeBrowser
+    const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+    const committed = yield* Deferred.make<void>()
+    let state: State.State
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, {
+      fold: () => ({
+        events: handlers.events,
+        apply: (_session, method, params, received) =>
+          Effect.sync(() => handlers.apply(method, params, { state, received })).pipe(
+            Effect.andThen(Effect.suspend(() => state.buffer.flush)),
+            Effect.andThen(
+              method === "browsingContext.navigationCommitted"
+                ? Deferred.succeed(committed, undefined).pipe(Effect.asVoid)
+                : Effect.void
+            )
+          ),
+        lost: () => Effect.void,
+        ended: () => Effect.void
+      })
+    })
+    const fixture = yield* withPage({}, {}, client.root)
+    state = fixture.state
+    yield* state.buffer.flush
+    const barrier = yield* Deferred.make<void>()
+    const capturedDone = yield* Deferred.make<void>()
+    const receivedDone = yield* Deferred.make<void>()
+    const timeline: Array<string> = []
+    const isRealmDelivered = (realm: Target.RealmId) =>
+      fixture.facts.some((fact) => fact._tag === "RealmAdded" && fact.realm === realm)
+    const bridge: Adapter.HostBridge = {
+      name: "test-channel",
+      token: "test-token",
+      scope: yield* Effect.scope,
+      captured: (realm) =>
+        Effect.sync(() => {
+          if (realm === fixture.realm.id) return
+          timeline.push(`captured:${isRealmDelivered(realm) ? "after" : "before"}`)
+          Deferred.doneUnsafe(capturedDone, Effect.void)
+        }),
+      receive: (realm, payload) => {
+        const after = isRealmDelivered(realm)
+        if (realm !== fixture.realm.id) timeline.push("receive")
+        state.buffer.start(Effect.flatMap(payload, (value) =>
+          Effect.sync(() => {
+            if (value === "barrier") {
+              Deferred.doneUnsafe(barrier, Effect.void)
+              return
+            }
+            timeline.push(`receive:${after ? "after" : "before"}:${value}`)
+            Deferred.doneUnsafe(receivedDone, Effect.void)
+          })))
+        return true
+      },
+      ended: () => {},
+      failed: () => {}
+    }
+    const preparing = yield* HostBridge.prepare(state, { _tag: "Browser" }, bridge).pipe(Effect.forkChild)
+    const command = yield* browser.next
+    yield* browser.receive({
+      type: "success",
+      id: command.id,
+      result: { type: "success", realm: fixture.realm.bidi, result: { type: "undefined" } }
+    })
+    yield* Fiber.join(preparing)
+
+    const navigation = {
+      context: fixture.page.bidi,
+      navigation: "N1",
+      url: "https://fixture.test/page",
+      timestamp: 1
+    }
+    yield* browser.receive({ type: "event", method: "browsingContext.navigationStarted", params: navigation })
+    yield* browser.receive({
+      type: "event",
+      method: "script.realmCreated",
+      params: { realm: "pending-main", type: "window", context: fixture.page.bidi, origin: "https://fixture.test" }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "object", handle: "holder-2" },
+        source: { realm: "pending-main", context: fixture.page.bidi }
+      }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "string", value: "socket-created" },
+        source: { realm: "pending-main", context: fixture.page.bidi }
+      }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "string", value: "barrier" },
+        source: { realm: fixture.realm.bidi, context: fixture.page.bidi }
+      }
+    })
+    yield* Deferred.await(barrier)
+
+    const pendingRealm = state.realms.get("pending-main")
+    assert.isDefined(pendingRealm, "pending window realm must be tracked before navigationCommitted")
+    assert.isTrue(pendingRealm.pending, "replacement window realm must stay pending until navigationCommitted")
+    assert.isFalse(
+      isRealmDelivered(pendingRealm.id),
+      "RealmAdded must not reach sink before navigationCommitted"
+    )
+    assert.deepStrictEqual(
+      [...timeline],
+      [],
+      "host bridge must not fire for a pending window realm before RealmAdded reaches the sink"
+    )
+
+    yield* browser.receive({
+      type: "event",
+      method: "browsingContext.navigationCommitted",
+      params: { ...navigation, timestamp: 2 }
+    })
+    yield* Deferred.await(committed)
+    yield* Effect.all([Deferred.await(capturedDone), Deferred.await(receivedDone)]).pipe(
+      Effect.timeoutOption("1 second"),
+      TestClock.withLive
+    )
+    assert.isTrue(isRealmDelivered(pendingRealm.id), "RealmAdded must reach the sink on navigationCommitted")
+    assert.deepStrictEqual(timeline, ["captured:after", "receive", "receive:after:socket-created"])
+  }))
+
+it.effect("discards parked host-bridge messages and disowns handles when a pending window realm ends before commit", () =>
+  Effect.gen(function*() {
+    const browser = yield* makeBrowser
+    const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+    const destroyed = yield* Deferred.make<void>()
+    let state: State.State
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, {
+      fold: () => ({
+        events: handlers.events,
+        apply: (_session, method, params, received) =>
+          Effect.sync(() => handlers.apply(method, params, { state, received })).pipe(
+            Effect.andThen(Effect.suspend(() => state.buffer.flush)),
+            Effect.andThen(
+              method === "script.realmDestroyed"
+                ? Deferred.succeed(destroyed, undefined).pipe(Effect.asVoid)
+                : Effect.void
+            )
+          ),
+        lost: () => Effect.void,
+        ended: () => Effect.void
+      })
+    })
+    const fixture = yield* withPage({}, {}, client.root)
+    state = fixture.state
+    yield* state.buffer.flush
+    const barrier = yield* Deferred.make<void>()
+    const calls: Array<string> = []
+    const bridge: Adapter.HostBridge = {
+      name: "test-channel",
+      token: "test-token",
+      scope: yield* Effect.scope,
+      captured: (realm) =>
+        Effect.sync(() => {
+          if (realm !== fixture.realm.id) calls.push("captured")
+        }),
+      receive: (realm, payload) => {
+        state.buffer.start(Effect.flatMap(payload, (value) =>
+          Effect.sync(() => {
+            if (realm === fixture.realm.id && value === "barrier") {
+              Deferred.doneUnsafe(barrier, Effect.void)
+              return
+            }
+            calls.push(`receive:${value}`)
+          })))
+        return true
+      },
+      ended: (realm) => {
+        if (realm !== fixture.realm.id) calls.push("ended")
+      },
+      failed: (realm) => {
+        if (realm !== fixture.realm.id) calls.push("failed")
+      }
+    }
+    const preparing = yield* HostBridge.prepare(state, { _tag: "Browser" }, bridge).pipe(Effect.forkChild)
+    const command = yield* browser.next
+    yield* browser.receive({
+      type: "success",
+      id: command.id,
+      result: { type: "success", realm: fixture.realm.bidi, result: { type: "undefined" } }
+    })
+    yield* Fiber.join(preparing)
+
+    const navigation = {
+      context: fixture.page.bidi,
+      navigation: "N1",
+      url: "https://discard-pending.test/page",
+      timestamp: 1
+    }
+    yield* browser.receive({ type: "event", method: "browsingContext.navigationStarted", params: navigation })
+    yield* browser.receive({
+      type: "event",
+      method: "script.realmCreated",
+      params: {
+        realm: "pending-discard",
+        type: "window",
+        context: fixture.page.bidi,
+        origin: "https://discard-pending.test"
+      }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "object", handle: "holder-pending-1" },
+        source: { realm: "pending-discard", context: fixture.page.bidi }
+      }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "object", handle: "holder-pending-2" },
+        source: { realm: "pending-discard", context: fixture.page.bidi }
+      }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "string", value: "socket-created" },
+        source: { realm: "pending-discard", context: fixture.page.bidi }
+      }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "string", value: "barrier" },
+        source: { realm: fixture.realm.bidi, context: fixture.page.bidi }
+      }
+    })
+    yield* Deferred.await(barrier)
+    assert.deepStrictEqual(calls, [])
+
+    yield* browser.receive({
+      type: "event",
+      method: "script.realmDestroyed",
+      params: { realm: "pending-discard" }
+    })
+    yield* Deferred.await(destroyed)
+    const disown = yield* browser.next
+    assert.strictEqual(disown.method, "script.disown")
+    assert.deepStrictEqual(disown.params, {
+      handles: ["holder-pending-1", "holder-pending-2"],
+      target: { realm: "pending-discard" }
+    })
+    yield* browser.receive({ type: "success", id: disown.id, result: {} })
+    yield* browser.receive({
+      type: "event",
+      method: "browsingContext.navigationCommitted",
+      params: { ...navigation, timestamp: 2 }
+    })
+    yield* state.buffer.flush
+    yield* Effect.yieldNow
+    assert.deepStrictEqual(calls, [], "a pending realm destroyed before commit must never fire host-bridge callbacks")
+  }))
+
+it.effect("orders RealmAdded in the sink before bridge.receive and bridge.captured during Preloads.defer replay", () =>
+  Effect.gen(function*() {
+    const browser = yield* makeBrowser
+    const handlers = Evaluation.register(Contexts.register(Kit.handlers<State.Event>()))
+    let state: State.State
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, {
+      fold: () => ({
+        events: handlers.events,
+        apply: (_session, method, params, received) =>
+          Effect.sync(() => handlers.apply(method, params, { state, received })).pipe(
+            Effect.andThen(Effect.suspend(() => state.buffer.flush))
+          ),
+        lost: () => Effect.void,
+        ended: () => Effect.void
+      })
+    })
+    const fixture = yield* withPage({}, {}, client.root)
+    state = fixture.state
+    yield* state.buffer.flush
+    const barrier = yield* Deferred.make<void>()
+    const capturedDone = yield* Deferred.make<void>()
+    const receivedDone = yield* Deferred.make<void>()
+    const timeline: Array<string> = []
+    const isRealmDelivered = (realm: Target.RealmId) =>
+      fixture.facts.some((fact) => fact._tag === "RealmAdded" && fact.realm === realm)
+    const bridge: Adapter.HostBridge = {
+      name: "test-channel",
+      token: "test-token",
+      scope: yield* Effect.scope,
+      captured: (realm) =>
+        Effect.sync(() => {
+          if (realm === fixture.realm.id) return
+          timeline.push(`captured:${isRealmDelivered(realm) ? "after" : "before"}`)
+          Deferred.doneUnsafe(capturedDone, Effect.void)
+        }),
+      receive: (realm, payload) => {
+        const after = isRealmDelivered(realm)
+        state.buffer.start(Effect.flatMap(payload, (value) =>
+          Effect.sync(() => {
+            if (value === "barrier") {
+              Deferred.doneUnsafe(barrier, Effect.void)
+              return
+            }
+            timeline.push(`receive:${after ? "after" : "before"}:${value}`)
+            Deferred.doneUnsafe(receivedDone, Effect.void)
+          })))
+        return true
+      },
+      ended: () => {},
+      failed: () => {}
+    }
+    const preparing = yield* HostBridge.prepare(state, { _tag: "Browser" }, bridge).pipe(Effect.forkChild)
+    const command = yield* browser.next
+    yield* browser.receive({
+      type: "success",
+      id: command.id,
+      result: { type: "success", realm: fixture.realm.bidi, result: { type: "undefined" } }
+    })
+    yield* Fiber.join(preparing)
+
+    const info = {
+      context: "held-tab-order",
+      userContext: "default",
+      originalOpener: null,
+      parent: null,
+      children: null,
+      clientWindow: "window",
+      url: "about:blank"
+    }
+    yield* browser.receive({ type: "event", method: "browsingContext.contextCreated", params: info })
+    const tree = yield* browser.next
+    assert.strictEqual(tree.method, "browsingContext.getTree")
+    yield* browser.receive({
+      type: "event",
+      method: "script.realmCreated",
+      params: { realm: "held-main-order", type: "window", context: "held-tab-order", origin: "null" }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "object", handle: "holder-preload" },
+        source: { realm: "held-main-order", context: "held-tab-order" }
+      }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "string", value: "preload-msg" },
+        source: { realm: "held-main-order", context: "held-tab-order" }
+      }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "string", value: "barrier" },
+        source: { realm: fixture.realm.bidi, context: fixture.page.bidi }
+      }
+    })
+    yield* Deferred.await(barrier)
+    assert.deepStrictEqual(timeline, [])
+
+    yield* browser.receive({
+      type: "success",
+      id: tree.id,
+      result: { contexts: [{ ...info, context: fixture.page.bidi }, info] }
+    })
+    yield* Effect.all([Deferred.await(capturedDone), Deferred.await(receivedDone)]).pipe(
+      Effect.timeoutOption("1 second"),
+      TestClock.withLive
+    )
+    const heldRealm = state.realms.get("held-main-order")
+    assert.isDefined(heldRealm)
+    assert.isTrue(isRealmDelivered(heldRealm.id))
+    assert.deepStrictEqual(
+      timeline.filter((entry) => entry.startsWith("captured:")),
+      ["captured:after"]
+    )
+    assert.deepStrictEqual(
+      timeline.filter((entry) => entry.startsWith("receive:")),
+      ["receive:after:preload-msg"]
+    )
+  }))
+
+it.effect("does not retain a preload removed before its reply timed out", () =>
+  Effect.gen(function*() {
+    const clock = yield* Clock.Clock
+    const browser = yield* makeBrowser
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, { replyClock: clock })
+    const { state } = yield* withPage({}, {}, client.root)
+    const native = new Set<string>()
+    const removed = yield* Deferred.make<void>()
+    let serial = 0
+    let hold = false
+    yield* Effect.gen(function*() {
+      while (true) {
+        const command = yield* browser.next
+        if (command.method === "script.addPreloadScript") {
+          const script = `P${++serial}`
+          native.add(script)
+          yield* browser.receive({ type: "success", id: command.id, result: { script } })
+        } else if (command.method === "script.removePreloadScript") {
+          const existed = native.delete(command.params?.script as string)
+          if (hold) {
+            hold = false
+            yield* Deferred.succeed(removed, undefined)
+            continue
+          }
+          yield* browser.receive(
+            existed
+              ? { type: "success", id: command.id, result: {} }
+              : { type: "error", id: command.id, error: "no such script", message: "Script not found" }
+          )
+        }
+      }
+    }).pipe(Effect.forkScoped)
+    yield* Declare.declare(state, { _tag: "Browser" }, preload("first"))
+    hold = true
+    const replacing = yield* Declare.declare(state, { _tag: "Browser" }, preload("second")).pipe(Effect.forkChild)
+    yield* Deferred.await(removed)
+    yield* TestClock.adjust("5 seconds")
+    yield* Fiber.join(replacing)
+    assert.deepStrictEqual(state.preloads.map(({ script }) => script).sort(), [...native].sort())
+    // The next reconciliation asks again, and Firefox's "no such script" settles the removal.
+    yield* Declare.declare(state, { _tag: "Browser" }, preload("third"))
+    assert.deepStrictEqual(state.preloads.map(({ script }) => script).sort(), [...native].sort())
+    assert.deepStrictEqual(state.unconfirmedPreloads, [])
+  }).pipe(Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))))
+
+describe("BiDi readiness of a context's first document", () => {
+  const settle = Effect.forEach(Array.from({ length: 20 }), () => Effect.yieldNow, { discard: true })
+  const readyState = (value: string) => ({ type: "success", realm: "PR", result: { type: "string", value } })
+
+  // Firefox sends no navigation or load events for a popup's initial about:blank, so its readiness is asked
+  const openPopup = Effect.fnUntraced(function*(answer: Effect.Effect<unknown>) {
+    const setup = yield* withPage({ "script.evaluate": answer })
+    const popup = Tree.addNavigable(setup.state, {
+      context: "C2" as BrowsingContext.BrowsingContext,
+      userContext: "default",
+      originalOpener: "C1",
+      url: "about:blank"
+    }, false)!
+    const document = popup.document!
+    const readiness = () =>
+      setup.facts.flatMap((fact) =>
+        fact._tag === "DocumentReadiness" && fact.document === document.id ? [fact.readiness] : []
+      )
+    yield* setup.state.buffer.flush
+    yield* settle
+    return { ...setup, popup, document, readiness }
+  })
+
+  it.effect("reports the readiness the document answers", () =>
+    Effect.gen(function*() {
+      const { commands, readiness, state } = yield* openPopup(Effect.succeed(readyState("complete")))
+      assert.deepStrictEqual(commands.map((command) => command.params), [{
+        expression: "document.readyState",
+        target: { context: "C2", sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
+        awaitPromise: false,
+        resultOwnership: "none"
+      }])
+      assert.deepStrictEqual(readiness(), ["interactive", "complete"])
+    }))
+
+  it.effect("drops an answer when a navigation started after it was asked", () =>
+    Effect.gen(function*() {
+      const gate = yield* Deferred.make<void>()
+      const { document, popup, readiness, state } = yield* openPopup(
+        Effect.as(Deferred.await(gate), readyState("complete"))
+      )
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      handlers.apply("browsingContext.navigationStarted", {
+        context: popup.bidi,
+        navigation: "N1",
+        url: "http://next.example/",
+        timestamp: 1
+      }, { state })
+      yield* state.buffer.flush
+      yield* Deferred.succeed(gate, undefined)
+      yield* settle
+      assert.strictEqual(popup.document, document)
+      assert.deepStrictEqual(readiness(), [])
+    }))
+})
+
+describe("BiDi frame removal without contextDestroyed", () => {
+  const evaluated = { type: "success", realm: "PR", result: { type: "number", value: 0 } }
+  const tree = (children: ReadonlyArray<string>) => ({
+    contexts: [{
+      context: "C1",
+      url: "http://127.0.0.1/",
+      userContext: "default",
+      originalOpener: null,
+      clientWindow: "W1",
+      parent: null,
+      children: children.map((context) => ({
+        context,
+        url: "http://localhost/child",
+        userContext: "default",
+        originalOpener: null,
+        clientWindow: "W1",
+        children: null
+      }))
+    }]
+  })
+  // Lets the probe the fold started run to its end
+  const settle = Effect.forEach(Array.from({ length: 20 }), () => Effect.yieldNow, { discard: true })
+
+  // The recorded failure: a cross-site iframe is removed, its window and sandbox realms end, and Firefox's
+  // `browsingContext.contextDestroyed` for it never comes
+  const withFrame = Effect.fnUntraced(function*(
+    replies: Readonly<Record<string, unknown>>,
+    failures: Readonly<Record<string, () => Protocol.ProtocolError>> = {}
+  ) {
+    const setup = yield* withPage(replies, failures)
+    const frame = Tree.addNavigable(setup.state, {
+      context: "F1" as BrowsingContext.BrowsingContext,
+      parent: "C1" as BrowsingContext.BrowsingContext,
+      userContext: "default",
+      originalOpener: null,
+      url: "about:blank"
+    }, false)!
+    const handlers = Contexts.register(Evaluation.register(Kit.handlers<State.Event>()))
+    const created = (realm: string, sandbox?: string) =>
+      handlers.apply("script.realmCreated", {
+        realm,
+        context: frame.bidi,
+        type: "window",
+        origin: "http://localhost",
+        sandbox
+      }, { state: setup.state })
+    created("FR")
+    created("FS", WorldNames.wire(setup.state.worlds, "__strider_utility__"))
+    yield* setup.state.buffer.flush
+    // The frame's first document asks its readiness as it's added, which isn't the probe
+    yield* settle
+    setup.commands.length = 0
+    setup.sent.length = 0
+    const destroyRealms = Effect.fnUntraced(function*() {
+      handlers.apply("script.realmDestroyed", { realm: "FR" }, { state: setup.state })
+      handlers.apply("script.realmDestroyed", { realm: "FS" }, { state: setup.state })
+      yield* setup.state.buffer.flush
+    })
+    const removed = () => setup.facts.filter((fact) => fact._tag === "NavigableRemoved" && fact.navigable === frame.id)
+    return { ...setup, frame, handlers, destroyRealms, removed }
+  })
+
+  it.effect("ends the frame when the tree after its parent's reply no longer lists it", () =>
+    Effect.gen(function*() {
+      const { commands, destroyRealms, frame, removed, state } = yield* withFrame({
+        "script.evaluate": evaluated,
+        "browsingContext.getTree": tree([])
+      })
+      yield* destroyRealms()
+      yield* settle
+      assert.deepStrictEqual(commands.map((command) => command.method), [
+        "script.evaluate",
+        "browsingContext.getTree"
+      ])
+      assert.deepStrictEqual(commands[0]!.params, {
+        expression: "0",
+        target: { context: "C1", sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
+        awaitPromise: false,
+        resultOwnership: "none"
+      })
+      assert.deepStrictEqual(commands[1]!.params, { root: "C1", maxDepth: 1 })
+      assert.isTrue(frame.removed)
+      assert.isFalse(state.navigables.has(frame.bidi))
+      const ends = removed()
+      assert.strictEqual(ends.length, 1)
+      assert.instanceOf((ends[0] as Extract<Adapter.Fact, { _tag: "NavigableRemoved" }>).reason, Target.FrameDetached)
+    }))
+
+  it.effect("keeps the frame, asking once, while the tree still lists it", () =>
+    Effect.gen(function*() {
+      const { commands, destroyRealms, frame, removed } = yield* withFrame({
+        "script.evaluate": evaluated,
+        "browsingContext.getTree": tree(["F1"])
+      })
+      yield* destroyRealms()
+      yield* settle
+      assert.deepStrictEqual(commands.map((command) => command.method), [
+        "script.evaluate",
+        "browsingContext.getTree"
+      ])
+      assert.isFalse(frame.removed)
+      assert.isEmpty(removed())
+    }))
+
+  it.effect("asks nothing for a frame whose next window realm has already arrived", () =>
+    Effect.gen(function*() {
+      const { commands, frame, handlers, state } = yield* withFrame({
+        "script.evaluate": evaluated,
+        "browsingContext.getTree": tree([])
+      })
+      handlers.apply("script.realmCreated", {
+        realm: "FR2",
+        context: frame.bidi,
+        type: "window",
+        origin: "http://localhost"
+      }, { state })
+      handlers.apply("script.realmDestroyed", { realm: "FR" }, { state })
+      yield* state.buffer.flush
+      yield* settle
+      assert.isEmpty(commands)
+      assert.isFalse(frame.removed)
+    }))
+
+  it.effect("asks for no tree when its parent can't answer", () =>
+    Effect.gen(function*() {
+      const { commands, destroyRealms, frame, removed } = yield* withFrame({
+        "browsingContext.getTree": tree([])
+      }, {
+        "script.evaluate": () =>
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "script.evaluate",
+              reason: "NoSuchFrame",
+              code: "no such frame",
+              description: "Browsing context with id C1 not found"
+            })
+          })
+      })
+      yield* destroyRealms()
+      yield* settle
+      assert.deepStrictEqual(commands.map((command) => command.method), ["script.evaluate"])
+      assert.isFalse(frame.removed)
+      assert.isEmpty(removed())
+    }))
+
+  it.effect("waits for the parent reply and observed events before reading the tree", () =>
+    Effect.gen(function*() {
+      const reply = yield* Deferred.make<unknown>()
+      const drained = yield* Deferred.make<void>()
+      let draining = false
+      const { commands, destroyRealms, frame, state } = yield* withFrame({
+        "script.evaluate": Deferred.await(reply),
+        "browsingContext.getTree": tree([])
+      })
+      Object.assign(state.root(), {
+        drainObserved: Effect.sync(() => {
+          draining = true
+        }).pipe(Effect.andThen(Deferred.await(drained)))
+      })
+      yield* destroyRealms()
+      yield* settle
+      assert.strictEqual(commands.length, 1)
+      assert.isFalse(draining)
+      yield* Deferred.succeed(reply, evaluated)
+      yield* settle
+      assert.isTrue(draining)
+      assert.strictEqual(commands.length, 1)
+      assert.isFalse(frame.removed)
+      yield* Deferred.succeed(drained, undefined)
+      yield* settle
+      assert.strictEqual(commands.length, 2)
+      assert.isTrue(frame.removed)
+    }))
+
+  for (const method of ["script.evaluate", "browsingContext.getTree"] as const) {
+    it.effect(`keeps the frame without logging when ${method} fails`, () => {
+      const messages: Array<unknown> = []
+      return Effect.gen(function*() {
+        const { commands, destroyRealms, frame, removed } = yield* withFrame({
+          "script.evaluate": evaluated,
+          "browsingContext.getTree": tree([])
+        }, {
+          [method]: () =>
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method,
+                reason: "Unrecognized",
+                code: "unknown error",
+                description: "The browser could not complete the command"
+              })
+            })
+        })
+        yield* destroyRealms()
+        yield* settle
+        assert.strictEqual(commands.length, method === "script.evaluate" ? 1 : 2)
+        assert.isFalse(frame.removed)
+        assert.isEmpty(removed())
+        assert.isEmpty(messages)
+      }).pipe(Effect.provideService(
+        Logger.CurrentLoggers,
+        new Set([Logger.make((entry) => messages.push(entry.message))])
+      ))
+    })
+  }
+
+  for (const phase of ["parent reply", "tree reply"] as const) {
+    it.effect(`keeps the frame when its page starts closing before the ${phase}`, () =>
+      Effect.gen(function*() {
+        const reply = yield* Deferred.make<unknown>()
+        const { commands, destroyRealms, frame, page, removed } = yield* withFrame({
+          "script.evaluate": phase === "parent reply" ? Deferred.await(reply) : evaluated,
+          "browsingContext.getTree": phase === "tree reply" ? Deferred.await(reply) : tree([])
+        })
+        yield* destroyRealms()
+        yield* settle
+        assert.strictEqual(commands.length, phase === "parent reply" ? 1 : 2)
+        page.closeRequested = new Target.PageClosed({ by: "command" })
+        yield* Deferred.succeed(reply, phase === "parent reply" ? evaluated : tree([]))
+        yield* settle
+        assert.isFalse(frame.removed, "the page's teardown must supply the frame's close reason")
+        assert.isEmpty(removed())
+        assert.strictEqual(commands.length, phase === "parent reply" ? 1 : 2)
+      }))
+  }
+
+  for (const order of ["before the probe", "after the probe"] as const) {
+    it.effect(`ends the frame once when contextDestroyed also comes ${order}`, () =>
+      Effect.gen(function*() {
+        const { destroyRealms, frame, handlers, removed, state } = yield* withFrame({
+          "script.evaluate": evaluated,
+          "browsingContext.getTree": tree([])
+        })
+        const destroyed = () =>
+          handlers.apply("browsingContext.contextDestroyed", {
+            context: "F1",
+            url: "http://localhost/child",
+            userContext: "default",
+            originalOpener: null,
+            clientWindow: "W1",
+            parent: "C1",
+            children: null
+          }, { state })
+        if (order === "before the probe") {
+          handlers.apply("script.realmDestroyed", { realm: "FR" }, { state })
+          destroyed()
+          yield* state.buffer.flush
+          yield* settle
+        } else {
+          yield* destroyRealms()
+          yield* settle
+          destroyed()
+          yield* state.buffer.flush
+        }
+        assert.isTrue(frame.removed)
+        assert.strictEqual(removed().length, 1)
+      }))
+  }
+})
+
+it.effect("keeps proxy credential bindings separate by scheme at the same host and port", () =>
+  Effect.gen(function*() {
+    let next = 0
+    const { state } = yield* withPage({
+      "browser.createUserContext": () => Effect.succeed({ userContext: `proxy-${next++}` }),
+      "network.addIntercept": { intercept: "proxy-intercept" }
+    })
+    for (const scheme of ["http", "socks5", "socks4"] as const) {
+      yield* Contexts.createUserContext(state, {
+        proxy: Option.some({
+          scheme,
+          server: "proxy.test:8080",
+          bypass: [],
+          ...(scheme === "http"
+            ? { credentials: { username: "user", password: Redacted.make("fixture-password") } }
+            : {})
+        }),
+        acceptInsecureCerts: false
+      })
+    }
+    assert.deepStrictEqual([...state.proxyBindings.keys()], [
+      "http://proxy.test:8080",
+      "socks5://proxy.test:8080",
+      "socks4://proxy.test:8080"
+    ])
+  }))
+
+describe("BiDi adopted popup openers", () => {
+  it.effect("links surviving popups when their shared opener frame arrives after one popup ends", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { state, page, facts } = yield* withPage()
+      const fold = yield* Fold.make({ release: () => Effect.void })
+      let cursor = 0
+      const pump = Effect.fnUntraced(function*() {
+        yield* state.buffer.flush
+        while (cursor < facts.length) yield* fold.sink(facts[cursor++]!)
+      })
+      const popups = ["P1", "P2", "P3"].map((context) =>
+        Tree.addNavigable(state, {
+          context: context as BrowsingContext.BrowsingContext,
+          userContext: "default",
+          originalOpener: "F1",
+          url: "about:blank"
+        }, true)!
+      )
+      yield* pump()
+      const entries = popups.map((popup) => Option.getOrThrow(fold.page(popup.id)))
+      for (const entry of entries) assert.strictEqual(entry.opener, undefined)
+      const reserved = state.reservedIds.get("F1")!
+      Tree.removeNavigable(state, popups[0]!, new Target.PageClosed({ by: "command" }), "test")
+      yield* pump()
+      assert.deepStrictEqual(reserved.popups, new Set(popups.slice(1).map((popup) => popup.id)))
+      const frame = Tree.addNavigable(state, {
+        context: "F1" as BrowsingContext.BrowsingContext,
+        parent: "C1",
+        userContext: "default",
+        originalOpener: null,
+        url: "about:blank"
+      }, true)!
+      yield* pump()
+      assert.strictEqual(frame.id, reserved.id)
+      assert.strictEqual(state.reservedIds.size, 0)
+      const opener = Option.getOrThrow(fold.page(page.id))
+      assert.strictEqual(entries[0]!.opener, undefined)
+      for (const entry of entries.slice(1)) assert.strictEqual(entry.opener, opener)
+    })))
+
+  it.effect("resolves an iframe opener to its page when the popup is listed first", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { state, page, facts } = yield* withPage()
+      const info = (context: string, originalOpener: string | null, children: Array<unknown> = []) => ({
+        context,
+        originalOpener,
+        children,
+        parent: null,
+        userContext: "default",
+        clientWindow: "W1",
+        url: "about:blank"
+      })
+      // A getTree result may list the popup before the tree containing its original opener.
+      const frame = { ...info("F1", null), parent: "C1" }
+      Tree.reconcile(
+        state,
+        Schema.decodeUnknownSync(BrowsingContext.GetTreeResult)({
+          contexts: [info("P1", "F1"), info("C1", null, [frame])]
+        })
+      )
+      yield* state.buffer.flush
+      const popup = state.navigables.get("P1")!
+      const added = facts.find((fact) => fact._tag === "PageAdded" && fact.page === popup.id)
+      assert(added?._tag === "PageAdded")
+      assert.strictEqual(added.origin._tag, "Adopted")
+      assert(added.origin._tag === "Adopted")
+      assert.deepStrictEqual(added.origin.opener, Option.some(page.id))
+    })))
+
+  it.effect("releases an unresolved opener reservation when its last popup is removed", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { state } = yield* withPage()
+      const popup = Tree.addNavigable(state, {
+        context: "P1" as BrowsingContext.BrowsingContext,
+        originalOpener: "already-closed",
+        userContext: "default",
+        url: "about:blank"
+      }, true)!
+      Tree.removeNavigable(
+        state,
+        popup,
+        new Target.PageClosed({ by: "command" }),
+        "bidi:browsingContext.contextDestroyed"
+      )
+      assert.strictEqual(state.reservedIds.size, 0)
+    })))
+})
+
+describe("BiDi carried header lifetime", () => {
+  it.effect("releases a carried manual redirect when its page closes", () =>
+    Effect.gen(function*() {
+      const { state, page, sent } = yield* withPage({ "network.addIntercept": { intercept: "carry" } })
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "route" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [],
+        phases: ["request"]
+      })
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const params = {
+        context: "C1",
+        userContext: "default",
+        navigation: null,
+        timestamp: 1,
+        redirectCount: 0,
+        isBlocked: true,
+        intercepts: ["route"],
+        request: {
+          request: "manual",
+          url: "http://site.test/redirect",
+          method: "GET",
+          headers: [],
+          destination: "",
+          bodySize: 0
+        },
+        response: {
+          url: "http://site.test/redirect",
+          status: 302,
+          statusText: "Found",
+          protocol: "HTTP/1.1",
+          headers: [{ name: "Location", value: { type: "string", value: "/next" } }],
+          fromCache: false,
+          bytesReceived: 0
+        }
+      }
+      handlers.apply("network.beforeRequestSent", params, { state })
+      yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
+        _tag: "Continue",
+        overrides: Option.some({ headers: { "x-chain": "1" } })
+      })
+      handlers.apply("network.responseStarted", { ...params, isBlocked: false }, { state })
+      handlers.apply("network.responseCompleted", { ...params, isBlocked: false }, { state })
+      Tree.removeNavigable(
+        state,
+        page,
+        new Target.PageClosed({ by: "command" }),
+        "bidi:browsingContext.contextDestroyed"
+      )
+      yield* state.buffer.flush
+      assert.strictEqual(state.carried.size, 0)
+      assert.include(sent, "network.removeIntercept")
+    }))
+})
+
+describe("BiDi navigation of a page attached while it loads", () => {
+  it.effect("binds an unannounced commit by reply identity without taking another reservation", () =>
+    Effect.gen(function*() {
+      const url = "http://same.example/"
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": { navigation: "own", url }
+      })
+      const own = yield* Navigation.navigate(state, page.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      const other = Kit.expect(state.ids, page.expected, url)
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "own",
+        url,
+        timestamp: 1
+      }, { state })
+      yield* state.buffer.flush
+      const ended = facts.filter((fact) => fact._tag === "NavigationEnded")
+      assert.lengthOf(ended, 1)
+      assert.strictEqual(ended[0]!.navigation, own)
+      const outcome = ended[0]!.outcome
+      assert(outcome._tag === "Committed")
+      assert.strictEqual(outcome.document, page.document!.id)
+      assert.deepStrictEqual(page.expected.list.map((expected) => expected.id), [other])
+      assert.isEmpty(page.commandNavigations)
+    }))
+
+  // Synthetic ordering, not captured Firefox traffic: a navigation that started before the adapter subscribed
+  // commits after a later one has started
+  it.effect("does not supersede a later navigation when an earlier one it never saw start commits", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage({})
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      handlers.apply("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "later",
+        url: "http://later.example/",
+        timestamp: 2
+      }, { state })
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "earlier",
+        url: "http://earlier.example/",
+        timestamp: 3
+      }, { state })
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "later",
+        url: "http://later.example/",
+        timestamp: 4
+      }, { state })
+      yield* state.buffer.flush
+      const started = facts.find((fact) => fact._tag === "NavigationStarted" && fact.url === "http://later.example/")
+      assert(started !== undefined && started._tag === "NavigationStarted")
+      const ended = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+        fact._tag === "NavigationEnded" && fact.navigation === started.navigation
+      )
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Committed"])
+    }))
+
+  it.effect("does not take a pending command for an earlier commit to the same URL", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage({})
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      const expected = Kit.expect(state.ids, page.expected, "http://later.example/")
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "earlier",
+        url: "http://later.example/",
+        timestamp: 3
+      }, { state })
+      handlers.apply("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "later",
+        url: "http://later.example/",
+        timestamp: 3.5
+      }, { state })
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "later",
+        url: "http://later.example/",
+        timestamp: 4
+      }, { state })
+      yield* state.buffer.flush
+      const ended = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+        fact._tag === "NavigationEnded" && fact.navigation === expected
+      )
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Committed"])
+      const outcome = ended[0]!.outcome
+      assert(outcome._tag === "Committed")
+      assert.strictEqual(
+        outcome.document,
+        page.document!.id,
+        "the command must commit its own document, not the earlier load of the same URL"
+      )
+    }))
+})
+
+it.effect("reports a failed cache restore after a bypassing reload", () => {
+  const warnings: Array<unknown> = []
+  return Effect.gen(function*() {
+    let calls = 0
+    const { page, state } = yield* withPage({
+      "network.setCacheBehavior": Effect.suspend(() =>
+        ++calls === 1 ? Effect.succeed({}) : Effect.fail(
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "network.setCacheBehavior",
+              reason: "Unrecognized",
+              code: "unknown error",
+              description: "Cache restore failed"
+            })
+          })
+        )
+      ),
+      "browsingContext.reload": Effect.fail(
+        new Protocol.ProtocolError({ reason: new Protocol.Unsupported({ method: "browsingContext.reload" }) })
+      )
+    })
+    const result = yield* Navigation.reload(state, page.id, { ignoreCache: true }).pipe(Effect.exit)
+    assert.strictEqual(calls, 2)
+    assert.isTrue(
+      Exit.isFailure(result) || warnings.length > 0,
+      "A failed restore must be reported: the live page still bypasses its declared cache"
+    )
+  }).pipe(Effect.provideService(Logger.CurrentLoggers, new Set([Logger.make((entry) => warnings.push(entry.message))])))
+})
+
+it.effect("restores the cache when bypass was applied but its reply is interrupted", () =>
+  Effect.gen(function*() {
+    const applied = yield* Deferred.make<void>()
+    let nativeBypass = false
+    const root = {
+      key: undefined,
+      send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+        if (command.method === "network.setCacheBehavior") {
+          nativeBypass = (command.params as { cacheBehavior: string }).cacheBehavior === "bypass"
+          if (nativeBypass) {
+            yield* Deferred.succeed(applied, undefined)
+            return yield* Effect.never
+          }
+        }
+        return {}
+      }),
+      drainObserved: Effect.void
+    } as unknown as ProtocolClient.Session
+    const { page, state } = yield* withPage({}, {}, root)
+    const reload = yield* Navigation.reload(state, page.id, { ignoreCache: true }).pipe(Effect.forkChild)
+    yield* Deferred.await(applied)
+    yield* Fiber.interrupt(reload)
+    assert.isFalse(nativeBypass, "An unanswered bypass command can have changed the browser already")
+    assert.isEmpty(state.cache.reloads)
+  }))
+
+it.effect("holds the cache bypassed for a reload past it until the reloaded document loads", () =>
+  Effect.gen(function*() {
+    const { page, state, commands } = yield* withPage({
+      "network.setCacheBehavior": {},
+      "browsingContext.reload": { navigation: "reload", url: "about:blank" }
+    })
+    const handlers = Navigation.register(Kit.handlers<State.Event>())
+    const cache = () =>
+      commands.filter((command) => command.method === "network.setCacheBehavior").map((command) => command.params)
+    yield* Navigation.reload(state, page.id, { ignoreCache: true })
+    const info = (timestamp: number) => ({ context: page.bidi, navigation: "reload", url: "about:blank", timestamp })
+    handlers.apply("browsingContext.navigationStarted", info(3), { state })
+    handlers.apply("browsingContext.navigationCommitted", info(4), { state })
+    yield* state.buffer.flush
+    // A frame the page creates after the commit takes the cache behavior then in force
+    assert.deepStrictEqual(cache(), [{ cacheBehavior: "bypass", contexts: ["C1"] }])
+    assert.strictEqual(state.cache.reloads.size, 1)
+    handlers.apply("browsingContext.load", info(5), { state })
+    yield* state.buffer.flush
+    assert.isEmpty(state.cache.reloads)
+    yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+      _tag: "Override",
+      override: { _tag: "CacheDisabled", disabled: false }
+    }).pipe(Effect.scoped)
+    assert.deepStrictEqual(cache(), [
+      { cacheBehavior: "bypass", contexts: ["C1"] },
+      { cacheBehavior: "default", contexts: ["C1"] }
+    ])
+  }))
+
+it.effect("ends a reload's hold on the cache before another navigation's command is sent", () =>
+  Effect.gen(function*() {
+    const { page, state, commands } = yield* withPage({
+      "network.setCacheBehavior": {},
+      "browsingContext.reload": { navigation: "reload", url: "about:blank" },
+      "browsingContext.navigate": { navigation: "goto", url: "about:blank" }
+    })
+    yield* Navigation.reload(state, page.id, { ignoreCache: true })
+    yield* Navigation.navigate(state, page.id, "about:blank", {
+      referrer: Option.none(),
+      referrerPolicy: Option.none()
+    })
+    assert.deepStrictEqual(
+      commands.filter((command) => command.method !== "browsingContext.getTree").map((command) =>
+        command.method === "network.setCacheBehavior"
+          ? (command.params as { cacheBehavior: string }).cacheBehavior
+          : command.method
+      ),
+      ["bypass", "browsingContext.reload", "default", "browsingContext.navigate"]
+    )
+    assert.isEmpty(state.cache.reloads)
+  }))
+
+it.effect("restores a reload hold after the next navigation's cache restore is interrupted", () =>
+  Effect.gen(function*() {
+    const restoring = yield* Deferred.make<void>()
+    let restores = 0
+    let nativeBypass = false
+    let navigatedWithBypass: boolean | undefined
+    const root = {
+      key: undefined,
+      send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+        if (command.method === "network.setCacheBehavior") {
+          const bypass = (command.params as { cacheBehavior: string }).cacheBehavior === "bypass"
+          if (!bypass && ++restores === 1) {
+            yield* Deferred.succeed(restoring, undefined)
+            return yield* Effect.never
+          }
+          nativeBypass = bypass
+          return {}
+        }
+        if (command.method === "browsingContext.navigate") navigatedWithBypass = nativeBypass
+        return { navigation: command.method, url: "about:blank" }
+      }),
+      drainObserved: Effect.void
+    } as unknown as ProtocolClient.Session
+    const { page, state } = yield* withPage({}, {}, root)
+    yield* Navigation.reload(state, page.id, { ignoreCache: true })
+    const navigate = Navigation.navigate(state, page.id, "about:blank", {
+      referrer: Option.none(),
+      referrerPolicy: Option.none()
+    })
+    const interrupted = yield* navigate.pipe(Effect.forkChild)
+    yield* Deferred.await(restoring)
+    yield* Fiber.interrupt(interrupted)
+    yield* navigate
+    assert.isFalse(navigatedWithBypass, "The next navigation must reconcile an unanswered restore before dispatch")
+  }))
+
+it.effect("ends a reload hold when its successful reply has no navigation", () =>
+  Effect.gen(function*() {
+    const { page, state } = yield* withPage({
+      "network.setCacheBehavior": {},
+      "browsingContext.reload": { navigation: null, url: "about:blank" }
+    })
+    yield* Navigation.reload(state, page.id, { ignoreCache: true })
+    yield* state.buffer.flush
+    assert.isEmpty(state.cache.reloads, "A reply with no navigation leaves no load event to release the hold")
+  }))
+
+it.effect("keeps a reload whose start is folded after its null navigation reply", () =>
+  Effect.gen(function*() {
+    const handlers = Navigation.register(Kit.handlers<State.Event>())
+    let foldStart = Effect.void
+    const root = {
+      key: undefined,
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.succeed(
+          command.method === "browsingContext.reload"
+            ? { navigation: null, url: "about:blank" }
+            : {}
+        ),
+      drainObserved: Effect.suspend(() => foldStart)
+    } as unknown as ProtocolClient.Session
+    const { page, state, facts } = yield* withPage({}, {}, root)
+    const info = (timestamp: number) => ({ context: page.bidi, navigation: "reload", url: "about:blank", timestamp })
+    foldStart = state.buffer.run(() => {
+      handlers.apply("browsingContext.navigationStarted", info(3), { state })
+    })
+    const navigation = yield* Navigation.reload(state, page.id, { ignoreCache: true })
+    assert.isFalse(facts.some((fact) => fact._tag === "NavigationEnded" && fact.navigation === navigation))
+    assert.strictEqual(state.cache.reloads.size, 1)
+    yield* state.buffer.run(() => {
+      handlers.apply("browsingContext.navigationCommitted", info(4), { state })
+      handlers.apply("browsingContext.load", info(5), { state })
+    })
+    const ended = facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === navigation)
+    assert.strictEqual(ended.length, 1)
+    assert(ended[0]?._tag === "NavigationEnded")
+    assert.strictEqual(ended[0].outcome._tag, "Committed")
+    assert.isEmpty(state.cache.reloads)
+  }))
+
+it.effect("keeps each BiDi hop's wall time in request and later pause snapshots", () =>
+  Effect.gen(function*() {
+    const { state, facts } = yield* withPage()
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const paused: Array<number> = []
+    for (const [redirectCount, timestamp] of [[0, 1_000_500], [1, 1_001_250]] as const) {
+      const params = {
+        context: "C1",
+        navigation: null,
+        timestamp,
+        redirectCount,
+        isBlocked: false,
+        request: {
+          request: "request",
+          url: `https://example.test/${redirectCount}`,
+          method: "GET",
+          headers: [],
+          destination: "",
+          bodySize: 0
+        }
+      }
+      handlers.apply("network.beforeRequestSent", params, { state })
+      const entry = [...state.requests.values()][0]!
+      // Response and auth pauses share this snapshot builder, after their later event arrives.
+      const later = { ...params, timestamp: timestamp + 500 }
+      paused.push(
+        Obligations.requestSnapshot(later as unknown as Parameters<typeof Obligations.requestSnapshot>[0], entry)
+          .wallTime
+      )
+    }
+    yield* state.buffer.flush
+    assert.deepStrictEqual(facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request.wallTime] : []), [
+      1_000_500,
+      1_001_250
+    ])
+    assert.deepStrictEqual(paused, [1_000_500, 1_001_250])
+  }).pipe(Effect.scoped))
+
+describe("Firefox held challenge handling", () => {
+  const requestParams = (
+    request: string,
+    url: string,
+    redirectCount = 0,
+    headers: ReadonlyArray<
+      { readonly name: string; readonly value: { readonly type: "string"; readonly value: string } }
+    > = []
+  ) => ({
+    context: "C1",
+    userContext: "default",
+    navigation: null,
+    timestamp: 1,
+    redirectCount,
+    isBlocked: false,
+    request: {
+      request,
+      url,
+      method: "GET",
+      headers,
+      destination: "fetch",
+      bodySize: 0,
+      headersSize: 0,
+      timings: {
+        timeOrigin: 0,
+        requestTime: 0,
+        redirectStart: 0,
+        redirectEnd: 0,
+        fetchStart: 0,
+        dnsStart: 0,
+        dnsEnd: 0,
+        connectStart: 0,
+        connectEnd: 0,
+        tlsStart: 0,
+        requestStart: 0,
+        responseStart: 0,
+        responseEnd: 0
+      }
+    }
+  })
+
+  const challengeResponse = (
+    request: string,
+    url: string,
+    status: 401 | 407 = 401,
+    headerName = status === 407 ? "Proxy-Authenticate" : "WWW-Authenticate",
+    requestHeaders: ReadonlyArray<
+      { readonly name: string; readonly value: { readonly type: "string"; readonly value: string } }
+    > = []
+  ) => ({
+    ...requestParams(request, url, 0, requestHeaders),
+    response: {
+      url,
+      protocol: "http/1.1",
+      status,
+      statusText: status === 407 ? "Proxy Authentication Required" : "Unauthorized",
+      fromCache: false,
+      headers: [{ name: headerName, value: { type: "string", value: "Basic realm=\"r\"" } }],
+      mimeType: "text/html",
+      bytesReceived: 0,
+      headersSize: 0,
+      bodySize: 0,
+      content: { size: 0 }
+    }
+  })
+
+  it.effect("reports a 401 with only Proxy-Authenticate at headers", () =>
+    Effect.gen(function*() {
+      const { state, facts } = yield* withPage({})
+      const url = "http://cached.test/resource"
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      handlers.apply("network.beforeRequestSent", requestParams("R1", url), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R1", url, 401, "Proxy-Authenticate"), { state })
+      yield* state.buffer.flush
+      assert.isUndefined(state.requests.get("R1")?.challenge)
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived").map((fact) =>
+          fact._tag === "ResponseReceived" ? fact.response.status : fact._tag
+        ),
+        ["HopHeaders", 401]
+      )
+    }))
+
+  it.effect("emits a 407 with only WWW-Authenticate immediately without proxyAttempts, and holds it with proxyAttempts", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          sent.push(command.method)
+          return Effect.succeed({})
+        },
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, page, facts } = yield* withPage({}, {}, root)
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const url = "http://proxy.test/resource"
+      // Without a prior proxy attempt, a 407 carrying only WWW-Authenticate is not a challenge
+      handlers.apply("network.beforeRequestSent", requestParams("R1", url), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R1", url, 407, "WWW-Authenticate"), { state })
+      yield* state.buffer.flush
+      assert.isUndefined(state.requests.get("R1")?.challenge)
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "ResponseReceived").map((fact) => fact.response.status),
+        [407]
+      )
+      // With a prior proxy attempt (Firefox's stale-407 rule), a 407 carrying WWW-Authenticate is held
+      page.context.proxyAttempts = new Set(["R2"])
+      handlers.apply("network.beforeRequestSent", requestParams("R2", url), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R2", url, 407, "WWW-Authenticate"), { state })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.isDefined(state.requests.get("R2")?.challenge)
+      assert.isFalse(sent.includes("browsingContext.getTree"))
+      assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
+      handlers.apply("network.responseCompleted", challengeResponse("R2", url, 407, "WWW-Authenticate"), { state })
+      yield* state.buffer.flush
+      assert.isUndefined(state.requests.get("R2")?.challenge)
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "ResponseReceived").map((fact) => fact.response.status),
+        [407, 407]
+      )
+    }))
+
+  for (const settlement of ["unblocked", "cancel", "default", "completed", "failed"] as const) {
+    it.effect(`holds a challenged 401 without probing and settles it on ${settlement}`, () =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        const root = {
+          key: undefined,
+          send: (command: Protocol.Command<string, unknown, unknown>) => {
+            sent.push(command.method)
+            return Effect.succeed({})
+          },
+          drainObserved: Effect.void
+        } as unknown as ProtocolClient.Session
+        const { state, facts } = yield* withPage({}, {}, root)
+        const registration = state.ids.registration()
+        state.intercepts.set(registration, {
+          registration,
+          bidi: "auth" as State.InterceptEntry["bidi"],
+          scope: { _tag: "Browser" },
+          globs: [],
+          phases: ["auth"]
+        })
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const url = "http://challenge.test/auth"
+        const base = challengeResponse("R1", url)
+        handlers.apply("network.beforeRequestSent", requestParams("R1", url), { state })
+        handlers.apply("network.responseStarted", base, { state })
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+        assert.isFalse(sent.includes("browsingContext.getTree"))
+        assert.isDefined(state.requests.get("R1")?.challenge)
+        assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+        if (settlement === "unblocked") {
+          handlers.apply("network.authRequired", { ...base, isBlocked: false }, { state })
+        } else if (settlement === "cancel" || settlement === "default") {
+          handlers.apply("network.authRequired", { ...base, isBlocked: true, intercepts: ["auth"] }, { state })
+          yield* state.buffer.flush
+          assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+          const obligation = [...state.obligations.keys()][0]!
+          yield* Obligations.resolve(state, obligation, {
+            _tag: settlement === "cancel" ? "CancelAuth" : "DefaultAuth"
+          })
+        } else if (settlement === "completed") {
+          handlers.apply("network.responseCompleted", base, { state })
+        } else {
+          handlers.apply("network.fetchError", { ...requestParams("R1", url), errorText: "NS_BINDING_ABORTED" }, {
+            state
+          })
+        }
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+        assert.isFalse(sent.includes("browsingContext.getTree"))
+        assert.isUndefined(state.requests.get("R1")?.challenge)
+        const headersIndex = facts.findIndex((fact) => fact._tag === "HopHeaders")
+        const responseIndex = facts.findIndex((fact) => fact._tag === "ResponseReceived")
+        assert.isAtLeast(headersIndex, 0)
+        assert.isBelow(headersIndex, responseIndex)
+        const received = facts[responseIndex]
+        assert(received?._tag === "ResponseReceived")
+        assert.strictEqual(received.response.status, 401)
+        if (settlement === "completed") {
+          const finishedIndex = facts.findIndex((fact) => fact._tag === "RequestFinished")
+          assert.isAbove(finishedIndex, responseIndex)
+        } else if (settlement === "failed") {
+          const failedIndex = facts.findIndex((fact) => fact._tag === "RequestFailed")
+          assert.isAbove(failedIndex, responseIndex)
+        }
+      }))
+  }
+
+  it.effect("holds a response-phase paused 401 that no route matches without probing", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          sent.push(command.method)
+          return Effect.succeed({})
+        },
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, facts } = yield* withPage({}, {}, root)
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "other" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [/\/other$/],
+        phases: ["response"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://unmatched.test/a"), { state })
+      handlers.apply("network.responseStarted", {
+        ...challengeResponse("R1", "http://unmatched.test/a"),
+        isBlocked: true,
+        intercepts: ["other"]
+      }, { state })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.deepStrictEqual(sent, ["network.continueResponse"])
+      assert.isDefined(state.requests.get("R1")?.challenge)
+      assert.isFalse(state.requests.get("R1")?.challenge?.pendingContinue)
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+    }))
+
+  it.effect("holds HopHeaders on a 401 across ProvideCredentials and retry until the authenticated responseStarted", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          sent.push(command.method)
+          return Effect.succeed({})
+        },
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, facts } = yield* withPage({}, {}, root)
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "auth" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [],
+        phases: ["auth"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const unauth = [{ name: "x-attempt", value: { type: "string" as const, value: "1" } }]
+      const auth = [
+        { name: "x-attempt", value: { type: "string" as const, value: "2" } },
+        { name: "authorization", value: { type: "string" as const, value: "Basic c3RyaWRlcjpzZWNyZXQ=" } }
+      ]
+      const url = "http://retry-headers.test/a"
+      handlers.apply("network.beforeRequestSent", requestParams("R1", url, 0, unauth), { state })
+      handlers.apply(
+        "network.responseStarted",
+        challengeResponse("R1", url, 401, "WWW-Authenticate", unauth),
+        { state }
+      )
+      yield* state.buffer.flush
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+      handlers.apply("network.authRequired", {
+        ...challengeResponse("R1", url, 401, "WWW-Authenticate", unauth),
+        isBlocked: true,
+        intercepts: ["auth"]
+      }, { state })
+      yield* state.buffer.flush
+      const obligation = [...state.obligations.keys()][0]!
+      yield* Obligations.resolve(state, obligation, {
+        _tag: "ProvideCredentials",
+        username: "strider",
+        password: "secret"
+      })
+      yield* state.buffer.flush
+      assert.isDefined(state.requests.get("R1")?.challenge)
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+      // Retry at the same redirectCount emits no second RequestSent and no HopHeaders yet, and drops the held 401
+      handlers.apply("network.beforeRequestSent", requestParams("R1", url, 0, auth), { state })
+      yield* state.buffer.flush
+      assert.strictEqual(facts.filter((fact) => fact._tag === "RequestSent").length, 1)
+      assert.isUndefined(state.requests.get("R1")?.challenge)
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+      handlers.apply("network.responseStarted", {
+        ...requestParams("R1", url, 0, auth),
+        response: {
+          url,
+          protocol: "http/1.1",
+          status: 200,
+          statusText: "OK",
+          fromCache: false,
+          headers: [],
+          mimeType: "text/plain",
+          bytesReceived: 0,
+          headersSize: 0,
+          bodySize: 0,
+          content: { size: 0 }
+        }
+      }, { state })
+      yield* state.buffer.flush
+      assert.isFalse(sent.includes("browsingContext.getTree"))
+      const hopHeaders = facts.filter((fact) => fact._tag === "HopHeaders")
+      assert.strictEqual(hopHeaders.length, 1)
+      assert(hopHeaders[0]?._tag === "HopHeaders")
+      assert.strictEqual(
+        hopHeaders[0].fields.find((f) => f.name === "authorization")?.value,
+        "Basic c3RyaWRlcjpzZWNyZXQ="
+      )
+      const responses = facts.filter((fact) => fact._tag === "ResponseReceived")
+      assert.strictEqual(responses.length, 1)
+      assert(responses[0]?._tag === "ResponseReceived")
+      assert.strictEqual(responses[0].response.status, 200)
+    }))
+
+  it.effect("emits a held challenge before NavigableRemoved when its page closes", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          sent.push(command.method)
+          return Effect.succeed({})
+        },
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, page, facts } = yield* withPage({}, {}, root)
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://closing.test/omit"), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R1", "http://closing.test/omit"), { state })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.isFalse(sent.includes("browsingContext.getTree"))
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
+      yield* state.buffer.flush
+      const headersIndex = facts.findIndex((fact) => fact._tag === "HopHeaders")
+      const responseIndex = facts.findIndex((fact) => fact._tag === "ResponseReceived")
+      const removedIndex = facts.findIndex((fact) => fact._tag === "NavigableRemoved")
+      assert.isAtLeast(headersIndex, 0)
+      assert.isBelow(headersIndex, responseIndex)
+      assert.isBelow(responseIndex, removedIndex)
+    }))
+
+  it.effect("continues a response-phase paused 401 with pendingContinue, clearing on error and staying held after reply", () =>
+    Effect.gen(function*() {
+      const continueSent = yield* Deferred.make<void>()
+      const continueReply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+      const sent: Array<string> = []
+      let continueCalls = 0
+      const root = {
+        key: undefined,
+        send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+          sent.push(command.method)
+          if (command.method === "network.continueResponse") {
+            if (++continueCalls === 1) {
+              return yield* Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.Rejected({
+                    method: "network.continueResponse",
+                    reason: "InvalidArgument",
+                    code: "invalid argument",
+                    description: "Invalid header: bad header"
+                  })
+                })
+              )
+            }
+            yield* Deferred.succeed(continueSent, undefined)
+            return yield* Deferred.await(continueReply)
+          }
+          return {}
+        }),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, facts } = yield* withPage({}, {}, root)
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "route" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [],
+        phases: ["response"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const reqHeaders = [{ name: "x-sent", value: { type: "string" as const, value: "yes" } }]
+      const base = challengeResponse("R1", "http://routed-401.test/a", 401, "WWW-Authenticate", reqHeaders)
+      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://routed-401.test/a", 0, reqHeaders), {
+        state
+      })
+      handlers.apply("network.responseStarted", { ...base, isBlocked: true, intercepts: ["route"] }, { state })
+      yield* state.buffer.flush
+      const entry = state.requests.get("R1")!
+      assert.isUndefined(entry.challenge)
+      assert.isUndefined(entry.answering)
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+      const obligation = [...state.obligations.keys()][0]!
+      // 1. Refused ContinueResponse still carrying WWW-Authenticate clears entry.challenge on error
+      const refused = yield* Effect.exit(Obligations.resolve(state, obligation, {
+        _tag: "ContinueResponse",
+        status: Option.none(),
+        headers: Option.some({ "www-authenticate": "Basic realm=\"r\"", "bad header": "value" })
+      }))
+      assert(Exit.isFailure(refused))
+      assert.isUndefined(entry.challenge)
+      assert.isUndefined(entry.answering)
+      // 2. Fallback Continue installs entry.challenge with pendingContinue: true and stays held after reply
+      const resolving = yield* Obligations.resolve(state, obligation, {
+        _tag: "Continue",
+        overrides: Option.none()
+      }).pipe(Effect.exit, Effect.forkChild)
+      yield* Deferred.await(continueSent)
+      const pending = state.requests.get("R1")!.challenge
+      assert.isDefined(pending)
+      assert.isTrue(pending.pendingContinue)
+      assert.isUndefined(entry.answering)
+      yield* Deferred.succeed(continueReply, {})
+      assert(Exit.isSuccess(yield* Fiber.join(resolving)))
+      yield* Effect.yieldNow
+      assert.strictEqual(state.requests.get("R1")!.challenge, pending)
+      assert.isFalse(pending.pendingContinue)
+      assert.isFalse(sent.includes("browsingContext.getTree"))
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+      handlers.apply("network.responseCompleted", base, { state })
+      yield* state.buffer.flush
+      const headersIndex = facts.findIndex((fact) => fact._tag === "HopHeaders")
+      const responseIndex = facts.findIndex((fact) => fact._tag === "ResponseReceived")
+      assert.isAtLeast(headersIndex, 0)
+      assert.isBelow(headersIndex, responseIndex)
+      const received = facts[responseIndex]
+      assert(received?._tag === "ResponseReceived")
+      assert.strictEqual(received.response.status, 401)
+    }))
+
+  it.effect("drops a response-phase continued 401 without emitting when its page closes while pendingContinue", () =>
+    Effect.gen(function*() {
+      const continueSent = yield* Deferred.make<void>()
+      const continueReply = yield* Deferred.make<unknown>()
+      const root = {
+        key: undefined,
+        send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+          if (command.method === "network.continueResponse") {
+            yield* Deferred.succeed(continueSent, undefined)
+            return yield* Deferred.await(continueReply)
+          }
+          return {}
+        }),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, page, facts } = yield* withPage({}, {}, root)
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "route" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [],
+        phases: ["response"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://routed-close.test/a"), { state })
+      handlers.apply("network.responseStarted", {
+        ...challengeResponse("R1", "http://routed-close.test/a"),
+        isBlocked: true,
+        intercepts: ["route"]
+      }, { state })
+      yield* state.buffer.flush
+      const entry = state.requests.get("R1")!
+      const obligation = [...state.obligations.keys()][0]!
+      const resolving = yield* Obligations.resolve(state, obligation, {
+        _tag: "Continue",
+        overrides: Option.none()
+      }).pipe(Effect.exit, Effect.forkChild)
+      yield* Deferred.await(continueSent)
+      assert.isTrue(entry.challenge?.pendingContinue)
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
+      yield* state.buffer.flush
+      assert.isUndefined(entry.challenge)
+      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+      yield* Deferred.succeed(continueReply, {})
+      assert(Exit.isSuccess(yield* Fiber.join(resolving)))
+      yield* state.buffer.flush
+      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+    }))
+
+  for (const variant of ["status200", "strippedHeader"] as const) {
+    it.effect(`uses entry.answering without holding when a response-phase route overrides a 401 (${variant})`, () =>
+      Effect.gen(function*() {
+        const continueSent = yield* Deferred.make<void>()
+        const continueReply = yield* Deferred.make<unknown>()
+        const sent: Array<string> = []
+        const root = {
+          key: undefined,
+          send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+            sent.push(command.method)
+            if (command.method === "network.continueResponse") {
+              yield* Deferred.succeed(continueSent, undefined)
+              return yield* Deferred.await(continueReply)
+            }
+            return {}
+          }),
+          drainObserved: Effect.void
+        } as unknown as ProtocolClient.Session
+        const { state, facts } = yield* withPage({}, {}, root)
+        const registration = state.ids.registration()
+        state.intercepts.set(registration, {
+          registration,
+          bidi: "route" as State.InterceptEntry["bidi"],
+          scope: { _tag: "Browser" },
+          globs: [],
+          phases: ["response"]
+        })
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        handlers.apply("network.beforeRequestSent", requestParams("R1", "http://routed-override.test/a"), { state })
+        handlers.apply("network.responseStarted", {
+          ...challengeResponse("R1", "http://routed-override.test/a"),
+          isBlocked: true,
+          intercepts: ["route"]
+        }, { state })
+        yield* state.buffer.flush
+        const entry = state.requests.get("R1")!
+        const obligation = [...state.obligations.keys()][0]!
+        const resolving = yield* Obligations.resolve(state, obligation, {
+          _tag: "ContinueResponse",
+          status: variant === "status200" ? Option.some(200) : Option.none(),
+          headers: variant === "strippedHeader" ? Option.some({ "x-clean": "yes" }) : Option.none()
+        }).pipe(Effect.exit, Effect.forkChild)
+        yield* Deferred.await(continueSent)
+        assert.isDefined(entry.answering)
+        assert.isUndefined(entry.challenge)
+        yield* Deferred.succeed(continueReply, {})
+        assert(Exit.isSuccess(yield* Fiber.join(resolving)))
+        yield* state.buffer.flush
+        assert.isUndefined(entry.answering)
+        assert.isFalse(sent.includes("browsingContext.getTree"))
+        const headersIndex = facts.findIndex((fact) => fact._tag === "HopHeaders")
+        const responseIndex = facts.findIndex((fact) => fact._tag === "ResponseReceived")
+        assert.isAtLeast(headersIndex, 0)
+        assert.isBelow(headersIndex, responseIndex)
+        const received = facts[responseIndex]
+        assert(received?._tag === "ResponseReceived")
+        assert.strictEqual(received.response.status, variant === "status200" ? 200 : 401)
+        if (variant === "strippedHeader") {
+          assert.deepStrictEqual(received.response.headers, Headers.fromInput({ "x-clean": "yes" }))
+        }
+      }))
+  }
+
+  for (const outcome of ["completed", "failed", "authRequired"] as const) {
+    it.effect(`handles ${outcome} arriving while a response-phase 401 continue is still pendingContinue`, () =>
+      Effect.gen(function*() {
+        const continueSent = yield* Deferred.make<void>()
+        const continueReply = yield* Deferred.make<unknown>()
+        const sent: Array<string> = []
+        const root = {
+          key: undefined,
+          send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+            sent.push(command.method)
+            if (command.method === "network.continueResponse") {
+              yield* Deferred.succeed(continueSent, undefined)
+              return yield* Deferred.await(continueReply)
+            }
+            return {}
+          }),
+          drainObserved: Effect.void
+        } as unknown as ProtocolClient.Session
+        const { state, page, facts } = yield* withPage({}, {}, root)
+        const routeReg = state.ids.registration()
+        state.intercepts.set(routeReg, {
+          registration: routeReg,
+          bidi: "route" as State.InterceptEntry["bidi"],
+          scope: { _tag: "Browser" },
+          globs: [],
+          phases: ["response"]
+        })
+        const authReg = state.ids.registration()
+        state.intercepts.set(authReg, {
+          registration: authReg,
+          bidi: "auth" as State.InterceptEntry["bidi"],
+          scope: { _tag: "Browser" },
+          globs: [],
+          phases: ["auth"]
+        })
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const base = challengeResponse("R1", "http://routed-pending.test/a")
+        handlers.apply("network.beforeRequestSent", requestParams("R1", "http://routed-pending.test/a"), { state })
+        handlers.apply("network.responseStarted", { ...base, isBlocked: true, intercepts: ["route"] }, { state })
+        yield* state.buffer.flush
+        const entry = state.requests.get("R1")!
+        const obligation = [...state.obligations.keys()][0]!
+        const resolving = yield* Obligations.resolve(state, obligation, {
+          _tag: "ContinueResponse",
+          status: Option.none(),
+          headers: Option.some({ "www-authenticate": "Basic realm=\"r\"", "x-route": "one" })
+        }).pipe(Effect.exit, Effect.forkChild)
+        yield* Deferred.await(continueSent)
+        assert.isTrue(entry.challenge?.pendingContinue)
+        if (outcome === "completed") {
+          handlers.apply("network.responseCompleted", {
+            ...base,
+            response: {
+              ...base.response,
+              headers: [
+                { name: "www-authenticate", value: { type: "string", value: "Basic realm=\"r\"" } },
+                { name: "x-delivered", value: { type: "string", value: "firefox" } }
+              ]
+            }
+          }, { state })
+        } else if (outcome === "failed") {
+          handlers.apply("network.fetchError", {
+            ...requestParams("R1", "http://routed-pending.test/a"),
+            errorText: "NS_BINDING_ABORTED"
+          }, { state })
+        } else {
+          handlers.apply("network.authRequired", { ...base, isBlocked: true, intercepts: ["auth"] }, { state })
+        }
+        yield* state.buffer.flush
+        if (outcome === "authRequired") {
+          assert.isDefined(entry.challenge)
+          assert.isFalse(entry.challenge?.pendingContinue)
+        } else {
+          assert.isUndefined(entry.challenge)
+        }
+        yield* Deferred.succeed(continueReply, {})
+        assert(Exit.isSuccess(yield* Fiber.join(resolving)))
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+        assert.isFalse(sent.includes("browsingContext.getTree"))
+        if (outcome === "completed") {
+          const ordered = facts.filter((fact) =>
+            fact._tag === "HopHeaders" || fact._tag === "ResponseReceived" || fact._tag === "RequestFinished"
+          )
+          assert.deepStrictEqual(ordered.map((fact) => fact._tag), [
+            "HopHeaders",
+            "ResponseReceived",
+            "RequestFinished"
+          ])
+          assert(ordered[1]?._tag === "ResponseReceived")
+          assert.strictEqual(ordered[1].response.headers["x-delivered"], "firefox")
+        } else if (outcome === "failed") {
+          assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+          assert.isTrue(facts.some((fact) => fact._tag === "HopHeaders"))
+          assert.isTrue(facts.some((fact) => fact._tag === "RequestFailed"))
+        } else {
+          assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+          // Firefox already resumed the channel, so closing the page now emits the held 401
+          Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
+          yield* state.buffer.flush
+          assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
+        }
+      }))
+  }
+
+  it.effect("emits HopHeaders immediately for a non-challenge 200 paused at the response phase, with no duplicate on continue", () =>
+    Effect.gen(function*() {
+      const { state, facts } = yield* withPage({ "network.continueResponse": {} })
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "route" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [],
+        phases: ["response"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const reqHeaders = [{ name: "x-sent", value: { type: "string" as const, value: "yes" } }]
+      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://ok-paused.test/data", 0, reqHeaders), {
+        state
+      })
+      handlers.apply("network.responseStarted", {
+        ...requestParams("R1", "http://ok-paused.test/data", 0, reqHeaders),
+        isBlocked: true,
+        intercepts: ["route"],
+        response: {
+          url: "http://ok-paused.test/data",
+          protocol: "http/1.1",
+          status: 200,
+          statusText: "OK",
+          fromCache: false,
+          headers: [{ name: "content-type", value: { type: "string", value: "text/plain" } }],
+          mimeType: "text/plain",
+          bytesReceived: 0,
+          headersSize: 0,
+          bodySize: 0,
+          content: { size: 0 }
+        }
+      }, { state })
+      yield* state.buffer.flush
+      assert.strictEqual(facts.filter((fact) => fact._tag === "HopHeaders").length, 1)
+      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+      const obligation = [...state.obligations.keys()][0]!
+      yield* Obligations.resolve(state, obligation, { _tag: "Continue", overrides: Option.none() })
+      yield* state.buffer.flush
+      assert.strictEqual(facts.filter((fact) => fact._tag === "HopHeaders").length, 1)
+      assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
+    }))
+
+  it.effect("preserves the hop's wallTime across a same-hop credentials retry and its pause snapshots", () =>
+    Effect.gen(function*() {
+      const { state, facts } = yield* withPage({
+        "network.continueWithAuth": {},
+        "network.continueRequest": {},
+        "network.continueResponse": {}
+      })
+      for (const [bidi, phases] of [["auth", ["auth"]], ["req", ["request"]], ["res", ["response"]]] as const) {
+        const registration = state.ids.registration()
+        state.intercepts.set(registration, {
+          registration,
+          bidi: bidi as State.InterceptEntry["bidi"],
+          scope: { _tag: "Browser" },
+          globs: [],
+          phases: [...phases]
+        })
+      }
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const url = "http://retry-walltime.test/resource"
+      const initial = { ...requestParams("R1", url), timestamp: 1_000_500 }
+      handlers.apply("network.beforeRequestSent", initial, { state })
+      handlers.apply("network.responseStarted", { ...challengeResponse("R1", url), timestamp: 1_000_700 }, { state })
+      handlers.apply("network.authRequired", {
+        ...challengeResponse("R1", url),
+        timestamp: 1_000_750,
+        isBlocked: true,
+        intercepts: ["auth"]
+      }, { state })
+      yield* state.buffer.flush
+      const authObligation = [...state.obligations.keys()][0]!
+      yield* Obligations.resolve(state, authObligation, {
+        _tag: "ProvideCredentials",
+        username: "strider",
+        password: "secret"
+      })
+      yield* state.buffer.flush
+      // Same-hop credentials retry arrives with a later BiDi timestamp
+      const retry = {
+        ...requestParams("R1", url, 0, [
+          { name: "authorization", value: { type: "string" as const, value: "Basic c3RyaWRlcjpzZWNyZXQ=" } }
+        ]),
+        timestamp: 1_001_250,
+        isBlocked: true,
+        intercepts: ["req"]
+      }
+      handlers.apply("network.beforeRequestSent", retry, { state })
+      yield* state.buffer.flush
+      assert.strictEqual(state.requests.get("R1")?.wallTime, 1_000_500)
+      const requestObligation = [...state.obligations.keys()][0]!
+      yield* Obligations.resolve(state, requestObligation, { _tag: "Continue", overrides: Option.none() })
+      handlers.apply("network.responseStarted", {
+        ...retry,
+        timestamp: 1_001_500,
+        isBlocked: true,
+        intercepts: ["res"],
+        response: {
+          url,
+          protocol: "http/1.1",
+          status: 200,
+          statusText: "OK",
+          fromCache: false,
+          headers: [],
+          mimeType: "text/plain",
+          bytesReceived: 0,
+          headersSize: 0,
+          bodySize: 0,
+          content: { size: 0 }
+        }
+      }, { state })
+      yield* state.buffer.flush
+      const sentWallTimes = facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request.wallTime] : [])
+      const pausedWallTimes = facts.flatMap((fact) =>
+        fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" ? [fact.subject.request.wallTime] : []
+      )
+      assert.deepStrictEqual(sentWallTimes, [1_000_500])
+      assert.deepStrictEqual(pausedWallTimes, [1_000_500, 1_000_500, 1_000_500])
+    }))
+})
+
+describe("BiDi response decisions", () => {
+  for (const mode of ["unrouted", "continued", "refused"] as const) {
+    it.effect(`reports one accepted response before completion when ${mode}`, () =>
+      Effect.gen(function*() {
+        let calls = 0
+        let complete = () => {}
+        const { facts, state } = yield* withPage({
+          "network.continueResponse": Effect.suspend(() => {
+            if (mode === "refused" && ++calls === 1) {
+              return Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.Rejected({
+                    method: "network.continueResponse",
+                    reason: "InvalidArgument",
+                    code: "invalid argument",
+                    description: "Expected \"header\" name to be a valid HTTP token, got \"bad header\""
+                  })
+                })
+              )
+            }
+            // Completion can arrive before the continue command's reply.
+            complete()
+            return Effect.succeed({})
+          })
+        })
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const params = {
+          context: "C1",
+          userContext: "default",
+          navigation: null,
+          timestamp: 1,
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: "response", url: "http://site.test/json", method: "GET", headers: [], bodySize: 0 },
+          response: {
+            url: "http://site.test/json",
+            status: 200,
+            statusText: "OK",
+            protocol: "HTTP/1.1",
+            headers: [{ name: "x-test", value: { type: "string", value: "yes" } }],
+            fromCache: false,
+            bytesReceived: 0
+          }
+        }
+        complete = () => handlers.apply("network.responseCompleted", params, { state })
+        if (mode !== "unrouted") {
+          const registration = state.ids.registration()
+          state.intercepts.set(registration, {
+            registration,
+            bidi: "route" as State.InterceptEntry["bidi"],
+            scope: { _tag: "Browser" },
+            globs: [],
+            phases: ["response"]
+          })
+        }
+        handlers.apply("network.beforeRequestSent", params, { state })
+        handlers.apply("network.responseStarted", {
+          ...params,
+          isBlocked: mode !== "unrouted",
+          intercepts: ["route"]
+        }, { state })
+        if (mode === "unrouted") complete()
+        else {
+          const obligation = [...state.obligations.keys()][0]!
+          if (mode === "refused") {
+            const rejected = yield* Effect.exit(Obligations.resolve(state, obligation, {
+              _tag: "ContinueResponse",
+              status: Option.none(),
+              headers: Option.some({ "bad header": "value" })
+            }))
+            assert(Exit.isFailure(rejected))
+          }
+          yield* Obligations.resolve(state, obligation, { _tag: "Continue", overrides: Option.none() })
+        }
+        yield* state.buffer.flush
+        const reported = facts.filter((fact) => fact._tag === "ResponseReceived" || fact._tag === "RequestFinished")
+        assert.deepStrictEqual(reported.map((fact) => fact._tag), ["ResponseReceived", "RequestFinished"])
+        const response = reported[0]!
+        assert(response._tag === "ResponseReceived")
+        assert.deepStrictEqual(response.response.headers, Headers.fromInput({ "x-test": "yes" }))
+      }))
+  }
+})
+
+describe("BiDi pending response answer lifetime", () => {
+  for (
+    const ending of [
+      "completed",
+      "failed",
+      "page closed",
+      "context closed",
+      "redirected",
+      "reply before completion",
+      "completion before reply"
+    ] as const
+  ) {
+    it.effect(
+      ending === "redirected"
+        ? "keeps a redirect successor's pending answer when its predecessor's reply arrives"
+        : ending === "reply before completion" || ending === "completion before reply"
+        ? `reports an accepted answer once with ${ending}`
+        : `discards an unaccepted answer when ${ending} precedes a refusal`,
+      () =>
+        Effect.gen(function*() {
+          const sent = yield* Deferred.make<void>()
+          const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+          const nextSent = yield* Deferred.make<void>()
+          const nextReply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+          let calls = 0
+          const { facts, page, state } = yield* withPage({
+            "network.continueResponse": Effect.suspend(() =>
+              ++calls === 1
+                ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+                : Deferred.succeed(nextSent, undefined).pipe(Effect.andThen(Deferred.await(nextReply)))
+            )
+          })
+          // A removable user context, with a page of its own, for the context teardown path.
+          const context = { ...page.context, id: state.ids.userContext(), bidi: "owned" as State.ContextEntry["bidi"] }
+          state.contexts.set(context.id, context)
+          state.contextsByBidi.set(context.bidi, context)
+          const owned = Tree.addNavigable(state, {
+            context: "C2" as BrowsingContext.BrowsingContext,
+            userContext: context.bidi,
+            originalOpener: null,
+            url: "about:blank"
+          }, false)!
+          const registration = state.ids.registration()
+          state.intercepts.set(registration, {
+            registration,
+            bidi: "route" as State.InterceptEntry["bidi"],
+            scope: { _tag: "Browser" },
+            globs: [],
+            phases: ["response"]
+          })
+          const handlers = Network.register(Contexts.register(Kit.handlers<State.Event>()))
+          const params = {
+            context: owned.bidi,
+            userContext: context.bidi,
+            navigation: null,
+            timestamp: 1,
+            redirectCount: 0,
+            isBlocked: false,
+            request: { request: "pending", url: "http://site.test/json", method: "GET", headers: [], bodySize: 0 },
+            response: {
+              url: "http://site.test/json",
+              status: ending === "redirected" ? 302 : 200,
+              statusText: "OK",
+              protocol: "HTTP/1.1",
+              headers: ending === "redirected"
+                ? [{ name: "location", value: { type: "string", value: "/second" } }]
+                : [{ name: "x-test", value: { type: "string", value: "yes" } }],
+              fromCache: false,
+              bytesReceived: 0
+            }
+          }
+          handlers.apply("network.beforeRequestSent", params, { state })
+          handlers.apply("network.responseStarted", { ...params, isBlocked: true, intercepts: ["route"] }, { state })
+          const entry = state.requests.get("pending")!
+          const obligation = [...state.obligations.keys()][0]!
+          const resolving = yield* Obligations.resolve(state, obligation, {
+            _tag: "ContinueResponse",
+            status: Option.none(),
+            headers: Option.some(
+              ending === "redirected" ?
+                { location: "/second", "x-route": "one" }
+                : ending === "reply before completion" || ending === "completion before reply" ?
+                { "x-route": "one" }
+                : { "bad header": "value" }
+            )
+          }).pipe(Effect.exit, Effect.forkChild)
+          yield* Deferred.await(sent)
+          assert.isDefined(entry.answering)
+          if (ending === "reply before completion" || ending === "completion before reply") {
+            // A completion that precedes the reply reports the headers Firefox delivered, the route's. One that
+            // follows it keeps the original headers, so the route's can only come from the accepted answer.
+            const delivered = {
+              ...params,
+              response: { ...params.response, headers: [{ name: "x-route", value: { type: "string", value: "one" } }] }
+            }
+            if (ending === "completion before reply") {
+              handlers.apply("network.responseCompleted", delivered, { state })
+            }
+            yield* Deferred.succeed(reply, {})
+            assert(Exit.isSuccess(yield* Fiber.join(resolving)))
+            if (ending === "reply before completion") {
+              handlers.apply("network.responseCompleted", params, { state })
+            }
+            yield* state.buffer.flush
+            assert.isUndefined(entry.answering)
+            const ordered = facts.filter((fact) => fact._tag === "ResponseReceived" || fact._tag === "RequestFinished")
+            assert.deepStrictEqual(ordered.map((fact) => fact._tag), ["ResponseReceived", "RequestFinished"])
+            assert(ordered[0]?._tag === "ResponseReceived")
+            assert.deepStrictEqual(ordered[0].response.headers, Headers.fromInput({ "x-route": "one" }))
+            return
+          }
+          if (ending === "redirected") {
+            const next = {
+              ...params,
+              redirectCount: 1,
+              request: { ...params.request, url: "http://site.test/second" },
+              response: { ...params.response, status: 200, url: "http://site.test/second" }
+            }
+            handlers.apply("network.responseCompleted", params, { state })
+            handlers.apply("network.beforeRequestSent", next, { state })
+            handlers.apply("network.responseStarted", { ...next, isBlocked: true, intercepts: ["route"] }, { state })
+            const nextObligation = [...state.obligations.keys()].find((id) => id !== obligation)!
+            const nextResolving = yield* Obligations.resolve(state, nextObligation, {
+              _tag: "ContinueResponse",
+              status: Option.none(),
+              headers: Option.some({ "bad header": "value" })
+            }).pipe(Effect.exit, Effect.forkChild)
+            yield* Deferred.await(nextSent)
+            const candidate = entry.answering
+            yield* Deferred.succeed(reply, {})
+            assert(Exit.isSuccess(yield* Fiber.join(resolving)))
+            const afterPreviousReply = entry.answering
+            yield* Deferred.fail(
+              nextReply,
+              new Protocol.ProtocolError({
+                reason: new Protocol.Rejected({
+                  method: "network.continueResponse",
+                  reason: "InvalidArgument",
+                  code: "invalid argument",
+                  description: "Invalid header: bad header"
+                })
+              })
+            )
+            assert(Exit.isFailure(yield* Fiber.join(nextResolving)))
+            yield* state.buffer.flush
+            assert.strictEqual(afterPreviousReply, candidate)
+            assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
+            return
+          }
+          if (ending === "completed") handlers.apply("network.responseCompleted", params, { state })
+          else if (ending === "failed") {
+            handlers.apply("network.fetchError", { ...params, errorText: "NS_BINDING_ABORTED" }, { state })
+          } else if (ending === "page closed") {
+            handlers.apply("browsingContext.contextDestroyed", { context: owned.bidi }, { state })
+          } else yield* Contexts.removeUserContext(state, context.id)
+          yield* state.buffer.flush
+          // Teardown must discard the candidate without waiting for the outstanding command's reply.
+          const pendingAtEnd = entry.answering
+          yield* Deferred.fail(
+            reply,
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: "network.continueResponse",
+                reason: "InvalidArgument",
+                code: "invalid argument",
+                description: "Invalid header: bad header"
+              })
+            })
+          )
+          assert(Exit.isFailure(yield* Fiber.join(resolving)))
+          yield* state.buffer.flush
+          assert.isUndefined(pendingAtEnd)
+          assert.isUndefined(entry.answering)
+          const responses = facts.filter((fact) => fact._tag === "ResponseReceived")
+          if (ending === "completed") {
+            assert.strictEqual(responses.length, 1)
+            assert.deepStrictEqual(responses[0]!.response.headers, Headers.fromInput({ "x-test": "yes" }))
+            const ordered = facts.filter((fact) => fact._tag === "ResponseReceived" || fact._tag === "RequestFinished")
+            assert.deepStrictEqual(ordered.map((fact) => fact._tag), ["ResponseReceived", "RequestFinished"])
+          } else assert.deepStrictEqual(responses, [])
+        })
+    )
+  }
+})
+
+describe("Firefox capture document replacement", () => {
+  for (const errorPage of [false, true]) {
+    it.effect(
+      errorPage
+        ? "records a replacement realm's commit after an error document without committedAt"
+        : "records a replacement realm's commit even when the timestamp matches",
+      () =>
+        Effect.gen(function*() {
+          const { page, state } = yield* withPage()
+          const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+          const url = errorPage
+            ? "about:neterror?e=connectionFailure&u=http%3A%2F%2Flocalhost%3A1%2F"
+            : "http://loop.example/"
+          const info = { context: page.bidi, navigation: "N1", url, timestamp: 1 }
+          const realm = (id: string) =>
+            handlers.apply("script.realmCreated", {
+              context: page.bidi,
+              realm: id,
+              type: "window",
+              origin: "null"
+            }, { state })
+          realm("first")
+          handlers.apply("browsingContext.navigationCommitted", info, { state })
+          const first = page.document!
+          assert.strictEqual(first.committedAt, errorPage ? undefined : 1)
+          // Replaying the same notification without a replacement realm is still a duplicate.
+          handlers.apply("browsingContext.navigationCommitted", info, { state })
+          assert.strictEqual(page.document, first)
+          handlers.apply("script.realmDestroyed", { realm: "first" }, { state })
+          realm("second")
+          // Firefox stamps commits with Date.now(), not a unique document identifier. A new main realm
+          // proves replacement even if the timestamp collides, or the previous document has no timestamp.
+          handlers.apply("browsingContext.navigationCommitted", {
+            ...info,
+            timestamp: errorPage ? 2 : 1
+          }, { state })
+          yield* state.buffer.flush
+          assert.notStrictEqual(page.document!.id, first.id)
+          assert.strictEqual(
+            yield* Evaluation.realm(state, page.document!.id, { _tag: "Main" }),
+            state.realms.get("second")!.id
+          )
+        })
+    )
+  }
+
+  const options: Adapter.ScreenshotOptions = {
+    format: "png",
+    quality: Option.none(),
+    clip: Option.none(),
+    fullPage: false,
+    scale: "device",
+    clipScale: 1,
+    omitBackground: false
+  }
+  const rejected = () =>
+    new Protocol.ProtocolError({
+      reason: new Protocol.Rejected({
+        method: "browsingContext.captureScreenshot",
+        code: "unknown error",
+        reason: "Unrecognized",
+        description: "Unable to capture screenshot: "
+      })
+    })
+
+  /**
+   * A page whose capture replies with sequence 10, and whose event worker folds a main-document commit received at
+   * `received` only after the reply wakes the command, as the protocol client may.
+   */
+  const capturing = Effect.fnUntraced(function*(received: number, outcome: "image" | "rejection") {
+    let fold: (() => void) | undefined
+    const root = {
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.flatMap(ProtocolClient.ReplyReceived, (reply) =>
+          Effect.suspend(() => {
+            if (command.method !== "browsingContext.captureScreenshot") return Effect.succeed({})
+            reply?.(10)
+            fold?.()
+            return outcome === "image" ? Effect.succeed({ data: "AA==" }) : Effect.fail(rejected())
+          })),
+      drainObserved: Effect.void
+    } as unknown as ProtocolClient.Session
+    const { document, page, state } = yield* withPage({}, {}, root)
+    let replacement: Target.DocumentId | undefined
+    fold = () => {
+      replacement = Tree.commit(state, page, "about:blank", "null", { _tag: "InitialBlank" }, undefined, "test").id
+      CaptureGuard.observe(state, received)
+    }
+    const exit = yield* Effect.exit(CaptureGuard.guard(state, page.id, Capture.screenshot(state, page.id, options)))
+    assert.strictEqual(state.captures.size, 0)
+    return { exit, document: document.id, replacement }
+  })
+
+  for (const outcome of ["image", "rejection"] as const) {
+    it.effect(`fails a capture whose ${outcome} reply follows a replacement still queued in the worker`, () =>
+      Effect.gen(function*() {
+        const { document, exit, replacement } = yield* capturing(9, outcome)
+        assert(Exit.isFailure(exit))
+        const error = Option.getOrThrow(Exit.findErrorOption(exit))
+        assert(error.reason._tag === "CaptureInvalidated")
+        assert.deepStrictEqual([error.reason.document, error.reason.replacement], [document, replacement])
+      }))
+  }
+
+  it.effect("keeps a reply received before the replacement", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* capturing(11, "image")
+      assert(Exit.isSuccess(exit))
+      assert.deepStrictEqual(Array.from(exit.value), [0])
+    }))
+
+  it.effect("fails a capture whose document is replaced during its preparation", () =>
+    Effect.gen(function*() {
+      const { document, page, state } = yield* withPage({
+        "script.evaluate": Effect.sync(() => {
+          Tree.commit(state, page, "about:blank", "null", { _tag: "InitialBlank" }, undefined, "test")
+          CaptureGuard.observe(state, 3)
+          return { type: "success", realm: "R1", result: { type: "string", value: "[0,0,500,500,1,500,500]" } }
+        }),
+        "browsingContext.captureScreenshot": { data: "AA==" }
+      })
+      const error = yield* Effect.flip(
+        CaptureGuard.guard(state, page.id, Capture.screenshot(state, page.id, { ...options, scale: "css" }))
+      )
+      assert(error.reason._tag === "CaptureInvalidated")
+      assert.strictEqual(error.reason.document, document.id)
+    }))
+
+  it.effect("leaves a capture alone when only a frame's document is replaced", () =>
+    Effect.gen(function*() {
+      const { page, state } = yield* withPage({
+        "browsingContext.captureScreenshot": Effect.sync(() => {
+          Tree.commit(state, frame, "about:blank", "null", { _tag: "InitialBlank" }, undefined, "test")
+          CaptureGuard.observe(state, 3)
+          return { data: "AA==" }
+        })
+      })
+      const frame = Tree.addNavigable(state, {
+        context: "F1" as BrowsingContext.BrowsingContext,
+        parent: page.bidi,
+        userContext: "default",
+        originalOpener: null,
+        url: "about:blank"
+      }, false)!
+      const bytes = yield* CaptureGuard.guard(state, page.id, Capture.screenshot(state, page.id, options))
+      assert.deepStrictEqual(Array.from(bytes), [0])
+    }))
+})
+
+describe("BiDi uncaught exception stack", () => {
+  it.effect("writes stack headers from wire text, trimming only an empty-message suffix, and drops none with frames", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = Evaluation.register(Kit.handlers<State.Event>())
+      const frame = {
+        functionName: "f",
+        url: "https://example.test/app.js",
+        lineNumber: 2,
+        columnNumber: 4
+      }
+      const line = "    at f (https://example.test/app.js:3:5)"
+      const cases = [
+        { text: "Error: ", stackTrace: { callFrames: [frame] }, expected: Option.some(`Error\n${line}`) },
+        { text: "Error: foo: ", stackTrace: { callFrames: [frame] }, expected: Option.some(`Error: foo: \n${line}`) },
+        {
+          text: "uncaught exception: named",
+          stackTrace: { callFrames: [frame] },
+          expected: Option.some(`uncaught exception: named\n${line}`)
+        },
+        { text: "x", stackTrace: { callFrames: [frame] }, expected: Option.some(`x\n${line}`) },
+        { text: "Error: no frames", stackTrace: undefined, expected: Option.none() }
+      ]
+      for (const [index, entry] of cases.entries()) {
+        handlers.apply("log.entryAdded", {
+          type: "javascript",
+          level: "error",
+          text: entry.text,
+          timestamp: index + 1,
+          source: { realm: realm.bidi, context: page.bidi },
+          ...(entry.stackTrace === undefined ? {} : { stackTrace: entry.stackTrace })
+        }, { state })
+      }
+      yield* state.buffer.flush
+      const exceptions = facts.filter((fact) => fact._tag === "UncaughtException")
+      assert.strictEqual(exceptions.length, cases.length)
+      for (const [index, entry] of cases.entries()) {
+        assert.deepStrictEqual(exceptions[index]!.exception.stack, entry.expected, entry.text)
+      }
+    }))
+})
+
+describe("BiDi null realm lookup retry", () => {
+  const nullRealmError = (method: string) =>
+    new Protocol.ProtocolError({
+      reason: new Protocol.Rejected({
+        method,
+        reason: "Unrecognized",
+        code: "unknown error",
+        description: `TypeError: can't access property "context", realm is null`
+      })
+    })
+
+  it.effect("retries evaluate initial call and settle on exact null realm lookup and stops at 8 retries", () =>
+    Effect.gen(function*() {
+      // Initial call succeeds on retry 2; settle succeeds on retry 1
+      let initialAttempts = 0
+      let settleAttempts = 0
+      const world = yield* withPage({
+        "script.callFunction": Effect.suspend<unknown, Protocol.ProtocolError, never>(() => {
+          if (initialAttempts < 3) {
+            initialAttempts++
+            if (initialAttempts < 3) return Effect.fail(nullRealmError("script.callFunction"))
+            return Effect.succeed({
+              type: "success",
+              realm: "R1",
+              result: { type: "object", handle: "H1" }
+            })
+          }
+          settleAttempts++
+          if (settleAttempts === 1) return Effect.fail(nullRealmError("script.callFunction"))
+          return Effect.succeed({
+            type: "success",
+            realm: "R1",
+            result: { type: "string", value: "settled" }
+          })
+        }),
+        "script.disown": {}
+      })
+      const result = yield* Evaluation.evaluate(world.state, world.realm.id, {
+        functionDeclaration: "() => ({ then: (resolve) => resolve('settled') })",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      })
+      assert.strictEqual(initialAttempts, 3)
+      assert.strictEqual(settleAttempts, 2)
+      assert.deepStrictEqual(result, { _tag: "Value", value: { type: "string", value: "settled" } })
+
+      // Persistent null realm lookup stops after 1 initial attempt + 8 retries (9 sends) and fails with ProtocolError
+      let persistentAttempts = 0
+      const persistent = yield* withPage({
+        "script.callFunction": Effect.suspend(() => {
+          persistentAttempts++
+          return Effect.fail(nullRealmError("script.callFunction"))
+        })
+      })
+      const persistentError = yield* Evaluation.evaluate(persistent.state, persistent.realm.id, {
+        functionDeclaration: "() => 1",
+        arguments: [],
+        awaitPromise: false,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.flip)
+      assert.strictEqual(persistentAttempts, 9)
+      assert.strictEqual(persistentError.reason._tag, "Protocol")
+      assert.isUndefined(persistentError.unsent)
+    }))
+
+  it.effect("does not retry non-matching rejections on realm-addressed calls", () =>
+    Effect.gen(function*() {
+      const nonMatching: ReadonlyArray<Protocol.ProtocolError> = [
+        new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: "script.callFunction",
+            reason: "Unrecognized",
+            code: "javascript error",
+            description: `TypeError: can't access property "context", realm is null`
+          })
+        }),
+        new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: "script.callFunction",
+            reason: "Unrecognized",
+            code: "unknown error",
+            description: `TypeError: can't access property "context", other is null`
+          })
+        }),
+        new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: "script.callFunction",
+            reason: "InvalidArgument",
+            code: "unknown error",
+            description: `TypeError: can't access property "context", realm is null`
+          })
+        }),
+        new Protocol.ProtocolError({
+          reason: new Protocol.NoReply({
+            method: "script.callFunction",
+            timeout: Duration.seconds(1)
+          })
+        })
+      ]
+      for (const failure of nonMatching) {
+        let attempts = 0
+        const { realm, state } = yield* withPage({
+          "script.callFunction": Effect.suspend(() => {
+            attempts++
+            return Effect.fail(failure)
+          })
+        })
+        const exit = yield* Effect.exit(
+          Evaluation.evaluate(state, realm.id, {
+            functionDeclaration: "() => 1",
+            arguments: [],
+            awaitPromise: false,
+            result: "value",
+            userActivation: false
+          })
+        )
+        assert.isTrue(Exit.isFailure(exit))
+        assert.strictEqual(attempts, 1)
+      }
+    }))
+
+  it.effect("retries evaluate disown, stackOf, releaseHandles, geometry.read, hostBridge.prepare, and navigation.traverse", () =>
+    Effect.gen(function*() {
+      // 1. evaluation.ts stackOf + disown (detached cleanup on thrown error with handle)
+      let stackAttempts = 0
+      let disownAttempts = 0
+      const disownDone = yield* Deferred.make<void>()
+      const evalWorld = yield* withPage({
+        "script.callFunction": Effect.suspend<unknown, Protocol.ProtocolError, never>(() => {
+          // First call is evaluate returning an Error exception with a handle; subsequent calls are stackOf
+          if (stackAttempts === 0) {
+            stackAttempts = 1
+            return Effect.succeed({
+              type: "exception",
+              realm: "R1",
+              exceptionDetails: {
+                columnNumber: 0,
+                lineNumber: 0,
+                text: "Error: boom",
+                stackTrace: { callFrames: [] },
+                exception: { type: "error", handle: "E1" }
+              }
+            })
+          }
+          stackAttempts++
+          if (stackAttempts === 2) return Effect.fail(nullRealmError("script.callFunction"))
+          return Effect.succeed({
+            type: "success",
+            realm: "R1",
+            result: { type: "string", value: "boom@https://example.test/app.js:3:5" }
+          })
+        }),
+        "script.disown": Effect.suspend(() => {
+          disownAttempts++
+          if (disownAttempts === 1) return Effect.fail(nullRealmError("script.disown"))
+          return Deferred.succeed(disownDone, undefined).pipe(Effect.as({}))
+        })
+      })
+      const evalResult = yield* Evaluation.evaluate(evalWorld.state, evalWorld.realm.id, {
+        functionDeclaration: "() => { throw new Error('boom') }",
+        arguments: [],
+        awaitPromise: false,
+        result: "handle",
+        userActivation: false
+      })
+      assert.strictEqual(stackAttempts, 3)
+      yield* Deferred.await(disownDone)
+      assert.strictEqual(disownAttempts, 2)
+      assert.strictEqual(evalResult._tag, "Exception")
+      if (evalResult._tag === "Exception") {
+        assert.isTrue(Option.isSome(evalResult.stack))
+      }
+
+      // 2. evaluation.ts releaseHandles
+      let releaseAttempts = 0
+      const releaseWorld = yield* withPage({
+        "script.disown": Effect.suspend(() => {
+          releaseAttempts++
+          return releaseAttempts < 3 ? Effect.fail(nullRealmError("script.disown")) : Effect.succeed({})
+        })
+      })
+      const handleId = releaseWorld.state.ids.handle()
+      releaseWorld.state.handles.set(handleId, {
+        handle: "H1" as Script.Handle,
+        realm: releaseWorld.realm.bidi
+      })
+      yield* Evaluation.releaseHandles(releaseWorld.state, [handleId])
+      assert.strictEqual(releaseAttempts, 3)
+
+      // 3. geometry.ts read
+      let geometryAttempts = 0
+      const geometryWorld = yield* withPage({
+        "script.callFunction": Effect.suspend(() => {
+          geometryAttempts++
+          if (geometryAttempts < 3) return Effect.fail(nullRealmError("script.callFunction"))
+          return Effect.succeed({
+            type: "success",
+            realm: "U1",
+            result: {
+              type: "object",
+              value: [
+                ["data", {
+                  type: "string",
+                  value: JSON.stringify({
+                    quads: [],
+                    matrix: null,
+                    width: 10,
+                    height: 20,
+                    contentX: 0,
+                    contentY: 0,
+                    pixelRatio: 1,
+                    hint: null
+                  })
+                }],
+                ["ancestors", { type: "array", value: [] }]
+              ]
+            }
+          })
+        })
+      })
+      const utility: State.RealmEntry = {
+        id: geometryWorld.state.ids.realm(),
+        bidi: "U1" as Script.Realm,
+        aliases: new Set(),
+        aliasIds: new Set(),
+        navigable: geometryWorld.page,
+        world: { _tag: "Isolated", name: "__strider_utility__" },
+        origin: "null",
+        ended: false,
+        pending: false,
+        delivered: true,
+        held: [],
+        workers: new Set(),
+        heldRegain: new Map(),
+        regainedLogDedupe: new Map()
+      }
+      geometryWorld.state.realms.set(utility.bidi, utility)
+      geometryWorld.state.realmsById.set(utility.id, utility)
+      Tree.addWindowRealm(geometryWorld.state, utility, geometryWorld.document)
+      const measured = yield* Geometry.read(
+        geometryWorld.state,
+        { document: geometryWorld.document.id, binding: "N1" },
+        "bounds"
+      )
+      assert.strictEqual(geometryAttempts, 3)
+      assert.strictEqual(measured.data.width, 10)
+      assert.strictEqual(measured.data.height, 20)
+
+      // 4. hostBridge.ts prepare
+      let bridgeAttempts = 0
+      const bridgeRoot = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          if (command.method !== "script.callFunction") return Effect.succeed({})
+          bridgeAttempts++
+          if (bridgeAttempts < 3) return Effect.fail(nullRealmError("script.callFunction"))
+          return Effect.succeed({ type: "success", realm: "R1", result: { type: "undefined" } })
+        },
+        subscribe: () => Effect.succeed(Stream.empty),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const bridgeWorld = yield* withPage({}, {}, bridgeRoot)
+      yield* HostBridge.prepare(bridgeWorld.state, { _tag: "Browser" }, {
+        name: "retry-bridge",
+        token: "token",
+        scope: yield* Effect.scope,
+        captured: () => Effect.void,
+        receive: () => true,
+        ended: () => {},
+        failed: () => {}
+      })
+      assert.strictEqual(bridgeAttempts, 3)
+
+      // 5. navigation.ts traverse complete
+      let traverseHrefAttempts = 0
+      const navWorld = yield* withPage({
+        "browsingContext.traverseHistory": Effect.sync(() => {
+          navHandlers.apply("script.realmCreated", {
+            realm: "R-restored",
+            context: navWorld.page.bidi,
+            type: "window",
+            origin: "https://example.test"
+          }, { state: navWorld.state })
+          return {}
+        }),
+        "script.evaluate": Effect.suspend(() => {
+          traverseHrefAttempts++
+          if (traverseHrefAttempts < 3) return Effect.fail(nullRealmError("script.evaluate"))
+          return Effect.succeed({
+            type: "success",
+            realm: "R-restored",
+            result: { type: "string", value: "https://example.test/back" }
+          })
+        })
+      })
+      const navHandlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      const navId = yield* Navigation.traverse(navWorld.state, navWorld.page.id, -1)
+      yield* navWorld.state.buffer.flush
+      assert.isTrue(Option.isSome(navId))
+      assert.strictEqual(traverseHrefAttempts, 3)
+      assert.strictEqual(navWorld.page.document?.url, "https://example.test/back")
+    }))
+
+  it.effect("stops retrying immediately when target realm ends (RealmEntry and Script.Realm), bridge closes, or restoration becomes invalid", () =>
+    Effect.gen(function*() {
+      // (a) Script.Realm ended in state.realms
+      let endedScriptRealmAttempts = 0
+      const endedWorld = yield* withPage({
+        "script.disown": Effect.suspend(() => {
+          endedScriptRealmAttempts++
+          endedWorld.realm.ended = true
+          return Effect.fail(nullRealmError("script.disown"))
+        })
+      })
+      const h1 = endedWorld.state.ids.handle()
+      endedWorld.state.handles.set(h1, { handle: "H1" as Script.Handle, realm: endedWorld.realm.bidi })
+      yield* Evaluation.releaseHandles(endedWorld.state, [h1])
+      assert.strictEqual(endedScriptRealmAttempts, 1)
+
+      // (b) Script.Realm missing from state.realms
+      let missingScriptRealmAttempts = 0
+      const missingWorld = yield* withPage({
+        "script.disown": Effect.suspend(() => {
+          missingScriptRealmAttempts++
+          missingWorld.state.realms.delete(missingWorld.realm.bidi)
+          return Effect.fail(nullRealmError("script.disown"))
+        })
+      })
+      const h2 = missingWorld.state.ids.handle()
+      missingWorld.state.handles.set(h2, { handle: "H2" as Script.Handle, realm: missingWorld.realm.bidi })
+      yield* Evaluation.releaseHandles(missingWorld.state, [h2])
+      assert.strictEqual(missingScriptRealmAttempts, 1)
+
+      // (c) RealmEntry ended during hostBridge.prepare
+      let bridgeAttempts = 0
+      const bridgeRoot = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          if (command.method !== "script.callFunction") return Effect.succeed({})
+          bridgeAttempts++
+          bridgeWorld.realm.ended = true
+          return Effect.fail(nullRealmError("script.callFunction"))
+        },
+        subscribe: () => Effect.succeed(Stream.empty),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const bridgeWorld = yield* withPage({}, {}, bridgeRoot)
+      const bridgeExit = yield* Effect.exit(
+        HostBridge.prepare(bridgeWorld.state, { _tag: "Browser" }, {
+          name: "stop-bridge",
+          token: "token",
+          scope: yield* Effect.scope,
+          captured: () => Effect.void,
+          receive: () => true,
+          ended: () => {},
+          failed: () => {}
+        })
+      )
+      assert.isTrue(Exit.isFailure(bridgeExit))
+      assert.strictEqual(bridgeAttempts, 1)
+
+      // (d) bridge.scope closes during hostBridge.prepare while the target realm is still alive
+      let closedBridgeAttempts = 0
+      const bridgeScope = yield* Scope.make()
+      const closedBridgeRoot = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          if (command.method !== "script.callFunction") return Effect.succeed({})
+          return Effect.gen(function*() {
+            closedBridgeAttempts++
+            yield* Scope.close(bridgeScope, Exit.void)
+            return yield* Effect.fail(nullRealmError("script.callFunction"))
+          })
+        },
+        subscribe: () => Effect.succeed(Stream.empty),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const closedBridgeWorld = yield* withPage({}, {}, closedBridgeRoot)
+      const closedBridgeExit = yield* Effect.exit(
+        HostBridge.prepare(closedBridgeWorld.state, { _tag: "Browser" }, {
+          name: "closed-bridge",
+          token: "token",
+          scope: bridgeScope,
+          captured: () => Effect.void,
+          receive: () => true,
+          ended: () => {},
+          failed: () => {}
+        })
+      )
+      assert.isTrue(Exit.isFailure(closedBridgeExit))
+      assert.strictEqual(closedBridgeAttempts, 1)
+      assert.isFalse(closedBridgeWorld.realm.ended)
+
+      // (e) !valid(realm) in navigation.ts traverse complete while realm itself is still alive
+      let navAttempts = 0
+      const navWorld = yield* withPage({
+        "browsingContext.traverseHistory": Effect.sync(() => {
+          navHandlers.apply("script.realmCreated", {
+            realm: "R-restored",
+            context: navWorld.page.bidi,
+            type: "window",
+            origin: "https://example.test"
+          }, { state: navWorld.state })
+          return {}
+        }),
+        "script.evaluate": Effect.suspend(() => {
+          navAttempts++
+          // Invalidate restoration while the pending realm itself has not ended
+          navWorld.page.restoring = undefined
+          return Effect.fail(nullRealmError("script.evaluate"))
+        })
+      })
+      const navHandlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      yield* Navigation.traverse(navWorld.state, navWorld.page.id, -1)
+      yield* navWorld.state.buffer.flush
+      assert.strictEqual(navAttempts, 1)
+      assert.isFalse(navWorld.state.realms.get("R-restored")!.ended)
+    }))
+
+  it.effect("maps null realm lookup after realm.ended for regainWindow (initial value and handle), settle, and PageClosed", () =>
+    Effect.gen(function*() {
+      const triggerRegain = (
+        handlers: Kit.Handlers<State.Event>,
+        state: State.State,
+        page: State.NavigableEntry,
+        navId: string
+      ) => {
+        const dl = { context: page.bidi, navigation: navId, url: "http://example.test/file", timestamp: 1 }
+        handlers.apply("browsingContext.navigationStarted", dl, { state })
+        handlers.apply("browsingContext.downloadWillBegin", {
+          ...dl,
+          download: `D-${navId}`,
+          suggestedFilename: "file.txt"
+        }, { state })
+        handlers.apply("script.realmCreated", {
+          realm: `R2-${navId}`,
+          context: page.bidi,
+          type: "window",
+          origin: "null"
+        }, { state })
+      }
+
+      // (a) Initial by-value call: regainWindow retires R1 -> R2 while call is in flight, then null realm lookup arrives
+      const sentValue = yield* Deferred.make<void>()
+      const replyValue = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+      let valueAttempts = 0
+      const valueWorld = yield* withPage({
+        "script.callFunction": Effect.suspend(() => {
+          valueAttempts++
+          return Deferred.succeed(sentValue, undefined).pipe(Effect.andThen(Deferred.await(replyValue)))
+        })
+      })
+      const valueHandlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const valueFiber = yield* Effect.forkChild(
+        Evaluation.evaluate(valueWorld.state, valueWorld.realm.id, {
+          functionDeclaration: "() => 1",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(sentValue)
+      triggerRegain(valueHandlers, valueWorld.state, valueWorld.page, "v1")
+      yield* valueWorld.state.buffer.flush
+      assert.isTrue(valueWorld.realm.ended)
+      assert.isUndefined(valueFiber.pollUnsafe(), "by-value call stays alive across regainWindow")
+      yield* Deferred.fail(replyValue, nullRealmError("script.callFunction"))
+      const valueError = yield* Fiber.join(valueFiber).pipe(Effect.flip)
+      assert.strictEqual(valueAttempts, 1, "must not retry once realm ended")
+      assert.strictEqual(valueError.reason._tag, "Gone")
+      if (valueError.reason._tag === "Gone") {
+        assert.deepStrictEqual(valueError.reason.target, { _tag: "Realm", id: valueWorld.realm.id })
+        assert.strictEqual(valueError.reason.reason._tag, "RealmDestroyed")
+      }
+      assert.strictEqual(valueError.unsent, true)
+
+      // (b) Initial handle call: regainWindow retires R1 -> R2 before waitFor flushes, then null realm lookup arrives
+      let handleAttempts = 0
+      const handleWorld = yield* withPage({
+        "script.callFunction": Effect.suspend(() => {
+          handleAttempts++
+          triggerRegain(handleHandlers, handleWorld.state, handleWorld.page, "h1")
+          return Effect.fail(nullRealmError("script.callFunction"))
+        })
+      })
+      const handleHandlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const handleError = yield* Evaluation.evaluate(handleWorld.state, handleWorld.realm.id, {
+        functionDeclaration: "() => ({ a: 1 })",
+        arguments: [],
+        awaitPromise: true,
+        result: "handle",
+        userActivation: false
+      }).pipe(Effect.flip)
+      assert.strictEqual(handleAttempts, 1)
+      assert.strictEqual(handleError.reason._tag, "Gone")
+      if (handleError.reason._tag === "Gone") {
+        assert.deepStrictEqual(handleError.reason.target, { _tag: "Realm", id: handleWorld.realm.id })
+        assert.strictEqual(handleError.reason.reason._tag, "RealmDestroyed")
+      }
+      assert.strictEqual(handleError.unsent, true)
+
+      // (c) settle (!initial): regainWindow retires R1 -> R2 before waitFor flushes -> plain Gone (never unsent)
+      let settleCalls = 0
+      const settleWorld = yield* withPage({
+        "script.callFunction": Effect.suspend(() => {
+          settleCalls++
+          if (settleCalls === 1) {
+            return Effect.succeed({
+              type: "success",
+              realm: "R1",
+              result: { type: "object", handle: "H1" }
+            })
+          }
+          triggerRegain(settleHandlers, settleWorld.state, settleWorld.page, "s1")
+          return Effect.fail(nullRealmError("script.callFunction"))
+        }),
+        "script.disown": {}
+      })
+      const settleHandlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const settleError = yield* Evaluation.evaluate(settleWorld.state, settleWorld.realm.id, {
+        functionDeclaration: "() => ({ a: 1 })",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.flip)
+      assert.strictEqual(settleCalls, 2)
+      assert.strictEqual(settleError.reason._tag, "Gone")
+      assert.isUndefined(settleError.unsent, "settle failure must never be marked unsent")
+
+      // (d) PageClosed during in-flight by-value call (waitFor holds open for late reply) -> plain Gone(PageClosed)
+      const sentClosed = yield* Deferred.make<void>()
+      const replyClosed = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+      let closedAttempts = 0
+      const closedWorld = yield* withPage({
+        "script.callFunction": Effect.suspend(() => {
+          closedAttempts++
+          return Deferred.succeed(sentClosed, undefined).pipe(Effect.andThen(Deferred.await(replyClosed)))
+        })
+      })
+      const closedHandlers = Contexts.register(Evaluation.register(Kit.handlers<State.Event>()))
+      const closedFiber = yield* Effect.forkChild(
+        Evaluation.evaluate(closedWorld.state, closedWorld.realm.id, {
+          functionDeclaration: "() => 1",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(sentClosed)
+      closedWorld.page.closing = new Target.PageClosed({ by: "command" })
+      closedHandlers.apply("script.realmDestroyed", { realm: closedWorld.realm.bidi }, { state: closedWorld.state })
+      yield* closedWorld.state.buffer.flush
+      assert.isUndefined(closedFiber.pollUnsafe(), "by-value call waits for late answer after PageClosed")
+      yield* Deferred.fail(replyClosed, nullRealmError("script.callFunction"))
+      const closedError = yield* Fiber.join(closedFiber).pipe(Effect.flip)
+      assert.strictEqual(closedAttempts, 1)
+      assert.strictEqual(closedError.reason._tag, "Gone")
+      if (closedError.reason._tag === "Gone") {
+        assert.deepStrictEqual(closedError.reason.target, { _tag: "Realm", id: closedWorld.realm.id })
+        assert.strictEqual(closedError.reason.reason._tag, "PageClosed")
+      }
+      assert.isUndefined(closedError.unsent)
+
+      // (e) Initial by-value call after regainWindow when recovered R2's page is closing -> plain Gone(PageClosed)
+      const sentClosingRegain = yield* Deferred.make<void>()
+      const replyClosingRegain = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+      let closingRegainAttempts = 0
+      const closingRegainWorld = yield* withPage({
+        "script.callFunction": Effect.suspend(() => {
+          closingRegainAttempts++
+          return Deferred.succeed(sentClosingRegain, undefined).pipe(
+            Effect.andThen(Deferred.await(replyClosingRegain))
+          )
+        })
+      })
+      const closingRegainHandlers = Contexts.register(
+        Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      )
+      const closingRegainFiber = yield* Effect.forkChild(
+        Evaluation.evaluate(closingRegainWorld.state, closingRegainWorld.realm.id, {
+          functionDeclaration: "() => 1",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(sentClosingRegain)
+      triggerRegain(closingRegainHandlers, closingRegainWorld.state, closingRegainWorld.page, "c1")
+      yield* closingRegainWorld.state.buffer.flush
+      closingRegainWorld.page.closing = new Target.PageClosed({ by: "command" })
+      yield* Deferred.fail(replyClosingRegain, nullRealmError("script.callFunction"))
+      const closingRegainError = yield* Fiber.join(closingRegainFiber).pipe(Effect.flip)
+      assert.strictEqual(closingRegainAttempts, 1)
+      assert.strictEqual(closingRegainError.reason._tag, "Gone")
+      if (closingRegainError.reason._tag === "Gone") {
+        assert.deepStrictEqual(closingRegainError.reason.target, { _tag: "Realm", id: closingRegainWorld.realm.id })
+        assert.strictEqual(closingRegainError.reason.reason._tag, "PageClosed")
+      }
+      assert.isUndefined(closingRegainError.unsent)
+    }))
+})
+
+describe("BiDi sandbox realms across cross-process and aborted navigations", () => {
+  const setupDocumentB = Effect.fnUntraced(function*(replies: Readonly<Record<string, unknown>> = {}) {
+    const world = yield* withPage({
+      "script.evaluate": { type: "success", realm: "util-b", result: { type: "number", value: 0 } },
+      ...replies
+    })
+    const { page, state } = world
+    const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+    const utilitySandbox = WorldNames.wire(state.worlds, "__strider_utility__")
+    const createRealm = (realm: string, origin: string, sandbox?: string) =>
+      handlers.apply("script.realmCreated", {
+        realm,
+        context: page.bidi,
+        type: "window",
+        origin,
+        sandbox
+      }, { state })
+    const destroyRealm = (realm: string) => handlers.apply("script.realmDestroyed", { realm }, { state })
+    const navB = { context: page.bidi, navigation: "nav-b", url: "https://origin-b.test/", timestamp: 1 }
+    handlers.apply("browsingContext.navigationStarted", navB, { state })
+    createRealm("main-b", "https://origin-b.test")
+    handlers.apply("browsingContext.navigationCommitted", navB, { state })
+    destroyRealm(world.realm.bidi)
+    yield* state.buffer.flush
+    return { ...world, handlers, utilitySandbox, createRealm, destroyRealm, docB: page.document! }
+  })
+
+  it.effect("resolves the browser's current sandbox while another origin's same-name sandbox is still alive", () =>
+    Effect.gen(function*() {
+      const { createRealm, docB, state, utilitySandbox } = yield* setupDocumentB()
+      createRealm("late-sandbox", "https://origin-a.test", utilitySandbox)
+      createRealm("util-b", "https://origin-b.test", utilitySandbox)
+      assert.strictEqual(
+        yield* Evaluation.realm(state, docB.id, { _tag: "Isolated", name: "__strider_utility__" }),
+        state.realms.get("util-b")!.id
+      )
+    }))
+
+  it.effect("keeps a history traversal's reservation when a sandbox from before the command is destroyed", () =>
+    Effect.gen(function*() {
+      const { createRealm, destroyRealm, page, state, utilitySandbox } = yield* setupDocumentB({
+        "browsingContext.traverseHistory": {}
+      })
+      createRealm("late-sandbox", "https://origin-a.test", utilitySandbox)
+      const traversal = yield* Navigation.traverse(state, page.id, -1)
+      assert(Option.isSome(traversal))
+      destroyRealm("late-sandbox")
+      assert.strictEqual(page.restoring?.navigation, traversal.value)
+    }))
+
+  it.effect("recovers a same-window main realm after an unrelated pending sandbox is destroyed", () =>
+    Effect.gen(function*() {
+      const { createRealm, destroyRealm, docB, handlers, page, state, utilitySandbox } = yield* setupDocumentB()
+      createRealm("late-sandbox", "https://origin-a.test", utilitySandbox)
+      const download = { context: page.bidi, navigation: "download", url: docB.url + "file", timestamp: 2 }
+      handlers.apply("browsingContext.navigationStarted", download, { state })
+      handlers.apply("browsingContext.downloadWillBegin", {
+        ...download,
+        download: "file",
+        suggestedFilename: "file.txt"
+      }, { state })
+      createRealm("same-window", "https://origin-b.test")
+      destroyRealm("late-sandbox")
+      yield* state.buffer.flush
+      assert.strictEqual(yield* Evaluation.realm(state, docB.id, { _tag: "Main" }), state.realms.get("same-window")!.id)
+    }))
+
+  it.effect("does not carry the previous origin's live main into a commit awaiting its first realm", () =>
+    Effect.gen(function*() {
+      const { createRealm, handlers, page, state, utilitySandbox } = yield* setupDocumentB()
+      createRealm("late-sandbox", "https://origin-a.test", utilitySandbox)
+      const navC = { context: page.bidi, navigation: "nav-c", url: "https://origin-c.test/", timestamp: 2 }
+      handlers.apply("browsingContext.navigationStarted", navC, { state })
+      handlers.apply("browsingContext.navigationCommitted", navC, { state })
+      createRealm("main-c", "https://origin-c.test")
+      yield* state.buffer.flush
+      assert.strictEqual(
+        yield* Evaluation.realm(state, page.document!.id, { _tag: "Main" }),
+        state.realms.get("main-c")!.id
+      )
+    }))
+
+  for (const command of ["navigate", "traverse"] as const) {
+    it.effect(`keeps a destination sandbox pending after interrupting an unanswered ${command}`, () =>
+      Effect.gen(function*() {
+        const sent = yield* Deferred.make<void>()
+        const method = command === "navigate" ? "browsingContext.navigate" : "browsingContext.traverseHistory"
+        const { document, page, state } = yield* withPage({
+          [method]: Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+        })
+        const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+        const sandbox = WorldNames.wire(state.worlds, "__strider_utility__")
+        const create = (realm: string) =>
+          handlers.apply(
+            "script.realmCreated",
+            { realm, context: page.bidi, type: "window", origin: "null", sandbox },
+            {
+              state
+            }
+          )
+        create("old-sandbox")
+        const waiting = command === "navigate"
+          ? yield* Navigation.navigate(state, page.id, "about:blank", {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          }).pipe(Effect.asVoid, Effect.forkChild)
+          : yield* Navigation.traverse(state, page.id, -1).pipe(Effect.asVoid, Effect.forkChild)
+        yield* Deferred.await(sent)
+        create("destination-sandbox")
+        handlers.apply("script.realmDestroyed", { realm: "old-sandbox" }, { state })
+        const destination = state.realms.get("destination-sandbox")!
+        assert.isTrue(destination.pending)
+        yield* Fiber.interrupt(waiting)
+        assert.isFalse(document.realms.has(destination), "interrupting the caller cannot establish which document won")
+      }))
+  }
+
+  it.effect("keeps a destination sandbox pending when its predecessor ends after navigate is interrupted", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const { createRealm, destroyRealm, docB, page, state, utilitySandbox } = yield* setupDocumentB({
+        "browsingContext.navigate": Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+      })
+      createRealm("old-sandbox", "https://origin-b.test", utilitySandbox)
+      const waiting = yield* Navigation.navigate(state, page.id, "https://origin-b.test/next", {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(sent)
+      createRealm("destination-sandbox", "https://origin-b.test", utilitySandbox)
+      const destination = state.realms.get("destination-sandbox")!
+      assert.isTrue(destination.pending)
+      yield* Fiber.interrupt(waiting)
+      assert.isTrue(destination.pending)
+      destroyRealm("old-sandbox")
+      assert.isFalse(docB.realms.has(destination), "realm destruction does not settle the unanswered navigate")
+    }))
+
+  it.effect("reclaims a sandbox after a reply-bound navigation stays in the document despite caller interruption", () =>
+    Effect.gen(function*() {
+      const draining = yield* Deferred.make<void>()
+      const url = "about:blank#fragment"
+      const navigation = "fragment"
+      const { root } = session({ "browsingContext.navigate": { url, navigation } })
+      const { document, facts, page, state } = yield* withPage({}, {}, {
+        ...root,
+        drainObserved: Deferred.succeed(draining, undefined).pipe(Effect.andThen(Effect.never))
+      })
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const sandbox = WorldNames.wire(state.worlds, "__strider_utility__")
+      const create = (realm: string) =>
+        event("script.realmCreated", { context: page.bidi, realm, type: "window", origin: "null", sandbox })
+
+      create("old-sandbox")
+      const command = yield* Navigation.navigate(state, page.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(draining)
+      const binding = page.commandNavigations.get(navigation)!
+      yield* Fiber.interrupt(command)
+      create("replacement-sandbox")
+      event("script.realmDestroyed", { realm: "old-sandbox" })
+      const replacement = state.realms.get("replacement-sandbox")!
+      assert.isTrue(replacement.pending)
+
+      event("browsingContext.fragmentNavigated", { context: page.bidi, navigation, url, timestamp: 2 })
+      yield* state.buffer.flush
+      assert.isTrue(
+        facts.some((fact) =>
+          fact._tag === "NavigationEnded" && fact.navigation === binding.id && fact.outcome._tag === "SameDocument"
+        )
+      )
+      assert.isTrue(document.realms.has(replacement), "the bound navigation ended on the current document")
+    }))
+
+  it.effect(
+    "preserves prior navigation ambiguity when a later reply-bound fragment navigation is interrupted and resolves",
+    () =>
+      Effect.gen(function*() {
+        const unansweredSent = yield* Deferred.make<void>()
+        const draining = yield* Deferred.make<void>()
+        const fragmentUrl = "https://origin-b.test/#fragment"
+        const fragmentNav = "fragment"
+        let navigateCalls = 0
+        const { root } = session({
+          "browsingContext.navigate": Effect.suspend(() => {
+            navigateCalls += 1
+            return navigateCalls === 1
+              ? Deferred.succeed(unansweredSent, undefined).pipe(Effect.andThen(Effect.never))
+              : Effect.succeed({ url: fragmentUrl, navigation: fragmentNav })
+          })
+        })
+        const { facts, page, realm, state } = yield* withPage({}, {}, {
+          ...root,
+          drainObserved: Deferred.succeed(draining, undefined).pipe(Effect.andThen(Effect.never))
+        })
+        const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const sandbox = WorldNames.wire(state.worlds, "__strider_utility__")
+        const create = (id: string, origin: string, world?: string) =>
+          event("script.realmCreated", { context: page.bidi, realm: id, type: "window", origin, sandbox: world })
+        const destroy = (id: string) => event("script.realmDestroyed", { realm: id })
+
+        const navB = { context: page.bidi, navigation: "nav-b", url: "https://origin-b.test/", timestamp: 1 }
+        event("browsingContext.navigationStarted", navB)
+        create("main-b", "https://origin-b.test")
+        event("browsingContext.navigationCommitted", navB)
+        destroy(realm.bidi)
+        yield* state.buffer.flush
+        const docB = page.document!
+
+        create("old-sandbox", "https://origin-b.test", sandbox)
+        const first = yield* Navigation.navigate(state, page.id, "https://origin-b.test/next", {
+          referrer: Option.none(),
+          referrerPolicy: Option.none()
+        }).pipe(Effect.forkChild)
+        yield* Deferred.await(unansweredSent)
+        create("destination-sandbox", "https://origin-b.test", sandbox)
+        const destination = state.realms.get("destination-sandbox")!
+        assert.isTrue(destination.pending)
+        yield* Fiber.interrupt(first)
+        assert.isTrue(page.navigationAmbiguous)
+
+        const second = yield* Navigation.navigate(state, page.id, fragmentUrl, {
+          referrer: Option.none(),
+          referrerPolicy: Option.none()
+        }).pipe(Effect.forkChild)
+        yield* Deferred.await(draining)
+        const binding = page.commandNavigations.get(fragmentNav)!
+        yield* Fiber.interrupt(second)
+        assert.isTrue(page.navigationAmbiguous)
+
+        destroy("old-sandbox")
+        assert.isTrue(destination.pending)
+        assert.isFalse(docB.realms.has(destination))
+
+        event("browsingContext.fragmentNavigated", {
+          context: page.bidi,
+          navigation: fragmentNav,
+          url: fragmentUrl,
+          timestamp: 2
+        })
+        yield* state.buffer.flush
+        assert.isTrue(
+          facts.some((fact) =>
+            fact._tag === "NavigationEnded" && fact.navigation === binding.id && fact.outcome._tag === "SameDocument"
+          )
+        )
+        assert.isTrue(page.navigationAmbiguous)
+        assert.isEmpty(page.commandNavigations)
+        assert.isTrue(destination.pending)
+        assert.isFalse(docB.realms.has(destination), "prior ambiguity must stay active until an observed commit")
+
+        const navNext = { context: page.bidi, navigation: "nav-next", url: "https://origin-b.test/next", timestamp: 3 }
+        event("browsingContext.navigationStarted", navNext)
+        create("main-next", "https://origin-b.test")
+        event("browsingContext.navigationCommitted", navNext)
+        yield* state.buffer.flush
+        const docNext = page.document!
+        assert.isFalse(page.navigationAmbiguous)
+        assert.isTrue(docNext.realms.has(destination))
+        assert.isEmpty(page.pendingRealms)
+      })
+  )
+
+  it.effect("clears navigation ambiguity on a subsequent commit and resumes normal sandbox reclamation", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const { createRealm, destroyRealm, docB, handlers, page, state, utilitySandbox } = yield* setupDocumentB({
+        "browsingContext.navigate": Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+      })
+      createRealm("old-sandbox", "https://origin-b.test", utilitySandbox)
+      const waiting = yield* Navigation.navigate(state, page.id, "https://origin-b.test/next", {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(sent)
+      createRealm("destination-sandbox", "https://origin-b.test", utilitySandbox)
+      const destination = state.realms.get("destination-sandbox")!
+      yield* Fiber.interrupt(waiting)
+      assert.isTrue(page.navigationAmbiguous)
+      destroyRealm("old-sandbox")
+      assert.isFalse(docB.realms.has(destination))
+
+      const navNext = { context: page.bidi, navigation: "nav-next", url: "https://origin-b.test/next", timestamp: 2 }
+      handlers.apply("browsingContext.navigationStarted", navNext, { state })
+      createRealm("main-next", "https://origin-b.test")
+      handlers.apply("browsingContext.navigationCommitted", navNext, { state })
+      yield* state.buffer.flush
+      const docNext = page.document!
+      assert.isFalse(page.navigationAmbiguous)
+      assert.strictEqual(docNext.url, "https://origin-b.test/next")
+      assert.isTrue(docNext.realms.has(destination))
+      assert.strictEqual(
+        yield* Evaluation.realm(state, docNext.id, { _tag: "Isolated", name: "__strider_utility__" }),
+        destination.id
+      )
+      assert.isEmpty(page.pendingRealms)
+
+      // After the commit clears `navigationAmbiguous`, normal sandbox reclamation resumes on the new document
+      createRealm("util-replacement", "https://origin-b.test", utilitySandbox)
+      assert.deepStrictEqual(page.pendingRealms.map((realm) => realm.bidi), ["util-replacement"])
+      destroyRealm("destination-sandbox")
+      yield* state.buffer.flush
+      const replacement = state.realms.get("util-replacement")!
+      assert.strictEqual(
+        yield* Evaluation.realm(state, docNext.id, { _tag: "Isolated", name: "__strider_utility__" }),
+        replacement.id
+      )
+      assert.isEmpty(page.pendingRealms)
+    }))
+
+  it.effect("delivers a cached console message once when a waiting sandbox rejoins the same document", () =>
+    Effect.gen(function*() {
+      const { createRealm, destroyRealm, facts, handlers, page, state, utilitySandbox } = yield* setupDocumentB()
+      const log = (realm: string) =>
+        handlers.apply("log.entryAdded", {
+          type: "console",
+          level: "info",
+          method: "log",
+          args: [{ type: "string", value: "ready" }],
+          text: "ready",
+          timestamp: 3,
+          source: { realm, context: page.bidi }
+        }, { state })
+      createRealm("util-old", "https://origin-b.test", utilitySandbox)
+      log("util-old")
+      createRealm("util-b", "https://origin-b.test", utilitySandbox)
+      log("util-b")
+      destroyRealm("util-old")
+      yield* state.buffer.flush
+      assert.lengthOf(facts.filter((fact) => fact._tag === "ConsoleMessage"), 1)
+    }))
+
+  it.effect("does not attach a late cross-origin sandbox to the committed document or strand its utility sandbox", () =>
+    Effect.gen(function*() {
+      const { createRealm, destroyRealm, docB, page, state, utilitySandbox } = yield* setupDocumentB()
+      createRealm("util-old", "https://origin-a.test", utilitySandbox)
+      const utilOldAttached = [...docB.realms].some((realm) => realm.bidi === "util-old")
+      createRealm("util-b", "https://origin-b.test", utilitySandbox)
+      destroyRealm("util-old")
+      yield* state.buffer.flush
+      const utilB = state.realms.get("util-b")!
+      assert.strictEqual(
+        yield* Evaluation.realm(state, docB.id, { _tag: "Isolated", name: "__strider_utility__" }),
+        utilB.id
+      )
+      assert.isEmpty(page.pendingRealms)
+      assert.isFalse(utilOldAttached)
+    }))
+
+  it.effect("reclaims a current-document utility sandbox after a late cross-origin main realm is destroyed", () =>
+    Effect.gen(function*() {
+      const { createRealm, destroyRealm, docB, page, state, utilitySandbox } = yield* setupDocumentB()
+      createRealm("main-old", "https://origin-a.test")
+      createRealm("util-b", "https://origin-b.test", utilitySandbox)
+      destroyRealm("main-old")
+      yield* state.buffer.flush
+      const utilB = state.realms.get("util-b")!
+      assert.strictEqual(
+        yield* Evaluation.realm(state, docB.id, { _tag: "Isolated", name: "__strider_utility__" }),
+        utilB.id
+      )
+      assert.isEmpty(page.pendingRealms)
+    }))
+
+  it.effect("reclaims a current-document utility sandbox after a same-origin prospective navigation aborts", () =>
+    Effect.gen(function*() {
+      const { createRealm, destroyRealm, docB, handlers, page, state, utilitySandbox } = yield* setupDocumentB()
+      const aborted = { context: page.bidi, navigation: "nav-abort", url: "https://origin-b.test/next", timestamp: 2 }
+      handlers.apply("browsingContext.navigationStarted", aborted, { state })
+      createRealm("main-next", "https://origin-b.test")
+      createRealm("util-b", "https://origin-b.test", utilitySandbox)
+      destroyRealm("main-next")
+      handlers.apply("browsingContext.navigationAborted", aborted, { state })
+      yield* state.buffer.flush
+      const utilB = state.realms.get("util-b")!
+      assert.strictEqual(
+        yield* Evaluation.realm(state, docB.id, { _tag: "Isolated", name: "__strider_utility__" }),
+        utilB.id
+      )
+      assert.isEmpty(page.pendingRealms)
+    }))
+
+  it.effect("reclaims a waiting same-origin utility sandbox after a same-origin duplicate in the document is destroyed", () =>
+    Effect.gen(function*() {
+      const { createRealm, destroyRealm, docB, page, state, utilitySandbox } = yield* setupDocumentB()
+      createRealm("util-old", "https://origin-b.test", utilitySandbox)
+      assert.isTrue([...docB.realms].some((realm) => realm.bidi === "util-old"))
+      createRealm("util-b", "https://origin-b.test", utilitySandbox)
+      assert.strictEqual(page.pendingRealms.length, 1)
+      assert.strictEqual(page.pendingRealms[0]?.bidi, "util-b")
+      destroyRealm("util-old")
+      yield* state.buffer.flush
+      const utilB = state.realms.get("util-b")!
+      assert.strictEqual(
+        yield* Evaluation.realm(state, docB.id, { _tag: "Isolated", name: "__strider_utility__" }),
+        utilB.id
+      )
+      assert.isEmpty(page.pendingRealms)
+    }))
+
+  it.effect("does not attach a stale mismatched-origin pending sandbox to a subsequent commit of a third origin", () =>
+    Effect.gen(function*() {
+      const { createRealm, destroyRealm, handlers, page, state, utilitySandbox } = yield* setupDocumentB()
+      createRealm("util-old", "https://origin-a.test", utilitySandbox)
+      assert.deepStrictEqual(page.pendingRealms.map((realm) => realm.bidi), ["util-old"])
+      const navC = { context: page.bidi, navigation: "nav-c", url: "https://origin-c.test/", timestamp: 2 }
+      handlers.apply("browsingContext.navigationStarted", navC, { state })
+      createRealm("main-c", "https://origin-c.test")
+      handlers.apply("browsingContext.navigationCommitted", navC, { state })
+      yield* state.buffer.flush
+      const docC = page.document!
+      assert.strictEqual(docC.url, "https://origin-c.test/")
+      assert.isTrue([...docC.realms].some((realm) => realm.bidi === "main-c"))
+      assert.isFalse([...docC.realms].some((realm) => realm.bidi === "util-old"))
+      assert.deepStrictEqual(page.pendingRealms.map((realm) => realm.bidi), ["util-old"])
+      destroyRealm("util-old")
+      yield* state.buffer.flush
+      assert.isEmpty(page.pendingRealms)
+    }))
+
+  it.effect("evaluates synchronous by-value node results in one callFunction with no settle or disown", () =>
+    Effect.gen(function*() {
+      const nodeReply = {
+        type: "success",
+        realm: "R1",
+        result: { type: "node", sharedId: "shared-node-1", value: { nodeType: 1, localName: "iframe" } }
+      }
+      const arrayReply = {
+        type: "success",
+        realm: "R1",
+        result: {
+          type: "array",
+          value: [
+            { type: "node", sharedId: "shared-node-2", value: { nodeType: 1, localName: "iframe" } },
+            { type: "string", value: "frame-id-1" },
+            { type: "string", value: "visible" }
+          ]
+        }
+      }
+      const replies = [nodeReply, arrayReply]
+      const commands: Array<{ readonly method: string; readonly params: unknown }> = []
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.sync(() => {
+            commands.push(command)
+            return replies.shift() ?? {}
+          }),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { document, realm, state } = yield* withPage({}, {}, root)
+
+      const first = yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => document.querySelector('iframe')",
+        arguments: [],
+        awaitPromise: false,
+        result: "value",
+        userActivation: false
+      })
+      assert(first._tag === "Value" && first.value.type === "node")
+      assert.deepStrictEqual(first.value.node, { document: document.id, binding: "shared-node-1" })
+
+      const second = yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => [document.querySelector('iframe'), 'frame-id-1', 'visible']",
+        arguments: [],
+        awaitPromise: false,
+        result: "value",
+        userActivation: false
+      })
+      assert(second._tag === "Value" && second.value.type === "array" && second.value.value !== undefined)
+      assert.strictEqual(second.value.value.length, 3)
+      const [secondNode, secondId, secondShown] = second.value.value
+      assert(secondNode?.type === "node")
+      assert.deepStrictEqual(secondNode.node, { document: document.id, binding: "shared-node-2" })
+      assert.strictEqual(secondId?.type, "string")
+      assert.strictEqual(secondShown?.type, "string")
+
+      yield* state.buffer.flush
+      assert.deepStrictEqual(commands.map((c) => c.method), ["script.callFunction", "script.callFunction"])
+      for (const command of commands) {
+        const params = command.params as {
+          readonly awaitPromise: boolean
+          readonly resultOwnership: string
+          readonly serializationOptions: { readonly maxObjectDepth: number; readonly maxDomDepth: number }
+        }
+        assert.strictEqual(params.awaitPromise, false)
+        assert.strictEqual(params.resultOwnership, "none")
+        assert.deepStrictEqual(params.serializationOptions, { maxObjectDepth: 64, maxDomDepth: 0 })
+      }
+    }))
+})

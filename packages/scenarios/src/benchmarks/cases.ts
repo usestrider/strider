@@ -1,4 +1,13 @@
-import { ConsoleMessage, Expect, NetworkResponse, type Page } from "@usestrider/browser"
+import {
+  Browser,
+  ConsoleMessage,
+  type Declaration,
+  Expect,
+  type Locator,
+  NetworkResponse,
+  type Page,
+  Route
+} from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import type * as Scope from "effect/Scope"
 import * as assert from "node:assert/strict"
@@ -14,12 +23,21 @@ export interface Case {
   readonly fixture?: string
   readonly strider: (page: Page.Page, origin: string) => Effect.Effect<unknown, unknown, Scope.Scope>
   readonly playwright: (page: Playwright.Page, origin: string) => Promise<unknown>
-  readonly prepareStrider?: (page: Page.Page) => Effect.Effect<unknown, unknown>
+  readonly prepareStrider?: (page: Page.Page) => Effect.Effect<unknown, unknown, Scope.Scope | Browser.Browser>
   readonly preparePlaywright?: (page: Playwright.Page) => Promise<unknown>
+  readonly cleanupPlaywright?: (page: Playwright.Page) => Promise<void>
   readonly verify: (value: unknown) => void
 }
 
 const equals = (expected: unknown) => (value: unknown) => assert.deepEqual(value, expected)
+
+const verifyBodyBytes = (expected: Buffer, label = "Response body") => (value: unknown) => {
+  assert.ok(value instanceof Uint8Array, `${label} must be a Uint8Array`)
+  assert.ok(
+    Buffer.from(value.buffer, value.byteOffset, value.byteLength).equals(expected),
+    `${label} bytes or length differ`
+  )
+}
 
 const bodyCase = (name: string, size: number): Case => {
   const expected = responseBody(size)
@@ -45,12 +63,103 @@ const bodyCase = (name: string, size: number): Case => {
       }, url)
       return (await next).body()
     },
-    verify: (value) => {
-      assert.ok(value instanceof Uint8Array)
-      assert.ok(Buffer.from(value).equals(expected), "Response body bytes or length differ")
-    }
+    verify: verifyBodyBytes(expected)
   })
 }
+
+const largeBodySize = 4 * 1024 * 1024
+const expectedLargeBody = responseBody(largeBodySize, 0)
+const concurrentSeeds = [0, 1, 2, 3] as const
+const expectedConcurrentBodies = concurrentSeeds.map((seed) => responseBody(largeBodySize, seed))
+
+const transferExtraCases: ReadonlyArray<Case> = [
+  {
+    name: "response-body-gzip",
+    description:
+      `Collect an uncached gzip-compressed ${largeBodySize}-byte binary fetch (decompressed payload), including subscription readiness and transfer; exact verification excluded`,
+    strider: (page, origin) =>
+      Effect.scoped(Effect.gen(function*() {
+        const url = `${origin}/benchmark/body-gzip?size=${largeBodySize}`
+        const next = yield* NetworkResponse.next(page, { url, body: (message) => message.arrayBuffer })
+        yield* page.evaluateInMainWorld((url: string) => {
+          void fetch(url).then((r) => r.arrayBuffer())
+        }, url)
+        const response = yield* next
+        return new Uint8Array(response.body)
+      })),
+    playwright: async (page, origin) => {
+      const url = `${origin}/benchmark/body-gzip?size=${largeBodySize}`
+      const next = page.waitForResponse(url)
+      await page.evaluate((url) => {
+        void fetch(url).then((r) => r.arrayBuffer())
+      }, url)
+      return (await next).body()
+    },
+    verify: verifyBodyBytes(expectedLargeBody, "Gzip response body")
+  },
+  {
+    name: "response-body-redirect",
+    description:
+      `Collect an uncached 302-redirected ${largeBodySize}-byte binary fetch at its final 200 response, including subscription readiness and transfer; exact verification excluded`,
+    strider: (page, origin) =>
+      Effect.scoped(Effect.gen(function*() {
+        const requestUrl = `${origin}/benchmark/body-redirect?size=${largeBodySize}`
+        const responseUrl = `${origin}/benchmark/body?size=${largeBodySize}`
+        const next = yield* NetworkResponse.next(page, { url: responseUrl, body: (message) => message.arrayBuffer })
+        yield* page.evaluateInMainWorld((url: string) => {
+          void fetch(url).then((r) => r.arrayBuffer())
+        }, requestUrl)
+        const response = yield* next
+        return new Uint8Array(response.body)
+      })),
+    playwright: async (page, origin) => {
+      const requestUrl = `${origin}/benchmark/body-redirect?size=${largeBodySize}`
+      const responseUrl = `${origin}/benchmark/body?size=${largeBodySize}`
+      const next = page.waitForResponse(responseUrl)
+      await page.evaluate((url) => {
+        void fetch(url).then((r) => r.arrayBuffer())
+      }, requestUrl)
+      return (await next).body()
+    },
+    verify: verifyBodyBytes(expectedLargeBody, "Redirected response body")
+  },
+  {
+    name: "response-body-concurrent",
+    description:
+      `Collect four concurrent distinct-seed ${largeBodySize}-byte binary fetches (16 MiB total) in one scoped batch on one page; exact verification excluded`,
+    strider: (page, origin) =>
+      Effect.scoped(Effect.gen(function*() {
+        const urls = concurrentSeeds.map((seed) => `${origin}/benchmark/body?size=${largeBodySize}&seed=${seed}`)
+        const waits = yield* Effect.forEach(
+          urls,
+          (url) => NetworkResponse.next(page, { url, body: (message) => message.arrayBuffer })
+        )
+        yield* page.evaluateInMainWorld((urls: ReadonlyArray<string>) => {
+          for (const url of urls) void fetch(url).then((r) => r.arrayBuffer())
+        }, urls)
+        return yield* Effect.forEach(
+          waits,
+          (wait) => wait.pipe(Effect.map((response) => new Uint8Array(response.body))),
+          { concurrency: "unbounded" }
+        )
+      })),
+    playwright: async (page, origin) => {
+      const urls = concurrentSeeds.map((seed) => `${origin}/benchmark/body?size=${largeBodySize}&seed=${seed}`)
+      const waits = urls.map((url) => page.waitForResponse(url))
+      await page.evaluate((urls) => {
+        for (const url of urls) void fetch(url).then((r) => r.arrayBuffer())
+      }, urls)
+      return Promise.all(waits.map(async (wait) => (await wait).body()))
+    },
+    verify: (value) => {
+      assert.ok(Array.isArray(value), "Concurrent response bodies must be an array")
+      assert.equal(value.length, expectedConcurrentBodies.length, "Concurrent response body count differs")
+      for (let i = 0; i < expectedConcurrentBodies.length; i++) {
+        verifyBodyBytes(expectedConcurrentBodies[i]!, `Concurrent response body ${i}`)(value[i])
+      }
+    }
+  }
+]
 
 // One synchronous page-side turn: fields in a row share an observation moment.
 const snapshot = () =>
@@ -60,6 +169,13 @@ const snapshot = () =>
     disabled: input.disabled,
     label: input.getAttribute("aria-label")
   }))
+
+const presentationHeadings = () => {
+  document.body.innerHTML = Array.from(
+    { length: 100 },
+    (_, index) => `<h3 role="none" tabindex="0.5">Item ${index}</h3>`
+  ).join("")
+}
 
 const snapshots: ReadonlyArray<Case> = [100, 1000].map((size) => ({
   name: `read-snapshot-${size}`,
@@ -76,9 +192,176 @@ const snapshots: ReadonlyArray<Case> = [100, 1000].map((size) => ({
   })))
 }))
 
+// The driver overlays this identical harness onto both refs. Older refs omit optional handler setup only.
+const unusedPages = (mode: "never" | "other" | "removed"): Case => {
+  const actions = new WeakMap<Page.Page, Effect.Effect<string, unknown>>()
+  const extraContexts = new WeakMap<Playwright.Page, Playwright.BrowserContext>()
+  return {
+    name: `unused-handlers-${mode}`,
+    description:
+      `Fill and assert through a previously created locator with extra pages/contexts; handler setup ${mode}, excluded`,
+    prepareStrider: Effect.fnUntraced(function*(page) {
+      const locator = page.getByLabel("Name")
+      actions.set(
+        page,
+        Effect.gen(function*() {
+          yield* locator.fill("untouched")
+          yield* Expect.toBeVisible(locator)
+          return yield* locator.readValue
+        })
+      )
+      const sameContext = yield* page.context.newPage
+      const context = yield* Browser.newContext()
+      const elsewhere = yield* context.newPage
+      if (mode !== "never") {
+        const targets = mode === "other" ? [sameContext, elsewhere] : [page]
+        for (const target of targets) {
+          const optional = target as Page.Page & {
+            readonly addLocatorHandler?: (
+              locator: Locator.Locator,
+              handler: () => Effect.Effect<void>,
+              options: { readonly noWaitAfter: boolean }
+            ) => Effect.Effect<Declaration.Registration, unknown, Scope.Scope>
+          }
+          if (typeof optional.addLocatorHandler === "function") {
+            const registration = yield* optional.addLocatorHandler(
+              target.locator("body"),
+              () => Effect.die("An unused-page handler was invoked"),
+              { noWaitAfter: true }
+            )
+            if (mode === "removed") yield* registration.remove
+          }
+        }
+      }
+      yield* page.activate
+    }),
+    preparePlaywright: async (page) => {
+      const sameContext = await page.context().newPage()
+      const context = await page.context().browser()!.newContext()
+      extraContexts.set(page, context)
+      const elsewhere = await context.newPage()
+      if (mode !== "never") {
+        for (const target of mode === "other" ? [sameContext, elsewhere] : [page]) {
+          const locator = target.locator("body")
+          await target.addLocatorHandler(locator, () => {
+            throw new Error("An unused-page handler was invoked")
+          }, { noWaitAfter: true })
+          if (mode === "removed") await target.removeLocatorHandler(locator)
+        }
+      }
+      await page.bringToFront()
+    },
+    cleanupPlaywright: async (page) => {
+      await extraContexts.get(page)?.close()
+      extraContexts.delete(page)
+    },
+    strider: (page) => actions.get(page)!,
+    playwright: async (page) => {
+      const locator = page.getByLabel("Name")
+      await locator.fill("untouched")
+      await locator.waitFor({ state: "visible" })
+      return locator.inputValue()
+    },
+    verify: equals("untouched")
+  }
+}
+
+// Native intersection control: playwright-core has no assertion package. Its locator evaluation
+// retains the normal protocol/tracing path and bounds the native observer by the usual case timeout.
+const waitForViewport = (element: Element) =>
+  new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      observer.disconnect()
+      reject(new Error("Viewport intersection did not become positive"))
+    }, 30_000)
+    const observer = new IntersectionObserver((entries) => {
+      if (entries[0]!.intersectionRatio <= 0) return
+      observer.disconnect()
+      clearTimeout(timer)
+      resolve()
+    })
+    observer.observe(element)
+  })
+
+const moveIntoViewport = () => {
+  const target = document.querySelector<HTMLElement>("#viewport-target")!
+  target.style.position = "fixed"
+  target.style.top = "2000px"
+  target.style.left = "0px"
+  target.style.width = "100px"
+  target.style.height = "100px"
+  setTimeout(() => {
+    target.style.top = "0px"
+  }, 100)
+}
+
+export const viewportCases: ReadonlyArray<Case> = [
+  ...[false, true].map((retry): Case => ({
+    name: retry ? "viewport-retry" : "viewport-ready",
+    description: retry
+      ? "Warm-engine viewport assertion after arming a 100ms offscreen-to-onscreen transition; timer setup and wait included"
+      : "Warm-engine viewport assertion on an intersecting heading; setup excluded",
+    prepareStrider: (page) => page.getByRole("heading").readText,
+    preparePlaywright: (page) => page.getByRole("heading").textContent(),
+    strider: Effect.fnUntraced(function*(page) {
+      if (retry) yield* page.evaluateInMainWorld(moveIntoViewport)
+      yield* page.locator(retry ? "#viewport-target" : "h1").pipe(Expect.toBeInViewport())
+    }),
+    playwright: async (page) => {
+      if (retry) await page.evaluate(moveIntoViewport)
+      await page.locator(retry ? "#viewport-target" : "h1").evaluate(waitForViewport)
+    },
+    fixture: retry ? "/benchmark-viewport" : "/benchmark",
+    verify: equals(undefined)
+  })),
+  {
+    name: "cold-locator-read",
+    description:
+      "First locator read in a fresh document, including engine installation; page/navigation setup excluded",
+    strider: (page) => page.getByRole("heading").readText,
+    playwright: (page) => page.getByRole("heading").textContent(),
+    verify: equals("Benchmark")
+  }
+]
+
+export const queryMeasurementNames = [
+  "evaluate",
+  "evaluate-warm",
+  "locator-read",
+  "locator-values",
+  "read-snapshot-100",
+  "read-snapshot-1000"
+]
+export const viewportMeasurementNames = [
+  "viewport-ready",
+  "viewport-retry",
+  "cold-locator-read"
+]
+export const handlerMeasurementNames = [
+  ...viewportMeasurementNames,
+  "unused-handlers-never",
+  "unused-handlers-other",
+  "unused-handlers-removed",
+  "click",
+  "visible"
+]
+
+export const transferMeasurementNames = [
+  "response-body-small",
+  "response-body-large",
+  "response-body-gzip",
+  "response-body-redirect",
+  "response-body-concurrent"
+]
+
 export const cases: ReadonlyArray<Case> = [
+  ...viewportCases,
+  unusedPages("never"),
+  unusedPages("other"),
+  unusedPages("removed"),
   bodyCase("response-body-small", 4096),
-  bodyCase("response-body-large", 4 * 1024 * 1024),
+  bodyCase("response-body-large", largeBodySize),
+  ...transferExtraCases,
   {
     name: "navigate",
     description: "Navigate to a local document, wait for load, then read its title",
@@ -91,6 +374,19 @@ export const cases: ReadonlyArray<Case> = [
       return page.title()
     },
     verify: equals("Shop")
+  },
+  {
+    name: "navigate-title-locator",
+    description: "Navigate through load, read the title, then resolve and read a heading",
+    strider: Effect.fnUntraced(function*(page, origin) {
+      yield* page.goto(`${origin}/`, { waitUntil: "load" })
+      return [yield* page.title, yield* page.getByRole("heading").readText]
+    }),
+    playwright: async (page, origin) => {
+      await page.goto(`${origin}/`, { waitUntil: "load" })
+      return [await page.title(), await page.getByRole("heading").textContent()]
+    },
+    verify: equals(["Shop", "Shop"])
   },
   {
     name: "resources",
@@ -106,8 +402,55 @@ export const cases: ReadonlyArray<Case> = [
     verify: equals(100)
   },
   {
+    name: "routed-scripts",
+    description: "With a route the page's requests don't match, navigate to a document with 100 scripts through load",
+    prepareStrider: (page) => page.route("**/never-requested", () => Route.abort()),
+    preparePlaywright: (page) => page.route("**/never-requested", (route) => route.abort()),
+    strider: Effect.fnUntraced(function*(page, origin) {
+      yield* page.goto(`${origin}/scripts?n=100`, { waitUntil: "load" })
+      return yield* page.evaluateInMainWorld(() => Reflect.get(window, "loaded"))
+    }),
+    playwright: async (page, origin) => {
+      await page.goto(`${origin}/scripts?n=100`, { waitUntil: "load" })
+      return page.evaluate(() => Reflect.get(window, "loaded"))
+    },
+    verify: equals(100)
+  },
+  {
+    name: "routed-workers",
+    description:
+      "With a route the page's requests don't match, navigate to a document that starts 20 dedicated workers, " +
+      "then wait until each has answered",
+    prepareStrider: (page) => page.route("**/never-requested", () => Route.abort()),
+    preparePlaywright: (page) => page.route("**/never-requested", (route) => route.abort()),
+    strider: Effect.fnUntraced(function*(page, origin) {
+      yield* page.goto(`${origin}/workers?n=20`, { waitUntil: "load" })
+      return yield* page.evaluateInMainWorld(() => Reflect.get(window, "started") as Promise<number>)
+    }),
+    playwright: async (page, origin) => {
+      await page.goto(`${origin}/workers?n=20`, { waitUntil: "load" })
+      return page.evaluate(() => Reflect.get(window, "started") as Promise<number>)
+    },
+    verify: equals(20)
+  },
+  {
     name: "evaluate",
     description: "20 sequential main-world evaluations returning a small object (ms per batch)",
+    strider: (page) =>
+      Effect.forEach(Array.from({ length: 20 }), () => page.evaluateInMainWorld(() => ({ answer: 42 }))),
+    playwright: async (page) => {
+      const values = []
+      for (let i = 0; i < 20; i++) values.push(await page.evaluate(() => ({ answer: 42 })))
+      return values
+    },
+    verify: equals(Array.from({ length: 20 }, () => ({ answer: 42 })))
+  },
+  {
+    name: "evaluate-warm",
+    description:
+      "20 sequential main-world evaluations returning a small object after one untimed no-op warmup (ms per batch)",
+    prepareStrider: (page) => page.evaluateInMainWorld(() => 0),
+    preparePlaywright: (page) => page.evaluate(() => 0),
     strider: (page) =>
       Effect.forEach(Array.from({ length: 20 }), () => page.evaluateInMainWorld(() => ({ answer: 42 }))),
     playwright: async (page) => {
@@ -129,6 +472,19 @@ export const cases: ReadonlyArray<Case> = [
     verify: equals(Array.from({ length: 20 }, () => "Benchmark"))
   },
   {
+    name: "role-presentation",
+    description: "20 role counts over 100 presentational headings with focusable decimal tabindex (ms per batch)",
+    prepareStrider: (page) => page.evaluateInMainWorld(presentationHeadings),
+    preparePlaywright: (page) => page.evaluate(presentationHeadings),
+    strider: (page) => Effect.forEach(Array.from({ length: 20 }), () => page.getByRole("heading").count),
+    playwright: async (page) => {
+      const counts = []
+      for (let i = 0; i < 20; i++) counts.push(await page.getByRole("heading").count())
+      return counts
+    },
+    verify: equals(Array.from({ length: 20 }, () => 100))
+  },
+  {
     name: "locator-values",
     description: "20 sequential independent input value reads across distinct elements (ms per batch)",
     fixture: "/benchmark-reads?n=20",
@@ -143,6 +499,21 @@ export const cases: ReadonlyArray<Case> = [
   },
   ...snapshots,
   {
+    name: "click-scroll-layout",
+    description:
+      "Click a reachable button inside an overflowing scroller with default actionability, then read its counter",
+    fixture: "/benchmark-scroll-layout",
+    strider: Effect.fnUntraced(function*(page) {
+      yield* page.getByRole("button", { name: "Increment" }).click()
+      return yield* page.locator("#count").readText
+    }),
+    playwright: async (page) => {
+      await page.getByRole("button", { name: "Increment" }).click()
+      return page.locator("#count").textContent()
+    },
+    verify: equals("1")
+  },
+  {
     name: "click",
     description: "Click a button with default actionability, then read its counter",
     strider: Effect.fnUntraced(function*(page) {
@@ -154,6 +525,74 @@ export const cases: ReadonlyArray<Case> = [
       return page.locator("#count").textContent()
     },
     verify: equals("1")
+  },
+  ...[false, true].map((frame): Case => ({
+    name: frame ? "mouse-click-cross-site-frame" : "mouse-click",
+    description: frame
+      ? "Click a button by its coordinates on a page with a cross-site frame, then read its counter"
+      : "Click a button by its coordinates, then read its counter",
+    fixture: frame ? "/benchmark-mouse?frame" : "/benchmark-mouse",
+    strider: Effect.fnUntraced(function*(page) {
+      yield* page.mouse.click({ x: 60, y: 25 })
+      return yield* page.locator("#count").readText
+    }),
+    playwright: async (page) => {
+      await page.mouse.click(60, 25)
+      return page.locator("#count").textContent()
+    },
+    verify: equals("1")
+  })),
+  {
+    name: "mouse-click-in-cross-site-frame",
+    description: "Click a button by its coordinates inside a cross-site frame, then read the frame's counter",
+    fixture: "/benchmark-mouse?frame=drawn",
+    // A click into a cross-site frame on the page's session reaches the page's iframe element until the browser's
+    // hit-test data includes the frame, which two animation frames in it don't guarantee. So the timed click waits
+    // until the frame has drawn and has received the pointer: Playwright's page-session moves reach it only then
+    prepareStrider: Effect.fnUntraced(function*(page) {
+      yield* page.locator("#drawn").pipe(Expect.toHaveText("drawn"))
+      yield* page.mouse.move({ x: 150, y: 100 })
+      yield* page.mouse.move({ x: 260, y: 100 })
+      yield* page.locator("#routed").pipe(Expect.toHaveText("routed"))
+    }),
+    preparePlaywright: async (page) => {
+      await page.locator("#drawn").filter({ hasText: "drawn" }).waitFor()
+      const deadline = Date.now() + 5000
+      while (await page.locator("#routed").textContent() !== "routed") {
+        if (Date.now() > deadline) throw new Error("The cross-site frame never received the pointer")
+        await page.mouse.move(150, 100)
+        await page.mouse.move(260, 100)
+      }
+    },
+    strider: Effect.fnUntraced(function*(page) {
+      yield* page.mouse.click({ x: 260, y: 25 })
+      return yield* page.frame(page.locator("#frame")).locator("#count").readText
+    }),
+    playwright: async (page) => {
+      await page.mouse.click(260, 25)
+      return page.frameLocator("#frame").locator("#count").textContent()
+    },
+    verify: equals("1")
+  },
+  {
+    name: "mouse-move-cross-site-frame",
+    description:
+      "Move the pointer in 20 steps across a page and through a cross-site frame, then read the page's counter",
+    fixture: "/benchmark-mouse?frame=drawn",
+    // The moves start once the frame has run two animation frames, which it reports itself, with no input
+    prepareStrider: (page) => page.locator("#drawn").pipe(Expect.toHaveText("drawn")),
+    preparePlaywright: (page) => page.locator("#drawn").filter({ hasText: "drawn" }).waitFor(),
+    strider: Effect.fnUntraced(function*(page) {
+      yield* page.mouse.move({ x: 150, y: 100 })
+      yield* page.mouse.move({ x: 700, y: 100 }, { steps: 20 })
+      return yield* page.locator("#count").readText
+    }),
+    playwright: async (page) => {
+      await page.mouse.move(150, 100)
+      await page.mouse.move(700, 100, { steps: 20 })
+      return page.locator("#count").textContent()
+    },
+    verify: equals("0")
   },
   {
     name: "fill",
@@ -381,7 +820,7 @@ export const captureCases: ReadonlyArray<Case> = [
     description: "Capture a seeded dense 1280 by 2880 canvas full page as PNG; setup excluded",
     prepareStrider: (page) => page.evaluateInMainWorld(prepareDenseCapture),
     preparePlaywright: (page) => page.evaluate(prepareDenseCapture),
-    strider: (page) => page.screenshot({ area: { _tag: "FullPage" } }),
+    strider: (page) => page.screenshot({ area: "fullPage" }),
     playwright: (page) => page.screenshot({ type: "png", fullPage: true }),
     verify: verifyDensePng
   },
@@ -407,7 +846,7 @@ export const captureCases: ReadonlyArray<Case> = [
     description: "Capture a prepared 1280 by 2880 full page as PNG; fixture setup excluded",
     prepareStrider: (page) => page.evaluateInMainWorld(prepareCapture),
     preparePlaywright: (page) => page.evaluate(prepareCapture),
-    strider: (page) => page.screenshot({ area: { _tag: "FullPage" } }),
+    strider: (page) => page.screenshot({ area: "fullPage" }),
     playwright: (page) => page.screenshot({ type: "png", fullPage: true }),
     verify: verifyPng(1280, 2880, [12, 34, 56])
   },
@@ -416,7 +855,7 @@ export const captureCases: ReadonlyArray<Case> = [
     description: "Capture a prepared visible 320 by 180 element as PNG; fixture setup excluded",
     prepareStrider: (page) => page.evaluateInMainWorld(prepareCapture),
     preparePlaywright: (page) => page.evaluate(prepareCapture),
-    strider: (page) => page.screenshot({ area: { _tag: "Element", locator: page.locator("#capture") } }),
+    strider: (page) => page.screenshot({ area: { element: page.locator("#capture") } }),
     playwright: (page) => page.locator("#capture").screenshot({ type: "png" }),
     verify: verifyPng(320, 180, [200, 100, 50])
   }

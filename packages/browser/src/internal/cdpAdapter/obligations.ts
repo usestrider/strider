@@ -2,53 +2,390 @@
  * Obligations on CDP: requests `Fetch` paused, prompts and file choosers, each awaiting one decision, and the
  * commands that carry the decision out.
  */
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
-import * as Headers from "effect/http/Headers"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
-import * as DOM from "../../cdp/DOM.ts"
 import * as Fetch from "../../cdp/Fetch.ts"
 import * as Network from "../../cdp/Network.ts"
 import * as Page from "../../cdp/Page.ts"
+import * as Runtime from "../../cdp/Runtime.ts"
 import * as NetworkRequest from "../../NetworkRequest.ts"
 import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
+import * as HeaderFields from "../headerFields.ts"
+import * as Proxy from "../proxy.ts"
+import * as StatusPhrases from "../statusPhrases.ts"
 import * as Urls from "../urls.ts"
+import { carryIntercepts } from "./declare.ts"
+import * as Input from "./input.ts"
 import { failReasons, fetchHeaders, postData, resourceTypes } from "./mapping.ts"
 import {
+  type Answer,
+  type Attribution,
+  clearCloseRequests,
+  credentialsScope,
+  dropPendingEntry,
+  endObligations,
   type Event,
   frameOf,
+  hasDedicatedWorkers,
   type ObligationEntry,
-  placement,
+  pendingHop,
+  placementOf,
+  rendererGone,
   type RequestEntry,
+  requestInitiator,
   requestKey,
+  requestOfPause,
+  requestPausedAs,
   type State,
   type TargetEntry
 } from "./state.ts"
 
 const pausedRequest = (
+  state: State,
   hop: NetworkRequest.HopId,
   request: Network.Request,
   resourceType: string,
+  frameId: string | undefined,
   entry: RequestEntry | undefined,
-  target: TargetEntry
+  target: TargetEntry,
+  carried?: Kit.HeaderChange
 ) =>
   new NetworkRequest.NetworkRequest({
     hop,
     method: Kit.methodOf(request.method),
     url: Urls.reported(request.url),
-    headers: Kit.headersOf(request.headers),
+    ...HeaderFields.of(HeaderFields.fieldsOf(
+      carried === undefined ? request.headers : Kit.applyHeaderChange(carried, Kit.headersOf(request.headers))
+    )),
     resourceType: entry?.resourceType ?? resourceTypes[resourceType] ?? "other",
-    initiator: entry?.frame !== undefined
-      ? { _tag: "Document", navigable: entry.frame.id, navigation: Option.fromUndefinedOr(entry.navigation?.id) }
-      : target.page !== undefined
-      ? { _tag: "Document", navigable: target.page.id, navigation: Option.none() }
-      : { _tag: "Unattributed" },
+    // A pause can come before the Network event that names the frame: the frame the pause names, else its page's
+    initiator: requestInitiator(state, target, entry, frameOf(state, frameId) ?? target.page),
+    // `Fetch.requestPaused` carries no initiator: a hop paused before its `Network.requestWillBeSent` has none yet
+    cause: entry?.cause ?? Option.none(),
+    // A hop paused before its `Network.requestWillBeSent` has no browser time yet
+    wallTime: entry !== undefined && entry.hop === hop ? entry.wallTime : Date.now(),
     at: Adapter.now()
   })
+
+/** A hop's headers with the change it carries, as `Fetch.continueRequest` takes them. */
+const carriedHeaders = (change: Kit.HeaderChange, headers: Network.Headers) =>
+  Object.entries(Kit.applyHeaderChange(change, Kit.headersOf(headers))).map(([name, value]) => ({ name, value }))
+
+/**
+ * The hold on a shared worker's main script, paused as it starts on the session of the frame that created the
+ * worker: done once the worker's gate has had the reply to its `Fetch.enable`, or the worker has ended.
+ *
+ * Chromium builds a shared worker's loader once, when its main script has been fetched, with interception only
+ * if the worker's `Fetch.enable` was in place by then. A later one is answered as if applied but never is, so the
+ * worker's requests would go past every route for its whole life (crbug.com/40154954, Chromium 155). The pause's
+ * network id is the worker's target id, and the worker attaches before its script is fetched. The worker's
+ * `Fetch.enable` is answered without waiting on the script, so the hold ends without a deadline; its other
+ * commands, such as `Runtime.enable`, are answered only once it runs, and the hold waits on none of them.
+ */
+const heldFor = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams) => {
+  if (target.kind !== "page" && target.kind !== "iframe") return undefined
+  if (params.networkId === undefined || params.responseStatusCode !== undefined) return undefined
+  if (params.responseErrorReason !== undefined) return undefined
+  const worker = state.targetsById.get(params.networkId)
+  return worker?.kind === "shared_worker" && worker.interceptsWritten !== undefined
+    ? { worker, written: worker.interceptsWritten }
+    : undefined
+}
+
+/**
+ * The `Network` id of a challenged hop, from its request record or, if its `Network.requestWillBeSent` hasn't
+ * arrived yet (as for a dedicated worker paused on its parent page), from its pending pause attribution.
+ */
+const authNetworkId = (
+  state: State,
+  target: TargetEntry,
+  requestId: string,
+  direct: RequestEntry | undefined = requestPausedAs(state, target, requestId)
+) => {
+  if (direct !== undefined) return direct.requestId
+  const pending = [...state.pendingAttribution].find(([, queue]) =>
+    queue.some((entry) => entry.pausedOn === target && entry.fetchId === requestId)
+  )
+  return pending?.[0].slice(requestKey(target, "").length) ?? target.unroutedAuthPauses?.get(requestId)
+}
+
+/**
+ * Whether a server authentication challenge is covered by an already-attempted credential chain, the `Document`
+ * challenge policy, or a currently declared `request` or `auth` intercept pattern.
+ */
+const websiteChallengeCovered = (
+  state: State,
+  target: TargetEntry,
+  url: string,
+  resourceType: string,
+  networkId: string | undefined
+) => {
+  const attempted = state.credentialsAttempted.get(credentialsScope(target))
+  if (networkId !== undefined && attempted?.has(networkId) === true) return true
+  const where = placementOf(state, target)
+  if (where === undefined) return false
+  if (resourceType === "Document" && state.registry.challenges(where)) return true
+  const intercepts = state.registry.intercepts(where)
+  return [...intercepts.request, ...intercepts.auth].some((pattern) => Declarations.glob(pattern).test(url))
+}
+
+/**
+ * Whether `target` currently has a catch-all request pattern active or in flight (proxy credentials, catch-all
+ * `Fetch.enable` acknowledged or awaiting narrowing, an active credential hold, or carried header changes).
+ */
+const hasCatchAll = (state: State, target: TargetEntry) => {
+  if (target.catchesAllRequests === true) return true
+  const proxy = target.page?.context.proxy ?? state.workerContexts.get(target)?.proxy
+  if (proxy?.credentials !== undefined) return true
+  const attempted = state.credentialsAttempted.get(credentialsScope(target))
+  if (attempted !== undefined && [...attempted.values()].some((held) => held === target)) return true
+  return [...state.carried.values()].some((entry) => entry.target === target)
+}
+
+/**
+ * Whether a pause was caught only by the pattern a frame's session has to hold a shared worker's main script
+ * (`writeIntercepts`): a request of type `Other` as it starts that no route or authentication pattern wants. A
+ * later write's catch-all can be in effect while an earlier write that added the pattern awaits its reply, so a
+ * pause that catch-all wants is excluded too: a hop of a redirect chain on this target carrying a header change or
+ * awaiting its credentialed response, and any pause in a context with proxy credentials.
+ */
+const onlyForWorkerScripts = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams) => {
+  if (target.holdsWorkerScripts !== true || params.resourceType !== "Other") return false
+  if (params.responseStatusCode !== undefined || params.responseErrorReason !== undefined) return false
+  if (params.networkId !== undefined && state.carried.get(params.networkId)?.target === target) return false
+  if (
+    params.networkId !== undefined &&
+    state.credentialsAttempted.get(credentialsScope(target))?.get(params.networkId) === target
+  ) return false
+  const proxy = target.page?.context.proxy ?? state.workerContexts.get(target)?.proxy
+  if (proxy?.credentials !== undefined) return false
+  const where = placementOf(state, target)
+  if (where === undefined) return false
+  const intercepts = state.registry.intercepts(where)
+  return ![...intercepts.request, ...intercepts.auth].some((pattern) =>
+    Declarations.glob(pattern).test(params.request.url)
+  )
+}
+
+/**
+ * Handles a pause. Whether a request is the browser's own ask for the site's icon (`Urls.siteIcon`) only its `Network`
+ * event says, with its type and initiator: a pause names no initiator, and its resource type differs from the
+ * event's, as a page's `<embed>` of an image is `Other` here and `Image` there. A pause of a request that event left
+ * unreported goes on unseen. An icon-path pause without its Network event waits for it. A routed page or frame pause
+ * also waits when a dedicated worker could report the matching hop on its own session. Both waits require intact
+ * observation of request events. A pause resumed from a wait (`decided`) uses the attribution available then.
+ */
+const paused = (
+  state: State,
+  target: TargetEntry,
+  params: Fetch.RequestPausedParams,
+  decided = false,
+  widened = false
+): void => {
+  if (onlyForWorkerScripts(state, target, params)) {
+    if (!Urls.answeredLocally(params.request.url)) {
+      ;(target.unroutedAuthPauses ??= new Map()).set(params.requestId, params.networkId)
+    }
+    // Not a request a route wants, so no route, event or attribution sees it
+    state.buffer.later(Fetch.continueRequest({ requestId: params.requestId }).pipe(Protocol.on(target.session)))
+    return
+  }
+  const unreported = params.networkId === undefined
+    ? undefined
+    : state.unreported.get(requestKey(target, params.networkId))
+  if (Urls.answeredLocally(params.request.url) || unreported !== undefined) {
+    // Not a request of the page's, so no route sees it, nor its authentication challenge
+    unreported?.add(requestKey(target, params.requestId))
+    const on = Protocol.on(target.session)
+    state.buffer.later(
+      params.responseStatusCode !== undefined || params.responseErrorReason !== undefined
+        ? Fetch.continueResponse({ requestId: params.requestId }).pipe(on)
+        : Fetch.continueRequest({ requestId: params.requestId }).pipe(on)
+    )
+    return
+  }
+  const fromCatchAll = widened || hasCatchAll(state, target) ||
+    (params.redirectedRequestId !== undefined && target.unroutedAuthPauses?.has(params.redirectedRequestId) === true)
+  const networkId = params.networkId
+  const known = networkId === undefined ? undefined : requestOfPause(state, target, networkId)
+  const key = networkId === undefined ? undefined : requestKey(target, networkId)
+  const canWait = !decided && target.requestEventGap !== true
+  if (canWait && key !== undefined && known === undefined && Urls.iconPath(params.request.url)) {
+    state.undecidedPauses.set(key, {
+      target,
+      reason: "icon",
+      resume: () => paused(state, target, params, true, fromCatchAll)
+    })
+    return
+  }
+  const proxy = target.page?.context.proxy ?? state.workerContexts.get(target)?.proxy
+  if (proxy?.credentials !== undefined && params.responseStatusCode === undefined) {
+    target.proxyAuth ??= new Map()
+    if (!target.proxyAuth.has(params.requestId)) {
+      target.proxyAuth.set(params.requestId, { networkId: params.networkId, attempted: false })
+    }
+  }
+  let queue = key === undefined ? undefined : state.pendingAttribution.get(key)
+  const queuedPredecessor = params.redirectedRequestId !== undefined &&
+    queue?.some((entry) => entry.fetchId === params.redirectedRequestId) === true
+  const queuedSelf = queue?.some((entry) => entry.fetchId === params.requestId) === true
+  // Fetch ids identify requests, while a Network id spans a redirect chain. A matching Fetch id
+  // survives a URL override and both pause phases. Otherwise a different observed id, a URL
+  // mismatch, an already-queued pause id, or a predecessor still queued in `pendingAttribution`
+  // belongs to a later hop whose Network event can still be waiting. An initial Network hop cannot
+  // own a pause naming a predecessor. Beyond that hop, an unobserved Fetch identity on a repeated
+  // URL with no queued predecessor still cannot distinguish an early pause from a late one.
+  const request = known !== undefined &&
+      (known.attribution.fetchId === params.requestId ||
+        (known.attribution.fetchId === undefined && known.url === params.request.url &&
+          !queuedPredecessor && !queuedSelf &&
+          (known.redirects > 0 || params.redirectedRequestId === undefined)))
+    ? known
+    : undefined
+  const phase = params.responseStatusCode !== undefined || params.responseErrorReason !== undefined
+    ? "response"
+    : "request"
+  // Authentication intercepts every request so the browser asks about its challenges; a request no intercept
+  // of this phase wants goes on at once.
+  const where = placementOf(state, target)
+  const intercepts = where === undefined ? undefined : state.registry.intercepts(where)
+  const wanted = intercepts === undefined ||
+    (phase === "request" ? intercepts.request : intercepts.response).some((pattern) =>
+      Declarations.glob(pattern).test(params.request.url)
+    )
+  // A page or frame's Fetch pause can name its own frame even for a worker's request. Only a matching Network
+  // event in the shared request scope can establish the worker. The two sessions can deliver it in either order.
+  if (
+    canWait && wanted && request === undefined && key !== undefined &&
+    (target.kind === "page" || target.kind === "iframe") &&
+    hasDedicatedWorkers(state, target)
+  ) {
+    state.undecidedPauses.set(key, {
+      target,
+      reason: "worker",
+      resume: () => paused(state, target, params, true, fromCatchAll)
+    })
+    return
+  }
+  if (phase === "response") target.unroutedAuthPauses?.delete(params.requestId)
+  else if (
+    fromCatchAll &&
+    !websiteChallengeCovered(state, target, params.request.url, params.resourceType, params.networkId)
+  ) {
+    ;(target.unroutedAuthPauses ??= new Map()).set(params.requestId, params.networkId)
+  }
+  let attribution: Attribution | undefined = request?.attribution
+  if (attribution === undefined && key !== undefined) {
+    attribution = queue?.find((entry) => entry.fetchId === params.requestId)
+    if (attribution === undefined) {
+      attribution = {
+        target,
+        fulfilled: false,
+        redirectedFrom: params.redirectedRequestId,
+        url: params.request.url
+      }
+      if (queue === undefined) {
+        queue = [attribution]
+        state.pendingAttribution.set(key, queue)
+      } else {
+        queue.push(attribution)
+      }
+    }
+  }
+  if (attribution !== undefined) {
+    attribution.fetchId = params.requestId
+    attribution.pausedOn = target
+  }
+  // A later hop of a chain whose headers a continue changed carries the change, applied to the headers the
+  // browser gives this hop
+  const carriedEntry = phase === "request" && params.networkId !== undefined
+    ? state.carried.get(params.networkId)
+    : undefined
+  const carried = carriedEntry?.target === target ? carriedEntry.change : undefined
+  if (!wanted) {
+    const on = Protocol.on(target.session)
+    state.buffer.later(
+      phase === "request"
+        ? Fetch.continueRequest({
+          requestId: params.requestId,
+          ...(carried === undefined ? {} : {
+            headers: carriedHeaders(carried, params.request.headers)
+          })
+        }).pipe(on)
+        : Fetch.continueResponse({ requestId: params.requestId }).pipe(on)
+    )
+    return
+  }
+  const obligation = state.ids.obligation()
+  state.obligations.set(obligation, {
+    _tag: "PausedRequest",
+    id: obligation,
+    target,
+    requestId: params.requestId,
+    phase,
+    attribution,
+    body: postData(params.request),
+    networkId: params.networkId,
+    hasBody: params.request.hasPostData === true,
+    headers: Kit.headersOf(params.request.headers),
+    carried,
+    response: params.responseStatusCode === undefined
+      ? undefined
+      : {
+        status: params.responseStatusCode,
+        statusText: params.responseStatusText ?? "",
+        headers: params.responseHeaders ?? []
+      }
+  })
+  // A pause can come before its request's Network event: an unredirected initial hop reserves its request id, while
+  // an early-paused redirect hop takes a provisional hop id that `RequestSent` adopts onto the real hop
+  const hop = request?.hop ??
+    (attribution === undefined
+      ? state.ids.hop(state.ids.request(), 0)
+      : pendingHop(state, attribution, known !== undefined || attribution.redirectedFrom !== undefined))
+  state.buffer.emit({
+    _tag: "ObligationOpened",
+    obligation,
+    subject: {
+      _tag: "PausedRequest",
+      request: pausedRequest(
+        state,
+        hop,
+        params.request,
+        params.resourceType,
+        params.frameId,
+        request,
+        target,
+        carried
+      ),
+      phase,
+      response: params.responseStatusCode === undefined
+        ? Option.none()
+        : Option.some(
+          new NetworkResponse.NetworkResponse({
+            hop,
+            url: Urls.reported(params.request.url),
+            status: params.responseStatusCode as NetworkResponse.StatusCode,
+            statusText: params.responseStatusText ?? "",
+            httpVersion: Option.none(),
+            serverAddress: Option.none(),
+            securityDetails: Option.none(),
+            ...HeaderFields.of(HeaderFields.fieldsOfList(params.responseHeaders ?? [])),
+            servedBy: request?.servedFromCache === true ? "cache" : "network",
+            at: Adapter.now()
+          })
+        ),
+      challenge: Option.none()
+    }
+  })
+}
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -56,104 +393,43 @@ export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Fetch.requestPaused, (params, { state, target }) => {
       if (target === undefined) return
-      const proxy = target.page?.context.proxy ?? state.workerContexts.get(target)?.proxy
-      if (proxy?.credentials !== undefined && params.responseStatusCode === undefined) {
-        target.proxyAuth ??= new Map()
-        if (!target.proxyAuth.has(params.requestId)) {
-          target.proxyAuth.set(params.requestId, { networkId: params.networkId, attempted: false })
-        }
-      }
-      const known = params.networkId === undefined
-        ? undefined
-        : state.requests.get(requestKey(target, params.networkId))
-      // Fetch ids identify requests, while a Network id spans a redirect chain. A matching Fetch id
-      // survives a URL override and both pause phases. Otherwise a different observed id or URL belongs
-      // to a later hop, whose Network event can still be waiting. An initial Network hop
-      // cannot own a pause naming a predecessor. Beyond that hop, an unobserved Fetch identity on a
-      // repeated URL still cannot distinguish an early pause from a late one.
-      const request = known !== undefined &&
-          (known.attribution.fetchId === params.requestId ||
-            (known.attribution.fetchId === undefined && known.url === params.request.url &&
-              (known.redirects > 0 || params.redirectedRequestId === undefined)))
-        ? known
-        : undefined
-      const phase = params.responseStatusCode !== undefined || params.responseErrorReason !== undefined
-        ? "response"
-        : "request"
-      const key = params.networkId === undefined ? undefined : requestKey(target, params.networkId)
-      const attribution = request?.attribution ?? (key === undefined ?
-        undefined :
-        state.pendingAttribution.get(key) ?? { target, fulfilled: false })
-      if (request === undefined && key !== undefined && attribution !== undefined) {
-        state.pendingAttribution.set(key, attribution)
-      }
-      if (attribution !== undefined) {
-        attribution.fetchId = params.requestId
-      }
-      // Authentication intercepts every request so the browser asks about its challenges; a request no intercept
-      // of this phase wants goes on at once
-      const intercepts = target.page === undefined ? undefined : state.registry.intercepts(placement(target.page))
-      const wanted = intercepts === undefined ||
-        (phase === "request" ? intercepts.request : intercepts.response).some((pattern) =>
-          Declarations.glob(pattern).test(params.request.url)
-        )
-      if (!wanted) {
-        const on = Protocol.on(target.session)
-        state.buffer.later(
-          phase === "request"
-            ? Fetch.continueRequest({ requestId: params.requestId }).pipe(on)
-            : Fetch.continueResponse({ requestId: params.requestId }).pipe(on)
-        )
-        return
-      }
-      const obligation = state.ids.obligation()
-      state.obligations.set(obligation, {
-        _tag: "PausedRequest",
-        id: obligation,
-        target,
-        requestId: params.requestId,
-        phase,
-        attribution,
-        body: postData(params.request),
-        networkId: params.networkId,
-        hasBody: params.request.hasPostData === true
-      })
-      const hop = request?.hop ?? state.ids.hop(state.ids.request(), 0)
-      state.buffer.emit({
-        _tag: "ObligationOpened",
-        obligation,
-        subject: {
-          _tag: "PausedRequest",
-          request: pausedRequest(hop, params.request, params.resourceType, request, target),
-          phase,
-          response: params.responseStatusCode === undefined
-            ? Option.none()
-            : Option.some(
-              new NetworkResponse.NetworkResponse({
-                hop,
-                url: Urls.reported(params.request.url),
-                status: params.responseStatusCode as NetworkResponse.StatusCode,
-                statusText: params.responseStatusText ?? "",
-                httpVersion: Option.none(),
-                headers: Headers.fromInput(
-                  Object.fromEntries((params.responseHeaders ?? []).map((header) => [header.name, header.value]))
-                ),
-                servedBy: request?.servedFromCache === true ? "cache" : "network",
-                at: Adapter.now()
-              })
-            ),
-          challenge: Option.none()
-        }
-      })
+      const held = heldFor(state, target, params)
+      if (held === undefined) return paused(state, target, params)
+      const fromCatchAll = hasCatchAll(state, target) ||
+        (target.holdsWorkerScripts === true && params.resourceType === "Other") ||
+        (params.redirectedRequestId !== undefined &&
+          target.unroutedAuthPauses?.has(params.redirectedRequestId) === true)
+      state.buffer.later(
+        Deferred.await(held.written).pipe(Effect.andThen(state.buffer.run(() => {
+          if (target.ended) return
+          if (held.worker.ended) {
+            state.buffer.later(Fetch.continueRequest({ requestId: params.requestId }).pipe(Protocol.on(target.session)))
+            return
+          }
+          paused(state, target, params, false, fromCatchAll)
+        })))
+      )
     })
     .on(Fetch.authRequired, (params, { state, target }) => {
       if (target === undefined) return
+      if (
+        Urls.answeredLocally(params.request.url) ||
+        [...state.unreported.values()].some((pauses) => pauses.has(requestKey(target, params.requestId)))
+      ) {
+        // Not a request of the page's, so no route sees it
+        state.buffer.later(
+          Fetch.continueWithAuth({ requestId: params.requestId, authChallengeResponse: { response: "Default" } })
+            .pipe(Protocol.on(target.session))
+        )
+        return
+      }
       const proxy = target.page?.context.proxy ?? state.workerContexts.get(target)?.proxy
       if (params.authChallenge.source === "Proxy" && proxy?.credentials !== undefined) {
         target.proxyAuth ??= new Map()
         const previous = target.proxyAuth.get(params.requestId)
-        const provide = previous?.attempted !== true &&
-          URL.parse(params.authChallenge.origin)?.origin === URL.parse(`http://${proxy.server}`)?.origin
+        // Only an HTTP or HTTPS proxy challenges; a SOCKS endpoint's URL has the opaque origin "null"
+        const provide = previous?.attempted !== true && (proxy.scheme === "http" || proxy.scheme === "https") &&
+          URL.parse(params.authChallenge.origin)?.origin === URL.parse(Proxy.endpoint(proxy))?.origin
         target.proxyAuth.set(params.requestId, { networkId: previous?.networkId, attempted: true })
         state.buffer.later(
           Fetch.continueWithAuth({
@@ -165,22 +441,22 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
         return
       }
-      if (params.authChallenge.source === "Server" && proxy?.credentials !== undefined) {
-        const where = target.page === undefined ? undefined : placement(target.page)
-        const intercepts = where === undefined ? undefined : state.registry.intercepts(where)
-        const covered =
-          (where !== undefined && params.resourceType === "Document" && state.registry.challenges(where)) ||
-          [...(intercepts?.request ?? []), ...(intercepts?.auth ?? [])].some((pattern) =>
-            Declarations.glob(pattern).test(params.request.url)
-          )
-        // Proxy authentication expands Fetch to every request. Preserve the browser's previous website-auth
-        // behavior outside the request/auth patterns and document challenge policy that already covered it.
-        if (!covered) {
-          state.buffer.later(
-            Fetch.continueWithAuth({ requestId: params.requestId, authChallengeResponse: { response: "Default" } })
-              .pipe(Protocol.on(target.session))
-          )
-          return
+      // The challenge names the Fetch id an earlier pause of the same hop had, which its request kept
+      const request = requestPausedAs(state, target, params.requestId)
+      const networkId = authNetworkId(state, target, params.requestId, request)
+      if (params.authChallenge.source === "Server") {
+        if (hasCatchAll(state, target) || target.unroutedAuthPauses?.has(params.requestId) === true) {
+          // Catch-all Fetch patterns (proxy authentication, carried header changes, credential holds, or worker-script
+          // holds) can attach unrelated requests that challenge during or after interception narrows. Preserve the
+          // browser's previous website-auth behavior outside the request/auth patterns, document challenge policy
+          // and attempted chains that cover the challenge.
+          if (!websiteChallengeCovered(state, target, params.request.url, params.resourceType, networkId)) {
+            state.buffer.later(
+              Fetch.continueWithAuth({ requestId: params.requestId, authChallengeResponse: { response: "Default" } })
+                .pipe(Protocol.on(target.session))
+            )
+            return
+          }
         }
       }
       const obligation = state.ids.obligation()
@@ -192,18 +468,22 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         phase: "auth",
         attribution: undefined,
         body: postData(params.request),
-        networkId: undefined,
-        hasBody: params.request.hasPostData === true
+        networkId,
+        hasBody: params.request.hasPostData === true,
+        headers: Kit.headersOf(params.request.headers),
+        carried: undefined,
+        response: undefined
       })
-      const hop = state.ids.hop(state.ids.request(), 0)
+      const hop = request?.hop ?? state.ids.hop(state.ids.request(), 0)
       state.buffer.emit({
         _tag: "ObligationOpened",
         obligation,
         subject: {
           _tag: "PausedRequest",
-          request: pausedRequest(hop, params.request, params.resourceType, undefined, target),
+          request: pausedRequest(state, hop, params.request, params.resourceType, params.frameId, request, target),
           phase: "auth",
           response: Option.none(),
+          authSource: params.authChallenge.source === "Server" ? "server" : "proxy",
           challenge: Option.some({
             origin: params.authChallenge.origin,
             scheme: params.authChallenge.scheme,
@@ -217,7 +497,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target === undefined || page === undefined) return
       const prompt = state.ids.prompt()
       const obligation = state.ids.obligation()
-      state.obligations.set(obligation, { _tag: "Prompt", id: obligation, prompt, target })
+      const frame = frameOf(state, params.frameId)
+      state.obligations.set(obligation, {
+        _tag: "Prompt",
+        id: obligation,
+        prompt,
+        target,
+        beforeUnload: params.type === "beforeunload",
+        frame,
+        renderer: frame?.owner
+      })
       state.buffer.emit({
         _tag: "ObligationOpened",
         obligation,
@@ -241,11 +530,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       for (const [id, obligation] of state.obligations) {
         if (obligation._tag !== "Prompt" || obligation.target !== target) continue
         state.obligations.delete(id)
+        // A refused beforeunload prompt keeps the page open, so a later end isn't the close's
+        if (obligation.beforeUnload && !params.result && target.page !== undefined) {
+          clearCloseRequests(target.page)
+        }
         state.buffer.emit({
           _tag: "PromptClosed",
           prompt: obligation.prompt,
-          accepted: params.result,
-          userText: params.userInput === "" ? Option.none() : Option.some(params.userInput)
+          outcome: params.result
+            ? { _tag: "Accepted", text: params.userInput === "" ? Option.none() : Option.some(params.userInput) }
+            : { _tag: "Dismissed" }
         })
         state.buffer.emit({
           _tag: "ObligationEnded",
@@ -258,10 +552,18 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Page.fileChooserOpened, (params, { state, target }) => {
       const frame = frameOf(state, params.frameId)
-      if (target === undefined || frame === undefined) return
+      // A picker no input element backs, such as showOpenFilePicker()'s, has no backendNodeId: nothing can
+      // set its files, and Chromium has already rejected the page's call with an AbortError, so it's no chooser
+      if (target === undefined || frame === undefined || params.backendNodeId === undefined) return
       const obligation = state.ids.obligation()
-      const backendNodeId = params.backendNodeId as number | undefined
-      state.obligations.set(obligation, { _tag: "FileChooser", id: obligation, target, backendNodeId })
+      const backendNodeId = params.backendNodeId as number
+      state.obligations.set(obligation, {
+        _tag: "FileChooser",
+        id: obligation,
+        target,
+        document: frame.document,
+        backendNodeId
+      })
       state.buffer.emit({
         _tag: "ObligationOpened",
         obligation,
@@ -269,7 +571,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           _tag: "FileChooser",
           navigable: frame.id,
           multiple: params.mode === "selectMultiple",
-          element: backendNodeId === undefined || frame.document === undefined
+          element: frame.document === undefined
             ? Option.none()
             : Option.some({ document: frame.document.id, binding: String(backendNodeId) })
         }
@@ -291,6 +593,28 @@ const pausedOf = (state: State, id: Adapter.ObligationId) =>
         : Effect.fail(Kit.foreign(id))
   )
 
+/**
+ * Sends a route's answer, recording the status and headers it gave, and whether it made the response, for the
+ * response event. They are recorded before the command, since Chromium can report the response before its reply, and taken back
+ * if the browser refuses it: the response is then still paused, and goes as the default sends it.
+ */
+const answering = <A, E>(
+  attribution: Attribution | undefined,
+  answer: Answer,
+  fulfilled: boolean,
+  send: Effect.Effect<A, E>
+): Effect.Effect<A, E> => {
+  if (attribution === undefined) return send
+  const before = { answered: attribution.answered, fulfilled: attribution.fulfilled }
+  attribution.answered = answer
+  if (fulfilled) attribution.fulfilled = true
+  return Effect.onError(send, () =>
+    Effect.sync(() => {
+      attribution.answered = before.answered
+      attribution.fulfilled = before.fulfilled
+    }))
+}
+
 const decide = (
   state: State,
   obligation: Extract<ObligationEntry, { _tag: "PausedRequest" }>,
@@ -301,41 +625,115 @@ const decide = (
   switch (decision._tag) {
     case "Continue": {
       const overrides = Option.getOrUndefined(decision.overrides)
-      return obligation.phase === "response" && overrides === undefined
-        ? Fetch.continueResponse({ requestId }).pipe(on)
-        : Fetch.continueRequest({
-          requestId,
-          ...(overrides?.url === undefined ? {} : { url: overrides.url }),
-          ...(overrides?.method === undefined ? {} : { method: overrides.method }),
-          ...(overrides?.headers === undefined
-            ? {}
-            : { headers: Object.entries(overrides.headers).map(([name, value]) => ({ name, value })) }),
-          ...(overrides?.body === undefined ? {} : { postData: Kit.encodeBase64(overrides.body) })
-        }).pipe(on)
+      if (obligation.phase === "response" && overrides === undefined) {
+        return Fetch.continueResponse({ requestId }).pipe(on)
+      }
+      // The route saw the hop with the change it carries, so new headers include it; without them, it still goes
+      const headers = overrides?.headers ??
+        (obligation.carried === undefined ? undefined : Kit.applyHeaderChange(obligation.carried, obligation.headers))
+      const send = Fetch.continueRequest({
+        requestId,
+        ...(overrides?.url === undefined ? {} : { url: overrides.url }),
+        ...(overrides?.method === undefined ? {} : { method: overrides.method }),
+        ...(headers === undefined
+          ? {}
+          : { headers: Object.entries(headers).map(([name, value]) => ({ name, value })) }),
+        ...(overrides?.body === undefined ? {} : { postData: Kit.encodeBase64(overrides.body) })
+      }).pipe(on)
+      const withContinuedUrl = <A, E>(effect: Effect.Effect<A, E>): Effect.Effect<A, E> => {
+        if (overrides?.url === undefined || obligation.attribution === undefined) return effect
+        const attribution = obligation.attribution
+        const before = attribution.continuedUrl
+        attribution.continuedUrl = overrides.url
+        return Effect.onError(effect, () =>
+          Effect.sync(() => {
+            if (attribution.continuedUrl === overrides.url) attribution.continuedUrl = before
+          }))
+      }
+      // A route's change is measured against the headers it saw, the carried change already applied
+      const seen = obligation.carried === undefined
+        ? obligation.headers
+        : Kit.applyHeaderChange(obligation.carried, obligation.headers)
+      const change = obligation.phase === "request" && headers !== undefined
+        ? Kit.composeHeaderChanges(obligation.carried, Kit.headerChange(headers, seen))
+        : undefined
+      if (change === undefined || obligation.networkId === undefined) return withContinuedUrl(send)
+      // Each later hop of the chain carries the change, so every request pauses until the chain ends, whatever
+      // its URL: a pattern can't say which URL a redirect goes to
+      const networkId = obligation.networkId
+      const entry = { target: obligation.target, change }
+      state.carried.set(networkId, entry)
+      // A record whose patterns couldn't be installed is rolled back
+      return withContinuedUrl(
+        carryIntercepts(state, obligation.target).pipe(
+          Effect.onError(() =>
+            Effect.sync(() => {
+              if (state.carried.get(networkId) === entry) state.carried.delete(networkId)
+            })
+          ),
+          Effect.andThen(send)
+        )
+      )
     }
-    case "ContinueResponse":
-      return Fetch.continueResponse({
+    case "ContinueResponse": {
+      // Chromium takes a status and headers together or not at all, and refuses a status it has no phrase for
+      const paused = obligation.response
+      const status = Option.getOrUndefined(decision.status)
+      const changed = status !== undefined || Option.isSome(decision.headers)
+      // A pause for a network error has no response to change, nor its status or headers to send beside a change
+      if (changed && paused === undefined) {
+        return Effect.fail(
+          new Protocol.ProtocolError({
+            reason: new Protocol.Unsupported({
+              method: "Fetch.continueResponse",
+              description: "The response failed with a network error, so it has no status or headers to change"
+            })
+          })
+        )
+      }
+      const send = Fetch.continueResponse({
         requestId,
-        ...(Option.isSome(decision.status) ? { responseCode: decision.status.value } : {}),
-        ...(Option.isSome(decision.headers) ? { responseHeaders: fetchHeaders(decision.headers.value) } : {})
+        ...(paused === undefined || !changed
+          ? {}
+          : {
+            responseCode: status ?? paused.status,
+            responsePhrase: status === undefined
+              ? StatusPhrases.orStandard(paused.status, paused.statusText)
+              : StatusPhrases.of(status),
+            responseHeaders: Option.isSome(decision.headers) ? fetchHeaders(decision.headers.value) : paused.headers
+          })
       }).pipe(on)
+      return changed
+        ? answering(
+          obligation.attribution,
+          { status, headers: Option.getOrUndefined(decision.headers) },
+          false,
+          send
+        )
+        : send
+    }
     case "Fulfill":
-      // The browser reports what a route made as an ordinary response
-      if (obligation.attribution !== undefined) obligation.attribution.fulfilled = true
-      return Fetch.fulfillRequest({
-        requestId,
-        responseCode: decision.status,
-        responseHeaders: fetchHeaders(decision.headers),
-        body: Kit.encodeBase64(decision.body)
-      }).pipe(on)
+      // The browser reports what a route made as an ordinary response, with the headers the route gave
+      return answering(
+        obligation.attribution,
+        { status: decision.status, headers: decision.headers },
+        true,
+        Fetch.fulfillRequest({
+          requestId,
+          responseCode: decision.status,
+          responsePhrase: StatusPhrases.orStandard(decision.status, decision.statusText),
+          responseHeaders: fetchHeaders(decision.headers),
+          body: Kit.encodeBase64(decision.body)
+        }).pipe(on)
+      )
     case "Fail":
       // An abort is ended by what follows it, which a route's abort lacks
       if (obligation.networkId !== undefined) {
         state.routeFailed.add(requestKey(obligation.target, obligation.networkId))
       }
       return Fetch.failRequest({ requestId, errorReason: failReasons[decision.error] }).pipe(on)
-    case "ProvideCredentials":
-      return Fetch.continueWithAuth({
+    case "ProvideCredentials": {
+      const send = Fetch.continueWithAuth({
         requestId,
         authChallengeResponse: {
           response: "ProvideCredentials",
@@ -343,6 +741,57 @@ const decide = (
           password: Redacted.make(decision.password)
         }
       }).pipe(on)
+      if (decision.once !== true) return send
+      const networkId = obligation.networkId ?? authNetworkId(state, obligation.target, requestId)
+      // The attempt is counted by the request's chain from its first pause, since Chromium can challenge a
+      // request before its Network event comes, on the page's session or its worker's
+      const scope = credentialsScope(obligation.target)
+      let attempted = state.credentialsAttempted.get(scope)
+      if (networkId === undefined || attempted?.has(networkId) === true) {
+        return Fetch.continueWithAuth({ requestId, authChallengeResponse: { response: "CancelAuth" } }).pipe(on)
+      }
+      if (attempted === undefined) {
+        attempted = new Map()
+        state.credentialsAttempted.set(scope, attempted)
+      }
+      attempted.set(networkId, obligation.target)
+      const map = attempted
+      const rollback = () => {
+        if (map.get(networkId) === obligation.target) map.delete(networkId)
+        if (!obligation.target.ended && obligation.target.page?.ended !== true) {
+          state.buffer.start(carryIntercepts(state, obligation.target).pipe(Effect.ignore))
+        }
+      }
+      return carryIntercepts(state, obligation.target).pipe(
+        Effect.andThen(Effect.suspend(() => {
+          if (!state.obligations.has(obligation.id)) {
+            rollback()
+            return Effect.void
+          }
+          if (map.get(networkId) !== obligation.target) {
+            return state.buffer.run(() => {
+              endObligations(
+                state,
+                (entry) => entry.id === obligation.id,
+                obligation.endedEvidence ?? "cdp:Network.ended"
+              )
+              rollback()
+            })
+          }
+          if (obligation.target.ended || obligation.target.page?.ended === true) {
+            return Effect.fail(
+              new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "targetDestroyed" }) })
+            )
+          }
+          return send
+        })),
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            if (!Exit.isSuccess(exit)) rollback()
+          })
+        )
+      )
+    }
     case "DefaultAuth":
     case "CancelAuth":
       return Fetch.continueWithAuth({
@@ -362,11 +811,26 @@ export const resolve = Effect.fnUntraced(
     const on = Protocol.on(obligation.target.session)
     switch (obligation._tag) {
       case "PausedRequest": {
-        yield* Kit.protocol(decide(state, obligation, decision))
+        obligation.resolving = true
+        yield* Kit.protocol(decide(state, obligation, decision)).pipe(
+          Effect.onExit((exit) => {
+            if (Exit.isSuccess(exit) || state.obligations.get(id) !== obligation) return Effect.void
+            if (obligation.endedEvidence !== undefined) {
+              const evidence = obligation.endedEvidence
+              return state.buffer.run(() => {
+                if (state.obligations.delete(id)) {
+                  state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
+                }
+              })
+            }
+            obligation.resolving = false
+            return Effect.void
+          })
+        )
         if (decision._tag === "Fail" && obligation.networkId !== undefined) {
-          state.pendingAttribution.delete(requestKey(obligation.target, obligation.networkId))
+          dropPendingEntry(state, requestKey(obligation.target, obligation.networkId), obligation.attribution)
         }
-        state.obligations.delete(id)
+        if (!state.obligations.delete(id)) return yield* Effect.fail(Kit.ended({ _tag: "Obligation", id }))
         yield* state.buffer.run(() =>
           state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "resolved", evidence: "cdp:Fetch" })
         )
@@ -384,18 +848,42 @@ export const resolve = Effect.fnUntraced(
               : {})
           }).pipe(on)
         )
+        // Chromium closes a refused beforeunload prompt before its close or navigation attempt has ended: that ends
+        // when the beforeunload answer of the frame that opened the prompt reaches the browser, and until then the
+        // browser folds a new close or navigation into the attempt, so it never prompts and never happens. The
+        // frame's renderer sends that answer before it can run a command of the session that owned the frame as the
+        // prompt opened, on the same ordered channel, so this command's reply comes back only once the refusal has
+        // ended the attempt. The prompt is answered on the page's session, which for a frame out of process is
+        // another renderer's.
+        if (obligation.beforeUnload && decision._tag === "Dismiss") {
+          const frame = obligation.frame
+          const renderer = obligation.renderer
+          // A frame the adapter never saw has no session to order against
+          if (frame === undefined || renderer === undefined) return yield* Effect.fail(Kit.foreign(obligation.prompt))
+          // Chromium treats a frame removed before its answer as letting the close go on, which doesn't end the
+          // attempt the refusal was for, so a removed frame confirms nothing. Neither does a renderer whose session
+          // has ended or whose renderer has crashed: the frame's owner now is another renderer, whose reply says
+          // nothing of this one's answer, and a crashed iframe's open session cannot answer renderer commands.
+          // Either can happen with the command in flight, so both are checked again once it returns: a frame in its
+          // page's process can be removed while the page's session lives on and replies, and a session that ends
+          // fails the command before the adapter has marked the renderer ended.
+          const gone = Kit.ended({ _tag: "Frame", id: frame.id })
+          const lost = () => frame.removed || renderer.ended || rendererGone(renderer)
+          if (lost()) return yield* Effect.fail(gone)
+          yield* Runtime.getIsolateId().pipe(
+            Protocol.on(renderer.session),
+            Effect.mapError((error) => lost() || error.reason._tag === "SessionEnded" ? gone : Kit.protocolError(error))
+          )
+          if (lost()) return yield* Effect.fail(gone)
+        }
         return
       }
       case "FileChooser": {
-        state.obligations.delete(id)
-        if (decision._tag === "SetFiles" && obligation.backendNodeId !== undefined) {
-          yield* Kit.protocol(
-            DOM.setFileInputFiles({
-              files: [...decision.files],
-              backendNodeId: obligation.backendNodeId as DOM.BackendNodeId
-            }).pipe(on)
-          )
+        // A refused decision leaves the obligation for the cancel fallback that follows
+        if (decision._tag === "SetFiles" && obligation.document !== undefined) {
+          yield* Input.setFileInputFiles(state, obligation.document, obligation.backendNodeId, decision.files)
         }
+        state.obligations.delete(id)
         yield* state.buffer.run(() =>
           state.buffer.emit({
             _tag: "ObligationEnded",

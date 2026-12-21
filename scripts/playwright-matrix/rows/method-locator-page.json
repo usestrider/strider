@@ -1,0 +1,23 @@
+{
+  "id": "method-locator-page",
+  "upstream": [
+    "method:Locator.page"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "Locator",
+      "symbol": "ReadonlyLocator.page",
+      "url": "/docs/api/browser/Locator#ReadonlyLocator.page"
+    }
+  ],
+  "notes": "A value, not a method: the page handle the locator was built from, the same object, at the locator's access.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Locator.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

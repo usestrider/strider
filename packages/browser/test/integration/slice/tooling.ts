@@ -19,16 +19,19 @@ import {
 } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Tracer from "effect/Tracer"
+import { execFileSync } from "node:child_process"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { site } from "../adapter/harness.ts"
-import { nativeFileModificationTime, supports } from "./capabilities.ts"
+import { beforeUnloadMessage, nativeFileModificationTime, supports } from "./capabilities.ts"
+import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
 
@@ -79,13 +82,14 @@ const findNode = (node: Capability.AxNode, found: (node: Capability.AxNode) => b
 
 export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unknown>, attached = false) =>
   describe(`${name} tooling`, () => {
-    layer(backend, { excludeTestServices: true, timeout })((it) => {
+    layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
+      const it = SharedContext.guard(suite)
       it.effect("sets files made in the page, with their names, types and contents", () =>
         Effect.gen(function*() {
           const url = yield* fixture(files)
           yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* Browser.newPage()
-            yield* page.goto(url)
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.getByLabel("Files").setInputFiles(made)
             yield* page.getByText("a.txt:text/plain:5:hello|b.csv:text/csv:3:x,y").pipe(Expect.toBeVisible)
             // Browser-host paths cannot be combined with caller-side files
@@ -104,8 +108,8 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
         Effect.gen(function*() {
           const url = yield* fixture(files)
           yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* Browser.newPage()
-            yield* page.goto(url)
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
             // A backend that reports no chooser says so (`modules.ts` checks the refusal)
             if (!(yield* supports("fileChooser"))) return
             const handler = yield* FileChooser.handle(page, FileChooser.choose(made))
@@ -136,8 +140,8 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
                   FileInput.local(path.join(directory, "unknown.strider-unknown")),
                   attached ? made[1]! : FileInput.remote(FilePath.Remote.make(path.join(directory, "b.csv")))
                 ]
-                const page = yield* Browser.newPage()
-                yield* page.goto(url)
+                const page = yield* SharedContext.newPage
+                yield* page.goto(url, { waitUntil: "load" })
                 if (chooser) {
                   const handler = yield* FileChooser.handle(page, FileChooser.choose(inputs))
                   yield* page.getByRole("button", { name: "Choose" }).click()
@@ -178,6 +182,52 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
         )
       }
 
+      it.effect(
+        "clears a single file input through a chooser given no files, and cancels keeping it",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("fileChooser"))) return
+            const url = yield* fixture(`<input type="file" id="file" aria-label="File"><button>Choose</button>
+<button>Inspect</button><p id="out">none</p><p id="selected">none</p><script>
+  const input = document.getElementById("file")
+  const events = []
+  const [choose, inspect] = document.querySelectorAll("button")
+  choose.onclick = () => input.click()
+  inspect.onclick = () => {
+    document.getElementById("selected").textContent = [...input.files].map((file) => file.name).join("|")
+  }
+  for (const type of ["input", "change"]) {
+    input.addEventListener(type, () => {
+      events.push(type)
+      document.getElementById("out").textContent = input.files.length + ":" + events.join(",")
+    })
+  }
+</script>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const out = page.locator("#out")
+              const decide = Effect.fnUntraced(function*<E>(
+                handler: (chooser: FileChooser.Pending) => Effect.Effect<FileChooser.Decision, E>
+              ) {
+                const registration = yield* FileChooser.handle(page, handler)
+                yield* page.getByRole("button", { name: "Choose" }).click()
+                yield* registration.handled.waitFor((count) => count === 1)
+                yield* registration.remove
+              })
+              yield* page.getByLabel("File").setInputFiles(made[0]!)
+              yield* out.pipe(Expect.toHaveText("1:input,change"))
+              // Canceling leaves the input's file, with no input or change
+              yield* decide((chooser) => chooser.cancel)
+              yield* page.getByRole("button", { name: "Inspect" }).click()
+              yield* page.locator("#selected").pipe(Expect.toHaveText("a.txt"))
+              yield* decide(FileChooser.choose([]))
+              yield* out.pipe(Expect.toHaveText("0:input,change,input,change"))
+            }))
+          }),
+        timeout
+      )
+
       it.effect("replaces and clears browser-host paths and made files in either order", () =>
         Effect.gen(function*() {
           const url = yield* fixture(files)
@@ -187,8 +237,8 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             const file = path.join(directory, "host.txt")
             fs.writeFileSync(file, "on host")
             const remote = FileInput.remote(FilePath.Remote.make(file))
-            const page = yield* Browser.newPage()
-            yield* page.goto(url)
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
             const input = page.getByLabel("Files")
             const out = page.locator("#out")
             // Host-path MIME comes from the browser; transferred files use our MIME inference.
@@ -236,8 +286,8 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             const file = path.join(directory, "dated.txt")
             fs.writeFileSync(file, "dated")
             fs.utimesSync(file, new Date(978307200000), new Date(978307200000))
-            const page = yield* Browser.newPage()
-            yield* page.goto(url)
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
             const nativeTime = nativeFileModificationTime[name]
             assert.isDefined(nativeTime, `${name} has a native timestamp expectation`)
             for (const source of ["native", "local"] as const) {
@@ -273,8 +323,8 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
               })
             </script>`)
             yield* Effect.scoped(Effect.gen(function*() {
-              const page = yield* Browser.newPage()
-              yield* page.goto(url)
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
               const input = page.getByLabel("File")
               yield* input.setInputFiles(made[0]!)
               yield* page.locator("#out").pipe(Expect.toHaveText("1:1"))
@@ -301,8 +351,8 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             })
           </script>`)
           yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* Browser.newPage()
-            yield* page.goto(url)
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.getByLabel("File").setInputFiles(made[0]!)
             yield* page.locator("#out").pipe(Expect.toHaveText("true"))
           }))
@@ -318,8 +368,8 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             const second = path.join(directory, "second.txt")
             fs.writeFileSync(first, "first")
             fs.writeFileSync(second, "second")
-            const page = yield* Browser.newPage()
-            yield* page.goto(url)
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
             const input = page.getByLabel("Files")
             const out = page.locator("#out")
             // Both calls use the same native operation as pre-transfer absolute Local uploads.
@@ -354,8 +404,8 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true })))
             const file = path.join(directory, "host.txt")
             fs.writeFileSync(file, "on host")
-            const page = yield* Browser.newPage()
-            yield* page.goto(url)
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
             // This unchanged adapter path was also used by absolute Local inputs before caller transfer.
             yield* page.getByLabel("Files").setInputFiles(FileInput.remote(FilePath.Remote.make(file)))
             yield* page.locator("#out").pipe(Expect.toHaveText(/^host\.txt:[^:]*:7:on host$/))
@@ -382,13 +432,86 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             }
           </script>`)
           yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* Browser.newPage()
-            yield* page.goto(url)
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
             yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+            if (!(yield* supports("fileChooser.detachedInput"))) {
+              // The files are refused, so the chooser is canceled and reported
+              const resolution = yield* AutoResolution.next(page, { subject: "FileChooser" })
+              yield* page.getByRole("button", { name: "Choose" }).click()
+              assert.strictEqual((yield* resolution).decision, "cancel")
+              assert.strictEqual(yield* page.locator("#out").readText, "none")
+              return
+            }
             yield* page.getByRole("button", { name: "Choose" }).click()
             yield* page.locator("#out").pipe(Expect.toHaveText("tooling.ts:1"))
           }))
         }), timeout)
+
+      it.effect("gives files to a chooser an input inside a shadow root opens", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("fileChooser"))) return
+          const url = yield* fixture(`<div id="host"></div><p id="out">none</p><script>
+            const root = document.getElementById("host").attachShadow({ mode: "open" })
+            root.innerHTML = '<input type="file" aria-label="File">'
+            root.querySelector("input").onchange = (event) => {
+              document.getElementById("out").textContent = event.target.files[0].name
+            }
+          </script>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+            yield* page.getByLabel("File").click()
+            yield* page.locator("#out").pipe(Expect.toHaveText("tooling.ts"))
+          }))
+        }), timeout)
+
+      it.effect("gives files to a chooser an input in a cross-site frame opens", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("fileChooser"))) return
+          const { crossSite } = yield* site
+          const inner = `<input type="file" aria-label="File"><p id="out">none</p><script>
+            document.querySelector("input").onchange = (event) => {
+              document.getElementById("out").textContent = event.target.files[0].name
+            }
+          </script>`
+          const url = yield* fixture(`<iframe src="${crossSite}/fixture?html=${encodeURIComponent(inner)}"></iframe>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+            yield* page.anyFrame.getByLabel("File").click()
+            yield* page.anyFrame.locator("#out").pipe(Expect.toHaveText("tooling.ts"))
+          }))
+        }), timeout)
+
+      it.effect(
+        "gives files to a chooser showPicker opens, past a cancel the page dispatches",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("fileChooser"))) return
+            // The page's own cancel on another input names no chooser
+            const url = yield* fixture(`<input type="file" id="a"><input type="file" id="b">
+            <button>Fake</button><button>Pick</button><p id="out">none</p><script>
+            const [fake, pick] = document.querySelectorAll("button")
+            fake.onclick = () => document.getElementById("a").dispatchEvent(new Event("cancel", { bubbles: true }))
+            pick.onclick = () => document.getElementById("b").showPicker()
+            for (const input of document.querySelectorAll("input")) {
+              input.onchange = () => { document.getElementById("out").textContent = input.id + ":" + input.files[0].name }
+            }
+          </script>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+              yield* page.getByRole("button", { name: "Fake" }).click()
+              yield* page.getByRole("button", { name: "Pick" }).click()
+              yield* page.locator("#out").pipe(Expect.toHaveText("b:tooling.ts"))
+            }))
+          }),
+        timeout
+      )
 
       it.effect("verifies contents across upload chunk boundaries", () =>
         Effect.scoped(Effect.gen(function*() {
@@ -401,8 +524,8 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
           </script>`)
           const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-chunks-"))
           yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true })))
-          const page = yield* Browser.newPage()
-          yield* page.goto(url)
+          const page = yield* SharedContext.newPage
+          yield* page.goto(url, { waitUntil: "load" })
           for (const length of [0, 1, 65535, 65536, 65537, 131073]) {
             const data = Uint8Array.from({ length }, (_, index) => (index * 17 + 23) % 256)
             const file = path.join(directory, "boundary.bin")
@@ -415,6 +538,26 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             }
           }
         })), timeout)
+
+      it.effect(
+        "refuses several in-memory files for an input without multiple and keeps its selection",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const url = yield* fixture(`<input type="file" aria-label="File"><p id="out">none</p><script>
+            document.querySelector("input").onchange = (event) => {
+              document.getElementById("out").textContent = [...event.target.files].map((file) => file.name).join(",")
+            }
+          </script>`)
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.getByLabel("File").setInputFiles(FileInput.bytes("one.txt", "text/plain", text("1")))
+            yield* page.locator("#out").pipe(Expect.toHaveText("one.txt"))
+            const refused = yield* page.getByLabel("File").setInputFiles(made).pipe(Effect.flip)
+            assert(Locator.isLocatorError(refused) && refused.reason._tag === "InvalidInput", String(refused))
+            assert.strictEqual(yield* page.locator("#out").readText, "one.txt")
+          })),
+        timeout
+      )
 
       for (const megabytes of [32, 256, 600]) {
         it.effect(`transfers a local file of ${megabytes} MiB`, () =>
@@ -450,8 +593,8 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
                 fs.closeSync(fd)
               }
               fs.utimesSync(file, new Date(978307200000), new Date(978307200000))
-              const page = yield* Browser.newPage()
-              yield* page.goto(url)
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
               const baseline = process.memoryUsage()
               const peak = { ...baseline }
               const descendantBaselineRss = descendantRss()
@@ -484,7 +627,11 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
                 descendantRssIncludesSharedPages: true
               })
             })).pipe(Deadline.withDefaultBudget("300 seconds"))
-          }), 400_000)
+          }), {
+          timeout: 400_000,
+          // Linux opts in through the heavy/full commands; macOS keeps its complete existing selection.
+          tags: process.platform === "linux" ? ["heavy"] : []
+        })
       }
 
       it.effect("cancels failed chooser preparation and allows the next chooser", () =>
@@ -492,7 +639,7 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
           if (!(yield* supports("fileChooser"))) return
           const url = yield* fixture(files)
           yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* Browser.newPage()
+            const page = yield* SharedContext.newPage
             yield* page.goto(url)
             for (
               const inputs of [
@@ -518,7 +665,7 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
           const served = yield* site
           const url = yield* fixture(`<p>start</p>`)
           yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* Browser.newPage()
+            const page = yield* SharedContext.newPage
             yield* page.goto(url)
             const refused = yield* page.goto(`${served.origin}/204`).pipe(Effect.flip)
             assert(refused._tag === "PageError", String(refused))
@@ -544,8 +691,8 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
               `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "" })</script>`
             )
             yield* Effect.scoped(Effect.gen(function*() {
-              const page = yield* Browser.newPage()
-              yield* page.goto(url)
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
               // A page prompts before unloading only after the user has interacted with it
               yield* page.getByRole("button", { name: "Edit" }).click()
               if (!(yield* supports("close.runBeforeUnload"))) {
@@ -555,7 +702,9 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
                 return
               }
               const staying = yield* Dialog.handle(page, Dialog.dismissAll)
-              const canceled = yield* page.close({ runBeforeUnload: true }).pipe(Effect.flip)
+              const canceled = yield* page.close({ runBeforeUnload: true, reason: "First close refused" }).pipe(
+                Effect.flip
+              )
               assert(canceled._tag === "PageError", String(canceled))
               assert.strictEqual(canceled.reason._tag, "CloseCanceled")
               yield* staying.handled.waitFor((count) => count === 1)
@@ -563,11 +712,221 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
               yield* page.getByRole("button", { name: "Edit" }).pipe(Expect.toBeVisible)
               yield* staying.remove
               const leaving = yield* Dialog.handle(page, Dialog.acceptAll)
-              yield* page.close({ runBeforeUnload: true })
-              assert.strictEqual((yield* page.closed)._tag, "PageClosed")
+              yield* page.close({ runBeforeUnload: true, reason: "Second close accepted" })
+              const closed = yield* page.closed
+              assert(closed._tag === "PageClosed", String(closed))
+              assert.strictEqual(closed.by, "command")
+              assert.strictEqual(closed.reason, "Second close accepted")
               yield* leaving.handled.waitFor((count) => count === 1)
             }))
           }),
+        timeout
+      )
+
+      it.effect(
+        "refuses two beforeunload closes in a row when a handler stays at each prompt",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("close.runBeforeUnload"))) return
+            const url = yield* fixture(
+              `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "" })</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              // A page prompts before unloading only after the user has interacted with it
+              yield* page.getByRole("button", { name: "Edit" }).click()
+              const staying = yield* Dialog.handle(page, Dialog.dismissAll)
+              for (const attempt of ["First", "Second"]) {
+                const canceled = yield* page.close({ runBeforeUnload: true, reason: `${attempt} close refused` }).pipe(
+                  Effect.flip
+                )
+                assert(canceled._tag === "PageError", `${attempt} close: ${String(canceled)}`)
+                assert.strictEqual(canceled.reason._tag, "CloseCanceled", `${attempt} close`)
+                assert.strictEqual((yield* page.status)._tag, "Open")
+              }
+              assert.strictEqual(yield* staying.handled, 2)
+              yield* page.getByRole("button", { name: "Edit" }).pipe(Expect.toBeVisible)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "refuses two beforeunload closes from a cross-site frame in a row",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("close.runBeforeUnload"))) return
+            const { crossSite } = yield* site
+            const inner =
+              `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "" })</script>`
+            const url = yield* fixture(`<iframe src="${crossSite}/fixture?html=${encodeURIComponent(inner)}"></iframe>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              // A page prompts before unloading only after the user has interacted with it
+              yield* page.anyFrame.getByRole("button", { name: "Edit" }).click()
+              const staying = yield* Dialog.handle(page, Dialog.dismissAll)
+              for (const attempt of ["First", "Second"]) {
+                const canceled = yield* page.close({ runBeforeUnload: true, reason: `${attempt} close refused` }).pipe(
+                  Effect.flip
+                )
+                assert(canceled._tag === "PageError", `${attempt} close: ${String(canceled)}`)
+                assert.strictEqual(canceled.reason._tag, "CloseCanceled", `${attempt} close`)
+                assert.strictEqual((yield* page.status)._tag, "Open")
+              }
+              assert.strictEqual(yield* staying.handled, 2)
+              yield* page.anyFrame.getByRole("button", { name: "Edit" }).pipe(Expect.toBeVisible)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "navigates right after a refused beforeunload close when the handler accepts the next prompt",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("close.runBeforeUnload"))) return
+            const url = yield* fixture(
+              `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "" })</script>`
+            )
+            const next = yield* fixture("<p>Left</p>")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              // A page prompts before unloading only after the user has interacted with it
+              yield* page.getByRole("button", { name: "Edit" }).click()
+              let prompts = 0
+              const handler = yield* Dialog.handle(page, (dialog) =>
+                Effect.suspend(() => {
+                  prompts += 1
+                  return prompts === 1 ? Dialog.dismissAll(dialog) : Dialog.acceptAll(dialog)
+                }))
+              const canceled = yield* page.close({ runBeforeUnload: true, reason: "Close refused" }).pipe(Effect.flip)
+              assert(canceled._tag === "PageError", String(canceled))
+              assert.strictEqual(canceled.reason._tag, "CloseCanceled")
+              yield* page.goto(next)
+              yield* page.getByText("Left").pipe(Expect.toBeVisible)
+              yield* handler.handled.waitFor((count) => count === 2)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "reports a beforeunload dialog with the browser's message when goto leaves the page",
+        () =>
+          Effect.gen(function*() {
+            // A browser that doesn't name a dialog's kind reports no `BeforeUnload`, and launched stock WebKit also
+            // never opens `beforeunload` prompts, answering leave for every automated page on navigation, reload, and
+            // close
+            if (!(yield* supports("prompts.kind"))) return
+            const url = yield* fixture(
+              `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "Unsaved changes" })</script>`
+            )
+            const next = yield* fixture("<p>Left</p>")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              // A page prompts before unloading only after the user has interacted with it
+              yield* page.getByRole("button", { name: "Edit" }).click()
+              const seen: Array<Dialog.Dialog> = []
+              const leaving = yield* Dialog.handle(page, (dialog) =>
+                Effect.suspend(() => {
+                  seen.push(dialog)
+                  return Dialog.acceptAll(dialog)
+                }))
+              yield* page.goto(next)
+              yield* page.getByText("Left").pipe(Expect.toBeVisible)
+              const message = beforeUnloadMessage[name]
+              assert.isDefined(message, `${name} has an expected beforeunload message`)
+              yield* leaving.handled.waitFor((count) => count === 1)
+              assert.deepStrictEqual(seen.map((dialog) => [dialog._tag, dialog.message]), [["BeforeUnload", message]])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "attributes a beforeunload close accepted by the default policy to the command",
+        () =>
+          Effect.gen(function*() {
+            const url = yield* fixture(
+              `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "" })</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              // A page prompts before unloading only after the user has interacted with it
+              yield* page.getByRole("button", { name: "Edit" }).click()
+              if (!(yield* supports("close.runBeforeUnload"))) {
+                const error = yield* page.close({ runBeforeUnload: true }).pipe(Effect.flip)
+                assert(error._tag === "PageError" && error.reason._tag === "Unsupported", String(error))
+                assert.strictEqual(error.reason.capability, "close.runBeforeUnload")
+                return
+              }
+              yield* page.close({ runBeforeUnload: true })
+              const closed = yield* page.closed
+              assert(closed._tag === "PageClosed", String(closed))
+              assert.strictEqual(closed.by, "command")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "fails an expectation the close interrupts with the close's reason, with or without beforeunload",
+        () =>
+          Effect.gen(function*() {
+            const url = yield* fixture(
+              `<button>Edit</button><script>window.addEventListener("beforeunload", () => {})</script>`
+            )
+            const closesWith = (runBeforeUnload: boolean) =>
+              Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.goto(url)
+                const reason = `Done with the page (runBeforeUnload: ${runBeforeUnload})`
+                const waiting = yield* page.getByText("Never shown").pipe(
+                  Expect.toBeVisible,
+                  Effect.flip,
+                  Effect.forkChild({ startImmediately: true })
+                )
+                yield* page.close({ runBeforeUnload, reason })
+                const error = yield* Fiber.join(waiting)
+                assert(error._tag === "TargetGone", String(error))
+                assert(error.reason._tag === "PageClosed", String(error.reason))
+                assert.strictEqual(error.reason.by, "command")
+                assert.strictEqual(error.reason.reason, reason)
+                assert.include(error.message, reason)
+                const closed = yield* page.closed
+                assert(closed._tag === "PageClosed", String(closed))
+                assert.strictEqual(closed.reason, reason)
+              }))
+            yield* closesWith(false)
+            if (yield* supports("close.runBeforeUnload")) yield* closesWith(true)
+          }),
+        timeout
+      )
+
+      it.effect(
+        "succeeds when the same page is closed twice at once and again after, keeping the first close's reason",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const first = yield* page.close({ reason: "First close" }).pipe(
+              Effect.forkChild({ startImmediately: true })
+            )
+            const second = yield* page.close().pipe(
+              Effect.forkChild({ startImmediately: true })
+            )
+            yield* Fiber.join(first)
+            yield* Fiber.join(second)
+            yield* page.close()
+            const closed = yield* page.closed
+            assert(closed._tag === "PageClosed", String(closed))
+            assert.strictEqual(closed.by, "command")
+            assert.strictEqual(closed.reason, "First close")
+          })),
         timeout
       )
 
@@ -584,7 +943,7 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             }"></iframe></main>`
           )
           yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* Browser.newPage()
+            const page = yield* SharedContext.newPage
             yield* page.goto(url, { waitUntil: "load" })
             const acquired = yield* page.capability(Capability.AxTree).pipe(
               Effect.flatMap((tree) => tree.read),
@@ -620,7 +979,7 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
         Effect.gen(function*() {
           const url = yield* fixture(`<p id="t"></p><script>setInterval(() => t.textContent = Date.now(), 50)</script>`)
           yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* Browser.newPage()
+            const page = yield* SharedContext.newPage
             yield* page.goto(url)
             const acquired = yield* page.capability(Capability.Screencast).pipe(Effect.exit)
             if (!(yield* supports("capability.screencast"))) {
@@ -653,7 +1012,7 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             let n = 0; function paint() { t.textContent = ++n; requestAnimationFrame(paint) } paint()
           </script>`)
             yield* Effect.scoped(Effect.gen(function*() {
-              const page = yield* Browser.newPage()
+              const page = yield* SharedContext.newPage
               yield* page.goto(url)
               yield* page.emulate({ viewport: { width: 640, height: 480 } })
               const first = yield* Effect.acquireRelease(Scope.make(), (scope) => Scope.close(scope, Exit.void))
@@ -683,7 +1042,7 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
           const videoSupported = yield* supports("capability.video")
           const url = yield* fixture(`<p id="t"></p><script>setInterval(() => t.textContent = Date.now(), 50)</script>`)
           const recorded = yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* Browser.newPage()
+            const page = yield* SharedContext.newPage
             yield* page.goto(url)
             return yield* Effect.scoped(Effect.gen(function*() {
               const recording = yield* page.capability(Capability.Video)
@@ -708,7 +1067,7 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
           if (!(yield* supports("capability.video"))) return
           const url = yield* fixture(`<p id="t"></p><script>setInterval(() => t.textContent = Date.now(), 50)</script>`)
           yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* Browser.newPage()
+            const page = yield* SharedContext.newPage
             yield* page.goto(url)
             const recording = yield* Effect.scoped(Effect.gen(function*() {
               const recording = yield* page.capability(Capability.Video)
@@ -722,6 +1081,102 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
           }))
         }), timeout)
 
+      it.effect("sizes a recording by default when the page navigates as it is acquired", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("capability.video"))) return
+          const before = yield* fixture(`<p>before</p>`)
+          const after = yield* fixture(
+            `<p id="t"></p><script>setInterval(() => t.textContent = Date.now(), 50)</script>`
+          )
+          const [file, viewport] = yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(before)
+            const recording = yield* Effect.scoped(Effect.gen(function*() {
+              const recording = yield* page.capability(Capability.Video)
+              yield* page.goto(after, { waitUntil: "load" })
+              yield* Effect.sleep("800 millis")
+              return recording
+            }))
+            return [yield* recording.file, yield* page.evaluate(() => [innerWidth, innerHeight])] as const
+          }))
+          const video = JSON.parse(execFileSync(process.env["STRIDER_FFPROBE"]!, [
+            "-v",
+            "error",
+            "-show_streams",
+            "-of",
+            "json",
+            file
+          ], { encoding: "utf8" })).streams[0]
+          console.log("Default video size", JSON.stringify({ viewport, width: video.width, height: video.height }))
+          // The viewport fitted into 800 by 800, scaled down, never up
+          const scale = Math.min(1, 800 / viewport[0]!, 800 / viewport[1]!)
+          assert.closeTo(video.width, viewport[0]! * scale, 2)
+          assert.closeTo(video.height, viewport[1]! * scale, 2)
+        }), timeout)
+
+      it.effect(
+        "records to a path at a size and frame rate where the browser writes one",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("capability.video"))) return
+            const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-video-path-"))
+            yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true })))
+            const target = path.join(directory, "run.webm")
+            const url = yield* fixture(
+              `<p id="t"></p><script>setInterval(() => t.textContent = Date.now(), 50)</script>`
+            )
+            const [file, viewport] = yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              const recording = yield* Effect.scoped(Effect.gen(function*() {
+                const recording = yield* page.capability(Capability.Video, {
+                  path: target,
+                  size: { width: 320, height: 200 },
+                  fps: 10
+                })
+                yield* Effect.sleep("800 millis")
+                return recording
+              }))
+              return [yield* recording.file, yield* page.evaluate(() => [innerWidth, innerHeight])] as const
+            }))
+            assert.strictEqual(file, target)
+            const probe = JSON.parse(execFileSync(process.env["STRIDER_FFPROBE"]!, [
+              "-v",
+              "error",
+              "-count_frames",
+              "-show_streams",
+              "-show_format",
+              "-of",
+              "json",
+              target
+            ], { encoding: "utf8" }))
+            const video = probe.streams[0]
+            console.log(
+              "Video at a size and frame rate",
+              JSON.stringify({
+                viewport,
+                width: video.width,
+                height: video.height,
+                r_frame_rate: video.r_frame_rate,
+                avg_frame_rate: video.avg_frame_rate,
+                frames: video.nb_read_frames,
+                duration: probe.format.duration
+              })
+            )
+            // Firefox 158 fits the page into the size keeping its aspect ratio, without padding: the file touches
+            // the size on one side and is within it on the other
+            assert.isAtMost(video.width, 320)
+            assert.isAtMost(video.height, 200)
+            assert.isTrue(video.width === 320 || video.height === 200)
+            // Its WebM has no duration; 800 milliseconds at 10 frames a second is about 8 frames, where Firefox's
+            // own rate would give several times that
+            assert.isAtLeast(Number(video.nb_read_frames), 4)
+            assert.isAtMost(Number(video.nb_read_frames), 12)
+            assert.deepStrictEqual(fs.readdirSync(directory), ["run.webm"])
+          }),
+        timeout
+      )
+
       it.effect("opens a span per protocol command, under its operation's, when asked", () =>
         Effect.gen(function*() {
           const url = yield* fixture(`<p>traced</p>`)
@@ -734,7 +1189,7 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             }
           })
           yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* Browser.newPage()
+            const page = yield* SharedContext.newPage
             yield* page.goto(url).pipe(Effect.provideService(Browser.TraceProtocolCommands, true))
             yield* page.reload()
           })).pipe(Effect.withTracer(tracer))

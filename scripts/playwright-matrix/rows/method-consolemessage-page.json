@@ -1,0 +1,20 @@
+{
+  "id": "method-consolemessage-page",
+  "upstream": [
+    "method:ConsoleMessage.page"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "ConsoleMessage",
+      "symbol": "ConsoleMessage",
+      "url": "/docs/api/browser/ConsoleMessage#ConsoleMessage"
+    }
+  ],
+  "notes": "Structured event data: `origin` names the page, and `frame` the frame whose document wrote the message.",
+  "capabilities": [
+    "console",
+    "console.frame"
+  ],
+  "requirements": []
+}

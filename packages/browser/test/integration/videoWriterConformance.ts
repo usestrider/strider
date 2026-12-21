@@ -10,12 +10,16 @@ import { execFileSync } from "node:child_process"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import { fileURLToPath } from "node:url"
 import { deflateSync } from "node:zlib"
 import * as BrowserClock from "../../src/internal/browserClock.ts"
 import * as Video from "../../src/internal/video.ts"
 import { lastVideoFrame } from "./videoFrames.ts"
 
-const png = (width: number, height: number, color: readonly number[]) => {
+const png = (width: number, height: number, color: ReadonlyArray<number>) =>
+  pngFromRows(width, height, () => Buffer.from(Array.from({ length: width }, () => color).flat()))
+
+const pngFromRows = (width: number, height: number, rowAt: (y: number) => Buffer) => {
   const chunk = (kind: string, data: Buffer) => {
     const body = Buffer.concat([Buffer.from(kind), data])
     let crc = 0xffffffff
@@ -34,13 +38,48 @@ const png = (width: number, height: number, color: readonly number[]) => {
   header.writeUInt32BE(height, 4)
   header[8] = 8
   header[9] = 2
-  const row = Buffer.concat([Buffer.from([0]), Buffer.from(Array.from({ length: width }, () => color).flat())])
   return Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
     chunk("IHDR", header),
-    chunk("IDAT", deflateSync(Buffer.concat(Array.from({ length: height }, () => row)))),
+    chunk(
+      "IDAT",
+      deflateSync(
+        Buffer.concat(Array.from({ length: height }, (_, y) => Buffer.concat([Buffer.from([0]), rowAt(y)])))
+      )
+    ),
     chunk("IEND", Buffer.alloc(0))
   ])
+}
+
+const textWidth = 1280
+const textHeight = 720
+
+/**
+ * A page of small text: `fixtures/smallText.png`, Chromium's 1280 by 800 headless screenshot of 12 px DejaVu Sans
+ * paragraphs, decoded once. A page scrolled by `scroll` pixels is the 720 rows from that offset.
+ */
+const textPage = (() => {
+  let rendered: Buffer | undefined
+  return (scroll: number) => {
+    rendered ??= execFileSync(process.env["STRIDER_FFMPEG"]!, [
+      "-v",
+      "error",
+      "-i",
+      fileURLToPath(new URL("../fixtures/smallText.png", import.meta.url)),
+      "-f",
+      "rawvideo",
+      "-pix_fmt",
+      "rgb24",
+      "pipe:1"
+    ], { maxBuffer: 1 << 24 })
+    return Buffer.from(rendered.subarray(scroll * textWidth * 3, (scroll + textHeight) * textWidth * 3))
+  }
+})()
+
+const psnr = (a: Buffer, b: Buffer) => {
+  let error = 0
+  for (let i = 0; i < a.length; i++) error += (a[i]! - b[i]!) ** 2
+  return error === 0 ? 100 : 10 * Math.log10((255 * 255) / (error / a.length))
 }
 
 export const writerConformance = (
@@ -48,6 +87,136 @@ export const writerConformance = (
   writer: Layer.Layer<VideoWriter.VideoWriter, never, ChildProcessSpawner.ChildProcessSpawner>
 ) => {
   layer(writer.pipe(Layer.provide(NodeServices.layer)), { excludeTestServices: true })((it) => {
+    it.effect(
+      `${name} constant-rate output lasts through the stop timestamp`,
+      () =>
+        Effect.gen(function*() {
+          const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-writer-cfr-stop-"))
+          yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true })))
+          const encoder = yield* VideoWriter.VideoWriter
+          const data = png(2, 2, [255, 0, 0])
+          const file = yield* encoder.write(
+            Stream.fromIterable([0, 237, 4127]).pipe(Stream.map((at) => ({
+              at: at * 1e6,
+              format: "png" as const,
+              width: 2,
+              height: 2,
+              data
+            }))),
+            { path: path.join(directory, "constant.webm"), width: 2, height: 2, fps: 10 }
+          )
+          const probe = JSON.parse(execFileSync(process.env["STRIDER_FFPROBE"]!, [
+            "-v",
+            "error",
+            "-show_frames",
+            "-show_format",
+            "-of",
+            "json",
+            file
+          ], { encoding: "utf8" }))
+          const times = probe.frames.map((frame: { best_effort_timestamp_time: string }) =>
+            Number(frame.best_effort_timestamp_time)
+          )
+          assert.strictEqual(times[0], 0)
+          for (let index = 1; index < times.length; index++) {
+            assert.closeTo(times[index] - times[index - 1], 0.1, 0.001)
+          }
+          assert.isAtLeast(Number(probe.format.duration), 4.127, "the final picture lasts until stop")
+          assert.isBelow(Number(probe.format.duration), 4.227, "at most one output frame extends past stop")
+        }),
+      60_000
+    )
+
+    it.effect(
+      `${name} drops faster source frames while keeping constant output timing`,
+      () =>
+        Effect.gen(function*() {
+          const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-writer-cfr-fast-"))
+          yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true })))
+          const encoder = yield* VideoWriter.VideoWriter
+          const data = png(2, 2, [255, 0, 0])
+          const file = yield* encoder.write(
+            Stream.fromIterable(Array.from({ length: 51 }, (_, index) => index * 20)).pipe(Stream.map((at) => ({
+              at: at * 1e6,
+              format: "png" as const,
+              width: 2,
+              height: 2,
+              data
+            }))),
+            { path: path.join(directory, "constant.webm"), width: 2, height: 2, fps: 10 }
+          )
+          const probe = JSON.parse(execFileSync(process.env["STRIDER_FFPROBE"]!, [
+            "-v",
+            "error",
+            "-show_frames",
+            "-show_format",
+            "-of",
+            "json",
+            file
+          ], { encoding: "utf8" }))
+          const times = probe.frames.map((frame: { best_effort_timestamp_time: string }) =>
+            Number(frame.best_effort_timestamp_time)
+          )
+          assert.strictEqual(times[0], 0)
+          for (let index = 1; index < times.length; index++) {
+            assert.closeTo(times[index] - times[index - 1], 0.1, 0.001)
+          }
+          assert.isAtLeast(times.length, 10)
+          assert.isAtMost(
+            times.length,
+            11,
+            `50 fps input is reduced to 10 fps output: ${JSON.stringify({ times, duration: probe.format.duration })}`
+          )
+          assert.isAtLeast(Number(probe.format.duration), 1)
+          assert.isAtMost(Number(probe.format.duration), 1.1, "at most one output frame extends past stop")
+        }),
+      60_000
+    )
+
+    for (
+      const scenario of [
+        { name: "stop on a slot boundary", fps: 10, input: [0, 1000], slots: 10 },
+        { name: "single image", fps: 10, input: [0], slots: 1 },
+        { name: "fractional frame rate", fps: 12.5, input: [0, 237, 1000], slots: 13 },
+        { name: "fractional slots between milliseconds", fps: 30000 / 1001, input: [0, 237, 1000], slots: 30 }
+      ]
+    ) {
+      it.effect(`${name} resamples ${scenario.name}`, () =>
+        Effect.gen(function*() {
+          const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-writer-edge-"))
+          yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true })))
+          const encoder = yield* VideoWriter.VideoWriter
+          const data = png(2, 2, [255, 0, 0])
+          const file = yield* encoder.write(
+            Stream.fromIterable(scenario.input).pipe(Stream.map((at) => ({
+              at: at * 1e6,
+              format: "png" as const,
+              width: 2,
+              height: 2,
+              data
+            }))),
+            { path: path.join(directory, "edge.webm"), width: 2, height: 2, fps: scenario.fps }
+          )
+          const probe = JSON.parse(execFileSync(process.env["STRIDER_FFPROBE"]!, [
+            "-v",
+            "error",
+            "-show_frames",
+            "-show_format",
+            "-of",
+            "json",
+            file
+          ], { encoding: "utf8" }))
+          const times = probe.frames.map((frame: { best_effort_timestamp_time: string }) =>
+            Number(frame.best_effort_timestamp_time)
+          )
+          assert.strictEqual(times.length, scenario.slots + 1, JSON.stringify(times))
+          for (let index = 0; index < times.length; index++) {
+            assert.closeTo(times[index], index / scenario.fps, 0.001)
+          }
+          assert.closeTo(Number(probe.format.duration), scenario.slots / scenario.fps, 0.002)
+        }), 60_000)
+    }
+
     it.effect(
       `${name} validates the final picture after a delayed first frame`,
       () =>
@@ -290,6 +459,59 @@ export const writerConformance = (
           }
         }),
       60_000
+    )
+
+    it.effect(
+      `${name} keeps small text legible at desktop size`,
+      () =>
+        Effect.gen(function*() {
+          const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-writer-quality-"))
+          yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true })))
+          const encoder = yield* VideoWriter.VideoWriter
+          const scrolls = [0, 0, 5, 11, 17, 17, 29, 40]
+          const sources = scrolls.map(textPage)
+          const started = Date.now()
+          const file = yield* encoder.write(
+            Stream.fromIterable(sources).pipe(Stream.map((pixels, index) => ({
+              at: index * 150e6,
+              format: "png" as const,
+              width: textWidth,
+              height: textHeight,
+              data: pngFromRows(
+                textWidth,
+                textHeight,
+                (y) => pixels.subarray(y * textWidth * 3, (y + 1) * textWidth * 3)
+              )
+            }))),
+            { path: path.join(directory, "quality.webm"), width: textWidth, height: textHeight }
+          )
+          const elapsed = Date.now() - started
+          const decoded = execFileSync(process.env["STRIDER_FFMPEG"]!, [
+            "-v",
+            "error",
+            "-i",
+            file,
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1"
+          ], { maxBuffer: 1 << 28 })
+          const frameBytes = textWidth * textHeight * 3
+          assert.strictEqual(decoded.length, frameBytes * sources.length)
+          const scores = sources.map((source, index) =>
+            psnr(source, decoded.subarray(index * frameBytes, (index + 1) * frameBytes))
+          )
+          const worst = Math.min(...scores)
+          console.log(
+            `video quality ${name}: encode ${elapsed} ms, ${fs.statSync(file).size} bytes, ` +
+              `PSNR worst ${worst.toFixed(2)} dB, per frame ${scores.map((score) => score.toFixed(1)).join(" ")}`
+          )
+          assert.isAbove(worst, 30, "every decoded frame is close to its source")
+        }),
+      120_000
     )
   })
 }

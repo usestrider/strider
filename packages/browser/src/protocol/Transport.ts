@@ -33,7 +33,10 @@ import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
+import * as Diagnostics from "../Diagnostics.ts"
+import * as EndpointSource from "../internal/endpointSource.ts"
 import * as Link from "../internal/link.ts"
+import * as Redaction from "../internal/redaction.ts"
 
 /**
  * A browser connection's messages, in both directions.
@@ -322,6 +325,10 @@ const decoder = new TextDecoder()
  * `openTimeout`. The connection is lost when either side closes it. Closing the scope closes it with code
  * 1000. A message sent while the WebSocket is closing fails rather than vanish.
  *
+ * A URL can carry a credential, and a WebSocket's own error can name its URL. The errors show each URL as the
+ * diagnostics preset in effect at the connect allows: under `"strict"`, the default, without credentials and with
+ * each query value `REDACTED`; under `"local"`, whole.
+ *
  * **Gotchas**
  *
  * The constructor decides the largest message the connection accepts. Node's built-in WebSocket, which
@@ -349,6 +356,8 @@ export const webSocket: (
 ) => Effect.Effect<Transport, TransportError, Scope.Scope | Socket.WebSocketConstructor> = Effect.fnUntraced(
   function*(url: string, options?: WebSocketOptions | undefined) {
     const construct = yield* Socket.WebSocketConstructor
+    const preset = yield* Diagnostics.CurrentPreset
+    const hidden = (yield* EndpointSource.Variable) !== undefined
     const timeout = options?.openTimeout ?? "10 seconds"
     const headers = options?.headers === undefined ? undefined : Object.fromEntries(
       Object.entries(options.headers).map((
@@ -369,13 +378,20 @@ export const webSocket: (
     )
     const reader = yield* socket.reader.pipe(
       Effect.mapError((error) =>
-        new TransportError({ reason: new ConnectFailed({ description: openFailure(error.reason, timeout) }) })
+        new TransportError({
+          reason: new ConnectFailed({
+            description: hidden
+              ? openFailureWithoutText(error.reason, timeout)
+              : Redaction.text(openFailure(error.reason, timeout), preset)
+          })
+        })
       )
     )
     const writer = yield* socket.writer
     const opened = ws!
     const link = yield* Link.make()
-    const remote = (description: string) => new ConnectionLost({ initiator: "remote", description })
+    const remote = (description: string) =>
+      new ConnectionLost({ initiator: "remote", description: Redaction.text(description, preset) })
 
     // Added after the reader, so it runs before the reader's release: the loss is this side's, never the close
     // the release reports to the reader.
@@ -401,14 +417,18 @@ export const webSocket: (
         })
       ),
       Effect.forever,
-      Effect.catch((error) => Effect.sync(() => link.lose(remote(lostWith(error.reason))))),
+      Effect.catch((error) =>
+        Effect.sync(() => link.lose(remote(hidden ? lostWithoutText(error.reason) : lostWith(error.reason))))
+      ),
       Effect.forkScoped
     )
 
     const sendFailed = (error: Socket.SocketError) =>
       Effect.suspend(() => {
         const cause = error.reason._tag === "SocketWriteError" ? error.reason.cause : error.reason
-        link.lose(remote(`Sending failed: ${describe(cause)}`))
+        link.lose(
+          remote(hidden ? `Sending failed${EndpointSource.detail(cause)}` : `Sending failed: ${describe(cause)}`)
+        )
         return Effect.fail(new TransportError({ reason: link.lost()! }))
       })
 
@@ -466,6 +486,20 @@ const lostWith = (reason: Socket.SocketErrorReason): string => {
   }
 }
 
+/** `lostWith`, with only what can't quote the endpoint: the close's code, or the error's. */
+const lostWithoutText = (reason: Socket.SocketErrorReason): string =>
+  reason._tag === "SocketCloseError"
+    ? `The WebSocket closed with code ${reason.code}`
+    : `The WebSocket failed${EndpointSource.detail(reason)}`
+
+/** `openFailure`, with only what can't quote the endpoint. */
+const openFailureWithoutText = (reason: Socket.SocketErrorReason, timeout: Duration.Input): string => {
+  if (reason._tag === "SocketCloseError") return `${lostWithoutText(reason)} before opening`
+  return reason._tag === "SocketOpenError" && reason.kind === "Timeout"
+    ? openFailure(reason, timeout)
+    : `The connection failed${EndpointSource.detail(reason)}`
+}
+
 /**
  * Reason for a connection that couldn't be made: refused, rejected at the handshake, or not open in time.
  *
@@ -488,7 +522,7 @@ export class ConnectFailed extends Schema.Error<ConnectFailed>("@usestrider/brow
  * **Details**
  *
  * `initiator` is `"local"` when this side closed it, by closing the transport's scope, and `"remote"` when the
- * browser closed it, exited or broke it. `description` says how.
+ * browser closed it, exited, or broke it. `description` says how.
  *
  * @stability experimental
  * @category reasons

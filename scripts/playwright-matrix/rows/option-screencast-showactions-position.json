@@ -1,0 +1,46 @@
+{
+  "status": "has",
+  "api": [
+    {
+      "module": "Capability",
+      "symbol": "OverlayControl",
+      "url": "/docs/api/browser/Capability#OverlayControl"
+    }
+  ],
+  "notes": "position takes the same six values, top-right by default.",
+  "capabilities": [
+    "capability.overlay"
+  ],
+  "id": "option-screencast-showactions-position",
+  "upstream": [
+    "method:Screencast.showActions"
+  ],
+  "option": "position",
+  "requirements": [],
+  "valueCoverage": [
+    {
+      "value": "bottom",
+      "status": "has"
+    },
+    {
+      "value": "bottom-left",
+      "status": "has"
+    },
+    {
+      "value": "bottom-right",
+      "status": "has"
+    },
+    {
+      "value": "top",
+      "status": "has"
+    },
+    {
+      "value": "top-left",
+      "status": "has"
+    },
+    {
+      "value": "top-right",
+      "status": "has"
+    }
+  ]
+}

@@ -4,6 +4,10 @@
  * Input to one page is sent in order, one gesture at a time. Holding a button is scoped, and the button is released
  * on failure and interruption, as a held key is.
  *
+ * Input goes to the element under its point, in the page or in a frame, a cross-site frame included, even one that
+ * has just loaded and not drawn yet. While a button is held, mouse input goes to the frame that got the press, so a
+ * release outside it still reaches it, until that frame goes away; the wheel goes by its point.
+ *
  * @stability unstable
  * @since 0.1.0
  */
@@ -32,13 +36,16 @@ export interface Point {
 }
 
 /**
- * A mouse button.
+ * A mouse button. `"back"` and `"forward"` are the side buttons a page sees as `MouseEvent.button` 3 and 4. After
+ * their mouse events, Chromium goes back or forward in the page's history, as with a real mouse, unless a `mouseup`
+ * listener cancels the event; Firefox leaves the history alone. Stock WebKit can't send them
+ * (`input.sideButtons`).
  *
  * @stability unstable
  * @category models
  * @since 0.1.0
  */
-export type Button = "left" | "right" | "middle"
+export type Button = "left" | "right" | "middle" | "back" | "forward"
 
 /**
  * Settings for moving the pointer.
@@ -77,9 +84,17 @@ export interface ClickOptions {
    */
   readonly clickCount?: number | undefined
   /**
-   * Modifiers held for the click.
+   * How many move events to send on the way from the pointer's position, the last of them at the point, before the
+   * press.
    *
-   * @default none
+   * @default 1
+   */
+  readonly steps?: number | undefined
+  /**
+   * The modifiers the click has: exactly these, replacing the ones held, which are released before it and pressed
+   * again after. Leave it out to carry the modifiers held; `[]` has none, even while Shift is held.
+   *
+   * @default the modifiers held
    */
   readonly modifiers?: ReadonlyArray<Keyboard.Modifier> | undefined
 }
@@ -143,6 +158,11 @@ export interface Mouse {
   /**
    * Moves the pointer to a point.
    *
+   * **Gotchas**
+   *
+   * On Firefox, while a button pressed in a cross-site frame is held, a move outside that frame isn't sent: the
+   * frame sees no moves there, and the release is sent at the pointer's last point inside the frame.
+   *
    * **Example** (Hovering over a chart)
    *
    * ```ts import.meta.vitest
@@ -160,11 +180,20 @@ export interface Mouse {
     options?: MoveOptions | undefined
   ): Effect.Effect<void, MouseError | Target.TargetGone | Deadline.Timeout>
   /**
-   * Moves the pointer to a point and clicks there, with no checks first: there is no element to check. With a
-   * modifier held or asked for, it fails with `Unsupported` on a backend whose pointer can't carry one
-   * (`input.pointerModifiers`).
+   * Moves the pointer to a point and clicks there, with no checks first: there is no element to check. When the
+   * click has a modifier, which is one in its `modifiers` or, without `modifiers`, one held, it fails with
+   * `Unsupported` on a backend whose pointer can't carry one (`input.pointerModifiers`), and with the `"back"` or `"forward"` button on one that can't send it
+   * (`input.sideButtons`). After a back or forward click, Chromium goes back or forward in the page's history unless
+   * a `mouseup` listener cancels the event.
    *
    * **Gotchas**
+   *
+   * A click that fails, or is cut short, after it may have pressed a button leaves that button's release to the next
+   * gesture: when the browser didn't confirm the release, it is sent again before that gesture, which can deliver
+   * one extra `mouseup` to a page that already got the first.
+   *
+   * A click whose `modifiers` left out held modifier keys released them before it; when it fails, it presses them
+   * again at once, along with the button's release, rather than waiting for the next gesture.
    *
    * On Chromium, a click sent before the page has rendered is lost, and it still succeeds. `page.goto` returns at
    * commit by default, so a click straight after it can be lost: wait for `load` and for something on the page
@@ -188,7 +217,15 @@ export interface Mouse {
   ): Effect.Effect<void, MouseError | Target.TargetGone | Deadline.Timeout>
   /**
    * Presses a button at the pointer and holds it until the returned handle is released or its scope closes, so
-   * moves meanwhile are a drag.
+   * moves meanwhile are a drag. The `"back"` and `"forward"` buttons fail with `Unsupported` on a backend that can't
+   * send them (`input.sideButtons`).
+   *
+   * **Gotchas**
+   *
+   * On Firefox, while a button pressed in a cross-site frame is held, a move outside that frame isn't sent: the
+   * frame sees no moves there, and the release is sent at the pointer's last point inside the frame.
+   *
+   * On macOS Chromium, wait at least 150 ms after pressing on selected text before the first held move to drag it.
    *
    * **Example** (Drawing a line on a canvas)
    *
@@ -208,6 +245,11 @@ export interface Mouse {
   hold(button: Button): Effect.Effect<HeldButton, MouseError | Target.TargetGone | Deadline.Timeout, Scope.Scope>
   /**
    * Scrolls by a delta in CSS pixels, at the pointer's position.
+   *
+   * **Details**
+   *
+   * The wheel goes to what is under the pointer, even while a button is held, as a browser sends it, a cross-site
+   * frame included.
    *
    * **Example** (Zooming a map with the wheel)
    *

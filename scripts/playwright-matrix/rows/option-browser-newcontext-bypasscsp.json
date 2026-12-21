@@ -1,0 +1,26 @@
+{
+  "id": "option-browser-newcontext-bypasscsp",
+  "upstream": [
+    "method:Browser.newContext"
+  ],
+  "option": "bypassCSP",
+  "status": "has",
+  "api": [
+    {
+      "module": "UserContext",
+      "symbol": "Options",
+      "url": "/docs/api/browser/UserContext#Options"
+    }
+  ],
+  "notes": "Set for the context's life; refused as Unsupported where the backend can't bypass a policy.",
+  "capabilities": [
+    "bypassCSP"
+  ],
+  "requirements": [
+    {
+      "capability": "bypassCSP",
+      "file": "packages/browser/src/internal/bidiAdapter.ts",
+      "quote": "entry(\"bypassCSP\", \"unsupported\", [\"Firefox doesn't implement browsingContext.setBypassCSP\"])"
+    }
+  ]
+}

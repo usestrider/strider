@@ -34,10 +34,24 @@ layer(VitestBrowser.layer(ChromiumLive), { excludeTestServices: true })("checkou
 })
 ```
 
-Call `VitestBrowser.withTest(context)` inside each callback and retry to capture its identity, attempt and attachment
+Call `VitestBrowser.withTest(context)` inside each callback and retry to capture its identity, attempt, and attachment
 owner. It works over the shared browser layer and with a per-effect browser layer in either composition order.
 Complete bound attachments before the callback ends: Vitest does not guarantee that later artifacts reach reporters. Without binding, the layer uses Vitest's global current-test lookup,
 which supports sequential tests only; concurrent callbacks can read another test's identity or attach to it.
+
+`ScreenshotBaseline.toMatch` compares a page's screenshot with a PNG baseline beside the test file, following
+Vitest's `-u`; [Screenshot baselines](https://usestrider.dev/docs/tools/screenshot-baselines) covers it.
+
+```ts
+yield * page.pipe(ScreenshotBaseline.toMatch("checkout", { maxDiffPixels: 20 }))
+```
+
+`SnapshotBaseline.toMatch` compares bytes, such as a PDF, with a baseline file the same way: a `.png` name by its
+pixels, any other byte for byte; [Snapshot baselines](https://usestrider.dev/docs/tools/snapshot-baselines) covers it.
+
+```ts
+yield * SnapshotBaseline.toMatch(yield * page.pdf(), "invoice.pdf")
+```
 
 [Tests with Vitest](https://usestrider.dev/docs/tools/testing) covers concurrent pages, attaching files to a test, and a
 fake browser for events. The source is at https://github.com/usestrider/strider.
@@ -62,7 +76,7 @@ binding returns. Successful callbacks retain no archives. A failing scope stages
 a callback that recovers deletes the staged archive. Keep the binding inside the scope owning the targets for
 export before cleanup; targets whose scopes already succeeded and closed are exported from retained recordings
 if the callback later fails. Tracing failures warn and preserve the test result. Existing/default/reclaimed
-contexts, failures outside the bound effect and hard process termination are outside automatic capture.
+contexts, failures outside the bound effect, and hard process termination are outside automatic capture.
 
 `TestRun.TestInfo.repeat` is the zero-based repetition, separate from the retry attempt. Constructors and
 decoding default it to zero when omitted. Bind every retry and repeat with `withTest(context)` to capture

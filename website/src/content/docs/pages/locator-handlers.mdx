@@ -1,0 +1,101 @@
+---
+title: Overlay handlers
+description: A locator handler dismisses an overlay that covers an element before an action or assertion checks it.
+order: 4
+---
+
+An occasional consent prompt can cover an element while an action waits for it. A scoped locator handler dismisses
+the prompt before actionability or waiting assertion checks, including their retries.
+
+## Registering a handler
+
+Register the overlay's locator on its own page, then perform the steps that might meet it:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const openProducts = Effect.fn("openProducts")(function*(page: Page.Page) {
+  yield* page.addLocatorHandler(
+    page.getByRole("dialog", { name: "Cookies" }),
+    () => page.getByRole("button", { name: "Accept" }).click()
+  )
+  yield* page.getByRole("link", { name: "Products" }).click()
+})
+```
+
+Registration requires a scope and ends with it. It also affects locators and effects created before registration.
+Other pages and contexts keep their ordinary execution. Registration does not start a background overlay watcher;
+actionability and page/locator matcher checks trigger it. Generic [effect polling](/docs/pages/expectations#expecting-anything) does not identify a page and does not invoke handlers for ordinary reads. Reads such as a locator's [text](/docs/pages/locators) and
+[low-level keyboard and mouse input](/docs/pages/actions#the-keyboard-and-the-mouse) do not invoke it.
+
+Callbacks run one at a time per page. Actions and assertions inside a callback, including joined child fibers,
+do not invoke handlers. Keep each callback self-contained and join its work: detached work is outside the
+handler's lifetime guarantee. A callback may navigate or change focus and pointer position; the triggering
+operation resolves its target again afterward.
+
+## Invocation limits and removal
+
+By default, a handler can run any number of times, and its triggering check waits for the overlay to disappear
+afterward. Use a positive integer invocation limit, or skip disappearance waiting for a trigger that stays visible.
+A handler that skips it runs at most once per action attempt and once per assertion check, rather than before every
+check. An action runs it again when it tries again: its last check before input found the target not ready, or its
+input guard stopped the gesture before the page saw it. An assertion's check after the callback runs without it, and a
+later check runs it again if its trigger is visible:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const prepareCheckout = Effect.fn("prepareCheckout")(function*(page: Page.Page) {
+  const handler = yield* page.addLocatorHandler(
+    page.locator("body"),
+    () => page.getByRole("button", { name: "Dismiss tips" }).click(),
+    {
+      times: 1,
+      noWaitAfter: true
+    }
+  )
+  yield* page.getByRole("button", { name: "Checkout" }).click()
+  yield* handler.remove
+})
+```
+
+Early removal is idempotent. It disables future selections while an already selected callback and its default
+hidden wait can finish. Closing the registration's scope interrupts that callback and prevents its triggering
+operation from succeeding. The last invocation still waits for disappearance unless that wait was disabled.
+
+## Failures and deadlines
+
+Waiting for another handler, running the callback, waiting for the trigger to disappear, and resuming the action or
+assertion all share one deadline. When a locator action runs out of time at one of those waits, its timeout hint
+says which wait ended and names the trigger if the handler had already started. A timeout from a step inside a
+callback keeps its evidence and receives the enclosing action or assertion's normal timeout attribution.
+When the assertion's own deadline passes while a callback or another handler runs, the assertion fails with an
+expectation failure and what it observed; when a callback runs out of a shorter deadline it set itself, the assertion
+fails with that `Timeout`. When the deadline passes while the assertion waits for a handler's trigger to disappear,
+the expectation failure's `handlerTrigger` names that trigger and its message says it was waiting for it.
+
+Other typed callback failures (not a `Timeout` or `TargetGone`, which pass through as themselves) immediately fail the action with a handler-failure reason, or the assertion with
+its handler-failure field. The original error retains its identity and custom fields in process; serialized
+diagnostics are a projection, not lossless transport of arbitrary error values. Defects and interruption remain
+causes. See [error handling](/docs/errors) and [deadlines](/docs/deadlines).
+
+To get the original error back, read it from the reason:
+
+```ts
+import { Locator } from "@usestrider/browser"
+import { Effect } from "effect"
+
+export const submit = Effect.fn("submit")(function*(button: Locator.Locator) {
+  yield* button.click().pipe(
+    Effect.catchTag(
+      "LocatorError",
+      (error) =>
+        error.reason._tag === "LocatorHandlerFailed"
+          ? Effect.logWarning("handler failed", error.reason.error)
+          : Effect.fail(error)
+    )
+  )
+})
+```

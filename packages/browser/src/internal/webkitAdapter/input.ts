@@ -8,11 +8,13 @@ import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import * as Automation from "../../webkit-automation-protocol/Automation.ts"
 import * as Runtime from "../../webkit-stock-protocol/Runtime.ts"
-import type * as Adapter from "../adapter.ts"
+import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as Keys from "../keys.ts"
 import type * as WebKitAutomation from "../webkitAutomation.ts"
 import { automationOf, pageHandleOf, processOfContext, resultOf, settleDialog } from "./automation.ts"
-import { answered, documentOf, type FrameEntry, pageOf, type State, targetOf } from "./state.ts"
+import { waitFrameDiscovery } from "./frameDiscovery.ts"
+import { answered, closingReason, documentOf, type FrameEntry, pageOf, type State, targetOf } from "./state.ts"
 
 // ── Input ─────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -37,12 +39,50 @@ const virtualKeys: Readonly<Record<string, Automation.VirtualKey>> = {
   Insert: "Insert",
   ...Object.fromEntries(Array.from({ length: 12 }, (_, index) => [`F${index + 1}`, `Function${index + 1}`]))
 } as Readonly<Record<string, Automation.VirtualKey>>
-const heldKeys = (modifiers: Adapter.Modifiers): Array<Automation.VirtualKey> => [
-  ...(modifiers.shift ? ["Shift" as const] : []),
-  ...(modifiers.control ? ["Control" as const] : []),
-  ...(modifiers.alt ? ["Alternate" as const] : []),
-  ...(modifiers.meta ? ["Meta" as const] : [])
+// Automation's keys for the codes that tell a key apart from its key: the right-hand modifiers and the numeric
+// keypad, which WebKitGTK types with Num Lock on
+const virtualCodes = {
+  ShiftRight: "ShiftRight",
+  ControlRight: "ControlRight",
+  AltRight: "AlternateRight",
+  MetaRight: "MetaRight",
+  ...Object.fromEntries(Array.from({ length: 10 }, (_, digit) => [`Numpad${digit}`, `NumberPad${digit}`])),
+  NumpadMultiply: "NumberPadMultiply",
+  NumpadAdd: "NumberPadAdd",
+  NumpadSubtract: "NumberPadSubtract",
+  NumpadDecimal: "NumberPadDecimal",
+  NumpadDivide: "NumberPadDivide"
+} as Readonly<Record<string, Automation.VirtualKey>>
+// Each modifier's two keys, by code, as Automation names them
+const sides: ReadonlyArray<
+  readonly [
+    flag: keyof Adapter.Modifiers,
+    left: string,
+    right: string,
+    keys: readonly [Automation.VirtualKey, Automation.VirtualKey]
+  ]
+> = [
+  ["shift", "ShiftLeft", "ShiftRight", ["Shift", "ShiftRight"]],
+  ["control", "ControlLeft", "ControlRight", ["Control", "ControlRight"]],
+  ["alt", "AltLeft", "AltRight", ["Alternate", "AlternateRight"]],
+  ["meta", "MetaLeft", "MetaRight", ["Meta", "MetaRight"]]
 ]
+/**
+ * The modifiers held, as Automation's keys: each side of a modifier that is held, so a state names both while both
+ * are, and the left where a flag is set with neither key held. A state naming one side only would release the other.
+ */
+const heldKeys = (modifiers: Adapter.Modifiers, held: ReadonlyMap<string, number>): Array<Automation.VirtualKey> =>
+  sides.flatMap(([flag, left, right, [leftKey, rightKey]]) => {
+    if (!modifiers[flag]) return []
+    const both = [...(held.has(left) ? [leftKey] : []), ...(held.has(right) ? [rightKey] : [])]
+    return both.length === 0 ? [leftKey] : both
+  })
+const modifierCodes = new Set(sides.flatMap(([, left, right]) => [left, right]))
+/**
+ * The modifier keys each page holds, by code, across sequences, as `keyboard.hold` leaves them: how many keydowns
+ * of each code are still down, so a keyup of a key held twice, or pressed while held, keeps its side.
+ */
+const modifiersHeld = new WeakMap<object, Map<string, number>>()
 const capitalized = (button: string) => (button.charAt(0).toUpperCase() + button.slice(1)) as Automation.MouseButton
 const heldButton = (buttons: number): Automation.MouseButton | undefined =>
   buttons & 1
@@ -66,57 +106,77 @@ const source = (kind: "Mouse" | "Keyboard" | "Wheel") =>
  */
 export const dispatchInputLaunched = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, events: ReadonlyArray<Adapter.InputEvent>) {
-    const page = yield* pageOf(state, id)
+    // Whatever fails before the first sequence is written sent nothing
+    const page = yield* pageOf(state, id).pipe(Effect.mapError(Adapter.unsent))
     // What Automation can't type is refused before anything is sent
     for (const event of events) {
       if (event._tag === "Touch") {
-        return yield* Effect.fail(
+        return yield* Effect.fail(Adapter.unsent(
           Kit.unsupported("input.touch", "WebKitGTK builds its Automation without touch (QUIRKS.md, Q214)")
-        )
+        ))
+      }
+      if (event._tag === "Key" && Keys.mediaKeys.has(event.code)) {
+        return yield* Effect.fail(Adapter.unsent(
+          Kit.unsupported("input.mediaKeys", `stock WebKit's Automation has no key for ${event.code}`)
+        ))
+      }
+      if (event._tag === "Key" && event.code === "NumpadEnter") {
+        return yield* Effect.fail(Adapter.unsent(
+          Kit.unsupported("input.keyboardLayout", "stock WebKit's Automation has one Enter key, the main one")
+        ))
       }
       if (event._tag === "Key" && virtualKeys[event.key] === undefined && [...event.key].length !== 1) {
-        return yield* Effect.fail(
+        return yield* Effect.fail(Adapter.unsent(
           Kit.unsupported(
             "input.keyboardLayout",
             `stock WebKit's Automation types characters and named keys, not ${event.key}`
           )
-        )
+        ))
       }
     }
-    const handle = yield* pageHandleOf(state, page)
-    const process = yield* processOfContext(state, page.context)
+    const handle = yield* pageHandleOf(state, page).pipe(Effect.mapError(Adapter.unsent))
+    let down = modifiersHeld.get(page)
+    if (down === undefined) modifiersHeld.set(page, down = new Map())
+    const process = yield* processOfContext(state, page.context).pipe(Effect.mapError(Adapter.unsent))
     let wheel = state.wheelStates.get(process.key)
     if (wheel === undefined) state.wheelStates.set(process.key, wheel = { width: 0, height: 0 })
-    // The events up to text to insert, as one sequence: a sequence's end forgets a click, so a second click
-    // in another is never a double click (QUIRKS.md, Q223)
+    // The events as one sequence: a sequence's end forgets a click, so a second click in another is never a
+    // double click (QUIRKS.md, Q223)
     let steps: Array<ReadonlyArray<Record<string, unknown>>> = []
     const flush = Effect.suspend(() => {
       if (steps.length === 0) return Effect.void
       const sent = steps
       steps = []
-      return automationOf(
-        process,
-        Automation.performInteractionSequence({
-          handle,
-          inputSources: (["Keyboard", "Mouse", "Wheel"] as const).map(source),
-          steps: sent.map((states) => ({ states: states as unknown as Array<Automation.InputSourceState> }))
-        })
-      ).pipe(Effect.andThen(settleDialog(state, page, handle, process)))
+      return Automation.performInteractionSequence({
+        handle,
+        inputSources: (["Keyboard", "Mouse", "Wheel"] as const).map(source),
+        steps: sent.map((states) => ({ states: states as unknown as Array<Automation.InputSourceState> }))
+      }).pipe(
+        Protocol.on(process.automation),
+        // The sequence names only the page's window, so a window Automation no longer has is the page gone, as when
+        // a press whose handler closes the page leaves its release. The page's own end may not have been seen yet
+        Effect.mapError((error) =>
+          error.reason._tag === "Rejected" && error.reason.reason === "NoSuchTarget"
+            ? Kit.gone(
+              { _tag: "Page", id: page.id },
+              state.endedPages.get(page.id) ?? closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
+            )
+            : Kit.protocolError(error)
+        ),
+        Effect.andThen(settleDialog(state, page, handle, process))
+      )
     })
-    const insert = (interactions: ReadonlyArray<Automation.KeyboardInteraction>) =>
-      automationOf(process, Automation.performKeyboardInteractions({ handle, interactions: [...interactions] }))
-        .pipe(Effect.andThen(settleDialog(state, page, handle, process)))
     for (const event of events) {
       switch (event._tag) {
         case "Mouse": {
           // A state makes an event only when it names its interaction; the button is the one it moves
           const button = event.button === "none" ? heldButton(event.buttons) : capitalized(event.button)
           steps.push([
-            { sourceId: "keyboard", pressedVirtualKeys: heldKeys(event.modifiers) },
+            { sourceId: "keyboard", pressedVirtualKeys: heldKeys(event.modifiers, down) },
             {
               sourceId: "mouse",
               origin: "Viewport",
-              location: { x: Math.round(event.x), y: Math.round(event.y) },
+              location: { x: event.x, y: event.y },
               mouseInteraction: event.type === "move" ? "Move" : event.type === "down" ? "Down" : "Up",
               ...(button === undefined ? {} : { pressedButton: button })
             }
@@ -127,19 +187,24 @@ export const dispatchInputLaunched = Effect.fnUntraced(
           wheel.width += Math.round(event.deltaX)
           wheel.height += Math.round(event.deltaY)
           steps.push([
-            { sourceId: "keyboard", pressedVirtualKeys: heldKeys(event.modifiers) },
+            { sourceId: "keyboard", pressedVirtualKeys: heldKeys(event.modifiers, down) },
             {
               sourceId: "wheel",
               origin: "Viewport",
-              location: { x: Math.round(event.x), y: Math.round(event.y) },
+              location: { x: event.x, y: event.y },
               delta: { width: wheel.width, height: wheel.height }
             }
           ])
           break
         case "Key": {
-          const named = virtualKeys[event.key]
-          const held = heldKeys(event.modifiers)
+          const named = virtualCodes[event.code] ?? virtualKeys[event.key]
           const pressed = event.type === "down"
+          if (modifierCodes.has(event.code)) {
+            const count = (down.get(event.code) ?? 0) + (pressed ? 1 : -1)
+            if (count > 0) down.set(event.code, count)
+            else down.delete(event.code)
+          }
+          const held = heldKeys(event.modifiers, down)
           steps.push([{
             sourceId: "keyboard",
             pressedVirtualKeys: pressed && named !== undefined && !held.includes(named) ? [...held, named] : held,
@@ -147,29 +212,23 @@ export const dispatchInputLaunched = Effect.fnUntraced(
           }])
           break
         }
-        case "InsertText": {
-          yield* flush
-          // WebKitGTK types no newline: each is pressed as Enter (QUIRKS.md, Q223)
-          const lines = event.text.split(/\r\n|\r|\n/)
-          yield* insert(lines.flatMap((line, index): Array<Automation.KeyboardInteraction> => [
-            ...(index === 0 ? [] : [{ type: "InsertByKey", key: "Enter" } as Automation.KeyboardInteraction]),
-            ...(line === "" ? [] : [{ type: "InsertByKey", text: line } as Automation.KeyboardInteraction])
-          ]))
-          break
-        }
+        case "InsertText":
+          // Automation inserts text only by key: L1 inserts it through the engine (`textInsertion`)
+          return yield* Effect.die(new Error("Stock WebKit inserts text through the engine, never as input"))
       }
     }
     yield* flush
+    if (page.target !== undefined) yield* waitFrameDiscovery(state, page.target)
   }
 )
 
 // ── Frames and nodes ──────────────────────────────────────────────────────────────────────────────────────
 
 // A frame's Automation handle: the main frame's is "", a child's found among its parent's children by its
-// window mark (QUIRKS.md, Q228); page pairing remains separate (Q219)
+// window mark (QUIRKS.md, Q228). The page handle is confirmed separately in automation.ts.
 const mainFrameHandle = "" as Automation.FrameHandle
 /** The page's world of a frame's current document. */
-const pageWorldOf = (frame: FrameEntry) =>
+export const pageWorldOf = (frame: FrameEntry) =>
   [...(frame.document?.realms ?? [])].find((each) =>
     each.world._tag === "Main" && !each.ended && each.contextId !== undefined
   )
@@ -265,27 +324,45 @@ const nodeHandleOf = Effect.fnUntraced(function*(state: State, node: Adapter.Nod
   if (Option.isNone(frameHandle)) {
     return yield* Effect.fail(Kit.gone({ _tag: "Document", id: node.document }, new L1Target.DocumentReplaced({})))
   }
-  // WebKit's binding is the element's object id, in the page's world
-  const { result } = yield* Kit.protocol(
+  // WebKit's binding is the element's object id, in the page's world. Its path is the child index of each element
+  // down from the document, a list for each tree it is in: one for the document, and one more for each open shadow
+  // root it is inside, entered through its host. The page can change between the two calls, so the element is also
+  // marked, and Automation's resolver takes only the element that carries the mark: the path finds it, the mark
+  // confirms it is the bound one. The mark is removed once the element is resolved, or not.
+  const mark = JSON.stringify(`__strider_node_${crypto.randomUUID().replaceAll("-", "")}`)
+  const onNode = (functionDeclaration: string) =>
     Runtime.callFunctionOn({
       objectId: node.binding as Runtime.RemoteObjectId,
-      functionDeclaration:
-        "function() { const steps = []; for (let e = this; e && e.parentElement; e = e.parentElement) { const same = [...e.parentElement.children].filter((c) => c.localName === e.localName); steps.unshift(e.localName + ':nth-of-type(' + (same.indexOf(e) + 1) + ')') } return ':root > ' + steps.join(' > ') }",
+      functionDeclaration,
       returnByValue: true
-    }).pipe(Protocol.on(target.session))
-  )
-  const found = yield* automationOf(
-    process,
-    Automation.evaluateJavaScriptFunction({
-      browsingContextHandle: handle,
-      frameHandle: frameHandle.value,
-      function: "function(path) { return document.querySelector(path) }",
-      arguments: [JSON.stringify(result.value)]
-    })
+    }).pipe(
+      Protocol.on(target.session),
+      Effect.mapError((error) =>
+        error.reason._tag === "Rejected" && error.reason.reason === "NoSuchObject"
+          ? Kit.gone({ _tag: "Document", id: node.document }, new L1Target.DocumentReplaced({}))
+          : Kit.protocolError(error)
+      )
+    )
+  const found = yield* onNode(
+    `function() { Object.defineProperty(this, ${mark}, { value: true, configurable: true }); const trees = []; for (let e = this; e;) { const steps = []; let n = e; for (; n.parentNode && n.parentNode.nodeType === 1; n = n.parentNode) steps.unshift([...n.parentNode.children].indexOf(n)); const root = n.parentNode; if (!root) return null; steps.unshift([...root.children].indexOf(n)); trees.unshift(steps); e = root.nodeType === 11 ? root.host : null } return JSON.stringify(trees) }`
+  ).pipe(
+    Effect.flatMap(({ result }) =>
+      automationOf(
+        process,
+        Automation.evaluateJavaScriptFunction({
+          browsingContextHandle: handle,
+          frameHandle: frameHandle.value,
+          function:
+            `function(path) { if (path === null) return null; let root = document, found = null; for (const steps of JSON.parse(path)) { if (!root) return null; for (const index of steps) { found = root.children[index]; if (!found) return null; root = found } root = found.shadowRoot } return Object.hasOwn(found, ${mark}) ? found : null }`,
+          arguments: [JSON.stringify(result.value)]
+        })
+      )
+    ),
+    Effect.ensuring(onNode(`function() { delete this[${mark}] }`).pipe(Effect.ignore))
   )
   const reference = Option.getOrNull(resultOf(found.result)) as Record<string, string> | null
   const nodeHandle = reference === null ? undefined : Object.values(reference)[0]
-  // An element its document no longer holds
+  // An element its document no longer holds, or no longer at its path
   if (nodeHandle === undefined) {
     return yield* Effect.fail(Kit.gone({ _tag: "Document", id: node.document }, new L1Target.DocumentReplaced({})))
   }
@@ -304,18 +381,41 @@ export const contentFrameLaunched = Effect.fnUntraced(function*(state: State, no
   // An element that holds no frame, or one whose document hasn't loaded yet; the main frame's handle is
   // Automation's answer for no frame at all (QUIRKS.md, Q227)
   if (Option.isNone(child) || child.value === mainFrameHandle) return Option.none<L1Target.NavigableId>()
+  if (frame.page.target !== undefined) yield* waitFrameDiscovery(state, frame.page.target)
   const matched = yield* matchFrame(process, handle, child.value, [...frame.children])
   if (Option.isNone(matched)) return Option.none<L1Target.NavigableId>()
   state.frameHandles.set(matched.value, child.value)
   return Option.some(matched.value.id)
 })
 
-/** A file input's files, through the element Automation finds by its path: nothing is clicked or marked. */
+/** Whether a node is in its document, where Automation can find it. */
+export const isConnectedLaunched = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
+  const document = yield* documentOf(state, node.document)
+  const target = yield* targetOf(document.frame.page)
+  const { result } = yield* Runtime.callFunctionOn({
+    objectId: node.binding as Runtime.RemoteObjectId,
+    functionDeclaration: "function() { return this.isConnected }",
+    returnByValue: true
+  }).pipe(Protocol.on(target.session), Effect.mapError(Kit.protocolError))
+  return result.value === true
+})
+
+/**
+ * A file input's files, through the element Automation finds by its path: nothing is clicked, and the element's
+ * identity is confirmed by a temporary mark (`nodeHandleOf`).
+ */
 export const setInputFilesLaunched = Effect.fnUntraced(function*(
   state: State,
   node: Adapter.NodeBinding,
   files: ReadonlyArray<string>
 ) {
+  if (state.automation !== undefined) {
+    for (const file of files) {
+      if (yield* state.automation.isFolder(file)) {
+        return yield* Effect.fail(Kit.unsupported("upload.folders", "WebKit's Automation file input takes files only"))
+      }
+    }
+  }
   const { frameHandle, handle, nodeHandle, process } = yield* nodeHandleOf(state, node)
   yield* automationOf(
     process,

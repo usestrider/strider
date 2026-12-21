@@ -1,21 +1,22 @@
 ---
 title: Strider CLI
-description: A usage guide for agent context and skills, commands on a live browser, waits across commands, failures and their exit codes, exporting a session as a test, sessions, their state and managing them, attaching, TypeScript segments, and an MCP server.
+description: Browser automation from the command line.
 order: 3
 ---
+
+The `strider` CLI keeps a browser open in a named session between commands, so a shell, a script, or an agent can
+drive it one step at a time. Install it globally; it runs on Node, or on Bun where there is no Node:
 
 ```sh
 pnpm add -g @usestrider/cli
 ```
 
-A program's browser closes when the program ends. `strider`, the command-line tool, keeps one open in a named session
-between commands, so a shell, a script or an agent can drive it one step at a time. It runs on Node, or on Bun where
-there is no Node. `strider --help` lists the commands, and `strider <command> --help` each one's arguments.
+`strider --help` lists the commands, and `strider <command> --help` each one's arguments.
 
 ## Agent usage
 
 Individual help pages describe syntax; `strider agent instructions` explains how sessions, page targets, event waits,
-results and saved logins work together, with examples an agent can use as context:
+results, and saved logins work together, with examples an agent can use as context:
 
 ```sh
 strider agent instructions
@@ -36,8 +37,9 @@ use their tools' schemas for argument names.
 
 ## Commands
 
-A session holds one browser between commands. A target is a ref from the page's latest snapshot, such as `e3`, or
-a locator, such as `label=Email`, as the [toolkit's](/docs/agents/toolkit#tools) are:
+`start` opens a session, and `page new` opens a named page in it, which `snapshot` shows with a ref on each element.
+A target is a ref from the page's latest snapshot, such as `e3`, or a locator, such as `label=Email`, as the
+[toolkit's](/docs/agents/toolkit#tools) are:
 
 ```sh
 strider start --name shop --chromium /usr/bin/chromium
@@ -47,16 +49,21 @@ strider -s shop -p main snapshot
 
 ```
 - document "Shop":
-  - heading "Field guides" [ref=e1]
+  - heading "Field guides" [level=1] [ref=e1]
   - article [ref=e4]:
-    - heading "Field guide to herons" [ref=e2]
+    - heading "Field guide to herons" [level=2] [ref=e2]
     - button "Add to cart" [ref=e3]
   - status [ref=e5]
   - link "Cart" [ref=e6]
 (main · 16 ms)
 ```
 
-`find` gives a ref without the whole tree; then act on it, check the result and go on:
+`page new` and `goto` return once the new document's HTML is parsed, so a `snapshot` or `find` straight after sees
+its content. `--wait-until commit` returns as soon as the document exists, which may be before it has any content,
+and `--wait-until load` also waits for its images and other resources.
+
+`find` gives a ref without the whole tree, reading the page afresh each time; then act on it, check the result, and
+go on:
 
 ```sh
 strider -s shop -p main find "Add to cart" --role button
@@ -64,6 +71,7 @@ strider -s shop -p main click e3
 strider -s shop -p main expect 'role=status' visible
 strider -s shop -p main goto https://shop.example.com/cart
 strider -s shop -p main fill 'label=Email' "ada@example.com"
+strider -s shop -p main press Meta+k
 ```
 
 ```
@@ -73,12 +81,16 @@ role=status is visible on main · 4 ms
 at https://shop.example.com/cart (200) on main · 8 ms
 since last: GET https://shop.example.com/api/offers answered 503
 filled label=Email on main · 17 ms
+pressed Meta+k on main · 6 ms
 ```
 
 - Every command names its session with `-s`, or `STRIDER_SESSION` in its environment, and a command on a page
   names its page with `-p`; there's no default, so agents on one machine can't act on each other's tabs.
 - Commands are the toolkit's tools, and answer the same way: the outcome, then what happened since the last
   command.
+- `press` takes a key by its name, such as `Enter` or `a`, or a chord that holds modifiers for it, such as `Meta+k`
+  or `Control+Shift+P`. The modifiers are `Alt`, `Control`, `Meta`, and `Shift`, and a `+` with nothing before it is
+  the key, as in `Shift++`.
 - A `page new` that fails, on a name that's taken or a URL that doesn't load, leaves no page behind, so the name is
   free to try again.
 
@@ -135,12 +147,37 @@ ExpectationFailed: Expected page.getByRole("status") to be visible
 
 The code is the error's, not its reason's: a locator's `InvalidInput` exits with `LocatorError`'s 10.
 
+## Recording a video
+
+`video start` records a page to a WebM file while you go on giving it commands, and `video stop` finishes the file.
+On Chromium, start the session with `--ffmpeg` and the absolute path of the ffmpeg that writes it:
+
+```sh
+strider start --name demo --chromium /usr/bin/chromium --ffmpeg /usr/bin/ffmpeg
+strider -s demo page new --name main https://shop.example.com
+strider -s demo -p main video start --path checkout.webm
+strider -s demo -p main click 'role=button[name="Add to cart"]'
+strider -s demo -p main video stop
+```
+
+- **The file** is complete once `video stop` answers, and the session goes on. Without `--path`, it's in the session's
+  artifacts directory, which `strider stop` deletes unless you give it `--keep`. With `--path`, it replaces a file already there.
+- **WebKit** needs `--ffmpeg` too, and its video is pictures taken 100 ms apart, so it can miss a short state. A launched
+  Firefox writes its own files without the flag, and an attached Firefox can't record.
+- **A page has one recording at a time.** `release`, closing the page, or stopping the session finishes its file, and a
+  `stop` that can't write one fails. In Firefox, a popup
+  that closes first leaves no video, so run `video stop` before it closes.
+- **`--capture strict`** refuses `video start`, as it refuses screenshots, unless the session was started with
+  `--allow-video`. That flag allows video alone: screenshots stay denied.
+
+An exported test leaves the video out. To choose a video's size or frame rate, [record from code](/docs/tools/video).
+
 ## Exporting a test
 
-A session's refs mean nothing outside it, so rewriting a session as a test by hand means finding each element again.
-`export test` writes each command the session ran, expectations included, as a step of a
-[Vitest test](/docs/tools/testing), with refs turned into the locators they stood for. It leaves out reads, such as
-`snapshot` and `find`, and commands that failed; `run`, `control` and `release` become `TODO` comments, which the
+`export test` writes each command the session ran, expectations included, as a statement of a
+[Vitest test](/docs/tools/testing), with refs turned into the locators they stood for, since a ref means nothing
+outside its session. It leaves out reads, such as
+`snapshot` and `find`, and commands that failed; `run`, `control`, and `release` become `TODO` comments, which the
 command lists. For the session in [Commands](#commands) and [Waits across commands](#waits-across-commands):
 
 ```sh
@@ -163,14 +200,18 @@ describe("shop", () => {
   layer(browser, { excludeTestServices: true })((it) => {
     it.effect("shop", () =>
       Effect.scoped(Effect.gen(function*() {
-        const context = yield* Browser.newContext({ focus: "emulated" })
+        const context = yield* Browser.newContext()
         const main = yield* context.newPage
-        yield* main.goto("https://shop.example.com")
+        yield* main.goto("https://shop.example.com", { waitUntil: "domContentLoaded" })
         yield* main.getByRole("button", { name: "Add to cart", exact: true }).click()
         yield* main.getByRole("status").pipe(Expect.toBeVisible)
-        yield* main.goto("https://shop.example.com/cart")
+        yield* main.goto("https://shop.example.com/cart", {
+          waitUntil: "domContentLoaded"
+        })
         yield* main.getByLabel("Email").fill("ada@example.com")
-        yield* main.goto("https://shop.example.com/orders")
+        yield* main.goto("https://shop.example.com/orders", {
+          waitUntil: "domContentLoaded"
+        })
         const w1 = yield* Download.next(main).pipe(Deadline.within("2 minutes"))
         yield* main.getByRole("button", { name: "Export CSV", exact: true }).click()
         yield* w1
@@ -186,8 +227,8 @@ can't tell which of them opened it.
 
 ## Sessions and state
 
-Starting a session from saved [storage state](/docs/pages/contexts#logging-in-once) skips the login form. `--state`
-starts from a saved file; `--fork` from a running session's state, with no file written. A secret given with
+A session can start from saved [storage state](/docs/pages/contexts#logging-in-once), already signed in: `--state`
+from a saved file, and `--fork` from a running session's state, with no file written. A secret given with
 `--secret` is read from the environment and used as `%name%`, never echoed or recorded:
 
 ```sh
@@ -216,14 +257,24 @@ A session's browser runs until the session stops, so list what's running and sto
 | Command                                        | Does                                                                         |
 | ---------------------------------------------- | ---------------------------------------------------------------------------- |
 | [`strider browsers`](/docs/installation#a-browser) | lists the browsers on the machine, by path                               |
-| `strider start --name s --chromium <path>`     | starts a session; also `--firefox`, `--webkit` or `--attach <endpoint>`      |
+| `strider start --name s --chromium <path>`     | starts a session; also `--firefox`, `--webkit`, `--attach <endpoint>`, or `--attach-env <VARIABLE>` |
 | `strider sessions`                             | lists sessions, with their pages and idle time: `shop  chromium · pages main · idle 0 s of 1 hour` |
-| `strider -s s stop`                            | waits for browser, directory and ledger cleanup; `--keep` keeps the directory     |
+| `strider -s s stop`                            | waits for browser, directory, and ledger cleanup; `--keep` keeps the directory    |
 | `strider prune`                                | lists browsers and profile directories left by programs that were killed; `--yes` removes them |
 
-A session's profile, downloads and artifacts are in `$XDG_RUNTIME_DIR/strider/<name>/`, or
+A session's profile, downloads, and artifacts are in `$XDG_RUNTIME_DIR/strider/<name>/`, or
 `<OS temp directory>/strider-<uid>/<name>/` when the runtime directory is unset, deleted when it stops. A
 session idle for an hour stops itself; `start --idle "30 minutes"` changes that. Both `start` and `sessions` print the validated idle timeout with whitespace normalized to spaces, so you can copy it into `--idle` with quotes.
+
+A launched Chromium or Firefox runs headless, and stock WebKit always shows its window. `--headed` shows Chromium's
+or Firefox's window, and `--browser-arg` adds one argument of your own after the launch profile's, repeated for more. Join an argument that starts with `-` to the flag with `=`:
+
+```sh
+strider start --name french --chromium /usr/bin/chromium --browser-arg=--accept-lang=fr --headed
+```
+
+Neither works with `--attach` or `--attach-env`: start that browser with its arguments yourself. An exported test launches with the same
+`args` and `headless: false`.
 
 Session roots and session directories must belong to your Unix user, have no group or other permissions, and
 cannot be symlinks. Ancestors must be owned by you or root and prevent replacement by other users; root-owned
@@ -244,11 +295,16 @@ Otherwise, stop sending it commands and wait for its configured `--idle` timeout
 an explicit value at startup takes precedence, and further commands reset its idle timer.
 
 For manual termination, treat the old session's `lock` as a lead, not proof of process identity. Independently
-verify that its `pid` still belongs to your account's Strider daemon for that session: inspect its owner,
-command line and session arguments, and compare its process start time with the lock's `startedAt` (Unix epoch
-milliseconds). A stale PID may now identify another process; neither a matching process name nor a live PID
-alone is enough. If identity is uncertain, use the old CLI or wait instead. Only after verifying identity,
-request termination of that daemon with your OS process tools (for example, SIGTERM) and wait for it to exit.
+verify that its `pid` still belongs to your account's Strider daemon: inspect its owner and command line, and
+compare its process start time with the lock's `startedAt` (Unix epoch milliseconds). A stale PID may now
+identify another process; neither a matching process name nor a live PID alone is enough.
+
+Then verify that the daemon is that session's. One started by 0.19.0 or earlier shows its session's arguments on
+its command line: check the name there. A later one shows only `__daemon` and a socket's path, and its PID and
+start time identify the process, not the session: rely on the lock being in that session's own private directory,
+or on other evidence that links the process to the session. If either is uncertain, use the old CLI or wait
+instead. Only after verifying both, request termination of that daemon with your OS process tools (for example,
+SIGTERM) and wait for it to exit.
 
 After the daemon and the browser it launched have exited, inspect and remove only identified leftovers you
 own in the old session directory, then restart the session with the new CLI. Do not remove a live profile,
@@ -279,6 +335,20 @@ N1  https://mail.example.com/inbox · 2 ms
 mail at https://mail.example.com/inbox, controlled until strider release -p mail · 2 ms
 ```
 
+`--attach-env` takes the name of an environment variable that holds the endpoint. Use it for an endpoint with a
+username, a password, or a token, such as a [hosted browser's](/docs/pages/attaching#a-hosted-browser): other users of
+the machine can read a command's arguments while it runs, and [`strider mcp --start`](#mcp) runs for as long as it
+serves. With the endpoint in `REMOTE_BROWSER`:
+
+```sh
+strider start --name hosted --attach-env REMOTE_BROWSER
+```
+
+While it connects, the session prints no part of the endpoint: its messages name the variable, and leave out the
+browser's own text, which can quote the URL. Once it's connected, a command the browser rejects shows the browser's
+description, as in any session. The `browser.endpoint` attribute of a [span](/docs/errors#secrets-and-urls) keeps the
+endpoint as a redacted URL, with its path; only a tracer you install yourself sees it.
+
 `state save` takes only the held tabs' state from the browser: the cookies their hosts are sent, and the storage of
 tabs open on them. `--site` adds a domain and its subdomains, such as a sign-in provider's, and `--all` saves
 every login in the browser. With tabs in several contexts, `-p` names one:
@@ -294,9 +364,23 @@ strider -s mine -p mail state save "$HOME/.local/state/strider/mail.state"
 saved 14 cookies and 1 origin for mail.example.com to /home/ada/.local/state/strider/mail.state, readable by you alone
 ```
 
-Stopping an attached session leaves the browser and its tabs running. `--attach` takes a Chromium's debugging
-endpoint or a WebDriver BiDi endpoint, such as Firefox's; it can't reach stock WebKit, which a program reaches with
-[`WebKit.layerAttach`](/docs/browsers/webkit#attaching).
+[`export test`](#exporting-a-test) writes an `--attach` endpoint into the test only when it's just an origin and a
+path. One with a username, a password, a `?`, or a `#` may hold a credential, so the test reads it from a variable,
+which the command names. A token in the path isn't recognized, so check for one before you commit the test. An
+endpoint given with `--attach-env` is never written:
+
+```
+wrote 4 steps to /home/ada/shop/mail.test.ts
+  set BROWSER_WS_ENDPOINT to the attached browser's endpoint, which may hold a credential
+```
+
+Stopping an attached session leaves the browser and its tabs running. An HTTP endpoint is looked up through the
+environment's proxy (`HTTP_PROXY`, or `HTTPS_PROXY` for `https:`), unless `NO_PROXY` lists its host.
+Both flags accept Chromium's debugging endpoint, a WebDriver BiDi endpoint such as Firefox's, or a
+[WebKit inspector HTTP endpoint](/docs/browsers/webkit#attaching). With an attached WebKit session you can inspect
+and navigate existing tabs. Clicking and typing require a launched MiniBrowser. To reuse cookies and storage
+between launches, save the session's state with `strider -s <session> state save <file>` and launch with
+`strider start --name <name> --webkit <MiniBrowser> --state <file>`. See [Sessions and state](#sessions-and-state).
 
 ## Segments
 
@@ -348,7 +432,7 @@ p1 is now card
 ```
 
 - A segment runs in its own scope: its [routes](/docs/events/routes),
-  [handlers](/docs/events/kinds#dialogs-and-file-choosers) and waits end with it.
+  [handlers](/docs/events/kinds#dialogs-and-file-choosers), and waits end with it.
 - Pages it returns are named into the session as a page opened without a name is, `p1` and on: `ran` says which
   name each returned page got, and `page name` renames one. They aren't kept: a popup of a session page stays open, since its
   opener owns it, and a page the segment opened itself closes with the segment.
@@ -408,7 +492,7 @@ strider -s shop run read.ts --arg page=main --arg count=2 --json
 
 Use `Schema.Record(Schema.String, Schema.Never)` to reject all arguments; `Schema.Struct({})` is permissive.
 A plain `Effect` default export must be wrapped in
-`Segment.make(Schema.Record(Schema.String, Schema.Never), Effect.fnUntraced(function*() { return yield* effect }))`. Duplicate arguments, unknown keys and schema errors stop the
+`Segment.make(Schema.Record(Schema.String, Schema.Never), Effect.fnUntraced(function*() { return yield* effect }))`. Duplicate arguments, unknown keys, and schema errors stop the
 command before its callback runs.
 
 An argument beginning with `@` reads JSON from a file relative to your shell's working directory. For a segment
@@ -471,7 +555,7 @@ JSON failures go to stderr with `file`, `error`, optional `reason`, `message`, o
 errors `execute`. Values the browser cannot return, including cycles, also fail during `execute`
 with reason `NotSerializable`. Only refusals by the later shared result encoder have phase `serialize`.
 
-Evaluation can change the page, start requests or open popups. A later failure does not undo those effects.
+Evaluation can change the page, start requests, or open popups. A later failure does not undo those effects.
 Named secrets are concealed with local capture; strict capture masks arbitrary results and failure details.
 Strict capture masks output, not execution. Export records a marked placeholder for evaluation, including
 evaluation that throws after side effects; restore its code by hand. Source text and file paths are omitted
@@ -479,8 +563,8 @@ from result and export metadata.
 
 ## MCP
 
-An MCP client, such as an editor's agent, calls tools, not a shell. `strider mcp` serves a session's commands as
-tools over the Model Context Protocol. The [agent usage guide](#agent-usage) explains the shared session and
+`strider mcp` serves a session's commands as tools over the Model Context Protocol, for an MCP client such as an
+editor's agent, which calls tools rather than a shell. The [agent usage guide](#agent-usage) explains the shared session and
 event behavior; the MCP tool schemas describe their arguments. Add the server to your MCP client:
 
 ```json
@@ -494,3 +578,20 @@ event behavior; the MCP tool schemas describe their arguments. Add the server to
 With `-s`, the agent shares a session with your shell, so you can watch and act on its pages. With
 `["mcp", "--start", "--chromium", "/usr/bin/chromium"]`, the client gets a session of its own, ending
 with it.
+
+To attach that session to a running browser, give its endpoint in a variable with `--attach-env`, so its
+credentials stay out of the server's command line:
+
+```json
+{
+  "mcpServers": {
+    "strider": {
+      "command": "strider",
+      "args": ["mcp", "--start", "--attach-env", "REMOTE_BROWSER"],
+      "env": { "REMOTE_BROWSER": "wss://browsers.example.com/session?token=…" }
+    }
+  }
+}
+```
+
+This file then holds the token, so keep it private and out of version control.

@@ -1,22 +1,24 @@
 /**
- * The dialogs a page opens: `alert`, `confirm`, `prompt` and `beforeunload`.
+ * The dialogs a page opens: `alert`, `confirm`, `prompt`, and `beforeunload`.
  *
- * A dialog blocks its page until something decides it. `next`, `stream` and `history` report a `Dialog`, which is
+ * A dialog blocks its page until something decides it. `next`, `stream`, and `history` report a `Dialog`, which is
  * data; `handle` registers a scoped handler that decides each one, given as `Pending` with only the decisions valid
  * for its kind. A dialog no handler decides is decided by the context's policy (`UserContext.Options.dialogs`) and
- * reported as an `AutoResolution`. On WebKit every dialog is `Unknown`, because WebKit doesn't say which kind is
- * open (`prompts.kind`).
+ * reported as an `AutoResolution`. On launched stock WebKit (`WebKit.layer`), `beforeunload` prompts never open
+ * (on navigation, reload, or close), because WebKit answers leave for every automated page, while `alert`, `confirm`,
+ * and `prompt` dialogs arrive as `Unknown` (`prompts.kind`); on inspector-only attachment (`WebKit.layerAttach`), no
+ * Automation session runs and dialogs block the page unreported (`prompts` is `Unsupported`).
  *
  * @stability unstable
  * @since 0.1.0
  */
-import * as Effect from "effect/Effect"
+import type * as Effect from "effect/Effect"
 import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
 import type * as Deadline from "./Deadline.ts"
-import * as Declaration from "./Declaration.ts"
+import type * as Declaration from "./Declaration.ts"
 import * as DialogImpl from "./internal/dialog.ts"
 import type * as Page from "./Page.ts"
 import type * as Subscription from "./Subscription.ts"
@@ -78,7 +80,7 @@ export const Dialog = Schema.Union([
   Schema.TaggedStruct("Alert", { id: PromptId, message: Schema.String }),
   Schema.TaggedStruct("Confirm", { id: PromptId, message: Schema.String }),
   Schema.TaggedStruct("Prompt", { id: PromptId, message: Schema.String, defaultValue: Schema.String }),
-  Schema.TaggedStruct("BeforeUnload", { id: PromptId }),
+  Schema.TaggedStruct("BeforeUnload", { id: PromptId, message: Schema.String }),
   Schema.TaggedStruct("Unknown", { id: PromptId, message: Schema.String })
 ])
 
@@ -89,7 +91,12 @@ export const Dialog = Schema.Union([
  *
  * It is data, so a history of dialogs can be encoded with `Subscription.History`. `id` is the `PromptId` that
  * `Page.Status` shows while the dialog is open. `Unknown` is a dialog whose kind the browser doesn't report, as
- * WebKit doesn't. Seeing a dialog doesn't decide it; a handler does, and receives it as a `Pending` dialog.
+ * launched stock WebKit doesn't for `alert`, `confirm`, and `prompt` (`prompts.kind`). A `BeforeUnload`'s `message`
+ * is the text the browser shows, which isn't the page's: Chromium reports none, so it is empty, and Firefox reports
+ * its own fixed text; on launched stock WebKit `beforeunload` prompts never open (on navigation, reload, or close),
+ * because WebKit answers leave for every automated page. On inspector-only attachment (`WebKit.layerAttach`), no
+ * Automation session runs and dialogs block the page unreported (`prompts` is `Unsupported`). Seeing a dialog doesn't
+ * decide it; a handler does, and receives it as a `Pending` dialog.
  *
  * @stability unstable
  * @category models
@@ -103,11 +110,15 @@ export type Dialog = typeof Dialog.Type
  * **Details**
  *
  * - `Prompt`: `accept` answers with `defaultValue`, and `respond(text)` with other text.
- * - `BeforeUnload`: asks whether to `leave` the page or `stay` on it.
- * - `Unknown`: a dialog whose kind the browser doesn't report, as WebKit doesn't. `accept` answers as its OK
- *   button would, a prompt with its default value; `dismiss` as its Cancel button. `respond(text)` answers a
- *   prompt with `text`; any other dialog refuses it, and the context's `dialogs` policy decides, as when a handler
- *   fails.
+ * - `BeforeUnload`: asks whether to `leave` the page or `stay` on it. Its `message` is the browser's text, not
+ *   the page's: empty on Chromium. On launched stock WebKit `beforeunload` prompts never open (on navigation, reload,
+ *   or close), because WebKit answers leave for every automated page, so no handler sees one; on inspector-only
+ *   attachment (`WebKit.layerAttach`), no Automation session runs and dialogs block the page unreported (`prompts` is
+ *   `Unsupported`).
+ * - `Unknown`: a dialog whose kind the browser doesn't report, as launched stock WebKit doesn't for `alert`, `confirm`,
+ *   and `prompt` (`prompts.kind`). `accept` answers as its OK button would, a prompt with its default value; `dismiss`
+ *   as its Cancel button. `respond(text)` answers a prompt with `text`; any other dialog refuses it, and the
+ *   context's `dialogs` policy decides, as when a handler fails.
  *
  * Each decision is an Effect: return it directly from a handler, or use `return yield*` after other work in a
  * generator. Its result is the decision the handler machinery sends to the browser.
@@ -155,7 +166,10 @@ export type Kind = Dialog["_tag"]
  */
 export interface Filter {
   /**
-   * Match dialogs of these kinds. On WebKit every dialog is `Unknown`.
+   * Match dialogs of these kinds. On launched stock WebKit `alert`, `confirm`, and `prompt` dialogs arrive as
+   * `Unknown` (`prompts.kind`), and `beforeunload` prompts never open (on navigation, reload, or close); on
+   * inspector-only attachment (`WebKit.layerAttach`), no Automation session runs (`prompts` is `Unsupported`) and
+   * dialogs block the page unreported.
    *
    * @default any kind
    */
@@ -239,6 +253,13 @@ export const stream = <PE = never, PR = never>(
 /**
  * Reads the dialogs still in the page's event log; never waits.
  *
+ * **Details**
+ *
+ * An operation returns only after the events the browser sent before answering it have been handled, so what
+ * it caused is here once it returns, as far as the browser reported it by then and the log still keeps it.
+ * The exception is a target whose state is still being read, as when it has just attached or its events
+ * overflowed: its events reach the log once that read completes.
+ *
  * **Gotchas**
  *
  * On a backend without the `prompts` capability, such as attached WebKit, it fails with `SubscriptionError`,
@@ -252,9 +273,7 @@ export const stream = <PE = never, PR = never>(
  *
  * const dialogMessages = Effect.fn("dialogMessages")(function*(page: Page.ObservedPage) {
  *   const dialogs = yield* Dialog.history(page)
- *   return dialogs.entries.flatMap((dialog) =>
- *     dialog._tag === "BeforeUnload" ? [] : [dialog.message]
- *   )
+ *   return dialogs.entries.map((dialog) => dialog.message)
  * })
  * ```
  *
@@ -277,10 +296,15 @@ export const history = (
  * `Deadline.DefaultBudget`, read when `handle` is called, to decide each dialog. `handled` counts the dialogs it
  * has decided.
  *
+ * Each decision is an operation named `Dialog.handle`, with a span on the page that carries the dialog's kind
+ * (`browser.dialog.kind`) and, once decided, the decision (`browser.handler.decision`). A trace of the page records
+ * it as a step of its own after the action that opened the dialog, not inside the span `handle` was called in, and
+ * the operations the handler runs as its steps. A decision that fails or runs out of time is a failed step.
+ *
  * **Gotchas**
  *
  * A dialog blocks its page, so register the handler before the action that opens one. A handler that fails,
- * is interrupted or runs out of time leaves the dialog to the context's policy, and its failure is logged at
+ * is interrupted, or runs out of time leaves the dialog to the context's policy, and its failure is logged at
  * Effect's `References.UnhandledLogLevel`. On a backend without the `prompts` capability, such as attached WebKit,
  * it fails at once with `DeclarationError`, reason `Unsupported`: no dialog would reach the handler.
  *
@@ -316,8 +340,8 @@ export const handle = <E, R>(
   DialogImpl.handle(page, handler)
 
 /**
- * A handler that accepts every dialog: accept for `Alert`, `Confirm`, `Prompt` (with its default value) and
- * `Unknown`, leave for `BeforeUnload`.
+ * A handler that accepts every dialog: accept for `Alert`, `Confirm`, `Prompt` (with its default value), and
+ * `Unknown`; leave for `BeforeUnload`.
  *
  * **Example** (Confirming a bulk delete)
  *
@@ -339,8 +363,8 @@ export const acceptAll = (dialog: Pending): Effect.Effect<Decision> =>
   dialog._tag === "BeforeUnload" ? dialog.leave : dialog.accept
 
 /**
- * A handler that declines every dialog: dismiss for `Confirm`, `Prompt` and `Unknown`, accept for `Alert` (its
- * only decision), stay for `BeforeUnload`.
+ * A handler that declines every dialog: dismiss for `Confirm`, `Prompt`, and `Unknown`; accept for `Alert` (its
+ * only decision); stay for `BeforeUnload`.
  *
  * **Example** (Staying on a page with unsaved changes)
  *

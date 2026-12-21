@@ -12,11 +12,15 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
+import type * as Dialog from "../src/Dialog.ts"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
+import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Input from "../src/internal/input.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as Recorders from "../src/internal/recorders.ts"
+import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
 import type * as Target from "../src/Target.ts"
 import type * as UserContext from "../src/UserContext.ts"
 
@@ -36,6 +40,33 @@ const stub = (overrides: Partial<Adapter.AdapterConnection>) =>
   } as unknown as Adapter.AdapterConnection)
 
 describe("BoundedAdapter", () => {
+  for (const kind of ["creation", "claim dismissal"] as const) {
+    it.effect(`does not consume a pending action input hook for ${kind}`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        let captures = 0
+        yield* Recorders.register({
+          covers: () => true,
+          begin: () => ({
+            before: Effect.void,
+            atInput: Effect.sync(() => {
+              captures++
+            }),
+            end: () => Effect.void
+          })
+        })
+        const adapter = stub({
+          createPage: () => Effect.succeed(page),
+          closePage: () => Effect.void,
+          claims: { dismiss: () => Effect.succeed(true) } as unknown as Adapter.Claims
+        })
+        const call = kind === "creation"
+          ? adapter.createPage(context).pipe(Effect.asVoid)
+          : adapter.claims!.dismiss(page, "prompt" as Dialog.PromptId).pipe(Effect.asVoid)
+        yield* call.pipe(Operation.named("Test.pendingAction"))
+        assert.strictEqual(captures, 0, `${kind} is not the action's input`)
+      })))
+  }
+
   it.effect("ends a read at the operation's deadline, as never found, with a hint naming it", () =>
     Effect.gen(function*() {
       const adapter = stub({})
@@ -553,7 +584,7 @@ describe("BoundedAdapter", () => {
     Effect.gen(function*() {
       const adapter = stub({ claims: { dismiss: () => Effect.succeed(true) } as unknown as Adapter.Claims })
       yield* Effect.gen(function*() {
-        yield* adapter.claims!.dismiss(page, "prompt" as import("../src/Dialog.ts").PromptId)
+        yield* adapter.claims!.dismiss(page, "prompt" as Dialog.PromptId)
         const record = yield* Operation.record
         assert.deepStrictEqual(record.diagnostics().dispatch, { _tag: "Acknowledged", result: "ok" })
       }).pipe(Operation.named("dismiss"))
@@ -698,4 +729,79 @@ describe("BoundedAdapter", () => {
       assert(Deadline.isTimeout(timeout), String(timeout))
       assert.strictEqual(timeout.operation, "CookieJar.list")
     }))
+})
+
+/** A browser clock that moves only when the test moves it, and whose deadlines never fire by themselves. */
+const manualClock = () => {
+  let at = 0
+  const clock: BrowserClock.BrowserClock = {
+    now: () => at as MonotonicInstant.MonotonicInstant,
+    sleep: () => Effect.never
+  }
+  return { clock, advance: (millis: number) => (at += millis * 1e6) }
+}
+
+describe("a call the browser leaves unanswered at the deadline", () => {
+  const read = "The browser didn't answer the cookie read before the deadline"
+
+  for (const passed of [true, false]) {
+    it.effect(
+      `${passed ? "gives" : "doesn't give"} its hint to a Timeout built without one, when interrupted ${
+        passed ? "after" : "before"
+      } the deadline`,
+      () =>
+        Effect.gen(function*() {
+          const { advance, clock } = manualClock()
+          const sent = yield* Deferred.make<void>()
+          const stop = yield* Deferred.make<void>()
+          const adapter = stub({ cookies: () => Effect.andThen(Deferred.succeed(sent, undefined), Effect.never) })
+          // The operation's own wait ends first, as an action's bound does when both reach the deadline together
+          const pending = yield* Effect.gen(function*() {
+            const record = yield* Operation.record
+            yield* Effect.raceFirst(adapter.cookies(context), Deferred.await(stop))
+            return record.timeout(Option.none())
+          }).pipe(
+            Operation.named("CookieJar.list"),
+            Deadline.within("100 millis"),
+            Effect.provideService(BrowserClock.CurrentClock, clock),
+            Effect.forkChild
+          )
+          yield* Deferred.await(sent)
+          advance(passed ? 100 : 50)
+          yield* Deferred.succeed(stop, undefined)
+          const timeout = yield* Fiber.join(pending)
+          assert.deepStrictEqual(timeout.hint, passed ? Option.some(read) : Option.none())
+        })
+    )
+  }
+
+  it.effect("leaves a hint the caller gives in place", () =>
+    Effect.gen(function*() {
+      const adapter = stub({})
+      const timeout = yield* Effect.gen(function*() {
+        const record = yield* Operation.record
+        yield* Effect.ignore(adapter.cookies(context))
+        return record.timeout(Option.some("Waiting for the element"))
+      }).pipe(Operation.named("CookieJar.list"), Deadline.within("100 millis"))
+      assert.deepStrictEqual(timeout.hint, Option.some("Waiting for the element"))
+    }))
+
+  for (const shared of [true, false]) {
+    it.effect(
+      `${shared ? "gives" : "doesn't give"} a step's unanswered call to an enclosing operation ${
+        shared ? "sharing its deadline" : "with a later deadline"
+      }`,
+      () =>
+        Effect.gen(function*() {
+          const adapter = stub({})
+          const step = adapter.cookies(context).pipe(Operation.named("Step"))
+          const timeout = yield* Effect.gen(function*() {
+            const record = yield* Operation.record
+            yield* Effect.ignore(shared ? step : Deadline.within("100 millis")(step))
+            return record.timeout(Option.none())
+          }).pipe(Operation.named("CookieJar.list"), Deadline.within(shared ? "100 millis" : "10 seconds"))
+          assert.deepStrictEqual(timeout.hint, shared ? Option.some(read) : Option.none())
+        })
+    )
+  }
 })

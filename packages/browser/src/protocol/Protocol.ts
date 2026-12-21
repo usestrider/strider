@@ -2,15 +2,15 @@
  * The raw protocol client: commands and events as data, the session they run on, and the errors a session
  * reports.
  *
- * The generated modules (`@usestrider/browser/cdp`, `/bidi-protocol`, `/webkit-stock-protocol` and
- * `/webkit-automation-protocol`) declare each command and event with `command` and `event`: a method name, codecs
+ * The generated modules (`@usestrider/browser/cdp`, `/bidi-protocol`, `/webkit-stock-protocol`, and
+ * `/webkit-automation-protocol`) declare each command and event with `command` and `event`: a method name, codecs,
  * and traits, and no behavior. Behavior lives in the session. A command is a yieldable value:
  * `yield* Page.navigate({ url })` runs on the `ProtocolSession` in context, and `Protocol.on(session)` picks one
  * explicitly.
  *
  * **Gotchas**
  *
- * This is the raw protocol, for power users. Nothing here tracks state, waits for readiness or classifies
+ * This is the raw protocol, for power users. Nothing here tracks state, waits for readiness, or classifies
  * failures beyond the protocol's own; the API in `@usestrider/browser` does that.
  *
  * @stability experimental
@@ -149,7 +149,7 @@ export interface EventDef<M extends string, A> {
 }
 
 /**
- * Declares a command from its method, codecs and traits; nothing is sent until the command runs. The generated
+ * Declares a command from its method, codecs, and traits; nothing is sent until the command runs. The generated
  * modules call it.
  *
  * **Example** (Declaring a command by hand)
@@ -188,7 +188,7 @@ export const command = <M extends string, P, A>(
 }
 
 /**
- * Declares an event from its method, codec and traits. The generated modules call it.
+ * Declares an event from its method, codec, and traits. The generated modules call it.
  *
  * **Example** (Declaring an event by hand)
  *
@@ -214,7 +214,7 @@ export const event = <M extends string, A>(
 ): EventDef<M, A> => ({ method, Params, traits })
 
 /**
- * Schema for the key that routes messages to a session: a CDP `sessionId`, or, on WebKit, the page proxy, target
+ * Schema for the key that routes messages to a session: a CDP `sessionId`, or, on WebKit, the page proxy, target,
  * and worker ids on the session's path.
  *
  * @stability experimental
@@ -370,8 +370,9 @@ export interface ProtocolSession {
    */
   readonly key: SessionKey | undefined
   /**
-   * Sends a command and waits for its reply, for at most `CommandTimeout`, or until the deadline of the operation of
-   * `@usestrider/browser` it is sent in. Interrupting the caller, or running
+   * Sends a command and waits for its reply, and for the events received before the reply to be handled, for at most
+   * `CommandTimeout`, or until the deadline of the operation of `@usestrider/browser` it is sent in. Interrupting the
+   * caller, or running
    * out of time, abandons the reply; it never cancels the command, which no protocol can do. A late reply to
    * a command that creates a resource goes to `CurrentLateReplyHandler`.
    *
@@ -529,7 +530,8 @@ export const on: {
 )
 
 /**
- * Reference to how long a command waits for its reply before failing with `NoReply`; 30 seconds unless set.
+ * Reference to how long a command waits for its reply, and for the events received before it to be handled, before
+ * failing with `NoReply`; 30 seconds unless set.
  *
  * **Details**
  *
@@ -688,11 +690,37 @@ export const withLateReplyHandler: {
 /**
  * Why the browser rejected a command, normalized across backends.
  *
+ * **Details**
+ *
+ * - `NoSuchTarget`: the target, window or browsing context the command named doesn't exist.
+ * - `NoSuchFrame`: the frame the command named doesn't exist.
+ * - `NoSuchNode`: the DOM node the command named doesn't exist.
+ * - `NoSuchObject`: the browser no longer holds the JavaScript object the command named. On WebKit this means the
+ *   page context the object was made in was discarded, as when the page navigates; that reply can arrive before
+ *   the event that announces the navigation. WebKit also gives it for an object id that isn't one it made, so a
+ *   malformed id gets it too.
+ * - `InvalidArgument`: the command's parameters were refused.
+ * - `Unrecognized`: a rejection the backend's error table doesn't know, never a guess.
+ *
+ * **Example** (Telling a discarded object from other rejections)
+ *
+ * ```ts import.meta.vitest
+ * import { Protocol } from "@usestrider/browser/protocol"
+ *
+ * const discarded = (reason: Protocol.RejectReason) => reason === "NoSuchObject"
+ * ```
+ *
  * @stability experimental
  * @category models
  * @since 0.1.0
  */
-export type RejectReason = "NoSuchTarget" | "NoSuchFrame" | "NoSuchNode" | "InvalidArgument" | "Unrecognized"
+export type RejectReason =
+  | "NoSuchTarget"
+  | "NoSuchFrame"
+  | "NoSuchNode"
+  | "NoSuchObject"
+  | "InvalidArgument"
+  | "Unrecognized"
 
 /**
  * Reason for a command the browser rejected.
@@ -702,6 +730,45 @@ export type RejectReason = "NoSuchTarget" | "NoSuchFrame" | "NoSuchNode" | "Inva
  * Each backend's error table maps the reply onto `reason`; a reply that nothing matches is `Unrecognized`,
  * never a guess. `code` and `description` are the browser's own code and message, as it sent them.
  *
+ * `target` names the kind of target the command was sent to, on CDP: `page`, `iframe`, `worker`,
+ * `service_worker`, `shared_worker`, or `other`. It is absent for a command sent to the browser's own session,
+ * and on the other backends.
+ *
+ * **Example** (Reading why a command was rejected)
+ *
+ * ```ts import.meta.vitest
+ * import { Protocol } from "@usestrider/browser/protocol"
+ * import { Effect } from "effect"
+ *
+ * const objectGone = Effect.fn("objectGone")(
+ *   function*(command: Protocol.Command<string, unknown, unknown>) {
+ *     const error = yield* Effect.flip(command)
+ *     return error.reason._tag === "Rejected" && error.reason.reason === "NoSuchObject"
+ *   }
+ * )
+ * ```
+ *
+ * **Example** (Saying where a command was refused)
+ *
+ * ```ts import.meta.vitest
+ * import { Emulation } from "@usestrider/browser/cdp"
+ * import { Protocol } from "@usestrider/browser/protocol"
+ * import { Effect } from "effect"
+ *
+ * const clear = (session: Protocol.ProtocolSession) =>
+ *   Emulation.clearDeviceMetricsOverride().pipe(
+ *     Protocol.on(session),
+ *     Effect.catchReason(
+ *       "ProtocolError",
+ *       "Rejected",
+ *       (rejected) =>
+ *         Effect.logWarning(
+ *           `refused on ${rejected.target ?? "the browser"}: ${rejected.description}`
+ *         )
+ *     )
+ *   )
+ * ```
+ *
  * @stability experimental
  * @category reasons
  * @since 0.1.0
@@ -709,12 +776,22 @@ export type RejectReason = "NoSuchTarget" | "NoSuchFrame" | "NoSuchNode" | "Inva
 export class Rejected extends Schema.Error<Rejected>("@usestrider/browser/protocol/Protocol/Rejected")({
   _tag: Schema.tag("Rejected"),
   method: Schema.String,
-  reason: Schema.Literals(["NoSuchTarget", "NoSuchFrame", "NoSuchNode", "InvalidArgument", "Unrecognized"]),
+  reason: Schema.Literals([
+    "NoSuchTarget",
+    "NoSuchFrame",
+    "NoSuchNode",
+    "NoSuchObject",
+    "InvalidArgument",
+    "Unrecognized"
+  ]),
   code: Schema.Union([Schema.Number, Schema.String]),
-  description: Schema.String
+  description: Schema.String,
+  target: Schema.optional(Schema.String)
 }) {
   override get message(): string {
-    return `${this.method} rejected: ${this.reason} (${this.description})`
+    return `${this.method} rejected${
+      this.target === undefined ? "" : ` on the ${this.target} target`
+    }: ${this.reason} (${this.description})`
   }
 }
 
@@ -760,8 +837,74 @@ export class Encode extends Schema.Error<Encode>("@usestrider/browser/protocol/P
  *
  * `why` is `detached` when the browser detached the session or no longer knows it, `targetDestroyed` when its
  * target went away, `connectionLost` when the connection ended, `swapped` when the target moved to a new
- * session, and `modelUnavailable` when the session's events could no longer be followed and a fresh snapshot of
- * its state couldn't be taken.
+ * session, `crashed` when its target crashed, and `modelUnavailable` when the session's events could no longer be
+ * followed and a fresh snapshot of its state couldn't be taken. When `why` is `connectionLost`, `description` says
+ * what ended the connection, such as the code and reason a WebSocket closed with, and the message quotes it. A
+ * session's end ends the sessions under it with the same reason, so in the sessions Strider's Chromium backend
+ * manages for a `Browser` and its pages, a page's workers and out-of-process frames end `crashed` when the page
+ * crashes.
+ *
+ * **Gotchas**
+ *
+ * On Chromium, a crashed page or out-of-process frame keeps its session attached and answers nothing sent on it.
+ * For the sessions it manages, Strider's Chromium backend ends that session as `crashed` after the browser reports
+ * the crash. Commands still waiting on it then fail with this reason, and any sent after that fail at once. A
+ * crashed frame's session ends as soon as the report is handled. A crashed page's ends once Strider has reported the
+ * page as crashed, which waits for what the browser sent earlier: while another page's response is still waiting for
+ * its headers, a command on the crashed page can stay pending until that response is released or the command reaches
+ * its own deadline. If the browser detaches the session before then, `why` is `detached`. A connection opened with
+ * `CdpConnection.make` doesn't end a crashed session by itself: its commands wait out their deadlines.
+ *
+ * **Example** (Telling a crashed renderer from a closed target)
+ *
+ * ```ts import.meta.vitest
+ * import { Runtime } from "@usestrider/browser/cdp"
+ * import { Protocol } from "@usestrider/browser/protocol"
+ * import { Effect } from "effect"
+ *
+ * const title = (page: Protocol.ProtocolSession) =>
+ *   Runtime.evaluate({ expression: "document.title" }).pipe(
+ *     Protocol.on(page),
+ *     Effect.catchReason(
+ *       "ProtocolError",
+ *       "SessionEnded",
+ *       (ended) =>
+ *         Effect.logWarning(
+ *           ended.why === "crashed"
+ *             ? "the renderer crashed"
+ *             : `the session ended: ${ended.why}`
+ *         )
+ *     )
+ *   )
+ * ```
+ *
+ * **Example** (Saying why a command's session ended)
+ *
+ * ```ts import.meta.vitest
+ * import { Runtime } from "@usestrider/browser/cdp"
+ * import { Protocol } from "@usestrider/browser/protocol"
+ * import { Effect } from "effect"
+ *
+ * const reload = Effect.fn("reload")(function*(page: Protocol.ProtocolSession) {
+ *   return yield* Runtime.evaluate({ expression: "location.reload()" }).pipe(
+ *     Protocol.on(page),
+ *     Effect.catchReason("ProtocolError", "SessionEnded", (ended) =>
+ *       // `description` says what ended the connection, when `why` is "connectionLost"
+ *       ended.why === "connectionLost" && ended.description !== undefined
+ *         ? Effect.logWarning(`The connection ended: ${ended.description}`)
+ *         : Effect.logWarning(ended.message))
+ *   )
+ * })
+ *
+ * // "The session ended: connectionLost: The WebSocket closed with code 4123: Oh my!"
+ * const lost = new Protocol.SessionEnded({
+ *   why: "connectionLost",
+ *   description: "The WebSocket closed with code 4123: Oh my!"
+ * }).message
+ *
+ * // "The session ended: detached"
+ * const detached = new Protocol.SessionEnded({ why: "detached" }).message
+ * ```
  *
  * @stability experimental
  * @category reasons
@@ -769,10 +912,14 @@ export class Encode extends Schema.Error<Encode>("@usestrider/browser/protocol/P
  */
 export class SessionEnded extends Schema.Error<SessionEnded>("@usestrider/browser/protocol/Protocol/SessionEnded")({
   _tag: Schema.tag("SessionEnded"),
-  why: Schema.Literals(["detached", "targetDestroyed", "connectionLost", "swapped", "modelUnavailable"])
+  why: Schema.Literals(["detached", "targetDestroyed", "connectionLost", "swapped", "crashed", "modelUnavailable"]),
+  /** What ended the connection, when `why` is `connectionLost`. */
+  description: Schema.optional(Schema.String)
 }) {
   override get message(): string {
-    return `The session ended: ${this.why}`
+    return this.description === undefined
+      ? `The session ended: ${this.why}`
+      : `The session ended: ${this.why}: ${this.description}`
   }
 }
 
@@ -782,7 +929,8 @@ export class SessionEnded extends Schema.Error<SessionEnded>("@usestrider/browse
  * **Details**
  *
  * The command may still run: no protocol can cancel one. A late reply is dropped, or, for a command that
- * creates a resource, handed to `CurrentLateReplyHandler`.
+ * creates a resource, handed to `CurrentLateReplyHandler`. A reply counts as late too when it arrived in time but
+ * the events the browser sent before it were still being handled when the time ran out.
  *
  * @stability experimental
  * @category reasons
@@ -829,7 +977,9 @@ export class EventOverflow extends Schema.Error<EventOverflow>("@usestrider/brow
  */
 export class Unsupported extends Schema.Error<Unsupported>("@usestrider/browser/protocol/Protocol/Unsupported")({
   _tag: Schema.tag("Unsupported"),
-  method: Schema.String
+  method: Schema.String,
+  /** The browser's own message, where its reply gave one. */
+  description: Schema.optional(Schema.String)
 }) {
   override get message(): string {
     return `${this.method} is unsupported`

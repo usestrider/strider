@@ -1,5 +1,110 @@
 # @usestrider/vitest
 
+Before 1.0, each minor release may change behavior. Code that must be edited is listed only under Breaking API changes.
+
+## 0.2.14
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.19.0.
+
+## 0.2.13
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.18.0.
+
+## 0.2.12
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.17.0.
+
+## 0.2.11
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.16.0.
+
+## 0.2.10
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.15.0.
+
+## 0.2.9
+
+### Added
+
+- **`SnapshotBaseline.toMatch`** (#407) compares bytes a test already has, such as `page.pdf()`'s output, with a baseline file named with its own extension (`"invoice.pdf"`). A `.png` name is compared by pixels, with `ScreenshotBaseline.toMatch`'s `threshold`, `maxDiffPixels`, and `maxDiffPixelRatio`; any other extension, JPEG included, is compared byte for byte. Baselines live at `__baselines__/<test file>/` beside the test file, apart from Vitest's own snapshots, and follow the same update modes as screenshots: a local run writes a missing baseline and still fails, `vitest -u` rewrites differing ones, and CI writes none. Text keeps Vitest's `toMatchFileSnapshot`.
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.14.1.
+
+## 0.2.8
+
+### Added
+
+- **`ScreenshotBaseline.toMatch`** (#399) compares a page's screenshot, or one element's through `area: { element }`, with a PNG baseline kept per test file, name, browser engine, and platform. It captures until a capture matches or two in a row agree, ignores anti-aliasing, and takes `threshold`, `maxDiffPixels`, and `maxDiffPixelRatio`. Baselines follow Vitest's snapshot update state: a local run writes a missing baseline and still fails, `vitest -u` rewrites differing ones, and CI writes none. A mismatch writes and attaches the actual, expected, and diff images. A baseline's name is lower-case letters, digits, `.`, `_`, and `-`, and any other fails with `InvalidName` before a capture. `CurrentSettings` overrides the update mode and the paths.
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.14.0.
+
+## 0.2.7
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.13.0.
+
+## 0.2.6
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.12.0.
+
+## 0.2.5
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.11.0.
+
+## 0.2.4
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.10.0.
+
+## 0.2.3
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.9.0.
+
+## 0.2.2
+
+### Changed
+
+- Documentation comments and messages use the serial comma (#277).
+- Updated dependencies: `@usestrider/browser@0.8.3`.
+
+## 0.2.1
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.8.0, whose `TestRun.attach` takes `{ trace }`, `{ har }` or `{ screenshot }` (#210). Reporters see the same artifact kinds as before.
+
+## 0.2.0
+
+### Breaking API changes
+
+- **Requires Effect 4.1.2** (#188): `effect` and `@effect/platform-node` `^4.1.2`.
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.7.0.
+
 ## 0.1.6
 
 ### Patch Changes

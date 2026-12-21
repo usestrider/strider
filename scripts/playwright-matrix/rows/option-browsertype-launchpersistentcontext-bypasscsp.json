@@ -1,0 +1,20 @@
+{
+  "id": "option-browsertype-launchpersistentcontext-bypasscsp",
+  "upstream": [
+    "method:BrowserType.launchPersistentContext"
+  ],
+  "option": "bypassCSP",
+  "status": "has",
+  "api": [
+    {
+      "module": "Browser",
+      "symbol": "LaunchOptions",
+      "url": "/docs/api/browser/Browser#LaunchOptions"
+    }
+  ],
+  "notes": "The launch's defaultContext takes bypassCSP, where the backend can set a page's policy aside.",
+  "capabilities": [
+    "bypassCSP"
+  ],
+  "requirements": []
+}

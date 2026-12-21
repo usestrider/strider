@@ -9,7 +9,7 @@ import * as EventModule from "./eventModule.ts"
 import * as Filters from "./filters.ts"
 import * as Handles from "./handles.ts"
 
-export const { history, next, stream } = EventModule.make<
+export const { clearHistory, history, next, stream } = EventModule.make<
   Page.ObservedPage | UserContext.ObservedUserContext,
   UncaughtException.Filter,
   UncaughtException.UncaughtException,
@@ -17,6 +17,7 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "UncaughtException",
   noun: "an uncaught exception",
+  describe: (filter) => Filters.described([Filters.describeText("message", filter?.message)]),
   prepare: (target, filter) => {
     const message = Filters.text(filter?.message)
     return Effect.succeed({

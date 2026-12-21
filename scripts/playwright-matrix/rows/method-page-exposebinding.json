@@ -1,0 +1,29 @@
+{
+  "id": "method-page-exposebinding",
+  "upstream": [
+    "method:Page.exposeBinding"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "Page.exposeBinding",
+      "url": "/docs/api/browser/Page#Page.exposeBinding"
+    },
+    {
+      "module": "Binding",
+      "symbol": "Source",
+      "url": "/docs/api/browser/Binding#Source"
+    }
+  ],
+  "notes": "The handler gets the calling page and frame (Binding.Source) rather than Playwright's page, frame and context objects. Arguments and result cross by value through Schemas, and the handler returns an Effect; registration is scoped.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Page.ts",
+      "packages/browser/src/Binding.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

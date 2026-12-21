@@ -19,6 +19,7 @@ import * as BrowserImpl from "../../../src/internal/browser.ts"
 import * as CdpAdapter from "../../../src/internal/cdpAdapter.ts"
 import * as ChromiumLauncher from "../../../src/internal/chromiumLauncher.ts"
 import { chromium } from "../browsers.ts"
+import { lastVideoFrame } from "../videoFrames.ts"
 import { writerConformance } from "../videoWriterConformance.ts"
 import { supports } from "./capabilities.ts"
 
@@ -26,6 +27,29 @@ const backend = Chromium.layer({ executablePath: chromium.executable }).pipe(
   Layer.provide(VideoWriter.layerFfmpeg({ path: process.env["STRIDER_FFMPEG"]! })),
   Layer.provideMerge(NodeServices.layer)
 )
+
+const probe = (file: string) =>
+  JSON.parse(execFileSync(process.env["STRIDER_FFPROBE"]!, [
+    "-v",
+    "error",
+    "-show_streams",
+    "-show_format",
+    "-of",
+    "json",
+    file
+  ], { encoding: "utf8" }))
+
+const frameTimes = (file: string): Array<number> =>
+  JSON.parse(execFileSync(process.env["STRIDER_FFPROBE"]!, [
+    "-v",
+    "error",
+    "-show_frames",
+    "-of",
+    "json",
+    file
+  ], { encoding: "utf8" })).frames.map((frame: { best_effort_timestamp_time: string }) =>
+    Number(frame.best_effort_timestamp_time)
+  )
 
 describe("Chromium video writer", () => {
   layer(backend, { excludeTestServices: true })((it) => {
@@ -35,11 +59,19 @@ describe("Chromium video writer", () => {
         Effect.gen(function*() {
           assert.isTrue(yield* supports("capability.video"))
           const page = yield* Browser.newPage({ emulation: { viewport: { width: 640, height: 480 } } })
-          yield* page.goto("data:text/html,<style>html{background:red}</style>")
+          yield* page.goto("data:text/html,<style>html{background:red}</style>", { waitUntil: "load" })
+          // Two animation frames: ensure the page has painted before starting the screencast so
+          // Chromium < 160's initial readback does not fail and block later post-resize refresh frames.
+          yield* page.evaluateInMainWorld(() =>
+            new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+          )
           const seen = yield* Queue.unbounded<void>()
           const cast = yield* page.capability(Capability.Screencast)
           yield* cast.frames.pipe(Stream.runForEach(() => Queue.offer(seen, undefined)), Effect.forkScoped)
-          yield* Queue.take(seen)
+          yield* Queue.take(seen).pipe(Effect.timeoutOrElse({
+            duration: "10 seconds",
+            orElse: () => Effect.die(new Error("The Chromium screencast delivered no initial frame within 10 seconds"))
+          }))
           // Video joins an already confirmed idle stream and must get an initial image without a repaint.
           const started = performance.now()
           let stopped = started
@@ -50,7 +82,11 @@ describe("Chromium video writer", () => {
             yield* page.evaluateInMainWorld(() => {
               document.documentElement.style.background = "blue"
             })
-            yield* Queue.take(seen)
+            yield* Queue.take(seen).pipe(Effect.timeoutOrElse({
+              duration: "10 seconds",
+              orElse: () =>
+                Effect.die(new Error("The Chromium screencast delivered no post-resize frame within 10 seconds"))
+            }))
             yield* Effect.sleep("800 millis")
             stopped = performance.now()
             return video
@@ -110,6 +146,163 @@ describe("Chromium video writer", () => {
       60_000
     )
 
+    it.effect("sizes a recording to the viewport scaled to fit 800 by 800 by default", () =>
+      Effect.gen(function*() {
+        const page = yield* Browser.newPage({ emulation: { viewport: { width: 1280, height: 720 } } })
+        yield* page.goto("data:text/html,<p>default size</p>")
+        const recording = yield* Effect.scoped(Effect.gen(function*() {
+          const video = yield* page.capability(Capability.Video)
+          yield* Effect.sleep("300 millis")
+          return video
+        }))
+        const video = probe(yield* recording.file).streams[0]
+        assert.deepStrictEqual([video.width, video.height], [800, 450])
+      }), 60_000)
+
+    it.effect(
+      "writes the painted picture of a static page whose recording closes at once",
+      () =>
+        Effect.gen(function*() {
+          const page = yield* Browser.newPage({ emulation: { viewport: { width: 320, height: 240 } } })
+          yield* page.setContent("<style>html{background:rgb(0,200,0)}</style>")
+          // Two animation frames: the page is painted and has nothing left to repaint.
+          yield* page.evaluateInMainWorld(() =>
+            new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+          )
+          const recording = yield* Effect.scoped(page.capability(Capability.Video))
+          const file = yield* recording.file
+          const info = probe(file)
+          assert.deepStrictEqual([info.streams[0].width, info.streams[0].height], [320, 240])
+          const pixels = lastVideoFrame(file, frameTimes(file).length)
+          const center = (120 * 320 + 160) * 3
+          assert.isAbove(pixels[center + 1]!, 150, "the picture is the page's green")
+          assert.isBelow(pixels[center]!, 60)
+        }),
+      60_000
+    )
+
+    it.effect("sizes a recording by default when the page navigates as it is acquired", () =>
+      Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* page.goto("data:text/html,<p>before</p>")
+        const recording = yield* Effect.scoped(Effect.gen(function*() {
+          const video = yield* page.capability(Capability.Video)
+          yield* page.goto("data:text/html,<p>after</p>")
+          yield* Effect.sleep("300 millis")
+          return video
+        }))
+        const video = probe(yield* recording.file).streams[0]
+        assert.isAtMost(Math.max(video.width, video.height), 800)
+        assert.isAbove(Math.min(video.width, video.height), 0)
+      }), 60_000)
+
+    it.effect(
+      "writes to a path at a size and constant frame rate, without a downloads directory",
+      () =>
+        Effect.gen(function*() {
+          const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-video-path-"))
+          yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true })))
+          const target = path.join(directory, "run.webm")
+          const page = yield* Browser.newPage({
+            downloads: "deny",
+            emulation: { viewport: { width: 640, height: 480 } }
+          })
+          yield* page.goto("data:text/html,<p>sized</p>")
+          const recording = yield* Effect.scoped(Effect.gen(function*() {
+            const video = yield* page.capability(Capability.Video, {
+              path: target,
+              size: { width: 320, height: 200 },
+              fps: 10
+            })
+            yield* Effect.sleep("500 millis")
+            return video
+          }))
+          assert.strictEqual(yield* recording.file, target)
+          const video = probe(target).streams[0]
+          assert.deepStrictEqual([video.width, video.height], [320, 200])
+          // Frames every 100 milliseconds, the last of them the one-millisecond end marker at the rounded stop time
+          const times = frameTimes(target)
+          assert.isAtLeast(times.length, 3)
+          for (let index = 1; index < times.length; index++) {
+            assert.closeTo(times[index]! - times[index - 1]!, 0.1, 0.001)
+          }
+          assert.deepStrictEqual(fs.readdirSync(directory), ["run.webm"])
+        }),
+      60_000
+    )
+
+    it.effect(
+      "refuses an existing file without overwrite, and replaces it with overwrite",
+      () =>
+        Effect.gen(function*() {
+          const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-video-overwrite-"))
+          yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true })))
+          const target = path.join(directory, "run.webm")
+          fs.writeFileSync(target, "kept")
+          const page = yield* Browser.newPage()
+          yield* page.goto("data:text/html,<p>overwrite</p>")
+          const refused = yield* Effect.flip(
+            Effect.scoped(page.capability(Capability.Video, { path: target, overwrite: false }))
+          )
+          assert(Capability.isCapabilityError(refused), String(refused))
+          assert.deepInclude(refused.reason, { _tag: "InvalidInput", input: "path" })
+          assert.strictEqual(fs.readFileSync(target, "utf8"), "kept")
+          const missing = yield* Effect.flip(
+            Effect.scoped(page.capability(Capability.Video, { path: path.join(directory, "no/such/run.webm") }))
+          )
+          assert(Capability.isCapabilityError(missing), String(missing))
+          assert.deepInclude(missing.reason, { _tag: "InvalidInput", input: "path" })
+          const recording = yield* Effect.scoped(Effect.gen(function*() {
+            const video = yield* page.capability(Capability.Video, { path: target })
+            yield* Effect.sleep("300 millis")
+            return video
+          }))
+          yield* recording.file
+          assert.deepStrictEqual(Array.from(fs.readFileSync(target).subarray(0, 4)), [0x1a, 0x45, 0xdf, 0xa3])
+        }),
+      60_000
+    )
+
+    it.effect("refuses a directory as the video file path before recording", () =>
+      Effect.gen(function*() {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-video-directory-"))
+        yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true })))
+        const target = path.join(directory, "existing-directory")
+        fs.mkdirSync(target)
+        const page = yield* Browser.newPage()
+        yield* page.goto("data:text/html,<p>invalid path</p>")
+        const result = yield* Effect.scoped(page.capability(Capability.Video, { path: target })).pipe(Effect.result)
+        assert.strictEqual(result._tag, "Failure", "a directory is not a file destination")
+        if (result._tag === "Failure") {
+          assert(Capability.isCapabilityError(result.failure))
+          assert.deepInclude(result.failure.reason, { _tag: "InvalidInput", input: "path" })
+        }
+        assert.deepStrictEqual(fs.readdirSync(directory), ["existing-directory"])
+      }), 60_000)
+
+    it.effect("keeps a destination file that appears during recording", () =>
+      Effect.gen(function*() {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-video-race-"))
+        yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true })))
+        const target = path.join(directory, "run.webm")
+        const page = yield* Browser.newPage()
+        yield* page.goto("data:text/html,<p>race</p>")
+        const recording = yield* Effect.scoped(Effect.gen(function*() {
+          const recording = yield* page.capability(Capability.Video, { path: target, overwrite: false })
+          fs.writeFileSync(target, "created during recording")
+          yield* Effect.sleep("300 millis")
+          return recording
+        }))
+        const failure = yield* recording.file.pipe(Effect.flip)
+        assert(Capability.isCapabilityError(failure))
+        assert.strictEqual(failure.reason._tag, "BackendFailure")
+        assert.strictEqual(fs.readFileSync(target, "utf8"), "created during recording")
+        const saved = fs.readdirSync(directory).filter((name) => name !== "run.webm")
+        assert.strictEqual(saved.length, 1)
+        assert.include(failure.message, saved[0]!)
+        assert.strictEqual(probe(path.join(directory, saved[0]!)).streams[0].codec_name, "vp8")
+      }), 60_000)
+
     it.effect("backpressures native acknowledgements without stopping page timers", () =>
       Effect.gen(function*() {
         const blocked = yield* Deferred.make<void>()
@@ -127,7 +320,10 @@ describe("Chromium video writer", () => {
           )
         }
         const observed = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-          const { transport } = yield* ChromiumLauncher.launch({ executablePath: chromium.executable })
+          const { transport } = yield* ChromiumLauncher.launch({
+            startupWindow: true,
+            executablePath: chromium.executable
+          })
           return yield* CdpAdapter.connect({
             ...transport,
             send: Effect.fnUntraced(function*(message: string) {
@@ -141,7 +337,8 @@ describe("Chromium video writer", () => {
         yield* Effect.gen(function*() {
           const page = yield* Browser.newPage()
           yield* page.goto(
-            "data:text/html,<body><script>var paints=0;setInterval(()=>document.body.textContent=++paints,20)</script>"
+            "data:text/html,<body><script>var paints=0;setInterval(()=>document.body.textContent=++paints,20)</script>",
+            { waitUntil: "load" }
           )
           const castScope = yield* Scope.make()
           const cast = yield* page.capability(Capability.Screencast).pipe(Scope.provide(castScope))
@@ -264,7 +461,7 @@ describe("Chromium video writer", () => {
           yield* Deferred.await(firstFrame).pipe(Effect.timeoutOrElse({
             duration: "10 seconds",
             orElse: () =>
-              Effect.fail(new Error("The native trace recorder delivered no frame to its writer within 10 seconds"))
+              Effect.die(new Error("The native trace recorder delivered no frame to its writer within 10 seconds"))
           }))
           const file = path.join(directory, "trace.zip")
           yield* trace.exportTrace(file)

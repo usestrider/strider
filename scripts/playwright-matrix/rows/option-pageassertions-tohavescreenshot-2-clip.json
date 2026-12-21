@@ -1,0 +1,31 @@
+{
+  "status": "different",
+  "api": [
+    {
+      "module": "ScreenshotBaseline",
+      "symbol": "toMatch",
+      "url": "/docs/api/vitest/ScreenshotBaseline#toMatch",
+      "package": "vitest"
+    }
+  ],
+  "notes": "area: { clip } option, passed to page.screenshot. The clip is in page coordinates and captured beyond the viewport, where Playwright measures it from the viewport's corner and cuts it there; they agree only on an unscrolled page, for a clip inside the viewport. toMatch has no beyondViewport option.",
+  "capabilities": [],
+  "decision": {
+    "file": "docs/decisions.md",
+    "anchor": "a-clip-is-a-rectangle-of-the-page",
+    "quote": "The same clip therefore names the same part of the page wherever the page is scrolled",
+    "revision": "847b19cc7b6989a655506c22b91b3c9db7fc0210"
+  },
+  "id": "option-pageassertions-tohavescreenshot-2-clip",
+  "upstream": [
+    "method:PageAssertions.toHaveScreenshot#2"
+  ],
+  "option": "clip",
+  "requirements": [],
+  "audit": {
+    "sources": [
+      "packages/vitest/src/ScreenshotBaseline.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  }
+}

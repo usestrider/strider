@@ -20,7 +20,25 @@ import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 import * as Diagnostics from "./Diagnostics.ts"
 import * as BrowserClock from "./internal/browserClock.ts"
+import * as DurationInput from "./internal/durationInput.ts"
+import * as Observations from "./internal/observations.ts"
 import type * as MonotonicInstant from "./MonotonicInstant.ts"
+import * as Reason from "./Reason.ts"
+
+const readBudget = (input: Duration.Input) =>
+  Effect.suspend(() =>
+    Option.match(DurationInput.toDeadlineBudget(input), {
+      onNone: () =>
+        Effect.fail(
+          new Reason.InvalidInput({
+            input: "deadline budget",
+            expected: "a non-negative duration representable in nanoseconds, or positive infinity",
+            hint: "Use Infinity, \"Infinity\", or Duration.infinity for an unlimited budget"
+          })
+        ),
+      onSome: Effect.succeed
+    })
+  )
 
 /**
  * Sets one deadline for everything inside an effect.
@@ -30,6 +48,9 @@ import type * as MonotonicInstant from "./MonotonicInstant.ts"
  * The deadline is the earlier of the enclosing one and `now + duration`, captured when the effect starts.
  * Every operation inside shares it: three clicks under `within("5 seconds")` have five seconds between them,
  * not five each.
+ * Zero sets an immediate deadline. `Infinity`, `"Infinity"`, and `Duration.infinity` leave the enclosing deadline
+ * in force and allow unlimited time when there is none. An invalid budget fails with `InvalidInput` before the
+ * effect runs, including a negative duration, a non-finite component, or a finite duration that overflows nanoseconds.
  *
  * **Gotchas**
  *
@@ -55,18 +76,22 @@ import type * as MonotonicInstant from "./MonotonicInstant.ts"
  * @since 0.1.0
  */
 export const within: {
-  (duration: Duration.Input): <A, E, R>(self: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
-  <A, E, R>(self: Effect.Effect<A, E, R>, duration: Duration.Input): Effect.Effect<A, E, R>
+  (duration: Duration.Input): <A, E, R>(self: Effect.Effect<A, E, R>) => Effect.Effect<A, E | Reason.InvalidInput, R>
+  <A, E, R>(self: Effect.Effect<A, E, R>, duration: Duration.Input): Effect.Effect<A, E | Reason.InvalidInput, R>
 } = dual(
   2,
-  <A, E, R>(self: Effect.Effect<A, E, R>, duration: Duration.Input): Effect.Effect<A, E, R> =>
-    Effect.flatMap(Effect.all([CurrentDeadlineEffect, BrowserClockEffect]), ([enclosing, clock]) => {
-      // A duration without end has no nanoseconds: its deadline never comes
-      const nanos = Option.match(Duration.toNanos(duration), { onNone: () => Infinity, onSome: Number })
-      const own = (clock.now() + nanos) as MonotonicInstant.MonotonicInstant
-      const deadline = Option.match(enclosing, { onNone: () => own, onSome: (at) => Math.min(at, own) })
-      return Effect.provideService(self, CurrentDeadline, Option.some(deadline as MonotonicInstant.MonotonicInstant))
-    })
+  Effect.fnUntraced(function*<A, E, R>(self: Effect.Effect<A, E, R>, duration: Duration.Input) {
+    const { nanos } = yield* readBudget(duration)
+    const enclosing = yield* CurrentDeadlineEffect
+    const clock = yield* BrowserClockEffect
+    const own = clock.now() + nanos
+    const deadline = Option.match(enclosing, { onNone: () => own, onSome: (at) => Math.min(at, own) })
+    return yield* Effect.provideService(
+      self,
+      CurrentDeadline,
+      Option.some(deadline as MonotonicInstant.MonotonicInstant)
+    )
+  })
 )
 
 /**
@@ -76,6 +101,9 @@ export const within: {
  *
  * Each operation gets the whole budget, counted from when it starts. The default is 30 seconds. A deadline from
  * `within` always wins over this budget, whether it's shorter or longer.
+ * Zero gives each operation an immediate deadline. `Infinity`, `"Infinity"`, and `Duration.infinity` give it
+ * unlimited time unless a deadline encloses it. The budget follows the same validation as `within` and fails with
+ * `InvalidInput` before the effect runs.
  *
  * **Example** (More time for each step of a slow report)
  *
@@ -96,12 +124,12 @@ export const within: {
  * @since 0.1.0
  */
 export const withDefaultBudget: {
-  (duration: Duration.Input): <A, E, R>(self: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
-  <A, E, R>(self: Effect.Effect<A, E, R>, duration: Duration.Input): Effect.Effect<A, E, R>
+  (duration: Duration.Input): <A, E, R>(self: Effect.Effect<A, E, R>) => Effect.Effect<A, E | Reason.InvalidInput, R>
+  <A, E, R>(self: Effect.Effect<A, E, R>, duration: Duration.Input): Effect.Effect<A, E | Reason.InvalidInput, R>
 } = dual(
   2,
-  <A, E, R>(self: Effect.Effect<A, E, R>, duration: Duration.Input): Effect.Effect<A, E, R> =>
-    Effect.provideService(self, DefaultBudget, Duration.fromInputUnsafe(duration))
+  <A, E, R>(self: Effect.Effect<A, E, R>, duration: Duration.Input) =>
+    Effect.flatMap(readBudget(duration), ({ duration }) => Effect.provideService(self, DefaultBudget, duration))
 )
 
 /**
@@ -192,7 +220,37 @@ const TimeoutTypeId = "~@usestrider/browser/Deadline/Timeout"
  * - `"waitingForEvent"`: an event wait (`next`) saw no matching event.
  *
  * `history` is what the operation observed, with consecutive repeats dropped, and `last` is the latest of it.
- * `hint` explains common causes, such as a download that started before `Download.next` subscribed.
+ * A locator action's first readiness round returns early only when its first sample observes a blocker;
+ * a sample that only takes the stability baseline keeps waiting in the same round.
+ * An incomplete stability baseline adds no evidence; observed blockers and established instability do.
+ * Replies must arrive before the deadline to enter history. If none arrives, history can be empty.
+ * Late replies cannot change it.
+ * `hint` explains common causes, such as a download that started before `Download.next` subscribed, an element
+ * that is inert because of an ancestor with the `inert` attribute and a modal dialog that's open, or a pending
+ * cross-document navigation the operation was waiting to end (naming its URL, redacted by
+ * `Diagnostics.CurrentPreset`, and its `PageNavigation.Id`). A locator action's hint can also say whether it
+ * was waiting for another handler to finish, for a handler's callback to finish, or for its trigger to disappear.
+ * The hint for the callback or disappearance wait names the trigger. When nothing the operation observed or sent
+ * explains the timeout, and the browser left a call unanswered at the deadline, the hint names that
+ * call, such as "The browser didn't answer the call into the page before the deadline". An event wait's hint always
+ * starts with the event it waited for and what its filter asked, such as
+ * `waited for a request whose URL matches "https://example.com/foo.css"`, adding when a `where` predicate also had to
+ * accept it. The hint formats the URL pattern under the diagnostics preset in force when the wait subscribes. When
+ * an event its filter accepts came before the wait subscribed, the hint names it after that; with a `where`, it says
+ * the predicate wasn't checked against that event, since the predicate isn't run at the deadline. The
+ * message ends with the hint when there is one, so the failure says what the operation waited on wherever it's
+ * printed. Without a hint, it ends with "last observed" and a kind when the `_tag` of `last`'s value is one of the
+ * fixed kinds Strider's actions record, such as `NotVisible`, `Inert`, or `InputBusy`. The tag alone decides, so a
+ * value recorded with `Operation.observe` is named too when it has one of those tags. Only the kind's name is shown,
+ * never the value's other fields, and any other value, tagged or not, stays out of the message and is read from
+ * `last`.
+ *
+ * `url` is the URL the operation was asked to load, such as `Page.goto`'s, and `None` for an operation that loads
+ * none. A `Timeout` constructed without it, or decoded from data without it, such as one an earlier release
+ * serialized, has `None` too. It is shown as `Diagnostics.CurrentPreset` shows URLs when the operation starts: under
+ * the default, `"strict"`, without credentials or fragment and with each query value `REDACTED`; under `"local"`,
+ * whole. The message names it after the phase, as in `Page.goto timed out while dispatchedUnconfirmed, navigating to
+ * "https://shop.example.com/cart?session=REDACTED"`.
  *
  * **Example** (Recovering when a click may have happened)
  *
@@ -229,11 +287,26 @@ export class Timeout extends Schema.TaggedError<Timeout>(TimeoutTypeId)("Timeout
   last: Schema.Option(Diagnostics.ObservedValue),
   history: Schema.Array(Diagnostics.ObservedValue),
   hint: Schema.Option(Schema.String),
+  /**
+   * The URL the operation was asked to load, as the diagnostics preset showed it when the operation started.
+   * Construction and decoding supply `None` when it is omitted.
+   *
+   * @default Option.none()
+   */
+  url: Schema.Option(Schema.String).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(Option.none())),
+    Schema.withConstructorDefault(Effect.succeed(Option.none()))
+  ),
   diagnostics: Diagnostics.Diagnostics
 }) {
   readonly [TimeoutTypeId] = TimeoutTypeId
   override get message(): string {
-    return `${this.operation} timed out while ${this.phase}`
+    const phase = `${this.operation} timed out while ${this.phase}`
+    const base = Option.isSome(this.url) ? `${phase}, navigating to "${this.url.value}"` : phase
+    if (Option.isSome(this.hint)) return `${base}: ${this.hint.value}`
+    // Only a kind from Strider's fixed set is named, never a field: any other value can be page or user data
+    const kind = Option.match(this.last, { onNone: () => undefined, onSome: ({ value }) => Observations.kindOf(value) })
+    return kind === undefined ? base : `${base}: last observed ${kind}`
   }
 }
 

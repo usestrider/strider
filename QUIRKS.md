@@ -106,6 +106,7 @@ An entry with no marker is open.
 - *Seen:* PROTOCOL.md, History and restores.
 - *We:* send it only to bypass the cache, which then fails as `Unsupported`.
 - *Reconsider:* when Firefox supports it.
+- **Resolved**: a reload never sends `ignoreCache`. One past the cache sets its page's `network.setCacheBehavior` to `bypass` until the command answers, then back to what the page's declarations say, on every exit, and logs a warning when that restore fails. A setting is recorded only once Firefox answers it, so one an interrupted command may have applied is sent again. Firefox fixes a reload's cache flags as it starts it, so the document and what it loads are fetched with `cache-control: no-cache`, and the next plain reload revalidates (Firefox 158.0).
 
 **Q15. Firefox renders JSON in a viewer with a `resource://devtools` realm** (Browser).
 - *Seen:* BiDi probe findings.
@@ -241,10 +242,10 @@ An entry with no marker is open.
 **Q75. BiDi has no command to insert text** (Browser). Text is typed as key actions, so `insertText`, and `fill`, fire key events for each character on Firefox, and on no other backend.
 - *We:* `input.insertText` is `partial` on BiDi, saying so.
 - *Reconsider:* if BiDi adds one.
-- **Kept**: the spec has no command to insert text.
+- **Resolved** in `487e913`: text goes in with the page's editing command, `execCommand("insertText")`, in the focused document, after a cancelable `beforeinput` the engine dispatches, since Firefox's command fires none; no key events are sent. `input.insertText` stays `partial` for that `beforeinput`'s `isTrusted`.
 
-**Q76. Only Chromium can finish an HTML drag, and only when asked to** (Browser). Chromium starts an HTML drag from input only with `Input.setInterceptDrags` on, and only when each move names the button held (`button`, not just `buttons`); it then hands the drag to the client to finish with drag events. Firefox starts one from WebDriver actions and never drops it. WebKit's protocol has no drag commands.
-- *We:* the CDP adapter turns interception on with the first move that holds a button, and finishes the drags it intercepts. `input.dragAndDrop` is unsupported elsewhere, so `dragTo` from a draggable element fails there with `Unsupported` before anything is sent. Drags by pointer events work everywhere.
+**Q76. Only Chromium can finish an HTML drag, and only when asked to** (Browser). Chromium starts an HTML drag from input only when each move names the button held (`button`, not just `buttons`). Headless, it finishes a drag of one move itself, but one of more moves never ends; with `Input.setInterceptDrags` on, it hands the drag to the client to finish with drag events. Firefox starts one from WebDriver actions and never drops it. WebKit's protocol has no drag commands.
+- *We:* the CDP adapter turns interception on with the first move that holds a button, learns from the page whether that move started a drag (Q88), and finishes the drags it intercepts: `dragEnter` at the move that starts one, `dragOver` at each later move, and `drop` at the release, which Chromium precedes with a `dragover` of its own. Escape during one sends a `dragOver` outside the viewport and `dragCancel` instead of the key, so the target sees `dragleave` and the source `dragend`, and the release after it is a mouse release. `input.dragAndDrop` is unsupported elsewhere, so `dragTo` from a draggable element fails there with `Unsupported` before anything is sent. Drags by pointer events work everywhere.
 - *Reconsider:* Firefox, if it starts dropping; and whether interception, once on, should stay on for the page's life.
 - **Kept**: Firefox starts drags it never drops; Strider refuses `dragTo` up front there.
 - **Resolved** in `64f94a7`: `dragTo(target, { html: "synthetic" })` has the page dispatch an HTML drag's events, untrusted, on every backend; the refusal of a native one names it.
@@ -319,6 +320,7 @@ An entry with no marker is open.
 - *Seen:* the slices' `dblclick`, `mouse.click` with `clickCount: 2`, a second `mouse.wheel`, and `fill("one\ntwo")` into a `textarea`.
 - *We:* one `dispatchInput` is one sequence, a step per event; each browser process's wheel state is kept, and each scroll adds to it; a newline in inserted text is pressed as Enter, which in a form's `input` submits it, where the other backends insert nothing.
 - *Reconsider:* the newline in an `input`, if a use fills one with text that has one.
+- **Resolved** in `487e913`, the newline: text is no longer inserted by `InsertByKey`, but with the page's editing command, which inserts a newline as a line break in a textarea or contenteditable element and never submits a form, as on the other backends.
 
 **Q224. Stock WebKit's Automation finishes input that opens a dialog at once** (Browser). When a dialog opens, Automation answers the input pending on the page (`WebAutomationSession::willShowJavaScriptDialog`), so a click whose handler calls `confirm` returns before the dialog is decided, where every other backend's returns after, and the dialog is reported only when asked (Q206).
 - *Seen:* on a page with `dialogs: "leaveOpen"`, a click that opened a `confirm` succeeded, rather than failing with `PromptBlocking`.
@@ -361,11 +363,13 @@ An entry with no marker is open.
 - *We:* arm interception on every page of a context the library creates.
 - *Reconsider:* nothing yet.
 - **Kept**: the *We* line is the decision.
+- **Revised**: WebKitGTK 2.54.1's MiniBrowser in automation mode cancels the chooser at once, firing `cancel` on the input, and reports it with Automation's `fileChooserDismissed`.
 
 **Q31. `input.showPicker()` opens a chooser on Chromium, not on WebKit** (Browser). Firefox wasn't probed (Q29 left its picker open).
 - *We:* nothing.
 - *Reconsider:* probe Firefox now that it dismisses.
 - **Kept**: Firefox opens a chooser for `showPicker()` and reports it with `input.fileDialogOpened`; only WebKit doesn't.
+- **Revised**: WebKitGTK 2.54.1's MiniBrowser in automation mode opens a chooser for `showPicker()` under user activation, cancels it, and reports it with Automation's `fileChooserDismissed`, as for a click.
 
 **Q32. WebKit's `downloadCreated` names a frame id that isn't the page's** (Browser).
 - *Seen:* WebKit probe 15.
@@ -379,7 +383,7 @@ An entry with no marker is open.
 **Q33. Console text is formatted differently** (Browser). Firefox applies format specifiers (`%s`, `%d`), Chromium and WebKit don't; objects render as their class name (`Object`, Firefox's `Object(2)`); `console.count()` is `debug` on WebKit and `log` elsewhere; `console.timeEnd` of an unknown timer is a warning on Chromium and WebKit and a log on Firefox, each worded differently.
 - *We:* report the browser's text and level as they are.
 - *Reconsider:* formatting from the arguments ourselves, which needs their handles.
-- **Resolved** in `c790129`: the library applies the Console Standard's formatter (`%s`, `%d`, `%i`, `%f`, `%o`, `%O`, `%c`) to the arguments CDP and WebKit report (`internal/consoleFormat.ts`), as Firefox applies its own. Two differences stay. Firefox writes `%f` as printf does (`1.250000`, not `parseFloat`'s `1.25`) and sends its formatted text as the call's only argument, so nothing can reformat it. And objects read as each browser describes them: WebDriver BiDi serializes an `Error` without its message, so rendering them one way would drop Chromium's error messages.
+- **Resolved** in `c790129`: the library applies the Console Standard's formatter (`%s`, `%d`, `%i`, `%f`, `%o`, `%O`, `%c`) to the arguments CDP and WebKit report (`internal/consoleFormat.ts`), as Firefox applies its own. Two differences stay. Firefox writes `%f` as printf does (`1.250000`, not `parseFloat`'s `1.25`) and sends the call already formatted: the text the format made from the values it took becomes string arguments, with each object a `%o` or `%O` took kept as an argument of its own between them (`console.log("%o and %d", {a: 1}, 5)` arrives as `{a: 1}` and `" and 5"`), so nothing can reformat it. Objects now read as previews of their values on every backend (`[1, 2, 3] {a: 1} Window`), rendered from what each browser sends with the message. An `Error` reads as its name and whole message, without its stack, on every backend. Chromium's description is `Name: message` followed by the stack from its first line that starts `    at ` (a message with such a line has its lines from there written twice), and the library removes the stack on CDP alone, down to where that repeat ends and only frames in V8's frame syntax follow. A message whose own last lines are frames can lose them on Chromium (`new Error("failed\n    at load (app.js:1:2)")` reads `Error: failed`), and Chromium and stock WebKit shorten a long `Error` inside a preview around 100 characters, ending it with `…`; on Chromium, a cut line that starts `    at ` reads the same whether it began a frame or a line of the message, so the library removes it, and a message line cut there can be lost (`[new Error("boom\n    at " + "x".repeat(200))]` reads `[Error: boom]`). WebKit's description has no stack. WebDriver BiDi serializes an `Error` without its message, so a Firefox message with one keeps Firefox's text, which is the same, and an `Error` inside a preview reads as its class there.
 - **Reported**: drafted, not sent.
 
 **Q34. Console locations have different bases and columns** (Browser). Chromium's and Firefox's lines and columns are 0-based, WebKit's 1-based; the column points at the call's property on Chromium and its parenthesis on WebKit.
@@ -404,10 +408,10 @@ An entry with no marker is open.
 - *Reconsider:* when Firefox can evaluate in workers or name their context.
 - **Kept**: the *We* line is the decision.
 
-**Q38. A worker's requests are attributed to its page on Firefox and WebKit** (Browser). Chromium names the worker as the initiator; Firefox and WebKit name the page's document. WebKit also types a worker's script load as `xhr`, and sends it on the page's target before `workerCreated`.
-- *Seen:* WebKit probe findings.
-- *We:* report what each says.
-- *Reconsider:* correlating by URL, which would be a guess.
+**Q38. A worker's requests are attributed to its page on Firefox** (Browser). Chromium and stock WebKit name the worker as the initiator (stock WebKit sends `targetId` alongside `frameId` on `Network.requestWillBeSent`, so its adapter reports a `Worker` initiator with that frame as `navigable`); Firefox names the page's document. WebKit also types a worker's script load as `xhr`, and sends it on the page's target before `workerCreated`, so the script load itself is attributed to the starting document.
+- *Seen:* BiDi and stock WebKit probe findings.
+- *We:* report what each says (on stock WebKit, attributing requests carrying a known target-scoped `targetId` to that worker's realm).
+- *Reconsider:* correlating on Firefox by URL, which would be a guess.
 - **Kept**: the *We* line is the decision.
 
 **Q121. Chromium's exception text ends with the stack** (Browser). An evaluation that throws `TypeError("boom")` is described as `TypeError: boom\n    at <anonymous>:2:12`; Firefox and WebKit give the message alone.
@@ -466,8 +470,8 @@ An entry with no marker is open.
 - *Reconsider:* find whether an intercept declaration is acknowledged before it is in force (CONCEPTS.md §7, Installation), when routes are built.
 - **Resolved** in `e7821c1`: the declaration was acknowledged before it was in force, apparently because `Fetch` enabled with no patterns gave up its interceptor. Q103 says what we do now.
 
-**Q89. Only Chromium shows a route the CORS preflight** (Browser). A cross-origin `PUT` with a custom header pauses first as an `OPTIONS` request on Chromium; Firefox and WebKit pause only the `PUT`. A fulfilled cross-origin response needs CORS headers on all three.
-- *We:* show what Chromium shows: a route matching cross-origin requests on Chromium answers their preflights, or lets them continue to the server.
+**Q89. Backends differ on whether and when a route sees a CORS preflight** (Browser). For a cross-origin `PUT` with a custom header, Chromium pauses the `OPTIONS` preflight first and then the `PUT` (at the response phase, `OPTIONS` then `PUT`); Firefox 158 pauses the `PUT` first and pauses `OPTIONS` only after the `PUT` is continued, so fulfilling the `PUT` skips the preflight (at the response phase, `OPTIONS` then `PUT`); stock WebKit never pauses the CORS preflight at either phase and sends it straight to the server when the `PUT` continues. A fulfilled cross-origin response needs CORS headers on all three.
+- *We:* show what each browser pauses: a route matching cross-origin requests answers their `OPTIONS` preflights on Chromium and (when continuing the request) on Firefox, or lets them continue to the server.
 - *Reconsider:* answering a preflight for a route that fulfills its request, as Playwright does, which would hide a request the page made.
 - **Kept**: the *We* line is the decision.
 
@@ -481,10 +485,10 @@ An entry with no marker is open.
 - *Reconsider:* nothing.
 - **Kept**: the *We* line is the decision.
 
-**Q92. Firefox aborts a request continued with a new URL, and keeps the old length with a new body** (Browser). The body arrives broken unless its `Content-Length` is sent too.
-- *Seen:* through the adapter and raw BiDi.
-- *We:* a new URL is `Unsupported` (`interception.continueUrl`); the BiDi adapter sends a new body's length.
-- *Reconsider:* when Firefox implements `url`.
+**Q92. Firefox aborts a subresource continued with a new URL, and keeps the old length with a new body** (Browser). Firefox 158 sends `network.continueRequest`'s `url` as a transparent redirect within the browser. A navigation, a page's or a frame's, GET or form POST with its body, loads the new URL's document on the same site, while `location` keeps the old URL; one to another site crashes the page or frame (`about:tabcrashed`, `about:framecrashed`). Any other request, such as a `fetch` whose body is read, an image or a script, reaches the new URL, which answers, and BiDi reports a clean response, yet the page sees an `AbortError` or an `error` event; continuing it to its own unchanged URL aborts it the same way. A new body arrives broken unless its `Content-Length` is sent too.
+- *Seen:* through the adapter and raw BiDi, Firefox 158.0.
+- *We:* a new URL goes only to a navigation that keeps its scheme and host; anything else is `Unsupported` (`interception.continueUrl`, `partial`); the BiDi adapter sends a new body's length.
+- *Reconsider:* when Firefox stops aborting a subresource it redirects.
 - **Reported**: drafted, not sent.
 
 **Q93. Firefox can't fulfill at the response phase, and leaves a request it refused paused** (Browser). `network.provideResponse` there answers `unsupported operation`; a continue with new headers replaces the response's.
@@ -522,8 +526,9 @@ An entry with no marker is open.
 - *Seen:* a HAR of a page that set a cookie had none on Chromium.
 - *We:* the CDP adapter reports them as a hop's own headers (`HopHeaders`), which recordings prefer; `NetworkRequest` and `NetworkResponse` keep the headers the main events give. An `ExtraInfo` that comes before its request waits for it; one for a redirect's next hop that comes before that hop starts is given to the hop before.
 - *Reconsider:* holding a response until its `ExtraInfo` arrives, as Playwright does, so every event has the headers sent.
-- **Resolved** in `fa0a3a9`: the CDP adapter holds a response whose `responseReceived` says `hasExtraInfo` until its `ExtraInfo` arrives, with the hop's end if it comes first, and reports it with the headers received, so `NetworkResponse.headers` has `Set-Cookie` on every backend. Only a response from the network waits: one from a cache announced by `requestServedFromCache` said `hasExtraInfo` and got none. A request that fails, a navigation that ends or commits, and a request retired from the table (Q177) release what was held. Requests keep the headers their main event gives: nothing says an `ExtraInfo` will follow one.
+- **Resolved** in `fa0a3a9`: the CDP adapter holds a response whose `responseReceived` says `hasExtraInfo` until its `ExtraInfo` arrives, with the hop's end if it comes first, and reports it with the headers received, so `NetworkResponse.headers` has `Set-Cookie` on every backend. Only a response from the network waits: one from a cache announced by `requestServedFromCache` said `hasExtraInfo` and got none. A request that fails, a request evicted from the table (Q177; a finished request stays in it while there is room, so a late `ExtraInfo` still finds it), and a session that ends release what its requests held, with the headers they have; so does a session that discarded events, which may have been an `ExtraInfo` or an end. A navigation's commit and end come after its document's response: while that response waits for its `ExtraInfo`, they and every fact after them wait with it, until the `ExtraInfo`, the request's failure or its eviction from the kept requests, or the end of the frame it committed in, its request's session, or its page reports it. The load's end doesn't: Chromium sends the two from different processes, and the `ExtraInfo` came 7 and 16 ms after `Network.loadingFinished` on macOS Chrome for Testing 155. Three kinds of document request can be promised an `ExtraInfo` that never comes, so their response goes by the load's end at the latest: one that moved to another session, since Chromium sends a frame's `ExtraInfo` to the session the frame has then and drops it where `Network` isn't enabled yet; one whose session discarded events before its response came; and one whose redirect reserved headers after Chromium said `redirectHasExtraInfo`. Chromium can set that flag on a reused prefetch redirect even though it sent both `ExtraInfo` events under the prefetch's request ID. When the adapter matches the redirect's URL, status and network timing to a prior prefetch redirect in the same session, it leaves both header events on the navigation's request ID for the next hop. The status and `Location` alone cannot identify the hop because a response pause can change both on the redirect and the next hop can repeat both. If the adapter finds no match and the redirect reserved headers, the document's response can still go without headers that come after its load's end. A frame's removal and a page's end release only the responses holding a commit's or a navigation end's place in them. A response whose navigation became a download, which the frame no longer loads, goes at once instead of waiting. So a document whose `ExtraInfo` comes after Chromium's `Page.frameNavigated` or its load's end, as on macOS Chrome for Testing 155, keeps its `Set-Cookie`. A document that commits in a session other than its request's, as a cross-site frame's does, gets its `ExtraInfo` and its load's end in that session, which doesn't hold the request, so its response goes at the commit with the headers it has. Requests keep the headers their main event gives: nothing says an `ExtraInfo` will follow one.
 - **Resolved** in `f223b83`: `NetworkRequest.headersSent(target, request)` waits for a request's headers as sent, cookies included, which on Chromium come in the `ExtraInfo` a response's `hasExtraInfo` promises, or are the request event's when it promises none; elsewhere they are known with the response (Q181) or at once. A request event's `headers` stay what it gave.
+- **Resolved** in `462137310` and `38ae367d7`: a response a route answered reports the route's headers. `Fetch.fulfillRequest` gets no `ExtraInfo` and `responseReceived` leaves its `Set-Cookie` out, and after `Fetch.continueResponse` with new headers the `ExtraInfo` carries the network's; so the CDP adapter keeps the headers a fulfill or a continue sent, and reports them over both. The BiDi adapter reports a response a route paused once the route decides, with the status and headers it continued with, as Chromium does: `responseStarted` gives the network's.
 
 **Q159. Chromium never ends a favicon request cut off by the next navigation** (Browser). The page's favicon request, started as one document loaded and cut off by a `goto`, gets no response, no `loadingFinished` and no `loadingFailed`.
 - *Seen:* in a HAR on Chromium.
@@ -589,6 +594,7 @@ An entry with no marker is open.
 - *We:* nothing: Routes, "HTTP authentication", says what each browser does, and an `auth` route that continues gives Chromium and Firefox the server's `401` page.
 - *Reconsider:* intercepting every challenge on Chromium and Firefox and canceling those no route answers, so the page gets the server's response, and a timeout never stands for a prompt.
 - **Resolved** in `ed32f3d`: every context the library creates declares `Challenges` where the backend can pause a challenge (`network.challenges`), so one no route answers is canceled, and the page gets the server's response, its `401` page included, with `goto` committed at that status. Chromium pauses every document for it, so a navigation's or a frame's challenge is answered and a `fetch`'s or a subresource's still waits (Q254); Firefox pauses every challenge, which pauses nothing else; stock WebKit can pause none (Q255). A context the library didn't create, such as an attached browser's own, keeps the browser's answer.
+- **Changed** since: on Chromium a context pauses challenges only with `cancelChallenges: true`, since pausing every document keeps request interception on, and that slows every request; by default the navigation fails as above. Firefox keeps pausing them by default.
 
 **Q254. Chromium asks about a subresource's challenge only when every request is paused** (Browser). Chromium raises `Fetch.authRequired` only for a request intercepted as it starts (Q96), so a `fetch`, an image or a script that gets a challenge nothing intercepted waits on Chromium's prompt, which headless never shows: the `fetch` never settles. A navigation's fails `net::ERR_INVALID_AUTH_CREDENTIALS` instead (Q252).
 - *Seen:* a `fetch` of the harness's `/auth`, with no route, still pending at its 6-second abort. With an `auth` route on `**`, which pauses every request at the request stage, 200 `fetch`es one after another took about 200 ms in the page rather than 165, a round trip of about 0.17 ms each over the local pipe; 300 images loaded at once took the same time either way.
@@ -706,7 +712,7 @@ An entry with no marker is open.
 - **Kept**: the *We* line is the decision.
 
 **Q117. Only Chromium reports a cookie's partition and priority** (Browser). CDP gives a partitioned (CHIPS) cookie's top-level site and whether a cross-site ancestor set it, and every cookie's priority; Firefox and WebKit report neither, and can't set a partitioned cookie through their protocols.
-- *We:* `priority` is an `Option`; a partitioned cookie is `Unsupported` there (`cookies.partitioned`), and a storage state with one fails a new context with `Incompatible`.
+- *We:* `priority` is an `Option`. On WebKit a partitioned cookie is `Unsupported` (`cookies.partitioned`), and a storage state with one fails a new context with `Incompatible`. Firefox's `storage.setCookie` and `storage.deleteCookies` take the partition's top-level site as `sourceOrigin`, so Strider sets and removes a cookie in its partition there; its `storage.getCookies` says of no cookie which partition it is in, so a listed cookie is `Unpartitioned`, and what needs a listed cookie's partition is `Unsupported` (`cookies.partitioned.reported`), as is a cross-site ancestor (`cookies.partitioned.crossSiteAncestor`).
 - *Reconsider:* when the protocols gain partitions.
 - **Kept**: the *We* line is the decision.
 
@@ -734,6 +740,7 @@ An entry with no marker is open.
 - *Seen:* a new context with a storage state's cookies and an origin's storage lost its page as the storage was written; a probe of the raw protocol found the session gone after each `setCookie`.
 - *We:* launched, cookies are set through `addSingleCookie`, on the process's anchor window, so a context with no page open has them set at once; they are listed and removed through the inspector (Q225).
 - *Reconsider:* a host-only cookie, which Automation widens to its domain.
+- **Resolved** in `e00d40b42`. The page proxy's `Storage.setCookie` and `Storage.deleteCookies` preserve the exact domain and keep the Automation session alive. Launched contexts use the anchor window and attached contexts use an open page. The set command rejects empty names and the delete command treats them as a wildcard, so writes and exact removals of those cookies fail with `Unsupported` (`cookies.nameless`). Clearing the jar uses the wildcard to clear cookies at the listed domain and path.
 
 **Q232. Stock WebKit partitions a frame's storage by its top-level origin, port included** (Browser). A cross-site frame's `localStorage` under a page at `http://127.0.0.1:39051` isn't the one it has under `http://127.0.0.1`; Chromium and Firefox key it by the top-level site, which has no port. A storage state records a partition by its site, so restoring it on stock WebKit writes it under the site's default port, where a page at another port doesn't find it.
 - *Seen:* the slices' call site 1 restored a cross-site frame's storage, which its page at the test server's port didn't see; under a page at port 80 it did.
@@ -1009,12 +1016,14 @@ An entry with no marker is open.
 - *We:* nothing yet.
 - *Reconsider:* waiting for the page's `dragstart` after the first held move, as Playwright does, and clearing a drag the release didn't end.
 - **Resolved** in `a7ee8dc`: a drag Chromium announces after its gesture's release is canceled (`dragCancel`) before the next gesture, which would otherwise continue it.
+- **Resolved** in `b4d6232`: Chromium announces the drag after the move's reply, in no fixed order with it, so a release sent first dropped nothing. After a held move with no drag known, the adapter asks the documents the press and the move land in whether the move fired an uncanceled trusted `dragstart`; if it did and Chromium kept the drag (no `dragend` reached the event's source, its first target before shadow retargeting, and the source is still connected, and Chromium reports with `DOM.describeNode` that it hosts no closed shadow root (a source inside one shows the page only its host, so its drag isn't waited for)), it waits for the announcement under the operation's deadline; a drag Chromium abandons, as when `dragstart` removes or hides its source or replaces its document, is never announced, so it doesn't wait, then sends `dragEnter` at that move's point.
 
 **Q103. Chromium's `Fetch` stays enabled for every page, with a pattern nothing matches** (Ours). It keeps the interceptor installed, so a route declared on a live page is in force when its declaration returns (Q46).
 - *Seen:* one request in 40 went past a route under load before; none in 160 after.
 - *We:* `Fetch.enable` from each page target's start, never disabled.
 - *Reconsider:* whether an interceptor always installed costs anything measurable; and whether Chromium can say when its interceptor is in force.
 - *Measured* in `cd969df` (the comparison scripts, `packages/scenarios/RESULTS.md`): a page with 300 images loaded in 106 ms with the interceptor always installed and no route, and 110 with a route; Playwright's, 73 with no route and 111 once a route is declared. The interceptor costs a load what Playwright's route does. Open: whether Chromium can say when its interceptor is in force.
+- **Changed** since: `Fetch` is enabled on a page or frame target only while a pattern needs it, and disabled once none does. Enabled from disabled, the declaration waits for a `Runtime.evaluate` round trip, which reaches the page behind the interceptor's new loaders, so a route is in force when its declaration returns. When `Network.policyUpdated` reports a document taken in after the enable's reply and before the round trip's answer, that document kept its commit's loaders, so the declaration enables again, until a round trip sees none. The wait also ends when a cross-document navigation is under way or a dialog is open: a route added while a dialog is open, on a page with no route yet, can miss the request the page's script starts as that dialog returns. A worker target keeps the interceptor installed from its start, since its loaders come by another route.
 
 **Q104. A decision a backend can't apply lets the request through** (Ours). `Route.abort("timedOut")` on Firefox, or a fulfill at the response phase there, is a handler failure, so the default, continue, applies, logged and published as an `AutoResolution`: the route fails open.
 - *We:* as above, for one rule with handler failures.
@@ -1183,7 +1192,7 @@ An entry with no marker is open.
 **Q156. The model's own log uses the layer's diagnostics preset** (Ours). A route decision the backend refused is logged by the model's fiber, which runs with the layer's context, so `Diagnostics.withPreset` around an operation doesn't reach it.
 - *We:* as above.
 - *Reconsider:* carrying the preset with the route's declaration.
-- **Kept**: the *We* line is the decision.
+- **Resolved** in `f3ea0b869`: the warning for a refused decision uses the deciding route's registration preset. The warning for unapplied pending changes uses the preset of the last route to update them. Both apply that preset to URLs in the adapter's refusal text.
 
 **Q157. Vitest copies each attached file into `.vitest/attachments`** (Ours, from Vitest). `recordArtifact` with a path copies the file under the project root, named by its hash.
 - *Seen:* the `TestRun.attach` test.

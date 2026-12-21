@@ -1,0 +1,18 @@
+{
+  "status": "has",
+  "api": [
+    {
+      "module": "StyleTag",
+      "symbol": "Source",
+      "url": "/docs/api/browser/StyleTag#Source"
+    }
+  ],
+  "notes": "{ path } is read through the layer's FileSystem and Path, with a sourceURL comment naming the file.",
+  "capabilities": [],
+  "id": "option-frame-addstyletag-path",
+  "upstream": [
+    "method:Frame.addStyleTag"
+  ],
+  "option": "path",
+  "requirements": []
+}

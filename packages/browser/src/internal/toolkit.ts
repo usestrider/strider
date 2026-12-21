@@ -8,7 +8,9 @@
  * - **The digest.** The context's and each page's event channels are recorded from the start, and each result
  *   takes what they recorded since the previous call: navigations, popups, dialogs and who decided them,
  *   downloads, uncaught exceptions, console errors, failed requests and validation observed during clicks.
- *   No tool waits for later page events after it acts.
+ *   No tool waits for later page events after it acts. A dialog is one line, naming its decider: a registration
+ *   by its handle (`accepted by r1`), `a handler` the session didn't register, or `policy`; one still undecided
+ *   when a result takes it says `open`, and its decision comes in a later result as a line of its own.
  * - **Secrets.** A `%name%` in a parameter, for a name among the secrets, is the secret's value at dispatch, and
  *   every result and digest line has the values put back as `%name%`. Other text between `%` signs, such as a
  *   URL's `%C3%`, is sent as written.
@@ -34,6 +36,7 @@ import type * as Browser from "../Browser.ts"
 import * as ConsoleMessage from "../ConsoleMessage.ts"
 import * as Deadline from "../Deadline.ts"
 import type * as Declaration from "../Declaration.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as Dialog from "../Dialog.ts"
 import * as Download from "../Download.ts"
 import * as Expect from "../Expect.ts"
@@ -43,15 +46,21 @@ import * as NetworkResponse from "../NetworkResponse.ts"
 import type * as Page from "../Page.ts"
 import * as PageNavigation from "../PageNavigation.ts"
 import * as Popup from "../Popup.ts"
+import * as Reason from "../Reason.ts"
 import * as Route from "../Route.ts"
 import type * as Snapshot from "../Snapshot.ts"
 import type * as Target from "../Target.ts"
 import * as UncaughtException from "../UncaughtException.ts"
 import type * as UserContext from "../UserContext.ts"
+import * as BaseUrl from "./baseUrl.ts"
+import * as Devices from "./devices.ts"
 import * as Events from "./events.ts"
 import * as Handles from "./handles.ts"
+import * as Keys from "./keys.ts"
+import * as LocatorImpl from "./locator.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
 import * as Secrets from "./secrets.ts"
 import * as SnapshotImpl from "./snapshot.ts"
@@ -97,6 +106,12 @@ export type Seen =
 export const Opened = Context.Reference<(page: string) => void>("@usestrider/browser/internal/toolkit/Opened", {
   defaultValue: () => () => {}
 })
+
+/**
+ * How far `newPage` and `goto` wait when not told: the document's HTML parsed, so a snapshot straight after has its
+ * content. The library's own `Page.goto` returns at commit.
+ */
+export const defaultWaitUntil: PageNavigation.LoadState = "domContentLoaded"
 
 const failed = (error: string, message: string, reason?: string) =>
   new Tools.ToolFailure({ error, message, ...(reason === undefined ? {} : { reason }) })
@@ -184,7 +199,7 @@ const parseTarget = (
       case "css":
         return value === "" ? invalid("a CSS selector after css=") : Effect.succeed(page.locator(value))
       default:
-        return invalid(`expected a ref like e12, or role=…, text=…, label=…, testid=… or css=…`)
+        return invalid(`expected a ref like e12, or role=…, text=…, label=…, testid=…, or css=…`)
     }
   })
 
@@ -195,11 +210,16 @@ export interface Session {
   readonly name: (page: Page.Page, given?: string) => Effect.Effect<string, Tools.ToolFailure>
   /**
    * Opens a page in the context, named `name`, which must be free, or the next `p1`, `p2`…, and navigates it to
-   * `url` when one is given, with its secrets put in. The name is checked before the page opens; a page whose
-   * navigation fails is closed and its name freed, so a failed open leaves nothing behind.
+   * `url` when one is given, with its secrets put in, waiting for `waitUntil` (`"domContentLoaded"` by default). The
+   * name is checked before the page opens; a page whose navigation fails is closed and its name freed, so a failed
+   * open leaves nothing behind.
    */
   readonly open: (
-    options: { readonly name?: string | undefined; readonly url?: string | undefined }
+    options: {
+      readonly name?: string | undefined
+      readonly url?: string | undefined
+      readonly waitUntil?: PageNavigation.LoadState | undefined
+    }
   ) => Effect.Effect<{ readonly page: Page.Page; readonly name: string }, Tools.ToolFailure>
   /** Renames a page. */
   readonly rename: (from: string, to: string) => Effect.Effect<void, Tools.ToolFailure>
@@ -209,6 +229,8 @@ export interface Session {
   readonly pages: Effect.Effect<ReadonlyArray<{ readonly name: string; readonly page: Page.Page }>>
   /** The page with a name, as the toolkit knows it now, without listing the context's pages again. */
   readonly named: (name: string) => Option.Option<Page.Page>
+  /** How many navigation identities the session is remembering, to match a result with its event. */
+  readonly retainedNavigations: number
   /** A page's latest snapshot, which its refs are checked against. */
   readonly latest: (name: string) => Option.Option<Snapshot.Snapshot<Locator.Locator>>
   /** Ends a route or dialog handler that `route` or `dialog` declared, by its registration (`r1`). */
@@ -262,7 +284,31 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
   const kept = new Set<string>()
   let counter = 0
   const snapshots = new Map<string, Snapshot.Snapshot<Locator.Locator>>()
-  const digest: Array<string> = []
+  const digest: Array<
+    { readonly line: string; readonly navigation?: PageNavigation.Id; readonly page?: Target.NavigableId }
+  > = []
+  // Dialogs whose line is noted and not yet decided, and dialogs decided before their opening was recorded
+  const openDialogs = new Map<Dialog.PromptId, { line: string; readonly page: Target.NavigableId }>()
+  const decidedDialogs = new Map<Dialog.PromptId, Target.NavigableId>()
+  // Results that came before their event, which the event is then not reported for
+  const reportedNavigations = new Map<Target.NavigableId, Set<PageNavigation.Id>>()
+  // Navigations a call's digest already delivered, kept only while a call is running, since only a running call
+  // can still bring a result for them
+  const deliveredNavigations = new Map<Target.NavigableId, Set<PageNavigation.Id>>()
+  let running = 0
+  // A result and its queued event can arrive in either order. Match identities, never URLs.
+  const reportNavigation = (page: Page.Page, navigation: PageNavigation.PageNavigation) => {
+    if (navigation._tag !== "Committed" && navigation._tag !== "SameDocument") return navigation
+    const index = digest.findIndex((entry) => entry.page === page.id && entry.navigation === navigation.id)
+    if (index !== -1) digest.splice(index, 1)
+    else if (deliveredNavigations.get(page.id)?.delete(navigation.id)) return navigation
+    else {
+      let reported = reportedNavigations.get(page.id)
+      if (reported === undefined) reportedNavigations.set(page.id, reported = new Set())
+      reported.add(navigation.id)
+    }
+    return navigation
+  }
   // Each named page's digest lines are recorded in a scope of its own, which forgetting the page closes
   const watching = new Map<Target.NavigableId, Scope.Closeable>()
   // Key grants by identity so renaming or reusing a name cannot release another page.
@@ -289,7 +335,7 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
       const name = nameById.get(page.id)
       if (name !== undefined) {
         const status = Handles.page(page).entry.state.getUnsafe().status
-        if (status._tag === "Closed") digest.push(`${name} closed: ${status.reason._tag}`)
+        if (status._tag === "Closed") digest.push({ line: `${name} closed: ${status.reason._tag}` })
         byName.delete(name)
         kept.delete(name)
         snapshots.delete(name)
@@ -297,6 +343,10 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
       nameById.delete(page.id)
       const watcher = watching.get(page.id)
       const grant = controlled.get(page.id)
+      reportedNavigations.delete(page.id)
+      deliveredNavigations.delete(page.id)
+      for (const [id, open] of openDialogs) if (open.page === page.id) openDialogs.delete(id)
+      for (const [id, each] of decidedDialogs) if (each === page.id) decidedDialogs.delete(id)
       watching.delete(page.id)
       controlled.delete(page.id)
       return (watcher === undefined ? Effect.void : Scope.close(watcher, Exit.void)).pipe(
@@ -346,7 +396,7 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
       ))
 
   // ── The digest ──
-  const note = (line: string) => void digest.push(line)
+  const note = (line: string) => void digest.push({ line })
   const drainEffect = Effect.fnUntraced(
     function*<A>(channel: Events.Channel<A>, each: (value: A) => Effect.Effect<void>, within: Scope.Scope = scope) {
       const queue = yield* Events.recorded(channel, () => true).pipe(Scope.provide(within))
@@ -363,6 +413,29 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
       : `console ${message.level} on ${where} (text not sent)`
   const originName = (origin: Target.EventOrigin) => origin._tag === "Page" ? nameOfEntry(origin.page) : "a worker"
 
+  // One line for each dialog, naming what decided it. A dialog's line is noted as it opens, saying it's open, and
+  // its decision completes it while no result has taken it yet; once one has, the decision is a line of its own.
+  // Either can be recorded first, since each comes from a channel of its own.
+  const dialogLine = (prompt: Model.PromptEvent) =>
+    `dialog ${prompt.kind}${prompt.message === "" ? "" : ` "${prompt.message}"`} on ${nameOfEntry(prompt.page)}`
+  const dialogOpened = (prompt: Model.PromptEvent) => {
+    if (decidedDialogs.delete(prompt.prompt)) return
+    const entry = { line: `${dialogLine(prompt)}, open`, page: prompt.page }
+    openDialogs.set(prompt.prompt, entry)
+    digest.push(entry)
+  }
+  const dialogDecided = (prompt: Model.PromptEvent, decision: string, by: string) => {
+    const line = `${dialogLine(prompt)} ${decision} by ${by}`
+    const open = openDialogs.get(prompt.prompt)
+    if (open === undefined) {
+      decidedDialogs.set(prompt.prompt, prompt.page)
+      return note(line)
+    }
+    openDialogs.delete(prompt.prompt)
+    if (digest.includes(open)) open.line = line
+    else note(line)
+  }
+
   /** A page's name as it is now, which `page name` may have changed since `named` was given. */
   const nameNow = (page: Page.Page, named: string) => nameById.get(page.id) ?? named
 
@@ -378,7 +451,13 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
           navigation.frame === pageEntry.id &&
           (navigation.outcome._tag === "Committed" || navigation.outcome._tag === "SameDocument")
         ) {
-          note(`${name()} navigated to ${navigation.url}`)
+          if (!reportedNavigations.get(page.id)?.delete(navigation.navigation)) {
+            digest.push({
+              line: `${name()} navigated to ${navigation.url}`,
+              navigation: navigation.navigation,
+              page: page.id
+            })
+          }
         }
       }, within)
       yield* drainEffect(pageEntry.events.popup, (popup) =>
@@ -402,11 +481,20 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
                 }`)
               }))
         }), within)
-      yield* drain(
-        pageEntry.events.dialog,
-        (prompt) => note(`dialog ${prompt.kind}${prompt.message === "" ? "" : ` "${prompt.message}"`} on ${name()}`),
-        within
-      )
+      yield* drain(pageEntry.events.dialog, dialogOpened, within)
+      yield* drain(pageEntry.events.handledDialog, (handled) =>
+        dialogDecided(
+          handled.prompt,
+          handled.decision._tag !== "Accept"
+            ? "dismissed"
+            : Option.isSome(handled.decision.promptText)
+            ? "answered"
+            : "accepted",
+          Option.match(registrationName(handled.registration), {
+            onNone: () => "a handler",
+            onSome: (id) => id
+          })
+        ), within)
       yield* Effect.forkIn(
         // Cleanup must be a sibling: closing this watcher from its own fiber would interrupt cleanup itself.
         Effect.flatMap(page.closed, () => Effect.forkIn(forget(page), scope).pipe(Effect.uninterruptible)),
@@ -418,11 +506,7 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
     yield* drain(events.autoResolution, (resolution) => {
       switch (resolution._tag) {
         case "Dialog":
-          note(
-            `dialog ${resolution.prompt.kind} on ${
-              nameOfEntry(resolution.prompt.page)
-            } ${resolution.decision}ed by policy`
-          )
+          dialogDecided(resolution.prompt, `${resolution.decision}ed`, "policy")
           return
         case "FileChooser":
           note(`file chooser on ${nameOfEntry(resolution.chooser.navigable)} canceled by policy`)
@@ -477,13 +561,39 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
   yield* refresh.pipe(Effect.orDie)
 
   // ── Results ──
-  const run = <A, R>(effect: Effect.Effect<A, unknown, R>) =>
-    effect.pipe(
-      Effect.mapError(toFailure),
-      Effect.map((outcome) => conceal({ outcome, sinceLast: digest.splice(0) })),
-      // A failure stays a ToolFailure, so its Schema encodes it
-      Effect.mapError((failure) => new Tools.ToolFailure(conceal({ ...failure })))
+  const drainDigest = () => {
+    const entries = digest.splice(0)
+    if (running > 1) {
+      for (const entry of entries) {
+        if (entry.page === undefined || entry.navigation === undefined) continue
+        let delivered = deliveredNavigations.get(entry.page)
+        if (delivered === undefined) deliveredNavigations.set(entry.page, delivered = new Set())
+        delivered.add(entry.navigation)
+      }
+    }
+    return entries.map((entry) => entry.line)
+  }
+  // A call that reports a navigation is counted while it runs, so a drain by another call records what it delivers
+  const counted = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.suspend(() => {
+      running++
+      return effect
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => {
+        if (--running === 0) deliveredNavigations.clear()
+      }))
     )
+  const run = <A, R>(effect: Effect.Effect<A, unknown, R>) =>
+    counted(effect.pipe(
+      Effect.mapError(toFailure),
+      Effect.map((outcome) => conceal({ outcome, sinceLast: drainDigest() })),
+      // A failure stays a ToolFailure, so its Schema encodes it, and it reports the digest too, which the next call
+      // then doesn't repeat
+      Effect.mapError((failure) => {
+        const lines = drainDigest()
+        return new Tools.ToolFailure(conceal({ ...failure, ...(lines.length === 0 ? {} : { sinceLast: lines }) }))
+      })
+    ))
   const onPage = <A, R>(name: string, f: (page: Page.Page) => Effect.Effect<A, unknown, R>) =>
     run(Effect.flatMap(pageNamed(name), f))
   // An action brings its page to the front first: the tools name pages, and a page behind another may not render
@@ -505,10 +615,15 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
   const registrations = new Map<string, Declaration.Registration>()
   let waitCount = 0
   let registrationCount = 0
+  // Each registration's handle, kept after `remove` so a decision its handler made before then still names it
+  const registrationNames = new WeakMap<Declaration.Registration, string>()
+  const registrationName = (registration: Declaration.Registration): Option.Option<string> =>
+    Option.fromUndefinedOr(registrationNames.get(registration))
   const register = (registration: Declaration.Registration) =>
     Effect.sync(() => {
       const id = `r${++registrationCount}`
       registrations.set(id, registration)
+      registrationNames.set(registration, id)
       return { registration: id }
     })
   const within = (input: string | undefined): Effect.Effect<Option.Option<Duration.Duration>, Tools.ToolFailure> =>
@@ -536,7 +651,7 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
 
   const taken = (name: string) => failed("InvalidInput", `A page is already named ${name}`)
   const open: Session["open"] = Effect.fnUntraced(
-    function*({ name, url }) {
+    function*({ name, url, waitUntil }) {
       yield* pruneClosed
       // Checked first, so a name that's taken opens nothing
       if (name !== undefined && byName.has(name)) return yield* Effect.fail(taken(name))
@@ -553,7 +668,14 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
       // A page whose navigation fails isn't the session's: the command failed, and the exported test leaves it
       // out, so the page goes with it
       if (url !== undefined) {
-        yield* page.goto(reveal(url)).pipe(Effect.mapError(toFailure), Effect.onError(() => closeAgain))
+        yield* counted(
+          page.goto(reveal(url), { waitUntil: waitUntil ?? defaultWaitUntil }).pipe(
+            Effect.tap((navigation) => Effect.sync(() => reportNavigation(page, navigation)))
+          )
+        ).pipe(
+          Effect.mapError(toFailure),
+          Effect.onError(() => closeAgain)
+        )
       }
       return { page, name: named }
     },
@@ -578,14 +700,23 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
         }
         const pages = yield* browserPages
         const listed = yield* Effect.forEach(pages, (page) => Effect.map(page.url, (at) => ({ page, at: String(at) })))
-        const matches = url === undefined ? undefined : UrlPattern.compile(url)
-        const found = listed.filter((each) => tab !== undefined ? String(each.page.id) === tab : matches!(each.at))
+        // A relative URL resolves against the base URL of each page's context
+        const matches = url === undefined
+          ? undefined
+          : (page: Page.ObservedPage, at: string) =>
+            UrlPattern.compile(BaseUrl.pattern(url, BaseUrl.of(Handles.page(page).entry)))(at)
+        const found = listed.filter((each) =>
+          tab !== undefined ? String(each.page.id) === tab : matches!(each.page, each.at)
+        )
         if (found.length !== 1) {
+          const preset = yield* Diagnostics.CurrentPreset
           return yield* Effect.fail(
             failed(
               "InvalidInput",
-              `${found.length === 0 ? "No tab" : `${found.length} tabs`} matched ${tab ?? url}; the tabs are ${
-                listed.map((each) => `${each.page.id} ${each.at}`).join(", ") || "none"
+              `${found.length === 0 ? "No tab" : `${found.length} tabs`} matched ${
+                tab ?? Redaction.describeUrl(url, preset, "the URL pattern")
+              }; the tabs are ${
+                listed.map((each) => `${each.page.id} ${Redaction.describeUrl(each.at, preset)}`).join(", ") || "none"
               }`
             )
           )
@@ -625,15 +756,18 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
         return yield* Effect.forEach(pages, (page) =>
           Effect.map(page.url, (url) => ({ page: nameById.get(page.id)!, url: String(url) })))
       })),
-    newPage: ({ name, url }) =>
+    newPage: ({ name, url, waitUntil }) =>
       run(Effect.gen(function*() {
-        const opened = yield* open({ name, url })
+        const opened = yield* open({ name, url, waitUntil })
         return { page: opened.name, url: String(yield* opened.page.url) }
       })),
-    goto: ({ page: name, url }) =>
+    goto: ({ page: name, url, waitUntil }) =>
       onPage(name, (page) =>
         Effect.gen(function*() {
-          const navigation = yield* page.goto(reveal(url))
+          const navigation = reportNavigation(
+            page,
+            yield* page.goto(reveal(url), { waitUntil: waitUntil ?? defaultWaitUntil })
+          )
           return navigation._tag === "Committed" && Option.isSome(navigation.response)
             ? { url: navigation.url, status: navigation.response.value.status }
             : { url: navigation.url }
@@ -644,7 +778,10 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
         (page) =>
           Effect.map(
             page.back(),
-            Option.match({ onNone: () => ({}), onSome: (navigation) => ({ url: navigation.url }) })
+            Option.match({
+              onNone: () => ({}),
+              onSome: (navigation) => ({ url: reportNavigation(page, navigation).url })
+            })
           )
       ),
     snapshot: ({ page: name }) =>
@@ -656,11 +793,10 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
     find: ({ page: name, query, role, exact }) =>
       onPage(name, (page) =>
         Effect.gen(function*() {
-          let snapshot = snapshots.get(name)
-          if (snapshot === undefined) {
-            snapshot = yield* takeSnapshot(page)
-            if (byName.get(name) === page && !closed(page)) snapshots.set(name, snapshot)
-          }
+          // Each find reads the page as it is now, so neither a read taken before the page had its content nor one of
+          // the document before a navigation answers it; refs stay the same while their document lives
+          const snapshot = yield* takeSnapshot(page)
+          if (byName.get(name) === page && !closed(page)) snapshots.set(name, snapshot)
           const wanted = exact === true ? query : query.toLowerCase()
           const matches = (text: string) => exact === true ? text === wanted : text.toLowerCase().includes(wanted)
           const found: Array<{ ref: string; role: string; name: string; path: string }> = []
@@ -760,14 +896,26 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
           yield* revealed === value ? locator.fill(value) : locator.fill(Redacted.make(revealed))
           return `filled ${target}`
         })),
-    press: ({ page: name, key, target }) =>
-      acting(name, (page) =>
+    // A chord's modifiers are held for its key; a bad modifier is refused as the press refuses a bad key, once the
+    // page and the target resolve
+    press: ({ page: name, key: text, target }) => {
+      const chord = Keys.chord(text)
+      return acting(name, (page) =>
         target === undefined
-          ? Effect.as(page.keyboard.press(key), `pressed ${key}`)
+          ? Effect.as(
+            chord instanceof Reason.InvalidInput
+              ? Devices.keyboardRefusal(page.id, "Keyboard.press", chord)
+              : page.keyboard.press(chord.key, { modifiers: chord.modifiers }),
+            `pressed ${text}`
+          )
           : Effect.as(
-            Effect.flatMap(targeted(page, name, target), (locator) => locator.press(key)),
-            `pressed ${key} on ${target}`
-          )),
+            Effect.flatMap(targeted(page, name, target), (locator) =>
+              chord instanceof Reason.InvalidInput
+                ? Effect.fail(LocatorImpl.refusal(locator, "Locator.press", chord))
+                : locator.press(chord.key, { modifiers: chord.modifiers })),
+            `pressed ${text} on ${target}`
+          ))
+    },
     select: ({ page: name, target, values }) =>
       acting(name, (page) =>
         Effect.as(
@@ -810,16 +958,13 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
                   Dialog.next(page),
                   (wait) =>
                     Effect.map(wait, (dialog) =>
-                      `dialog ${dialog._tag}${"message" in dialog ? ` "${dialog.message}"` : ""} on ${
-                        nameNow(page, name)
-                      }`)
+                      `dialog ${dialog._tag} "${dialog.message}" on ${nameNow(page, name)}`)
                 )
               case "download":
                 return Effect.map(
                   Download.next(page),
                   (wait) =>
-                    Effect.map(wait, (download) =>
-                      `download "${download.suggestedFilename}" from ${download.url}`)
+                    Effect.map(wait, (download) => `download "${download.suggestedFilename}" from ${download.url}`)
                 )
               case "response":
                 return url === undefined
@@ -920,8 +1065,7 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
           case "dialog":
             return Effect.map(
               Dialog.history(page),
-              (history) =>
-                history.entries.map((dialog) => `${dialog._tag}${"message" in dialog ? ` "${dialog.message}"` : ""}`)
+              (history) => history.entries.map((dialog) => `${dialog._tag} "${dialog.message}"`)
             )
           case "download":
             return Effect.map(
@@ -987,6 +1131,12 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
   ) as typeof handlers
   const handlerContext = yield* Tools.toolkit.toHandlers(diagnosed)
   const session: Session = {
+    get retainedNavigations() {
+      let total = 0
+      for (const set of reportedNavigations.values()) total += set.size
+      for (const set of deliveredNavigations.values()) total += set.size
+      return total
+    },
     toolkit: yield* Effect.provideContext(Tools.toolkit, handlerContext),
     name: (page, given) =>
       Effect.andThen(

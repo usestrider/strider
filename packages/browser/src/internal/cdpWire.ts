@@ -40,6 +40,12 @@ export const errors: ReadonlyArray<ErrorMatcher> = [
     evidence: `Page.createIsolatedWorld with an unknown frameId, ${recorded}`
   },
   {
+    match: { code: -32602, message: "Invalid timezone id" },
+    becomes: { _tag: "Rejected", reason: "InvalidArgument" },
+    evidence:
+      "Emulation.setTimezoneOverride with timezoneId \"Mars/Olympus\", Chromium 155.0.8059.79, recorded 2026-11-30; checked by test/integration/Chromium.test.ts"
+  },
+  {
     match: { code: -32000, message: "Could not find node with given id" },
     becomes: { _tag: "Rejected", reason: "NoSuchNode" },
     evidence: `DOM.describeNode with an unknown nodeId, ${recorded}`
@@ -78,6 +84,16 @@ const incoming = (envelope: Record<string, unknown>): Result.Result<Incoming, st
   return Result.fail("the envelope is neither a reply nor an event")
 }
 
+// The kinds a rejected command names; a type Chromium adds later, such as `tab` or `auction_worklet`, is `other`
+const targetKind = (info: unknown): string | undefined => {
+  if (!isRecord(info) || typeof info.type !== "string") return undefined
+  const type = info.type
+  return type === "page" || type === "iframe" || type === "worker" || type === "service_worker" ||
+      type === "shared_worker"
+    ? type
+    : "other"
+}
+
 export const wire: Wire = {
   encode: (id, method, params, key) => JSON.stringify({ id, method, params, sessionId: key }),
   decode: (message) => Result.flatMap(parseRecord(message), incoming),
@@ -85,8 +101,9 @@ export const wire: Wire = {
     if (!isRecord(event.params)) return
     const key = sessionKey(event.params.sessionId)
     if (key === undefined) return
-    if (event.method === "Target.attachedToTarget") sessions.attached(key, event.key)
-    else if (event.method === "Target.detachedFromTarget") sessions.ended(key, "detached")
+    if (event.method === "Target.attachedToTarget") {
+      sessions.attached(key, event.key, targetKind(event.params.targetInfo))
+    } else if (event.method === "Target.detachedFromTarget") sessions.ended(key, "detached")
   },
   errors
 }

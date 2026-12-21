@@ -19,27 +19,31 @@ import * as Equal from "effect/Equal"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Hash from "effect/Hash"
-import * as HttpUrl from "effect/http/Url"
 import * as Inspectable from "effect/Inspectable"
 import * as Option from "effect/Option"
 import { pipeArguments } from "effect/Pipeable"
-import * as Result from "effect/Result"
 import type * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
-import type * as Deadline from "../Deadline.ts"
-import type * as Diagnostics from "../Diagnostics.ts"
+import * as Deadline from "../Deadline.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import type * as JSHandle from "../JSHandle.ts"
 import type * as Locator from "../Locator.ts"
+import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import * as Page from "../Page.ts"
 import type * as PageNavigation from "../PageNavigation.ts"
 import * as Reason from "../Reason.ts"
 import type * as Route from "../Route.ts"
+import type * as ScriptTag from "../ScriptTag.ts"
 import type * as Snapshot from "../Snapshot.ts"
-import type * as Target from "../Target.ts"
+import type * as StyleTag from "../StyleTag.ts"
+import * as Target from "../Target.ts"
 import type * as Url from "../Url.ts"
 import type * as UserContext from "../UserContext.ts"
 import * as Access from "./access.ts"
 import type * as Adapter from "./adapter.ts"
+import * as BaseUrl from "./baseUrl.ts"
+import * as Bindings from "./bindings.ts"
+import * as BrowserClock from "./browserClock.ts"
 import * as Capabilities from "./capabilities.ts"
 import * as Captures from "./captures.ts"
 import * as Clock from "./clock.ts"
@@ -47,20 +51,29 @@ import * as Devices from "./devices.ts"
 import * as Emulation from "./emulation.ts"
 import * as Evaluation from "./evaluation.ts"
 import * as ExpectSource from "./expectSource.ts"
+import * as FrameImpl from "./frame.ts"
+import * as FunctionSource from "./functionSource.ts"
 import * as Guarded from "./guarded.ts"
 import * as Handles from "./handles.ts"
 import * as InitScripts from "./initScripts.ts"
 import * as LocatorImpl from "./locator.ts"
+import * as LocatorHandlers from "./locatorHandlers.ts"
+import type * as LocatorOwner from "./locatorOwner.ts"
 import type * as Model from "./model.ts"
 import * as Navigated from "./navigated.ts"
 import * as Navigation from "./navigation.ts"
+import * as NavigationOptions from "./navigationOptions.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import * as Routes from "./routes.ts"
 import * as Runtime from "./runtime.ts"
 import * as Snapshots from "./snapshot.ts"
 import * as Storage from "./storage.ts"
+import * as Tags from "./tags.ts"
 import * as Urls from "./urls.ts"
 import * as Watchable from "./watchable.ts"
+import * as WebSocketObservations from "./webSocketObservations.ts"
+import * as WebSocketRoutes from "./webSocketRoutes.ts"
 
 const PageTypeId = "~@usestrider/browser/Page"
 
@@ -82,15 +95,15 @@ const frameTree = (page: Target.NavigableId, state: Model.PageState): Page.Frame
     state.frames.filter((frame) => frame.parent === parent).map((frame) => ({
       id: frame.id,
       url: frame.url,
-      // No backend reports a frame's name, and `window.name` is its document's to read
-      name: Option.none(),
+      name: frame.name,
       children: children(frame.id)
     }))
+  // No backend reports the page's own name, which is its document's `window.name`
   return { id: page, url: state.status.url, name: Option.none(), children: children(page) }
 }
 
 const pageError = (operation: string, reason: Page.PageErrorReason, id: Diagnostics.OperationId) =>
-  new Page.PageError({ operation, reason, diagnostics: Operation.diagnostics(id) })
+  Redaction.withReasonMessage(new Page.PageError({ operation, reason, diagnostics: Operation.diagnostics(id) }))
 
 /** What any handle for a page is made from: its runtime and entry, and how it gains access. */
 export interface ObservedOwner {
@@ -174,147 +187,330 @@ export const observed = (owner: ObservedOwner): Page.ObservedPage => {
   return page
 }
 
+/** The realm an evaluation runs in, and the document it was found in, where known. */
+export interface Realm {
+  readonly realm: Target.RealmId
+  readonly document: Option.Option<Target.DocumentId>
+}
+
+/**
+ * What runs a navigation or an evaluation in one navigable of a page: the page's own, or one of its frames. `ended`
+ * fails once the navigable is gone, and `error` makes the operation's own error from a reason.
+ */
+export interface Driven<E> {
+  readonly runtime: Runtime.Runtime
+  readonly entry: Model.PageEntry
+  readonly navigable: Target.NavigableId
+  readonly ended: Effect.Effect<never, Target.TargetGone>
+  readonly error: (operation: string, reason: Page.PageErrorReason, id: Diagnostics.OperationId) => E
+  readonly attributes: Readonly<Record<string, string>>
+  /**
+   * The realm of a world in the navigable's current document, with that document where the navigable says which
+   * it was, for `gone`.
+   */
+  readonly realm: (
+    world: Adapter.World,
+    id: Diagnostics.OperationId,
+    at: MonotonicInstant.MonotonicInstant
+  ) => Effect.Effect<Realm, Evaluation.Failure>
+  /** What a deadline before the call says the navigable had: "page" or "frame". */
+  readonly noun: string
+  /** Run first: whether the handle's access still holds. */
+  readonly check: Effect.Effect<void, Target.TargetGone | E>
+  /**
+   * What a realm's end means for this navigable, when an evaluation fails because its realm went away: a frame's
+   * removal, rather than its document's. `document` is the one this call's realm was found in. Absent for a page,
+   * whose realm errors stand as they are.
+   */
+  readonly gone?:
+    | ((
+      error: Target.TargetGone,
+      document: Option.Option<Target.DocumentId>
+    ) => Effect.Effect<Target.TargetGone, Deadline.Timeout>)
+    | undefined
+}
+
+/** Runs a page operation once its readiness options are valid. */
+const withWaitUntil = <A, E, R>(
+  operation: string,
+  options: { readonly waitUntil?: PageNavigation.LoadState | undefined } | undefined,
+  fallback: PageNavigation.LoadState,
+  run: (waitUntil: PageNavigation.LoadState) => Effect.Effect<A, E, R>
+): Effect.Effect<A, E | Page.PageError, R> => {
+  const waitUntil = NavigationOptions.readinessOptions(options, fallback)
+  return waitUntil instanceof Reason.InvalidInput
+    ? Effect.fail(pageError(operation, waitUntil, Operation.idNow()))
+    : run(waitUntil)
+}
+
+/** Why a `goto` URL didn't parse, formatted under the active diagnostics preset. */
+export const invalidGotoUrl = (
+  url: unknown,
+  base: string | undefined,
+  preset: Diagnostics.Preset
+): Reason.InvalidInput =>
+  new Reason.InvalidInput({
+    input: "url",
+    expected: base === undefined
+      ? "an absolute URL"
+      : `a URL, absolute or relative to ${Redaction.describeUrl(base, preset, "the context's baseURL")}`,
+    hint: base === undefined
+      ? `${Redaction.describeUrl(url, preset)} doesn't parse; a context's baseURL would resolve a relative one`
+      : `${Redaction.describeUrl(url, preset)} doesn't parse`
+  })
+
+/** Why a `goto` `referer` didn't parse, formatted under the active diagnostics preset. */
+export const invalidReferer = (referer: unknown, preset: Diagnostics.Preset): Reason.InvalidInput =>
+  new Reason.InvalidInput({
+    input: "referer",
+    expected: "an absolute URL",
+    hint: `${Redaction.describeUrl(referer, preset)} doesn't parse as one`
+  })
+
+/**
+ * Waits for a navigation the adapter started, then for `waitUntil` on the document it committed. A frame's
+ * navigation that its frame's removal ended, before or after it committed, fails with the frame's removal.
+ */
+export const navigateIn = <E>(
+  target: Driven<E>,
+  operation: string,
+  url: Option.Option<Url.Url>,
+  start: (
+    id: Diagnostics.OperationId,
+    outcomeScope: Scope.Scope
+  ) => Effect.Effect<Option.Option<PageNavigation.Id>, Target.TargetGone | E | Deadline.Timeout>,
+  waitUntil: PageNavigation.LoadState,
+  accept: ReadonlyArray<typeof NavigationOptions.GotoAccept.Type> = []
+) => {
+  const model = target.runtime.model
+  return Effect.gen(function*() {
+    yield* target.check
+    const record = yield* Operation.record
+    const id = record.id
+    const budget = record.budget
+    // The command that starts it is bounded too: a browser that never answers it can't keep the caller waiting
+    record.markSent()
+    const started = yield* record.bound(
+      start(id, yield* Effect.scope),
+      () => Option.some("The browser didn't answer the navigation before the deadline; it may have started")
+    )
+    if (Option.isNone(started)) return Option.none<PageNavigation.PageNavigation>()
+    record.markConfirmed()
+    const navigation = yield* model.navigation(started.value)
+    const outcome = yield* record.bound(
+      Deferred.await(navigation.outcome),
+      () => Option.some("The navigation had no outcome before the deadline")
+    ).pipe(Effect.ensuring(model.forget(started.value)))
+    // Where it ended: the document's URL, which a same-document navigation set, or where it was going
+    const document = "document" in outcome ? model.document(outcome.document) : Option.none()
+    const at = Option.isSome(document)
+      ? (yield* document.value.state.get).url
+      : Option.getOrElse(url, () => Urls.reported(""))
+    const detached = Effect.fail(
+      new Target.TargetGone({
+        target: { _tag: "Frame", id: target.navigable },
+        reason: new Target.FrameDetached({}),
+        diagnostics: Operation.diagnostics(id)
+      })
+    )
+    if (yield* Navigated.left(model, target.entry, target.navigable, outcome)) return yield* detached
+    const result = yield* Navigation.settle(
+      model,
+      operation,
+      started.value,
+      target.entry.id,
+      target.navigable,
+      url,
+      at,
+      outcome,
+      id,
+      accept
+    ).pipe(Effect.mapError((error) => target.error(operation, error.reason, id)))
+    const reached = yield* Navigated.reached(model, result, waitUntil, Option.some(budget.at))
+    if (reached._tag === "Deadline") {
+      return yield* Effect.fail(record.timeout(Option.some(`The document committed but didn't reach ${waitUntil}`)))
+    }
+    if (yield* Navigated.detached(model, target.entry, result, reached)) return yield* detached
+    return Option.some(result)
+  }).pipe(
+    Effect.scoped,
+    Effect.raceFirst(target.ended),
+    Operation.named(operation, {
+      attributes: {
+        ...target.attributes,
+        "browser.navigation.wait_until": waitUntil,
+        ...(Option.isSome(url) ? { "url.full": url.value } : {})
+      }
+    })
+  )
+}
+
+/**
+ * Calls a function in a world of the navigable's current document: the caller's isolated world, or the main world
+ * with user activation inside `Page.withUserGesture`.
+ */
+export const evaluateIn = <E, B, R>(
+  target: Driven<E>,
+  operation: string,
+  world: Adapter.World,
+  fn: Function,
+  args: ReadonlyArray<unknown>,
+  result: "value" | "handle",
+  then: (realm: Target.RealmId, value: Adapter.RemoteValue) => Effect.Effect<B, Evaluation.Failure, R>
+): Effect.Effect<B, E | Target.TargetGone | Deadline.Timeout, R> =>
+  Effect.gen(function*() {
+    const runtime = target.runtime
+    yield* target.check
+    const record = yield* Operation.record
+    const id = record.id
+    const budget = record.budget
+    const gesture = world._tag === "Main" && (yield* Effect.service(Page.UserGesture))
+    const declaration = FunctionSource.declaration(fn)
+    // This call's document, for what its realm's end means
+    let document = Option.none<Target.DocumentId>()
+    return yield* Effect.gen(function*() {
+      const tried = new Set<Target.RealmId>()
+      let lastFailure: Evaluation.Failure | undefined = undefined
+      let serialized: { readonly values: ReadonlyArray<Adapter.LocalValue>; readonly hasHandles: boolean } | undefined =
+        undefined
+      while (true) {
+        const found = yield* target.realm(world, id, budget.at)
+        const realm = found.realm
+        document = found.document
+        if (tried.has(realm)) return yield* Effect.fail(lastFailure!)
+        serialized ??= yield* Evaluation.toLocalWithHandles(args, realm)
+        const { hasHandles, values } = serialized
+        const group = yield* Evaluation.groupFor(runtime, realm, result)
+        // The call is on its way: a deadline after it can't say the function didn't run
+        const attempted = yield* Evaluation.call(runtime, {
+          dispatch: record,
+          realm,
+          functionDeclaration: declaration,
+          arguments: values,
+          result,
+          group,
+          userActivation: gesture,
+          page: Option.some(target.entry),
+          at: budget.at,
+          id
+        }).pipe(
+          Effect.map((value) => ({ _tag: "Ok" as const, value })),
+          Effect.catch((failure) => {
+            if (
+              failure._tag === "Gone" &&
+              failure.unsent === true &&
+              failure.error.target._tag === "Realm" &&
+              !hasHandles
+            ) {
+              tried.add(realm)
+              lastFailure = failure
+              return Effect.succeed({ _tag: "Retry" as const })
+            }
+            return Effect.fail(failure)
+          })
+        )
+        if (attempted._tag === "Ok") return yield* then(realm, attempted.value)
+      }
+    }).pipe(
+      Effect.mapError((failure) =>
+        failure._tag === "Gone"
+          ? failure.error
+          : failure._tag === "Deadline"
+          ? (() => {
+            const timeout = record.timeout(Option.some(
+              record.dispatch._tag === "MayHaveBeenSent"
+                ? `The ${target.noun} didn't answer before the deadline; the function may still be running`
+                : failure.hint ?? `The ${target.noun} had no document to evaluate in before the deadline`
+            ))
+            return record.dispatch._tag !== "MayHaveBeenSent" && failure.pendingNavigation === true
+              ? Operation.markPendingNavigationTimeout(timeout)
+              : timeout
+          })()
+          : target.error(operation, failure.reason, id)
+      ),
+      (self) => {
+        const gone = target.gone
+        return gone === undefined ? self : Effect.catchIf(
+          self,
+          (error): error is Target.TargetGone => Target.isTargetGone(error),
+          (error) => Effect.flatMap(gone(error, document), Effect.fail)
+        )
+      },
+      Effect.annotateSpans({ "browser.evaluation.user_gesture": gesture })
+    )
+  }).pipe(
+    Operation.named(operation, {
+      attributes: {
+        ...target.attributes,
+        "browser.evaluation.world": world._tag === "Main" ? "main" : world.name
+      }
+    })
+  )
+
 export const make = (owner: PageOwner): Page.Page => {
   const { runtime, entry } = owner
   const model = runtime.model
   const adapter = model.adapter
-  const queries = LocatorImpl.pageQueries({ runtime, page: entry, grant: owner.grant })
+  /** What the page's locators belong to: this page, and the handle their `page` returns. */
+  const locatorOwner: LocatorOwner.Owner = { runtime, page: entry, grant: owner.grant, handle: () => handle }
+  const queries = LocatorImpl.pageQueries(locatorOwner)
   /** Where the page's declarations apply. */
   const declared: Adapter.DeclarationScope = { _tag: "Page", page: entry.id }
 
   /** A request to the engine that got no answer, as the page's errors say it. */
-  const fromSend = (operation: string, record: Operation.Record) => (failure: Runtime.SendFailure) =>
-    failure._tag === "Gone"
-      ? failure.error
-      : failure._tag === "Reason"
-      ? pageError(operation, failure.reason, record.id)
-      : record.timeout(Option.fromUndefinedOr(failure.hint))
+  const fromSend = (operation: string, record: Operation.Record) => (failure: Runtime.SendFailure) => {
+    if (failure._tag === "Gone") return failure.error
+    if (failure._tag === "Reason") return pageError(operation, failure.reason, record.id)
+    const timeout = record.timeout(Option.fromUndefinedOr(failure.hint))
+    return failure.pendingNavigation === true ? Operation.markPendingNavigationTimeout(timeout) : timeout
+  }
 
   const failure = (operation: string, id: Diagnostics.OperationId, error: Adapter.AdapterError | Deadline.Timeout) => {
     const mapped = Operation.fromAdapter(error, id, runtime.backend)
     return mapped._tag !== "Reason" ? mapped.error : pageError(operation, mapped.reason, id)
   }
 
-  /** Waits for a navigation the adapter started, then for `waitUntil` on the document it committed. */
-  const navigate = (
-    operation: string,
-    url: Option.Option<Url.Url>,
-    start: (
-      id: Diagnostics.OperationId
-    ) => Effect.Effect<Option.Option<PageNavigation.Id>, Target.TargetGone | Page.PageError | Deadline.Timeout>,
-    waitUntil: PageNavigation.LoadState,
-    accept: ReadonlyArray<"download" | "noContent"> = []
-  ) =>
-    Effect.gen(function*() {
-      const record = yield* Operation.record
-      const id = record.id
-      const budget = record.budget
-      // The command that starts it is bounded too: a browser that never answers it can't keep the caller waiting
-      record.markSent()
-      const started = yield* record.bound(
-        start(id),
-        () => Option.some("The browser didn't answer the navigation before the deadline; it may have started")
-      )
-      if (Option.isNone(started)) return Option.none<PageNavigation.PageNavigation>()
-      record.markConfirmed()
-      const navigation = yield* model.navigation(started.value)
-      const outcome = yield* record.bound(
-        Deferred.await(navigation.outcome),
-        () => Option.some("The navigation had no outcome before the deadline")
-      ).pipe(Effect.ensuring(model.forget(started.value)))
-      // Where it ended: the document's URL, which a same-document navigation set, or where it was going
-      const document = "document" in outcome ? model.document(outcome.document) : Option.none()
-      const at = Option.isSome(document)
-        ? (yield* document.value.state.get).url
-        : Option.getOrElse(url, () => Urls.reported(""))
-      const result = yield* Navigation.settle(
-        model,
-        operation,
-        started.value,
-        entry.id,
-        url,
-        at,
-        outcome,
-        id,
-        accept
-      )
-      if (!(yield* Navigated.reached(model, result, waitUntil, Option.some(budget.at)))) {
-        return yield* Effect.fail(record.timeout(Option.some(`The document committed but didn't reach ${waitUntil}`)))
-      }
-      return Option.some(result)
-    }).pipe(
-      Effect.raceFirst(Runtime.pageEnded(entry)),
-      Operation.named(operation, {
-        attributes: {
-          "browser.page.id": entry.id,
-          "browser.navigation.wait_until": waitUntil,
-          ...(Option.isSome(url) ? { "url.full": url.value } : {})
-        }
-      })
-    )
-
-  /**
-   * Calls a function in a world of the page's current document: the caller's isolated
-   * world, or the main world with user activation inside `Page.withUserGesture`.
-   */
-  const evaluation = <B, R>(
-    operation: string,
-    world: Adapter.World,
-    fn: Function,
-    args: ReadonlyArray<unknown>,
-    result: "value" | "handle",
-    then: (realm: Target.RealmId, value: Adapter.RemoteValue) => Effect.Effect<B, Evaluation.Failure, R>
-  ): Effect.Effect<B, Page.PageError | Target.TargetGone | Deadline.Timeout, R> =>
-    Effect.gen(function*() {
-      const record = yield* Operation.record
-      const id = record.id
-      const budget = record.budget
-      const gesture = world._tag === "Main" && (yield* Effect.service(Page.UserGesture))
-      return yield* Effect.gen(function*() {
-        const realm = yield* Evaluation.pageRealm(runtime, entry, world, id, budget.at)
-        const values = yield* Evaluation.toLocal(args, realm)
-        const group = yield* Evaluation.groupFor(runtime, realm, result)
-        // The call is on its way: a deadline after it can't say the function didn't run
-        const value = yield* Evaluation.call(runtime, {
-          dispatch: record,
-          realm,
-          functionDeclaration: fn.toString(),
-          arguments: values,
-          result,
-          group,
-          userActivation: gesture,
-          page: Option.some(entry),
-          at: budget.at,
-          id
-        })
-        return yield* then(realm, value)
-      }).pipe(
-        Effect.mapError((failure) =>
-          failure._tag === "Gone"
-            ? failure.error
-            : failure._tag === "Deadline"
-            ? record.timeout(Option.some(
-              record.dispatch._tag === "MayHaveBeenSent"
-                ? "The page didn't answer before the deadline; the function may still be running"
-                : "The page had no document to evaluate in before the deadline"
-            ))
-            : pageError(operation, failure.reason, id)
-        ),
-        Effect.annotateSpans({ "browser.evaluation.user_gesture": gesture })
-      )
-    }).pipe(
-      Operation.named(operation, {
-        attributes: {
-          "browser.page.id": entry.id,
-          "browser.evaluation.world": world._tag === "Main" ? "main" : world.name
-        }
-      })
-    )
+  /** The page's own navigable, where its navigations and evaluations run. */
+  const self: Driven<Page.PageError> = {
+    runtime,
+    entry,
+    navigable: entry.id,
+    ended: Runtime.pageEnded(entry),
+    error: pageError,
+    attributes: { "browser.page.id": entry.id },
+    realm: (world, id, at) =>
+      Effect.map(Evaluation.pageRealm(runtime, entry, world, id, at), (realm) => ({ realm, document: Option.none() })),
+    noun: "page",
+    check: Effect.void
+  }
 
   const page: Page.Page = {
     ...observeMembers(owner),
     ...queries,
-    frame: (iframe) => LocatorImpl.pageFrame({ runtime, page: entry, grant: owner.grant }, iframe),
+    frame: (iframe) => LocatorImpl.pageFrame(locatorOwner, iframe),
+    get anyFrame() {
+      return LocatorImpl.anyFrameLocator(locatorOwner, [])
+    },
+    frameById: (id) => FrameImpl.byId(locatorOwner, id),
+    get viewportSize() {
+      return Effect.gen(function*() {
+        const record = yield* Operation.record
+        const { id } = record
+        const { status } = yield* entry.state.get
+        if (status._tag === "Closed") {
+          return yield* Effect.fail(
+            new Target.TargetGone({
+              target: { _tag: "Page", id: entry.id },
+              reason: status.reason,
+              diagnostics: Operation.diagnostics(id)
+            })
+          )
+        }
+        return yield* adapter.viewportSize(entry.id).pipe(
+          Effect.mapError((error) => failure("Page.viewportSize", id, error))
+        )
+      }).pipe(Operation.named("Page.viewportSize", { attributes: { "browser.page.id": entry.id } }))
+    },
     get title() {
       return ExpectSource.mark(
         Effect.gen(function*() {
@@ -329,24 +525,30 @@ export const make = (owner: PageOwner): Page.Page => {
         "SourceTitle"
       )
     },
-    get readHtml() {
-      return Effect.gen(function*() {
+    readHtml: Effect.fnUntraced(
+      function*(options?: Page.ReadHtmlOptions | undefined) {
         const record = yield* Operation.record
-        const response = yield* Runtime.send(runtime, entry, { op: "html" }, record.id, record.budget.at).pipe(
+        const response = yield* Runtime.send(
+          runtime,
+          entry,
+          { op: "html", includeShadow: options?.includeShadow ?? false },
+          record.id,
+          record.budget.at
+        ).pipe(
           Effect.mapError(fromSend("Page.readHtml", record))
         )
         return response._tag === "Read" && typeof response.value === "string"
           ? response.value
           : yield* Effect.die(new Error(`Page.readHtml: ${response._tag}`))
-      }).pipe(Operation.named("Page.readHtml", { attributes: { "browser.page.id": entry.id } }))
-    },
+      },
+      Operation.named("Page.readHtml", { attributes: { "browser.page.id": entry.id } })
+    ),
     snapshot: (options) =>
       Effect.gen(function*() {
         const record = yield* Operation.record
-        const snapshotOwner = { runtime, page: entry, grant: owner.grant }
         const taken = yield* Snapshots.take(
-          snapshotOwner,
-          LocatorImpl.locatorOn(snapshotOwner),
+          locatorOwner,
+          LocatorImpl.locatorOn(locatorOwner),
           null,
           options,
           record.id,
@@ -365,10 +567,12 @@ export const make = (owner: PageOwner): Page.Page => {
       ),
     screenshot: (options) => Captures.screenshot(runtime, entry, options),
     pdf: (options) => Captures.pdf(runtime, entry, options),
+    pdfStream: (options) => Captures.pdfStream(runtime, entry, options),
     localStorage: Storage.originStorage(runtime, entry, "local"),
     sessionStorage: Storage.originStorage(runtime, entry, "session"),
     evaluate: <Args extends ReadonlyArray<unknown>, A>(fn: (...args: Args) => A | Promise<A>, ...args: Args) =>
-      evaluation(
+      evaluateIn(
+        self,
         "Page.evaluate",
         Evaluation.isolatedWorld,
         fn,
@@ -379,62 +583,246 @@ export const make = (owner: PageOwner): Page.Page => {
         JSHandle.Serialized<A>,
         Page.PageError | Target.TargetGone | Deadline.Timeout
       >,
-    capability: (capability) => Capabilities.acquire(runtime, entry, capability, owner.grant),
+    capability: (capability, options) => Capabilities.acquire(runtime, entry, capability, options, owner.grant),
     context: owner.context,
     goto: (url, options) => {
-      const result = HttpUrl.fromString(url)
-      if (Result.isFailure(result)) {
-        return Effect.fail(pageError(
-          "Page.goto",
-          new Reason.InvalidInput({
-            input: "url",
-            expected: "an absolute URL",
-            hint: `${JSON.stringify(url)} doesn't parse`
-          }),
-          Operation.idNow()
-        ))
+      const base = BaseUrl.of(entry)
+      const parsed = BaseUrl.url(url, base)
+      if (parsed === undefined) {
+        return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
+          const id = Operation.idNow()
+          const make = (p: Diagnostics.Preset) => pageError("Page.goto", invalidGotoUrl(url, base, p), id)
+          return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
+        })
       }
-      const parsed = result.success
-      return navigate(
+      const validated = NavigationOptions.gotoOptions(options)
+      if (validated instanceof Reason.InvalidInput) {
+        return Effect.fail(pageError("Page.goto", validated, Operation.idNow()))
+      }
+      if ("_tag" in validated) {
+        const referer = validated.referer
+        return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
+          const id = Operation.idNow()
+          const make = (p: Diagnostics.Preset) => pageError("Page.goto", invalidReferer(referer, p), id)
+          return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
+        })
+      }
+      const { accept, navigation, waitUntil } = validated
+      return navigateIn(
+        self,
         "Page.goto",
         Option.some(Urls.reported(parsed.href)),
-        (id) =>
-          Effect.map(adapter.navigate(entry.id, parsed.href, { referrer: Option.none() }), Option.some).pipe(
-            Effect.mapError((error) => failure("Page.goto", id, error))
+        (id, outcomeScope) =>
+          Effect.map(adapter.navigate(entry.id, parsed.href, { ...navigation, outcomeScope }), Option.some).pipe(
+            Effect.mapError((error) =>
+              !Deadline.isTimeout(error) && error.reason._tag === "InvalidInput"
+                ? pageError("Page.goto", error.reason, id)
+                : failure("Page.goto", id, error)
+            )
           ),
-        options?.waitUntil ?? "commit",
-        options?.accept ?? []
+        waitUntil,
+        accept
       ).pipe(Effect.map(Option.getOrThrow))
     },
+    setContent: (html, options) => {
+      const waitUntil = NavigationOptions.readinessOptions(options, "load")
+      if (waitUntil instanceof Reason.InvalidInput) {
+        return Effect.fail(pageError("Page.setContent", waitUntil, Operation.idNow()))
+      }
+      return Effect.gen(function*() {
+        const record = yield* Operation.record
+        const key = `__strider_setContent_${record.id}`
+        // Where the protocol reports the write's `document.open()`, the replacement's readiness is the model's,
+        // which needs no script in the page; where it doesn't, it is a listener's, registered and awaited from
+        // Strider's own world, whose listeners the browser calls even when the page's scripts are off (Firefox's
+        // per-tab switch calls none registered from the page's). A backend without worlds uses the page's
+        const write = adapter.reportsDocumentOpen
+          ? Effect.gen(function*() {
+            const realm = yield* Evaluation.pageRealm(runtime, entry, { _tag: "Main" }, record.id, record.budget.at)
+            const args = yield* Evaluation.toLocal([html], realm)
+            // Read at the write, under the input permit: the model's document and its generation, which the
+            // browser's report of the write's `document.open()` increments, after every report of the old document
+            // and before every report of its replacement
+            const written = yield* record.bound(entry.input.withPermit(Effect.gen(function*() {
+              const status = (yield* entry.state.get).status
+              const current = status._tag === "Open" ? model.document(status.document.id) : Option.none()
+              const before = Option.isSome(current) ? Option.some(yield* current.value.state.get) : Option.none()
+              yield* Evaluation.call(runtime, {
+                dispatch: record,
+                realm,
+                functionDeclaration: ((html: string) => {
+                  document.open()
+                  document.write(html)
+                  document.close()
+                }).toString(),
+                arguments: args,
+                result: "value",
+                userActivation: false,
+                page: Option.some(entry),
+                at: record.budget.at,
+                id: record.id
+              })
+              return { current, before }
+            })))
+            const { before, current } = written
+            if (waitUntil === "commit" || Option.isNone(current) || Option.isNone(before)) return
+            // The replacement's readiness, from the browser's reports rather than a listener in the page, which
+            // doesn't run with scripting disabled: a newer generation's, so none of the old document's counts
+            const generation = before.value.generation
+            const ready = (state: Model.DocumentState) =>
+              state.generation > generation &&
+              ((waitUntil === "load" && state.readiness === "complete") ||
+                (waitUntil === "domContentLoaded" &&
+                  (state.readiness === "interactive" || state.readiness === "complete")))
+            // A document that ends first, as by a navigation, has nothing left to wait for
+            const reached = yield* current.value.state.changes.pipe(
+              Stream.filter(ready),
+              Stream.runHead,
+              Effect.raceFirst(Deferred.await(current.value.ended)),
+              BrowserClock.until(record.budget.at)
+            )
+            if (Option.isNone(reached)) return yield* Effect.fail({ _tag: "Deadline" as const })
+          })
+          : Effect.gen(function*() {
+            const world = yield* Runtime.ownWorld(runtime, Runtime.utilityWorld)
+            const realm = yield* Evaluation.pageRealm(runtime, entry, world, record.id, record.budget.at)
+            const call = (
+              fn: Function,
+              args: ReadonlyArray<Adapter.LocalValue>,
+              write: boolean,
+              at = record.budget.at
+            ) =>
+              Evaluation.call(runtime, {
+                ...(write ? { dispatch: record } : {}),
+                realm,
+                functionDeclaration: fn.toString(),
+                arguments: args,
+                result: "value",
+                userActivation: false,
+                page: Option.some(entry),
+                at,
+                id: record.id
+              })
+            const args = yield* Evaluation.toLocal([html, waitUntil, key], realm)
+            const keyed = yield* Evaluation.toLocal([key], realm)
+            const waitForEvent = waitUntil === "load" || waitUntil === "domContentLoaded"
+            return yield* record.bound(
+              Effect.gen(function*() {
+                yield* entry.input.withPermit(call(
+                  (html: string, waitUntil: string, key: string) => {
+                    document.open()
+                    if (waitUntil === "load" || waitUntil === "domContentLoaded") {
+                      const target = waitUntil === "load" ? window : document
+                      const event = waitUntil === "load" ? "load" : "DOMContentLoaded"
+                      let finish!: () => void
+                      const ready = new Promise<void>((resolve) => {
+                        finish = () => {
+                          target.removeEventListener(event, finish)
+                          resolve()
+                        }
+                        target.addEventListener(event, finish, { once: true })
+                      })
+                      Reflect.set(globalThis, key, { ready, finish })
+                    }
+                    document.write(html)
+                    document.close()
+                  },
+                  args,
+                  true
+                ))
+                if (waitForEvent) {
+                  // Await in the same realm: a later navigation cannot satisfy this replacement's readiness.
+                  yield* call((key: string) => Reflect.get(globalThis, key).ready, keyed, false)
+                }
+              }).pipe(Effect.ensuring(
+                !waitForEvent ? Effect.void : Operation.detached(Effect.gen(function*() {
+                  const at = yield* BrowserClock.after(1000)
+                  const cleaned = yield* call(
+                    (key: string) => {
+                      const pending = Reflect.get(globalThis, key)
+                      if (pending !== undefined) {
+                        pending.finish()
+                        Reflect.deleteProperty(globalThis, key)
+                      }
+                    },
+                    keyed,
+                    false,
+                    at
+                  ).pipe(Effect.exit)
+                  record.noteCleanup(
+                    Exit.isSuccess(cleaned) ||
+                      Option.exists(Exit.findErrorOption(cleaned), (error) => error._tag === "Gone")
+                      ? { _tag: "Completed" }
+                      : { _tag: "Failed", cause: Exit.isFailure(cleaned) ? Cause.pretty(cleaned.cause) : "" }
+                  )
+                }))
+              ))
+            )
+          })
+        return yield* write.pipe(
+          Effect.mapError((failure) =>
+            failure._tag === "Timeout" ? failure : failure._tag === "Gone" ? failure.error : failure._tag === "Deadline"
+              ? record.timeout(
+                Option.some(
+                  record.dispatch._tag === "MayHaveBeenSent"
+                    ? "The document did not finish replacement and readiness before the deadline; scripts and requests may still be running"
+                    : failure.hint ??
+                      "The document did not finish replacement and readiness before the deadline; scripts and requests may still be running"
+                )
+              )
+              : pageError("Page.setContent", failure.reason, record.id)
+          )
+        )
+      }).pipe(
+        Effect.raceFirst(Runtime.pageEnded(entry)),
+        Operation.named("Page.setContent", {
+          attributes: { "browser.page.id": entry.id, "browser.document.wait_until": waitUntil }
+        })
+      )
+    },
     reload: (options) =>
-      navigate(
-        "Page.reload",
-        Option.none(),
-        (id) =>
-          Effect.map(adapter.reload(entry.id, { ignoreCache: options?.bypassCache ?? false }), Option.some).pipe(
-            Effect.mapError((error) => failure("Page.reload", id, error))
-          ),
-        options?.waitUntil ?? "commit"
-      ).pipe(Effect.map(Option.getOrThrow)),
+      withWaitUntil("Page.reload", options, "commit", (waitUntil) =>
+        navigateIn(
+          self,
+          "Page.reload",
+          Option.none(),
+          (id, outcomeScope) =>
+            adapter.reload(entry.id, { ignoreCache: options?.bypassCache ?? false, outcomeScope }).pipe(
+              Effect.map(Option.some),
+              Effect.mapError((error) => failure("Page.reload", id, error))
+            ),
+          waitUntil
+        ).pipe(Effect.map(Option.getOrThrow))),
     back: (options) =>
-      navigate(
-        "Page.back",
-        Option.none(),
-        (id) => adapter.traverse(entry.id, -1).pipe(Effect.mapError((error) => failure("Page.back", id, error))),
-        options?.waitUntil ?? "commit"
-      ),
+      withWaitUntil("Page.back", options, "commit", (waitUntil) =>
+        navigateIn(
+          self,
+          "Page.back",
+          Option.none(),
+          (id, outcomeScope) =>
+            adapter.traverse(entry.id, -1, { outcomeScope }).pipe(
+              Effect.mapError((error) => failure("Page.back", id, error))
+            ),
+          waitUntil
+        )),
     forward: (options) =>
-      navigate(
-        "Page.forward",
-        Option.none(),
-        (id) => adapter.traverse(entry.id, 1).pipe(Effect.mapError((error) => failure("Page.forward", id, error))),
-        options?.waitUntil ?? "commit"
-      ),
+      withWaitUntil("Page.forward", options, "commit", (waitUntil) =>
+        navigateIn(
+          self,
+          "Page.forward",
+          Option.none(),
+          (id, outcomeScope) =>
+            adapter.traverse(entry.id, 1, { outcomeScope }).pipe(
+              Effect.mapError((error) => failure("Page.forward", id, error))
+            ),
+          waitUntil
+        )),
     evaluateInMainWorld: <Args extends ReadonlyArray<unknown>, A>(
       fn: (...args: Args) => A | Promise<A>,
       ...args: Args
     ) =>
-      evaluation(
+      evaluateIn(
+        self,
         "Page.evaluateInMainWorld",
         { _tag: "Main" },
         fn,
@@ -446,9 +834,23 @@ export const make = (owner: PageOwner): Page.Page => {
         Page.PageError | Target.TargetGone | Deadline.Timeout
       >,
     evaluateHandle: <Args extends ReadonlyArray<unknown>, A>(fn: (...args: Args) => A | Promise<A>, ...args: Args) =>
-      evaluation(
+      evaluateIn(
+        self,
         "Page.evaluateHandle",
         Evaluation.isolatedWorld,
+        fn,
+        args,
+        "handle",
+        (realm, value) => Evaluation.own<Awaited<A>>(runtime, realm, value, Option.some(entry))
+      ),
+    evaluateHandleInMainWorld: <Args extends ReadonlyArray<unknown>, A>(
+      fn: (...args: Args) => A | Promise<A>,
+      ...args: Args
+    ) =>
+      evaluateIn(
+        self,
+        "Page.evaluateHandleInMainWorld",
+        { _tag: "Main" },
         fn,
         args,
         "handle",
@@ -466,7 +868,7 @@ export const make = (owner: PageOwner): Page.Page => {
         Clock.isInstalled(runtime.timelines, entry.contextEntry) ? Option.some("UserContext.clock") : Option.none()
     }, entry),
     route: (<E, R, P extends Route.Phase = "request">(
-      pattern: Url.Pattern | string,
+      pattern: Url.Filter,
       handler: Route.Handler<E, R, P>,
       options?: Route.Options<P>
     ) =>
@@ -480,10 +882,49 @@ export const make = (owner: PageOwner): Page.Page => {
         },
         pattern,
         handler,
-        (options?.phase ?? "request") as P
+        (options?.phase ?? "request") as P,
+        options?.times
       )) as Page.Page["route"],
+    routeWebSocket: (pattern, handler, options) =>
+      WebSocketRoutes.register(runtime, entry.contextEntry, entry, handler, pattern, options),
+    observeWebSockets: (options) => WebSocketObservations.register(runtime, entry.contextEntry, entry, options),
+    addLocatorHandler: (locator, handler, options) => LocatorHandlers.add(locatorOwner, locator, handler, options),
+    exposeBinding: (name, schemas, handler) =>
+      Bindings.expose(runtime, entry.contextEntry, entry, name, schemas, handler),
     addInitScript: (script, options) =>
       InitScripts.add({ runtime, scope: declared, operation: "Page.addInitScript" }, entry.context, script, options),
+    addScriptTag: Effect.fnUntraced(
+      function*(script: ScriptTag.Source, options?: ScriptTag.Options | undefined) {
+        const record = yield* Operation.record
+        return yield* Effect.gen(function*() {
+          const spec = yield* Effect.mapError(
+            Tags.script(runtime, script, options),
+            (reason): Tags.Failure => ({ _tag: "Reason", reason })
+          )
+          const realm = yield* Evaluation.pageRealm(runtime, entry, { _tag: "Main" }, record.id, record.budget.at)
+          return yield* Tags.insert<HTMLScriptElement>(runtime, realm, entry, spec, record)
+        }).pipe(
+          Effect.mapError(Tags.fail(record, (reason) => pageError("Page.addScriptTag", reason, record.id)))
+        )
+      },
+      Operation.named("Page.addScriptTag", { attributes: { "browser.page.id": entry.id } })
+    ),
+    addStyleTag: Effect.fnUntraced(
+      function*(style: StyleTag.Source) {
+        const record = yield* Operation.record
+        return yield* Effect.gen(function*() {
+          const spec = yield* Effect.mapError(Tags.style(runtime, style), (reason): Tags.Failure => ({
+            _tag: "Reason",
+            reason
+          }))
+          const realm = yield* Evaluation.pageRealm(runtime, entry, { _tag: "Main" }, record.id, record.budget.at)
+          return yield* Tags.insert<HTMLStyleElement | HTMLLinkElement>(runtime, realm, entry, spec, record)
+        }).pipe(
+          Effect.mapError(Tags.fail(record, (reason) => pageError("Page.addStyleTag", reason, record.id)))
+        )
+      },
+      Operation.named("Page.addStyleTag", { attributes: { "browser.page.id": entry.id } })
+    ),
     emulate: (settings) => Emulation.emulate({ runtime, scope: declared, operation: "Page.emulate" }, settings),
     activate: Effect.gen(function*() {
       const { id } = yield* Operation.record
@@ -497,8 +938,21 @@ export const make = (owner: PageOwner): Page.Page => {
         })
       )
     }).pipe(Operation.named("Page.activate", { attributes: { "browser.page.id": entry.id } })),
-    close: ((options?: { readonly runBeforeUnload: boolean }) => {
+    collectGarbage: Effect.gen(function*() {
+      const { id } = yield* Operation.record
+      yield* adapter.collectGarbage(entry.id).pipe(
+        Effect.catch((error): Effect.Effect<never, Page.PageError | Target.TargetGone | Deadline.Timeout> => {
+          const mapped = Operation.fromAdapter(error, id, runtime.backend)
+          // A Firefox started without the pref that gives its windows `TestUtils` can't collect
+          return mapped._tag === "Reason"
+            ? Effect.fail(pageError("Page.collectGarbage", mapped.reason, id))
+            : Effect.fail(mapped.error)
+        })
+      )
+    }).pipe(Operation.named("Page.collectGarbage", { attributes: { "browser.page.id": entry.id } })),
+    close: ((options?: { readonly runBeforeUnload?: boolean | undefined; readonly reason?: string | undefined }) => {
       const runBeforeUnload = options?.runBeforeUnload === true
+      const reason = options?.reason
       return Effect.gen(function*() {
         const record = yield* Operation.record
         const id = record.id
@@ -511,7 +965,7 @@ export const make = (owner: PageOwner): Page.Page => {
           : Effect.never
         record.markSent()
         // Sent apart, in the model's scope: the close runs to its own end, whenever this stops waiting
-        const close = yield* model.closeApart(entry.id, { runBeforeUnload })
+        const close = yield* model.closeApart(entry.id, { runBeforeUnload, reason })
         // Its failure, unless the page was gone already, which its end reports; its reply is no outcome
         const refused = Effect.flatMap(
           Fiber.await(close),
@@ -535,12 +989,15 @@ export const make = (owner: PageOwner): Page.Page => {
             Effect.raceFirst(Effect.as(stayed, "stayed" as const)),
             Effect.raceFirst(refused)
           ),
+          // Without the prompt, the close returns at the browser's answer, so its fiber says whether it came
           () =>
             Option.some(
               runBeforeUnload
                 ? "The browser was asked to close the page, and hadn't confirmed it by the deadline; a " +
                   "beforeunload prompt nothing decided keeps it open"
-                : "The browser was asked to close the page, and hadn't confirmed it by the deadline"
+                : close.pollUnsafe() === undefined
+                ? "The browser was asked to close the page, and hadn't confirmed it by the deadline"
+                : "The browser answered the command to close the page, and the page hadn't ended by the deadline"
             )
         )
         if (outcome === "stayed") {

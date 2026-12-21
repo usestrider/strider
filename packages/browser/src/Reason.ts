@@ -4,7 +4,7 @@
  * Every module has one error, and what went wrong is its `reason`. Reasons that belong to one module are declared
  * there, such as `Locator.StrictViolation` or `PageNavigation.NavigationFailed`. The ones here are shared: a bad
  * argument, missing access, a capability the backend lacks, a protocol failure, the two ways an evaluated
- * function can fail and a dialog that blocks the page. Match them with `Effect.catchReason`; each carries a
+ * function can fail, and a dialog that blocks the page. Match them with `Effect.catchReason`; each carries a
  * one-line `hint`, which its `message` includes.
  *
  * @stability unstable
@@ -145,7 +145,8 @@ export class Unsupported extends Schema.Error<Unsupported>("@usestrider/browser/
  * **Details**
  *
  * `method` is the protocol command, such as `Input.dispatchMouseEvent`. A failure the browser reported carries
- * its `ProtocolError` as `cause`, with the browser's own code and message.
+ * its `ProtocolError` as `cause`, with the browser's own code and message. `file` is the path of a finished file
+ * the failure left somewhere other than where it was asked for, such as a video that couldn't be moved to its `path`.
  *
  * **Example** (Logging the browser's own message)
  *
@@ -179,15 +180,30 @@ export class BackendFailure extends Schema.Error<BackendFailure>("@usestrider/br
   kind: Schema.Literals(["Rejected", "IncompatibleResponse"]),
   method: Schema.String,
   hint: Schema.String,
+  file: Schema.optional(Schema.String),
   cause: Schema.optional(Schema.Defect())
 }) {
   override get message(): string {
-    return `${this.method}: ${this.kind} (${this.hint})`
+    const left = this.file === undefined ? "" : `; the file stays at ${this.file}`
+    return `${this.method}: ${this.kind} (${this.hint}${left})`
   }
 }
 
 /**
  * Reason for an evaluated function that threw, or returned a promise that rejected.
+ *
+ * **Details**
+ *
+ * `exception` is the thrown error's name, message and stack. A thrown value that isn't an object, such as
+ * `throw "missing"` or `Promise.reject(7)`, reads as an `Error` whose message is the value, with no stack.
+ *
+ * An Error's `stack` is written as Chromium writes `error.stack` on every browser: `Error: boom`, then one line a
+ * frame, innermost first, such as `    at inner (<anonymous>:4:28)`, where `<anonymous>` is evaluated code that names
+ * no source URL (Firefox gives the page's address there): a function with a `//# sourceURL=` comment of its own has
+ * that URL, and a script of the page's has its own. On Chromium it is the browser's own text, and on Firefox it is
+ * built from the same frames, with the same lines and columns. Stock WebKit gives the evaluated function's frames no
+ * position, so they read as names alone (`    at inner`, or `    at <anonymous>` for an unnamed function); a frame of
+ * the page's own script has WebKit's line and column, and its URL without the query.
  *
  * **Gotchas**
  *
@@ -325,5 +341,134 @@ export class ViewportMismatch extends Schema.Error<ViewportMismatch>("@usestride
 }) {
   override get message(): string {
     return `Viewport ${this.requested.width}x${this.requested.height} was not confirmed; measured ${this.actual.width}x${this.actual.height} (${this.hint})`
+  }
+}
+
+/**
+ * Reason for a locator handler callback that failed while preparing an action or assertion.
+ *
+ * **Details**
+ *
+ * `error` preserves the original typed error, including its identity and custom fields, in this process.
+ * Serialized diagnostics are a projection and do not promise lossless transport of arbitrary callback values.
+ * Defects and interruption propagate as causes; step timeouts and ended targets retain their error types.
+ * The trigger description and diagnostic hint follow the active diagnostics preset.
+ *
+ * **Example** (Recovering a handler's original error)
+ *
+ * ```ts import.meta.vitest
+ * import { Locator, Reason } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const submit = Effect.fn("submit")(function*(button: Locator.Locator) {
+ *   yield* button.click().pipe(
+ *     Effect.catchTag(
+ *       "LocatorError",
+ *       (error) =>
+ *         error.reason._tag === "LocatorHandlerFailed"
+ *           ? Effect.logWarning("handler failed", error.reason.error)
+ *           : Effect.fail(error)
+ *     )
+ *   )
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category reasons
+ * @since 0.1.0
+ */
+export class LocatorHandlerFailed extends Schema.Error<LocatorHandlerFailed>(
+  "@usestrider/browser/Reason/LocatorHandlerFailed"
+)({
+  _tag: Schema.tag("LocatorHandlerFailed"),
+  error: Schema.Unknown,
+  trigger: Schema.String,
+  hint: Schema.String
+}) {
+  override get message(): string {
+    return `Locator handler for ${this.trigger} failed (${this.hint})`
+  }
+}
+
+/**
+ * Reason for an element a caller added, such as a script tag, whose resource didn't load.
+ *
+ * **Details**
+ *
+ * The browser fired the element's `error` event: the URL was unreachable, answered with an error status, or
+ * wasn't a script it could run. It names no cause, since the page isn't told one.
+ *
+ * `url` and the message follow `Diagnostics.CurrentPreset` when the load fails. A URL the preset withholds is
+ * shown as `REDACTED`.
+ *
+ * **Example** (Falling back when a library doesn't load)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const loadCharts = Effect.fn("loadCharts")(function*(page: Page.Page) {
+ *   yield* page.addScriptTag({ url: "https://cdn.example.com/charts.js" }).pipe(
+ *     Effect.catchReason(
+ *       "PageError",
+ *       "ResourceFailed",
+ *       () => page.addScriptTag({ url: "https://mirror.example.com/charts.js" })
+ *     )
+ *   )
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category reasons
+ * @since 0.1.0
+ */
+export class ResourceFailed extends Schema.Error<ResourceFailed>("@usestrider/browser/Reason/ResourceFailed")({
+  _tag: Schema.tag("ResourceFailed"),
+  url: Schema.String,
+  hint: Schema.String
+}) {
+  override get message(): string {
+    return `${this.url} didn't load (${this.hint})`
+  }
+}
+
+/**
+ * Reason for an element a caller added, such as a script tag, that the page's Content Security Policy refused.
+ *
+ * **Details**
+ *
+ * `directive` is the one the browser reports as refusing it, such as `script-src-elem`, and `blocked` is what it
+ * refused. URLs in `blocked` and the message follow `Diagnostics.CurrentPreset` when the browser refuses the
+ * element. A URL the preset withholds is shown as `REDACTED`. Keywords such as `inline` stay visible.
+ *
+ * **Example** (Logging the directive that refused a script)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const tryHelper = Effect.fn("tryHelper")(function*(page: Page.Page) {
+ *   yield* page.addScriptTag({ source: "window.helperReady = true" }).pipe(
+ *     Effect.catchReason(
+ *       "PageError",
+ *       "RefusedByPolicy",
+ *       (refused) => Effect.logWarning(`Refused under ${refused.directive}`)
+ *     )
+ *   )
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category reasons
+ * @since 0.1.0
+ */
+export class RefusedByPolicy extends Schema.Error<RefusedByPolicy>("@usestrider/browser/Reason/RefusedByPolicy")({
+  _tag: Schema.tag("RefusedByPolicy"),
+  directive: Schema.String,
+  blocked: Schema.String,
+  hint: Schema.String
+}) {
+  override get message(): string {
+    return `The page's Content Security Policy refused ${this.blocked} under ${this.directive} (${this.hint})`
   }
 }

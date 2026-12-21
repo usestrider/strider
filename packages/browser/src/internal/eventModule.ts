@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect"
 import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
 import type * as Deadline from "../Deadline.ts"
+import type * as Diagnostics from "../Diagnostics.ts"
 import type * as Subscription from "../Subscription.ts"
 import type * as Target from "../Target.ts"
 import * as Events from "./events.ts"
@@ -34,14 +35,18 @@ export interface Spec<T, F, A, B, DE = never> {
   readonly name: string
   /** What one event is called in a hint: `"a popup"`. */
   readonly noun: string
+  /** What a filter asks of an event, as a timed-out `next`'s hint names it after the noun: `"whose URL matches …"`. */
+  readonly describe?: ((filter: F | undefined, preset: Diagnostics.Preset) => ReadonlyArray<string>) | undefined
   /**
    * Resolves the target, checks what the backend must support, and compiles the filter, failing with
    * `SubscriptionError` for either. `operation` is the operation being run: `"Popup.next"`.
+   * `forNext` indicates whether setup is for a one-shot wait, including `nextIn`.
    */
   readonly prepare: (
     target: T,
     filter: F | undefined,
-    operation: string
+    operation: string,
+    forNext: boolean
   ) => Effect.Effect<Prepared<A, B, DE>, Subscription.SubscriptionError>
   /** Span attributes of `next`, from its filter. */
   readonly attributes?: ((filter: F | undefined) => Spans.Options["attributes"]) | undefined
@@ -52,7 +57,24 @@ export interface EventModule<T, F, B, DE = never> {
   readonly next: <PE = never, PR = never>(
     target: T,
     filter?: F | undefined,
-    where?: Subscription.Where<B, PE, PR> | undefined
+    where?: Subscription.Where<B, PE, PR> | undefined,
+    /** Told once that the wait ended, and whether it failed. */
+    ended?: ((failed: boolean) => void) | undefined
+  ) => Effect.Effect<
+    Effect.Effect<B, PE | DE | Target.TargetGone | Deadline.Timeout>,
+    Subscription.SubscriptionError,
+    Scope.Scope | PR
+  >
+  /**
+   * `next` as a step of the caller's own operation, `operation`, which the caller opens: the wait it returns is
+   * named after it too.
+   */
+  readonly nextIn: <PE = never, PR = never>(
+    operation: string,
+    target: T,
+    filter?: F | undefined,
+    where?: Subscription.Where<B, PE, PR> | undefined,
+    ended?: ((failed: boolean) => void) | undefined
   ) => Effect.Effect<
     Effect.Effect<B, PE | DE | Target.TargetGone | Deadline.Timeout>,
     Subscription.SubscriptionError,
@@ -61,7 +83,9 @@ export interface EventModule<T, F, B, DE = never> {
   readonly stream: <PE = never, PR = never>(
     target: T,
     filter?: F | undefined,
-    where?: Subscription.Where<B, PE, PR> | undefined
+    where?: Subscription.Where<B, PE, PR> | undefined,
+    /** Told once that the stream's subscription ended, with the event that overflowed it, if it did. */
+    ended?: ((overflowed: B | undefined) => void) | undefined
   ) => Effect.Effect<
     Stream.Stream<B, PE | Subscription.EventOverflow | Target.TargetGone>,
     Subscription.SubscriptionError,
@@ -69,37 +93,67 @@ export interface EventModule<T, F, B, DE = never> {
   >
   readonly history: (
     target: T,
-    filter?: F | undefined
+    filter?: F | undefined,
+    options?: { readonly sinceNavigation?: boolean | undefined } | undefined
   ) => Effect.Effect<Subscription.History<B>, Subscription.SubscriptionError>
+  /** Empties the target's log of the module's events, and forgets what it dropped. */
+  readonly clearHistory: (target: T) => Effect.Effect<void, Subscription.SubscriptionError>
 }
 
 /** Makes the `next`, `stream` and `history` of an event module. */
 export const make = <T, F, A, B, DE = never>(spec: Spec<T, F, A, B, DE>): EventModule<T, F, B, DE> => {
-  const prepare = (target: T, filter: F | undefined, operation: string) =>
-    Effect.suspend(() => spec.prepare(target, filter, operation)).pipe(
+  const prepare = (target: T, filter: F | undefined, operation: string, forNext = false) =>
+    Effect.suspend(() => spec.prepare(target, filter, operation, forNext)).pipe(
       Effect.map((prepared) => ({
         prepared,
-        kind: { operation, noun: spec.noun, deliver: prepared.deliver } satisfies Events.Kind<A, B>
+        kind: {
+          operation,
+          noun: spec.noun,
+          waitingFor: forNext
+            ? Events.describe(spec.noun, (preset) => spec.describe?.(filter, preset) ?? [])
+            : undefined,
+          deliver: prepared.deliver
+        } satisfies Events.Kind<A, B>
       }))
     )
+  const nextIn: EventModule<T, F, B, DE>["nextIn"] = (operation, target, filter, where, ended) =>
+    Effect.flatMap(
+      prepare(target, filter, operation, true),
+      ({ kind, prepared }) =>
+        Events.next(kind, prepared.channel, prepared.waitsFor ?? prepared.accepts, where, prepared.delivery, ended)
+    )
   return {
-    next: (target, filter, where) => {
+    next: (target, filter, where, ended) => {
       const operation = `${spec.name}.next`
-      return Effect.flatMap(
-        prepare(target, filter, operation),
-        ({ kind, prepared }) =>
-          Events.next(kind, prepared.channel, prepared.waitsFor ?? prepared.accepts, where, prepared.delivery)
-      ).pipe(Operation.named(operation, { attributes: spec.attributes?.(filter) }))
+      return nextIn(operation, target, filter, where, ended).pipe(
+        Operation.named(operation, { attributes: spec.attributes?.(filter) })
+      )
     },
-    stream: (target, filter, where) =>
+    nextIn,
+    stream: (target, filter, where, ended) =>
       Effect.flatMap(
         prepare(target, filter, `${spec.name}.stream`),
-        ({ kind, prepared }) => Events.stream(kind, prepared.channel, prepared.accepts, where)
+        ({ kind, prepared }) =>
+          Events.stream(
+            kind,
+            prepared.channel,
+            prepared.accepts,
+            where,
+            undefined,
+            ended === undefined
+              ? undefined
+              : (overflowed) => ended(overflowed === undefined ? undefined : prepared.deliver(overflowed))
+          )
       ),
-    history: (target, filter) =>
+    history: (target, filter, options) =>
       Effect.flatMap(
         prepare(target, filter, `${spec.name}.history`),
-        ({ kind, prepared }) => Events.history(kind, prepared.channel, prepared.accepts)
+        ({ kind, prepared }) => Events.history(kind, prepared.channel, prepared.accepts, options)
+      ),
+    clearHistory: (target) =>
+      Effect.flatMap(
+        prepare(target, undefined, `${spec.name}.clearHistory`),
+        ({ prepared }) => Effect.sync(() => Events.clear(prepared.channel))
       )
   }
 }

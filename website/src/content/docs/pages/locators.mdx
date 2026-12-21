@@ -1,11 +1,11 @@
 ---
 title: Locators
-description: Locators and the elements they find, the queries, matching text, narrowing to the matches you mean, labels for errors and traces, frames, and counting matches.
+description: Picking out the elements on a page.
 order: 1
 ---
 
-An element found once goes stale when the page re-renders it, and a selector of classes breaks when the markup
-changes; a locator, by what a user sees, survives both.
+A locator finds an element for an action, read, or expectation, usually by what a person sees: a button's role and
+name, a field's label, or text.
 
 ## Locators and elements
 
@@ -39,22 +39,105 @@ that replaces the built-ins it uses can change what queries find.
 | `getByPlaceholder(text)`             | inputs whose placeholder matches                               |
 | `getByAltText(text)`                 | images and areas whose alt text matches                        |
 | `getByTitle(text)`                   | elements whose `title` matches                                 |
-| `getByTestId(id)`                    | elements whose `data-testid` is `id`                           |
+| `getByTestId(id)`                    | elements whose test-id attribute is `id`, or matches it        |
 | `locator(css)`                       | elements matching a CSS selector                               |
+| `locator(Locator.xpath(expression))` | elements an XPath expression selects                           |
 
 Prefer `getByRole`: roles and names are what assistive technology sees, and they survive changes to markup and
 classes. An accessible name is what a screen reader announces for an element: a button's text, a field's label, or
 its `aria-label`. They're computed by [HTML-AAM](https://www.w3.org/TR/html-aam-1.0/) and
-[accname 1.2](https://www.w3.org/TR/accname-1.2/).
+[accname 1.2](https://www.w3.org/TR/accname-1.2/). Where those and Playwright disagree on a native element's name,
+such as a submit input's with a blank `value`, Strider gives the name Chromium computes. Strider also gives roles to
+a few elements HTML-AAM leaves without one: an `svg` is an `img`, a `file` input is a `button`, and date and time
+inputs are a `textbox`.
+
+When `content-visibility: hidden` applies to a button, `getByRole("button")` can still find it. Its skipped text
+and pseudo-elements are omitted from its accessible name unless the query sets `includeHidden` or the name
+traverses a hidden label reference. With this property, Chromium renders table caption contents, and Firefox
+and stock WebKit render table cell contents. Those rendered contents still contribute to accessible names.
+
+An `object` contributes fallback children when its layout shows them. When layout cannot establish that the
+children render, Strider reads only eligible `::before` and `::after` text for accessible names and snapshots.
+A fallback element with `display: contents` can paint generated text while its role and label are omitted.
+A pseudo-element with both `perspective-origin` and `transform-origin` set in pixels can contribute text even
+while the object displays an image or document.
+
+CSS searches open shadow roots, and its combinators cross into them: a shadow root's top-level elements are its
+host's children, so `my-host > .child` and `section .child` find `.child` in the shadow tree of a `my-host` inside a
+`section`. `+` and `~` stay among the siblings of one tree, and a combinator inside `:is()`, `:not()`, `:has()`, or
+`:where()` matches within one tree. A selector in the list that names `:scope`, or `&`, which means the same here,
+matches only within each tree, as the browser's `querySelectorAll` does.
 
 A malformed CSS selector fails with [`InvalidInput`](/docs/errors#three-kinds-of-failure) when used, without
 waiting.
 
+## Test ids
+
+A test id is an attribute that marks an element for tests, `data-testid` by default. A context's
+`testIdAttribute` option names another, such as `data-qa`, for every page in it; other contexts keep their own. A
+program that reclaims a context names its own attribute the same way, and a locator keeps the attribute it was made
+with. A relative locator in `filter({ has })` uses the attribute of the locator it filters:
+
+```ts
+import { Browser, Locator } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const checkout = Effect.fn("checkout")(function*() {
+  const context = yield* Browser.newContext({ testIdAttribute: "data-qa" })
+  const page = yield* context.newPage
+  yield* page.goto("https://shop.example/cart")
+  // Finds <li data-qa="item"> holding a <button data-qa="remove">
+  yield* page.getByTestId("item")
+    .filter({ has: Locator.relative.getByTestId("remove") })
+    .first.click()
+})
+```
+
+A name that isn't an HTML attribute name fails with [`InvalidInput`](/docs/errors#three-kinds-of-failure) before the
+context is created.
+
+## XPath
+
+`Locator.xpath` wraps an XPath expression so `locator` reads it as XPath rather than CSS. It keeps the elements the
+expression selects, in document order, and skips text and attribute nodes. From a page it starts at the document.
+Chained after another query, it starts at each match, and a `/` that begins the first step, after optional
+whitespace, searches inside it, so `//li` reads as `.//li`. A bare `/`, alone or before `|`, is left as written.
+Only that very start is read that way: in `//a | //b` the second branch searches the whole page, so write
+`.//a | .//b` to keep both inside, and `(//a)[1]` stays document-relative too. Other axes, such as `..`, reach
+wherever they lead:
+
+```ts
+import { Locator, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const readOrder = Effect.fn("readOrder")(function*(page: Page.ReadonlyPage) {
+  const items = page.locator(
+    Locator.xpath("//li[normalize-space()='Two'] | //li[@id='three']")
+  )
+  const inBasket = page.locator("ul#basket").locator(Locator.xpath("//li")) // only the basket's items
+  const basket = page.getByText("Two").locator(Locator.xpath("..")) // the item's list
+  const paid = page.locator("tr").filter({
+    has: Locator.relative.locator(Locator.xpath("./td[2][.='Paid']"))
+  })
+  return [
+    yield* items.count,
+    yield* inBasket.count,
+    yield* basket.count,
+    yield* paid.count
+  ]
+})
+```
+
+XPath doesn't cross into a shadow root, though chained from an element inside one it searches that shadow tree.
+Names take no namespace prefix. An expression that doesn't parse, uses a
+prefix, or doesn't select nodes, such as `count(//li)`, fails with `InvalidInput` when used, without waiting.
+
 ## Matching text
 
 A string matches as a case-insensitive substring, so `name: "Save"` also finds "Save draft". `exact: true` matches
-the whole text, case-sensitively, and a `RegExp` is tested as given. A role's hidden elements match only with
-`includeHidden: true`:
+the whole text, case-sensitively, and a `RegExp` is tested as given. A test id isn't text: a string matches the
+test-id attribute exactly, and a `RegExp` is tested against the attribute as written. A role's hidden elements match
+only with `includeHidden: true`:
 
 ```ts
 import { Expect, Page } from "@usestrider/browser"
@@ -69,6 +152,8 @@ const saveCart = Effect.fn("saveCart")(function*(page: Page.Page) {
   yield* save.click()
   const items = page.getByText(/^\d+ items?$/) // "1 item", "12 items"
   yield* items.pipe(Expect.toBeVisible)
+  const rows = page.getByTestId(/^row-/) // "row-1", "row-2"
+  yield* rows.pipe(Expect.toHaveCount(2))
   const cookies = page.getByRole("dialog", {
     name: "Cookie settings",
     includeHidden: true // even while hidden
@@ -77,8 +162,9 @@ const saveCart = Effect.fn("saveCart")(function*(page: Page.Page) {
 })
 ```
 
-Text is text content with whitespace collapsed, through open shadow roots, not `innerText`. `getByText` finds the
-smallest element that has it: `"1 item"` finds the `<p>` in `<p>1 <b>item</b></p>`.
+Text is text content with whitespace collapsed, through open shadow roots, not `innerText`. A string matches it
+collapsed; a regular expression is tested against the text as written, so `/Line one\n/` can match a line break.
+`getByText` finds the smallest element that has it: `"1 item"` finds the `<p>` in `<p>1 <b>item</b></p>`.
 
 ## Role states
 
@@ -108,11 +194,33 @@ with an empty scope or a missing frame: locator operations return `LocatorError`
 return `ExpectationFailed`. See
 [`RoleOptions`](/docs/api/browser/Locator#roleoptions) for the supported roles and state-reading details.
 
+## Role descriptions
+
+An element's accessible description is the extra text assistive technology reads after its name. It comes from
+the first of these that applies: the elements `aria-describedby` names; `aria-description`; a table's caption or a
+button input's `value`, when that didn't give the name; a `summary`'s content, when `aria-label` or
+`aria-labelledby` gave the name; and a `title` that isn't the name. It's the description
+[`Expect.toHaveAccessibleDescription`](/docs/api/browser/Expect#toHaveAccessibleDescription) reads. `description`
+narrows a role query by it, matching as a name does; `exact` applies to both:
+
+```ts
+import { Page } from "@usestrider/browser"
+
+declare const page: Page.Page
+
+// <button aria-describedby="hint">Delete</button><span id="hint">Removes the draft</span>
+const remove = page.getByRole("button", { name: "Delete", description: "draft" })
+const exactly = page.getByRole("button", {
+  description: "Removes the draft",
+  exact: true
+})
+const pattern = page.getByRole("button", { description: /^Removes/ })
+```
+
 ## Narrowing
 
-A query over the whole page can match the same link in the header and the footer, and acting on it fails with
-`StrictViolation`. Narrowing searches one region, or keeps only the matches you mean. Each query in a chain
-searches inside the previous one's matches:
+Narrowing searches one region, or keeps only the matches you mean, such as the header's link when the footer has
+the same one. Each query in a chain searches inside the previous one's matches:
 
 ```ts
 import { Page } from "@usestrider/browser"
@@ -124,6 +232,9 @@ const openOrders = Effect.fn("openOrders")(function*(page: Page.Page) {
   yield* orders.click()
 })
 ```
+
+`getByText` searches the previous matches themselves too, so `page.locator(".badge").getByText("Resolved")` finds the
+badge that says it.
 
 `filter` keeps matches by `hasText`, `hasNotText`, `visible`, or what they contain, `has` and `hasNot`.
 
@@ -150,7 +261,7 @@ const cancelOrder = Effect.fn("cancelOrder")(
 ```
 
 `or` matches either locator, for a control whose label changes with its state; `and` keeps the elements both
-match. `first`, `last` and `nth(index)` pick by position, for a list whose order means something.
+match. `first`, `last`, and `nth(index)` pick by position, for a list whose order means something.
 `nth(index)` counts from 0; negative indexes and indexes past the end match nothing. `first` and `last` also
 match nothing on an empty list. Errors and traces keep the selection you wrote:
 
@@ -183,10 +294,55 @@ const openMessage = Effect.fn("openMessage")(function*(page: Page.Page, index: n
 
 Pick by position last: it breaks when the order changes.
 
+A locator can also run another locator's query inside each of its matches, with `locator(other)`. `within(other)`
+says the same the other way round: `cell.within(row)` is `row.locator(cell)`. A position in the inner locator counts
+within each match, so the second cell of every row is one locator:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const amounts = Effect.fn("amounts")(function*(page: Page.ReadonlyPage) {
+  const rows = page.getByRole("row")
+  const amount = page.getByRole("cell").nth(1).within(rows)
+  return yield* amount.count // one for each row with a second cell
+})
+```
+
+A locator's `page` is the page it was built from, for a helper handed only the locator:
+
+```ts
+import { Locator } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const pageOf = Effect.fn("pageOf")(function*(banner: Locator.ReadonlyLocator) {
+  return yield* banner.page.url // the URL of the page the banner is on
+})
+```
+
+`normalize` turns a locator into the one a person would write for its match: the element's test id, its role and
+name, its label, and so on, down to CSS and a position, whichever finds that element alone. It's how a
+[snapshot](/docs/agents/snapshots)'s ref, which names one element until the page renders it again, becomes a locator
+that can find it again. An element with nothing to name it by gets its tag and position, which find whatever is in
+that place later:
+
+```ts
+import { Page, Snapshot } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const saveButton = Effect.fn("saveButton")(
+  function*(page: Page.Page, ref: Snapshot.RefId) {
+    const snapshot = yield* page.snapshot()
+    const save = yield* snapshot.ref(ref).normalize // such as page.getByRole("button", { name: "Save", exact: true })
+    yield* save.click()
+  }
+)
+```
+
 ## Labels
 
-A failure names a locator by its queries, and `header .cart > span` doesn't say which element was meant.
-`describe` names it as you would, in errors and [traces](/docs/tools/recordings#traces):
+`describe` gives a locator a label, which errors and [traces](/docs/tools/recordings#traces) show in place of its
+queries, so a failure names the cart badge rather than `header .cart > span`:
 
 ```ts
 import { Page } from "@usestrider/browser"
@@ -201,17 +357,27 @@ const cartCount = Effect.fn("cartCount")(function*(page: Page.Page) {
 With no badge on the page, `cartCount` fails with:
 
 ```
-Locator.readText cart badge: Nothing matched (A read never waits; Expect waits for what it expects)
+Locator.readText cart badge: Nothing matched (A read never waits for a match; Expect waits for what it expects)
 ```
 
 A label names that locator only: one built from it, such as `badge.first` or `badge.filter({ visible: true })`, is
 named by its queries again, so call `describe` last.
 
+`description` reads the label back, as an `Option`: `None` on a locator with no label of its own, such as one built
+from a labeled locator.
+
+```ts
+import { Locator } from "@usestrider/browser"
+import { Option } from "effect"
+
+const nameOf = (locator: Locator.ReadonlyLocator) =>
+  Option.getOrElse(locator.description, () => String(locator))
+```
+
 ## Frames
 
-A query searches one document, and an iframe holds a document of its own, so `page.getByLabel` finds nothing
-inside an embedded payment form. `page.frame` takes a locator for an iframe and gives a frame locator, with the
-same queries:
+A query searches one document, and an iframe, such as an embedded payment form, holds its own. `page.frame` takes a
+locator for an iframe and gives a frame locator, which has the same queries and searches inside it:
 
 ```ts
 import { Page } from "@usestrider/browser"
@@ -226,6 +392,44 @@ const payByCard = Effect.fn("payByCard")(function*(page: Page.Page) {
 
 It finds the iframe again on every attempt, so a frame that reloads or arrives late is waited for like any
 element. Cross-site frames work the same, and frames nest: `payment.frame(payment.locator("iframe"))`.
+A frame locator's `locator(other)` runs a page locator, or one built from the same frame locator, in the iframe's
+document, as in `payment.locator(page.getByLabel("Email"))`.
+
+When you don't know which iframe holds an element, `page.anyFrame` searches the page's document and every frame
+under it, and acts in the one frame where the chain matches. A chain that matches in more than one frame fails
+with `StrictViolation`, `count` included. A frame locator's `anyFrame` searches that frame's own document and the
+frames under it, but not its parents, as in `payment.anyFrame.getByRole("button")`:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const pay = Effect.fn("pay")(function*(page: Page.Page) {
+  yield* page.anyFrame.getByRole("button", { name: "Pay" }).click()
+  // Only the checkout frame and the frames inside it
+  const checkout = page.frame(page.locator("iframe#checkout"))
+  yield* checkout.anyFrame.getByRole("button", { name: "Confirm" }).click()
+})
+```
+
+A frame handle holds one frame itself, through its own navigations, until it is removed from the page. `resolve`
+gives the frame a frame locator's iframe holds now, and `page.frameById` takes an id from `page.frames`, which also
+reaches a frame no locator can, such as one in a closed shadow root. The handle navigates and evaluates in its frame:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const openReceipt = Effect.fn("openReceipt")(function*(page: Page.Page) {
+  const frame = yield* page.frame(page.locator("iframe#payment")).resolve
+  yield* frame.goto("https://pay.example.com/receipt", { waitUntil: "load" })
+  return yield* frame.evaluateInMainWorld(() => document.title)
+})
+```
+
+Its `status` is `Attached`, with the frame's URL and document, or `Detached`. Stock WebKit doesn't report a child
+frame's readiness, so there a child frame's `goto` can only wait for `"commit"`. An invalid `waitUntil` fails with
+`InvalidInput` on every browser.
 
 ## Counting matches
 
@@ -246,3 +450,32 @@ const productNames = Effect.fn("productNames")(function*(page: Page.Page) {
   return yield* Effect.forEach(each, (card) => card.getByRole("heading").readText)
 })
 ```
+
+## Reading a position
+
+An element can be offscreen or transparent and still have a layout box. `boundingBox` reads that box without
+scrolling or moving focus, including when the page is readonly:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect, Option } from "effect"
+
+const savePosition = Effect.fn("savePosition")(function*(page: Page.ReadonlyPage) {
+  const box = yield* page.getByRole("button", { name: "Save" }).boundingBox
+  if (Option.isSome(box)) yield* Effect.log(box.value.x, box.value.y)
+})
+```
+
+Coordinates are CSS pixels relative to the main frame's viewport, including child-frame borders and padding.
+Scrolling can make them negative. `None` means the matched element has no layout box, such as `display: none`. An
+element with `display: contents` has no box of its own, so `boundingBox` returns the union of the positive-area client
+rects of its boxed children and text lines, or `None` when it renders nothing. Hidden, transparent, and zero-size
+elements with a box retain their boxes. A missing element fails with `NoMatch`, and several matches fail with
+`StrictViolation`. For an element with a box of its own, the target's box follows the browser's own
+`getBoundingClientRect`, including its transforms, motion paths, and camera clipping. It is composed through
+frames rather than reconstructing original corners or measuring painted pixels.
+
+Chromium and WebKit use native frame point conversion. Firefox supports positive axis-aligned scaling, CSS
+zoom, and translation of frames. Rotation, skew, reflection, 3D, perspective, or motion paths on a frame or its
+ancestors fail with descriptive typed `Unsupported` on Firefox. These frame limits do not prevent reading a
+top-level target's own browser rect. Browser defaults stay unchanged; no launch profile or preference is required.

@@ -1,0 +1,18 @@
+{
+  "id": "option-browsertype-launchpersistentcontext-baseurl",
+  "upstream": [
+    "method:BrowserType.launchPersistentContext"
+  ],
+  "option": "baseURL",
+  "status": "has",
+  "api": [
+    {
+      "module": "Browser",
+      "symbol": "LaunchOptions",
+      "url": "/docs/api/browser/Browser#LaunchOptions"
+    }
+  ],
+  "notes": "The launch's defaultContext takes baseURL, with a userDataDir for a persistent profile.",
+  "capabilities": [],
+  "requirements": []
+}

@@ -1,0 +1,28 @@
+{
+  "id": "method-page-framelocator",
+  "upstream": [
+    "method:Page.frameLocator"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "ReadonlyPage.frame",
+      "url": "/docs/api/browser/Page#ReadonlyPage.frame"
+    },
+    {
+      "module": "Page",
+      "symbol": "ReadonlyPage.anyFrame",
+      "url": "/docs/api/browser/Page#ReadonlyPage.anyFrame"
+    }
+  ],
+  "notes": "`page.anyFrame` is the any-frame form (`internal:control=any-frame`): strict across frames, so a chain matching in more than one frame fails rather than picking one.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Page.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

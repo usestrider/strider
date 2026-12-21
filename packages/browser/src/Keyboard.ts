@@ -21,7 +21,23 @@ import * as Reason from "./Reason.ts"
 import type * as Target from "./Target.ts"
 
 /**
- * Schema for a key value, such as `"Enter"`, `"a"` or `"ArrowDown"`.
+ * Schema for a key name: a key value, such as `"Enter"`, `"a"`, or `"ArrowDown"`, or a key's code, such as
+ * `"ControlRight"`, `"Numpad1"`, or `"KeyW"`, as `Keyboard.Key` describes.
+ *
+ * **Example** (Steering with the keys a game reads by place)
+ *
+ * ```ts import.meta.vitest
+ * import { Keyboard, Page } from "@usestrider/browser"
+ * import { Effect, Schema } from "effect"
+ *
+ * const forward = Schema.decodeUnknownSync(Keyboard.Key)("KeyW")
+ *
+ * const steer = Effect.fn("steer")(function*(page: Page.Page) {
+ *   yield* page.keyboard.press(forward)
+ *   yield* page.keyboard.press("ShiftRight")
+ *   yield* page.keyboard.press("Numpad8")
+ * })
+ * ```
  *
  * @stability unstable
  * @category schemas
@@ -30,7 +46,47 @@ import type * as Target from "./Target.ts"
 export const Key = Schema.String.pipe(Schema.brand("~@usestrider/browser/Keyboard/Key"))
 
 /**
- * A key value from the UI Events `key` list, such as `"Enter"`, `"a"` or `"ArrowDown"`.
+ * A key name: a key value from the UI Events `key` list, such as `"Enter"`, `"a"`, or `"ArrowDown"`, or a key's
+ * place on the keyboard, as its UI Events `code`, such as `"ControlRight"`, `"Numpad1"`, or `"KeyW"`.
+ *
+ * **Details**
+ *
+ * A key value or a character names what is typed, wherever the layout has it. A code names a place: the key the
+ * page gets is what the context's layout types there, so `"KeyW"` types `w` on `us` and `z` on `fr`, and its
+ * Shift character when Shift is held. `"Shift"`, `"Control"`, `"Alt"`, and `"Meta"` are the left-hand keys, the
+ * same as `"ShiftLeft"` and the rest; `"ShiftRight"` and the others name the right-hand ones. The numeric keypad
+ * types with Num Lock on: `"Numpad1"` types `1`, and `"NumpadEnter"` is an Enter. The audio and media keys
+ * (`"AudioVolumeMute"`, `"AudioVolumeDown"`, `"AudioVolumeUp"`, `"MediaTrackNext"`, `"MediaTrackPrevious"`,
+ * `"MediaPlayPause"`) are their own key values. Each key event's `location` says where its key is: left, right,
+ * numpad, or standard.
+ *
+ * **Gotchas**
+ *
+ * - Only Chromium sends the media keys; Firefox and WebKit refuse them with `Unsupported` (`input.mediaKeys`).
+ * - Firefox and WebKit send a character rather than a place, so a code whose character, with Shift held or not, a
+ *   US keyboard has elsewhere fails there with `Unsupported` (`input.keyboardLayout`): `"KeyQ"` on `fr`, which types
+ *   `a`, or `"Digit2"` with Shift on `de`, which types `"`. WebKit has no keypad Enter, and refuses `"NumpadEnter"`
+ *   the same way.
+ * - On Firefox, `"NumpadEnter"` reports its `location` as left (1), as WebDriver's own key table places it.
+ * - Firefox and WebKit can't hold both sides of a modifier: a hold or press of `"ShiftRight"` while `"ShiftLeft"` is
+ *   held or asked for as a modifier (`{ modifiers: ["Shift"] }`), or the reverse, fails with `Unsupported`
+ *   (`input.modifierSides`) before anything is sent. A press given `modifiers` releases the held modifier keys its
+ *   list leaves out first, so `"ShiftRight"` with `{ modifiers: [] }` while `"ShiftLeft"` is held is sent.
+ *
+ * **Example** (Steering with the keys a game reads by place)
+ *
+ * ```ts import.meta.vitest
+ * import { Keyboard, Page } from "@usestrider/browser"
+ * import { Effect, Schema } from "effect"
+ *
+ * const forward = Schema.decodeUnknownSync(Keyboard.Key)("KeyW")
+ *
+ * const steer = Effect.fn("steer")(function*(page: Page.Page) {
+ *   yield* page.keyboard.press(forward)
+ *   yield* page.keyboard.press("ShiftRight")
+ *   yield* page.keyboard.press("Numpad8")
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
@@ -52,7 +108,7 @@ export type Modifier = "Alt" | "Control" | "Meta" | "Shift"
  *
  * **Details**
  *
- * `us` is the default (`UserContext.Options.keyboardLayout`); `uk`, `de`, `fr`, `es` and `it` are the common
+ * `us` is the default (`UserContext.Options.keyboardLayout`); `uk`, `de`, `fr`, `es`, and `it` are the common
  * European ones. A character the layout types with Shift or AltGr is typed with them held. One that only a dead
  * key reaches is typed as the dead key, then the key it combines with. One the layout has no key for is typed as
  * a key of its own, with an empty `code`. The page sees the layout's `key` and `code` (on Firefox, only the
@@ -78,9 +134,11 @@ export type Layout = "us" | "uk" | "de" | "fr" | "es" | "it"
  */
 export interface PressOptions {
   /**
-   * Modifiers held for the press.
+   * The modifiers the press has: exactly these, replacing the ones held, which are released before it and pressed
+   * again after. Leave it out to carry the modifiers held; `[]` has none, even while Shift is held. A character its
+   * layout types with Shift, such as `"A"`, still gets Shift.
    *
-   * @default none
+   * @default the modifiers held
    */
   readonly modifiers?: ReadonlyArray<Modifier> | undefined
 }
@@ -94,7 +152,7 @@ export interface PressOptions {
  */
 export interface TypeOptions {
   /**
-   * The pause between keys.
+   * The pause between keys, as a non-negative duration that fits in finite milliseconds.
    *
    * @default 0
    */
@@ -140,8 +198,13 @@ export interface HeldKey {
  */
 export interface Keyboard {
   /**
-   * Presses and releases one key: a key value such as `"Enter"`, or one character. Anything else fails with
-   * `InvalidInput`.
+   * Presses and releases one key: a key value such as `"Enter"`, one character, or a key's code such as
+   * `"ControlRight"` or `"Numpad1"` (`Keyboard.Key`). Anything else fails with `InvalidInput`.
+   *
+   * **Details**
+   *
+   * `"Shift"`, `"Control"`, `"Alt"`, and `"Meta"` press the left-hand keys. The numeric keypad types with Num Lock
+   * on, so `"Numpad1"` types `1`. A letter's code types what the context's layout puts there.
    *
    * **Example** (Closing a menu with Escape)
    *
@@ -154,6 +217,8 @@ export interface Keyboard {
    *   yield* page.keyboard.press("Escape")
    * })
    * ```
+   *
+   * @default `"Shift"`, `"Control"`, `"Alt"`, and `"Meta"` press the left-hand keys; the keypad types with Num Lock on
    */
   press(
     key: Key | string,
@@ -161,6 +226,10 @@ export interface Keyboard {
   ): Effect.Effect<void, KeyboardError | Target.TargetGone | Deadline.Timeout>
   /**
    * Types text one key at a time, with key events for each character.
+   *
+   * **Details**
+   *
+   * An invalid `delay` fails with `KeyboardError` and `InvalidInput` before any key is sent.
    *
    * **Example** (Typing a PIN slowly)
    *
@@ -181,7 +250,20 @@ export interface Keyboard {
     options?: TypeOptions | undefined
   ): Effect.Effect<void, KeyboardError | Target.TargetGone | Deadline.Timeout>
   /**
-   * Inserts text without key events, as an input method would. On Firefox, each character is typed as a key.
+   * Inserts text without key events, as an input method would, into the focused element, in whichever frame
+   * holds the focus.
+   *
+   * **Details**
+   *
+   * The page gets a cancelable `beforeinput` (`insertText`, with the whole text) and then `input`; a page that
+   * cancels the `beforeinput` gets nothing inserted. A newline goes into a textarea or a contenteditable element as
+   * a line break, and never submits a form. Chromium inserts the text with its own command. Firefox and stock
+   * WebKit insert it with the page's editing command (`execCommand("insertText")`).
+   *
+   * **Gotchas**
+   *
+   * - Firefox's editing command fires no `beforeinput`, so on Firefox Strider dispatches it itself, and it is
+   *   untrusted: its `isTrusted` is `false`.
    *
    * **Example** (Entering text an input method composes)
    *
@@ -201,6 +283,13 @@ export interface Keyboard {
   /**
    * Holds a key down until the returned handle is released or its scope closes. Input sent meanwhile carries it,
    * so a click while Shift is held is a Shift-click.
+   *
+   * **Gotchas**
+   *
+   * A gesture given `modifiers` carries exactly those: a held modifier key its list leaves out is released before
+   * the gesture and pressed again after, so `{ modifiers: [] }` makes a plain click while Shift is held. Holding
+   * one side of a modifier while its other side is held fails with `Unsupported` on Firefox and WebKit
+   * (`input.modifierSides`); a gesture whose `modifiers` leave the held side out isn't refused.
    *
    * **Example** (Selecting several options with Shift held)
    *

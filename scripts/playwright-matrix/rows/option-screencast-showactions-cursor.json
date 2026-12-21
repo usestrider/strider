@@ -1,0 +1,30 @@
+{
+  "status": "has",
+  "api": [
+    {
+      "module": "Capability",
+      "symbol": "OverlayControl",
+      "url": "/docs/api/browser/Capability#OverlayControl"
+    }
+  ],
+  "notes": "cursor takes pointer or none, pointer by default.",
+  "capabilities": [
+    "capability.overlay"
+  ],
+  "id": "option-screencast-showactions-cursor",
+  "upstream": [
+    "method:Screencast.showActions"
+  ],
+  "option": "cursor",
+  "requirements": [],
+  "valueCoverage": [
+    {
+      "value": "none",
+      "status": "has"
+    },
+    {
+      "value": "pointer",
+      "status": "has"
+    }
+  ]
+}

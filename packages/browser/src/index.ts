@@ -27,6 +27,12 @@ export * as AutoResolution from "./AutoResolution.ts"
  * @stability unstable
  * @since 0.1.0
  */
+export * as Binding from "./Binding.ts"
+
+/**
+ * @stability unstable
+ * @since 0.1.0
+ */
 export * as Browser from "./Browser.ts"
 
 /**
@@ -75,6 +81,12 @@ export * as Declaration from "./Declaration.ts"
  * @stability unstable
  * @since 0.1.0
  */
+export * as Device from "./Device.ts"
+
+/**
+ * @stability unstable
+ * @since 0.1.0
+ */
 export * as Diagnostics from "./Diagnostics.ts"
 
 /**
@@ -82,6 +94,12 @@ export * as Diagnostics from "./Diagnostics.ts"
  * @since 0.1.0
  */
 export * as Dialog from "./Dialog.ts"
+
+/**
+ * @stability unstable
+ * @since 0.1.0
+ */
+export * as DialogClose from "./DialogClose.ts"
 
 /**
  * @stability unstable
@@ -118,6 +136,12 @@ export * as FileInput from "./FileInput.ts"
  * @since 0.1.0
  */
 export * as FilePath from "./FilePath.ts"
+
+/**
+ * @stability unstable
+ * @since 0.1.0
+ */
+export * as Frame from "./Frame.ts"
 
 /**
  * @stability experimental
@@ -189,6 +213,12 @@ export * as NetworkRequest from "./NetworkRequest.ts"
  * @stability unstable
  * @since 0.1.0
  */
+export * as NetworkRequestEnd from "./NetworkRequestEnd.ts"
+
+/**
+ * @stability unstable
+ * @since 0.1.0
+ */
 export * as NetworkResponse from "./NetworkResponse.ts"
 
 /**
@@ -214,6 +244,12 @@ export * as Page from "./Page.ts"
  * @since 0.1.0
  */
 export * as PageClock from "./PageClock.ts"
+
+/**
+ * @stability unstable
+ * @since 0.1.0
+ */
+export * as PageLifecycle from "./PageLifecycle.ts"
 
 /**
  * @stability unstable
@@ -249,6 +285,12 @@ export * as Route from "./Route.ts"
  * @stability unstable
  * @since 0.1.0
  */
+export * as ScriptTag from "./ScriptTag.ts"
+
+/**
+ * @stability unstable
+ * @since 0.1.0
+ */
 export * as Snapshot from "./Snapshot.ts"
 
 /**
@@ -256,6 +298,12 @@ export * as Snapshot from "./Snapshot.ts"
  * @since 0.1.0
  */
 export * as StorageState from "./StorageState.ts"
+
+/**
+ * @stability unstable
+ * @since 0.1.0
+ */
+export * as StyleTag from "./StyleTag.ts"
 
 /**
  * @stability unstable
@@ -310,3 +358,15 @@ export * as Watchable from "./Watchable.ts"
  * @since 0.1.0
  */
 export * as WebAuthn from "./WebAuthn.ts"
+
+/**
+ * @stability unstable
+ * @since 0.1.0
+ */
+export * as WebSocketObservation from "./WebSocketObservation.ts"
+
+/**
+ * @stability unstable
+ * @since 0.1.0
+ */
+export * as WebSocketRoute from "./WebSocketRoute.ts"

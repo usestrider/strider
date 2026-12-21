@@ -1,0 +1,20 @@
+{
+  "id": "option-browser-newcontext-clientcertificates",
+  "upstream": [
+    "method:Browser.newContext"
+  ],
+  "option": "clientCertificates",
+  "status": "has",
+  "api": [
+    {
+      "module": "UserContext",
+      "symbol": "Options",
+      "url": "/docs/api/browser/UserContext#Options"
+    }
+  ],
+  "notes": "Set clientCertificates at context creation, with Redacted keys; a per-context loopback proxy presents them on Chromium and launched Firefox. Stock WebKit, connected Firefox, reclaimable contexts, and proxy together refuse it.",
+  "capabilities": [
+    "clientCertificates"
+  ],
+  "requirements": []
+}

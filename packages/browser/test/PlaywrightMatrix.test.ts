@@ -1,14 +1,42 @@
 import { describe, expect, it } from "@effect/vitest"
-import { readFileSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { assertApiLink, assertDecision, assertValueGaps } from "../../tools/docs/src/matrix-evidence.ts"
 
 const root = fileURLToPath(new URL("../../../", import.meta.url))
-const matrix = JSON.parse(readFileSync(`${root}scripts/playwright-matrix/matrix.json`, "utf8"))
+const output = mkdtempSync(`${tmpdir()}/strider-matrix-capabilities-`)
+let matrix: any
+try {
+  execFileSync(process.execPath, [
+    "--input-type=module",
+    "-e",
+    `
+    import { capabilities } from "./packages/tools/docs/src/capabilities.mjs"
+    import { deriveMatrix, loadCuratedMatrix } from "./scripts/playwright-matrix/data.mjs"
+    import { readFileSync, writeFileSync } from "node:fs"
+    const output = process.argv[1]
+    await capabilities(process.cwd(), output)
+    writeFileSync(output + "/matrix.json", JSON.stringify(deriveMatrix(loadCuratedMatrix(),
+      JSON.parse(readFileSync(output + "/capabilities.json", "utf8")))))
+  `,
+    output
+  ], { cwd: root })
+  matrix = JSON.parse(readFileSync(`${output}/matrix.json`, "utf8"))
+} finally {
+  rmSync(output, { recursive: true, force: true })
+}
 const rows: Array<any> = matrix.rows
 const row = (id: string) => rows.find((row) => row.id === id)
 
 describe("Playwright matrix", () => {
+  it("reports main-world page handles as available on stock WebKit", () => {
+    const handles = row("method-page-evaluatehandle")
+    expect(handles.browsers["webkit.launched"].status).not.toBe("missing")
+    expect(handles.browsers["webkit.attached"].status).not.toBe("missing")
+  })
+
   // A deliberate difference cites the decision behind it, not a whole section of the decisions document.
   it("cites a specific decision for each deliberate difference", () => {
     const sections = ["principles", "the-public-api-l2", "the-browser-model-l1"]
@@ -22,7 +50,7 @@ describe("Playwright matrix", () => {
   // The reference renders an anchor for each member, so a link to a member names it rather than its module's top.
   it("links a member to its own reference anchor", () => {
     expect(row("method-locator-innertext").api[0].url)
-      .toBe("/docs/api/browser/Locator#ReadonlyLocator.readText")
+      .toBe("/docs/api/browser/Locator#ReadonlyLocator.readInnerText")
     expect(row("method-page-pdf").api[0].url)
       .toBe("/docs/api/browser/Page#ReadonlyPage.pdf")
   })
@@ -86,6 +114,42 @@ describe("Playwright matrix", () => {
     const altered = structuredClone(rows)
     altered.splice(altered.findIndex((row) => row.id === "navigation-networkidle"), 1)
     expect(() => assertValueGaps(altered)).toThrow(/invalid linked value gap/)
+  })
+  it("accepts a linked value that differs by decision", () => {
+    const altered = structuredClone(rows)
+    const gap = altered.find((row) => row.id === "navigation-networkidle")
+    const parent = altered.find((row) => row.id === gap.parent)
+    gap.status = "different"
+    parent.valueCoverage.find((entry: any) => entry.gap === gap.id).status = "different"
+    expect(() => assertValueGaps(altered)).not.toThrow()
+    gap.status = "has"
+    expect(() => assertValueGaps(altered)).toThrow(/invalid linked value gap/)
+  })
+  it("rejects a linked value whose parent states another status", () => {
+    const altered = structuredClone(rows)
+    const gap = altered.find((row) => row.id === "navigation-networkidle")
+    const entry = altered.find((row) => row.id === gap.parent).valueCoverage.find((entry: any) => entry.gap === gap.id)
+    entry.status = "different"
+    expect(() => assertValueGaps(altered)).toThrow(/status differs from its parent's/)
+    entry.status = "has"
+    expect(() => assertValueGaps(altered)).toThrow(/status differs from its parent's/)
+  })
+  it("rejects a row that lists a value twice", () => {
+    const altered = structuredClone(rows)
+    const parent = altered.find((row) => row.id === "method-page-locator")
+    const entry = parent.valueCoverage.find((entry: any) =>
+      entry.gap === "method-page-locator-value-xpath-and-playwright-selector-dsl"
+    )
+    parent.valueCoverage.push({ ...entry, status: "missing" })
+    expect(() => assertValueGaps(altered))
+      .toThrow("method-page-locator: value XPath and Playwright selector DSL is listed twice")
+
+    const unlinked = structuredClone(rows)
+    const option = unlinked.find((row) => row.id === "option-page-goto-waituntil")
+    const load = option.valueCoverage.find((entry: any) => entry.value === "load")
+    expect(load.gap).toBeUndefined()
+    option.valueCoverage.push({ ...load })
+    expect(() => assertValueGaps(unlinked)).toThrow("option-page-goto-waituntil: value load is listed twice")
   })
   it("rejects another chapter heading that contains separate decisions", () => {
     expect(() =>
@@ -154,7 +218,7 @@ describe("Playwright matrix", () => {
 
   it("rejects an Effect source link for the wrong module", () => {
     const api = row("method-page-waitfortimeout").api[0]
-    expect(() => assertApiLink({ ...api, url: "https://unpkg.com/effect@4.0.6/src/Fiber.ts" }))
+    expect(() => assertApiLink({ ...api, url: "https://unpkg.com/effect@4.1.2/src/Fiber.ts" }))
       .toThrow()
   })
 })

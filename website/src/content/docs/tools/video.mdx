@@ -1,16 +1,16 @@
 ---
 title: Video
-description: A WebM file of a page while a scope lives, what each browser needs to write one, where the file goes, and how it plays back.
+description: Watching what happened between steps.
 order: 3
 ---
 
-Screenshots show the page at each step, not what happened between steps. A video records the page into a WebM file
-while a scope lives, the same way on every browser that can write one.
+A video records a page into a WebM file while a scope lives, with the same call on every browser that can write one.
 
 ## Recording
 
 Take [`Capability.Video`](/docs/api/browser/Capability#Video) for the scope you want on film. The recording runs
-until that scope closes, and `file` completes with the file's path once the browser or writer has finished it:
+until that scope closes, or until its page or browser closes first, and `file` completes with the file's path once
+the browser or writer has finished it:
 
 ```ts
 import { Browser, Capability } from "@usestrider/browser"
@@ -31,6 +31,11 @@ const recordCheckout = Effect.fn("recordCheckout")(function*() {
 A [trace](/docs/tools/recordings#traces) with `screencast: "native"` records each page's video itself, wherever
 the browser can write one.
 
+To add titles, chapter cards or marks for each action to what's recorded, use
+[recording overlays](/docs/tools/recording-overlays).
+
+From a shell, [`strider video`](/docs/agents/cli#recording-a-video) records a session's page.
+
 ## What each browser needs
 
 | Browser  | Needs                                                               | Frames                                          |
@@ -39,8 +44,10 @@ the browser can write one.
 | Firefox  | nothing, when the program launched it                               | Firefox's own, as the page paints               |
 | WebKit   | a writer and [polling enabled](/docs/browsers/webkit-video)         | screenshots at the interval you choose          |
 
-Firefox writes the file itself. Chromium only streams the frames it paints, so a writer turns them into a file.
-`VideoWriter.layerFfmpeg` runs the ffmpeg you name, by its absolute path, and writes VP8 with no audio:
+Firefox writes the file itself, and Strider fills in its duration, which Firefox leaves at zero. Chromium only streams the frames it paints, so a writer turns them into a file.
+`VideoWriter.layerFfmpeg` runs the ffmpeg you name, by its absolute path, and writes VP8 with no audio. Its quality
+is fixed so small text stays legible: constrained quality with a 4 Mbit/s average target, which a scroll can
+burst above. For another trade-off, provide your own `VideoWriter`:
 
 ```ts
 import { NodeServices } from "@effect/platform-node"
@@ -58,25 +65,77 @@ Strider installs no ffmpeg and doesn't look for one on `PATH`. Without a writer,
 fails with `Unsupported`, naming the missing `VideoWriter`, and a trace's `screencast: "native"` records frames
 instead. Firefox never reads a writer, and an attached Firefox can't record.
 
+## Size, frame rate, and path
+
+[`VideoOptions`](/docs/api/browser/Capability#VideoOptions) come after the capability. `size` sets the file's
+width and height in pixels, `fps` its frame rate, and `path` names the file:
+
+```ts
+import { Browser, Capability } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const recordAt = Effect.fn("recordAt")(function*() {
+  const page = yield* Browser.newPage()
+  yield* page.goto("https://shop.example.com/cart")
+  const video = yield* Effect.scoped(Effect.gen(function*() {
+    const recording = yield* page.capability(Capability.Video, {
+      size: { width: 640, height: 360 },
+      fps: 25,
+      path: "/tmp/videos/checkout.webm",
+      overwrite: false
+    })
+    yield* page.getByRole("button", { name: "Pay" }).click()
+    return recording
+  }))
+  return yield* video.file
+}, Effect.scoped)
+```
+
+Without `size`, the file is the page's viewport in CSS pixels when recording starts, scaled down to fit 800 by
+800: a 1280 by 720 viewport gives 800 by 450. On WebKit without an emulated viewport, it's the first picture's size,
+in device pixels, scaled the same way. Without `fps`, the file is variable-rate.
+
+On Chromium and WebKit the file is exactly `size`, each image fitted and padded black, and constant-rate at
+`fps`: each frame shows the latest picture at or before its time, and the file ends at the stop time rounded up to
+a whole frame. Firefox records natively: `size` is a box the page fits inside with its shape kept and no padding, so one
+side may be shorter, and `fps` is a ceiling, with frames keeping their own times. Firefox takes a whole frame rate
+only.
+
+A path's directory must exist, and the path can't be a directory itself. With `overwrite: false`, a file already there fails acquisition, and one that
+appears while recording fails `file`, leaving that file alone. A size, frame rate, or path that isn't valid fails
+with `InvalidInput` before anything records.
+
 ## Where the file goes
 
-On Chromium and Firefox the file goes in the context's
-[`downloads`](/docs/pages/contexts#settings-for-a-contexts-life) directory. By default that's a temporary
-directory, removed when the context closes, so name one, as above, or read the file before the context ends. A
-context with `downloads: "deny"` can't record. WebKit has no downloads: its file goes in the directory its `video`
-option names.
+With a `path`, the file goes there, and the context needs no downloads. Otherwise, on Chromium and Firefox the
+file goes in the context's [`downloads`](/docs/pages/contexts#settings-for-a-contexts-life) directory. By default
+that's a temporary directory, removed when the context closes, so name one, as above, or read the file before the
+context ends. A context with `downloads: "deny"` can record only to a `path`. WebKit has no downloads: its file goes
+in the directory its `video` option names.
 
 ## Playback
 
 - **A still page stays on screen for as long as it was still.** Chromium sends a frame only when the page
-  repaints. The file is variable-rate: each frame keeps its time and stays on screen until the next, as on Firefox.
+  repaints. Without `fps`, the file is variable-rate: each frame keeps its time and stays on screen until the next,
+  as on Firefox.
   The last picture lasts until recording stops. WebKit keeps each polled sample until the next sample.
-- **A resize is fitted, not followed.** The recording carries on through a resize, but the file keeps the size
-  it started at: on Chromium and WebKit, each later frame is scaled to fit it, centred, with black bars.
+- **On Chromium and WebKit, a recording closed before its first frame still shows the page.** A static page sends Chromium no frame, and
+  closing a WebKit recording at once leaves its first capture under way, so the recording takes the page's picture
+  as it closes, or lets that capture finish, within the same default budget. The file shows that picture from start
+  to stop. If the page closes first or no picture comes in time, `file` fails; a capture that fails keeps its error.
+  Firefox writes its own file, so a recording it stops before its first frame fails `file` instead,
+  and so does the recording of a popup that closes before its scope does, whose frames Firefox doesn't write.
+- **A resize is fitted, not followed.** The recording carries on through a resize, but the file keeps its size:
+  on Chromium and WebKit, every frame is scaled to fit it, centred, with black bars. On Chromium earlier than 160,
+  starting a recording before the page's first paint, or navigating while recording, can suppress Chromium's passive
+  refresh frames for the rest of that stream; because Chromium discards the first frame at the new size while
+  reconfiguring capture, no resized image is recorded unless a later repaint supplies a new frame, while passive
+  refreshes remain blocked.
 - **A slow writer slows the frames, not the page.** Chromium holds its next frame until the writer takes the last
   one.
-- **The recording ends with its page.** Closing the scope, page or context ends it; a writer then has up to five
-  seconds on the browser's clock to finish, and a writer that fails fails `file`.
+- **The recording ends with its page.** Closing the scope, page, or context ends it; a writer then has the
+  [default budget](/docs/deadlines) in force when the recording started, 30 seconds unless set, counted on the
+  browser's clock from the recording's end, to finish, and a writer that fails or runs out of time fails `file`.
 
 Chromium and WebKit recordings show the first captured picture from time zero, while keeping each captured
 frame at its original time and repeating the final picture at recording stop.

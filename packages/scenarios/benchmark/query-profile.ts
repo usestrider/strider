@@ -12,6 +12,7 @@ import { createRequire } from "node:module"
 import * as os from "node:os"
 import * as path from "node:path"
 import { type CDPSession, chromium, type Page as PWPage } from "playwright-core"
+import type * as Adapter from "../../browser/src/internal/adapter.ts"
 import * as BrowserImpl from "../../browser/src/internal/browser.ts"
 import * as CdpAdapter from "../../browser/src/internal/cdpAdapter.ts"
 import * as Launcher from "../../browser/src/internal/chromiumLauncher.ts"
@@ -22,7 +23,17 @@ import pins from "../../browser/test/integration/browsers.json" with { type: "js
 import { cases as canonicalCases } from "../src/benchmarks/cases.ts"
 import { start } from "../src/site.ts"
 import { type Capture, state, sync, wire } from "./query-hooks.ts"
-import { profileOptions, traceCategories, verifyCompletion, verifyPipeWrites } from "./query-profile-config.ts"
+import {
+  profileOptions,
+  traceCategories,
+  traceClockSyncId,
+  type TraceCompletion,
+  traceStartOptions,
+  verifyCdpReply,
+  verifyCompletion,
+  verifyPipeWrites,
+  verifyTrace
+} from "./query-profile-config.ts"
 
 const executablePath = process.env["STRIDER_CHROMIUM"]
 if (process.env["STRIDER_ENVIRONMENT"] !== "nix-integration" || executablePath === undefined) {
@@ -51,14 +62,22 @@ const events: Array<unknown> = []
 const pwEvents: Array<unknown> = []
 let pwSession: CDPSession | undefined
 let pwClockSync: { before: number; after: number } | undefined
-let pwTraceComplete = () => {}
-const pwCompleted = new Promise<void>((resolve) => {
-  pwTraceComplete = resolve
+let pwTraceCompletion: TraceCompletion | undefined
+let pwTraceComplete = (_params: TraceCompletion | undefined) => {}
+const pwCompleted = new Promise<TraceCompletion | undefined>((resolve) => {
+  pwTraceComplete = (params) => {
+    pwTraceCompletion = params
+    resolve(params)
+  }
 })
 let clockSync: { before: number; after: number } | undefined
-let traceComplete = () => {}
-const completed = new Promise<void>((resolve) => {
-  traceComplete = resolve
+let traceCompletion: TraceCompletion | undefined
+let traceComplete = (_params: TraceCompletion | undefined) => {}
+const completed = new Promise<TraceCompletion | undefined>((resolve) => {
+  traceComplete = (params) => {
+    traceCompletion = params
+    resolve(params)
+  }
 })
 const bounded = async <A>(promise: Promise<A>): Promise<A> => {
   let timer: ReturnType<typeof setTimeout>
@@ -77,7 +96,9 @@ const send = async (method: string, params: unknown = {}) => {
   const id = commandId--
   const result = new Promise<unknown>((resolve) => callbacks.set(id, resolve))
   await Effect.runPromise(transport.send(JSON.stringify({ id, method, params })))
-  return bounded(result)
+  const reply = await bounded(result)
+  verifyCdpReply(method, reply)
+  return reply
 }
 const instrument = (underlying: Transport.Transport): Transport.Transport => ({
   closed: underlying.closed,
@@ -94,14 +115,19 @@ const instrument = (underlying: Transport.Transport): Transport.Transport => ({
         callbacks.get(value.id)?.(value)
         callbacks.delete(value.id)
       }
-      if (value.method === "Tracing.dataCollected") events.push(...value.params.value)
-      if (value.method === "Tracing.tracingComplete") traceComplete()
+      if (value.method === "Tracing.dataCollected") {
+        const chunk = value.params?.value
+        if (Array.isArray(chunk)) {
+          for (const event of chunk) events.push(event)
+        }
+      }
+      if (value.method === "Tracing.tracingComplete") traceComplete(value.params)
     }
     return text
   }))
 })
 const layer = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-  const launched = yield* Launcher.launch({ executablePath })
+  const launched = yield* Launcher.launch({ startupWindow: true, executablePath })
   transport = launched.transport
   return yield* CdpAdapter.connect(instrument(transport), { sink, ownership: "launched" })
 })).pipe(Layer.provideMerge(NodeServices.layer))
@@ -160,7 +186,7 @@ const encoded = new Function(
 const decodeEncoded = (value: string) => {
   const parsed = sync("alternative.JSON.parse", () => JSON.parse(value)) as {
     batch: number
-    value: import("../../browser/src/internal/adapter.ts").RemoteValue
+    value: Adapter.RemoteValue
   }
   assert.equal(parsed.batch, 0)
   return sync("alternative.fromRemote", () => Serialization.fromRemote(parsed.value))
@@ -239,28 +265,24 @@ try {
   browser = await chromium.launch({ executablePath, headless: true })
   assert.equal(browser.version(), pins.chromium.version)
   if (trace) {
-    await send("Tracing.start", {
-      categories: traceCategories,
-      options: "record-as-much-as-possible",
-      transferMode: "ReportEvents"
-    })
+    await send("Tracing.start", traceStartOptions)
   }
   if (trace && boundary) {
     pwSession = await browser.newBrowserCDPSession()
-    pwSession.on("Tracing.dataCollected", ({ value }) => pwEvents.push(...value))
-    pwSession.on("Tracing.tracingComplete", () => pwTraceComplete())
-    await pwSession.send("Tracing.start", {
-      categories: traceCategories,
-      transferMode: "ReportEvents"
+    pwSession.on("Tracing.dataCollected", ({ value }) => {
+      if (Array.isArray(value)) {
+        for (const event of value) pwEvents.push(event)
+      }
     })
+    pwSession.on("Tracing.tracingComplete", (params) => pwTraceComplete(params))
+    await bounded(pwSession.send("Tracing.start", traceStartOptions))
     const before = performance.now()
-    await pwSession.send("Tracing.recordClockSyncMarker", { syncId: "query-profile" })
+    await bounded(pwSession.send("Tracing.recordClockSyncMarker", { syncId: traceClockSyncId }))
     pwClockSync = { before, after: performance.now() }
   }
   if (trace) {
     const before = performance.now()
-    const marker = await send("Tracing.recordClockSyncMarker", { syncId: "query-profile" })
-    assert.ok(!(marker as { error?: unknown }).error)
+    await send("Tracing.recordClockSyncMarker", { syncId: traceClockSyncId })
     clockSync = { before, after: performance.now() }
   }
   const selectedCases = cases.filter((entry) =>
@@ -367,11 +389,17 @@ try {
     await send("Tracing.end")
     await bounded(completed)
     if (pwSession !== undefined) {
-      await pwSession.send("Tracing.end")
+      await bounded(pwSession.send("Tracing.end"))
       await bounded(pwCompleted)
     }
   }
   verifyCompletion(samples, runs * selectedCases.length * selectedVariants.length * 2, instrumented)
+  if (trace) {
+    verifyTrace({ label: "strider", completion: traceCompletion, events, clockSync })
+    if (boundary) {
+      verifyTrace({ label: "playwright", completion: pwTraceCompletion, events: pwEvents, clockSync: pwClockSync })
+    }
+  }
   if (evaluation && instrumented) {
     for (const sample of samples) {
       verifyPipeWrites(sample.capture, sample.library === "strider")
@@ -398,6 +426,9 @@ try {
         status,
         mode,
         traceCategories: trace ? traceCategories : undefined,
+        traceStartOptions: trace ? traceStartOptions : undefined,
+        traceCompletion: trace ? traceCompletion : undefined,
+        pwTraceCompletion: trace && boundary ? pwTraceCompletion : undefined,
         runs,
         warmups,
         sourceHash: hash.digest("hex"),

@@ -1,5 +1,5 @@
 /**
- * Dialogs, file choosers and paused requests that a default policy decided, because no handler or route did.
+ * Dialogs, file choosers, and paused requests that a default policy decided, because no handler or route did.
  *
  * Each such decision is reported, never made silently, so a test can check that none happened and an agent can see
  * why a dialog disappeared.
@@ -7,7 +7,7 @@
  * @stability unstable
  * @since 0.1.0
  */
-import * as Effect from "effect/Effect"
+import type * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
@@ -21,7 +21,7 @@ import type * as Target from "./Target.ts"
 import type * as UserContext from "./UserContext.ts"
 
 /**
- * Schema for what was decided: a dialog, a file chooser or a paused request.
+ * Schema for what was decided: a dialog, a file chooser, or a paused request.
  *
  * @stability unstable
  * @category schemas
@@ -37,7 +37,7 @@ export const Subject = Schema.Union([
 ])
 
 /**
- * What was decided: a dialog, a file chooser or a paused request.
+ * What was decided: a dialog, a file chooser, or a paused request.
  *
  * @stability unstable
  * @category models
@@ -74,11 +74,11 @@ export const Policy = Schema.Union([
 export type Policy = typeof Policy.Type
 
 /**
- * One dialog, file chooser or paused request that a default policy decided.
+ * One dialog, file chooser, or paused request that a default policy decided.
  *
  * **Details**
  *
- * `decision` is what was done, such as `"dismiss"`, `"cancel"` or `"continue"`; `policy` is what chose it.
+ * `decision` is what was done, such as `"dismiss"`, `"cancel"`, or `"continue"`; `policy` is what chose it.
  *
  * @stability unstable
  * @category models
@@ -100,7 +100,7 @@ export class AutoResolution extends Schema.Class<AutoResolution>("@usestrider/br
  */
 export interface Filter {
   /**
-   * Match decisions about these kinds of subject: `"Dialog"`, `"FileChooser"` or `"PausedRequest"`.
+   * Match decisions about these kinds of subject: `"Dialog"`, `"FileChooser"`, or `"PausedRequest"`.
    *
    * @default any kind
    */
@@ -175,6 +175,13 @@ export const stream = <PE = never, PR = never>(
 
 /**
  * Reads the automatic decisions still in the event log; never waits.
+ *
+ * **Details**
+ *
+ * An operation returns only after the events the browser sent before answering it have been handled, so what
+ * it caused is here once it returns, as far as the browser reported it by then and the log still keeps it.
+ * The exception is a target whose state is still being read, as when it has just attached or its events
+ * overflowed: its events reach the log once that read completes.
  *
  * **Example** (Checking that no default decided anything)
  *

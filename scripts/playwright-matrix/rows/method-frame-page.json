@@ -1,0 +1,23 @@
+{
+  "id": "method-frame-page",
+  "upstream": [
+    "method:Frame.page"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "Frame",
+      "symbol": "ObservedFrame.page",
+      "url": "/docs/api/browser/Frame#ObservedFrame.page"
+    }
+  ],
+  "notes": "",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Frame.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

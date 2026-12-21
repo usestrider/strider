@@ -6,10 +6,14 @@
 import { assert, describe, layer } from "@effect/vitest"
 import {
   Browser,
+  Capability,
   Condition,
   Deadline,
+  Dialog,
   Expect,
+  FileChooser,
   FileInput,
+  FilePath,
   Keyboard,
   Locator,
   Mouse,
@@ -24,18 +28,24 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Scope from "effect/Scope"
+import * as fs from "node:fs"
+import * as os from "node:os"
+import * as path from "node:path"
 import * as Adapter from "../../../src/internal/adapter.ts"
 import * as BoundedAdapter from "../../../src/internal/boundedAdapter.ts"
+import { folderWatchScript } from "../../../src/internal/cdpAdapter/input.ts"
 import * as Engine from "../../../src/internal/engine.ts"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
 import * as InternalOperation from "../../../src/internal/operation.ts"
+import * as Reason from "../../../src/Reason.ts"
 import { site } from "../adapter/harness.ts"
 import { type LinkGeometry, wrappedLinkHtml, wrappedLinks } from "../wrappedLinks.ts"
-import { supports } from "./capabilities.ts"
+import { fullySupports, listboxOptionsVisible, pointerQuantization, supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
 
@@ -48,6 +58,25 @@ const fixture = Effect.fnUntraced(function*(html: (origin: string) => string) {
   return { url: fixtureUrl(served.origin, html(served.origin)), origin: served.origin }
 })
 
+/**
+ * Whether a fill into a target that takes no text by the time of the insertion fails as inserting nothing: where
+ * Strider runs the page's editing command, which answers so (Firefox and stock WebKit). CDP's command answers nothing.
+ */
+const failsUninserted = (locator: Locator.Locator) => {
+  assert(locator instanceof LocatorImpl)
+  return locator.owner.runtime.model.adapter.textInsertion !== "native"
+}
+
+/** The failure of an input action whose target didn't keep the focus, before anything was sent. */
+const isFocusMiss = (failure: unknown) =>
+  Locator.isLocatorError(failure) && failure.reason._tag === "WrongElement" &&
+  failure.reason.expected === "the focus on the element"
+
+/** The failure of a fill whose editing command inserted nothing. */
+const isUninserted = (failure: unknown) =>
+  Locator.isLocatorError(failure) && failure.reason._tag === "BackendFailure" &&
+  failure.reason.method === "insertText"
+
 /** An element whose text a script writes, for asserting what happened. */
 const out = `<p id="out">nothing yet</p>`
 const say = (text: string) => `document.getElementById('out').textContent = ${text}`
@@ -56,7 +85,7 @@ const recordsClick =
   `<script>document.addEventListener("pointerdown",e=>document.getElementById("out").textContent=JSON.stringify({target:e.target.id,x:e.clientX,y:e.clientY}));document.addEventListener("click",e=>e.preventDefault())</script>`
 
 /** Observe the real engine boundary, counting rendering callbacks only while a check is in progress. */
-const observeChecks = Effect.fnUntraced(function*(locator: LocatorImpl) {
+const observeChecks = Effect.fnUntraced(function*(locator: LocatorImpl, notifyFocus = false) {
   const adapter = locator.owner.runtime.model.adapter
   const original = adapter.evaluate
   const rounds: Array<{
@@ -67,13 +96,22 @@ const observeChecks = Effect.fnUntraced(function*(locator: LocatorImpl) {
   const measured = `async function(request) {
     let frames = 0;
     let handle;
+    const focus = HTMLElement.prototype.focus;
+    // Inject missing focus notifications after native focus; insertion remains native.
+    if (${notifyFocus}) HTMLElement.prototype.focus = function(options) {
+      focus.call(this, options);
+      if (this.hasAttribute("onfocus")) this.dispatchEvent(new FocusEvent("focus"));
+    };
     const tick = () => { frames++; handle = requestAnimationFrame(tick); };
     handle = requestAnimationFrame(tick);
     try {
       const result = JSON.parse(await (${Engine.run})(request));
       result.__testFrames = frames;
       return JSON.stringify(result);
-    } finally { cancelAnimationFrame(handle); }
+    } finally {
+      cancelAnimationFrame(handle);
+      HTMLElement.prototype.focus = focus;
+    }
   }`
   const evaluate: typeof original = (realm, call) =>
     Effect.suspend(() => {
@@ -101,10 +139,518 @@ const observeChecks = Effect.fnUntraced(function*(locator: LocatorImpl) {
   return rounds
 })
 
+/** Observe a checked action's real page reply, without making browser latency part of the assertion. */
+const checkedReadiness = Effect.fnUntraced(function*(locator: Locator.Locator, applying = false) {
+  assert(locator instanceof LocatorImpl)
+  const adapter = locator.owner.runtime.model.adapter
+  const original = adapter.evaluate
+  const observed = yield* Deferred.make<{ response: Engine.Response; record: InternalOperation.Record }>()
+  const evaluate: typeof original = (realm, call) =>
+    original(realm, call).pipe(Effect.tap((result) =>
+      Effect.gen(function*() {
+        const argument = call.arguments[0]
+        if (
+          call.functionDeclaration !== Engine.run || argument?._tag !== "Value" || argument.value.type !== "string"
+        ) return
+        const request = JSON.parse(argument.value.value) as Engine.Request
+        if (request.op !== "act" || (applying && !request.apply)) return
+        assert(result._tag === "Value" && result.value.type === "string")
+        const response = JSON.parse(result.value.value) as Engine.Response
+        // Transient non-readiness remains the running action's concern. Ready/Final are negative controls:
+        // an unfixed action must fail this assertion rather than wait forever for Disabled.
+        if (response._tag === "NotReady" && !response.history.some((reason) => reason._tag === "Disabled")) return
+        yield* Deferred.succeed(observed, { response, record: yield* InternalOperation.record })
+      })
+    ))
+  yield* Effect.acquireRelease(
+    Effect.sync(() => Object.assign(adapter, { evaluate })),
+    () =>
+      Effect.sync(() => {
+        Object.assign(adapter, { evaluate: original })
+      })
+  )
+  return Deferred.await(observed)
+})
+
+const awaitDisabled = Effect.fnUntraced(function*<E>(
+  running: Fiber.Fiber<void, E>,
+  observation: Effect.Effect<{ response: Engine.Response; record: InternalOperation.Record }>
+) {
+  const { response, record } = yield* observation.pipe(Effect.raceFirst(
+    Fiber.await(running).pipe(
+      Effect.flatMap((exit) =>
+        Effect.die(new Error(`Checked action finished before Disabled was observed: ${JSON.stringify(exit)}`))
+      )
+    )
+  ))
+  assert(response._tag === "NotReady", JSON.stringify(response))
+  assert.strictEqual(response.reason._tag, "Disabled")
+  assert(response.history.some((reason) => reason._tag === "Disabled"))
+  assert.strictEqual(record.diagnostics().dispatch._tag, "NotSent")
+  return record
+})
+
+const observesDisabled = Effect.fnUntraced(function*<E, R>(
+  locator: Locator.Locator,
+  action: Effect.Effect<void, E, R>
+) {
+  const observation = yield* checkedReadiness(locator)
+  const running = yield* action.pipe(Effect.forkScoped)
+  const record = yield* awaitDisabled(running, observation)
+  yield* Fiber.interrupt(running)
+  assert.strictEqual(record.diagnostics().dispatch._tag, "NotSent")
+})
+
+/**
+ * Checks a delivered pointer coordinate against the one requested, by how the backend places fractional points:
+ * rounding lands within half a pixel, and truncation lands up to a pixel above, never below.
+ */
+const assertQuantized = (
+  name: "Chromium" | "Firefox" | "WebKit",
+  delivered: number,
+  requested: number,
+  detail: string
+) => {
+  const error = delivered - requested
+  if (pointerQuantization[name] === "truncate") {
+    assert.isAbove(error, -1, detail)
+    assert.isAtMost(error, 0, detail)
+  } else assert.isAtMost(Math.abs(error), 0.5, detail)
+}
+
 export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} interaction`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
       const it = SharedContext.guard(suite)
+
+      it.effect(
+        "selectText selects control values and DOM contents without editing",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="input" value="Ada Lovelace"><textarea id="area">two lines</textarea><div id="editable" contenteditable>nested <b>text</b></div><p id="plain" tabindex="0">plain <b>text</b></p><p id="unfocusable">unfocusable text</p>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            for (
+              const [id, text] of [["input", "Ada Lovelace"], ["area", "two lines"], ["editable", "nested text"], [
+                "plain",
+                "plain text"
+              ]] as const
+            ) {
+              const target = page.locator(`#${id}`)
+              yield* target.selectText()
+              const selected = yield* page.evaluateInMainWorld((id: string) => {
+                const element = document.getElementById(id)!
+                if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+                  return element.value.slice(element.selectionStart ?? 0, element.selectionEnd ?? 0)
+                }
+                return element.ownerDocument.getSelection()?.toString() ?? ""
+              }, id)
+              assert.strictEqual(selected, text)
+              assert.isTrue(yield* page.evaluateInMainWorld((id: string) => document.activeElement?.id === id, id))
+            }
+            yield* page.locator("#unfocusable").selectText()
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => getSelection()?.toString()), "unfocusable text")
+            assert.isFalse(
+              yield* page.evaluateInMainWorld(() => document.activeElement?.id === "unfocusable")
+            )
+            assert.strictEqual(yield* page.locator("#input").readValue, "Ada Lovelace")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "selectText selects email values without relying on selection offsets",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<input type="email" value="ada@example.com">`)
+            const page = yield* newPage
+            yield* page.goto(url)
+            const email = page.locator("input")
+            yield* email.selectText()
+            assert.strictEqual(yield* email.readValue, "ada@example.com")
+            yield* email.press("Backspace")
+            assert.strictEqual(yield* email.readValue, "")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "selectText follows associated labels and preserves interactive targets",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<label id="explicit" for="field"><span id="nested">Name</span><button id="button"><span id="buttonText">button text</span></button></label><input id="field" value="hello"><label id="implicit">Other<input id="other" value="world"></label><label id="unassociated">own text</label>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            for (
+              const [label, control] of [["explicit", "field"], ["nested", "field"], ["implicit", "other"]] as const
+            ) {
+              yield* page.locator(`#${label}`).selectText({ trial: true })
+              assert.isFalse(
+                yield* page.evaluateInMainWorld((id: string) => document.activeElement?.id === id, control)
+              )
+              yield* page.locator(`#${label}`).selectText()
+              assert.deepStrictEqual(
+                yield* page.evaluateInMainWorld((id: string) => {
+                  const input = document.getElementById(id) as HTMLInputElement
+                  const result = [document.activeElement?.id, input.selectionStart, input.selectionEnd]
+                  input.blur()
+                  input.setSelectionRange(0, 0)
+                  return result
+                }, control),
+                [control, 0, 5]
+              )
+            }
+            yield* page.locator("#buttonText").selectText()
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() => [document.activeElement?.id, getSelection()?.toString()]),
+              ["button", "button text"]
+            )
+            yield* page.locator("#unassociated").selectText()
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => getSelection()?.toString()), "own text")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "selectText uses native number selection and accepts inputs without selectable text",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="number" type="number" value="42"><input id="checkbox" type="checkbox" checked>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const number = page.locator("#number")
+            yield* number.selectText()
+            yield* number.press("Backspace")
+            assert.strictEqual(yield* number.readValue, "")
+            yield* number.press("7")
+            assert.strictEqual(yield* number.readValue, "7")
+            yield* page.locator("#checkbox").selectText({ trial: true })
+            assert.isTrue(yield* page.evaluateInMainWorld(() => document.activeElement?.id === "number"))
+            yield* page.locator("#checkbox").selectText()
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() => {
+                const input = document.getElementById("checkbox") as HTMLInputElement
+                return [document.activeElement?.id, input.checked, input.selectionStart, input.selectionEnd]
+              }),
+              ["checkbox", true, null, null]
+            )
+          })),
+        timeout
+      )
+
+      it.effect(
+        "selectText checks the matched label visibility before retargeting",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<label id="hiddenLabel" for="visible" style="display:none">Hidden</label><input id="visible" value="hello"><label id="visibleLabel" for="hidden">Visible</label><input id="hidden" value="world" style="display:none">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const hiddenLabel = page.locator("#hiddenLabel")
+            const error = yield* hiddenLabel.selectText({ trial: true }).pipe(
+              Deadline.within("150 millis"),
+              Effect.flip
+            )
+            assert(Deadline.isTimeout(error))
+            yield* hiddenLabel.selectText({ checks: { visible: false } })
+            assert.isTrue(yield* page.evaluateInMainWorld(() => document.activeElement?.id === "visible"))
+            yield* page.locator("#visibleLabel").selectText()
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() => {
+                const input = document.getElementById("hidden") as HTMLInputElement
+                return [input.selectionStart, input.selectionEnd]
+              }),
+              [0, 5]
+            )
+          })),
+        timeout
+      )
+
+      it.effect(
+        "selectText trial preserves focus and selection; visibility can be overridden",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="field" value="hello"><p id="hidden" style="display:none">hidden text</p>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const field = page.locator("#field")
+            yield* field.selectText({ trial: true })
+            assert.isFalse(yield* page.evaluateInMainWorld(() => document.activeElement?.id === "field"))
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                (document.getElementById("field") as HTMLInputElement).selectionEnd
+              ),
+              0
+            )
+            const hidden = page.locator("#hidden")
+            const error = yield* hidden.selectText().pipe(Deadline.within("150 millis"), Effect.flip)
+            assert(Deadline.isTimeout(error))
+            yield* hidden.selectText({ checks: { visible: false } })
+          })),
+        timeout
+      )
+
+      it.effect(
+        "selectText rejects ambiguous matches and waits for absent targets",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<input type="number" value="42"><p>one</p><p>two</p>`)
+            const page = yield* newPage
+            yield* page.goto(url)
+            const error = yield* page.locator("p").selectText().pipe(Effect.flip)
+            assert(Locator.isLocatorError(error))
+            assert.strictEqual(error.reason._tag, "StrictViolation")
+            const missing = yield* page.locator("#missing").selectText().pipe(
+              Deadline.within("150 millis"),
+              Effect.flip
+            )
+            assert(Deadline.isTimeout(missing))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "selectText permits readonly, disabled, inert and covered targets without input events",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div inert><input id="field" readonly disabled value="unchanged"></div><div style="position:fixed;inset:0">cover</div><label id="label" for="field">label text</label><script>window.edits=0;document.addEventListener('input',()=>window.edits++);document.addEventListener('change',()=>window.edits++);</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const field = page.locator("#field")
+            yield* field.selectText()
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() => {
+                const input = document.getElementById("field") as HTMLInputElement
+                return [input.selectionStart, input.selectionEnd, input.value]
+              }),
+              [0, 9, "unchanged"]
+            )
+            yield* page.locator("#label").selectText()
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() => {
+                const input = document.getElementById("field") as HTMLInputElement
+                return [input.selectionStart, input.selectionEnd]
+              }),
+              [0, 9]
+            )
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => (window as unknown as { edits: number }).edits), 0)
+          })),
+        timeout
+      )
+
+      it.effect("selectText selects within the target frame document", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { url } = yield* fixture(() => `<iframe srcdoc='<p id="target" tabindex="0">frame text</p>'></iframe>`)
+          const page = yield* newPage
+          yield* page.goto(url)
+          const target = page.frame(page.locator("iframe")).locator("#target")
+          yield* target.selectText()
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              (document.querySelector("iframe") as HTMLIFrameElement).contentDocument!.getSelection()?.toString()
+            ),
+            "frame text"
+          )
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => getSelection()?.toString()), "")
+        })), timeout)
+
+      it.effect(
+        "dispatchEvent constructs an explicit custom event on a hidden disabled target exactly once",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="target" disabled hidden>Target</button>${out}
+            <script>let count = 0; document.addEventListener('sample', e => {
+              document.querySelector('#out').textContent = JSON.stringify([++count, e.detail, e.bubbles, e.cancelable, e.composed, e.isTrusted]);
+              e.preventDefault();
+            });</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#target").dispatchEvent("sample", {
+              eventClass: "CustomEvent",
+              init: { detail: { value: 42 } }
+            })
+            assert.deepStrictEqual(JSON.parse(yield* page.locator("#out").readText), [
+              1,
+              { value: 42 },
+              true,
+              true,
+              true,
+              false
+            ])
+          })),
+        timeout
+      )
+
+      it.effect(
+        "dispatchEvent passes a handle in its initialization as itself",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<button id="target">Target</button>${out}`)
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // The handle and the listener that compares it live in the realm the event is constructed in
+            const listen = () => {
+              const value = {}
+              document.addEventListener("sample", (event) => {
+                document.querySelector("#out")!.textContent = String((event as CustomEvent).detail === value)
+              })
+              return value
+            }
+            const handle = (yield* supports("isolatedWorlds"))
+              ? yield* page.evaluateHandle(listen)
+              : yield* page.evaluateHandleInMainWorld(listen)
+            yield* page.locator("#target").dispatchEvent("sample", {
+              eventClass: "CustomEvent",
+              init: { detail: handle }
+            })
+            assert.strictEqual(yield* page.locator("#out").readText, "true")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "dispatchEvent uses a frame's constructors and explicit event flags",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const inner = `<button id="target">Target</button><p id="out"></p><script>
+            document.querySelector('button').addEventListener('click', e => document.querySelector('#out').textContent = JSON.stringify([e instanceof MouseEvent, e.clientX, e.bubbles, e.cancelable, e.composed]));</script>`
+            const { url } = yield* fixture((origin) =>
+              `<iframe style="margin-top:3000px" src="${
+                fixtureUrl(origin.replace("127.0.0.1", "localhost"), inner)
+              }"></iframe>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const frame = page.frame(page.locator("iframe"))
+            yield* frame.locator("#target").dispatchEvent("click", {
+              eventClass: "MouseEvent",
+              init: { clientX: 27, bubbles: false, cancelable: false, composed: false }
+            })
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => window.scrollY), 0)
+            assert.deepStrictEqual(JSON.parse(yield* frame.locator("#out").readText), [true, 27, false, false, false])
+          })),
+        timeout
+      )
+
+      it.effect(
+        "dispatchEvent is strict, waits for attachment, supports trial and preserves deadlines",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div></div><div></div>${out}<script>
+            document.addEventListener('sample', () => document.querySelector('#out').textContent = 'sent');
+            setTimeout(() => { const node = document.createElement('button'); node.id = 'later'; document.body.append(node); }, 100);</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const strict = yield* page.locator("div").dispatchEvent("sample").pipe(Effect.flip)
+            assert(Locator.isLocatorError(strict))
+            assert.strictEqual(strict.reason._tag, "StrictViolation")
+            yield* page.locator("#later").dispatchEvent("sample", {
+              trial: true,
+              eventClass: "MissingEvent" as "Event"
+            })
+            assert.strictEqual(yield* page.locator("#out").readText, "nothing yet")
+            yield* page.locator("#later").dispatchEvent("sample")
+            assert.strictEqual(yield* page.locator("#out").readText, "sent")
+            const missing = yield* page.locator("#missing").dispatchEvent("sample").pipe(
+              Deadline.within("50 millis"),
+              Effect.flip
+            )
+            assert(Deadline.isTimeout(missing))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "dispatchEvent refuses unavailable constructors, invalid DOM initialization and cycles without sending",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="target">Target</button>${out}<script>
+            document.addEventListener('sample', () => document.querySelector('#out').textContent = 'sent');</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const target = page.locator("#target")
+            const unavailable = yield* target.dispatchEvent("sample", { eventClass: "MissingEvent" as "Event" }).pipe(
+              Effect.flip
+            )
+            assert(Locator.isLocatorError(unavailable))
+            assert.strictEqual(unavailable.reason._tag, "Unsupported")
+            assert.deepStrictEqual(unavailable.diagnostics.dispatch, { _tag: "NotSent" })
+            const invalid = yield* target.dispatchEvent("sample", {
+              eventClass: "FocusEvent",
+              init: { relatedTarget: {} }
+            }).pipe(Effect.flip)
+            assert(Locator.isLocatorError(invalid))
+            assert.strictEqual(invalid.reason._tag, "InvalidInput")
+            assert.deepStrictEqual(invalid.diagnostics.dispatch, { _tag: "NotSent" })
+            const cycle: Record<string, unknown> = {}
+            cycle.self = cycle
+            const serialized = yield* target.dispatchEvent("sample", { init: cycle }).pipe(Effect.flip)
+            assert(Locator.isLocatorError(serialized))
+            assert.strictEqual(serialized.reason._tag, "NotSerializable")
+            assert.deepStrictEqual(serialized.diagnostics.dispatch, { _tag: "NotSent" })
+            assert.strictEqual(yield* page.locator("#out").readText, "nothing yet")
+            yield* target.dispatchEvent("sample")
+            assert.strictEqual(yield* page.locator("#out").readText, "sent")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "dispatchEvent resolves again if its node detaches before dispatch",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="target">Target</button>${out}<script>
+            let count = 0; document.addEventListener('sample', () => document.querySelector('#out').textContent = String(++count));</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const target = page.locator("#target") as LocatorImpl
+            const adapter = target.owner.runtime.model.adapter
+            const original = adapter.evaluate
+            let replaced = false
+            const intercepted: typeof original = (realm, call) => {
+              if (!replaced && call.functionDeclaration.includes("function dispatchDOMEvent")) {
+                replaced = true
+                return original(realm, {
+                  ...call,
+                  functionDeclaration: `function(element, ...args) {
+                const next = element.cloneNode(true); element.replaceWith(next);
+                return (${call.functionDeclaration})(element, ...args);
+              }`
+                })
+              }
+              return original(realm, call)
+            }
+            Object.assign(adapter, { evaluate: intercepted })
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                Object.assign(adapter, { evaluate: original })
+              })
+            )
+            yield* target.dispatchEvent("sample")
+            assert(replaced)
+            assert.strictEqual(yield* page.locator("#out").readText, "1")
+          })),
+        timeout
+      )
 
       // The guard itself: each thing a case can leave in the shared context is reported, and the cases after get a
       // new context. Each is left through a scope that is never closed, as a case's own leak would be. A popup closes
@@ -186,7 +732,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           Effect.scoped(Effect.gen(function*() {
             const { url } = yield* fixture(() => "<a href=\"/\">Link</a>")
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const outer = page.frame(page.locator("#absent-frame"))
             const nested = outer.frame(outer.locator("#deeper")).locator("a")
               .filter({ has: Locator.relative.getByRole("link", { pressed: false }) })
@@ -203,7 +749,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           Effect.scoped(Effect.gen(function*() {
             const { url } = yield* fixture(() => "<a href=\"/\">Link</a>")
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             // Construction remains lazy, including under a scope that matches nothing.
             const invalid = page.getByRole("link", { pressed: false })
             const empty = page.locator("#missing").getByRole("link", { pressed: false })
@@ -240,6 +786,133 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect(
+        "blurs only the matched element with native focus events and no input",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="a"><input id="b"><input id="hidden" hidden inert disabled><div id="plain"></div><math tabindex="0" id="math"><mi>x</mi></math><p id="events"></p>
+            <script>
+              const record = e => document.querySelector('#events').textContent += e.type + ':' + e.target.id + ';';
+              for (const element of document.querySelectorAll('input, div, math')) element.addEventListener('blur', record);
+              for (const type of ['focusout', 'keydown', 'pointerdown', 'input'])
+                document.addEventListener(type, record, true);
+            </script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#a").focus()
+            const native = yield* page.evaluateInMainWorld(() => {
+              const field = document.querySelector<HTMLInputElement>("#a")!
+              const hasFocus = document.hasFocus()
+              field.blur()
+              const events = document.querySelector("#events")!
+              const recorded = events.textContent!
+              events.textContent = ""
+              return { hasFocus, events: recorded }
+            })
+            assert.isTrue(native.hasFocus)
+            assert.include(native.events, "focusout:a;")
+            assert.include(native.events, "blur:a;")
+            yield* page.locator("#a").focus()
+            yield* page.locator("#a").blur({ trial: true })
+            yield* page.locator("#b").blur()
+            yield* page.locator("#a").pipe(Expect.toBeFocused)
+            yield* page.locator("#hidden").blur()
+            yield* page.locator("#plain").blur()
+            yield* page.locator("#events").pipe(Expect.toHaveText(""))
+            yield* page.locator("#a").blur()
+            yield* page.locator("#events").pipe(Expect.toHaveText(native.events))
+            yield* page.locator("#a").blur()
+            yield* page.locator("#events").pipe(Expect.toHaveText(native.events))
+            assert.notStrictEqual(yield* page.evaluateInMainWorld(() => document.activeElement?.id), "a")
+            yield* page.evaluateInMainWorld(() => {
+              document.querySelector("#events")!.textContent = ""
+              document.querySelector<MathMLElement>("#math")!.focus()
+            })
+            const nativeMath = yield* page.evaluateInMainWorld(() => {
+              const events = document.querySelector("#events")!
+              const field = document.querySelector<MathMLElement>("#math")!
+              const hasFocus = document.hasFocus()
+              field.blur()
+              const recorded = events.textContent!
+              events.textContent = ""
+              return { hasFocus, events: recorded }
+            })
+            yield* page.evaluateInMainWorld(() => document.querySelector<MathMLElement>("#math")!.focus())
+            yield* page.locator("#math").blur()
+            yield* page.locator("#events").pipe(Expect.toHaveText(nativeMath.events))
+            console.log("Native blur events", { html: native, math: nativeMath })
+            yield* page.evaluateInMainWorld(() => {
+              const foreign = document.createElementNS("urn:example", "widget")
+              foreign.setAttribute("id", "foreign")
+              document.body.append(foreign)
+            })
+            const wrong = yield* page.locator("#foreign").blur({ trial: true }).pipe(Effect.flip)
+            assert(Locator.isLocatorError(wrong))
+            assert.strictEqual(wrong.reason._tag, "WrongElement")
+            const strict = yield* page.locator("input").blur().pipe(Effect.flip)
+            assert(Locator.isLocatorError(strict))
+            assert.strictEqual(strict.reason._tag, "StrictViolation")
+            const missing = yield* page.locator("#absent").blur().pipe(Deadline.within("100 millis"), Effect.flip)
+            assert(Deadline.isTimeout(missing))
+            assert.strictEqual(missing.operation, "Locator.blur")
+            assert.deepStrictEqual(missing.diagnostics.dispatch, { _tag: "NotSent" })
+          })),
+        timeout
+      )
+
+      it.effect("counts a shadow host whose tree holds focus as focused", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<div id="host"></div><input id="outside"><script>
+            document.querySelector('#host').attachShadow({ mode: 'open' }).innerHTML = '<input id="inner">';
+          </script>`
+          )
+          const page = yield* newPage
+          yield* page.goto(url, { waitUntil: "load" })
+          yield* page.locator("#inner").focus()
+          // The document's active element is retargeted to the host; :focus follows it where the window has focus.
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => document.activeElement?.id), "host")
+          yield* page.locator("#inner").pipe(Expect.toBeFocused)
+          yield* page.locator("#host").pipe(Expect.toBeFocused)
+          const error = yield* page.locator("#outside").pipe(
+            Expect.toBeFocused,
+            Deadline.within("1 second"),
+            Effect.flip
+          )
+          assert(Expect.isExpectationFailed(error), String(error))
+        })), timeout)
+
+      it.effect(
+        "keeps blur in its owning context and uses the backend's engine world",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="field"><p id="out"></p><script>
+            const nativeBlur = HTMLElement.prototype.blur;
+            HTMLElement.prototype.blur = function() {
+              document.querySelector('#out').textContent = 'page blur';
+              return nativeBlur.call(this);
+            };
+          </script>`
+            )
+            const context = yield* Browser.newContext()
+            const page = yield* context.newPage
+            const other = yield* newPage
+            yield* other.goto(url, { waitUntil: "load" })
+            yield* other.locator("#field").focus()
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#field").focus()
+            yield* page.locator("#field").blur()
+            const isolated = yield* supports("isolatedWorlds")
+            yield* page.locator("#out").pipe(Expect.toHaveText(isolated ? "" : "page blur"))
+            yield* other.locator("#out").pipe(Expect.toHaveText(""))
+            assert.strictEqual(yield* other.evaluateInMainWorld(() => document.activeElement?.id), "field")
+          })),
+        timeout
+      )
+
       for (const ancestor of [false, true]) {
         for (const action of ["click", "check", "fill"] as const) {
           it.effect(
@@ -255,7 +928,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 )
                 yield* Effect.scoped(Effect.gen(function*() {
                   const page = yield* newPage
-                  yield* page.goto(url)
+                  yield* page.goto(url, { waitUntil: "load" })
                   const target = page.locator("#target")
                   assert.strictEqual(yield* target.isVisible, false)
                   yield* target.filter({ visible: true }).pipe(Expect.toHaveCount(0))
@@ -297,7 +970,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 )
                 yield* Effect.scoped(Effect.gen(function*() {
                   const page = yield* newPage
-                  yield* page.goto(url)
+                  yield* page.goto(url, { waitUntil: "load" })
                   const target = page.locator("#target")
                   const within = Deadline.within("3 seconds")
                   if (action === "clear") {
@@ -325,6 +998,81 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
         }
       }
+
+      it.effect("focuses a zero-height element, and waits for it with visible opted in", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() => `<!doctype html><div id="target" tabindex="0"></div><input id="other">`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            const target = page.locator("#target")
+            yield* target.focus().pipe(Deadline.within("1 second"))
+            assert.isTrue(
+              yield* page.evaluateInMainWorld(() => document.activeElement === document.getElementById("target"))
+            )
+            yield* page.locator("#other").focus()
+            const error = yield* target.focus({ checks: { visible: true } }).pipe(
+              Deadline.within("1 second"),
+              Effect.flip
+            )
+            assert(Deadline.isTimeout(error), String(error))
+            assert.include(String(error.hint.pipe(Option.getOrUndefined)), "isn't visible")
+          }))
+        }), timeout)
+
+      for (const style of ["visibility:hidden", "height:0"] as const) {
+        it.effect(`scrolls an element with ${style} into view`, () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><div style="height:3000px"></div><div id="target" style="${style}">Target</div><div style="height:3000px"></div>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#target").scrollIntoView().pipe(Deadline.within("1 second"))
+              assert.isAbove(yield* page.evaluateInMainWorld(() => globalThis.scrollY), 0)
+            }))
+          }), timeout)
+      }
+
+      for (
+        const [label, html] of [
+          ["display:none", `<div id="target" style="display:none">Target</div>`],
+          [
+            "display:contents under display:none",
+            `<div style="display:none"><div id="target" style="display:contents"><p>Target</p></div></div>`
+          ]
+        ] as const
+      ) {
+        it.effect(`waits to scroll an element with no box: ${label}`, () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<!doctype html><div style="height:3000px"></div>${html}`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const error = yield* page.locator("#target").scrollIntoView().pipe(
+                Deadline.within("1 second"),
+                Effect.flip
+              )
+              assert(Deadline.isTimeout(error), String(error))
+              assert.include(String(error.hint.pipe(Option.getOrUndefined)), "isn't visible")
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => globalThis.scrollY), 0)
+            }))
+          }), timeout)
+      }
+
+      it.effect("scrolls a display-contents element with a rendered child into view", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<!doctype html><div style="height:3000px"></div><div id="target" style="display:contents"><p>Target</p></div><div style="height:3000px"></div>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#target").scrollIntoView().pipe(Deadline.within("1 second"))
+            assert.isAbove(yield* page.evaluateInMainWorld(() => globalThis.scrollY), 0)
+          }))
+        }), timeout)
 
       for (
         const [layout, html] of [
@@ -362,6 +1110,158 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           timeout
         )
       }
+
+      it.effect(
+        "clicks a link whose slotted text is forwarded through nested shadow roots",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div id="outer">Sign up</div><script>
+            window.clickCount=0;
+            outer.attachShadow({mode:'open'}).innerHTML='<div id="inner"><slot></slot></div>';
+            outer.shadowRoot.querySelector('#inner').attachShadow({mode:'open'}).innerHTML='<a id="inner-link" href="#" onclick="clickCount++"><slot></slot></a>';
+            </script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#inner-link").click().pipe(Deadline.within("3 seconds"))
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => (globalThis as unknown as { clickCount: number }).clickCount),
+              1
+            )
+          })),
+        timeout
+      )
+
+      // Inside a shadow root, Firefox's elementFromPoint and elementsFromPoint leave out the host's own boxes, so its
+      // hit test answers with the button under the host's ::before, which native input never reaches. Which boxes a
+      // shadow root's hit test reports is unspecified (w3c/webcomponents#735, #736), and the answers match a label
+      // slotted into the button, so Strider can't tell the cover apart without singling out pseudo-elements. A
+      // backend with the capability in part asserts what it does today, so the case fails when that changes.
+      it.effect(
+        "refuses a trial click through a shadow host's covering pseudo-element",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div id="outer" onclick="clickCount+=100"></div><script>
+            window.clickCount=0;
+            outer.attachShadow({mode:'open'}).innerHTML='<style>:host{position:relative;display:block;width:120px;height:40px}:host::before{content:"";position:absolute;inset:0;z-index:2;background:red}</style><button id="target" onclick="clickCount++" style="position:absolute;inset:0">Target</button>';
+            </script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const point = yield* page.evaluateInMainWorld(() => {
+              const rect = document.querySelector("#outer")!.shadowRoot!.querySelector("#target")!
+                .getBoundingClientRect()
+              return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
+            })
+            // Native input reaches only the host; a hit on the button would also increment its own counter.
+            yield* page.mouse.click(point)
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => (globalThis as unknown as { clickCount: number }).clickCount),
+              100
+            )
+            const trial = yield* page.locator("#target").click({ trial: true }).pipe(
+              Deadline.within("1 second"),
+              Effect.exit
+            )
+            if (yield* fullySupports("hitTest.shadowHostBoxes")) {
+              assert(Exit.isFailure(trial), "A trial click must refuse the button covered by its host")
+              assert.include(Cause.pretty(trial.cause), "covers")
+            } else {
+              assert(Exit.isSuccess(trial), "The hit test misses the host's own boxes, so the trial passes")
+              // A trial dispatches nothing; the real click above still reached only the host
+              assert.strictEqual(
+                yield* page.evaluateInMainWorld(() => (globalThis as unknown as { clickCount: number }).clickCount),
+                100
+              )
+            }
+          })),
+        timeout
+      )
+
+      /** A custom element whose shadow root wraps its slotted children in a link that counts its clicks. */
+      const shadowLink = (content: string) =>
+        `<!doctype html><script>window.clickCount=0;customElements.define("my-link",class extends HTMLElement{constructor(){super();this.attachShadow({mode:"open"}).innerHTML='<a href="#" id="inner-link" onclick="clickCount++"><slot></slot></a>'}})</script><my-link>${content}</my-link>`
+
+      for (
+        const [label, content] of [["slotted text", "Sign up"], ["a slotted element", "<span>Sign up</span>"]] as const
+      ) {
+        it.effect(`clicks a link in a shadow root whose label is ${label}`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => shadowLink(content))
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#inner-link").click().pipe(Deadline.within("3 seconds"))
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => (globalThis as unknown as { clickCount: number }).clickCount),
+              1
+            )
+          })), timeout)
+
+        it.effect(`names a link in a shadow root by its label, ${label}`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => shadowLink(content))
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            assert.strictEqual(yield* page.getByRole("link", { name: "Sign up" }).count, 1)
+          })), timeout)
+      }
+
+      it.effect(
+        "hides a slotted element under an aria-hidden shadow element from role queries",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><script>customElements.define("hidden-slot",class extends HTMLElement{constructor(){super();this.attachShadow({mode:"open"}).innerHTML='<div aria-hidden="true"><slot></slot></div>'}})</script><hidden-slot><button>Hidden</button></hidden-slot><button>Shown</button>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            assert.strictEqual(yield* page.getByRole("button").count, 1)
+            assert.strictEqual(yield* page.getByRole("button", { name: "Shown" }).count, 1)
+          })),
+        timeout
+      )
+
+      it.effect("inherits aria-disabled through a slot's shadow ancestors", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<div id="host"><button>Save</button></div><script>host.attachShadow({mode:'open'}).innerHTML='<div role="group" aria-disabled="true"><slot></slot></div>'</script>`
+          )
+          const page = yield* newPage
+          yield* page.goto(url, { waitUntil: "load" })
+          assert.strictEqual(yield* page.getByRole("button").count, 1)
+          assert.strictEqual(yield* page.getByRole("button", { disabled: true }).count, 1)
+        })), timeout)
+
+      it.effect(
+        "applies aria-disabled only to an element whose role supports it",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<span aria-disabled="true"><h1>Heading</h1></span>`)
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            assert.strictEqual(yield* page.locator("h1").isEnabled, true)
+            assert.strictEqual(yield* page.getByRole("heading", { disabled: true }).count, 0)
+            assert.strictEqual(yield* page.getByRole("heading", { disabled: false }).count, 1)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "does not infer a new pointer cursor on content inheriting it from a slot",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div id="host"><span id="label">Save</span></div><script>host.attachShadow({mode:'open'}).innerHTML='<div style="cursor:pointer"><slot></slot></div>'</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const snapshot = yield* page.locator("#label").snapshot()
+            assert.deepStrictEqual(snapshot.root.role, { _tag: "Aria", role: "generic" })
+          })),
+        timeout
+      )
 
       it.effect("fills a transparent control under a cover, with no pointer to hit-test", () =>
         Effect.gen(function*() {
@@ -429,7 +1329,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 const { url } = yield* fixture(() => wrappedLinkHtml(shape, partial))
                 yield* Effect.scoped(Effect.gen(function*() {
                   const page = yield* newPage
-                  yield* page.goto(url)
+                  yield* page.goto(url, { waitUntil: "load" })
                   const geometry: LinkGeometry = yield* page.evaluateInMainWorld(() => ({
                     rects: Array.from(
                       document.querySelector("#go")!.getClientRects(),
@@ -480,7 +1380,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const centers = yield* page.evaluateInMainWorld(() =>
               Array.from(document.querySelector("#go")!.getClientRects(), (r) => (r.top + r.bottom) / 2)
             )
@@ -499,7 +1399,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const locator = page.frame(page.locator("iframe")).locator("#go")
             assert(locator instanceof LocatorImpl)
             const adapter = locator.owner.runtime.model.adapter
@@ -564,7 +1464,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const { url } = yield* fixture(() => `<!doctype html>${parent(`<iframe srcdoc='${inner}'></iframe>`)}`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               const frame = page.frame(page.locator("iframe"))
               yield* frame.locator("#go").click().pipe(Deadline.within("1 second"))
               assert.strictEqual(JSON.parse(yield* frame.locator("#out").readText).target, "go")
@@ -592,7 +1492,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               }"></iframe>${coveredIn === "outer" ? cover : ""}`
               yield* Effect.scoped(Effect.gen(function*() {
                 const page = yield* newPage
-                yield* page.goto(fixtureUrl(origin, html))
+                yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
                 const outer = page.frame(page.locator("iframe"))
                 const inner = outer.frame(outer.locator("iframe"))
                 yield* inner.locator("#go").click().pipe(Deadline.within("1 second"))
@@ -618,7 +1518,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               const frame = page.frame(page.locator("iframe"))
               const target = frame.locator("#go")
               if (mode === "disabled pointer checks") {
@@ -627,14 +1527,14 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 )
               } else if (mode === "drag target") {
                 assert(target instanceof LocatorImpl)
-                const point = yield* target.pointOf(undefined).pipe(Operation.named("test.dragTarget"))
-                assert(Option.isSome(point))
+                const point = yield* target.pointOf(undefined, undefined, {}).pipe(Operation.named("test.dragTarget"))
+                assert(point._tag === "Point")
                 const expected = yield* page.evaluateInMainWorld(() => {
                   const rect = document.querySelector("iframe")!.contentDocument!.querySelector("#go")!
                     .getClientRects()[0]!
                   return { x: 20 + (rect.left + rect.right) / 2, y: 20 + (rect.top + rect.bottom) / 2 }
                 })
-                assert.deepStrictEqual(point.value, expected)
+                assert.deepStrictEqual({ x: point.point.x, y: point.point.y }, expected)
               } else {
                 const error = yield* target.click({
                   position: mode === "explicit covered" ? { x: 2, y: 2 } : undefined
@@ -650,6 +1550,714 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }), timeout)
       }
 
+      // Input into a cross-site frame goes on its own session on Chromium, where the browser doesn't hit-test the
+      // parent: the parent's cover refuses the click before anything is sent
+      it.effect("refuses a click into a cross-site frame its parent covers", () =>
+        Effect.gen(function*() {
+          const { origin, crossSite } = yield* site
+          const inner =
+            `<!doctype html><style>body{margin:0}</style><button id="go" style="width:100px;height:40px">Go</button><output id="out"></output>${recordsClick}`
+          const html =
+            `<style>body{margin:0}iframe{position:absolute;left:20px;top:20px;width:300px;height:150px;border:0}</style><iframe src="${
+              fixtureUrl(crossSite, inner)
+            }"></iframe><div id="cover" style="position:absolute;left:0;top:0;width:400px;height:200px"></div>`
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+            const frame = page.frame(page.locator("iframe"))
+            const error = yield* frame.locator("#go").click().pipe(Deadline.within("1 second"), Effect.flip)
+            assert(Deadline.isTimeout(error), String(error))
+            assert(error.history.some((e) => {
+              const value = e.value as { _tag: string; by?: string }
+              return value._tag === "Covered" && value.by?.includes("#cover")
+            }))
+            assert.strictEqual(yield* frame.locator("#out").readText, "")
+          }))
+        }), timeout)
+
+      // A frame of the page's origin takes the page's coordinates as they are, with no lookup on any backend
+      it.effect("clicks by coordinates into a frame of the page's origin", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const inner =
+            `<!doctype html><style>body{margin:0}</style><button id="go" style="width:100px;height:40px">Go</button><script>document.getElementById("go").addEventListener("click", (e) => parent.postMessage(e.target.id + ":" + e.isTrusted, "*"))</script>`
+          const html =
+            `<style>body{margin:0}iframe{position:absolute;left:20px;top:20px;width:300px;height:150px;border:0}</style><iframe src="${
+              fixtureUrl(origin, inner)
+            }"></iframe><output id="out"></output><script>addEventListener("message", (e) => { ${
+              say("String(e.data)")
+            } })</script>`
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+            yield* page.mouse.click({ x: 70, y: 40 })
+            yield* page.locator("#out").pipe(Expect.toHaveText("go:true"))
+          }))
+        }), timeout)
+
+      for (const mode of ["visible control", "explicit scroll control", "automatic scroll"] as const) {
+        it.effect(`clicks a wholly hidden nested-scroller link: ${mode}`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}#s{position:absolute;left:20px;top:100px;width:240px;height:60px;overflow:auto}#go{display:block;width:100px;height:24px;margin-top:${
+                mode === "visible control" ? 0 : 120
+              }px}#tail{height:160px}</style><div id="s"><a id="go" href="#go">Click me</a><div id="tail"></div></div><output id="out"></output><script>document.querySelector('#go').addEventListener('click',e=>{e.preventDefault();document.querySelector('#out').textContent=String(e.isTrusted)})</script>`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const geometry = () =>
+              page.evaluateInMainWorld(() => {
+                const target = document.querySelector("#go")!
+                const scroller = document.querySelector("#s")!
+                const r = target.getBoundingClientRect()
+                const s = scroller.getBoundingClientRect()
+                return {
+                  left: r.left,
+                  right: r.right,
+                  top: r.top,
+                  bottom: r.bottom,
+                  scrollerTop: s.top + scroller.clientTop,
+                  scrollerBottom: s.top + scroller.clientTop + scroller.clientHeight,
+                  viewportWidth: innerWidth,
+                  viewportHeight: innerHeight,
+                  scrollTop: scroller.scrollTop,
+                  hit: document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2)?.tagName
+                }
+              })
+            const before = yield* geometry()
+            assert.isAbove(before.left, 0)
+            assert.isBelow(before.right, before.viewportWidth)
+            assert.isAbove(before.top, 0)
+            assert.isBelow(before.bottom, before.viewportHeight)
+            assert.strictEqual(before.scrollTop, 0)
+            if (mode === "visible control") {
+              assert.isAtLeast(before.top, before.scrollerTop)
+              assert.isAtMost(before.bottom, before.scrollerBottom)
+              assert.strictEqual(before.hit, "A")
+            } else {
+              assert.isAtLeast(before.top, before.scrollerBottom)
+              // The hit is the document background, with no overlay in this fixture.
+              assert.strictEqual(before.hit, "HTML")
+            }
+            const target = page.locator("#go")
+            if (mode === "explicit scroll control") {
+              yield* target.scrollIntoView().pipe(Deadline.within("1 second"))
+              const after = yield* geometry()
+              assert.isAbove(after.scrollTop, 0)
+              assert.isAtLeast(after.top, after.scrollerTop)
+              assert.isAtMost(after.bottom, after.scrollerBottom)
+              assert.strictEqual(after.hit, "A")
+            }
+            const error = yield* target.click().pipe(
+              Deadline.within("1 second"),
+              Effect.match({ onFailure: (error) => error, onSuccess: () => undefined })
+            )
+            if (error !== undefined) {
+              assert(Deadline.isTimeout(error), String(error))
+              assert(error.history.some((entry) => (entry.value as { _tag: string })._tag === "Covered"))
+              assert.deepStrictEqual(yield* geometry(), before)
+              assert.strictEqual(yield* page.locator("#out").readText, "")
+              return yield* Effect.fail(error)
+            }
+            assert.strictEqual(yield* page.locator("#out").readText, "true")
+          })), timeout)
+      }
+
+      for (
+        const mode of [
+          "horizontal",
+          "multiple",
+          "pointer disabled",
+          "viewport disabled",
+          "explicit",
+          "overlay",
+          "escape"
+        ] as const
+      ) {
+        it.effect(
+          `scrolls ancestor clipping independently of coverage: ${mode}`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const hidden = mode !== "overlay" && mode !== "escape"
+              const { url } = yield* fixture(() =>
+                `<!doctype html><style>body{margin:0}#s{position:absolute;left:20px;top:100px;width:240px;height:60px;overflow:auto}#inner{width:${
+                  mode === "multiple" ? 400 : 240
+                }px;height:${
+                  mode === "multiple" ? 80 : 260
+                }px;overflow:auto}#go{display:block;width:100px;height:24px;margin-top:${
+                  hidden && mode !== "horizontal" ? 120 : 0
+                }px;margin-left:${mode === "horizontal" ? 300 : 0}px;${
+                  mode === "escape" ? "position:fixed;left:300px;top:100px" : ""
+                }}#tail{width:600px;height:300px}</style><div id="s"><div id="inner"><a id="go" href="#">Go</a><div id="tail"></div></div></div>${
+                  mode === "overlay" ? "<div style=\"position:fixed;inset:0;background:white\"></div>" : ""
+                }<output id="out"></output><script>go.onclick=e=>{e.preventDefault();out.textContent=JSON.stringify({trusted:e.isTrusted,x:e.offsetX,y:e.offsetY,clientY:e.clientY,top:go.getBoundingClientRect().top})}</script>`
+              )
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const scrolls = () =>
+                page.evaluateInMainWorld(() =>
+                  ["s", "inner"].map((id) => {
+                    const el = document.getElementById(id)!
+                    return { x: el.scrollLeft, y: el.scrollTop }
+                  })
+                )
+              const before = yield* scrolls()
+              const error = yield* page.locator("#go").click({
+                checks: { inViewport: mode !== "viewport disabled", receivesPointer: mode !== "pointer disabled" },
+                position: mode === "explicit" ? { x: 7, y: 9 } : undefined
+              }).pipe(
+                Deadline.within("1 second"),
+                Effect.match({ onFailure: (error) => error, onSuccess: () => undefined })
+              )
+              if (mode === "viewport disabled" || mode === "overlay") {
+                assert(Deadline.isTimeout(error), String(error))
+                // The overlay's target is at the top of both scrollers, where no alignment moves them
+                assert.deepStrictEqual(yield* scrolls(), before)
+                assert.strictEqual(yield* page.locator("#out").readText, "")
+              } else {
+                assert.strictEqual(error, undefined, String(error))
+                const click = JSON.parse(yield* page.locator("#out").readText)
+                assert.strictEqual(click.trusted, true)
+                const after = yield* scrolls()
+                if (mode === "escape") assert.deepStrictEqual(after, before)
+                else assert.notDeepEqual(after, before)
+                if (mode === "horizontal") assert.isAbove(after[1]!.x, 0)
+                if (mode === "multiple") {
+                  assert.isAbove(after[0]!.y, 0)
+                  assert.isAbove(after[1]!.y, 0)
+                }
+                if (mode === "explicit") {
+                  if (yield* fullySupports("input.fractionalPointer")) {
+                    assert.deepStrictEqual({ x: click.x, y: click.y }, { x: 7, y: 9 })
+                  } else {
+                    // Whole-pixel delivery: Firefox rounds the point sent, within half a pixel, and WebKit truncates
+                    // it, landing up to a pixel above.
+                    assert.strictEqual(click.x, 7, JSON.stringify(click))
+                    assertQuantized(name, click.clientY, click.top + 9, JSON.stringify(click))
+                  }
+                }
+              }
+            })),
+          timeout
+        )
+      }
+
+      // A covered target in view is scrolled with the next alignment of a cycle (end, center, start), instantly,
+      // and checked again; with the inViewport check off nothing scrolls
+      for (const mode of ["header", "strip", "everything", "viewport disabled"] as const) {
+        it.effect(`scrolls a covered target to another alignment: ${mode}`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const cover = mode === "strip"
+              ? "left:0;right:0;top:0;bottom:60px"
+              : mode === "everything"
+              ? "inset:0"
+              : "left:0;right:0;top:0;height:100px"
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>html{${
+                mode === "strip" ? "scroll-behavior:smooth" : ""
+              }}body{margin:0;height:3000px}#cover{position:fixed;z-index:1;${cover};background:#ccc}#go{position:absolute;left:20px;top:1000px;width:100px;height:40px}</style><div id="cover"></div><button id="go">Go</button><output id="out"></output><script>go.onclick=e=>out.textContent=String(e.isTrusted)</script>`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // The target is in view, under the cover: at 40 px, or at 300 px for the strip's
+            yield* page.evaluateInMainWorld((top: number) =>
+              new Promise<void>((resolve) => {
+                scrollTo({ top, behavior: "instant" })
+                requestAnimationFrame(() =>
+                  requestAnimationFrame(() => {
+                    const seen: Array<number> = []
+                    ;(window as unknown as { seen: Array<number> }).seen = seen
+                    addEventListener("scroll", () => seen.push(scrollY))
+                    resolve()
+                  })
+                )
+              }), mode === "strip" ? 700 : 960)
+            const seen = page.evaluateInMainWorld(() => (window as unknown as { seen: Array<number> }).seen)
+            const error = yield* page.locator("#go").click({
+              checks: { inViewport: mode !== "viewport disabled" }
+            }).pipe(
+              Deadline.within("1 second"),
+              Effect.match({ onFailure: (error) => error, onSuccess: () => undefined })
+            )
+            if (mode === "header" || mode === "strip") {
+              assert.strictEqual(error, undefined, String(error))
+              assert.strictEqual(yield* page.locator("#out").readText, "true")
+              // Instant, despite the page's smooth scrolling: one scroll, and a second at most
+              if (mode === "strip") assert.isAtMost((yield* seen).length, 2, JSON.stringify(yield* seen))
+              return
+            }
+            assert(Deadline.isTimeout(error), String(error))
+            assert(
+              error.history.some((entry) => (entry.value as { _tag: string })._tag === "Covered"),
+              JSON.stringify(error.history)
+            )
+            assert.strictEqual(yield* page.locator("#out").readText, "")
+            if (mode === "everything") {
+              assert.isAtLeast(new Set(yield* seen).size, 3, JSON.stringify(yield* seen))
+            } else {
+              assert.deepStrictEqual(yield* seen, [])
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => scrollY), 960)
+            }
+          })), timeout)
+      }
+
+      it.effect(
+        "preserves an explicit offset at a half-pixel padding-box origin",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // Preserve the post-scroll geometry from the Firefox failure: (20, 110.5), with offset (7, 9).
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}#go{position:absolute;left:20px;top:110.5px;display:block;width:100px;height:24px}</style><a id="go" href="#">Go</a><output id="out"></output><script>go.onpointerdown=e=>window.pointerY=e.clientY;go.onclick=e=>{e.preventDefault();out.textContent=JSON.stringify({trusted:e.isTrusted,x:e.offsetX,y:e.offsetY,clientY:e.clientY,pointerY:window.pointerY,top:go.getBoundingClientRect().top})}</script>`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 7, y: 9 } })
+            const click = JSON.parse(yield* page.locator("#out").readText)
+            assert.isTrue(click.trusted)
+            assert.strictEqual(click.top, 110.5)
+            if (yield* fullySupports("input.fractionalPointer")) {
+              assert.deepStrictEqual({ x: click.x, y: click.y }, { x: 7, y: 9 }, JSON.stringify(click))
+              assert.strictEqual(click.pointerY, click.top + 9, JSON.stringify(click))
+            } else {
+              // Whole-pixel delivery: Firefox rounds the point sent, within half a pixel, and WebKit truncates it,
+              // landing up to a pixel above. A half-pixel point can't tell the two apart; the quarter-pixel click
+              // below can.
+              assert.strictEqual(click.x, 7, JSON.stringify(click))
+              assertQuantized(name, click.clientY, click.top + 9, JSON.stringify(click))
+            }
+            // A quarter-pixel point (119.75): rounding delivers 120 and truncation 119.
+            yield* page.locator("#go").click({ position: { x: 7, y: 9.25 } })
+            const quarter = JSON.parse(yield* page.locator("#out").readText)
+            assert.isTrue(quarter.trusted)
+            assert.strictEqual(quarter.x, 7, JSON.stringify(quarter))
+            if (yield* fullySupports("input.fractionalPointer")) {
+              assert.strictEqual(quarter.pointerY, quarter.top + 9.25, JSON.stringify(quarter))
+            } else {
+              assertQuantized(name, quarter.clientY, quarter.top + 9.25, JSON.stringify(quarter))
+            }
+          })),
+        timeout
+      )
+
+      // An explicit position far inside an element larger than the viewport is scrolled into view itself, in the
+      // page and in a scrolling container. At (1900, 1910) of a 6000 px button, none of the element's alignments
+      // (start, center, end) brings the point into view.
+      for (const scroller of ["page", "container"] as const) {
+        it.effect(
+          `scrolls an explicit position on a large element into view: ${scroller}`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              // A default button: border-box sizing, its own padding, and the body's margin
+              const button = `<button id="go" style="width:6000px;height:6000px;border-width:8px">Go</button>`
+              const { url } = yield* fixture(() =>
+                `<!doctype html>${
+                  scroller === "container"
+                    ? `<div style="width:200px;height:200px;overflow:auto">${button}</div>`
+                    : button
+                }<output id="out"></output><script>go.onclick=e=>out.textContent=JSON.stringify({trusted:e.isTrusted,x:e.offsetX,y:e.offsetY})</script>`
+              )
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
+              const click = JSON.parse(yield* page.locator("#out").readText)
+              assert.deepStrictEqual(click, { trusted: true, x: 1900, y: 1910 })
+            })),
+          timeout
+        )
+      }
+
+      it.effect(
+        "scrolls an explicit position on a large element into view in an odd-sized scrollport",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // An odd scrollport puts the centered scroll target at a half-pixel (N + 0.5). overflow:hidden has no
+            // scrollbars, so its client box is 201x201 on every platform regardless of scrollbar metrics.
+            const button = `<button id="go" style="width:6000px;height:6000px;border-width:8px">Go</button>`
+            const record =
+              `<output id="out"></output><script>go.onclick=e=>out.textContent=JSON.stringify({trusted:e.isTrusted,x:e.offsetX,y:e.offsetY})</script>`
+            const container = yield* fixture(() =>
+              `<!doctype html><div style="width:201px;height:201px;overflow:hidden">${button}</div>${record}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(container.url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
+            const containerClick = JSON.parse(yield* page.locator("#out").readText)
+            let viewportClick = { trusted: true, x: 1900, y: 1910 }
+            if (yield* supports("emulation.viewport")) {
+              const doc = yield* fixture(() => `<!doctype html>${button}${record}`)
+              yield* page.emulate({ viewport: { width: 641, height: 481 } })
+              yield* page.goto(doc.url, { waitUntil: "load" })
+              yield* page.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
+              viewportClick = JSON.parse(yield* page.locator("#out").readText)
+            }
+            assert.deepStrictEqual(
+              { container: containerClick, viewport: viewportClick },
+              {
+                container: { trusted: true, x: 1900, y: 1910 },
+                viewport: { trusted: true, x: 1900, y: 1910 }
+              }
+            )
+          })),
+        timeout
+      )
+
+      it.effect(
+        "preserves an explicit click offset in a frame at a half-pixel origin",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The frame's centre at 100.5 CSS pixels is pixel 111 in the page. Keeping the button at a
+            // half-pixel origin makes that centre reachable even with whole-pixel scroll offsets.
+            const { origin } = yield* site
+            const child = fixtureUrl(
+              origin,
+              `<!doctype html><style>html { scrollbar-width:none } body { margin:0 }</style>
+             <button id="go" style="position:relative;left:.5px;top:.5px;width:6000px;height:6000px;border:0;padding:0">Go</button>
+             <output id="out"></output><script>go.onclick=e=>out.textContent=JSON.stringify([e.offsetX,e.offsetY])</script>`
+            )
+            const url = fixtureUrl(
+              origin,
+              `<!doctype html><iframe style="position:fixed;left:10.5px;top:10.5px;width:201px;height:201px;border:0" src="${child}"></iframe>`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const frame = page.frame(page.locator("iframe"))
+            yield* frame.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
+            assert.deepStrictEqual(JSON.parse(yield* frame.locator("#out").readText), [1900, 1910])
+          })),
+        timeout
+      )
+
+      it.effect(
+        "clicks an explicit position in the visible corner of a horizontally mirrored scroller",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // Only the top-right corner is visible. Reflecting X leaves the bottom border below that corner.
+            // Start partway across so the scroller has room to move in either direction.
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>
+                #s { position:fixed;left:-150px;top:calc(100vh - 40px);width:200px;height:200px;
+                     overflow:auto;transform:scaleX(-1);border-bottom:80px solid }
+                #go { display:block;width:6000px;height:100px;border:0;padding:0 }
+              </style><div id="s"><button id="go">Go</button></div><output id="out"></output>
+              <script>s.scrollLeft=3000</script>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 1900, y: 10 }, checks: { receivesPointer: false } })
+              .pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "scrolls an explicit position inside a reflected scrollport",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}</style><div id="s" style="width:200px;height:200px;overflow:auto;transform:scaleX(-1)"><button id="go" style="display:block;width:6000px;height:100px;border:0;padding:0">Go</button></div><output id="out"></output>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // Prove the requested viewport offset can be exposed by this scroller, then restore the initial state.
+            const reachable = yield* page.evaluateInMainWorld(() => {
+              const scroller = document.getElementById("s")!
+              const target = document.getElementById("go")!
+              scroller.scrollLeft = 4000
+              const rect = target.getBoundingClientRect()
+              const exposed = document.elementFromPoint(rect.left + 1900, rect.top + 10) === target
+              scroller.scrollLeft = 0
+              return exposed
+            })
+            assert.strictEqual(reachable, true)
+            yield* page.locator("#go").click({ position: { x: 1900, y: 10 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "scrolls an explicit position out from under the border of a half-turned scrollport",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The half turn draws the left and top borders at the right and bottom, over the requested point. Without
+            // the pointer check, only the viewport check's scroll can bring the point out.
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}</style><div id="s" style="width:200px;height:200px;overflow:auto;border:solid red;border-width:60px 0 0 60px;transform:rotate(180deg)"><button id="go" style="display:block;width:6000px;height:6000px;border:0;padding:0">Go</button></div><output id="out"></output><script>s.scrollTo(2000,2000)</script>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 4030, y: 4030 }, checks: { receivesPointer: false } })
+              .pipe(
+                Deadline.within("1 second")
+              )
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "leaves a scroller at its end there when the page brings an explicit position into view",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The scroller straddles the viewport's bottom edge, and the point is just below that edge. It would stay
+            // in the scroller's view if measuring the scroller left it short of its end.
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0;height:5000px}</style><div style="height:calc(100vh - 100px)"></div><div id="s" style="width:200px;height:300px;overflow:auto"><button id="go" style="display:block;width:100px;height:2000px;border:0;padding:0">Go</button></div><output id="out"></output><script>s.scrollTop=1700</script>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 10, y: 1810 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+            const at = yield* page.evaluateInMainWorld(() => ({
+              scroller: document.getElementById("s")!.scrollTop,
+              page: window.scrollY > 0
+            }))
+            assert.deepStrictEqual(at, { scroller: 1700, page: true })
+          })),
+        timeout
+      )
+
+      for (const behavior of ["scroll-behavior:smooth", "scroll-snap-type:both mandatory"] as const) {
+        it.effect(`scrolls an explicit position with ${behavior}`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><div style="width:200px;height:200px;overflow:auto;${behavior}"><button id="go" style="width:6000px;height:6000px;border-width:8px;scroll-snap-align:start">Go</button></div><output id="out"></output><script>go.onclick=e=>out.textContent=JSON.stringify({x:e.offsetX,y:e.offsetY})</script>`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
+            assert.deepStrictEqual(JSON.parse(yield* page.locator("#out").readText), { x: 1900, y: 1910 })
+          })), timeout)
+      }
+
+      it.effect(
+        "leaves an unrelated scroller unchanged when clicking an explicit position",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><div id="s" style="width:100px;height:100px;overflow:auto"><div style="height:1000px"></div><button id="go" style="position:fixed;left:300px;top:300px;width:100px;height:40px">Go</button></div><output id="out"></output>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const before = yield* page.evaluateInMainWorld(async () => {
+              const scroller = document.getElementById("s")!
+              scroller.scrollTo({ top: 10.5, behavior: "instant" })
+              await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+              scroller.setAttribute("data-scrolls", "0")
+              scroller.addEventListener("scroll", () => {
+                scroller.setAttribute("data-scrolls", String(Number(scroller.getAttribute("data-scrolls")) + 1))
+              })
+              return scroller.scrollTop
+            })
+            yield* page.locator("#go").click({ position: { x: 10, y: 10 } }).pipe(Deadline.within("1 second"))
+            const after = yield* page.evaluateInMainWorld(async () => {
+              await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+              const scroller = document.getElementById("s")!
+              return { top: scroller.scrollTop, events: Number(scroller.getAttribute("data-scrolls")) }
+            })
+            assert.strictEqual(after.top, before, JSON.stringify({ before, after }))
+            assert.strictEqual(after.events, 0, JSON.stringify({ before, after }))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      for (const clipping of ["overflow:clip", "contain:paint"] as const) {
+        it.effect(
+          `viewport check alone does not scroll unrelated scrollers for ${clipping}`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { url } = yield* fixture(() =>
+                `<!doctype html><style>body{margin:0}#s{position:absolute;left:20px;top:100px;width:240px;height:150px;overflow:auto}#clip{display:flow-root;margin-top:80px;width:200px;height:40px;${clipping}}#go{display:block;margin-top:120px;width:100px;height:24px}#tail{height:600px}</style><div id="s"><div id="clip"><a id="go" href="#">Go</a></div><div id="tail"></div></div><output id="out"></output><script>go.onclick=e=>{e.preventDefault();out.textContent=String(e.isTrusted)}</script>`
+              )
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const before = yield* page.evaluateInMainWorld(() => document.getElementById("s")!.scrollTop)
+              const clipped = yield* page.evaluateInMainWorld(() => {
+                const target = document.getElementById("go")!.getBoundingClientRect()
+                const clip = document.getElementById("clip")!.getBoundingClientRect()
+                return target.top >= clip.bottom
+              })
+              assert.strictEqual(clipped, true)
+              // The viewport check alone: the pointer check would find the clipped target covered and scroll it to
+              // other alignments. Without it, the click lands on what is at the point, and nothing scrolls
+              yield* page.locator("#go").click({ checks: { receivesPointer: false } }).pipe(Deadline.within("1 second"))
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => document.getElementById("s")!.scrollTop), before)
+              assert.strictEqual(yield* page.locator("#out").readText, "")
+            })),
+          timeout
+        )
+      }
+
+      for (const viewport of [true, false]) {
+        it.effect(
+          `routes parent scroller checks across origins with inViewport=${viewport}`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { origin, crossSite } = yield* site
+              const leaf =
+                `<style>body{margin:0}</style><a id="go" href="#">Go</a><output id="out"></output><script>go.onclick=e=>{e.preventDefault();out.textContent=String(e.isTrusted)}</script>`
+              const html =
+                `<style>body{margin:0}#s{position:absolute;left:20px;top:100px;width:240px;height:60px;overflow:auto}iframe{display:block;margin-top:120px;width:200px;height:40px;border:0}#tail{height:300px}</style><div id="s"><iframe src="${
+                  fixtureUrl(crossSite, leaf)
+                }"></iframe><div id="tail"></div></div>`
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+              const frame = page.frame(page.locator("iframe"))
+              const error = yield* frame.locator("#go").click({ checks: { inViewport: viewport } }).pipe(
+                Deadline.within("1 second"),
+                Effect.match({ onFailure: (error) => error, onSuccess: () => undefined })
+              )
+              const scroll = yield* page.evaluateInMainWorld(() => document.getElementById("s")!.scrollTop)
+              if (viewport) {
+                assert.strictEqual(error, undefined, String(error))
+                assert.isAbove(scroll, 0)
+                assert.strictEqual(yield* frame.locator("#out").readText, "true")
+              } else {
+                assert(Deadline.isTimeout(error), String(error))
+                assert.strictEqual(scroll, 0)
+                assert.strictEqual(yield* frame.locator("#out").readText, "")
+              }
+            })),
+          timeout
+        )
+      }
+
+      it.effect(
+        "clicks a link in a frame wholly clipped by a parent-document scroller",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}#s{position:absolute;left:20px;top:100px;width:240px;height:60px;overflow:auto}iframe{display:block;margin-top:120px;width:200px;height:40px;border:0}#tail{height:300px}</style><div id="s"><iframe srcdoc='<style>body{margin:0}</style><a id="go" href="#">Go</a><output id="out"></output><script>go.onclick=e=>{e.preventDefault();out.textContent=String(e.isTrusted)}</script>'></iframe><div id="tail"></div></div>`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // The frame lies inside the document viewport but wholly below the scroller's client area.
+            const geometry = yield* page.evaluateInMainWorld(() => {
+              const frame = document.querySelector("iframe")!.getBoundingClientRect()
+              const scroller = document.getElementById("s")!.getBoundingClientRect()
+              return { frameTop: frame.top, frameBottom: frame.bottom, scrollerBottom: scroller.bottom }
+            })
+            assert.isAtLeast(geometry.frameTop, geometry.scrollerBottom)
+            assert.isBelow(geometry.frameBottom, 600)
+            const frame = page.frame(page.locator("iframe"))
+            const error = yield* frame.locator("#go").click().pipe(
+              Deadline.within("1 second"),
+              Effect.match({ onFailure: (error) => error, onSuccess: () => undefined })
+            )
+            assert.strictEqual(error, undefined, String(error))
+            assert.strictEqual(yield* frame.locator("#out").readText, "true")
+          })),
+        timeout
+      )
+
+      for (const handlers of [false, true]) {
+        for (
+          const [attribute, reason] of [["disabled", "Disabled"], ["readonly", "ReadOnly"], ["inert", "Inert"]] as const
+        ) {
+          it.effect(
+            `retains initial ${reason} when a later reply stalls with handlers=${handlers}`,
+            () =>
+              Effect.gen(function*() {
+                const { url } = yield* fixture(() => `<input id="go" value="old" ${attribute}>`)
+                yield* Effect.scoped(Effect.gen(function*() {
+                  const page = yield* newPage
+                  yield* page.goto(url, { waitUntil: "load" })
+                  const locator = page.locator("#go")
+                  assert(locator instanceof LocatorImpl)
+                  yield* locator.isVisible
+                  if (handlers) yield* page.addLocatorHandler(page.locator("#absent"), () => Effect.void)
+                  const adapter = locator.owner.runtime.model.adapter
+                  const original = adapter.evaluate
+                  let observed = false
+                  let stalled = false
+                  const evaluate: typeof original = Effect.fnUntraced(function*(realm, call) {
+                    const argument = call.arguments[0]
+                    const engine = call.functionDeclaration === Engine.run ||
+                      call.functionDeclaration === Engine.cooperate
+                    const request = engine && argument?._tag === "Value" && argument.value.type === "string"
+                      ? JSON.parse(argument.value.value) :
+                      undefined
+                    const hold = observed &&
+                      (request?.op === "act" || request?.command === "start" || request?.command === "resume")
+                    const result = yield* original(realm, call)
+                    if (hold) {
+                      stalled = true
+                      yield* Effect.interruptible(Effect.sleep("1500 millis"))
+                      return result
+                    }
+                    if (engine && result._tag === "Value" && result.value.type === "string") {
+                      const decoded = JSON.parse(result.value.value)
+                      const response = decoded._tag === "Done" ? decoded.response : decoded
+                      if (
+                        response._tag === "NotReady" && response.checked && response.reason._tag === reason
+                      ) observed = true
+                    }
+                    return result
+                  })
+                  const bounded = BoundedAdapter.make({ evaluate } as unknown as Adapter.AdapterConnection)
+                  yield* Effect.acquireRelease(
+                    Effect.sync(() => Object.assign(adapter, { evaluate: bounded.evaluate })),
+                    () =>
+                      Effect.sync(() => {
+                        Object.assign(adapter, { evaluate: original })
+                      })
+                  )
+                  const error = yield* locator.fill("new").pipe(Deadline.within("1 second"), Effect.flip)
+                  assert(Deadline.isTimeout(error), String(error))
+                  assert.strictEqual(observed, true)
+                  assert.strictEqual(stalled, true)
+                  assert.deepStrictEqual(error.history.map((entry) => (entry.value as { _tag: string })._tag), [reason])
+                  assert.strictEqual(yield* locator.readValue, "old")
+                }))
+              }),
+            timeout
+          )
+        }
+      }
+
+      it.effect(
+        "reports no NotStable for a still element whose click times out while covered",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}#go{position:absolute;left:20px;top:20px;width:100px;height:40px}#cover{position:absolute;left:0;top:0;width:300px;height:200px}</style><button id="go">Go</button><div id="cover"></div>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const error = yield* page.locator("#go").click().pipe(Deadline.within("1 second"), Effect.flip)
+              assert(Deadline.isTimeout(error), String(error))
+              // The button never moves, so its unsettled baseline sample is not evidence that it was unstable
+              assert.deepStrictEqual(
+                error.history.map((entry) => (entry.value as { _tag: string })._tag),
+                ["Covered"]
+              )
+            }))
+          }),
+        timeout
+      )
+
+      // With receivesPointer off, the click is sent to the first geometric centre and lands on whatever is there
+      it.effect("clicks through to a cover when receivesPointer is disabled", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<!doctype html><style>body{margin:0}#go{position:absolute;left:20px;top:20px;width:100px;height:40px}#cover{position:absolute;left:0;top:0;width:300px;height:200px}</style><button id="go">Go</button><div id="cover"></div><script>window.clicks=[];go.addEventListener('click',()=>clicks.push('go'));cover.addEventListener('click',()=>clicks.push('cover'))</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ checks: { receivesPointer: false } }).pipe(Deadline.within("1 second"))
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() => (window as unknown as { clicks: Array<string> }).clicks),
+              [
+                "cover"
+              ]
+            )
+          }))
+        }), timeout)
+
       it.effect("clicks a wrapped link whose first line a scrolling ancestor clips", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>
@@ -659,7 +2267,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const lines = yield* page.evaluateInMainWorld(() => {
               const rects = document.querySelector("#go")!.getClientRects()
               return { count: rects.length, firstBottom: rects[0]!.bottom }
@@ -684,7 +2292,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               const frame = page.frame(page.locator("iframe"))
               yield* frame.locator("#go").click().pipe(Deadline.within("1 second"))
               assert.strictEqual(JSON.parse(yield* frame.locator("#out").readText).target, "go")
@@ -702,7 +2310,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "domContentLoaded" })
               const seen = yield* page.evaluateInMainWorld(() => {
                 const go = document.querySelector("#go")!
                 const box = go.getBoundingClientRect()
@@ -730,7 +2338,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#go").click().pipe(Deadline.within("1 second"))
               assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
             }))
@@ -747,7 +2355,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               )
               yield* Effect.scoped(Effect.gen(function*() {
                 const page = yield* newPage
-                yield* page.goto(url)
+                yield* page.goto(url, { waitUntil: "load" })
                 yield* page.locator("#go").click().pipe(Deadline.within("1 second"))
                 assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
               }))
@@ -774,7 +2382,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const outer = page.frame(page.locator("iframe"))
             const innerFrame = outer.frame(outer.locator("iframe"))
             yield* innerFrame.locator("#go").click().pipe(Deadline.within("1 second"))
@@ -828,12 +2436,78 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const { url } = yield* fixture(() => `${html}${recordsClick}`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#go").click().pipe(Deadline.within("1 second"))
               assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
             }))
           }), timeout)
       }
+
+      for (
+        const [title, html] of [
+          [
+            "a fixed target outside an ancestor scrollport",
+            `<div style="width:100px;height:100px;overflow:auto"><div style="height:1000px"></div><button id="go" style="position:fixed;left:300px;top:300px;width:100px;height:40px">Go</button></div>`
+          ],
+          [
+            "a target inside a scaled scrollport",
+            `<div style="width:200px;height:200px;overflow:auto;transform:scale(2);transform-origin:0 0"><button id="go" style="display:block;margin-top:120px;width:100px;height:40px">Go</button><div style="height:1000px"></div></div>`
+          ]
+        ] as const
+      ) {
+        it.effect(`clicks an explicit position on ${title}`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}</style>${html}<output id="out"></output>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // Both points are already exposed; an ancestor's unrelated scroll extent must not hide them.
+            const hit = yield* page.evaluateInMainWorld(() => {
+              const rect = document.getElementById("go")!.getBoundingClientRect()
+              return document.elementFromPoint(rect.left + 12, rect.top + 12)?.id
+            })
+            assert.strictEqual(hit, "go")
+            yield* page.locator("#go").click({ position: { x: 10, y: 10 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })), timeout)
+      }
+
+      it.effect(
+        "scrolls an explicit position within the exposed part of a clipped frame",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const child = fixtureUrl(
+              origin,
+              `<!doctype html><style>body{margin:0}#s{position:fixed;left:0;top:0;width:200px;height:600px;overflow:auto}#go{width:150px;height:6000px}</style><div id="s"><button id="go">Go</button></div><output id="out"></output>${recordsClick}`
+            )
+            const url = fixtureUrl(
+              origin,
+              `<!doctype html><iframe style="position:fixed;left:0;top:-400px;width:300px;height:600px;border:0" src="${child}"></iframe>`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const frame = page.frame(page.locator("iframe"))
+            const reachable = yield* page.evaluateInMainWorld(() => {
+              const childDocument = document.querySelector("iframe")!.contentDocument!
+              const scroller = childDocument.getElementById("s")!
+              const target = childDocument.getElementById("go")!
+              scroller.scrollTop = 1402
+              const rect = target.getBoundingClientRect()
+              const style = getComputedStyle(target)
+              const x = rect.left + parseFloat(style.borderLeftWidth) + 50
+              const y = rect.top + parseFloat(style.borderTopWidth) + 1900
+              const exposed = y >= 400 && y < 600 && childDocument.elementFromPoint(x, y) === target
+              scroller.scrollTop = 0
+              return exposed
+            })
+            assert.strictEqual(reachable, true)
+            yield* frame.locator("#go").click({ position: { x: 50, y: 1900 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* frame.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
 
       it.effect(
         "clicks at an explicit position inside an inline ancestor whose overflow has no effect",
@@ -844,7 +2518,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#go").click({ position: { x: 2, y: 2 } }).pipe(Deadline.within("1 second"))
               assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
             }))
@@ -859,7 +2533,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#go").click().pipe(Deadline.within("1 second"))
             assert.deepStrictEqual(JSON.parse(yield* page.locator("#out").readText), { x: 0, y: 25, target: "go" })
             assert.strictEqual(
@@ -876,9 +2550,118 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#go").click({ position: { x: 13, y: 9 } })
             assert.deepStrictEqual(JSON.parse(yield* page.locator("#out").readText), { x: 58, y: 76, target: "go" })
+          }))
+        }), timeout)
+
+      it.effect("uses each action's rendered default and honors both overrides", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="text"><input id="box" type="checkbox"><input id="checked" type="checkbox" checked><input id="file" type="file"><select id="select"><option value="a">A</option></select><button id="end">End</button>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            const text = page.locator("#text")
+            assert(text instanceof LocatorImpl)
+            const rounds = yield* observeChecks(text)
+            const actions: ReadonlyArray<
+              readonly [boolean, (options: Locator.ActionOptions) => Effect.Effect<unknown, unknown>]
+            > = [
+              [true, (o) => text.click(o)],
+              [true, (o) => text.dblclick(o)],
+              [true, (o) => text.tap(o)],
+              [true, (o) => text.hover(o)],
+              [true, (o) => page.locator("#box").check(o)],
+              [true, (o) => page.locator("#checked").uncheck(o)],
+              [true, (o) => text.dragTo(page.locator("#end"), o)],
+              [false, (o) => text.fill("value", o)],
+              [false, (o) => text.clear(o)],
+              [false, (o) => text.focus(o)],
+              [false, (o) => text.blur(o)],
+              [false, (o) => text.selectText(o)],
+              [false, (o) => text.press("a", o)],
+              [false, (o) => text.pressSequentially("a", o)],
+              [false, (o) => page.locator("#select").selectOption({ value: "a" }, o)],
+              [false, (o) => page.locator("#file").setInputFiles([], o)],
+              [false, (o) => text.scrollIntoView(o)]
+            ]
+            for (const [defaultRendered, act] of actions) {
+              for (const rendered of [undefined, false, true]) {
+                rounds.length = 0
+                yield* act({ trial: true, checks: { stable: false, ...(rendered === undefined ? {} : { rendered }) } })
+                assert.isAtLeast(rounds.length, 1)
+                for (const round of rounds) {
+                  assert.strictEqual(round.request.checks.rendered, rendered ?? defaultRendered)
+                  assert.strictEqual(round.frames, (rendered ?? defaultRendered) ? 1 : 0)
+                }
+              }
+            }
+          }))
+        }), timeout)
+
+      it.effect("applies the rendered choice to both drag endpoints", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() => `<button id="start">Start</button><button id="end">End</button>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            const start = page.locator("#start")
+            assert(start instanceof LocatorImpl)
+            const rounds = yield* observeChecks(start)
+            for (const rendered of [undefined, false, true]) {
+              rounds.length = 0
+              yield* start.dragTo(page.locator("#end"), {
+                checks: { stable: false, ...(rendered === undefined ? {} : { rendered }) }
+              })
+              assert(rounds.some((round) =>
+                round.request.steps.some((step) => step._tag === "Css" && step.selector === "#end")
+              ))
+              for (const round of rounds) {
+                assert.strictEqual(round.request.checks.rendered, rendered ?? true)
+                assert.strictEqual(round.frames, (rendered ?? true) ? 1 : 0)
+              }
+            }
+          }))
+        }), timeout)
+
+      it.effect("revalidates fill immediately under the input permit with rendered off", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() => `<input id="field">`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            const field = page.locator("#field")
+            assert(field instanceof LocatorImpl)
+            const rounds = yield* observeChecks(field)
+            const input = field.owner.page.input
+            const original = input.withPermit
+            yield* Effect.acquireRelease(
+              Effect.sync(() => {
+                input.withPermit = (effect) =>
+                  original(Effect.andThen(
+                    page.evaluateInMainWorld(() => {
+                      ;(document.getElementById("field") as HTMLInputElement).disabled = true
+                    }).pipe(Effect.orDie),
+                    effect
+                  ))
+              }),
+              () =>
+                Effect.sync(() => {
+                  input.withPermit = original
+                })
+            )
+            const error = yield* field.fill("unsafe").pipe(Deadline.within("500 millis"), Effect.flip)
+            assert(Deadline.isTimeout(error), String(error))
+            assert.strictEqual(yield* field.readValue, "")
+            assert(rounds.some((round) =>
+              round.request.apply && round.response._tag === "NotReady" && round.response.reason._tag === "Disabled"
+            ))
+            assert(rounds.every((round) =>
+              !round.request.checks.rendered
+            ))
           }))
         }), timeout)
 
@@ -996,7 +2779,134 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               assert.strictEqual(yield* page.locator("#out").readText, "down up click")
             }))
           }), timeout)
+
+        it.effect("finishes a dblclick whose mousedown opens a dialog", () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="go" onmousedown="if (!window.__asked) { window.__asked = true; confirm('Go?'); } out.textContent += 'down '" onmouseup="out.textContent += 'up '" onclick="out.textContent += 'click '" ondblclick="out.textContent += 'dblclick'">Go</button><p id="out"></p>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#go").dblclick()
+              assert.strictEqual(yield* page.locator("#out").readText, "down up click down up click dblclick")
+            }))
+          }), timeout)
       }
+
+      it.effect("reuses same-frame stability across dblclick, hover, and scrollIntoView", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<button id="go" ondblclick="out.textContent += 'dbl '" onmouseenter="out.textContent += 'hover '">Go</button><p id="out"></p>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            const go = page.locator("#go")
+            assert(go instanceof LocatorImpl)
+            const rounds = yield* observeChecks(go)
+            for (const action of ["dblclick", "hover", "scrollIntoView"] as const) {
+              rounds.length = 0
+              yield* go[action]()
+              assert.strictEqual(rounds.length, 2)
+              assert.strictEqual(rounds[0]!.request.stability, "capture")
+              const first = rounds[0]!.response
+              assert(first._tag === "Ready" && typeof first.stability === "string")
+              assert.strictEqual(rounds[1]!.request.stability, first.stability)
+              assert.strictEqual(rounds[0]!.frames, 2)
+            }
+            rounds.length = 0
+            yield* go.dblclick({ checks: { stable: false } })
+            assert.strictEqual(rounds.length, 2)
+            assert.strictEqual(rounds[0]!.request.stability, undefined)
+            assert.strictEqual(rounds[1]!.request.stability, undefined)
+            assert.include(yield* page.locator("#out").readText, "hover")
+            assert.include(yield* page.locator("#out").readText, "dbl")
+          }))
+        }), timeout)
+
+      it.effect(
+        "withholds stability reuse when dblclick queues, expires across a frame, or annotates",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="go" ondblclick="out.textContent += 'dbl '">Go</button><p id="out"></p>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const go = page.locator("#go")
+              assert(go instanceof LocatorImpl)
+              const rounds = yield* observeChecks(go)
+              const input = go.owner.page.input
+
+              // 1. Queued behind another permit holder
+              const originalWithPermit = input.withPermit
+              const waiting = yield* Deferred.make<void>()
+              yield* Effect.acquireRelease(
+                Effect.sync(() => {
+                  input.withPermit = (effect) =>
+                    Effect.andThen(Deferred.succeed(waiting, undefined), originalWithPermit(effect))
+                }),
+                () =>
+                  Effect.sync(() => {
+                    input.withPermit = originalWithPermit
+                  })
+              )
+              const queued = yield* originalWithPermit(Effect.gen(function*() {
+                const fiber = yield* go.dblclick().pipe(Effect.forkScoped)
+                yield* Deferred.await(waiting)
+                return fiber
+              }))
+              yield* Fiber.join(queued)
+              assert.strictEqual(rounds.length, 2)
+              assert.strictEqual(rounds[0]!.request.stability, "capture")
+              assert.strictEqual(rounds[1]!.request.stability, undefined)
+              assert.isAtLeast(rounds[1]!.frames, 2)
+
+              // 2. Token expires across a rendering frame before the check under the immediate permit
+              rounds.length = 0
+              const originalAvailable = input.withPermitsIfAvailable
+              const available = originalAvailable.bind(input)
+              yield* Effect.acquireRelease(
+                Effect.sync(() => {
+                  input.withPermitsIfAvailable = (permits) => (effect) =>
+                    available(permits)(Effect.andThen(
+                      page.evaluateInMainWorld(() =>
+                        new Promise<void>((resolve) =>
+                          requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+                        )
+                      ).pipe(Effect.orDie),
+                      effect
+                    ))
+                }),
+                () =>
+                  Effect.sync(() => {
+                    input.withPermitsIfAvailable = originalAvailable
+                  })
+              )
+              yield* go.dblclick()
+              assert.strictEqual(rounds.length, 2)
+              assert.strictEqual(rounds[0]!.request.stability, "capture")
+              assert.strictEqual(typeof rounds[1]!.request.stability, "string")
+              assert.isAtLeast(rounds[1]!.frames, 2)
+              input.withPermitsIfAvailable = originalAvailable
+
+              // 3. overlay.actions annotates the attempt before the permit check
+              rounds.length = 0
+              const overlay = yield* page.capability(Capability.Overlay)
+              yield* Effect.scoped(Effect.gen(function*() {
+                yield* overlay.actions({ duration: "0 millis", cursor: "none" })
+                yield* go.dblclick()
+              }))
+              assert.strictEqual(rounds.length, 2)
+              assert.strictEqual(rounds[1]!.request.stability, undefined)
+              assert.isAtLeast(rounds[1]!.frames, 2)
+              assert.strictEqual(yield* page.locator("#out").readText, "dbl dbl dbl")
+            }))
+          }),
+        timeout
+      )
 
       it.effect("serializes competing clicks and delivers each gesture once", () =>
         Effect.gen(function*() {
@@ -1035,7 +2945,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           const { url } = yield* fixture(() => `<input id="field" type="invalid-type" value="old">`)
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const field = page.locator("#field")
             assert.strictEqual(
               yield* page.evaluateInMainWorld(() => (document.querySelector("#field") as HTMLInputElement).type),
@@ -1049,7 +2959,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       it.effect("fills, clears and types into every kind of field", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>
-            `<input id="name" value="old"><textarea id="notes"></textarea><div id="rich" contenteditable="true">old</div><input id="day" type="date"><input id="keys"><div id="plain">plain</div>`
+            `<input id="name" value="old"><textarea id="notes"></textarea><div id="rich" contenteditable="true">old</div><input id="day" type="date"><input id="boxless-day" type="date" hidden><input id="keys"><div id="plain">plain</div>`
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
@@ -1067,6 +2977,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             assert.strictEqual(yield* page.locator("#day").readValue, "2026-10-23")
             yield* page.locator("#day").clear()
             assert.strictEqual(yield* page.locator("#day").readValue, "")
+            const boxless = page.locator("#boxless-day")
+            yield* boxless.fill("2026-10-23", { checks: { visible: false } })
+            assert.strictEqual(yield* boxless.readValue, "2026-10-23")
             const refused = yield* page.locator("#day").fill("soon").pipe(Effect.flip)
             assert(Locator.isLocatorError(refused) && refused.reason._tag === "InvalidInput", String(refused))
             const plain = yield* page.locator("#plain").fill("x").pipe(Effect.flip)
@@ -1163,13 +3076,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               value: yield* page.locator("#field").readValue,
               events: yield* page.locator("#events").readText
             }
-            // Stock WebKit doesn't focus a range here, so its handler never runs and the fill stands.
-            assert.deepStrictEqual(
-              state,
-              state.events.startsWith("focus;")
-                ? { refused: true, value: "10", events: "focus;" }
-                : { refused: false, value: "42", events: "input;change;" }
-            )
+            assert.deepStrictEqual(state, { refused: true, value: "10", events: "focus;" })
           }))
         }), timeout)
 
@@ -1201,16 +3108,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                     )
                     const events = yield* page.locator("#events").readText
                     const value = yield* page.locator("#field").readValue
-                    // Stock WebKit can leave date inputs unfocused. This branch covers only that path.
-                    if (name === "WebKit" && !events.startsWith("focus;")) {
-                      assert.deepStrictEqual({ result: result._tag, value, events }, {
-                        result: "Success",
-                        value: "2020-03-03",
-                        events: "input;change;"
-                      })
-                      return
-                    }
-                    assert.isTrue(events.startsWith("focus;"), "the focus handler ran")
                     if (restores) {
                       assert.deepStrictEqual({
                         result: result._tag,
@@ -1275,6 +3172,492 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         )
       }
 
+      it.effect("reports pointer-events none on the containing iframe", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<iframe id="frame" style="pointer-events:none" srcdoc='<button id="go">Go</button>'></iframe>`
+          )
+          const page = yield* newPage
+          yield* page.goto(url, { waitUntil: "load" })
+          const error = yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(
+            Deadline.within("1 second"),
+            Effect.flip
+          )
+          assert(Deadline.isTimeout(error), String(error))
+          assert.include(error.message, "iframe#frame doesn't receive pointer events")
+        })), timeout)
+
+      for (const event of ["mousedown", "click"] as const) {
+        it.effect(`clicks a target in an iframe its ${event} removes`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.addEventListener("${event}",()=>frameElement.remove())</script>'></iframe>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.locator("iframe").count, 0)
+          })), timeout)
+      }
+
+      it.effect(
+        "does not move the mouse after a completed click removes its iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.onclick=()=>{parent.document.body.dataset.moves="0";frameElement.remove()}</script>'></iframe><script>document.addEventListener("mousemove",()=>{if(document.body.dataset.moves!==undefined)document.body.dataset.moves=String(Number(document.body.dataset.moves)+1)})</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.dataset.moves), "0")
+          })),
+        timeout
+      )
+
+      it.effect("clicks a target whose ancestor iframe is removed", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const inner =
+            `<div id="go" style="height:40px">Go</div><script>go.onmousedown=()=>parent.frameElement.remove()</script>`
+          const outer = `<iframe srcdoc="${inner.replaceAll("\"", "&quot;")}"></iframe>`
+          const { url } = yield* fixture(() =>
+            `<iframe srcdoc="${outer.replaceAll("&", "&amp;").replaceAll("\"", "&quot;")}"></iframe>`
+          )
+          const page = yield* newPage
+          yield* page.goto(url, { waitUntil: "load" })
+          const outerFrame = page.frame(page.locator("iframe"))
+          yield* outerFrame.frame(outerFrame.locator("iframe")).locator("#go").click().pipe(
+            Deadline.within("1 second")
+          )
+          assert.strictEqual(yield* page.locator("iframe").count, 0)
+        })), timeout)
+
+      it.effect(
+        "keeps an earlier held key after a click removes its iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.onclick=()=>frameElement.remove()</script>'></iframe><input id="text" onkeydown="this.dataset.shift=String(event.shiftKey)">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.keyboard.hold("Shift")
+            yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            yield* page.locator("#text").focus()
+            yield* page.keyboard.press("a")
+            assert.strictEqual(yield* page.locator("#text").readValue, "A")
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => document.querySelector("#text")!.getAttribute("data-shift")),
+              "true"
+            )
+          })),
+        timeout
+      )
+
+      it.effect("taps a target whose touchstart removes its iframe", () =>
+        Effect.scoped(Effect.gen(function*() {
+          if (!(yield* supports("input.touch"))) return
+          const { url } = yield* fixture(() =>
+            `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.addEventListener("touchstart",()=>frameElement.remove())</script>'></iframe>`
+          )
+          const page = yield* newPage
+          yield* page.goto(url, { waitUntil: "load" })
+          yield* page.frame(page.locator("iframe")).locator("#go").tap().pipe(Deadline.within("1 second"))
+          assert.strictEqual(yield* page.locator("iframe").count, 0)
+        })), timeout)
+
+      it.effect(
+        "clicks normally after a click whose mousedown removes its iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.addEventListener("mousedown",()=>frameElement.remove())</script>'></iframe><button id="b" style="display:block;width:100px;height:40px">Next</button><script>window.events=[];for(const type of ["mousedown","mouseup","click"])document.addEventListener(type,e=>events.push(e.type+" "+e.target.id+" "+e.buttons),true)</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            yield* page.locator("#b").click().pipe(Deadline.within("1 second"))
+            const events = yield* page.evaluateInMainWorld(() =>
+              (globalThis as unknown as { events: Array<string> }).events
+            )
+            // Nothing of the first click's button stays down: the next click's press is a press of the left button
+            assert.deepStrictEqual(events.filter((event) => event.includes(" b ")), [
+              "mousedown b 1",
+              "mouseup b 0",
+              "click b 0"
+            ])
+          })),
+        timeout
+      )
+
+      it.effect(
+        "clicks a pointer-events none target through its pointer-events auto descendant",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="go" style="pointer-events:none;padding:0" onclick="out.textContent='clicked'"><span style="display:block;padding:20px;pointer-events:auto">Go</span></button><output id="out"></output>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#go").click().pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.locator("#out").readText, "clicked")
+          })),
+        timeout
+      )
+
+      // The browser hands a pointer at a pointer-events none element to whatever is under it: inside a button or
+      // link, that is the button or link, which runs its handler as it does for a person.
+      it.effect(
+        "clicks a pointer-events none label inside a button through the button",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button onclick="out.textContent='clicked'"><label style="pointer-events:none">Click target</label></button><output id="out"></output>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.getByText("Click target").click().pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.locator("#out").readText, "clicked")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "clicks a pointer-events none element inside a role=link through the link",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div role="link" onclick="out.textContent='clicked'"><div id="inner" style="pointer-events:none">Inner</div></div><output id="out"></output>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#inner").click().pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.locator("#out").readText, "clicked")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "hovers a pointer-events none label inside a button through the button",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button onmouseover="out.textContent='hovered'"><label style="pointer-events:none">Click target</label></button><output id="out"></output>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.getByText("Click target").hover().pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.locator("#out").readText, "hovered")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "hovers a disabled button and a span inside one without waiting for enabled",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // Browsers may not deliver mouse events to a disabled control, so the hover is read from its wrapper
+            const { url } = yield* fixture(() =>
+              `<div id="a"><button disabled>Plain</button></div>` +
+              `<div id="b"><button disabled><span>Inner</span></button></div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            // The browser updates :hover after the move, so the expectations wait for it
+            yield* page.getByRole("button", { name: "Plain" }).hover().pipe(Deadline.within("1 second"))
+            yield* page.locator("#a:hover").pipe(Expect.toBeVisible, Deadline.within("1 second"))
+            yield* page.getByText("Inner").hover().pipe(Deadline.within("1 second"))
+            yield* page.locator("#b:hover").pipe(Expect.toBeVisible, Deadline.within("1 second"))
+            yield* page.locator("#a:hover").pipe(Expect.toHaveCount(0), Deadline.within("1 second"))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "refuses a pointer-events none element outside any button or link",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div onclick="out.textContent='clicked'"><span id="go" style="pointer-events:none">Go</span></div><output id="out"></output>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const error = yield* page.locator("#go").click().pipe(Deadline.within("1 second"), Effect.flip)
+            assert(Deadline.isTimeout(error), String(error))
+            assert.include(error.message, "span#go \"Go\" doesn't receive pointer events: its pointer-events is none")
+            assert.strictEqual(yield* page.locator("#out").readText, "")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "clicks a pointer-events none target across a shadow root through its button",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button onclick="out.textContent='clicked'"><span id="host" style="pointer-events:none"></span></button><output id="out"></output><script>host.attachShadow({mode:'open'}).innerHTML='<span id="inner" style="pointer-events:none">Click target</span>'</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#inner").click().pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.locator("#out").readText, "clicked")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "clicks a pointer-events none slotted target through its enclosing link",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<span id="host"><span id="inner" style="pointer-events:none">Click target</span></span><output id="out"></output><script>host.attachShadow({mode:'open'}).innerHTML='<a href="#"><slot></slot></a>';host.shadowRoot.querySelector('a').onclick=()=>out.textContent='clicked'</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#inner").click().pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.locator("#out").readText, "clicked")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "rechecks a modal created by a fill focus callback before writing",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // On focus, not focusin: WebKit fires no focusin for a date input's focus() in a page that has focus
+            const { url } = yield* fixture(() =>
+              `<input id="field" type="date" value="2020-03-02" onfocus="if (!document.querySelector('dialog')) { const d = document.createElement('dialog'); d.textContent = 'Stop'; document.body.append(d); d.showModal(); }">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const result = yield* page.locator("#field").fill("2020-03-03").pipe(
+              Deadline.within("1 second"),
+              Effect.result
+            )
+            assert.deepStrictEqual({ result: result._tag, value: yield* page.locator("#field").readValue }, {
+              result: "Failure",
+              value: "2020-03-02"
+            })
+          })),
+        timeout
+      )
+
+      it.effect(
+        "finds a newly attached native modal in nested shadow roots outside the query scope",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<section id="scope"><button id="go">Go</button></section><div id="host"></div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const target = page.locator("#scope").locator("#go")
+            yield* target.click()
+            yield* page.evaluateInMainWorld(() => {
+              const root = document.querySelector("#host")!.attachShadow({ mode: "open" })
+              root.innerHTML = "<div id=\"nested\"></div>"
+              const inner = root.querySelector("div")!.attachShadow({ mode: "open" })
+              inner.innerHTML = "<dialog id=\"native\">Choose</dialog>"
+              inner.querySelector("dialog")!.showModal()
+            })
+            const error = yield* target.click().pipe(Deadline.within("1 second"), Effect.flip)
+            assert(Deadline.isTimeout(error), String(error))
+            assert.include(error.message, "A modal dialog, dialog#native \"Choose\", blocks the element")
+            yield* page.evaluateInMainWorld(() => {
+              document.querySelector("#host")!.shadowRoot!.querySelector("div")!.shadowRoot!
+                .querySelector("dialog")!.close()
+            })
+            yield* target.click()
+          })),
+        timeout
+      )
+
+      it.effect(
+        "omits field content when describing a descendant inside a textbox",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div role="textbox"><span id="private" inert>private-field-content</span></div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const error = yield* page.locator("#private").click().pipe(Deadline.within("1 second"), Effect.flip)
+            assert(Deadline.isTimeout(error), String(error))
+            assert.include(error.message, "span#private")
+            assert.notInclude(error.message, "private-field-content")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "keeps ordinary and input button labels in element descriptions",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div id="app" inert><button id="go">Pay</button><input type="button" value="Confirm"></div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const error = yield* page.locator("#go").click().pipe(Deadline.within("1 second"), Effect.flip)
+            assert(Deadline.isTimeout(error), String(error))
+            assert.include(error.message, "div#app \"PayConfirm\"")
+          })),
+        timeout
+      )
+
+      it.effect("names an open aria-modal dialog inside a shadow root", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<div id="app" inert><button id="go">Pay</button></div><div id="host"></div><script>host.attachShadow({mode:'open'}).innerHTML='<div id="picker" role="dialog" aria-modal="true">Pick one</div>'</script>`
+          )
+          const page = yield* newPage
+          yield* page.goto(url, { waitUntil: "load" })
+          const error = yield* page.locator("#go").click().pipe(Deadline.within("1 second"), Effect.flip)
+          assert(Deadline.isTimeout(error), String(error))
+          assert.include(error.message, "a modal dialog, div#picker \"Pick one\", is open")
+        })), timeout)
+
+      it.effect(
+        "omits an aria-modal dialog made inert by its slot's shadow ancestor",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div id="app" inert><button id="go">Pay</button></div><div id="host"><div role="dialog" aria-modal="true">Pick one</div></div><script>host.attachShadow({mode:'open'}).innerHTML='<div inert><slot></slot></div>'</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const error = yield* page.locator("#go").click().pipe(Deadline.within("1 second"), Effect.flip)
+            assert(Deadline.isTimeout(error), String(error))
+            assert.notInclude(error.message, "modal dialog")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "an inert target's Timeout names the inert ancestor and the open modal dialog",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div id="app" inert><button id="go">Pay</button></div><div role="dialog" aria-modal="true" aria-label="Choose a hospital"><p>Pick one</p></div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const error = yield* page.locator("#go").click().pipe(Deadline.within("1 second"), Effect.flip)
+            assert(Deadline.isTimeout(error), String(error))
+            const text = JSON.stringify(error.last) + JSON.stringify(error.hint) + error.message
+            assert.include(text, "div#app")
+            assert.include(text, `a modal dialog, div "Pick one", is open`)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "an inert target's Timeout names no dialog for an aria-modal dialog that isn't rendered",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div id="app" inert><button id="go">Pay</button></div><div role="dialog" aria-modal="true" style="display:none"><p>Pick one</p></div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const error = yield* page.locator("#go").click().pipe(Deadline.within("1 second"), Effect.flip)
+            assert(Deadline.isTimeout(error), String(error))
+            assert.include(error.message, "div#app")
+            assert.notInclude(error.message, "dialog")
+          })),
+        timeout
+      )
+
+      for (
+        const [change, handler, reason] of [
+          ["hidden target", `this.style.visibility='hidden'`, "NotVisible"],
+          ["inert target", `this.inert=true`, "Inert"]
+        ] as const
+      ) {
+        it.effect(
+          `checks fill rendering after focus-time ${change} before native insertion`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { url } = yield* fixture(() =>
+                `<input id="go" value="old" onfocus="this.removeAttribute('onfocus');${handler}" oninput="out.textContent=this.value+':'+event.isTrusted"><output id="out">untouched</output>`
+              )
+              const page = yield* newPage
+              yield* page.goto(url)
+              const target = page.locator("#go")
+              assert(target instanceof LocatorImpl)
+              // Stock WebKit needs a synthetic missing-focus notification; this does not cover native focus events.
+              yield* observeChecks(target, true)
+              const error = yield* target.fill("filled").pipe(Deadline.within("1 second"), Effect.flip)
+              assert(Deadline.isTimeout(error), String(error))
+              assert(error.history.some((entry) => (entry.value as { _tag: string })._tag === reason))
+              assert.strictEqual(yield* target.readValue, "old")
+              assert.strictEqual(yield* page.locator("#out").readText, "untouched")
+            })),
+          timeout
+        )
+      }
+
+      for (const type of ["text", "date"] as const) {
+        for (
+          const [property, block, restore, check, reason] of [
+            ["hidden", "this.style.visibility='hidden'", "this.style.visibility='visible'", "visible", "NotVisible"],
+            ["inert", "this.inert=true", "this.inert=false", "notInert", "Inert"]
+          ] as const
+        ) {
+          for (
+            const mode of type === "text"
+              ? ["recovery", "override"] as const
+              : ["blocked", "recovery", "override"] as const
+          ) {
+            it.effect(`focus-time rendering: ${type} ${property} ${mode}`, () =>
+              Effect.scoped(Effect.gen(function*() {
+                const old = type === "date" ? "2020-03-02" : "old"
+                const value = type === "date" ? "2020-03-03" : "filled"
+                const { url } = yield* fixture(() =>
+                  `<input id="go" type="${type}" value="${old}" onfocus="this.removeAttribute('onfocus');${block};${
+                    mode === "recovery"
+                      ? `setTimeout(() => { before.textContent=this.value+'|'+out.textContent; ${restore} }, 250)`
+                      : ""
+                  }" oninput="out.textContent='input'" onchange="out.textContent+=';change'"><output id="out">untouched</output><output id="before"></output>`
+                )
+                const page = yield* newPage
+                yield* page.goto(url)
+                const target = page.locator("#go")
+                assert(target instanceof LocatorImpl)
+                // WebKit uses a synthetic missing-focus notification with native insertion, not native focus-event coverage.
+                yield* observeChecks(target, true)
+                const result = yield* target.fill(value, {
+                  checks: mode === "override" ? { [check]: false } : {}
+                }).pipe(Deadline.within("1 second"), Effect.result)
+                if (mode === "blocked") {
+                  assert(result._tag === "Failure")
+                  assert(Deadline.isTimeout(result.failure), String(result.failure))
+                  assert(result.failure.history.some((entry) => (entry.value as { _tag: string })._tag === reason))
+                  assert.strictEqual(yield* target.readValue, old)
+                  assert.strictEqual(yield* page.locator("#out").readText, "untouched")
+                } else if (type === "text" && mode === "override") {
+                  // An override skips readiness, but a hidden or inert element can't keep the focus that input
+                  // needs, so nothing is sent
+                  assert(result._tag === "Failure" && isFocusMiss(result.failure), String(result))
+                  assert.strictEqual(yield* target.readValue, old)
+                  assert.strictEqual(yield* page.locator("#out").readText, "untouched")
+                } else {
+                  assert.strictEqual(result._tag, "Success")
+                  if (mode === "recovery") {
+                    assert.strictEqual(yield* page.locator("#before").readText, old + "|untouched")
+                    assert.strictEqual(yield* target.readValue, value)
+                    assert.isTrue((yield* page.locator("#out").readText).startsWith("input"))
+                  } else if (type === "date") {
+                    assert.strictEqual(yield* target.readValue, value)
+                    assert.strictEqual(yield* page.locator("#out").readText, "input;change")
+                  }
+                  // An override skips readiness; native typing can still refuse a hidden or inert target.
+                }
+              })), timeout)
+          }
+        }
+      }
+
       // A text input takes the typing path; a focus handler can make it read-only there too.
       it.effect("focus-time readOnly: a text input times out with ReadOnly, unchanged", () =>
         Effect.gen(function*() {
@@ -1294,16 +3677,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 result.failure.history.some((entry) => (entry.value as { _tag: string })._tag === "ReadOnly"),
               value: yield* page.locator("#field").readValue,
               events: yield* page.locator("#events").readText
-            }
-            // Stock WebKit leaves this input unfocused, so the read-only transition is unexercised.
-            if (name === "WebKit" && !state.events.startsWith("focus;")) {
-              assert.deepStrictEqual(state, {
-                result: "Success",
-                timeout: false,
-                value: "new",
-                events: "input;input;input;"
-              })
-              return
             }
             assert.deepStrictEqual(state, { result: "Failure", timeout: true, value: "old", events: "focus;" })
           }))
@@ -1331,11 +3704,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   value: yield* page.locator("#field").readValue,
                   events: yield* page.locator("#events").readText
                 }
-                // This asserts WebKit's unchanged typing path, not a post-focus transition.
-                if (name === "WebKit" && !state.events.startsWith("focus;")) {
-                  assert.deepStrictEqual(state, { result: "Success", value: "new", events: "input;input;input;" })
-                  return
-                }
                 if (mode === "blocked") {
                   assert.deepStrictEqual(state, { result: "Failure", value: "old", events: "focus;" })
                   assert(result._tag === "Failure")
@@ -1347,12 +3715,24 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   assert.deepStrictEqual(state, {
                     result: "Success",
                     value: "new",
-                    events: name === "Chromium" ? "focus;editable;input;" : "focus;editable;input;input;input;"
+                    events: "focus;editable;input;"
                   })
                   assert.strictEqual(yield* page.locator("#before").readText, "old|focus;")
                 } else {
-                  // Skipping actionability does not bypass the browser's native typing restrictions.
-                  assert.deepStrictEqual(state, { result: "Success", value: "old", events: "focus;" })
+                  // Skipping actionability does not bypass the browser's native typing restrictions: a disabled
+                  // input can't keep the focus, and a read-only one takes no text, which only an editing command
+                  // that answers says
+                  const uninserted = property === "readOnly" && failsUninserted(page.locator("#field"))
+                  assert.deepStrictEqual(state, {
+                    result: property === "disabled" || uninserted ? "Failure" : "Success",
+                    value: "old",
+                    events: "focus;"
+                  })
+                  if (property === "disabled") {
+                    assert(result._tag === "Failure" && isFocusMiss(result.failure), String(result))
+                  } else if (uninserted) {
+                    assert(result._tag === "Failure" && isUninserted(result.failure), String(result))
+                  }
                 }
               }))
             }), timeout)
@@ -1394,13 +3774,20 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                     value: kind === "type checkbox" ? yield* field.readValue : yield* field.readText,
                     events: yield* page.locator("#events").readText
                   }
-                  // Stock WebKit may leave the target unfocused; then the transition is unexercised.
-                  if (name === "WebKit" && !state.events.startsWith("focus;")) {
-                    assert.strictEqual(result._tag, "Success")
-                    assert.deepStrictEqual(state, { notEditable: false, value: "new", events: "input;input;input;" })
-                    return
+                  if (!editable && kind === "contenteditable off") {
+                    // The element is no longer focusable: Chromium has moved the focus off it before the check,
+                    // and Firefox and stock WebKit haven't, whose editing command then answers that it inserted
+                    // nothing
+                    assert(
+                      result._tag === "Failure" &&
+                        (failsUninserted(field) ? isUninserted(result.failure) : isFocusMiss(result.failure)),
+                      String(result)
+                    )
+                  } else {
+                    const uninserted = !editable && failsUninserted(field)
+                    assert.strictEqual(result._tag, editable || uninserted ? "Failure" : "Success")
+                    if (uninserted) assert(result._tag === "Failure" && isUninserted(result.failure), String(result))
                   }
-                  assert.strictEqual(result._tag, editable ? "Failure" : "Success")
                   assert.deepStrictEqual(
                     state,
                     { notEditable: editable, value: "old", events: "focus;" },
@@ -1429,12 +3816,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 value: yield* page.locator("#field").readValue,
                 events: yield* page.locator("#events").readText
               }
-              // As with range, stock WebKit may leave this input unfocused; then its type stays date.
               assert.deepStrictEqual(
                 state,
-                state.events.startsWith("focus;")
-                  ? { refused: true, value: yield* page.locator("#before").readText, events: "focus;" }
-                  : { refused: false, value: "2020-03-03", events: "input;change;" }
+                { refused: true, value: yield* page.locator("#before").readText, events: "focus;" }
               )
             }))
           }), timeout)
@@ -1460,15 +3844,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   value: yield* page.locator("#field").readValue,
                   events: yield* page.locator("#events").readText
                 }
-                assert.deepStrictEqual(
-                  state,
-                  state.events.startsWith("focus;")
-                    ? { refused: true, value: "7", events: "focus;" }
-                    : { refused: false, value, events: "input;change;" }
-                )
-                if (state.events.startsWith("focus;")) {
-                  assert.strictEqual(yield* page.locator("#before").readText, "7")
-                }
+                assert.deepStrictEqual(state, { refused: true, value: "7", events: "focus;" })
+                assert.strictEqual(yield* page.locator("#before").readText, "7")
               }))
             }),
           timeout
@@ -1532,13 +3909,91 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           const { url } = yield* fixture(() => `<input id="field">`)
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const field = page.locator("#field")
             for (const value of ["123", Redacted.make("abc"), "", Redacted.make("")]) {
               yield* field.clear()
               yield* field.pressSequentially(value)
               assert.strictEqual(yield* field.readValue, Redacted.isRedacted(value) ? Redacted.value(value) : value)
             }
+          }))
+        }), timeout)
+
+      // An input that wasn't focused takes the keys at the start of its value, whatever selection it kept from
+      // before or a browser makes as it gains focus.
+      it.effect(
+        "press and pressSequentially type at the start of an input that wasn't focused",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="kept" value="hello"><input id="keptSequence" value="hello"><input id="fresh" value="hello"><input id="freshSequence" value="hello"><input id="redirected" value="hello"><button id="away">away</button><script>for (const id of ["kept", "keptSequence", "redirected"]) { const input = document.getElementById(id); input.focus(); input.setSelectionRange(2, 4) } const away = document.getElementById("away"); away.focus(); document.getElementById("redirected").addEventListener("focus", () => away.focus())</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#kept").press("w")
+              // An input already focused keeps its caret, so the next key follows the last
+              yield* page.locator("#kept").press("x")
+              yield* page.locator("#keptSequence").pressSequentially("world")
+              yield* page.locator("#fresh").press("w")
+              yield* page.locator("#freshSequence").pressSequentially("world")
+              // When a focus handler moves focus elsewhere, press fails before touching the input's selection
+              const redirected = yield* page.locator("#redirected").press("w").pipe(Effect.flip)
+              assert(isFocusMiss(redirected), String(redirected))
+              assert.deepStrictEqual({
+                kept: yield* page.locator("#kept").readValue,
+                keptSequence: yield* page.locator("#keptSequence").readValue,
+                fresh: yield* page.locator("#fresh").readValue,
+                freshSequence: yield* page.locator("#freshSequence").readValue,
+                redirected: yield* page.evaluateInMainWorld(() => {
+                  const input = document.getElementById("redirected") as HTMLInputElement
+                  return { value: input.value, start: input.selectionStart, end: input.selectionEnd }
+                })
+              }, {
+                kept: "wxhello",
+                keptSequence: "worldhello",
+                fresh: "whello",
+                freshSequence: "worldhello",
+                redirected: { value: "hello", start: 2, end: 4 }
+              })
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("press and pressSequentially preserve an unfocused number input's value", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="single" type="number" value="2"><input id="sequence" type="number" value="2">`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#single").press("1")
+            yield* page.locator("#sequence").pressSequentially("13")
+            assert.deepStrictEqual({
+              single: yield* page.locator("#single").readValue,
+              sequence: yield* page.locator("#sequence").readValue
+            }, { single: "12", sequence: "132" })
+          }))
+        }), timeout)
+
+      it.effect("press preserves a document selection when focusing a checkbox", () =>
+        Effect.gen(function*() {
+          // Stock WebKit clears a prior document selection natively when focus() activates a checkbox in a focused
+          // window; selecting inside the focus listener keeps a selection in place when the typing caret fallback runs.
+          const { url } = yield* fixture(() =>
+            `<p id="text">selected paragraph</p><input id="check" type="checkbox"><script>const selectText = () => { const range = document.createRange(); range.selectNodeContents(document.getElementById("text")); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range) }; selectText(); document.getElementById("check").addEventListener("focus", selectText)</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#check").press("Space")
+            assert.isTrue(yield* page.locator("#check").isChecked)
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => getSelection()?.toString()),
+              "selected paragraph"
+            )
           }))
         }), timeout)
 
@@ -1591,7 +4046,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const { url } = yield* fixture(() => `<input id="field" type="number" value="42">`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               const field = page.locator("#field")
               for (const value of ["123", "-12.5", ".5", "1e2", "-0", Redacted.make("7"), "", Redacted.make("")]) {
                 yield* field.fill(value)
@@ -1623,7 +4078,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           const { url } = yield* fixture(() => `<input id="field" type="number" min="10" max="20" step="3" value="13">`)
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const field = page.locator("#field")
             for (const value of ["5", "25", "14.5"]) {
               yield* field.fill(value)
@@ -1671,7 +4126,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#other").fill("other")
               yield* page.locator("#target").fill("new")
               assert.deepStrictEqual({
@@ -1717,7 +4172,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 ? "target.style.display = \"none\"; setTimeout(() => target.style.display = \"\", 100)"
                 : change.startsWith("readonly")
                 ? "target.setAttribute(\"aria-readonly\", \"true\")"
-                : "target.setAttribute(\"aria-disabled\", \"true\")"
+                : "target.setAttribute(\"role\", \"textbox\"); target.setAttribute(\"aria-disabled\", \"true\")"
               const { url } = yield* fixture(() =>
                 `<input id="other"><p id="target">old</p><script>
               document.designMode = "on";
@@ -1730,7 +4185,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               )
               yield* Effect.scoped(Effect.gen(function*() {
                 const page = yield* newPage
-                yield* page.goto(url)
+                yield* page.goto(url, { waitUntil: "load" })
                 yield* page.activate
                 yield* page.locator("#other").click()
                 yield* page.locator("#other").fill("other")
@@ -1800,6 +4255,678 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "guards native design-mode fill when focus or selection changes after preparation",
+        (context) =>
+          Effect.gen(function*() {
+            if (!(yield* supports("input.topLevelDesignMode"))) context.skip()
+            const { url } = yield* fixture(() =>
+              `<input id="other" value="other"><p id="target">old</p><p id="alternate">safe</p><script>document.designMode="on";
+            document.addEventListener("beforeinput", e => {
+              if (e.target.id === "other") document.body.dataset.wrong = "yes";
+            });</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.activate
+              const target = page.locator("#target")
+              assert(target instanceof LocatorImpl)
+              const adapter = target.owner.runtime.model.adapter
+              const original = adapter.dispatchInput
+              for (const [value, change] of [["new", "focus"], ["", "focus"], ["new", "selection"]] as const) {
+                yield* page.evaluateInMainWorld(() => {
+                  document.getElementById("target")!.textContent = "old"
+                  delete document.body.dataset.wrong
+                })
+                let changed = false
+                const dispatchInput: typeof original = Effect.fnUntraced(
+                  function*(...args: Parameters<typeof original>) {
+                    if (!changed) {
+                      changed = true
+                      yield* (change === "focus"
+                        ? page.evaluateInMainWorld(() => (document.getElementById("other") as HTMLInputElement).focus())
+                        : page.evaluateInMainWorld(() => {
+                          const range = document.createRange()
+                          range.selectNodeContents(document.getElementById("alternate")!)
+                          const selection = getSelection()!
+                          selection.removeAllRanges()
+                          selection.addRange(range)
+                        })).pipe(Effect.orDie)
+                    }
+                    return yield* original(...args)
+                  }
+                )
+                yield* Effect.acquireUseRelease(
+                  Effect.sync(() => Object.assign(adapter, { dispatchInput })),
+                  () => target.fill(value).pipe(Deadline.within("2 seconds")),
+                  () => Effect.sync(() => Object.assign(adapter, { dispatchInput: original }))
+                )
+                assert.strictEqual(yield* page.locator("#other").readValue, "other")
+                assert.strictEqual(yield* target.readText, value)
+                assert.strictEqual(yield* page.locator("#alternate").readText, "safe")
+                assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.dataset.wrong), undefined)
+              }
+              yield* page.evaluateInMainWorld(() => {
+                const other = document.getElementById("other") as HTMLInputElement
+                other.focus()
+                other.setSelectionRange(5, 5)
+              })
+              yield* page.keyboard.insertText("x")
+              assert.strictEqual(yield* page.locator("#other").readValue, "otherx")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("retains native design-mode events in the prepared child document", () =>
+        Effect.gen(function*() {
+          const { origin, crossSite } = yield* site
+          const record = `<script>
+            const nativeEvents = [];
+            document.documentElement.dataset.nativeEvents = "[]";
+            for (const type of ["keydown", "keypress", "keyup", "beforeinput", "input"]) {
+              window.addEventListener(type, event => {
+                nativeEvents.push({ type, target: event.target.tagName, trusted: event.isTrusted,
+                  inputType: event.inputType || null, data: event.data || null });
+                document.documentElement.dataset.nativeEvents = JSON.stringify(nativeEvents);
+              }, true);
+            }
+          </script>`
+          const child = fixtureUrl(
+            crossSite,
+            `<p id="target">old</p>${record}<script>document.designMode="on";</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>${record}`),
+              { waitUntil: "load" }
+            )
+            yield* page.activate
+            const frame = page.frame(page.locator("iframe"))
+            const target = frame.locator("#target")
+            yield* target.fill("new")
+            const parentEvents = yield* page.evaluateInMainWorld(() =>
+              JSON.parse(document.documentElement.dataset.nativeEvents!) as Array<{ type: string; target: string }>
+            )
+            const childEvents = JSON.parse(
+              Option.getOrThrow(yield* frame.locator("html").readAttribute("data-native-events"))
+            ) as Array<{ type: string; target: string; trusted: boolean; data: string | null }>
+            console.info("native design-mode frame evidence", JSON.stringify({ parentEvents, childEvents }))
+            // Where the browser's editing command fires no beforeinput (input.insertText partial, Firefox), Strider
+            // dispatches it itself, untrusted
+            const trustedBeforeInput = yield* fullySupports("input.insertText")
+            assert(childEvents.some((event) => event.type === "beforeinput" && event.trusted === trustedBeforeInput))
+            assert(childEvents.some((event) => event.type === "input" && event.trusted))
+            assert(!parentEvents.some((event) => event.type === "beforeinput" || event.type === "input"))
+            assert.strictEqual(yield* target.readText, "new")
+            assert.strictEqual(yield* page.locator("#other").readValue, "other")
+          }))
+        }), timeout)
+
+      it.effect(
+        "keeps a design-mode fill in its child when beforeinput focuses the parent",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const child = fixtureUrl(
+              origin,
+              `<p id="target">old</p><script>
+            document.designMode = "on";
+            document.addEventListener("beforeinput", () => {
+              parent.document.body.dataset.beforeInput = "seen";
+              parent.document.getElementById("other").focus();
+            }, { once: true });
+          </script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(fixtureUrl(origin, `<input id="other" value="safe"><iframe src="${child}"></iframe>`), {
+              waitUntil: "load"
+            })
+            const target = page.frame(page.locator("iframe")).locator("#target")
+            const exit = yield* target.fill("new").pipe(Deadline.within("2 seconds"), Effect.exit)
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.dataset.beforeInput), "seen")
+            assert.strictEqual(yield* page.locator("#other").readValue, "safe")
+            if (Exit.isSuccess(exit)) assert.strictEqual(yield* target.readText, "new")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "guards design-mode insertion when focus moves into an ancestor document",
+        () =>
+          Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const child = fixtureUrl(crossSite, `<p id="target">old</p><script>document.designMode="on";</script>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
+              yield* page.activate
+              const target = page.frame(page.locator("iframe")).locator("#target")
+              assert(target instanceof LocatorImpl)
+              const adapter = target.owner.runtime.model.adapter
+              const original = adapter.dispatchInput
+              const originalEvaluate = adapter.evaluate
+              let changed = false
+              const dispatchInput: typeof original = Effect.fnUntraced(function*(...args: Parameters<typeof original>) {
+                if (!changed) {
+                  changed = true
+                  yield* page.evaluateInMainWorld(() => (document.getElementById("other") as HTMLInputElement).focus())
+                    .pipe(Effect.orDie)
+                }
+                return yield* original(...args)
+              })
+              const evaluate: typeof originalEvaluate = Effect.fnUntraced(function*(realm, call) {
+                const argument = call.arguments[0]
+                const request = call.functionDeclaration === Engine.run && argument?._tag === "Value" &&
+                    argument.value.type === "string"
+                  ? JSON.parse(argument.value.value) as Engine.Request :
+                  undefined
+                if (!changed && request?.op === "insert") {
+                  changed = true
+                  yield* page.evaluateInMainWorld(() => (document.getElementById("other") as HTMLInputElement).focus())
+                    .pipe(Effect.orDie)
+                }
+                return yield* originalEvaluate(realm, call)
+              })
+              yield* Effect.acquireUseRelease(
+                Effect.sync(() => Object.assign(adapter, { dispatchInput, evaluate })),
+                () => target.fill("new").pipe(Deadline.within("2 seconds")),
+                () => Effect.sync(() => Object.assign(adapter, { dispatchInput: original, evaluate: originalEvaluate }))
+              )
+              assert(changed, "the test must move focus at the insertion boundary")
+              assert.strictEqual(yield* page.locator("#other").readValue, "other")
+              assert.strictEqual(yield* target.readText, "new")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "holds already queued ordinary input until interrupted fill guards are removed",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const child = fixtureUrl(origin, `<p id="target">old</p><script>document.designMode="on";</script>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
+              const target = page.frame(page.locator("iframe")).locator("#target")
+              assert(target instanceof LocatorImpl)
+              const adapter = target.owner.runtime.model.adapter
+              const original = adapter.evaluate
+              const armed = yield* Deferred.make<void>()
+              const cleaning = yield* Deferred.make<void>()
+              const release = yield* Deferred.make<void>()
+              const queued = yield* Deferred.make<void>()
+              const input = target.owner.page.input
+              const withPermit = input.withPermit.bind(input)
+              const evaluate: typeof original = Effect.fnUntraced(function*(realm, call) {
+                const argument = call.arguments[0]
+                const request = call.functionDeclaration === Engine.run && argument?._tag === "Value" &&
+                    argument.value.type === "string"
+                  ? JSON.parse(argument.value.value) as Engine.Request :
+                  undefined
+                if (request?.op === "fillDisarm") {
+                  yield* Deferred.succeed(cleaning, undefined)
+                  yield* Deferred.await(release)
+                }
+                const result = yield* original(realm, call)
+                if (request?.op === "fillGuard" && !request.ancestor) {
+                  yield* Deferred.succeed(armed, undefined)
+                  return yield* Effect.never
+                }
+                return result
+              })
+              yield* Effect.acquireUseRelease(
+                Effect.sync(() => Object.assign(adapter, { evaluate })),
+                () =>
+                  Effect.gen(function*() {
+                    const fill = yield* target.fill("new").pipe(Effect.forkScoped)
+                    yield* Deferred.await(armed).pipe(Deadline.within("2 seconds"))
+                    yield* page.evaluateInMainWorld(() => {
+                      const other = document.getElementById("other") as HTMLInputElement
+                      other.focus()
+                      other.setSelectionRange(5, 5)
+                    })
+                    yield* Effect.sync(() =>
+                      Object.assign(input, {
+                        withPermit: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+                          Deferred.succeed(queued, undefined).pipe(Effect.andThen(withPermit(effect)))
+                      })
+                    )
+                    const ordinary = yield* page.keyboard.insertText("x").pipe(Effect.forkScoped)
+                    yield* Deferred.await(queued)
+                    yield* Effect.yieldNow
+                    yield* Fiber.interrupt(fill).pipe(Deadline.within("2 seconds"))
+                    yield* Deferred.await(cleaning).pipe(Deadline.within("2 seconds"))
+                    assert.strictEqual(
+                      ordinary.pollUnsafe(),
+                      undefined,
+                      "queued input must remain blocked during cleanup"
+                    )
+                    yield* Deferred.succeed(release, undefined)
+                    yield* Fiber.join(ordinary).pipe(Deadline.within("2 seconds"))
+                    assert.strictEqual(yield* page.locator("#other").readValue, "otherx")
+                    assert.strictEqual(yield* target.readText, "old")
+                  }),
+                () =>
+                  Effect.gen(function*() {
+                    yield* Deferred.succeed(release, undefined)
+                    yield* Effect.sync(() => {
+                      Object.assign(adapter, { evaluate: original })
+                      Object.assign(input, { withPermit })
+                    })
+                  })
+              )
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps ordinary input blocked when fill guard cleanup fails in a live document",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const child = fixtureUrl(origin, `<p id="target">old</p><script>document.designMode="on";</script>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
+              const target = page.frame(page.locator("iframe")).locator("#target")
+              assert(target instanceof LocatorImpl)
+              const adapter = target.owner.runtime.model.adapter
+              const original = adapter.evaluate
+              const armed = yield* Deferred.make<void>()
+              const failed = yield* Deferred.make<void>()
+              let cleanupAttempts = 0
+              const evaluate: typeof original = Effect.fnUntraced(function*(realm, call) {
+                const argument = call.arguments[0]
+                const request = call.functionDeclaration === Engine.run && argument?._tag === "Value" &&
+                    argument.value.type === "string"
+                  ? JSON.parse(argument.value.value) as Engine.Request :
+                  undefined
+                if (request?.op === "fillDisarm") {
+                  cleanupAttempts++
+                  if (cleanupAttempts === 2) yield* Deferred.succeed(failed, undefined)
+                  return yield* Effect.die("injected cleanup failure in a still-live document")
+                }
+                const result = yield* original(realm, call)
+                if (request?.op === "fillGuard" && !request.ancestor) {
+                  yield* Deferred.succeed(armed, undefined)
+                  return yield* Effect.never
+                }
+                return result
+              })
+              yield* Effect.acquireUseRelease(
+                Effect.sync(() => Object.assign(adapter, { evaluate })),
+                () =>
+                  Effect.gen(function*() {
+                    const fill = yield* target.fill("new").pipe(Effect.forkScoped)
+                    yield* Deferred.await(armed).pipe(Deadline.within("2 seconds"))
+                    yield* Fiber.interrupt(fill).pipe(Deadline.within("2 seconds"))
+                    yield* Deferred.await(failed).pipe(Deadline.within("2 seconds"))
+                    yield* page.evaluateInMainWorld(() => {
+                      const other = document.getElementById("other") as HTMLInputElement
+                      other.focus()
+                      other.setSelectionRange(5, 5)
+                    })
+                    const exit = yield* page.keyboard.insertText("x").pipe(Deadline.within("100 millis"), Effect.exit)
+                    assert(Exit.isFailure(exit), "unconfirmed cleanup must prevent native input from being sent")
+                    assert.strictEqual(cleanupAttempts, 2, "cleanup must attempt every document after a failure")
+                    assert.strictEqual(yield* page.locator("#other").readValue, "other")
+                    assert.strictEqual(yield* target.readText, "old")
+                  }),
+                () => Effect.sync(() => Object.assign(adapter, { evaluate: original }))
+              )
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "releases design-mode insertion guards on failure, interruption and dialogs",
+        () =>
+          Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const child = fixtureUrl(
+              crossSite,
+              `<p id="probe">child</p><p id="target">old</p><script>document.designMode="on";</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
+              yield* page.activate
+              const frame = page.frame(page.locator("iframe"))
+              const target = frame.locator("#target")
+              const probe = frame.locator("#probe")
+              assert(target instanceof LocatorImpl)
+              const adapter = target.owner.runtime.model.adapter
+              const original = adapter.evaluate
+              const shown = yield* Deferred.make<void>()
+              const releaseDialog = yield* Deferred.make<void>()
+              yield* Dialog.handle(page, (dialog) =>
+                Deferred.succeed(shown, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseDialog)),
+                  Effect.andThen(Dialog.dismissAll(dialog))
+                ))
+              let probes = 0
+              for (const phase of ["failure", "interruption", "dialog"] as const) {
+                const armed = yield* Deferred.make<void>()
+                const evaluate: typeof original = Effect.fnUntraced(function*(realm, call) {
+                  const result = yield* original(realm, call)
+                  const argument = call.arguments[0]
+                  const request = call.functionDeclaration === Engine.run && argument?._tag === "Value" &&
+                      argument.value.type === "string"
+                    ? JSON.parse(argument.value.value) as Engine.Request :
+                    undefined
+                  if (request?.op === "fillGuard" && !request.ancestor) {
+                    yield* Deferred.succeed(armed, undefined)
+                    if (phase === "failure") return yield* Effect.die("injected after installing the insertion guards")
+                    return yield* Effect.never
+                  }
+                  return result
+                })
+                yield* Effect.acquireUseRelease(
+                  Effect.sync(() => Object.assign(adapter, { evaluate })),
+                  () =>
+                    Effect.gen(function*() {
+                      const fiber = yield* target.fill("new").pipe(Deadline.within("2 seconds"), Effect.forkScoped)
+                      yield* Deferred.await(armed).pipe(Deadline.within("2 seconds"))
+                      let opening: Fiber.Fiber<unknown, unknown> | undefined
+                      if (phase === "dialog") {
+                        opening = yield* page.evaluateInMainWorld(() => alert("hold insertion cleanup")).pipe(
+                          Effect.forkScoped
+                        )
+                        yield* Deferred.await(shown).pipe(Deadline.within("2 seconds"))
+                      }
+                      if (phase !== "failure") yield* Fiber.interrupt(fiber)
+                      const exit = yield* Fiber.await(fiber)
+                      assert(Exit.isFailure(exit))
+                      if (phase === "dialog") {
+                        yield* Deferred.succeed(releaseDialog, undefined)
+                        yield* page.status.waitFor((status) => status._tag === "Open" && Option.isNone(status.prompt))
+                          .pipe(Deadline.within("2 seconds"))
+                        if (opening !== undefined) yield* Fiber.await(opening)
+                      }
+                    }),
+                  () => Effect.sync(() => Object.assign(adapter, { evaluate: original }))
+                )
+                yield* page.evaluateInMainWorld(() => {
+                  const other = document.getElementById("other") as HTMLInputElement
+                  other.value = "other"
+                  other.focus()
+                  other.setSelectionRange(5, 5)
+                })
+                yield* page.keyboard.insertText("x")
+                assert.strictEqual(yield* page.locator("#other").readValue, "otherx")
+                yield* probe.click()
+                yield* probe.press("End")
+                yield* probe.press("x")
+                probes++
+                assert.strictEqual(yield* probe.readText, "child" + "x".repeat(probes))
+                assert.strictEqual(yield* target.readText, "old")
+              }
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("does not replay partially inserted design-mode text after focus moves", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture((origin) =>
+            `<input id="other" value="other"><iframe src="${
+              fixtureUrl(
+                origin,
+                `<p id="target">old</p><output id="events">0</output><script>
+              document.designMode="on";
+              document.addEventListener("input", () => {
+                const events = document.getElementById("events");
+                events.textContent = String(Number(events.textContent) + 1);
+                parent.document.getElementById("other").focus();
+              });</script>`
+              )
+            }"></iframe>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.activate
+            const frame = page.frame(page.locator("iframe"))
+            const result = yield* frame.locator("#target").fill("new").pipe(Deadline.within("2 seconds"), Effect.result)
+            assert.strictEqual(yield* page.locator("#other").readValue, "other")
+            const inputs = Number(yield* frame.locator("#events").readText)
+            const text = yield* frame.locator("#target").readText
+            if (result._tag === "Success") {
+              assert.strictEqual(text, "new")
+              assert.isAtLeast(inputs, 1)
+            } else {
+              assert(
+                Locator.isLocatorError(result.failure) && result.failure.reason._tag === "BackendFailure",
+                String(result.failure)
+              )
+              assert.strictEqual(inputs, 1)
+              assert.isAbove(text.length, 0)
+              assert.isBelow(text.length, 3)
+              assert("new".startsWith(text))
+            }
+          }))
+        }), timeout)
+
+      it.effect(
+        "fills a zero-size input that keeps focus with the visible check off",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="field" value="old" style="width:0;height:0;border:0;padding:0">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#field").fill("new", { checks: { visible: false } })
+            assert.strictEqual(yield* page.locator("#field").readValue, "new")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "does not fill another field when an overridden target cannot take focus",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="other" value="keep"><input id="target" value="old" style="visibility:hidden">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#other").focus()
+            const result = yield* page.locator("#target").fill("new", {
+              checks: { visible: false }
+            }).pipe(Effect.result)
+            assert.deepStrictEqual({
+              result: result._tag,
+              other: yield* page.locator("#other").readValue,
+              target: yield* page.locator("#target").readValue
+            }, { result: "Failure", other: "keep", target: "old" })
+          })),
+        timeout
+      )
+
+      it.effect(
+        "does not press into another field when an overridden target cannot take focus",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="other" value="keep" onkeydown="events.textContent += 'keydown;'"><input id="target" value="old" style="visibility:hidden"><p id="events"></p>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#other").focus()
+            const error = yield* page.locator("#target").press("x", { checks: { visible: false } }).pipe(Effect.flip)
+            assert(Locator.isLocatorError(error) && error.reason._tag === "WrongElement", String(error))
+            assert.deepStrictEqual({
+              other: yield* page.locator("#other").readValue,
+              target: yield* page.locator("#target").readValue,
+              events: yield* page.locator("#events").readText
+            }, { other: "keep", target: "old", events: "" })
+          })),
+        timeout
+      )
+
+      it.effect(
+        "reports NotVisible when clicking a boxless element with the visible check off",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}#hidden{visibility:hidden;width:80px;height:30px}#zero{width:0;height:0}</style><button id="none" style="display:none">None</button><div style="display:none"><button id="ancestor">Ancestor</button></div><button id="contents" style="display:contents"></button><br id="br"><div id="zero"></div><button id="hidden">Hidden</button>${out}${recordsClick}`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const rectCounts = yield* page.evaluateInMainWorld(() => ({
+              none: document.getElementById("none")!.getClientRects().length,
+              ancestor: document.getElementById("ancestor")!.getClientRects().length,
+              contents: document.getElementById("contents")!.getClientRects().length,
+              br: document.getElementById("br")!.getClientRects().length,
+              zero: document.getElementById("zero")!.getClientRects().length,
+              hidden: document.getElementById("hidden")!.getClientRects().length
+            }))
+            assert.strictEqual(rectCounts.none, 0)
+            assert.strictEqual(rectCounts.ancestor, 0)
+            assert.strictEqual(rectCounts.contents, 0)
+            assert.isAbove(rectCounts.br, 0)
+            assert.isAbove(rectCounts.zero, 0)
+            assert.isAbove(rectCounts.hidden, 0)
+
+            const clickOutcome = (selector: string, options: Parameters<Locator.Locator["click"]>[0]) =>
+              page.locator(selector).click(options).pipe(
+                Deadline.within("300 millis"),
+                Effect.match({
+                  onFailure: (error) =>
+                    Deadline.isTimeout(error)
+                      ? Option.match(error.last, {
+                        onNone: () => "Timeout(none)",
+                        onSome: ({ value }) => (value as { _tag?: string })._tag ?? "Timeout(unknown)"
+                      })
+                      : String(error),
+                  onSuccess: () => "clicked"
+                })
+              )
+
+            const outcomes = {
+              none: yield* clickOutcome("#none", { checks: { visible: false } }),
+              ancestor: yield* clickOutcome("#ancestor", { checks: { visible: false } }),
+              contents: yield* clickOutcome("#contents", { checks: { visible: false } }),
+              inViewportOff: yield* clickOutcome("#none", { checks: { visible: false, inViewport: false } }),
+              explicitPosition: yield* clickOutcome("#none", {
+                position: { x: 1, y: 1 },
+                checks: { visible: false, inViewport: false, receivesPointer: false }
+              }),
+              br: yield* clickOutcome("#br", { checks: { visible: false } }),
+              zero: yield* clickOutcome("#zero", { checks: { visible: false } })
+            }
+            const beforeHidden = yield* page.locator("#out").readText
+            yield* page.locator("#hidden").click({ checks: { visible: false, receivesPointer: false } })
+            const afterHidden = yield* page.locator("#out").readText
+            assert.deepStrictEqual(outcomes, {
+              none: "NotVisible",
+              ancestor: "NotVisible",
+              contents: "NotVisible",
+              inViewportOff: "NotVisible",
+              explicitPosition: "NotVisible",
+              br: "OutsideViewport",
+              zero: "OutsideViewport"
+            })
+            assert.strictEqual(beforeHidden, "nothing yet")
+            assert.notStrictEqual(afterHidden, "nothing yet")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "presses on an element that cannot take focus while nothing else has it",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<body onkeydown="events.textContent += event.key + ';'"><div id="panel">panel</div><p id="events"></p></body>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#panel").press("Escape")
+            yield* page.locator("#panel").pressSequentially("ab")
+            assert.strictEqual(yield* page.locator("#events").readText, "Escape;a;b;")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "delivers Escape to the root element when it has the focus",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<html tabindex="0" onkeydown="events.textContent = event.target.tagName"><body><div id="panel"></div><p id="events"></p></body></html>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("html").focus()
+            yield* page.locator("#panel").press("Escape")
+            assert.strictEqual(yield* page.locator("#events").readText, "HTML")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "does not press on an element that cannot take focus while another field has it",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<body onkeydown="events.textContent += event.key + ';'"><input id="other" value="keep"><div id="panel">panel</div><p id="events"></p></body>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#other").focus()
+            const error = yield* page.locator("#panel").press("Escape").pipe(Effect.flip)
+            assert(isFocusMiss(error), String(error))
+            const typed = yield* page.locator("#panel").pressSequentially("ab").pipe(Effect.flip)
+            assert(isFocusMiss(typed), String(typed))
+            assert.deepStrictEqual({
+              other: yield* page.locator("#other").readValue,
+              events: yield* page.locator("#events").readText
+            }, { other: "keep", events: "" })
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fill fails when the element stops taking text before the text is inserted",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="away">away</button><div id="edit" contenteditable onbeforeinput="this.contentEditable = 'false'; getSelection().removeAllRanges(); document.getElementById('away').focus()">old</div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const edit = page.locator("#edit")
+            assert(edit instanceof LocatorImpl)
+            // Only where Strider dispatches the beforeinput itself does the handler run before the editing command,
+            // which then answers that it inserted nothing; the protocol's own command answers nothing of the kind
+            if (edit.owner.runtime.model.adapter.textInsertion !== "beforeInputAndEditingCommand") {
+              context.skip("The browser's command dispatches beforeinput itself")
+            }
+            const error = yield* edit.fill("new").pipe(Effect.flip)
+            assert(Locator.isLocatorError(error) && error.reason._tag === "BackendFailure", String(error))
+            assert.strictEqual(error.reason.method, "insertText")
+            assert.strictEqual(yield* edit.readText, "old")
+          })),
+        timeout
+      )
+
+      it.effect(
         "fills safely or reports the blocker when a top-level design-mode blur handler refocuses the input",
         (context) =>
           Effect.gen(function*() {
@@ -1810,6 +4937,11 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               `<input id="other"><p id="target">old</p><script>
               document.designMode = "on";
               const other = document.getElementById("other");
+              document.addEventListener("beforeinput", (event) => {
+                if (event.data === "new") {
+                  document.body.dataset.insertionTarget = event.target === other ? "other" : "document";
+                }
+              });
               other.onblur = () => {
                 document.body.dataset.blurs = String(Number(document.body.dataset.blurs ?? 0) + 1);
                 setTimeout(() => {
@@ -1821,7 +4953,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.activate
               yield* page.locator("#other").click()
               yield* page.locator("#other").fill("other")
@@ -1833,6 +4965,11 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 yield* page.evaluateInMainWorld(() => Number(document.body.dataset.blurs ?? 0)),
                 0,
                 "the native blur handler must execute"
+              )
+              assert.notStrictEqual(
+                yield* page.evaluateInMainWorld(() => document.body.dataset.insertionTarget),
+                "other",
+                "native insertion must not reach the previously focused input"
               )
               assert.strictEqual(yield* page.locator("#other").readValue, "other")
               // Scheduled refocus can race insertion. Successful completion is valid only on the intended target.
@@ -1873,7 +5010,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#parent").fill("parent")
             const frame = page.frame(page.locator("iframe"))
             yield* frame.locator("#target").fill("new")
@@ -1895,7 +5032,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               const { url } = yield* fixture(() => `<div id="target" role="${role}" ${attributes}>Item</div>`)
               yield* Effect.scoped(Effect.gen(function*() {
                 const page = yield* newPage
-                yield* page.goto(url)
+                yield* page.goto(url, { waitUntil: "load" })
                 const target = page.locator("#target")
                 assert.strictEqual(yield* target.isChecked, expected)
               }))
@@ -1942,7 +5079,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               const snapshot = yield* page.snapshot()
               const nodes = [...snapshot.refs.values()]
               const checked = nodes.find((node) => node.name._tag === "Accessible" && node.name.value === "Checked")!
@@ -1957,6 +5094,53 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             }))
           }), timeout)
       }
+
+      it.effect(
+        "expects an indeterminate checkbox, native or aria-checked mixed, and an unchecked one",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="native" type="checkbox"><div id="aria" role="checkbox" aria-checked="mixed">Mixed</div><input id="checked" type="checkbox" checked><input id="unchecked" type="checkbox"><script>document.querySelector("#native").indeterminate = true</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#native").pipe(
+                Expect.toBeChecked({ indeterminate: true }),
+                Deadline.within("1 second")
+              )
+              yield* page.locator("#aria").pipe(
+                Expect.toBeChecked({ indeterminate: true }),
+                Deadline.within("1 second")
+              )
+              yield* page.locator("#unchecked").pipe(
+                Expect.toBeChecked({ checked: false }),
+                Deadline.within("1 second")
+              )
+              const error = yield* page.locator("#checked").pipe(
+                Expect.toBeChecked({ indeterminate: true }),
+                Deadline.within("300 millis"),
+                Effect.flip
+              )
+              assert(Expect.isExpectationFailed(error), String(error))
+              assert.strictEqual(error.condition, "to be indeterminate")
+              assert.deepStrictEqual(Option.map(error.last, (entry) => entry.value), Option.some("checked"))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("waits for a checkbox to become indeterminate", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="box" type="checkbox"><script>setTimeout(() => { document.querySelector("#box").indeterminate = true }, 200)</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#box").pipe(Expect.toBeChecked({ indeterminate: true }), Deadline.within("1 second"))
+          }))
+        }), timeout)
 
       for (
         const role of [
@@ -1979,7 +5163,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               const snapshot = yield* page.snapshot()
               for (const [i, token] of tokens.entries()) {
                 const target = page.locator(`#token${i}`)
@@ -2012,121 +5196,101 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }), timeout)
       }
 
-      // Optional checkability must be established before dispatching input. Check and uncheck read it the same way
+      // Option and treeitem are checkable with no aria-checked: check clicks, then requires aria-checked="true"
       for (const kind of ["option", "treeitem", "native option"] as const) {
-        for (
-          const state of [
-            "absent",
-            "undefined",
-            "empty",
-            "UNDEFINED",
-            "Undefined",
-            " ",
-            "\t\n",
-            " true ",
-            " false ",
-            " mixed ",
-            " undefined ",
-            "yes",
-            "bogus"
-          ] as const
-        ) {
-          for (const operation of ["read", "check"] as const) {
-            it.effect(
-              `rejects ${kind} checked ${operation} before input when aria-checked is ${state}`,
-              () =>
-                Effect.gen(function*() {
-                  const attribute = state === "absent"
-                    ? ""
-                    : state === "empty"
-                    ? "aria-checked=\"\""
-                    : `aria-checked="${state}"`
-                  const { url } = yield* fixture(() =>
-                    `${
-                      kind === "native option"
-                        ? `<select id="selection" size="2"><option value="a" selected>First</option><option id="target" value="b" ${attribute}>Second</option></select>`
-                        : `<div id="target" role="${kind}" aria-selected="true" ${attribute}>Item</div>`
-                    }<script>document.body.dataset.events = '0';
-                  for (const type of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'input', 'change', 'focusin', 'keydown']) {
-                    document.addEventListener(type, () => { document.body.dataset.events = String(Number(document.body.dataset.events) + 1) }, true)
-                  }</script>`
-                  )
-                  yield* Effect.scoped(Effect.gen(function*() {
-                    const page = yield* newPage
-                    yield* page.goto(url)
-                    const target = page.locator("#target")
-                    if (operation === "read") {
-                      for (const checked of [true, false]) {
-                        assert.strictEqual(
-                          yield* page.getByRole(kind === "native option" ? "option" : kind, { checked }).count,
-                          0
-                        )
-                      }
-                      const snapshot = yield* page.snapshot()
-                      assert.isFalse([...snapshot.refs.values()].some((node) => node.states.has("checked")))
-                    }
-                    const failure = yield* (operation === "read" ? target.isChecked : target.check()).pipe(
-                      Effect.match({
-                        onFailure: (error) => error,
-                        onSuccess: () => undefined
-                      })
-                    )
-                    assert.deepStrictEqual(yield* page.locator("body").readAttribute("data-events"), Option.some("0"))
-                    if (kind === "native option") {
-                      assert.strictEqual(yield* page.locator("#selection").readValue, "a")
-                    }
-                    assert(Locator.isLocatorError(failure) && failure.reason._tag === "WrongElement", String(failure))
-                  }))
-                }),
-              timeout
-            )
-          }
-        }
+        it.effect(
+          `clicks ${kind} for check and fails StateUnchanged when only its selection changes`,
+          () =>
+            Effect.gen(function*() {
+              const { url } = yield* fixture(() =>
+                `${
+                  kind === "native option"
+                    ? `<select id="selection" size="2"><option value="a" selected>First</option><option id="target" value="b">Second</option></select>`
+                    : `<div id="target" role="${kind}" aria-selected="false" onclick="this.setAttribute('aria-selected', 'true')">Item</div>`
+                }<script>document.body.dataset.events = '0';
+                  document.addEventListener('click', () => { document.body.dataset.events = String(Number(document.body.dataset.events) + 1) }, true)</script>`
+              )
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* newPage
+                yield* page.goto(url, { waitUntil: "load" })
+                const target = page.locator("#target")
+                assert.isFalse(yield* target.isChecked)
+                yield* target.pipe(Expect.toBeChecked({ checked: false }), Deadline.within("1 second"))
+                // Already unchecked, so uncheck sends no input
+                yield* target.uncheck()
+                assert.deepStrictEqual(yield* page.locator("body").readAttribute("data-events"), Option.some("0"))
+                const native = kind === "native option"
+                if (native) assert.strictEqual(yield* page.locator("#selection").readValue, "a")
+                // An option in a listbox select has no box of its own in stock WebKit, so check can't reach its click
+                if (native && !listboxOptionsVisible[name]) return
+                const failure = yield* target.check().pipe(Deadline.within("1 second"), Effect.flip)
+                assert(Locator.isLocatorError(failure) && failure.reason._tag === "StateUnchanged", String(failure))
+                assert.deepStrictEqual(yield* page.locator("body").readAttribute("data-events"), Option.some("1"))
+                // The click selects a native option before check finds it still unchecked
+                if (native) assert.strictEqual(yield* page.locator("#selection").readValue, "b")
+              }))
+            }),
+          timeout
+        )
       }
 
-      for (const role of ["checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"] as const) {
-        it.effect(`preserves ${role} checked defaults and actions`, () =>
-          Effect.gen(function*() {
-            const { url } = yield* fixture(() =>
-              `<div id="target" role="${role}" onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked') === 'true' ? 'false' : 'true')">Item</div><div id="undefined" role="${role}" aria-checked="undefined">Undefined</div>`
-            )
-            yield* Effect.scoped(Effect.gen(function*() {
-              const page = yield* newPage
-              yield* page.goto(url)
-              const target = page.locator("#target")
-              assert.isFalse(yield* target.isChecked)
-              assert.isFalse(yield* page.locator("#undefined").isChecked)
-              for (
-                const token of [
-                  "",
-                  "undefined",
-                  "UNDEFINED",
-                  "Undefined",
-                  " ",
-                  "\t\n",
-                  " true ",
-                  " false ",
-                  " mixed ",
-                  " undefined ",
-                  "yes",
-                  "bogus"
-                ]
-              ) {
-                yield* page.evaluateInMainWorld(
-                  (token) => document.getElementById("undefined")!.setAttribute("aria-checked", token),
-                  token
-                )
-                assert.isFalse(yield* page.locator("#undefined").isChecked, token)
-                assert.strictEqual(yield* page.getByRole(role, { name: "Undefined", checked: false }).count, 1, token)
-                const snapshot = yield* page.snapshot()
-                assert.isFalse([...snapshot.refs.values()].some((node) => node.states.has("checked")), token)
-              }
-              yield* target.check()
-              assert.isTrue(yield* target.isChecked)
-              yield* target.uncheck()
-              assert.isFalse(yield* target.isChecked)
-            }))
-          }), timeout)
+      for (
+        const role of [
+          "checkbox",
+          "radio",
+          "switch",
+          "menuitemcheckbox",
+          "menuitemradio",
+          "option",
+          "treeitem"
+        ] as const
+      ) {
+        it.effect(
+          `reads ${role} without a valid aria-checked as unchecked, and checks it`,
+          () =>
+            Effect.gen(function*() {
+              const { url } = yield* fixture(() =>
+                `<div id="target" role="${role}" onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked') === 'true' ? 'false' : 'true')">Item</div><div id="undefined" role="${role}" aria-checked="undefined">Undefined</div>`
+              )
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* newPage
+                yield* page.goto(url, { waitUntil: "load" })
+                const target = page.locator("#target")
+                assert.isFalse(yield* target.isChecked)
+                assert.isFalse(yield* page.locator("#undefined").isChecked)
+                for (
+                  const token of [
+                    "",
+                    "undefined",
+                    "UNDEFINED",
+                    "Undefined",
+                    " ",
+                    "\t\n",
+                    " true ",
+                    " false ",
+                    " mixed ",
+                    " undefined ",
+                    "yes",
+                    "bogus"
+                  ]
+                ) {
+                  yield* page.evaluateInMainWorld(
+                    (token) => document.getElementById("undefined")!.setAttribute("aria-checked", token),
+                    token
+                  )
+                  assert.isFalse(yield* page.locator("#undefined").isChecked, token)
+                  assert.strictEqual(yield* page.getByRole(role, { name: "Undefined", checked: false }).count, 1, token)
+                  const snapshot = yield* page.snapshot()
+                  assert.isFalse([...snapshot.refs.values()].some((node) => node.states.has("checked")), token)
+                }
+                yield* target.check()
+                assert.isTrue(yield* target.isChecked)
+                yield* target.uncheck()
+                assert.isFalse(yield* target.isChecked)
+              }))
+            }),
+          timeout
+        )
       }
 
       it.effect(
@@ -2138,7 +5302,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               for (const id of ["checkbox", "radio"]) {
                 const target = page.locator(`#${id}`)
                 assert.isFalse(yield* target.isChecked)
@@ -2165,7 +5329,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               assert.isAbove(
                 yield* page.evaluateInMainWorld(() => document.getElementById("label")!.getClientRects().length),
                 1
@@ -2251,6 +5415,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               const rounds = yield* observeChecks(box)
               yield* box[action]({ trial: true })
               assert.strictEqual(rounds.length, 2)
+              assert.strictEqual(rounds[0]!.request.sample, true)
               const first = rounds[0]!.response
               assert(first._tag === "Ready" && typeof first.stability === "string")
               assert.strictEqual(rounds[1]!.request.stability, first.stability)
@@ -2299,6 +5464,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               )
               yield* box[action]()
               assert.strictEqual(rounds.length, 2)
+              assert.strictEqual(rounds[0]!.request.sample, true)
               assert.strictEqual(rounds[0]!.request.stability, "capture")
               assert.strictEqual(typeof rounds[1]!.request.stability, "string")
               assert.isAtLeast(rounds[1]!.frames, 2)
@@ -2509,23 +5675,102 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }), timeout)
       }
 
+      it.effect(
+        "selectOption waits while the chosen option or its optgroup is disabled",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<select id="s"><option value="a">Ay</option><option value="off" disabled>Off</option><optgroup label="G" disabled><option value="grouped">Grouped</option></optgroup></select>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const select = page.locator("#s")
+            for (const value of ["off", "grouped"]) {
+              const error = yield* select.selectOption({ value }).pipe(
+                Deadline.within("1 second"),
+                Effect.flip
+              )
+              assert(Deadline.isTimeout(error), String(error))
+              const hint = String(error.hint.pipe(Option.getOrUndefined))
+              assert.include(hint, `value "${value}"`)
+              assert.include(hint, "is disabled")
+              assert.strictEqual(yield* select.readValue, "a")
+            }
+          })),
+        timeout
+      )
+
+      it.effect(
+        "selectOption chooses a disabled option once it is enabled, or when enabled isn't checked",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<select id="s" onchange="window.changes = (window.changes ?? []).concat(this.value)"><option value="a">Ay</option><option value="off" disabled>Off</option><optgroup id="g" label="G" disabled><option value="grouped">Grouped</option></optgroup><option value="forced" disabled>Forced</option></select>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const select = page.locator("#s")
+            for (const [value, enable] of [["off", "#s [value=off]"], ["grouped", "#g"]] as const) {
+              const pending = yield* select.selectOption({ value }).pipe(
+                Deadline.within("5 seconds"),
+                Effect.forkScoped
+              )
+              const early = yield* select.selectOption({ value }).pipe(Deadline.within("300 millis"), Effect.flip)
+              assert(Deadline.isTimeout(early), String(early))
+              yield* page.evaluateInMainWorld((selector: string) => {
+                document.querySelector(selector)!.removeAttribute("disabled")
+              }, enable)
+              yield* Fiber.join(pending)
+              assert.strictEqual(yield* select.readValue, value)
+            }
+            yield* select.selectOption({ value: "forced" }, { checks: { enabled: false } }).pipe(
+              Deadline.within("2 seconds")
+            )
+            assert.strictEqual(yield* select.readValue, "forced")
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() => (window as unknown as { changes: Array<string> }).changes),
+              ["off", "grouped", "forced"]
+            )
+          })),
+        timeout
+      )
+
       it.effect("chooses options, checks boxes and sets files", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>
             `<select id="s" onchange="${
               say("'chose ' + this.value")
-            }"><option value="a">Ay</option><option value="b">Bee</option></select><input id="c" type="checkbox"><input id="stuck" type="checkbox" onclick="event.preventDefault()"><input id="f" type="file" onchange="${
+            }"><option value="a">Ay</option><option value="b">Bee</option></select><select id="m" multiple><option value="x">Ex</option><option value="y">Why</option><option value="z">Zed</option></select><input id="c" type="checkbox"><input id="stuck" type="checkbox" onclick="event.preventDefault()"><input id="f" type="file" onchange="${
               say("this.files[0].name")
-            }"><button id="go">Go</button><script>setTimeout(() => document.getElementById('s').add(new Option('Late', 'l')), 300)</script>${out}`
+            }"><button id="go">Go</button><select id="redirected" onchange="this.value = 'a'"><option value="a">Ay</option><option value="b">Bee</option></select><select id="renamed" oninput="this.options[1].value = 'renamed'"><option value="a">Ay</option><option value="b">Bee</option></select><script>setTimeout(() => document.getElementById('s').add(new Option('Late', 'l')), 300)</script>${out}`
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
             yield* page.goto(url)
-            yield* page.locator("#s").selectOption({ label: "Bee" })
+            assert.deepStrictEqual(yield* page.locator("#s").selectOption({ value: "b" }, { trial: true }), [])
+            assert.strictEqual(yield* page.locator("#s").readValue, "a")
+            assert.strictEqual(yield* page.locator("#out").readText, "nothing yet")
+            assert.deepStrictEqual(yield* page.locator("#s").selectOption({ label: "Bee" }), ["b"])
             yield* page.getByText("chose b").pipe(Expect.toBeVisible)
+            // A select without multiple keeps the matching option that comes first in the document
+            assert.deepStrictEqual(yield* page.locator("#s").selectOption([{ value: "b" }, { index: 0 }]), ["a"])
+            assert.strictEqual(yield* page.locator("#s").readValue, "a")
             // An option that arrives later is waited for
-            yield* page.locator("#s").selectOption({ value: "l" })
+            assert.deepStrictEqual(yield* page.locator("#s").selectOption({ value: "l" }), ["l"])
             assert.strictEqual(yield* page.locator("#s").readValue, "l")
+            // No choices leave a select without multiple with nothing selected, not its first option
+            assert.deepStrictEqual(yield* page.locator("#s").selectOption([]), [])
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => (document.getElementById("s") as HTMLSelectElement).selectedIndex),
+              -1
+            )
+            assert.strictEqual(yield* page.locator("#s").readValue, "")
+            // A multiple select gives every value chosen, in document order, and no choices deselect all
+            assert.deepStrictEqual(
+              yield* page.locator("#m").selectOption([{ value: "z" }, { label: "Ex" }]),
+              ["x", "z"]
+            )
+            assert.deepStrictEqual(yield* page.locator("#m").selectOption([]), [])
             const notSelect = yield* page.locator("#go").selectOption({ index: 0 }).pipe(Effect.flip)
             assert(Locator.isLocatorError(notSelect) && notSelect.reason._tag === "WrongElement", String(notSelect))
             const box = page.locator("#c")
@@ -2549,8 +5794,515 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               Effect.flip
             )
             assert(Locator.isLocatorError(notFile) && notFile.reason._tag === "WrongElement", String(notFile))
+            // Only chosen options still selected after the events contribute values.
+            assert.deepStrictEqual(yield* page.locator("#redirected").selectOption({ value: "b" }), [])
+            assert.strictEqual(yield* page.locator("#redirected").readValue, "a")
+            // A chosen option remains chosen when an input handler changes its value.
+            const renamed = yield* page.locator("#renamed").selectOption({ value: "b" })
+            assert.strictEqual(yield* page.locator("#renamed").readValue, "renamed")
+            assert.deepStrictEqual(renamed, ["renamed"])
           }))
         }), timeout)
+
+      it.effect(
+        "sets a local file with the type its name's extension gives",
+        () =>
+          Effect.gen(function*() {
+            const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-types-"))
+            yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+            const names = ["a.txt", "b.png", "c.json"]
+            for (const name of names) fs.writeFileSync(path.join(folder, name), "x")
+            const { url } = yield* fixture(() => `<input id="f" type="file" multiple>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#f").setInputFiles(names.map((name) => FileInput.local(path.join(folder, name))))
+              assert.deepStrictEqual(
+                yield* page.evaluateInMainWorld(() =>
+                  [...(document.getElementById("f") as HTMLInputElement).files!].map((file) => [file.name, file.type])
+                ),
+                [["a.txt", "text/plain"], ["b.png", "image/png"], ["c.json", "application/json"]]
+              )
+            }))
+          }).pipe(Effect.scoped),
+        timeout
+      )
+
+      /** A folder holding `a.txt` and `sub/b.txt`, removed with the scope. */
+      const folderOnDisk = Effect.gen(function*() {
+        const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-folder-"))
+        yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+        fs.writeFileSync(path.join(folder, "a.txt"), "a")
+        fs.mkdirSync(path.join(folder, "sub"))
+        fs.writeFileSync(path.join(folder, "sub", "b.txt"), "bb")
+        return folder
+      })
+      const chosenFiles = () =>
+        [...(document.getElementById("d") as HTMLInputElement).files!]
+          .map((file) => [file.webkitRelativePath, file.size] as const)
+          .sort(([a], [b]) => a.localeCompare(b))
+
+      it.effect(
+        "sets a folder on a directory input: the files under it, with their paths from the folder",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#d").setInputFiles(FileInput.local(folder))
+              const name = path.basename(folder)
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [
+                [`${name}/a.txt`, 1],
+                [`${name}/sub/b.txt`, 2]
+              ])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "sets a folder when the page stops change events during capture",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() =>
+              `<input id="d" type="file" webkitdirectory><script>
+                document.addEventListener('change', event => event.stopImmediatePropagation(), true)
+              </script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const result = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.exit)
+              const name = path.basename(folder)
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [
+                [`${name}/a.txt`, 1],
+                [`${name}/sub/b.txt`, 2]
+              ])
+              assert.isTrue(Exit.isSuccess(result), "The input holds its files, but setting them failed")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "sets a folder when a shadow root stops change events during capture",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() =>
+              `<div id="host"></div><script>
+                const root = document.getElementById('host').attachShadow({mode: 'open'});
+                root.innerHTML = '<input id="d" type="file" webkitdirectory>';
+                root.addEventListener('change', event => {
+                  window.changes = (window.changes ?? 0) + 1;
+                  event.stopImmediatePropagation();
+                }, true);
+              </script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const result = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.exit)
+              assert.strictEqual(
+                yield* page.evaluateInMainWorld(() =>
+                  (document.getElementById("host")!.shadowRoot!.querySelector("#d") as HTMLInputElement).files!.length
+                ),
+                2
+              )
+              assert.isTrue(Exit.isSuccess(result), "The shadow input holds its files, but setting them failed")
+              // The call returns once the page's own `change` listener has run, though `input` settled the wait
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => (window as { changes?: number }).changes), 1)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "sets a folder after document.open replaces the document",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() => `<p>before replacement</p>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.evaluateInMainWorld(() => {
+                document.open()
+                document.write("<input id=\"d\" type=\"file\" webkitdirectory>")
+                document.close()
+              })
+              const result = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.exit)
+              const name = path.basename(folder)
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [
+                [`${name}/a.txt`, 1],
+                [`${name}/sub/b.txt`, 2]
+              ])
+              assert.isTrue(Exit.isSuccess(result), "The replacement input holds its files, but setting them failed")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps folder waits in one shadow root until each input finishes",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() =>
+              `<div id="host"></div><script>
+                host.attachShadow({mode: 'open'}).innerHTML =
+                  '<input id="a" type="file" webkitdirectory><input id="b" type="file" webkitdirectory>';
+                window.folderEvents = [];
+                for (const type of ['input','change','cancel']) host.shadowRoot.addEventListener(type, event => folderEvents.push([event.type,event.target.id]));
+              </script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#a").setInputFiles(FileInput.local(folder))
+              yield* page.locator("#b").setInputFiles(FileInput.local(folder))
+              yield* page.evaluateInMainWorld(() => {
+                Reflect.set(window, "folderEvents", [])
+              })
+              // Exercise the production watch with overlapping waits, independently of the locator input permit.
+              // Completion still comes from Chromium's native events, not synthetic events or timers.
+              yield* page.evaluate((source) => {
+                // oxlint-disable-next-line eslint/no-eval -- installs the helper script under test in the page
+                globalThis.eval(source)
+                const watch = Reflect.get(globalThis, "__striderFolderWatch") as (input: Element) => Promise<void>
+                const root = document.getElementById("host")!.shadowRoot!
+                const state = { a: 0, b: 0, first: Promise.resolve(), second: Promise.resolve() }
+                state.first = Promise.all([
+                  watch(root.querySelector("#a")!).then(() => state.a++),
+                  watch(root.querySelector("#a")!).then(() => state.a++)
+                ]).then(() => {})
+                state.second = watch(root.querySelector("#b")!).then(() => {
+                  state.b++
+                })
+                Reflect.set(globalThis, "folderWaitReview", state)
+              }, folderWatchScript)
+              yield* page.locator("#a").setInputFiles(FileInput.local(folder))
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(() => Reflect.get(window, "folderEvents")), [
+                ["input", "a"],
+                ["change", "a"]
+              ])
+              assert.deepStrictEqual(
+                yield* page.evaluate(async () => {
+                  const state = Reflect.get(globalThis, "folderWaitReview") as {
+                    a: number
+                    b: number
+                    first: Promise<void>
+                  }
+                  await state.first
+                  return [state.a, state.b]
+                }),
+                [2, 0]
+              )
+              yield* page.locator("#b").setInputFiles(FileInput.local(folder))
+              assert.deepStrictEqual(
+                yield* page.evaluate(async () => {
+                  const state = Reflect.get(globalThis, "folderWaitReview") as {
+                    a: number
+                    b: number
+                    second: Promise<void>
+                  }
+                  await state.second
+                  return [state.a, state.b]
+                }),
+                [2, 1]
+              )
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(() => Reflect.get(window, "folderEvents")), [
+                ["input", "a"],
+                ["change", "a"],
+                ["input", "b"],
+                ["change", "b"]
+              ])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps folder waits independent beneath a closed shadow root",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders")) || !(yield* supports("fileChooser"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() =>
+              `<div id="host"></div><button id="a">A</button><button id="b">B</button>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              // The input's own root is open; its closed ancestor hides it from the window's event path.
+              yield* page.evaluate((source) => {
+                // oxlint-disable-next-line eslint/no-eval -- installs the helper script under test in the page
+                globalThis.eval(source)
+                const outer = document.getElementById("host")!.attachShadow({ mode: "closed" })
+                const host = outer.appendChild(document.createElement("div"))
+                const root = host.attachShadow({ mode: "open" })
+                root.innerHTML =
+                  "<input id=\"first\" type=\"file\" webkitdirectory><input id=\"second\" type=\"file\" webkitdirectory>"
+                const a = root.querySelector<HTMLInputElement>("#first")!
+                const b = root.querySelector<HTMLInputElement>("#second")!
+                document.getElementById("a")!.addEventListener("click", () => a.click())
+                document.getElementById("b")!.addEventListener("click", () => b.click())
+                const watch = Reflect.get(globalThis, "__striderFolderWatch") as (input: Element) => Promise<void>
+                const state = { a: 0, b: 0, first: Promise.resolve(), second: Promise.resolve(), inputs: [a, b] }
+                state.first = Promise.all([watch(a).then(() => state.a++), watch(a).then(() => state.a++)]).then(
+                  () => {}
+                )
+                state.second = watch(b).then(() => {
+                  state.b++
+                })
+                Reflect.set(globalThis, "closedFolderWait", state)
+              }, folderWatchScript)
+              yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(folder)))
+              yield* page.locator("#a").click()
+              assert.deepStrictEqual(
+                yield* page.evaluate(async () => {
+                  const state = Reflect.get(globalThis, "closedFolderWait")
+                  await state.first
+                  return [state.a, state.b, ...state.inputs.map((input: HTMLInputElement) => input.files!.length)]
+                }),
+                [2, 0, 2, 0]
+              )
+              yield* page.locator("#b").click()
+              assert.deepStrictEqual(
+                yield* page.evaluate(async () => {
+                  const state = Reflect.get(globalThis, "closedFolderWait")
+                  await state.second
+                  return [state.a, state.b, ...state.inputs.map((input: HTMLInputElement) => input.files!.length)]
+                }),
+                [2, 1, 2, 2]
+              )
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "answers a folder chooser after its files are selected",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders")) || !(yield* supports("fileChooser"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() =>
+              `<input id="d" type="file" webkitdirectory onchange="out.textContent = this.files.length"><output id="out"></output>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const handler = yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(folder)))
+              yield* page.locator("#d").click()
+              yield* page.locator("#out").pipe(Expect.toHaveText("2"))
+              assert.strictEqual(yield* handler.handled, 1)
+              const name = path.basename(folder)
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [
+                [`${name}/a.txt`, 1],
+                [`${name}/sub/b.txt`, 2]
+              ])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "holds every file of a large folder once setting it returns",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders"))) return
+            // Chromium lists a folder after it answers the command, so a folder this size is still being listed
+            // when the reply comes
+            const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-folder-"))
+            yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+            for (let i = 0; i < 500; i++) fs.writeFileSync(path.join(folder, `${i}.txt`), "")
+            const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#d").setInputFiles(FileInput.local(folder))
+              assert.strictEqual(
+                yield* page.evaluateInMainWorld(() => (document.getElementById("d") as HTMLInputElement).files!.length),
+                500
+              )
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "refuses a folder where the browser can't take one, before the input changes",
+        () =>
+          Effect.gen(function*() {
+            if (yield* supports("upload.folders")) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const refused = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.flip)
+              assert(
+                Locator.isLocatorError(refused) && refused.reason._tag === "Unsupported" &&
+                  refused.reason.capability === "upload.folders",
+                String(refused)
+              )
+              // Stock WebKit's Automation set a folder as one empty, unnamed file
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "refuses a browser-host folder before the input changes",
+        () =>
+          Effect.gen(function*() {
+            if (yield* supports("upload.folders")) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const result = yield* page.locator("#d").setInputFiles(FileInput.remote(FilePath.Remote.make(folder)))
+                .pipe(Effect.exit)
+              if (Exit.isSuccess(result)) {
+                return assert.fail(
+                  `Folder upload succeeded with ${JSON.stringify(yield* page.evaluateInMainWorld(chosenFiles))}`
+                )
+              }
+              const refused = Option.getOrThrow(Cause.findErrorOption(result.cause))
+              assert(
+                Locator.isLocatorError(refused) && refused.reason._tag === "Unsupported" &&
+                  refused.reason.capability === "upload.folders",
+                String(refused)
+              )
+              // Stock WebKit's Automation set a folder as one empty, unnamed file
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [])
+            }))
+          }),
+        timeout
+      )
+
+      /** Whether a refusal is `InvalidInput`, or `Unsupported` folders where the backend takes no folder at all. */
+      const refusesKind = Effect.fnUntraced(function*(error: unknown, folder: boolean) {
+        const reason = Locator.isLocatorError(error) || FileChooser.isFileChooserError(error)
+          ? error.reason
+          : undefined
+        if (folder && !(yield* supports("upload.folders"))) {
+          return reason?._tag === "Unsupported" && reason.capability === "upload.folders"
+        }
+        return reason?._tag === "InvalidInput"
+      })
+
+      it.effect(
+        "refuses a folder on an input without webkitdirectory, before the input changes",
+        () =>
+          Effect.gen(function*() {
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() => `<input id="d" type="file" multiple>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const result = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.exit)
+              const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+              if (Exit.isSuccess(result)) return assert.fail(`Folder was set with ${JSON.stringify(chosen)}`)
+              const refused = Option.getOrThrow(Cause.findErrorOption(result.cause))
+              assert(yield* refusesKind(refused, true), String(refused))
+              assert.deepStrictEqual(chosen, [])
+            }))
+          }),
+        timeout
+      )
+
+      // Path.resolve removes the file/.. segment before native dispatch. A stat of the original spelling
+      // fails because the intermediate component is a file.
+      const relativeFile = `${path.relative(".", import.meta.filename)}/../${path.basename(import.meta.filename)}`
+      // Launched uploads keep an absolute path verbatim rather than resolving it through Path, unlike
+      // relative paths (resolved before native dispatch) and attached paths (always resolved through Path).
+      const absoluteFile = `${import.meta.filename}/../${path.basename(import.meta.filename)}`
+
+      it.effect(
+        "refuses a file on a webkitdirectory input, before the input changes",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              for (const given of [import.meta.filename, relativeFile]) {
+                const result = yield* page.locator("#d").setInputFiles(FileInput.local(given)).pipe(
+                  Effect.exit
+                )
+                const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+                if (Exit.isSuccess(result)) return assert.fail(`File was set with ${JSON.stringify(chosen)}`)
+                const refused = Option.getOrThrow(Cause.findErrorOption(result.cause))
+                assert(yield* refusesKind(refused, false), String(refused))
+                assert.deepStrictEqual(chosen, [])
+              }
+              const absoluteResult = yield* page.locator("#d").setInputFiles(FileInput.local(absoluteFile)).pipe(
+                Effect.exit
+              )
+              const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+              if (Exit.isSuccess(absoluteResult)) return assert.fail(`File was set with ${JSON.stringify(chosen)}`)
+              const refused = Option.getOrThrow(Cause.findErrorOption(absoluteResult.cause))
+              assert(
+                Locator.isLocatorError(refused) && refused.reason._tag === "FileUnreadable" &&
+                  refused.reason.path === absoluteFile,
+                String(refused)
+              )
+              assert.deepStrictEqual(chosen, [])
+            }))
+          }),
+        timeout
+      )
+
+      for (
+        const [kind, markup] of [
+          ["a folder for a chooser without webkitdirectory", `<input id="d" type="file" multiple>`],
+          ["a file for a webkitdirectory chooser", `<input id="d" type="file" webkitdirectory>`]
+        ] as const
+      ) {
+        it.effect(
+          `fails a chooser's handler given ${kind}, leaving the input unchanged`,
+          () =>
+            Effect.gen(function*() {
+              if (!(yield* supports("fileChooser"))) return
+              const folder = yield* folderOnDisk
+              const given = markup.includes("webkitdirectory") ? relativeFile : folder
+              const { url } = yield* fixture(() => markup)
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* newPage
+                yield* page.goto(url)
+                const decided = yield* Deferred.make<
+                  Exit.Exit<FileChooser.Decision, Effect.Error<ReturnType<ReturnType<typeof FileChooser.choose>>>>
+                >()
+                yield* FileChooser.handle(page, (chooser) =>
+                  FileChooser.choose(FileInput.local(given))(chooser).pipe(
+                    Effect.exit,
+                    Effect.tap((exit) => Deferred.succeed(decided, exit)),
+                    Effect.flatten
+                  ))
+                yield* page.locator("#d").click()
+                const result = yield* Deferred.await(decided)
+                const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+                if (Exit.isSuccess(result)) return assert.fail(`The chooser was given ${JSON.stringify(chosen)}`)
+                const refused = Option.getOrThrow(Cause.findErrorOption(result.cause))
+                assert(yield* refusesKind(refused, given === folder), String(refused))
+                assert.deepStrictEqual(chosen, [])
+              }))
+            }),
+          timeout
+        )
+      }
 
       for (const selector of ["#radio", "#label", "#descendant"]) {
         for (const [checked, trial] of [[true, false], [false, false], [true, true], [false, true]] as const) {
@@ -2565,7 +6317,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 )
                 yield* Effect.scoped(Effect.gen(function*() {
                   const page = yield* newPage
-                  yield* page.goto(url)
+                  yield* page.goto(url, { waitUntil: "load" })
                   const result = yield* page.locator(selector).uncheck({ trial }).pipe(Effect.exit)
                   assert.strictEqual(yield* page.locator("#radio").isChecked, checked)
                   assert.strictEqual(yield* page.locator("#clicks").readText, "0")
@@ -2648,10 +6400,43 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
-      // A label acts for its control, or the target is checkable itself, both ways. Every other kind is refused before
-      // any input, the same way for check and uncheck, so each is one of the engine's rules, checked once: `button`
-      // stands for the elements interactive by their tag, and `a`, `video` and `img` are interactive by an attribute,
-      // without which (`inert-link`, `inert-media`, `image`) the label acts
+      it.effect("label descendant geometry requires the parsed fixture", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { url, origin } = yield* fixture(() =>
+            `<script src="/parser-gate.js"></script><label><input id="box" type="checkbox"><span id="target">Toggle</span></label>`
+          )
+          const page = yield* newPage
+          const requested = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          yield* page.route(`${origin}/parser-gate.js`, () =>
+            Effect.gen(function*() {
+              yield* Deferred.succeed(requested, undefined)
+              yield* Deferred.await(release)
+              return yield* Route.fulfill(HttpServerResponse.text("", { contentType: "text/javascript" }))
+            }))
+          // Hold parsing at a real resource boundary, without a sleep or machine load.
+          yield* Effect.gen(function*() {
+            const navigation = yield* page.goto(url, { waitUntil: "domContentLoaded" }).pipe(Effect.forkScoped)
+            yield* Deferred.await(requested)
+            assert.isTrue(yield* page.evaluateInMainWorld(() => document.querySelector("#target") === null))
+            yield* Deferred.succeed(release, undefined)
+            yield* Fiber.join(navigation)
+            const width = yield* page.evaluateInMainWorld(() =>
+              document.querySelector("#target")!.getBoundingClientRect().width
+            )
+            assert.isAbove(width, 0)
+            yield* page.locator("#target").check()
+            assert.isTrue(yield* page.locator("#box").isChecked)
+          }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+        })), timeout)
+
+      // checkableForAction selects a target before the action direction is considered. Exercise each targeting rule
+      // once, with ordinary labels retaining both associations and directions. Own ARIA/native state and prevented
+      // input retain both directions too; the other kinds sample the same targeting branch with check.
+      // Wrapping missing/plain also exercise native label.control: a dangling or empty for attribute overrides a
+      // nested checkbox, unlike an ordinary wrapping label with no for attribute.
+      // `button` samples tag interactivity; `a`, `video` and `img` exercise attribute-based interactivity and their
+      // inert counterparts. Slot and DOM/composed-boundary rules have their own cases below.
       for (const association of ["explicit", "wrapping"] as const) {
         for (
           const kind of [
@@ -2678,9 +6463,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             "ancestor"
           ] as const
         ) {
-          const acts = ["ordinary", "inert-link", "inert-media", "image", "prevented", "own", "own-ancestor", "native"]
-            .includes(kind)
-          for (const checked of acts ? [true, false] : [true]) {
+          if (association === "wrapping" && !["ordinary", "missing", "plain"].includes(kind)) continue
+          const bothDirections = ["ordinary", "prevented", "own", "native"].includes(kind)
+          for (const checked of bothDirections ? [true, false] : [true]) {
             it.effect(
               `label descendant ${association} ${kind} ${checked ? "check" : "uncheck"}`,
               () =>
@@ -2745,7 +6530,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   )
                   yield* Effect.scoped(Effect.gen(function*() {
                     const page = yield* newPage
-                    yield* page.goto(url)
+                    yield* page.goto(url, { waitUntil: "domContentLoaded" })
                     const target = page.locator("#target")
                     // CDP accepts fractional viewport input; BiDi and WebKit require integer coordinates.
                     const roundsInput = (yield* Browser.Browser).info.protocol !== "cdp"
@@ -2779,15 +6564,15 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                         yield* action()
                         assert.strictEqual(yield* page.locator("#out").readText, "reset")
                       }
-                      if (!own) {
+                      if (!own && kind === "inert-link") {
+                        // A link stands for itself in reads, so it has no checked state to read
                         const error = yield* target.isChecked.pipe(Effect.flip)
                         assert(Locator.isLocatorError(error) && error.reason._tag === "WrongElement", String(error))
-                        const expectation = yield* target.pipe(
-                          Expect.toBeChecked,
-                          Deadline.within("1 second"),
-                          Effect.flip
-                        )
-                        assert(expectation instanceof Expect.ExpectationFailed, String(expectation))
+                      } else if (!own) {
+                        // Other descendants stand for the label's control in reads too
+                        const state = kind === "prevented" ? !checked : checked
+                        assert.strictEqual(yield* target.isChecked, state)
+                        yield* target.pipe(Expect.toBeChecked({ checked: state }), Deadline.within("1 second"))
                       } else assert.strictEqual(yield* page.locator("#box").isChecked, !checked)
                     } else {
                       for (const state of [false, true]) {
@@ -2847,7 +6632,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             for (const role of roles) {
               const target = page.locator(`#${role}`)
               for (const action of [target.check(), target.uncheck()]) {
@@ -2884,7 +6669,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               const target = page.locator("#target")
               for (const state of [false, true]) {
                 yield* page.evaluateInMainWorld((value: boolean) => {
@@ -2913,7 +6698,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#target").check()
               assert.strictEqual(yield* page.locator("#box").isChecked, true)
             }))
@@ -2932,7 +6717,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               const target = page.locator("#target")
               for (const checked of [true, false]) {
                 yield* page.evaluateInMainWorld((value: boolean) => {
@@ -2974,7 +6759,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               const target = page.locator("#target")
               for (const state of [false, true]) {
                 yield* page.evaluateInMainWorld((value: boolean) => {
@@ -3006,7 +6791,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               )
               yield* Effect.scoped(Effect.gen(function*() {
                 const page = yield* newPage
-                yield* page.goto(url)
+                yield* page.goto(url, { waitUntil: "load" })
                 const target = page.locator("#target")
                 yield* target.check()
                 assert.strictEqual(yield* page.locator("#box").isChecked, true)
@@ -3031,7 +6816,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               const target = page.locator("#target")
               yield* target.check()
               assert.strictEqual(yield* target.isChecked, true)
@@ -3051,6 +6836,286 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }),
         timeout
       )
+
+      for (const association of ["explicit", "wrapping"] as const) {
+        for (const target of ["label", "span"] as const) {
+          for (const checked of [true, false]) {
+            for (const mode of ["disabled-change", "disabled-correct", "enabled-change"] as const) {
+              it.effect(
+                `associated control enabled check ${association} ${target} ${checked ? "check" : "uncheck"} ${mode}`,
+                () =>
+                  Effect.gen(function*() {
+                    const initial = mode === "disabled-correct" ? checked : !checked
+                    const input = `<input id="box" type="checkbox" ${initial ? "checked" : ""} ${
+                      mode === "enabled-change" ? "" : "disabled"
+                    }>`
+                    const { url } = yield* fixture(() =>
+                      `${
+                        association === "explicit" ? input : ""
+                      }<label id="label" style="display:inline-block;padding:12px" ${
+                        association === "explicit" ? "for=\"box\"" : ""
+                      }>${
+                        association === "wrapping" ? input : ""
+                      }<span id="span">Toggle</span></label><p id="events"></p><script>
+                      const events = [];
+                      for (const type of ["pointerdown", "pointerup", "click"]) document.addEventListener(type, e => {
+                        events.push({ type, target: e.target.id, trusted: e.isTrusted });
+                        document.getElementById("events").textContent = JSON.stringify(events);
+                      }, true);
+                      </script>`
+                    )
+                    yield* Effect.scoped(Effect.gen(function*() {
+                      const page = yield* SharedContext.newPage
+                      yield* page.goto(url, { waitUntil: "load" })
+                      const selected = page.locator(`#${target}`)
+                      // An explicit label point keeps its nested span from becoming the hit target.
+                      const options = target === "label" ? { position: { x: 2, y: 2 } } : {}
+                      // Prepare the utility world and pointer geometry before observing disabled readiness.
+                      // Trial click deliberately ignores Enabled here and never sends input.
+                      yield* selected.click({ ...options, trial: true, checks: { enabled: false } })
+                      assert.strictEqual(yield* page.locator("#box").isChecked, initial)
+                      assert.strictEqual(yield* page.locator("#events").readText, "")
+                      const action = checked ? selected.check(options) : selected.uncheck(options)
+                      const error = mode === "disabled-change"
+                        ? yield* observesDisabled(selected, action).pipe(Effect.as(undefined))
+                        : yield* action.pipe(Effect.match({ onFailure: (error) => error, onSuccess: () => undefined }))
+                      const events = yield* page.locator("#events").readText
+                      const actual = yield* page.locator("#box").isChecked
+                      console.log(
+                        "associated-control-evidence",
+                        JSON.stringify({
+                          association,
+                          target,
+                          checked,
+                          mode,
+                          actual,
+                          events,
+                          error: error === undefined ? null : {
+                            tag: error._tag,
+                            reason: "reason" in error ? error.reason : undefined,
+                            diagnostics: error.diagnostics
+                          }
+                        })
+                      )
+                      if (mode === "disabled-change") {
+                        assert.strictEqual(actual, initial)
+                        // A disabled state source must block the checked gesture before page handlers see it.
+                        assert.strictEqual(events, "")
+                        assert.isUndefined(error)
+                      } else {
+                        assert.isUndefined(error)
+                        assert.strictEqual(actual, checked)
+                        if (mode === "disabled-correct") assert.strictEqual(events, "")
+                        else assert.include(events, "\"type\":\"pointerdown\"")
+                      }
+                    }))
+                  }),
+                timeout
+              )
+            }
+          }
+        }
+      }
+
+      for (const mode of ["fieldset", "legend", "aria", "target", "own", "override", "trial", "click"] as const) {
+        it.effect(`associated control enabled semantics ${mode}`, () =>
+          Effect.gen(function*() {
+            const control = `<input id="box" type="checkbox" ${mode === "aria" ? "aria-disabled=\"true\"" : ""} ${
+              ["own", "override", "trial", "click"].includes(mode) ? "disabled" : ""
+            }>`
+            const { url } = yield* fixture(() =>
+              `${
+                mode === "fieldset" || mode === "legend"
+                  ? `<fieldset disabled>${mode === "legend" ? "<legend>" : ""}${control}${
+                    mode === "legend" ? "</legend>" : ""
+                  }</fieldset>`
+                  : control
+              }
+              <label for="box"><span id="go" ${mode === "target" ? "role=\"group\" aria-disabled=\"true\"" : ""} ${
+                mode === "own"
+                  ? `role="checkbox" aria-checked="false" onclick="this.setAttribute('aria-checked', 'true')"`
+                  : ""
+              }>Toggle</span></label>
+              <output id="out"></output><script>document.addEventListener("pointerdown", () => out.textContent = "sent", true)</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const go = page.locator("#go")
+              // A completed trial establishes the engine and selected target's pointer readiness.
+              yield* go.click({ trial: true, checks: { enabled: false } })
+              assert.strictEqual(yield* page.locator("#box").isChecked, false)
+              assert.strictEqual(yield* page.locator("#out").readText, "")
+              // A click on a label waits for the control it stands for to be enabled, as check does
+              const blocked = ["fieldset", "aria", "target", "trial", "click"].includes(mode)
+              const action = mode === "click" ? go.click() : go.check({
+                checks: mode === "override" ? { enabled: false } : {},
+                trial: mode === "trial"
+              })
+              const error = blocked
+                ? yield* observesDisabled(go, action).pipe(Effect.as(undefined))
+                : yield* action.pipe(Effect.match({ onFailure: (error) => error, onSuccess: () => undefined }))
+              if (blocked) {
+                assert.isUndefined(error)
+                assert.strictEqual(yield* page.locator("#out").readText, "")
+              } else {
+                assert.strictEqual(yield* page.locator("#out").readText, "sent")
+                if (mode === "override") {
+                  assert(error !== undefined && "reason" in error && error.reason._tag === "StateUnchanged")
+                } else assert.isUndefined(error)
+              }
+            }))
+          }), timeout)
+      }
+
+      for (const change of ["disabled", "association", "enabled"] as const) {
+        it.effect(`associated control enabled dynamic ${change}`, () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="box" type="checkbox" ${
+                change === "enabled" ? "disabled" : ""
+              }><input id="other" type="checkbox" disabled>
+              <label id="label" for="box"><span id="go">Toggle</span></label>
+              <output id="out"></output><script>document.addEventListener("pointerdown", () => out.textContent = "sent", true)</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const go = page.locator("#go")
+              yield* go.click({ trial: true, checks: { enabled: false } })
+              assert.strictEqual(yield* page.locator("#box").isChecked, false)
+              assert.strictEqual(yield* page.locator("#out").readText, "")
+              assert(go instanceof LocatorImpl)
+              const input = go.owner.page.input
+              const original = input.withPermit
+              const waiting = yield* Deferred.make<void>()
+              const observation = yield* checkedReadiness(go, change !== "enabled")
+              yield* Effect.acquireRelease(
+                Effect.sync(() => {
+                  input.withPermit = (effect) => Effect.andThen(Deferred.succeed(waiting, undefined), original(effect))
+                }),
+                () =>
+                  Effect.sync(() => {
+                    input.withPermit = original
+                  })
+              )
+              const running = yield* original(Effect.gen(function*() {
+                const fiber = yield* go.check().pipe(Effect.forkScoped)
+                if (change === "enabled") yield* awaitDisabled(fiber, observation)
+                else yield* Deferred.await(waiting)
+                assert.strictEqual(yield* page.locator("#out").readText, "")
+                assert.strictEqual(yield* page.locator("#box").isChecked, false)
+                yield* page.evaluateInMainWorld((change: string) => {
+                  if (change === "association") (document.getElementById("label") as HTMLLabelElement).htmlFor = "other"
+                  else (document.getElementById("box") as HTMLInputElement).disabled = change === "disabled"
+                }, change)
+                return fiber
+              }))
+              if (change === "enabled") {
+                yield* Fiber.join(running)
+                assert.strictEqual(yield* page.locator("#box").isChecked, true)
+                assert.strictEqual(yield* page.locator("#out").readText, "sent")
+              } else {
+                const record = yield* awaitDisabled(running, observation)
+                yield* Fiber.interrupt(running)
+                assert.strictEqual(record.diagnostics().dispatch._tag, "NotSent")
+                assert.strictEqual(yield* page.locator("#out").readText, "")
+                assert.strictEqual(yield* page.locator("#box").isChecked, false)
+                assert.strictEqual(yield* page.locator("#other").isChecked, false)
+              }
+            }))
+          }), timeout)
+      }
+
+      // A button's disabled state covers what it contains, as the browser's delivery does.
+      it.effect("reads a span inside a disabled button as disabled", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<button disabled><span id="own">Own</span></button><fieldset disabled><button><span id="fieldset">Fieldset</span></button></fieldset><button><span id="enabled">Enabled</span></button>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            assert.isTrue(yield* page.locator("#enabled").isEnabled)
+            yield* page.locator("#enabled").pipe(Expect.toBeEnabled)
+            assert.isFalse(yield* page.locator("#own").isEnabled)
+            yield* page.locator("#own").pipe(Expect.toBeDisabled, Deadline.within("2 seconds"))
+            assert.isFalse(yield* page.locator("#fieldset").isEnabled)
+            const error = yield* page.locator("#fieldset").pipe(
+              Expect.toBeEnabled,
+              Deadline.within("200 millis"),
+              Effect.flip
+            )
+            assert(Deadline.isTimeout(error) || Expect.isExpectationFailed(error), String(error))
+          }))
+        }), timeout)
+
+      it.effect(
+        "click on a span inside a disabled button waits for Disabled, then lands",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="b" disabled onclick="${say("'clicked'")}"><span id="go">Go</span></button>${out}`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const go = page.locator("#go")
+              // A trial that skips Enabled prepares the engine and geometry without sending input.
+              yield* go.click({ trial: true, checks: { enabled: false } })
+              const observation = yield* checkedReadiness(go)
+              const running = yield* go.click().pipe(Effect.forkScoped)
+              yield* awaitDisabled(running, observation)
+              assert.strictEqual(yield* page.locator("#out").readText, "nothing yet")
+              yield* page.evaluateInMainWorld(() => {
+                ;(document.getElementById("b") as HTMLButtonElement).disabled = false
+              })
+              yield* Fiber.join(running)
+              assert.strictEqual(yield* page.locator("#out").readText, "clicked")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "reads a disabled option without borrowing an enclosing button's enabled state",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div role="button" id="outer"><select><option id="go" disabled>Unavailable</option></select></div>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              assert.isTrue(yield* page.locator("#outer").isEnabled)
+              assert.isFalse(yield* page.locator("#go").isEnabled)
+              yield* page.locator("#go").pipe(Expect.toBeDisabled, Deadline.within("2 seconds"))
+            }))
+          }),
+        timeout
+      )
+
+      for (const boundary of ["shadow root", "assigned slot"] as const) {
+        it.effect(`reads the disabled enclosing button through ${boundary}`, () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              boundary === "shadow root"
+                ? `<button id="b" disabled><span id="host"></span></button><script>
+                    document.getElementById("host").attachShadow({mode: "open"}).innerHTML = '<span id="go">Go</span>'
+                  </script>`
+                : `<div id="host"><span id="go">Go</span></div><script>
+                    document.getElementById("host").attachShadow({mode: "open"}).innerHTML = '<button id="b" disabled><slot></slot></button>'
+                  </script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              assert.isFalse(yield* page.locator("#b").isEnabled)
+              assert.isFalse(yield* page.locator("#go").isEnabled)
+              yield* page.locator("#go").pipe(Expect.toBeDisabled, Deadline.within("2 seconds"))
+            }))
+          }), timeout)
+      }
 
       // State belongs to the control; pointer input still belongs to the label.
       for (const association of ["explicit", "wrapping"] as const) {
@@ -3119,13 +7184,38 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 }
                 assert.strictEqual(yield* page.locator("#box").isChecked, !checked)
                 assert.strictEqual(yield* page.locator("#out").readText, "prevented true")
-                const read = yield* label.isChecked.pipe(Effect.flip)
-                assert(Locator.isLocatorError(read) && read.reason._tag === "WrongElement", String(read))
+                assert.strictEqual(yield* label.isChecked, !checked)
               }))
             }),
           timeout
         )
       }
+
+      it.effect("reads the state of the control a label stands for", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<label id="agree">Agree <input type="checkbox" checked></label><label id="name">Name <input value="Ada"></label>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            assert.isTrue(yield* page.locator("#agree").isChecked)
+            yield* page.locator("#name").pipe(Expect.toHaveValue("Ada"), Deadline.within("1 second"))
+          }))
+        }), timeout)
+
+      it.effect("sets the files of the input a label stands for", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<label id="upload">Upload <input type="file" onchange="${say("this.files[0].name")}"></label>${out}`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#upload").setInputFiles(FileInput.local(import.meta.filename))
+            yield* page.getByText(path.basename(import.meta.filename)).pipe(Expect.toBeVisible)
+          }))
+        }), timeout)
 
       it.effect("rejects labels without an associated checkable control", () =>
         Effect.gen(function*() {
@@ -3136,7 +7226,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             for (const id of ["missing", "text", "plain"]) {
               const label = page.locator(`#${id}`)
               for (const action of [label.check(), label.uncheck()]) {
@@ -3209,7 +7299,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               )
               yield* Effect.scoped(Effect.gen(function*() {
                 const page = yield* newPage
-                yield* page.goto(url)
+                yield* page.goto(url, { waitUntil: "load" })
                 const box = page.locator("#c")
                 assert.strictEqual(yield* box.isChecked, checked)
                 const result = yield* box[action]({ trial: true }).pipe(Effect.exit)
@@ -3257,7 +7347,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#d").dblclick()
             yield* page.getByText("double").pipe(Expect.toBeVisible)
             yield* page.locator("#h").hover()
@@ -3282,6 +7372,214 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             }
           }))
         }), timeout)
+
+      it.effect(
+        "taps a link whose navigation stays pending, sending its request and returning",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("input.touch"))) return
+            const served = yield* site
+            // The server doesn't answer the link until the case ends, so the navigation the tap starts stays pending
+            const release = yield* served.hold("/never-answers")
+            const page = yield* newPage
+            if (yield* supports("emulation.touch")) yield* page.emulate({ touch: true })
+            yield* page.goto(fixtureUrl(served.origin, `<a id="a" href="/never-answers">link</a>`), {
+              waitUntil: "load"
+            })
+            const tapped = yield* Effect.forkChild(Effect.exit(page.locator("#a").tap()))
+            const sent = yield* served.requested("/never-answers").pipe(Effect.timeoutOption("5 seconds"))
+            const returned = yield* Fiber.join(tapped).pipe(Effect.timeoutOption("5 seconds"))
+            assert(Option.isSome(sent), "the server never saw the link's request")
+            assert(Option.isSome(returned), "the tap didn't return")
+            yield* returned.value
+            // Chromium answers nothing sent to the page until the navigation has its response, the shared context's
+            // check of the page's storage among them
+            yield* release
+          }).pipe(Effect.scoped),
+        timeout
+      )
+
+      it.effect("clicks again once a navigation a click started is cancelled", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const release = yield* served.hold("/204")
+          const page = yield* newPage
+          yield* page.goto(
+            fixtureUrl(
+              served.origin,
+              `<a id="a" href="/204">link</a><button id="b" onclick="this.textContent = 'clicked'">button</button>`
+            ),
+            { waitUntil: "load" }
+          )
+          // The click returns while the navigation waits for its response; its guard's removal may still be on its way
+          yield* page.locator("#a").click().pipe(
+            Effect.timeoutOption("5 seconds"),
+            Effect.flatMap((returned) => Effect.sync(() => assert(Option.isSome(returned), "the click didn't return")))
+          )
+          yield* served.requested("/204")
+          // A 204 cancels the navigation: the page stays, and the removal arrives before the next click's guard
+          yield* release
+          yield* page.locator("#b").click()
+          yield* page.locator("#b").pipe(Expect.toHaveText("clicked"))
+        }).pipe(Effect.scoped), timeout)
+
+      it.effect(
+        "clicks with exactly the modifiers given while a modifier is held, then carries it again",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="m" onclick="${say("'shift ' + event.shiftKey")}">Modified</button>${out}`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.keyboard.hold("Shift")
+              // An empty list lifts the held Shift for the click, on every backend
+              yield* page.locator("#m").click({ modifiers: [] })
+              yield* page.getByText("shift false").pipe(Expect.toBeVisible)
+              const plain = page.locator("#m").click()
+              if (!(yield* supports("input.pointerModifiers"))) {
+                const error = yield* Effect.flip(plain)
+                assert(Locator.isLocatorError(error) && error.reason._tag === "Unsupported", String(error))
+                assert.strictEqual(error.reason.capability, "input.pointerModifiers")
+              } else {
+                yield* plain
+                yield* page.getByText("shift true").pipe(Expect.toBeVisible)
+              }
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "taps with one identifier for a first touch, 0 where the backend names it",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="t">Touch</button>${out}<script>const seen = []; const record = (event) => { const touch = event.type === 'touchstart' ? event.touches[0] : event.changedTouches[0]; seen.push({ type: event.type, identifier: touch.identifier }); ${
+                say("JSON.stringify(seen)")
+              } }; document.getElementById('t').addEventListener('touchstart', record); document.getElementById('t').addEventListener('touchend', record)</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const tapped = page.locator("#t").tap()
+              if (!(yield* supports("input.touch"))) {
+                const error = yield* Effect.flip(tapped)
+                assert(Locator.isLocatorError(error) && error.reason._tag === "Unsupported", String(error))
+                assert.strictEqual(error.reason.capability, "input.touch")
+                return
+              }
+              yield* tapped
+              yield* page.locator("#out").pipe(Expect.toContainText("touchend"))
+              const seen: ReadonlyArray<{ type: string; identifier: number }> = JSON
+                .parse(yield* page.locator("#out").readText)
+              // Over CDP the tap names its point's id, which Chromium reports as the identifier, so it names 0, as a
+              // first touch is numbered; WebDriver BiDi's pointer actions name no id, so Firefox numbers the touch itself
+              // and only the start and end agreeing is Strider's to keep.
+              const identifier = name === "Chromium" ? 0 : seen[0]?.identifier
+              assert.deepStrictEqual(seen.map(({ identifier, type }) => ({ type, identifier })), [
+                { type: "touchstart", identifier },
+                { type: "touchend", identifier }
+              ])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("selects a paragraph with a triple click", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<p id="p">First sentence here. Second sentence there.</p><p>Another paragraph.</p>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#p").click({ clickCount: 3 })
+            const selected = yield* page.evaluateInMainWorld(() => String(getSelection()).trim())
+            assert.strictEqual(selected, "First sentence here. Second sentence there.")
+          }))
+        }), timeout)
+
+      it.effect("clicks with the back and forward buttons where the backend can", () =>
+        Effect.gen(function*() {
+          // The page cancels mouseup, which keeps Chromium from going back or forward in its history
+          const { url } = yield* fixture(() =>
+            `<button id="b" style="width:100px;height:40px">Buttons</button><script>window.events = [];for (const type of ['mousedown', 'mouseup']) document.getElementById('b').addEventListener(type, (event) => { events.push(type + ' ' + event.button + ' ' + event.buttons); event.preventDefault() })</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const back = page.locator("#b").click({ button: "back" })
+            if (!(yield* supports("input.sideButtons"))) {
+              const error = yield* Effect.flip(back)
+              assert(Locator.isLocatorError(error) && error.reason._tag === "Unsupported", String(error))
+              assert.strictEqual(error.reason.capability, "input.sideButtons")
+              const held = yield* Effect.flip(Effect.scoped(page.mouse.hold("forward")))
+              assert(Mouse.isMouseError(held) && held.reason._tag === "Unsupported", String(held))
+              return
+            }
+            yield* back
+            yield* page.mouse.click({ x: 50, y: 20 }, { button: "forward" })
+            const events = yield* page.evaluateInMainWorld(() =>
+              (globalThis as unknown as { events: Array<string> }).events
+            )
+            assert.deepStrictEqual(events, ["mousedown 3 8", "mouseup 3 0", "mousedown 4 16", "mouseup 4 0"])
+          }))
+        }), timeout)
+
+      it.effect("moves in steps before a click's press", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<div id="b" style="position:absolute;left:100px;top:100px;width:40px;height:40px">Steps</div><script>window.events = [];addEventListener('mousemove', (event) => events.push('move ' + event.clientX + ' ' + event.clientY));addEventListener('mousedown', (event) => events.push('down ' + event.clientX + ' ' + event.clientY))</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.mouse.move({ x: 0, y: 0 })
+            yield* page.locator("#b").click({ position: { x: 20, y: 20 }, steps: 4 })
+            const events = yield* page.evaluateInMainWorld(() =>
+              (globalThis as unknown as { events: Array<string> }).events
+            )
+            assert.deepStrictEqual(events.slice(-5), [
+              "move 30 30",
+              "move 60 60",
+              "move 90 90",
+              "move 120 120",
+              "down 120 120"
+            ])
+          }))
+        }), timeout)
+
+      // A mouse has no pressure sensor, so its pointer events report 0.5 while a button is held and 0 otherwise
+      it.effect(
+        "reports a mouse's pointer pressure: 0.5 while a button is held, 0 otherwise",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<script>window.events = [];for (const type of ['pointerdown', 'pointermove', 'pointerup']) addEventListener(type, (event) => events.push(type + ' ' + event.buttons + ' ' + event.pressure))</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.mouse.move({ x: 10, y: 10 })
+              yield* Effect.scoped(Effect.gen(function*() {
+                yield* page.mouse.hold("left")
+                yield* page.mouse.move({ x: 20, y: 20 })
+              }))
+              const events = yield* page.evaluateInMainWorld(() =>
+                (globalThis as unknown as { events: Array<string> }).events
+              )
+              assert.deepStrictEqual(events, [
+                "pointermove 0 0",
+                "pointerdown 1 0.5",
+                "pointermove 1 0.5",
+                "pointerup 0 0"
+              ])
+            }))
+          }),
+        timeout
+      )
 
       it.effect("drags with pointer events, and with HTML drag where the backend can", () =>
         Effect.gen(function*() {
@@ -3326,7 +7624,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             yield* Effect.scoped(Effect.gen(function*() {
               const context = yield* Browser.newContext({ keyboardLayout: "de" })
               const page = yield* context.newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               const field = page.locator("#field")
               if (!(yield* supports("input.keyboardLayout"))) {
                 // A backend that types characters, not a layout's keys, refuses the keys only a layout has
@@ -3354,6 +7652,29 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               // A press is a character's strokes too
               yield* page.keyboard.press("@")
               yield* field.pipe(Expect.toHaveValue("zY@ê@"))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "finds test ids by its context's attribute, which a sibling context and relative locators keep apart",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<ul><li data-qa="row">QA <b data-qa="mark">q</b></li><li data-testid="row">Standard <b data-testid="mark">t</b></li></ul>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const configured = yield* (yield* Browser.newContext({ testIdAttribute: "data-qa" })).newPage
+              const sibling = yield* newPage
+              yield* configured.goto(url)
+              yield* sibling.goto(url)
+              yield* configured.getByTestId("row").pipe(Expect.toHaveText("QA q"))
+              yield* sibling.getByTestId("row").pipe(Expect.toHaveText("Standard t"))
+              // A relative locator reads the attribute of the context it is placed in
+              const marked = { has: Locator.relative.getByTestId("mark") }
+              yield* configured.locator("li").filter(marked).pipe(Expect.toHaveText("QA q"))
+              yield* sibling.locator("li").filter(marked).pipe(Expect.toHaveText("Standard t"))
             }))
           }),
         timeout
@@ -3389,14 +7710,91 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         }), timeout)
 
       it.effect(
-        "stops a click whose element was covered when the input arrived, and clicks again",
+        "refuses a drop and a synthetic drag with Unsupported when the native DragEvent constructor is missing",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div id="card" draggable="true" ondragstart="this.textContent = 'started'">Card</div><div id="zone" ondragover="event.preventDefault()" style="width:100px;height:100px">Zone</div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#zone").pipe(Expect.toBeVisible)
+            const removeConstructor = () => {
+              Object.defineProperty(globalThis, "DragEvent", { value: undefined, configurable: true })
+            }
+            if (yield* supports("isolatedWorlds")) yield* page.evaluate(removeConstructor)
+            else yield* page.evaluateInMainWorld(removeConstructor)
+            const error = yield* page.locator("#zone").drop({ data: { "text/plain": "hello" } }).pipe(Effect.flip)
+            assert.strictEqual(error._tag, "LocatorError")
+            if (error._tag === "LocatorError") assert.strictEqual(error.reason._tag, "Unsupported")
+            // A synthetic drag needs the same constructors, and is refused before its dragstart
+            const drag = yield* page.locator("#card").dragTo(page.locator("#zone"), { html: "synthetic" }).pipe(
+              Effect.flip
+            )
+            assert(Locator.isLocatorError(drag) && drag.reason._tag === "Unsupported", String(drag))
+            assert.strictEqual(yield* page.locator("#card").readText, "Card")
+          })),
+        timeout
+      )
+
+      it.effect("drops files and data onto an element, a local file read by the library", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<div id="zone" ondragenter="this.dataset.entered = 'yes'" ondragover="event.preventDefault()" ondrop="event.preventDefault(); const t = event.dataTransfer; const files = [...t.files]; Promise.all(files.map((f) => f.text())).then((texts) => document.getElementById('dropped').textContent = [this.dataset.entered, event.isTrusted, ...files.map((f, i) => f.name + ':' + f.type + ':' + (texts[i].includes('every request ends without an HTTP response') ? 'local' : texts[i])), t.getData('text/plain'), t.getData('text/uri-list')].join(' '))" style="width:100px;height:100px;background:gray"><span>Z</span></div><p id="dropped">nothing yet</p>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#zone").drop({
+              files: [
+                FileInput.bytes("notes.txt", "text/plain", new TextEncoder().encode("hello")),
+                FileInput.local(`${import.meta.dirname}/navigationFailure.ts`)
+              ],
+              data: { "text/plain": "card-7", "text/uri-list": "https://example.com/" }
+            })
+            yield* page.locator("#dropped").pipe(
+              Expect.toHaveText(
+                "yes false notes.txt:text/plain:hello navigationFailure.ts:video/mp2t:local card-7 https://example.com/"
+              )
+            )
+          }))
+        }), timeout)
+
+      it.effect(
+        "fails a drop the element refuses, after dragleave, and refuses input it can't drop",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div id="wall" ondragenter="document.getElementById('log').textContent += 'enter '" ondragleave="document.getElementById('log').textContent += 'leave '" ondrop="document.getElementById('log').textContent += 'drop '" style="width:100px;height:100px;background:black"></div><p id="log"></p>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const wall = page.locator("#wall")
+              // Neither is sent: the page sees no events
+              const empty = yield* wall.drop({}).pipe(Effect.flip)
+              assert(Locator.isLocatorError(empty) && empty.reason._tag === "InvalidInput", String(empty))
+              const remote = yield* wall.drop({ files: FileInput.remote(FilePath.Remote.make("/srv/upload.txt")) })
+                .pipe(Effect.flip)
+              assert(Locator.isLocatorError(remote) && remote.reason._tag === "InvalidInput", String(remote))
+              assert.strictEqual(yield* page.locator("#log").readText, "")
+              const refused = yield* wall.drop({ data: { "text/plain": "x" } }).pipe(Effect.flip)
+              assert(Locator.isLocatorError(refused) && refused.reason._tag === "DropRefused", String(refused))
+              yield* page.locator("#log").pipe(Expect.toHaveText("enter leave"))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "retries a covered click when the pointer move also changes the history entry",
         () =>
           Effect.gen(function*() {
             // The overlay appears when the pointer moves over the button, after the checks passed
             const { url } = yield* fixture(() =>
               `<div style="position:relative"><button id="b" onclick="window.clicks = (window.clicks ?? 0) + 1; ${
                 say("'clicked ' + window.clicks")
-              }" onmousemove="if (!window.covered) { window.covered = true; const o = document.getElementById('o'); o.style.display = 'block'; setTimeout(() => o.style.display = 'none', 300) }">Pay</button><div id="o" onclick="${
+              }" onmousemove="if (!window.covered) { window.covered = true; history.pushState(null, '', '#saving'); const o = document.getElementById('o'); o.style.display = 'block'; setTimeout(() => o.style.display = 'none', 300) }">Pay</button><div id="o" onclick="${
                 say("'overlay clicked'")
               }" style="display:none;position:absolute;inset:0;background:white">Saving</div></div>${out}`
             )
@@ -3404,6 +7802,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               const page = yield* newPage
               yield* page.goto(url)
               yield* page.locator("#b").click()
+              assert.strictEqual(yield* page.locator("#out").readText, "clicked 1")
               yield* page.getByText("clicked 1").pipe(Expect.toBeVisible)
             }))
           }),
@@ -3417,7 +7816,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#i").focus()
             yield* Effect.scoped(Effect.gen(function*() {
               yield* page.keyboard.hold("Shift")
@@ -3439,6 +7838,429 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      it.effect(
+        "reports a modifier's location on its keydown: left for the named modifiers, right for AltGraph",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="i"><p id="log"></p><script>const log = document.getElementById('log'); addEventListener('keydown', (e) => log.textContent += e.key + ':' + e.location + ' ')</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#i").focus()
+              for (const key of ["Shift", "Control", "Alt", "Meta"]) yield* page.keyboard.press(key)
+              const altGraph = page.keyboard.press("AltGraph")
+              if (!(yield* supports("input.keyboardLayout"))) {
+                // A backend without a layout's keys, as stock WebKit's Automation, has no AltGraph key, and refuses it
+                const error = yield* Effect.flip(altGraph)
+                assert(Keyboard.isKeyboardError(error) && error.reason._tag === "Unsupported", String(error))
+                assert.strictEqual(error.reason.capability, "input.keyboardLayout")
+              } else {
+                yield* altGraph
+              }
+              const expected = {
+                Chromium: "Shift:1 Control:1 Alt:1 Meta:1 AltGraph:2",
+                // WebDriver BiDi has no AltGraph key, so Firefox gets no event for it
+                Firefox: "Shift:1 Control:1 Alt:1 Meta:1",
+                // Stock WebKit names Meta's keydown neither by key nor by place, only its keyup
+                WebKit: "Shift:1 Control:1 Alt:1 Unidentified:0"
+              }[name]
+              assert.strictEqual((yield* page.locator("#log").readText).trim(), expected)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "presses a key by its code: a right-hand modifier, the keypad with Num Lock on, and media keys where sent",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="i"><p id="log"></p><script>const log = document.getElementById('log'); addEventListener('keydown', (e) => log.textContent += e.key + ':' + e.code + ':' + e.location + (e.shiftKey ? '+S' : '') + ' ')</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const field = page.locator("#i")
+              yield* field.focus()
+              yield* page.keyboard.press("ControlRight")
+              yield* page.keyboard.press("a")
+              yield* Effect.scoped(Effect.gen(function*() {
+                // A right-hand modifier held is Shift to the keys pressed under it
+                yield* page.keyboard.hold("ShiftRight")
+                yield* page.keyboard.press("b")
+              }))
+              for (const key of ["Numpad1", "NumpadAdd"]) yield* page.keyboard.press(key)
+              const numpadEnter = page.keyboard.press("NumpadEnter")
+              if (!(yield* supports("input.keyboardLayout"))) {
+                // Stock WebKit's Automation has one Enter key, the main one
+                const error = yield* Effect.flip(numpadEnter)
+                assert(Keyboard.isKeyboardError(error) && error.reason._tag === "Unsupported", String(error))
+                assert.strictEqual(error.reason.capability, "input.keyboardLayout")
+              } else {
+                yield* numpadEnter
+              }
+              yield* page.keyboard.press("Enter")
+              yield* field.pipe(Expect.toHaveValue("aB1+"))
+              const mute = page.keyboard.press("AudioVolumeMute")
+              if (!(yield* supports("input.mediaKeys"))) {
+                const error = yield* Effect.flip(mute)
+                assert(Keyboard.isKeyboardError(error) && error.reason._tag === "Unsupported", String(error))
+                assert.strictEqual(error.reason.capability, "input.mediaKeys")
+              } else {
+                yield* mute
+              }
+              const expected = {
+                Chromium:
+                  "Control:ControlRight:2 a:KeyA:0 Shift:ShiftRight:2+S B:KeyB:0+S 1:Numpad1:3 +:NumpadAdd:3 Enter:NumpadEnter:3 Enter:Enter:0 AudioVolumeMute:AudioVolumeMute:0",
+                // WebDriver's own key table places its Enter, the keypad's, at the left (location 1)
+                Firefox:
+                  "Control:ControlRight:2 a:KeyA:0 Shift:ShiftRight:2+S B:KeyB:0+S 1:Numpad1:3 +:NumpadAdd:3 Enter:NumpadEnter:1 Enter:Enter:0",
+                WebKit:
+                  "Control:ControlRight:2 a:KeyA:0 Shift:ShiftRight:2+S B:KeyB:0+S 1:Numpad1:3 +:NumpadAdd:3 Enter:Enter:0"
+              }[name]
+              assert.strictEqual((yield* page.locator("#log").readText).trim(), expected)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "presses a letter's code on its context's layout as the key the layout puts there",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="i"><p id="log"></p><script>const log = document.getElementById('log'); addEventListener('keydown', (e) => log.textContent += e.key + ':' + e.code + ' ')</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const context = yield* Browser.newContext({ keyboardLayout: "fr" })
+              const page = yield* context.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#i").focus()
+              const pressed = page.keyboard.press("KeyW", { modifiers: ["Shift"] })
+              if (!(yield* fullySupports("input.keyboardLayout"))) {
+                // A backend that sends characters, not places, has no way to put Z on the French layout's KeyW
+                const error = yield* Effect.flip(pressed)
+                assert(Keyboard.isKeyboardError(error) && error.reason._tag === "Unsupported", String(error))
+                assert.strictEqual(error.reason.capability, "input.keyboardLayout")
+                // A code where a US keyboard types the same key is sent
+                yield* page.keyboard.press("KeyE")
+                yield* page.locator("#i").pipe(Expect.toHaveValue("e"))
+                return
+              }
+              yield* pressed
+              yield* page.locator("#i").pipe(Expect.toHaveValue("Z"))
+              assert.strictEqual((yield* page.locator("#log").readText).trim(), "Shift:ShiftLeft Z:KeyW")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("keeps a shifted physical code at its place or refuses it before input", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="i"><p id="log"></p><script>addEventListener('keydown', e => document.getElementById('log').textContent += e.key + ':' + e.code + ' ')</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({ keyboardLayout: "de" })
+            const page = yield* context.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const field = page.locator("#i")
+            yield* field.focus()
+            const press = page.keyboard.press("Digit2", { modifiers: ["Shift"] })
+            const located = field.press("Digit2", { modifiers: ["Shift"] })
+            if (yield* fullySupports("input.keyboardLayout")) {
+              yield* press
+              yield* located
+              assert.strictEqual(
+                (yield* page.locator("#log").readText).trim(),
+                "Shift:ShiftLeft \":Digit2 Shift:ShiftLeft \":Digit2"
+              )
+            } else {
+              const results = [yield* Effect.result(press), yield* Effect.result(located)]
+              const held = yield* Effect.scoped(Effect.gen(function*() {
+                yield* page.keyboard.hold("ShiftRight")
+                return yield* Effect.result(page.keyboard.hold("Digit2"))
+              }))
+              assert.deepStrictEqual(
+                [...results, held].map((result) =>
+                  result._tag === "Failure" &&
+                  (Keyboard.isKeyboardError(result.failure) || Locator.isLocatorError(result.failure)) &&
+                  result.failure.reason._tag === "Unsupported"
+                ),
+                [true, true, true],
+                "press, Locator.press, and hold must refuse the shifted code"
+              )
+            }
+          }))
+        }), timeout)
+
+      it.effect("holds a physical code with the same shifted key as press", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="i"><p id="log"></p><script>for (const type of ['keydown', 'keyup']) addEventListener(type, e => { if(e.code === 'KeyA') document.getElementById('log').textContent += type + ':' + e.key + ':' + e.code + ' ' })</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#i").focus()
+            yield* page.keyboard.hold("ShiftRight")
+            yield* page.keyboard.press("KeyA")
+            const held = yield* page.keyboard.hold("KeyA")
+            yield* held.release
+            assert.strictEqual(
+              (yield* page.locator("#log").readText).trim(),
+              "keydown:A:KeyA keyup:A:KeyA keydown:A:KeyA keyup:A:KeyA"
+            )
+          }))
+        }), timeout)
+
+      it.effect("keeps both modifier sides held until each side releases", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="i"><p id="log"></p><script>for (const type of ['keydown', 'keyup']) addEventListener(type, e => { if(e.key === 'Shift') document.getElementById('log').textContent += type + ':' + e.code + ' ' })</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#i").focus()
+            const left = yield* page.keyboard.hold("ShiftLeft")
+            if (!(yield* supports("input.modifierSides"))) {
+              // A backend that tracks a held key by its value refuses the other side before sending it
+              const error = yield* Effect.flip(page.keyboard.hold("ShiftRight"))
+              assert(Keyboard.isKeyboardError(error) && error.reason._tag === "Unsupported", String(error))
+              assert.strictEqual(error.reason.capability, "input.modifierSides")
+              yield* left.release
+              assert.strictEqual((yield* page.locator("#log").readText).trim(), "keydown:ShiftLeft keyup:ShiftLeft")
+              return
+            }
+            const right = yield* page.keyboard.hold("ShiftRight")
+            yield* page.keyboard.press("KeyA")
+            yield* right.release
+            yield* left.release
+            assert.strictEqual(
+              (yield* page.locator("#log").readText).trim(),
+              "keydown:ShiftLeft keydown:ShiftRight keyup:ShiftRight keyup:ShiftLeft"
+            )
+          }))
+        }), timeout)
+
+      it.effect("keeps a held right-hand modifier when the same key is pressed again", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="i"><p id="log"></p><script>for (const type of ['keydown', 'keyup']) addEventListener(type, e => document.getElementById('log').textContent += type + ':' + e.key + ':' + e.code + ':' + e.location + ' ')</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#i").focus()
+            const held = yield* page.keyboard.hold("ShiftRight")
+            yield* page.keyboard.press("ShiftRight")
+            yield* page.keyboard.press("KeyA")
+            yield* held.release
+            const events = (yield* page.locator("#log").readText).trim().split(" ")
+            const shifts = events.filter((event) => event.includes(":Shift:"))
+            assert.deepStrictEqual(
+              shifts.filter((event) => event !== `${event.split(":")[0]}:Shift:ShiftRight:2`),
+              [],
+              events.join(" ")
+            )
+            assert.deepStrictEqual(
+              [shifts[0], shifts.at(-1), events.filter((event) => event.includes(":KeyA:"))],
+              ["keydown:Shift:ShiftRight:2", "keyup:Shift:ShiftRight:2", ["keydown:A:KeyA:0", "keyup:A:KeyA:0"]],
+              events.join(" ")
+            )
+          }))
+        }), timeout)
+
+      it.effect(
+        "checks both modifier sides introduced by one press before sending input",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="i"><p id="log"></p><script>for (const type of ['keydown', 'keyup']) addEventListener(type, e => document.getElementById('log').textContent += type + ':' + e.code + ' ')</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const field = page.locator("#i")
+              yield* field.focus()
+              const keyboard = yield* Effect.result(page.keyboard.press("ShiftRight", { modifiers: ["Shift"] }))
+              const locator = yield* Effect.result(field.press("ShiftRight", { modifiers: ["Shift"] }))
+              if (yield* supports("input.modifierSides")) {
+                assert.strictEqual(keyboard._tag, "Success")
+                assert.strictEqual(locator._tag, "Success")
+                assert.strictEqual(
+                  (yield* page.locator("#log").readText).trim(),
+                  "keydown:ShiftLeft keydown:ShiftRight keyup:ShiftRight keyup:ShiftLeft " +
+                    "keydown:ShiftLeft keydown:ShiftRight keyup:ShiftRight keyup:ShiftLeft"
+                )
+              } else {
+                assert.deepStrictEqual(
+                  [keyboard, locator].map((result) =>
+                    result._tag === "Failure" &&
+                    (Keyboard.isKeyboardError(result.failure) || Locator.isLocatorError(result.failure)) &&
+                    result.failure.reason._tag === "Unsupported" &&
+                    result.failure.reason.capability === "input.modifierSides"
+                  ),
+                  [true, true],
+                  "both press APIs must refuse the sides introduced by modifiers"
+                )
+                assert.strictEqual(yield* page.locator("#log").readText, "")
+              }
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("marks a keydown for a key already held as a repeat", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="i"><p id="log"></p><script>const log = document.getElementById('log'); addEventListener('keydown', (e) => log.textContent += e.key + ':' + e.repeat + ' ')</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#i").focus()
+            yield* Effect.scoped(Effect.gen(function*() {
+              yield* page.keyboard.hold("a")
+              yield* page.keyboard.press("a")
+            }))
+            yield* page.keyboard.press("a")
+            // Stock WebKit's Automation sends the keys held, not strokes, so a key already down sends no keydown
+            assert.strictEqual(
+              (yield* page.locator("#log").readText).trim(),
+              name === "WebKit" ? "a:false a:false" : "a:false a:true a:false"
+            )
+          }))
+        }), timeout)
+
+      it.effect(
+        "gives a pressed modifier its own flag on its keydown and not its keyup, as a held one",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="i"><p id="log"></p><script>const log = document.getElementById('log'); for (const type of ['keydown', 'keyup']) addEventListener(type, (e) => log.textContent += e.type + ':' + e.key + ':' + e.metaKey + ' ')</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#i").focus()
+              yield* page.keyboard.press("Meta")
+              yield* Effect.scoped(Effect.gen(function*() {
+                const meta = yield* page.keyboard.hold("Meta")
+                yield* meta.release
+              }))
+              // Stock WebKit names Meta's keydown Unidentified (see the location case above)
+              const meta = name === "WebKit" ? "Unidentified" : "Meta"
+              assert.strictEqual(
+                (yield* page.locator("#log").readText).trim(),
+                `keydown:${meta}:true keyup:Meta:false keydown:${meta}:true keyup:Meta:false`
+              )
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("reads isEditable using the action and expectation rules", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="text"><input id="date" type="date"><textarea id="readonly" readonly></textarea>
+             <fieldset disabled><input id="disabled"></fieldset>
+             <div contenteditable><span id="inherited">edit</span><span id="off" contenteditable="false">off</span></div>
+             <input id="aria" aria-readonly="true"><input id="case" aria-readonly="TRUE">
+             <div aria-readonly="true"><input id="readonlyAncestor"></div>
+             <div aria-disabled="true"><input id="ariaDisabled"></div>
+             <input id="inert" inert><input id="hidden" hidden>
+             <div id="inertEdit" contenteditable inert>edit</div><div id="hiddenEdit" contenteditable hidden>edit</div>
+             <select id="select"></select><input id="checkbox" type="checkbox"><div id="role" role="textbox"></div>
+             <input id="readonlyColor" type="color" readonly><input id="readonlyRange" type="range" readonly>
+             <input id="readonlyText" readonly><input id="readonlyDate" type="date" readonly>
+             <p class="two">a</p><p class="two">b</p>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // The readonly attribute applies only to text-like, date and time, and number inputs.
+            for (
+              const id of [
+                "text",
+                "date",
+                "inherited",
+                "case",
+                "inert",
+                "hidden",
+                "readonlyAncestor",
+                "readonlyColor",
+                "readonlyRange"
+              ]
+            ) {
+              assert.isTrue(yield* page.locator(`#${id}`).isEditable, id)
+            }
+            // The engine follows the native property: WebKit can suppress editability here.
+            for (const id of ["inertEdit", "hiddenEdit"]) {
+              const native = yield* page.evaluateInMainWorld((id) => document.getElementById(id)!.isContentEditable, id)
+              assert.strictEqual(yield* page.locator(`#${id}`).isEditable, native, id)
+            }
+            for (
+              const id of [
+                "readonly",
+                "readonlyText",
+                "readonlyDate",
+                "disabled",
+                "off",
+                "aria",
+                "ariaDisabled",
+                "select",
+                "checkbox",
+                "role"
+              ]
+            ) {
+              assert.isFalse(yield* page.locator(`#${id}`).isEditable, id)
+            }
+            for (const [selector, tag] of [["#absent", "NoMatch"], [".two", "StrictViolation"]] as const) {
+              const error = yield* page.locator(selector).isEditable.pipe(Effect.flip)
+              assert(Locator.isLocatorError(error) && error.reason._tag === tag, String(error))
+            }
+            yield* page.evaluateInMainWorld(() => {
+              document.querySelector<HTMLInputElement>("#text")!.readOnly = true
+            })
+            assert.isFalse(yield* page.locator("#text").isEditable)
+          }))
+        }), timeout)
+
+      it.effect(
+        "fills a readonly color or range input, and refuses a readonly text or date input",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="color" type="color" value="#000000" readonly>
+             <input id="range" type="range" value="10" readonly>
+             <input id="text" value="old" readonly><input id="date" type="date" value="2020-01-01" readonly>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#color").fill("#ff0000").pipe(Deadline.within("1 second"))
+              assert.strictEqual(yield* page.locator("#color").readValue, "#ff0000")
+              yield* page.locator("#range").fill("42").pipe(Deadline.within("1 second"))
+              assert.strictEqual(yield* page.locator("#range").readValue, "42")
+              yield* page.locator("#color").pipe(Expect.toBeEditable)
+              for (const [id, value, old] of [["text", "new", "old"], ["date", "2021-02-03", "2020-01-01"]] as const) {
+                const error = yield* page.locator(`#${id}`).fill(value).pipe(Deadline.within("1 second"), Effect.flip)
+                assert(Deadline.isTimeout(error), String(error))
+                assert(
+                  error.history.some((entry) => (entry.value as { _tag: string })._tag === "ReadOnly"),
+                  id
+                )
+                assert.strictEqual(yield* page.locator(`#${id}`).readValue, old)
+              }
+            }))
+          }),
+        timeout
+      )
+
       it.effect("reads one match at once: text, value, html, attributes, states", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>
@@ -3446,7 +8268,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const p = page.locator("#p")
             assert.strictEqual(yield* p.readText, "Hello there")
             assert.strictEqual(yield* p.readHtml, `<p id="p" data-state="ready">Hello <b>there</b></p>`)
@@ -3495,6 +8317,973 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect("expects exact computed roles and retries role mutations", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<button id="implicit" hidden>Save</button><div id="explicit" role="switch checkbox"></div><div id="later"></div><custom-control id="no-role"></custom-control><div id="ordinary"></div><span class="many"></span><span class="many"></span>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#implicit").pipe(Expect.toHaveRole("button"))
+            yield* Expect.toHaveRole(page.locator("#explicit"), "switch")
+            yield* page.locator("#ordinary").pipe(Expect.toHaveRole("generic"))
+            const waiting = yield* page.locator("#later").pipe(Expect.toHaveRole("button"), Effect.forkChild)
+            yield* page.evaluateInMainWorld(() => {
+              setTimeout(() => document.querySelector("#later")!.setAttribute("role", "button"), 100)
+            })
+            yield* Fiber.join(waiting)
+            for (
+              const [selector, role, observed] of [
+                ["#explicit", "checkbox", "switch"],
+                ["#implicit", "Button", "button"],
+                ["#no-role", "button", ""],
+                ["#absent", "button", { matches: 0 }],
+                [".many", "button", { matches: 2 }]
+              ] as const
+            ) {
+              const error = yield* page.locator(selector).pipe(
+                Expect.toHaveRole(role),
+                Deadline.within("300 millis"),
+                Effect.flip
+              )
+              assert(Expect.isExpectationFailed(error), String(error))
+              assert.strictEqual(error.condition, `to have the role ${JSON.stringify(role)}`)
+              for (const entry of error.history) assert.deepStrictEqual(entry.value, observed)
+              assert.deepStrictEqual(error.last, Option.fromNullishOr(error.history.at(-1)))
+            }
+          }))
+        }), timeout)
+
+      it.effect("computes roles with presentational conflict resolution and inheritance", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<p id="d">Details</p><h2 id="described" role="none" aria-describedby="d">Title</h2><button id="focusable" role="none switch">Go</button><ul role="none"><li id="owned">Item</li></ul><h3 id="decimal-tabindex" role="none" tabindex="0.5" data-tabindex-case>Decimal</h3>
+            <h3 id="trailing-tabindex" role="none" tabindex="2abc" data-tabindex-case>Trailing</h3>
+            <h3 id="ascii-tabindex" role="none" tabindex="&#9;&#10;&#12;&#13; +2abc" data-tabindex-case>ASCII</h3>
+            <h3 id="negative-tabindex" role="none" tabindex="-2tail" data-tabindex-case>Negative</h3>
+            <h3 id="nbsp-tabindex" role="none" tabindex="&#160;2" data-tabindex-case>NBSP</h3>
+            <h3 id="empty-tabindex" role="none" tabindex="" data-tabindex-case>Empty</h3>
+            <h3 id="blank-tabindex" role="none" tabindex="&#9; " data-tabindex-case>Blank</h3>
+            <h3 id="sign-tabindex" role="none" tabindex="+" data-tabindex-case>Sign</h3>
+            <h3 id="sign-space-tabindex" role="none" tabindex="- 2" data-tabindex-case>Sign space</h3>
+            <h3 id="no-digits-tabindex" role="none" tabindex=".5" data-tabindex-case>No digits</h3>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // Native parsing and focus are checked independently of the role expectation.
+            const focus = yield* page.evaluateInMainWorld(() =>
+              Array.from(document.querySelectorAll<HTMLElement>("[data-tabindex-case]"), (element) => {
+                element.focus()
+                const focused = document.activeElement === element
+                element.blur()
+                return { id: element.id, tabIndex: element.tabIndex, focused }
+              })
+            )
+            assert.deepStrictEqual(focus, [
+              { id: "decimal-tabindex", tabIndex: 0, focused: true },
+              { id: "trailing-tabindex", tabIndex: 2, focused: true },
+              { id: "ascii-tabindex", tabIndex: 2, focused: true },
+              { id: "negative-tabindex", tabIndex: -2, focused: true },
+              ...["nbsp", "empty", "blank", "sign", "sign-space", "no-digits"].map((id) => ({
+                id: `${id}-tabindex`,
+                tabIndex: -1,
+                focused: false
+              }))
+            ])
+            for (const { id, focused } of focus) {
+              yield* page.locator(`#${id}`).pipe(Expect.toHaveRole(focused ? "heading" : "none"))
+            }
+            // A global ARIA attribute or focusability overrides a presentational role with the implicit one, and
+            // a list item in a presentational list inherits its role (ARIA 1.2, presentational roles).
+            yield* page.locator("#described").pipe(Expect.toHaveRole("heading"))
+            yield* page.locator("#focusable").pipe(Expect.toHaveRole("button"))
+            yield* page.locator("#owned").pipe(Expect.toHaveRole("none"))
+            yield* page.getByRole("heading", { name: "Title" }).pipe(Expect.toHaveCount(1))
+            yield* page.getByRole("button", { name: "Go" }).pipe(Expect.toHaveCount(1))
+            const snapshot = yield* page.locator("#described").snapshot()
+            assert.deepStrictEqual(snapshot.root.role, { _tag: "Aria", role: "heading" })
+          }))
+        }), timeout)
+
+      it.effect("shares presentation boundaries with role queries and snapshots", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<p id="description">Details</p>
+            <ul role="presentation"><li id="plain">Flattened<button>Nested button</button><ul><li id="nested">Nested item</li></ul></li><li id="explicit" role="treeitem">Explicit</li><li id="focus" tabindex="-1">Focusable</li><li id="global" aria-describedby="description">Described</li><li id="local" aria-level="2">Local</li></ul>
+            <ul role="presentation" aria-label="Named list"><li id="named">Named child</li></ul>
+            <table role="none"><caption id="caption">Flat caption</caption><tbody><tr><td id="cell">Flat cell</td></tr></tbody></table>
+            <h2 id="local-heading" role="presentation" aria-level="2">Flat heading</h2>
+            <p id="prohibited" role="none" aria-label="Ignored">Paragraph</p>
+            <h2 id="deprecated" role="none" aria-disabled="true">Deprecated global</h2>
+            <button id="disabled" disabled tabindex="0" role="none">Disabled</button>
+            <h2 id="invalid-tabindex" tabindex="invalid" role="none">Invalid tabindex</h2>
+            <fieldset id="role-fieldset" disabled><legend><button id="legend-control" role="none" tabindex="0">Legend control</button></legend><button id="fieldset-control" role="none" tabindex="0">Fieldset control</button><x-role-control id="fieldset-custom" role="none" tabindex="0"></x-role-control></fieldset>
+            <x-role-control id="custom-disabled" disabled role="none" tabindex="0"></x-role-control>
+            <x-role-control id="custom-enabled" role="none" tabindex="0"></x-role-control>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              customElements.define(
+                "x-role-control",
+                class extends HTMLElement {
+                  static formAssociated = true
+                  constructor() {
+                    super()
+                    this.attachInternals()
+                  }
+                }
+              )
+            })
+            const disabled = yield* page.evaluateInMainWorld(() =>
+              ["legend-control", "fieldset-control", "fieldset-custom", "custom-disabled", "custom-enabled"].map((id) =>
+                document.getElementById(id)!.matches(":disabled")
+              )
+            )
+            assert.deepStrictEqual(disabled, [false, true, true, true, false])
+            for (
+              const [id, role] of [
+                ["plain", "presentation"],
+                ["nested", "listitem"],
+                ["explicit", "treeitem"],
+                ["focus", "listitem"],
+                ["global", "listitem"],
+                ["local", "presentation"],
+                ["named", "listitem"],
+                ["cell", "none"],
+                ["caption", "none"],
+                ["local-heading", "presentation"],
+                ["prohibited", "none"],
+                ["deprecated", "none"],
+                ["disabled", "none"],
+                ["invalid-tabindex", "none"],
+                ["legend-control", "button"],
+                ["fieldset-control", "none"],
+                ["fieldset-custom", "none"],
+                ["custom-disabled", "none"],
+                ["custom-enabled", ""]
+              ] as const
+            ) {
+              yield* page.locator(`#${id}`).pipe(Expect.toHaveRole(role), Deadline.within("1 second"))
+            }
+            yield* page.getByRole("listitem").pipe(Expect.toHaveCount(4))
+            yield* page.getByRole("button", { name: "Nested button" }).pipe(Expect.toHaveCount(1))
+            yield* page.getByRole("treeitem", { name: "Explicit" }).pipe(Expect.toHaveCount(1))
+            const snapshot = yield* page.snapshot()
+            const nodes = [...snapshot.refs.values()]
+            assert.strictEqual(
+              nodes.filter((node) => node.role._tag === "Aria" && node.role.role === "listitem").length,
+              4
+            )
+            assert.isFalse(nodes.some((node) =>
+              node.role._tag === "Aria" && ["cell", "row", "rowgroup", "table", "heading"].includes(node.role.role)
+            ))
+            yield* page.evaluateInMainWorld(() => {
+              document.querySelector("#plain")!.parentElement!.setAttribute("aria-describedby", "description")
+            })
+            yield* page.locator("#plain").pipe(Expect.toHaveRole("listitem"))
+            const changed = yield* page.locator("#plain").snapshot()
+            assert.deepStrictEqual(changed.root.role, { _tag: "Aria", role: "listitem" })
+            yield* page.evaluateInMainWorld(() => {
+              document.querySelector<HTMLFieldSetElement>("#role-fieldset")!.disabled = false
+              document.querySelector("#custom-enabled")!.setAttribute("disabled", "")
+            })
+            yield* page.locator("#fieldset-control").pipe(Expect.toHaveRole("button"))
+            yield* page.locator("#fieldset-custom").pipe(Expect.toHaveRole(""))
+            yield* page.locator("#custom-enabled").pipe(Expect.toHaveRole("none"))
+          }))
+        }), timeout)
+      it.effect(
+        "expects accessible names with normalized strings, regex flags and typed evidence",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<span id="label" hidden>  Save   changes </span><button id="named" aria-labelledby="label">Ignored</button><button id="hidden" hidden aria-label="Secret"></button><label for="field">Email address</label><input id="field"><button class="many">One</button><button class="many">Two</button>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const named = page.locator("#named")
+              yield* named.pipe(Expect.toHaveAccessibleName("  Sa\u200bve\n cha\u00adnges  "))
+              yield* Expect.toHaveAccessibleName(named, /save changes/, { ignoreCase: true })
+              yield* named.pipe(Expect.toHaveAccessibleName(/SAVE CHANGES/i))
+              yield* named.pipe(Expect.toHaveAccessibleName("SAVE CHANGES", { ignoreCase: true }))
+              yield* page.locator("#hidden").pipe(Expect.toHaveAccessibleName(""))
+              yield* page.getByRole("button", { name: "Secret", includeHidden: true }).pipe(
+                Expect.toHaveAccessibleName("")
+              )
+              yield* page.locator("#field").pipe(Expect.toHaveAccessibleName("Email address"))
+              // Wait for a real mismatching engine round before changing the label.
+              const impl = named as LocatorImpl
+              assert(impl instanceof LocatorImpl)
+              const adapter = impl.owner.runtime.model.adapter
+              const original = adapter.evaluate
+              const initial = yield* Deferred.make<void>()
+              const evaluate: typeof original = (realm, call) =>
+                original(realm, call).pipe(
+                  Effect.tap((result) => {
+                    const arg = call.arguments[0]
+                    if (
+                      call.functionDeclaration !== Engine.run || arg?._tag !== "Value" || arg.value.type !== "string"
+                    ) {
+                      return Effect.void
+                    }
+                    const request = JSON.parse(arg.value.value) as Engine.Request
+                    if (request.op !== "expect" || request.expectation._tag !== "AccessibleName") return Effect.void
+                    assert(result._tag === "Value" && result.value.type === "string")
+                    const response = JSON.parse(result.value.value) as Engine.Response
+                    if (response._tag !== "Expected" || response.passed) return Effect.void
+                    assert.strictEqual(response.observed, "Save changes")
+                    return Deferred.succeed(initial, undefined)
+                  })
+                )
+              yield* Effect.scoped(Effect.gen(function*() {
+                yield* Effect.acquireRelease(
+                  Effect.sync(() => Object.assign(adapter, { evaluate })),
+                  () => Effect.sync(() => Object.assign(adapter, { evaluate: original }))
+                )
+                const pending = yield* named.pipe(Expect.toHaveAccessibleName("Updated"), Effect.forkChild)
+                yield* Effect.raceFirst(
+                  Deferred.await(initial),
+                  Fiber.join(pending).pipe(
+                    Effect.andThen(Effect.die(new Error("Name expectation passed before mutation")))
+                  )
+                )
+                assert.strictEqual(pending.pollUnsafe(), undefined)
+                yield* page.evaluateInMainWorld(() => {
+                  document.querySelector("#label")!.textContent = "Updated"
+                })
+                yield* Fiber.join(pending)
+              }))
+              for (
+                const [locator, expected, options, observed] of [
+                  [named, /updated/i, { ignoreCase: false }, "Updated"],
+                  [named, "updated", undefined, "Updated"],
+                  [named, /Updated  /, undefined, "Updated"],
+                  [page.locator("#missing"), "", undefined, { matches: 0 }],
+                  [page.locator(".many"), /One/, undefined, { matches: 2 }]
+                ] as const
+              ) {
+                const error = yield* locator.pipe(
+                  Expect.toHaveAccessibleName(expected, options),
+                  Deadline.within("300 millis"),
+                  Effect.flip
+                )
+                assert(Expect.isExpectationFailed(error), String(error))
+                // A transport deadline can precede every response; immediate engine checks cover exact observations.
+                assert.deepStrictEqual(
+                  error.history.map((entry) => entry.value),
+                  error.history.length === 0 ? [] : [observed]
+                )
+                assert.deepStrictEqual(error.last, Option.fromNullishOr(error.history.at(-1)))
+              }
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "expects accessible descriptions from the first source that applies and isn't the name",
+        () =>
+          Effect.gen(function*() {
+            // aria-describedby beats aria-description beats a title that isn't the name; a hidden reference counts.
+            const { url } = yield* fixture(() =>
+              `<span id="hint" hidden>Hidden  hint</span><span id="second">Second</span><button id="referenced" aria-describedby="hint second" aria-description="Ignored" title="Ignored">Save</button><button id="attribute" aria-description="From attribute" title="Ignored">Go</button><button id="titled" title="Tooltip">Act</button><button id="title-name" title="Only title"></button><button id="hidden" hidden aria-description="Secret"></button><div id="region" role="region" aria-label="Panel" aria-describedby="second"></div><button id="unresolved" aria-describedby="missing" aria-description="Fallback">X</button><input id="value-name" type="submit" value="Send" title="Tooltip"><input id="value-description" type="submit" aria-label="Send form" value="Send" title="Ignored"><span id="empty-hint"></span><button id="empty-describedby" aria-describedby="empty-hint" aria-description="Fallback">Save</button><button id="empty-description" aria-description="" title="Fallback">Save</button><table id="caption-table" aria-label="Revenue" title="Tooltip"><caption>Quarterly totals</caption><tr><td>42</td></tr></table><table id="empty-caption" aria-label="Costs" title="Tooltip"><caption></caption><tr><td>42</td></tr></table><table title="Table hint"><caption>Sales</caption><tr><td>42</td></tr></table><input type="submit" title="Submit hint"><input id="send" type="submit" aria-labelledby="send" value="Dispatch" title="Dispatch hint"><style>#owning::before { content: "Prefix " }</style><details open><summary id="owning" role="button" aria-owns="owned">Details</summary></details><div id="owned">Owned</div><details open><summary id="summary-hint" role="button" title="Summary hint">Details</summary></details><details><summary id="plain-summary">Shipping</summary>Free</details><details><summary id="titled-summary" title="Show shipping">Shipping</summary>Free</details><details><summary id="labelled-summary" aria-label="Toggle shipping">Shipping</summary>Free</details><span id="ref-other">Wrong</span><span id="ref-hint" aria-labelledby="ref-other" aria-describedby="ref-other">Hint</span><button id="reference" aria-describedby="ref-hint">Save</button><p id="prohibited" title="Paragraph hint">Text</p><button class="many" title="One">A</button><button class="many" title="Two">B</button>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const referenced = page.locator("#referenced")
+              yield* referenced.pipe(Expect.toHaveAccessibleDescription("Hidden hint Second"))
+              yield* Expect.toHaveAccessibleDescription(referenced, "hidden HINT second", { ignoreCase: true })
+              yield* referenced.pipe(Expect.toHaveAccessibleDescription(/^hidden hint/, { ignoreCase: true }))
+              yield* page.locator("#attribute").pipe(Expect.toHaveAccessibleDescription("From attribute"))
+              yield* page.locator("#titled").pipe(Expect.toHaveAccessibleDescription("Tooltip"))
+              yield* page.locator("#title-name").pipe(Expect.toHaveAccessibleName("Only title"))
+              yield* page.locator("#title-name").pipe(Expect.toHaveAccessibleDescription(""))
+              yield* page.locator("#hidden").pipe(Expect.toHaveAccessibleDescription(""))
+              yield* page.locator("#region").pipe(Expect.toHaveAccessibleDescription("Second"))
+              yield* page.locator("#unresolved").pipe(Expect.toHaveAccessibleDescription("Fallback"))
+              // A button input's value is its description only when it isn't its name.
+              yield* page.locator("#value-name").pipe(Expect.toHaveAccessibleDescription("Tooltip"))
+              yield* page.locator("#value-description").pipe(Expect.toHaveAccessibleDescription("Send"))
+              // The first source that applies wins even when it's empty.
+              yield* page.locator("#empty-describedby").pipe(Expect.toHaveAccessibleDescription(""))
+              yield* page.locator("#empty-description").pipe(Expect.toHaveAccessibleDescription(""))
+              yield* page.getByRole("table", { name: "Revenue" }).pipe(
+                Expect.toHaveAccessibleDescription("Quarterly totals")
+              )
+              yield* page.getByRole("table", { name: "Costs" }).pipe(Expect.toHaveAccessibleDescription(""))
+              // A source that gave the name, directly or through a self reference, isn't also the description.
+              yield* page.getByRole("table", { name: "Sales" }).pipe(Expect.toHaveAccessibleDescription("Table hint"))
+              yield* page.getByRole("button", { name: "Submit" }).pipe(
+                Expect.toHaveAccessibleDescription("Submit hint")
+              )
+              yield* page.getByRole("button", { name: "Dispatch" }).pipe(
+                Expect.toHaveAccessibleDescription("Dispatch hint")
+              )
+              yield* page.locator("#summary-hint").pipe(Expect.toHaveAccessibleName("Details"))
+              yield* page.locator("#summary-hint").pipe(Expect.toHaveAccessibleDescription("Summary hint"))
+              // A summary without a role describes itself by its content only when aria-label or aria-labelledby named it.
+              yield* page.locator("#plain-summary").pipe(Expect.toHaveAccessibleDescription(""))
+              // A summary named by its content is described by its title.
+              yield* page.locator("#titled-summary").pipe(Expect.toHaveAccessibleName("Shipping"))
+              yield* page.locator("#titled-summary").pipe(Expect.toHaveAccessibleDescription("Show shipping"))
+              yield* page.locator("#labelled-summary").pipe(Expect.toHaveAccessibleDescription("Shipping"))
+              yield* page.getByRole("button", { name: "Only title" }).pipe(Expect.toHaveAccessibleDescription(""))
+              yield* page.locator("#prohibited").pipe(Expect.toHaveAccessibleDescription("Paragraph hint"))
+              // A referenced element's own aria-labelledby and aria-describedby aren't followed.
+              yield* page.locator("#reference").pipe(Expect.toHaveAccessibleDescription("Hint"))
+              // A summary's description reads its content as its name does.
+              const owning = page.locator("#owning")
+              yield* owning.pipe(Expect.toHaveAccessibleName("Prefix Details Owned"))
+              yield* page.evaluateInMainWorld(() => {
+                document.querySelector("#owning")!.setAttribute("aria-label", "Toggle")
+              })
+              yield* owning.pipe(Expect.toHaveAccessibleDescription("Prefix Details Owned"))
+              yield* page.locator("#titled").pipe(Expect.toHaveAccessibleDescription("Other", { not: true }))
+              yield* page.evaluateInMainWorld(() => {
+                document.querySelector("#second")!.textContent = "Updated"
+              })
+              yield* referenced.pipe(Expect.toHaveAccessibleDescription("Hidden hint Updated"))
+              for (
+                const [locator, expected, options, observed] of [
+                  [page.locator("#titled"), "Other", undefined, "Tooltip"],
+                  [page.locator("#titled"), /tooltip/i, { ignoreCase: false }, "Tooltip"],
+                  [page.locator("#titled"), "Tooltip", { not: true }, "Tooltip"],
+                  [page.locator("#missing"), "", { not: true }, { matches: 0 }],
+                  [page.locator(".many"), "Three", { not: true }, { matches: 2 }]
+                ] as const
+              ) {
+                const error = yield* locator.pipe(
+                  Expect.toHaveAccessibleDescription(expected, options),
+                  Deadline.within("300 millis"),
+                  Effect.flip
+                )
+                assert(Expect.isExpectationFailed(error), String(error))
+                assert.deepStrictEqual(
+                  error.history.map((entry) => entry.value),
+                  error.history.length === 0 ? [] : [observed]
+                )
+              }
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "matches roles by accessible description, with exact covering name and description",
+        () =>
+          Effect.gen(function*() {
+            // aria-describedby (whitespace collapsed), aria-description, the title fallback, and a hidden element.
+            const { url } = yield* fixture(() =>
+              `<span id="hint">Removes   the\n draft</span><button aria-describedby="hint">Delete</button><button aria-description="Removes the file">Delete file</button><button title="Archives the draft">Archive</button><button hidden aria-description="Secret">Hidden</button><button>Plain</button>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const button = (options: Locator.RoleOptions) => page.getByRole("button", options)
+              yield* button({ description: "the DRAFT" }).pipe(Expect.toHaveText(["Delete", "Archive"]))
+              yield* button({ description: "removes  the draft" }).pipe(Expect.toHaveText(["Delete"]))
+              yield* button({ description: "Removes the draft", exact: true }).pipe(Expect.toHaveText(["Delete"]))
+              yield* button({ description: "removes the draft", exact: true }).pipe(Expect.toHaveCount(0))
+              // exact covers the description even when the name is a RegExp, and the name when both are strings.
+              yield* button({ name: /Delete/, description: "Removes", exact: true }).pipe(Expect.toHaveCount(0))
+              yield* button({ name: "delete", description: "Removes the file", exact: true }).pipe(
+                Expect.toHaveCount(0)
+              )
+              yield* button({ description: /^Removes the (draft|file)$/ }).pipe(
+                Expect.toHaveText(["Delete", "Delete file"])
+              )
+              yield* button({ description: /removes/ }).pipe(Expect.toHaveCount(0))
+              yield* button({ name: "Delete", description: "file" }).pipe(Expect.toHaveText(["Delete file"]))
+              yield* button({ name: "Archive", description: "file" }).pipe(Expect.toHaveCount(0))
+              yield* button({ description: "Secret" }).pipe(Expect.toHaveCount(0))
+              yield* button({ description: "Secret", includeHidden: true }).pipe(Expect.toHaveText(["Hidden"]))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps hidden accessible description fallbacks separate from the name",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button hidden title="Tooltip"></button><table hidden><caption>Caption</caption></table>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const counts = yield* Effect.all([
+                page.getByRole("button", { name: "Tooltip", description: "Tooltip", includeHidden: true }).count,
+                page.getByRole("table", { name: "Caption", description: "Caption", includeHidden: true }).count
+              ], { concurrency: 1 })
+              assert.deepStrictEqual(counts, [0, 0])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps accessible description name sources separate across includeHidden modes",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<button title="Tooltip"><span hidden>Hidden name</span></button>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const visibleName = page.getByRole("button", { name: "Tooltip", exact: true })
+              const hiddenDescription = page.getByRole("button", {
+                name: "Hidden name",
+                description: "Tooltip",
+                exact: true,
+                includeHidden: true
+              })
+              const counts = yield* Effect.all([
+                hiddenDescription.count,
+                visibleName.and(hiddenDescription).count,
+                hiddenDescription.and(visibleName).count
+              ], { concurrency: 1 })
+              assert.deepStrictEqual(counts, [1, 1, 1])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "expects accessible error messages only while the element is invalid",
+        () =>
+          Effect.gen(function*() {
+            // aria-invalid other than absent, empty or false (any case), or failed native validation, reads
+            // aria-errormessage's references, hidden ones included.
+            const { url } = yield* fixture(() =>
+              `<span id="required" hidden>Required</span><span id="field">field</span><input id="invalid" aria-invalid="true" aria-errormessage="required field"><input id="upper" aria-invalid="FALSE" aria-errormessage="required"><input id="blank" aria-invalid=" " aria-errormessage="required"><input id="spelling" aria-invalid="spelling" aria-errormessage="required"><input id="other" aria-invalid="yes" aria-errormessage="required"><input id="valid" aria-errormessage="required"><input id="native" type="email" aria-errormessage="field"><div id="group" role="radiogroup" aria-invalid="true" aria-errormessage="field"></div><input id="padded" aria-invalid=" false " aria-errormessage="required"><input id="native-false" required aria-invalid="false" aria-errormessage="required">`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const invalid = page.locator("#invalid")
+              yield* invalid.pipe(Expect.toHaveAccessibleErrorMessage("Required field"))
+              yield* Expect.toHaveAccessibleErrorMessage(invalid, "required FIELD", { ignoreCase: true })
+              yield* invalid.pipe(Expect.toHaveAccessibleErrorMessage(/^Required/))
+              for (const id of ["#upper", "#blank", "#valid", "#native"]) {
+                yield* page.locator(id).pipe(Expect.toHaveAccessibleErrorMessage(""))
+              }
+              yield* page.locator("#spelling").pipe(Expect.toHaveAccessibleErrorMessage("Required"))
+              yield* page.locator("#other").pipe(Expect.toHaveAccessibleErrorMessage("Required"))
+              yield* page.locator("#group").pipe(Expect.toHaveAccessibleErrorMessage("field"))
+              // Only an exact false, in any case, is false: a padded one is an unknown token, so invalid.
+              yield* page.locator("#padded").pipe(Expect.toHaveAccessibleErrorMessage("Required"))
+              yield* page.locator("#native-false").pipe(Expect.toHaveAccessibleErrorMessage("Required"))
+              yield* page.locator("#valid").pipe(Expect.toHaveAccessibleErrorMessage("Required", { not: true }))
+              yield* page.locator("#native").fill("not an address")
+              yield* page.locator("#native").pipe(Expect.toHaveAccessibleErrorMessage("field"))
+              for (
+                const [locator, expected, options, observed] of [
+                  [page.locator("#upper"), "Required", undefined, ""],
+                  [invalid, /required/, { ignoreCase: false }, "Required field"],
+                  [invalid, "Required field", { not: true }, "Required field"],
+                  [page.locator("input"), "", { not: true }, { matches: 9 }]
+                ] as const
+              ) {
+                const error = yield* locator.pipe(
+                  Expect.toHaveAccessibleErrorMessage(expected, options),
+                  Deadline.within("300 millis"),
+                  Effect.flip
+                )
+                assert(Expect.isExpectationFailed(error), String(error))
+                assert.deepStrictEqual(
+                  error.history.map((entry) => entry.value),
+                  error.history.length === 0 ? [] : [observed]
+                )
+              }
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "expects no accessible name where the element's role prohibits naming",
+        () =>
+          Effect.gen(function*() {
+            // Roles such as an explicit generic, paragraph and code cannot be named, so their author label is not
+            // their name.
+            const { url } = yield* fixture(() =>
+              `<div id="generic" role="generic" aria-label="Region">Text</div><p id="paragraph" aria-labelledby="reference">Text</p><code id="code" title="Snippet">x</code><span id="reference" aria-label="Reference override">Reference text</span><p id="override" role="button" aria-label="Allowed">Ignored</p><button id="content"><strong>Confirm</strong><code>code</code></button><button id="referenced" aria-labelledby="reference">Ignored</button><label for="native"><span>Native label</span></label><input id="native">`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              for (const id of ["#generic", "#paragraph", "#code"]) {
+                yield* page.locator(id).pipe(Expect.toHaveAccessibleName(""))
+              }
+              yield* page.getByRole("generic", { name: "Region", exact: true }).pipe(Expect.toHaveCount(0))
+              yield* page.getByRole("paragraph", { name: "Reference override", exact: true }).pipe(
+                Expect.toHaveCount(0)
+              )
+              yield* page.getByRole("code", { name: "Snippet", exact: true }).pipe(Expect.toHaveCount(0))
+              yield* page.getByRole("button", { name: "Allowed", exact: true }).pipe(Expect.toHaveCount(1))
+              yield* page.locator("#override").pipe(Expect.toHaveAccessibleName("Allowed"))
+              yield* page.getByRole("button", { name: "Confirmcode", exact: true }).pipe(Expect.toHaveCount(1))
+              yield* page.locator("#content").pipe(Expect.toHaveAccessibleName("Confirmcode"))
+              yield* page.getByRole("button", { name: "Reference override", exact: true }).pipe(Expect.toHaveCount(1))
+              yield* page.locator("#referenced").pipe(Expect.toHaveAccessibleName("Reference override"))
+              yield* page.getByRole("textbox", { name: "Native label", exact: true }).pipe(Expect.toHaveCount(1))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "expects computed CSS with exact strings, regex flags and pseudo-elements",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<style>#css { color: rgb(12, 34, 56); --label: Alpha  Beta } #css::before { content: "before" }</style><p id="css">CSS</p>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const target = page.locator("#css")
+              yield* Expect.toHaveCSS(target, "color", "rgb(12, 34, 56)")
+              yield* target.pipe(Expect.toHaveCSS("--label", "Alpha  Beta"))
+              yield* target.pipe(Expect.toHaveCSS("--label", /^alpha  beta$/ig))
+              yield* target.pipe(Expect.toHaveCSS("content", "\"before\"", { pseudo: "before" }))
+              yield* target.pipe(Expect.toHaveCSS("--label", "Alpha Beta", { not: true }))
+              yield* target.pipe(Expect.toHaveCSS("color", " rgb(12, 34, 56) ", { not: true }))
+              const error = yield* target.pipe(
+                Expect.toHaveCSS("color", "red"),
+                Deadline.within("1500 millis"),
+                Effect.flip
+              )
+              assert(Expect.isExpectationFailed(error), String(error))
+              assert.deepStrictEqual(error.history.map((entry) => entry.value), ["rgb(12, 34, 56)"])
+              assert.deepStrictEqual(error.last, Option.some(error.history[0]!))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps the first observation of an expectation whose round's reply comes after the deadline",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<p id="css" style="color: rgb(12, 34, 56)">CSS</p>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const locator = page.locator("#css") as LocatorImpl
+              const adapter = locator.owner.runtime.model.adapter
+              const original = adapter.evaluate
+              let instrumented = false
+              yield* Effect.acquireRelease(
+                Effect.sync(() => {
+                  const evaluate: typeof original = (realm, call) => {
+                    const argument = call.arguments[0]
+                    if (
+                      instrumented || call.functionDeclaration !== Engine.run ||
+                      argument?._tag !== "Value" || argument.value.type !== "string" ||
+                      (JSON.parse(argument.value.value) as Engine.Request).op !== "expect"
+                    ) {
+                      return original(realm, call)
+                    }
+                    instrumented = true
+                    return original(realm, {
+                      ...call,
+                      functionDeclaration: `async function(request) {
+                        const original = globalThis.getComputedStyle;
+                        globalThis.getComputedStyle = function(...args) {
+                          const result = original.apply(this, args);
+                          globalThis.getComputedStyle = original;
+                          setTimeout(() => {
+                            const end = Date.now() + 2500;
+                            while (Date.now() < end) {}
+                            document.documentElement.dataset.stalled = "yes";
+                          }, 50);
+                          return result;
+                        };
+                        try { return await (${Engine.run})(request); }
+                        finally { globalThis.getComputedStyle = original; }
+                      }`
+                    })
+                  }
+                  Object.assign(adapter, { evaluate })
+                }),
+                () =>
+                  Effect.sync(() => {
+                    Object.assign(adapter, { evaluate: original })
+                  })
+              )
+              const error = yield* page.locator("#css").pipe(
+                Expect.toHaveCSS("color", "red"),
+                Deadline.within("1500 millis"),
+                Effect.flip
+              )
+              assert(Expect.isExpectationFailed(error), String(error))
+              assert.deepStrictEqual(error.history.map((entry) => entry.value), ["rgb(12, 34, 56)"])
+              assert.strictEqual(instrumented, true)
+              assert.deepStrictEqual(yield* page.locator("html").readAttribute("data-stalled"), Option.some("yes"))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "expects JavaScript properties in the page's own world with deep equality",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<div id="js">JS</div><input type="checkbox" checked>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.evaluateInMainWorld(() => {
+                Object.assign(document.getElementById("js")!, {
+                  foo: { a: 1, when: new Date(0), list: [1, "two", null] },
+                  empty: null,
+                  keyed: new Map([[{ id: 1 }, "ready"]])
+                })
+              })
+              const target = page.locator("#js")
+              yield* target.pipe(
+                Expect.toHaveJSProperty("foo", { a: 1, when: new Date(0), list: [1, "two", null] })
+              )
+              yield* Expect.toHaveJSProperty(target, "foo.when", new Date(0))
+              yield* target.pipe(Expect.toHaveJSProperty("empty", null))
+              yield* target.pipe(Expect.toHaveJSProperty("missing", undefined))
+              yield* target.pipe(Expect.toHaveJSProperty("foo.a.deeper", undefined))
+              yield* target.pipe(Expect.toHaveJSProperty("foo", { a: 1 }, { not: true }))
+              yield* page.getByRole("checkbox").pipe(Expect.toHaveJSProperty("checked", true))
+              yield* target.pipe(
+                Expect.toHaveJSProperty("keyed", new Map([[{ id: 1 }, "ready"]])),
+                Deadline.within("1 second")
+              )
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "Checks.mutation observes a DOM change made inside a JavaScript property getter",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<div id="js">JS</div>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.evaluateInMainWorld(() => {
+                const element = document.getElementById("js")!
+                let reads = 0
+                Object.defineProperty(element, "ready", {
+                  get() {
+                    if (++reads === 1) {
+                      element.setAttribute("data-ready", "true")
+                      return false
+                    }
+                    return true
+                  }
+                })
+                Object.defineProperty(element, "reads", { get: () => reads })
+              })
+              yield* page.locator("#js").pipe(
+                Expect.toHaveJSProperty("ready", true),
+                Expect.withChecks(Expect.Checks.mutation(page)),
+                Deadline.within("5 seconds")
+              )
+              assert.strictEqual(
+                yield* page.evaluateInMainWorld(() =>
+                  (document.getElementById("js") as unknown as { reads: number }).reads
+                ),
+                2
+              )
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("retries a JavaScript property until a page timer sets it", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<div id="js">JS</div><script>setTimeout(() => { document.getElementById("js").ready = { at: new Date(5) } }, 300)</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#js").pipe(Expect.toHaveJSProperty("ready", { at: new Date(5) }))
+          }))
+        }), timeout)
+
+      it.effect(
+        "fails a JavaScript property mismatch at the deadline with the received value or match count",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<p id="one">One</p><p>Two</p>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.evaluateInMainWorld(() => {
+                Object.assign(document.getElementById("one")!, { foo: { a: 1 } })
+              })
+              const mismatch = yield* page.locator("#one").pipe(
+                Expect.toHaveJSProperty("foo", { a: 2 }),
+                Deadline.within("1 second"),
+                Effect.flip
+              )
+              assert(Expect.isExpectationFailed(mismatch), String(mismatch))
+              assert(mismatch.history.length > 0)
+              for (const entry of mismatch.history) assert.deepStrictEqual(entry.value, { a: 1 })
+              const negated = yield* page.locator("#one").pipe(
+                Expect.toHaveJSProperty("foo", { a: 1 }, { not: true }),
+                Deadline.within("1 second"),
+                Effect.flip
+              )
+              assert(Expect.isExpectationFailed(negated), String(negated))
+              assert.deepStrictEqual(negated.last.pipe(Option.map((entry) => entry.value)), Option.some({ a: 1 }))
+              for (const [selector, matches] of [["#missing", 0], ["p", 2]] as const) {
+                const error = yield* page.locator(selector).pipe(
+                  Expect.toHaveJSProperty("foo", undefined, { not: true }),
+                  Deadline.within("1 second"),
+                  Effect.flip
+                )
+                assert(Expect.isExpectationFailed(error), String(error))
+                assert(error.history.length > 0)
+                for (const entry of error.history) assert.deepStrictEqual(entry.value, { matches })
+              }
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("retries computed CSS after an initial mismatch, including negation", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<p id="css" style="color: red">CSS</p><button onclick="setTimeout(() => document.getElementById('css').style.color = 'blue', 300)">Change</button>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.getByRole("button").click()
+            yield* page.locator("#css").pipe(Expect.toHaveCSS("color", "rgb(255, 0, 0)", { not: true }))
+            yield* page.reload()
+            yield* page.getByRole("button").click()
+            yield* page.locator("#css").pipe(Expect.toHaveCSS("color", "rgb(0, 0, 255)"))
+          }))
+        }), timeout)
+
+      it.effect(
+        "requires one CSS match even under negation and retains match-count evidence",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<p>One</p><p>Two</p>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              for (const [selector, matches] of [["#missing", 0], ["p", 2]] as const) {
+                const error = yield* page.locator(selector).pipe(
+                  Expect.toHaveCSS("color", "red", { not: true }),
+                  Deadline.within("1500 millis"),
+                  Effect.flip
+                )
+                assert(Expect.isExpectationFailed(error), String(error))
+                for (const entry of error.history) assert.deepStrictEqual(entry.value, { matches })
+                assert.deepStrictEqual(error.last, Option.fromNullishOr(error.history.at(-1)))
+              }
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "expects raw classes, ordered class arrays and class changes with failure evidence",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div id="raw" class=" foo  bar "></div><div id="ordered" class="foo bar"></div><div id="empty" class=""></div><div id="missing"></div><svg class="icon active"></svg><ul><li class="first"></li><li class="second"></li></ul>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#raw").pipe(Expect.toHaveClass(" foo  bar "))
+              yield* Expect.toHaveClass(page.locator("#raw"), /^ foo  bar $/g)
+              yield* page.locator("svg").pipe(Expect.toHaveClass(/icon/))
+              yield* page.locator("#empty").pipe(Expect.toHaveClass(""))
+              yield* page.locator("#missing").pipe(Expect.toHaveClass(""))
+              yield* page.locator("li").pipe(Expect.toHaveClass(["first", /second/g]))
+              yield* page.locator(".absent").pipe(Expect.toHaveClass([]))
+              for (
+                const [selector, expected, observed] of [
+                  ["#raw", "foo bar", " foo  bar "],
+                  ["#ordered", "bar foo", "foo bar"],
+                  [".absent", "", { matches: 0 }],
+                  ["li", /first/, { matches: 2 }],
+                  ["li", ["second", "first"], ["first", "second"]],
+                  ["li", ["first"], ["first", "second"]]
+                ] as const
+              ) {
+                const error = yield* page.locator(selector).pipe(
+                  Expect.toHaveClass(expected),
+                  Deadline.within("500 millis"),
+                  Effect.flip
+                )
+                assert(Expect.isExpectationFailed(error), String(error))
+                for (const entry of error.history) {
+                  assert.deepStrictEqual(entry.value, observed)
+                }
+                assert.deepStrictEqual(error.last, Option.fromNullishOr(error.history.at(-1)))
+                assert(error.condition.startsWith("to have the class "))
+              }
+              yield* page.evaluateInMainWorld(() => {
+                setTimeout(() => document.querySelector("#raw")!.setAttribute("class", "ready"), 100)
+              })
+              yield* page.locator("#raw").pipe(Expect.toHaveClass(/^ready$/g))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "expects contained classes in any order, ordered class lists and added classes with failure evidence",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div id="raw" class=" foo  bar baz "></div><div id="missing"></div><div id="nbsp" class="foo\u00a0bar"></div><div id="ascii" class="foo bar"></div><svg class="icon active"></svg><ul><li class="first item"></li><li class="second item"></li></ul>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#raw").pipe(Expect.toContainClass("  baz\tfoo "))
+              yield* Expect.toContainClass(page.locator("#missing"), "")
+              yield* page.locator("svg").pipe(Expect.toContainClass("active icon"))
+              // Class names split on ASCII whitespace only, as the class attribute does
+              yield* page.locator("#nbsp").pipe(Expect.toContainClass("foo\u00a0bar"))
+              yield* page.locator("li").pipe(Expect.toContainClass(["first", "item second"]))
+              yield* page.locator(".absent").pipe(Expect.toContainClass([]))
+              for (
+                const [selector, expected, observed] of [
+                  ["#raw", "foo ba", " foo  bar baz "],
+                  ["#nbsp", "foo", "foo\u00a0bar"],
+                  ["#ascii", "foo\u00a0bar", "foo bar"],
+                  ["li", "item", { matches: 2 }],
+                  ["li", ["second", "first"], ["first item", "second item"]],
+                  ["li", ["item"], ["first item", "second item"]]
+                ] as const
+              ) {
+                const error = yield* page.locator(selector).pipe(
+                  Expect.toContainClass(expected),
+                  Deadline.within("500 millis"),
+                  Effect.flip
+                )
+                assert(Expect.isExpectationFailed(error), String(error))
+                for (const entry of error.history) {
+                  assert.deepStrictEqual(entry.value, observed)
+                }
+                assert.deepStrictEqual(error.last, Option.fromNullishOr(error.history.at(-1)))
+                assert(error.condition.startsWith("to contain the class "))
+              }
+              yield* page.evaluateInMainWorld(() => {
+                setTimeout(() => document.querySelector("#raw")!.classList.add("ready"), 100)
+              })
+              yield* page.locator("#raw").pipe(Expect.toContainClass("ready foo"))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("expects empty values and trimmed text with typed failure evidence", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="input"><textarea id="textarea">old text</textarea><div id="text"> \n <span> </span></div><div id="child"><img></div><div id="full"><span>content</span></div><input id="space" value=" "><div class="many"></div><div class="many"></div>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              document.querySelector<HTMLTextAreaElement>("#textarea")!.value = ""
+            })
+            for (const selector of ["#input", "#textarea", "#text", "#child"]) {
+              yield* page.locator(selector).pipe(Expect.toBeEmpty)
+            }
+            for (
+              const [selector, observed] of [
+                ["#space", "not empty"],
+                ["#full", "not empty"],
+                [".absent", { matches: 0 }],
+                [".many", { matches: 2 }]
+              ] as const
+            ) {
+              const error = yield* page.locator(selector).pipe(
+                Expect.toBeEmpty,
+                Deadline.within("500 millis"),
+                Effect.flip
+              )
+              assert(Expect.isExpectationFailed(error), String(error))
+              assert.strictEqual(error.condition, "to be empty")
+              assert.isAtLeast(error.checks.count, 1)
+              for (const entry of error.history) assert.deepStrictEqual(entry.value, observed)
+              assert.deepStrictEqual(error.last, Option.fromNullishOr(error.history.at(-1)))
+            }
+            yield* page.evaluateInMainWorld(() => {
+              setTimeout(() => {
+                document.querySelector("#full")!.textContent = ""
+              }, 100)
+            })
+            yield* page.locator("#full").pipe(Expect.toBeEmpty)
+            yield* page.evaluateInMainWorld(() => {
+              const input = document.querySelector<HTMLInputElement>("#space")!
+              setTimeout(() => {
+                input.value = ""
+              }, 100)
+            })
+            yield* page.locator("#space").pipe(Expect.toBeEmpty)
+          }))
+        }), timeout)
+
+      it.effect("expects ordered selected values with typed failure evidence", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<label for="colors"><span id="caption">Colors</span><button id="label-button">Other</button></label><select id="colors" multiple><option value=" R " selected>Red</option><option value="G" selected>Green</option></select><select id="empty" multiple></select><select id="single"><option>R</option></select><input id="input">`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#colors").pipe(Expect.toHaveValues([" R ", /^G$/g]))
+            yield* Expect.toHaveValues(page.locator("label"), [/ R /g, "G"])
+            yield* page.locator("#caption").pipe(Expect.toHaveValues([" R ", "G"]))
+            yield* page.locator("#empty").pipe(Expect.toHaveValues([]))
+            for (
+              const [selector, values, observed] of [
+                ["#colors", ["G", " R "], [" R ", "G"]],
+                ["#colors", ["R", "G"], [" R ", "G"]],
+                ["#colors", [" R "], [" R ", "G"]],
+                [".absent", [], { matches: 0 }],
+                ["select", [], { matches: 3 }],
+                ["#single", [], "not a select element with a multiple attribute"],
+                ["#input", [], "not a select element with a multiple attribute"],
+                ["#label-button", [], "not a select element with a multiple attribute"]
+              ] as const
+            ) {
+              const error = yield* page.locator(selector).pipe(
+                Expect.toHaveValues(values),
+                Deadline.within("300 millis"),
+                Effect.flip
+              )
+              assert(Expect.isExpectationFailed(error), String(error))
+              assert.deepStrictEqual(error.last, Option.fromNullishOr(error.history.at(-1)))
+              for (const entry of error.history) assert.deepStrictEqual(entry.value, observed)
+            }
+            yield* page.evaluateInMainWorld(() => {
+              setTimeout(() => {
+                const select = document.querySelector<HTMLSelectElement>("#colors")!
+                for (const option of select.options) option.selected = false
+              }, 100)
+            })
+            yield* page.locator("#colors").pipe(Expect.toHaveValues([]))
+          }))
+        }), timeout)
+
       it.effect("expects what changes later, in the page, and fails with what it saw", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>
@@ -3529,6 +9318,112 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             assert.deepStrictEqual(error.last, Option.fromNullishOr(error.history.at(-1)))
           }))
         }), timeout)
+
+      it.effect("expects rendered text inside an iframe", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<iframe srcdoc='<p>Hello <span hidden>secret </span>World</p>'></iframe>`
+          )
+          const page = yield* newPage
+          yield* page.goto(url)
+          const target = page.frame(page.locator("iframe")).locator("p")
+          yield* Expect.toHaveText(target, "Hello World", { useInnerText: true })
+          yield* target.pipe(Expect.toContainText(["o W"], { useInnerText: true }))
+        })), timeout)
+
+      it.effect(
+        "tests a regular expression against the text as written, and a string against it collapsed",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<p id="poem">Line one\n  line   two</p><label for="field">First   name</label>` +
+              `<input id="field" placeholder="Your   name"><pre id="code">a   b</pre>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const one = Expect.toHaveCount(1)
+            // Queries and filters: a pattern sees line breaks and repeated spaces, a string matches across them
+            yield* page.getByText(/one\n {2}line {3}two/).pipe(one)
+            yield* page.getByText("one line two").pipe(one)
+            yield* page.locator("p").filter({ hasText: /line {3}two/ }).pipe(one)
+            yield* page.locator("p").filter({ hasNotText: /line two/ }).pipe(one)
+            yield* page.getByLabel(/First {3}name/).pipe(one)
+            yield* page.getByLabel("First name").pipe(one)
+            yield* page.getByPlaceholder(/Your {3}name/).pipe(one)
+            yield* page.getByPlaceholder("Your name", { exact: true }).pipe(one)
+            // Expectations, on the text content and on the rendered text
+            const poem = page.locator("#poem")
+            yield* poem.pipe(Expect.toHaveText(/^Line one\n {2}line {3}two$/))
+            yield* poem.pipe(Expect.toContainText(/line {3}two/))
+            yield* poem.pipe(Expect.toHaveText("Line one line two"))
+            yield* poem.pipe(Expect.toContainText(["one line"]))
+            const code = page.locator("#code")
+            yield* code.pipe(Expect.toHaveText(/^a {3}b$/, { useInnerText: true }))
+            yield* code.pipe(Expect.toHaveText("a b", { useInnerText: true }))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "expects text, attributes and URLs ignoring case, rendered text, and contained lists",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<p id="greeting" data-state="Ready">Hello <span hidden>secret </span>World</p><ul><li>Apple pie</li><li>Banana</li><li>Cherry tart</li></ul>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const greeting = page.locator("#greeting")
+              const fails = <E>(effect: Effect.Effect<void, E>) =>
+                effect.pipe(
+                  Deadline.within("200 millis"),
+                  Effect.flip,
+                  Effect.map((error) => {
+                    assert(Expect.isExpectationFailed(error), String(error))
+                    return error
+                  })
+                )
+              // A string compares without case; the option sets or clears a regular expression's i flag
+              yield* greeting.pipe(Expect.toHaveText("hello secret world", { ignoreCase: true }))
+              yield* greeting.pipe(Expect.toHaveText(/^HELLO/, { ignoreCase: true }))
+              yield* greeting.pipe(Expect.toContainText("SECRET", { ignoreCase: true }))
+              const cleared = yield* fails(greeting.pipe(Expect.toHaveText(/^hello/i, { ignoreCase: false })))
+              assert.strictEqual(cleared.condition, "to have the text /^hello/i matching case")
+              const cased = yield* fails(greeting.pipe(Expect.toHaveText("hello secret world")))
+              assert.strictEqual(cased.condition, `to have the text "hello secret world"`)
+              // The rendered text leaves out the hidden child that the text content keeps
+              yield* greeting.pipe(Expect.toHaveText("Hello World", { useInnerText: true }))
+              yield* greeting.pipe(Expect.toContainText(["o W"], { useInnerText: true }))
+              const content = yield* fails(greeting.pipe(Expect.toHaveText("Hello World")))
+              assert.deepStrictEqual(
+                content.last.pipe(Option.map((each) => each.value)),
+                Option.some("Hello secret World")
+              )
+              // Attribute values and URLs
+              yield* greeting.pipe(Expect.toHaveAttribute("data-state", "ready", { ignoreCase: true }))
+              yield* fails(greeting.pipe(Expect.toHaveAttribute("data-state", "ready")))
+              yield* page.pipe(Expect.toHaveURL(url.toUpperCase(), { ignoreCase: true }))
+              yield* Expect.toHaveURL(page, /^HTTPS?:\/\//, { ignoreCase: true })
+              const upper = yield* fails(page.pipe(Expect.toHaveURL(url.toUpperCase())))
+              assert.strictEqual(upper.condition, `to have the URL ${JSON.stringify(url.toUpperCase())}`)
+              // A list is contained in a subsequence of the matches, in order
+              const items = page.getByRole("listitem")
+              yield* items.pipe(Expect.toContainText(["Apple", /tart$/]))
+              yield* items.pipe(Expect.toContainText(["apple", "banana", "cherry"], { ignoreCase: true }))
+              const order = yield* fails(items.pipe(Expect.toContainText(["Cherry", "Apple"])))
+              assert.strictEqual(order.condition, `to contain the text ["Cherry", "Apple"]`)
+              assert.deepStrictEqual(
+                order.last.pipe(Option.map((each) => each.value)),
+                Option.some(["Apple pie", "Banana", "Cherry tart"])
+              )
+              yield* fails(items.pipe(Expect.toContainText(["Apple", "Apple"])))
+              yield* page.locator("#none").pipe(Expect.toContainText([]))
+              yield* fails(items.pipe(Expect.toContainText([])))
+            }))
+          }),
+        timeout
+      )
 
       it.effect(
         "expects a page's URL across a navigation, and anything with Expect.that",
@@ -3581,7 +9476,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#a").focus()
             yield* page.keyboard.insertText("inserted")
             yield* page.keyboard.press("Tab")
@@ -3603,6 +9498,203 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      describe("insertText", () => {
+        /** Records each keyboard and input event the document sees into `window.events`, in order. */
+        const logsEvents =
+          `<script>window.events=[];for(const type of ["keydown","keypress","keyup","beforeinput","input"])document.addEventListener(type,e=>events.push(e.type+(e.inputType===undefined?"":":"+e.inputType+":"+e.data)),true)</script>`
+        const events = (page: Page.Page) => page.evaluateInMainWorld(() => (window as any).events as Array<string>)
+
+        it.effect(
+          "inserts text with beforeinput and input and no key events",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { url } = yield* fixture(() => `<input id="field">${logsEvents}`)
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#field").focus()
+              yield* page.keyboard.insertText("héllo 嗨")
+              assert.strictEqual(yield* page.locator("#field").readValue, "héllo 嗨")
+              assert.deepStrictEqual(yield* events(page), [
+                "beforeinput:insertText:héllo 嗨",
+                "input:insertText:héllo 嗨"
+              ])
+            })),
+          timeout
+        )
+
+        it.effect("inserts nothing when the page cancels beforeinput", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="field"><script>document.addEventListener("beforeinput",e=>e.preventDefault())</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#field").focus()
+            yield* page.keyboard.insertText("x")
+            assert.strictEqual(yield* page.locator("#field").readValue, "")
+          })), timeout)
+
+        it.effect("inserts after the page cancels every keydown", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="field"><script>document.addEventListener("keydown",e=>e.preventDefault())</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#field").focus()
+            yield* page.keyboard.insertText("嗨")
+            yield* page.keyboard.insertText("a")
+            assert.strictEqual(yield* page.locator("#field").readValue, "嗨a")
+          })), timeout)
+
+        it.effect(
+          "fills an editor that cancels beforeinput and writes the text itself",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { url } = yield* fixture(() =>
+                `<div id="editor" contenteditable></div><script>document.getElementById("editor").addEventListener("beforeinput",e=>{e.preventDefault();if(e.inputType==="insertText")e.target.textContent=e.data})</script>`
+              )
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#editor").fill("Playwright")
+              assert.strictEqual(yield* page.locator("#editor").readText, "Playwright")
+            })),
+          timeout
+        )
+
+        for (const where of ["same-site", "cross-site"] as const) {
+          it.effect(`inserts into a focused field in a ${where} frame`, () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const inner =
+                `<input id="field"><output id="keys">0</output><script>for(const type of ["keydown","keypress","keyup"])document.addEventListener(type,()=>document.getElementById("keys").textContent++,true)</script>`
+              const page = yield* newPage
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<iframe src="${fixtureUrl(where === "same-site" ? origin : crossSite, inner)}"></iframe>`
+                ),
+                { waitUntil: "load" }
+              )
+              const frame = page.frame(page.locator("iframe"))
+              yield* frame.locator("#field").click()
+              yield* page.keyboard.insertText("嗨")
+              assert.strictEqual(yield* frame.locator("#field").readValue, "嗨")
+              assert.strictEqual(yield* frame.locator("#keys").readText, "0")
+            })), timeout)
+        }
+
+        it.effect(
+          "does not replay insertion into the parent when beforeinput removes the focused frame",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { origin } = yield* site
+              const child = fixtureUrl(
+                origin,
+                `<input id="field"><script>
+              document.addEventListener("beforeinput", () => {
+                const parentDocument = parent.document;
+                frameElement.remove();
+                parentDocument.getElementById("other").focus();
+              });
+            </script>`
+              )
+              const page = yield* newPage
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="safe"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
+              yield* page.frame(page.locator("iframe")).locator("#field").click()
+              yield* page.keyboard.insertText("x").pipe(Deadline.within("2 seconds"), Effect.exit)
+              assert.strictEqual(yield* page.locator("#other").readValue, "safe")
+            })),
+          timeout
+        )
+
+        it.effect(
+          "finds a focused frame inside a shadow root after another frame",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { origin } = yield* site
+              const child = fixtureUrl(origin, `<input id="field">`)
+              const page = yield* newPage
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<iframe></iframe><div id="host"></div>
+              <script>document.getElementById("host").attachShadow({mode:"open"}).innerHTML =
+                ${JSON.stringify(`<iframe id="chosen" src="${child}"></iframe>`)}</script>`
+                ),
+                { waitUntil: "load" }
+              )
+              yield* page.evaluateInMainWorld(async () => {
+                const frame = document.getElementById("host")!.shadowRoot!.querySelector("iframe")!
+                if (!frame.contentDocument?.getElementById("field")) {
+                  await new Promise<void>((resolve) => frame.addEventListener("load", () => resolve(), { once: true }))
+                }
+                ;(frame.contentDocument!.getElementById("field") as HTMLInputElement).focus()
+              })
+              yield* page.keyboard.insertText("shadow")
+              assert.strictEqual(
+                yield* page.evaluateInMainWorld(() => {
+                  const frame = document.getElementById("host")!.shadowRoot!.querySelector("iframe")!
+                  return (frame.contentDocument!.getElementById("field") as HTMLInputElement).value
+                }),
+                "shadow"
+              )
+            })),
+          timeout
+        )
+
+        it.effect(
+          "reaches a frame inside a declarative shadow root through a frame locator",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { origin } = yield* site
+              const page = yield* newPage
+              yield* page.goto(fixtureUrl(
+                origin,
+                `<section><template shadowrootmode="open"><iframe src="${
+                  fixtureUrl(origin, "<div>hello from iframe</div>")
+                }"></iframe></template></section>`
+              ))
+              yield* page.frame(page.locator("iframe")).locator("div").pipe(Expect.toHaveText("hello from iframe"))
+            })),
+          timeout
+        )
+
+        it.effect("inserts a newline as a line break and submits no form", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<textarea id="area"></textarea><form onsubmit="event.preventDefault();document.getElementById('out').textContent='submitted'"><input id="field"></form>${out}`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#area").focus()
+            yield* page.keyboard.insertText("a\nb")
+            assert.strictEqual(yield* page.locator("#area").readValue, "a\nb")
+            yield* page.locator("#field").focus()
+            yield* page.keyboard.insertText("a\nb")
+            yield* page.locator("#field").fill("c\nd")
+            assert.strictEqual(yield* page.locator("#out").readText, "nothing yet")
+          })), timeout)
+
+        it.effect(
+          "inserts the same when the page replaces document.execCommand",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { url } = yield* fixture(() =>
+                `<input id="field"><script>document.execCommand=function(){document.getElementById("field").value="replaced";return true}</script>`
+              )
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#field").focus()
+              yield* page.keyboard.insertText("x")
+              assert.strictEqual(yield* page.locator("#field").readValue, "x")
+            })),
+          timeout
+        )
+      })
+
       it.effect("acts on a page after another opens in its context", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() => `<button onclick="${say("'clicked'")}">Click me</button>${out}`)
@@ -3617,5 +9709,179 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             yield* first.getByText("clicked", { exact: true }).pipe(Expect.toBeVisible)
           }))
         }), timeout)
+
+      it.effect(
+        "a key press whose dispatch fails records the key's release, and the next gesture sends it first",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<input id="field">`)
+            const page = yield* newPage
+            yield* page.goto(url)
+            const target = page.locator("#field")
+            assert(target instanceof LocatorImpl)
+            const adapter = target.owner.runtime.model.adapter
+            const original = adapter.dispatchInput
+            const sent: Array<ReadonlyArray<string>> = []
+            let failed = false
+            const dispatchInput: typeof original = Effect.fnUntraced(function*(...args: Parameters<typeof original>) {
+              sent.push(args[1].map((event) => event._tag === "Key" ? event.type : event._tag))
+              yield* original(...args)
+              if (!failed && args[1].some((event) => event._tag === "Key")) {
+                failed = true
+                return yield* Effect.fail(
+                  new Adapter.AdapterError({
+                    reason: new Reason.BackendFailure({ kind: "Rejected", method: "input", hint: "test rejection" })
+                  })
+                )
+              }
+            })
+            yield* Effect.acquireUseRelease(
+              Effect.sync(() => Object.assign(adapter, { dispatchInput })),
+              () =>
+                page.keyboard.press("a").pipe(Effect.exit, Effect.map((exit) => assert.isTrue(Exit.isFailure(exit)))),
+              () => Effect.sync(() => Object.assign(adapter, { dispatchInput: original }))
+            )
+            const state = target.owner.page.inputState
+            assert.strictEqual(state.keys.length, 0)
+            assert.isTrue(Option.isSome(state.broken))
+            const before = sent.length
+            yield* Effect.acquireUseRelease(
+              Effect.sync(() => Object.assign(adapter, { dispatchInput })),
+              () => page.keyboard.press("b"),
+              () => Effect.sync(() => Object.assign(adapter, { dispatchInput: original }))
+            )
+            assert.deepStrictEqual(sent.slice(before)[0], ["up"])
+            assert.deepStrictEqual(sent.slice(before)[1], ["down", "up"])
+            assert.isTrue(Option.isNone(state.broken))
+          })),
+        timeout
+      )
+
+      for (const gesture of ["locator click", "coordinate click"] as const) {
+        it.effect(
+          `an interrupted ${gesture} records the press before allowing another gesture`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { url } = yield* fixture(() => `<button id="go" style="margin:40px">Go</button>`)
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const target = page.locator("#go")
+              assert(target instanceof LocatorImpl)
+              const adapter = target.owner.runtime.model.adapter
+              const original = adapter.dispatchInput
+              const pressed = yield* Deferred.make<void>()
+              const sent: Array<ReadonlyArray<string>> = []
+              let first = true
+              const dispatchInput: typeof original = Effect.fnUntraced(function*(...args: Parameters<typeof original>) {
+                sent.push(args[1].map((event) => event._tag === "Mouse" ? event.type : event._tag))
+                if (!first) return yield* original(...args)
+                first = false
+                const down = args[1].findIndex((event) => event._tag === "Mouse" && event.type === "down")
+                yield* original(args[0], args[1].slice(0, down + 1), args[2])
+                yield* Deferred.succeed(pressed, undefined)
+                return yield* Effect.never
+              })
+              const box = Option.getOrThrow(yield* target.boundingBox)
+              const click = gesture === "locator click"
+                ? target.click()
+                : page.mouse.click({ x: box.x + 5, y: box.y + 5 })
+              yield* Effect.acquireUseRelease(
+                Effect.sync(() => Object.assign(adapter, { dispatchInput })),
+                () =>
+                  Effect.gen(function*() {
+                    const fiber = yield* click.pipe(Effect.forkScoped)
+                    yield* Deferred.await(pressed).pipe(Deadline.within("5 seconds"))
+                    yield* Fiber.interrupt(fiber)
+                    const state = target.owner.page.inputState
+                    assert.isTrue(
+                      Option.isSome(state.broken),
+                      "an interrupted dispatch must retain its uncertain release"
+                    )
+                    yield* page.mouse.click({ x: 5, y: 5 })
+                    assert.deepStrictEqual(sent[1], ["up"])
+                    assert.deepStrictEqual(sent[2], ["move", "down", "up"])
+                  }),
+                () => Effect.sync(() => Object.assign(adapter, { dispatchInput: original }))
+              )
+            })),
+          timeout
+        )
+      }
+
+      for (const gesture of ["locator click", "coordinate click"] as const) {
+        it.effect(
+          `a ${gesture} whose release fails records the release as uncertain, and the next gesture sends it first`,
+          () =>
+            Effect.gen(function*() {
+              const { url } = yield* fixture(() =>
+                `<button id="go" style="margin:40px">Go</button>${out}${recordsClick}`
+              )
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* newPage
+                yield* page.goto(url)
+                const target = page.locator("#go")
+                assert(target instanceof LocatorImpl)
+                const adapter = target.owner.runtime.model.adapter
+                const original = adapter.dispatchInput
+                const sent: Array<ReadonlyArray<string>> = []
+                let failed = false
+                let recoveryOperation: InternalOperation.Record | undefined
+                const dispatchInput: typeof original = Effect.fnUntraced(
+                  function*(...args: Parameters<typeof original>) {
+                    const events = args[1]
+                    if (events.length === 1 && events[0]?._tag === "Mouse" && events[0].type === "up") {
+                      recoveryOperation = yield* InternalOperation.record
+                    }
+                    sent.push(events.map((event) => event._tag === "Mouse" ? event.type : event._tag))
+                    yield* original(...args)
+                    // The release reaches the browser, but its reply is rejected: Strider can't know it landed
+                    if (!failed && events.some((event) => event._tag === "Mouse" && event.type === "up")) {
+                      failed = true
+                      return yield* Effect.fail(
+                        new Adapter.AdapterError({
+                          reason: new Reason.BackendFailure({
+                            kind: "Rejected",
+                            method: "input",
+                            hint: "test rejection of the release's reply"
+                          })
+                        })
+                      )
+                    }
+                  }
+                )
+                const click = gesture === "locator click"
+                  ? target.click()
+                  : Effect.flatMap(
+                    target.boundingBox,
+                    (box) => page.mouse.click({ x: Option.getOrThrow(box).x + 5, y: Option.getOrThrow(box).y + 5 })
+                  )
+                yield* Effect.acquireUseRelease(
+                  Effect.sync(() => Object.assign(adapter, { dispatchInput })),
+                  () => click.pipe(Effect.exit, Effect.map((exit) => assert.isTrue(Exit.isFailure(exit)))),
+                  () => Effect.sync(() => Object.assign(adapter, { dispatchInput: original }))
+                )
+                assert.isTrue(failed)
+                const state = target.owner.page.inputState
+                // The release is uncertain, which is not a button observed held
+                assert.strictEqual(state.buttons.size, 0)
+                assert.isTrue(Option.isSome(state.broken), "the failed release is recorded in inputState.broken")
+                const before = sent.length
+                yield* Effect.acquireUseRelease(
+                  Effect.sync(() => Object.assign(adapter, { dispatchInput })),
+                  () => page.mouse.click({ x: 5, y: 5 }),
+                  () => Effect.sync(() => Object.assign(adapter, { dispatchInput: original }))
+                )
+                const next = sent.slice(before)
+                assert.deepStrictEqual(next[0], ["up"], "the recovery release is sent before the next gesture")
+                assert.deepStrictEqual(next[1], ["move", "down", "up"])
+                assert.isDefined(recoveryOperation)
+                assert.strictEqual(recoveryOperation!.name, "Mouse.click")
+                assert.strictEqual(recoveryOperation!.diagnostics().cleanup._tag, "Completed")
+                assert.isTrue(Option.isNone(state.broken))
+              }))
+            }),
+          timeout
+        )
+      }
     })
   })

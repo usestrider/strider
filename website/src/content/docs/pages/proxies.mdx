@@ -1,15 +1,15 @@
 ---
 title: Proxies
-description: HTTP proxies for a context, direct connections for selected hosts, and proxy credentials separate from website authentication.
+description: Giving each context its own proxy.
 order: 6
 ---
 
-Traffic from a browser normally uses its launch or system proxy settings. A context's `proxy` option routes its
-HTTP and HTTPS requests through an HTTP proxy of your choice.
+A context's `proxy` option routes its HTTP, HTTPS, and WebSocket requests through an HTTP or SOCKS proxy you
+choose, in place of the browser's launch or system settings.
 
 ## Routing a context
 
-Set `proxy` when creating the context or its first page. Omit it to keep the browser's existing settings:
+Set `proxy` when creating the context or its first page. Omit it to keep the browser's system settings:
 
 ```ts
 import { Browser } from "@usestrider/browser"
@@ -24,8 +24,29 @@ const visit = Effect.fn("visit")(function*() {
 ```
 
 The endpoint may also be `proxy.example.com:8080`; an omitted port is 80. It takes no username, password, path,
-query or fragment. HTTP destinations use the proxy directly; HTTPS destinations use CONNECT and retain normal
-certificate verification. HTTPS proxy endpoints and SOCKS fail with `Unsupported`.
+query, or fragment. HTTP destinations use the proxy directly; HTTPS destinations use CONNECT and retain normal
+certificate verification.
+
+## SOCKS and TLS proxies
+
+A `socks5://` endpoint carries every destination through a SOCKS proxy, which resolves the destination's name:
+
+```ts
+import { Browser } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const viaSocks = Effect.fn("viaSocks")(function*() {
+  const page = yield* Browser.newPage({
+    proxy: { server: "socks5://proxy.example.com:1080" }
+  })
+  yield* page.goto("https://shop.example.com")
+}, Effect.scoped)
+```
+
+An omitted SOCKS port is 1080. `socks4://` also resolves names at the proxy on Firefox and launched WebKit;
+Chromium refuses it, because its SOCKS4 resolves names itself. An `https://` endpoint, reached over TLS, works on
+Chromium only, with a certificate the browser trusts. A SOCKS endpoint takes no credentials. Each refusal fails
+with `Unsupported` naming its capability, which the browser's capability table also lists.
 
 Each context has its own proxy settings. Its pages and connections close with its scope. Chromium and Firefox
 apply settings per context; launched WebKit applies them to that context's browser process. An already-running
@@ -51,9 +72,12 @@ const staging = Effect.fn("staging")(function*() {
 }, Effect.scoped)
 ```
 
-Entries contain no URL scheme, port, wildcard or CIDR range. Matching uses the browser's native host rules,
-which may also exclude subdomains. `localhost`, `127.0.0.1` and `::1` always stay direct, so browser control
-connections also avoid the proxy.
+Entries contain no URL scheme, port, wildcard, or CIDR range. A hostname matches that host, and
+`.example.com` matches the subdomains of `example.com` but not `example.com` itself. Launched WebKit refuses the
+leading-dot form, and its hostname entries also match their subdomains. Local destinations (`localhost`,
+`*.localhost`, `127.0.0.1`, and `::1`) go through the proxy too, so list them to reach a local server directly. A
+Firefox you connect to rather than launch sends them directly unless its own profile sets
+`network.proxy.allow_hijacking_localhost`.
 
 ## Proxy credentials
 
@@ -95,3 +119,29 @@ or a confirmed unused setup rollback releases that creation's reservation. A tim
 because the context may exist or have used the cache. Closing a successfully created context keeps its binding. Use separate
 proxy endpoints or browser launches when credentials differ. Attaching to Firefox refuses configured proxy
 credentials because its existing cache is outside the program's ownership.
+
+## The default context's proxy
+
+A launch takes a proxy in its `defaultContext` options, for every page opened in the browser's default context,
+its startup page too where it has one:
+
+```ts
+import { NodeServices } from "@effect/platform-node"
+import { Browser } from "@usestrider/browser"
+import { Chromium } from "@usestrider/browser/chromium"
+import { Effect, Layer } from "effect"
+
+const ChromiumLive = Chromium.layer({
+  executablePath: "/usr/bin/chromium",
+  defaultContext: { proxy: { server: "http://proxy.example.com:8080" } }
+}).pipe(Layer.provide(NodeServices.layer))
+
+const program = Effect.scoped(Effect.gen(function*() {
+  const context = yield* (yield* Browser.Browser).defaultContext.control
+  const [page] = yield* context.pages.waitFor((pages) => pages.length > 0)
+  yield* page!.goto("https://shop.example.com")
+})).pipe(Effect.provide(ChromiumLive))
+```
+
+The launch refuses a proxy the backend's contexts refuse, with the same `Unsupported`. A context created later
+without a proxy of its own connects directly, not through the launch's.

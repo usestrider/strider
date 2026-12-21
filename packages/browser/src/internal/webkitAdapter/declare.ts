@@ -5,41 +5,42 @@
  */
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
+import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Protocol from "../../protocol/Protocol.ts"
+import type * as Automation from "../../webkit-automation-protocol/Automation.ts"
 import * as Network from "../../webkit-stock-protocol/Network.ts"
 import * as Page from "../../webkit-stock-protocol/Page.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
-import { pageHandleOf, processOfContext, resizeWindow } from "./automation.ts"
-import { overrideCapability } from "./capabilities.ts"
-import { type PageEntry, placement, type State, type TargetEntry } from "./state.ts"
+import * as Engine from "../engine.ts"
+import { refuseWebKitMedia, webKitPreferences } from "../mediaEmulation.ts"
+import * as WebKitAutomation from "../webkitAutomation.ts"
+import {
+  activateWindow,
+  confirmFocus,
+  focusedPages,
+  focusEmulated,
+  pageHandleOf,
+  processOfContext,
+  resizeWindow,
+  scaleOfContext,
+  withFocusPermit
+} from "./automation.ts"
+import { noChallenges, overrideCapability } from "./capabilities.ts"
+import * as FileChooser from "./fileChooser.ts"
+import * as HostBridge from "./hostBridge.ts"
+import { type ContextEntry, type PageEntry, placement, type State, type TargetEntry } from "./state.ts"
 import * as Viewport from "./viewport.ts"
-
-// ── Mapping ───────────────────────────────────────────────────────────────────────────────────────────────
-
-// Media features WebKit emulates, as user preferences, and the values each takes.
-const preferences: Readonly<
-  Record<string, { readonly name: Page.UserPreferenceName; readonly values: Readonly<Record<string, string>> }>
-> = {
-  "prefers-color-scheme": {
-    name: "PrefersColorScheme",
-    values: { light: "Light", dark: "Dark", "no-preference": "NoPreference" }
-  },
-  "prefers-reduced-motion": {
-    name: "PrefersReducedMotion",
-    values: { reduce: "Reduce", "no-preference": "NoPreference" }
-  },
-  "prefers-contrast": { name: "PrefersContrast", values: { more: "More", "no-preference": "NoPreference" } }
-}
 
 // ── Applying ──────────────────────────────────────────────────────────────────────────────────────────────
 
 // Where each kind of override is applied: the page, or its targets. Stock WebKit has no Emulation domain: the
-// viewport is the window's size, launched, and JavaScript the page's own setting; any other the table says
-// stock WebKit can't apply is refused as it's declared
-const pageKinds = new Set<Adapter.Override["_tag"]>(["Viewport", "JavaScriptEnabled"])
+// viewport is the window's size, launched, and JavaScript a setting of each target's page, sent as the target is
+// configured, so a target that attaches later, as after a process swap, has it too; any other the table says
+// stock WebKit can't apply is refused as it's declared. Focus is the system's, given to each page's window
+const pageKinds = new Set<Adapter.Override["_tag"]>(["Viewport", "FocusEmulation"])
 
 const applyPageOverride = (
   state: State,
@@ -53,6 +54,7 @@ const applyPageOverride = (
         const handle = yield* pageHandleOf(state, page)
         const process = yield* processOfContext(state, page.context)
         yield* resizeWindow(state, page, override)
+        if (page.ended || page.closing !== undefined) return
         if (override?._tag === "Viewport") yield* Viewport.confirm(process, handle, override)
         else {
           // Restoration without an override uses the saved original viewport.
@@ -60,46 +62,42 @@ const applyPageOverride = (
           if (natural !== undefined) yield* Viewport.confirm(process, handle, natural)
         }
       })
-    case "JavaScriptEnabled":
-      return page.target === undefined || page.target.ended
-        ? Effect.void
-        : Page.overrideSetting(
-          override?._tag === "JavaScriptEnabled"
-            ? { setting: "ScriptEnabled", value: override.enabled }
-            : { setting: "ScriptEnabled" }
-        ).pipe(Protocol.on(page.target.session))
     default:
       return Effect.void
   }
 }
 
+type Sender = <M extends string, P>(
+  command: Protocol.Command<M, P, void>
+) => Effect.Effect<void, Protocol.ProtocolError>
+
+/** Writes a group during setup and runs its completion once all its replies succeed. */
+export type Stage = (
+  write: (send: Sender) => Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError>,
+  applied?: () => void
+) => Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError>
+
+const sendImmediately = (target: TargetEntry): Stage => (write, applied) =>
+  write(Protocol.on(target.session)).pipe(Effect.tap(() => Effect.sync(() => applied?.())))
+
 const applyTargetOverride = (
   target: TargetEntry,
   kind: Adapter.Override["_tag"],
-  override: Adapter.Override | undefined
+  override: Adapter.Override | undefined,
+  on: Sender = Protocol.on(target.session)
 ): Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError> => {
-  const on = Protocol.on(target.session)
   switch (kind) {
     case "Media": {
       const media = override?._tag === "Media" ? override : undefined
       return Effect.gen(function*() {
-        const unknown = Object.keys(media?.features ?? {}).find((name) => preferences[name] === undefined)
-        if (unknown !== undefined) {
-          return yield* Effect.fail(Kit.unsupported(`override.Media.${unknown}`, "WebKit doesn't emulate this feature"))
-        }
         yield* Page.setEmulatedMedia({ media: media === undefined ? "" : Option.getOrElse(media.media, () => "") })
           .pipe(on)
-        for (const [feature, preference] of Object.entries(preferences)) {
+        for (const [feature, preference] of Object.entries(webKitPreferences)) {
           const value = media?.features[feature]
           const mapped = value === undefined ? undefined : preference.values[value]
-          if (value !== undefined && mapped === undefined) {
-            return yield* Effect.fail(
-              Kit.unsupported(`override.Media.${feature}`, `WebKit doesn't emulate ${feature}: ${value}`)
-            )
-          }
           yield* Page.overrideUserPreference({
             name: preference.name,
-            ...(mapped === undefined ? {} : { value: mapped as Page.UserPreferenceValue })
+            ...(mapped === undefined ? {} : { value: mapped })
           }).pipe(on)
         }
       })
@@ -112,21 +110,42 @@ const applyTargetOverride = (
       return Network.setResourceCachingDisabled({
         disabled: override?._tag === "CacheDisabled" && override.disabled
       }).pipe(on)
+    case "JavaScriptEnabled":
+      return Page.overrideSetting(
+        override?._tag === "JavaScriptEnabled"
+          ? { setting: "ScriptEnabled", value: override.enabled }
+          : { setting: "ScriptEnabled" }
+      ).pipe(on)
     default:
       return Effect.void
   }
 }
 
-const applyBootstrap = (state: State, target: TargetEntry) =>
-  Effect.suspend(() => {
-    const bundles = state.registry.bundles(placement(target.page))
-    const main = bundles.get(Declarations.worldKey({ _tag: "Main" }))
-    return Page.setBootstrapScript(main === undefined ? {} : { source: main.source }).pipe(
-      Protocol.on(target.session)
-    )
-  })
+// One application at a time per target reads the registry and sends its bundle, so an older bundle never lands
+// after a newer one
+const applyBootstrap = (state: State, target: TargetEntry, on: Sender = Protocol.on(target.session)) =>
+  (target.bootstrapLock ??= Semaphore.makeUnsafe(1)).withPermits(1)(writeBootstrap(state, target, on))
 
-const applyIntercepts = Effect.fnUntraced(function*(state: State, target: TargetEntry) {
+const writeBootstrap = Effect.fnUntraced(function*(state: State, target: TargetEntry, on: Sender) {
+  const bundles = state.registry.bundles(placement(target.page))
+  const main = bundles.get(Declarations.worldKey({ _tag: "Main" }))
+  if (main?.hostBridges !== undefined) {
+    yield* HostBridge.prepare(state, target, main.hostBridges)
+  }
+  // In every bootstrapped document of a launched browser's pages, before any script of the page's runs: the
+  // constructors and window hooks the engine uses are kept for it, and the inputs whose choosers the browser cancels
+  // are queued
+  const source =
+    (state.automation === undefined ? "" : Engine.keepConstructors + Engine.keepWindow(true) + FileChooser.source) +
+    (main?.source ?? "")
+  return yield* Page.setBootstrapScript(source === "" ? {} : { source }).pipe(on)
+})
+
+const applyIntercepts = Effect.fnUntraced(function*(
+  state: State,
+  target: TargetEntry,
+  stage: Stage = sendImmediately(target)
+) {
   const intercepts = state.registry.intercepts(placement(target.page))
   const wanted = [
     ...intercepts.request.map((glob) => ({ url: Declarations.globSource(glob), stage: "request" as const })),
@@ -136,43 +155,98 @@ const applyIntercepts = Effect.fnUntraced(function*(state: State, target: Target
   const current = new Set(target.intercepts.map(key))
   const next = new Set(wanted.map(key))
   if (current.size === next.size && [...next].every((entry) => current.has(entry))) return
-  const on = Protocol.on(target.session)
-  for (const entry of target.intercepts) {
-    if (!next.has(key(entry))) {
-      yield* Network.removeInterception({ url: entry.url, stage: entry.stage, isRegex: true }).pipe(on)
+  const write = Effect.fnUntraced(function*(on: Sender) {
+    for (const entry of target.intercepts) {
+      if (!next.has(key(entry))) {
+        yield* Network.removeInterception({ url: entry.url, stage: entry.stage, isRegex: true }).pipe(on)
+      }
     }
-  }
-  if (wanted.length > 0 && target.intercepts.length === 0) {
-    yield* Network.setInterceptionEnabled({ enabled: true }).pipe(on)
-  }
-  for (const entry of wanted) {
-    if (!current.has(key(entry))) {
-      yield* Network.addInterception({ url: entry.url, stage: entry.stage, isRegex: true }).pipe(on)
+    if (wanted.length > 0 && target.intercepts.length === 0) {
+      yield* Network.setInterceptionEnabled({ enabled: true }).pipe(on)
     }
-  }
-  // Never disabled while a request is paused: its decision would have nowhere to go
-  if (wanted.length === 0 && (state.pausedRequests.get(target) ?? 0) === 0) {
-    yield* Network.setInterceptionEnabled({ enabled: false }).pipe(on)
-  }
-  target.intercepts = wanted
+    for (const entry of wanted) {
+      if (!current.has(key(entry))) {
+        yield* Network.addInterception({ url: entry.url, stage: entry.stage, isRegex: true }).pipe(on)
+      }
+    }
+    // Never disabled while a request is paused: its decision would have nowhere to go
+    if (wanted.length === 0 && (state.pausedRequests.get(target) ?? 0) === 0) {
+      yield* Network.setInterceptionEnabled({ enabled: false }).pipe(on)
+    }
+  })
+  yield* stage(write, () => {
+    target.intercepts = wanted
+  })
 })
 
-export const configureTarget = Effect.fnUntraced(function*(state: State, target: TargetEntry) {
+export const configureTarget = Effect.fnUntraced(function*(
+  state: State,
+  target: TargetEntry,
+  stage: Stage = sendImmediately(target)
+) {
   const overrides = state.registry.overrides(placement(target.page))
-  yield* Effect.forEach(
-    [...overrides].filter(([kind]) => !pageKinds.has(kind)),
-    ([kind, override]) => applyTargetOverride(target, kind, override),
-    { concurrency: "unbounded", discard: true }
+  yield* stage((on) =>
+    Effect.forEach(
+      [...overrides].filter(([kind]) => !pageKinds.has(kind)),
+      ([kind, override]) => applyTargetOverride(target, kind, override, on),
+      { concurrency: "unbounded", discard: true }
+    )
   )
-  yield* applyBootstrap(state, target)
-  yield* applyIntercepts(state, target)
+  yield* stage((on) => applyBootstrap(state, target, on))
+  yield* applyIntercepts(state, target, stage)
 })
 
 const pagesInScope = (state: State, scope: Adapter.DeclarationScope) =>
   [...state.pages.values()].filter((page) => !page.ended && Declarations.covers(scope, placement(page)))
 
+const specificity = (scope: Adapter.DeclarationScope) =>
+  scope._tag === "Page" ? 2 : scope._tag === "UserContext" ? 1 : 0
+
+/**
+ * The contexts whose process a viewport declared in a scope would apply to, under Page > UserContext > Browser
+ * precedence: each context's future pages, and each page, the declaration reaches and no narrower viewport holds.
+ */
+const viewportReaches = (state: State, scope: Adapter.DeclarationScope): ReadonlyArray<ContextEntry> => {
+  const narrower = state.registry.all().filter((each) =>
+    each.declaration._tag === "Override" && each.declaration.override._tag === "Viewport" &&
+    specificity(each.scope) > specificity(scope)
+  )
+  const reached = (where: Declarations.Placement) =>
+    Declarations.covers(scope, where) && !narrower.some((each) => Declarations.covers(each.scope, where))
+  return [
+    ...(scope._tag === "Page"
+      ? []
+      : [...state.contexts.values()].filter((context) => reached({ context: context.id }))),
+    ...pagesInScope(state, scope).filter((page) => reached(placement(page))).map((page) => page.context)
+  ]
+}
+
 const targetsOf = (page: PageEntry) =>
   [page.target, page.provisional].filter((target): target is TargetEntry => target !== undefined && !target.ended)
+
+// Every page the scope's emulated focus covers is given focus, and then every emulated page of the browser given
+// focus, in every context, is checked, under the browser's focus permit: every context's windows share one display,
+// so no page's activation, in any context, falls between another's and the check, and a page that appeared meanwhile
+// is checked too. The handles are found first, outside the permit, since a page's setup, which finding its handle
+// may wait on, takes the permit itself. Released, a page keeps the focus it was given: there's no taking it back
+// short of focusing another
+const applyFocus = Effect.fnUntraced(function*(state: State, scope: Adapter.DeclarationScope) {
+  const pages = pagesInScope(state, scope).filter((page) => focusEmulated(state, page))
+  const handles = new Map<PageEntry, Automation.BrowsingContextHandle>()
+  for (const page of pages) handles.set(page, yield* pageHandleOf(state, page))
+  if (pages.length === 0) return
+  yield* withFocusPermit(
+    state,
+    Effect.gen(function*() {
+      for (const [page, handle] of handles) {
+        if (page.ended || page.closing !== undefined) continue
+        yield* activateWindow(handle, yield* processOfContext(state, page.context))
+        page.focusGiven = true
+      }
+      yield* confirmFocus(state, focusedPages(state))
+    })
+  )
+})
 
 const applyDeclaration = (
   state: State,
@@ -183,6 +257,7 @@ const applyDeclaration = (
   switch (declaration._tag) {
     case "Override": {
       const kind = declaration.override._tag
+      if (kind === "FocusEmulation") return applyFocus(state, scope)
       return Effect.forEach(pagesInScope(state, scope), (page) => {
         const override = state.registry.overrides(placement(page)).get(kind)
         const applying = pageKinds.has(kind)
@@ -207,10 +282,13 @@ const applyDeclaration = (
         concurrency: "unbounded",
         discard: true
       })
-    // Refused as they're declared: stock WebKit reports no file chooser and no download, and pauses no challenge
+    // Documents loaded before their page's script was set queue nothing until it's run in them
     case "FileChooser":
+      return Effect.forEach(pagesInScope(state, scope), (page) => FileChooser.install(state, page), { discard: true })
+    // Refused as they're declared: stock WebKit reports no download, and pauses no challenge
     case "Downloads":
     case "Challenges":
+    case "ConsoleArguments":
     // WebKit keeps response bodies on its own, so there is nothing to collect
     case "BodyCollection":
       return Effect.void
@@ -221,8 +299,8 @@ const applyDeclaration = (
 
 export const declare = Effect.fnUntraced(
   function*(state: State, scope: Adapter.DeclarationScope, declaration: Adapter.Declaration) {
-    if (declaration._tag === "FileChooser") {
-      return yield* Effect.fail(Kit.unsupported("fileChooser", "stock WebKit reports no file chooser"))
+    if (declaration._tag === "FileChooser" && state.automation === undefined) {
+      return yield* Effect.fail(Kit.unsupported("fileChooser", "stock WebKit's inspector reports no file chooser"))
     }
     if (declaration._tag === "Downloads") {
       return yield* Effect.fail(Kit.unsupported("downloads", "stock WebKit reports no downloads"))
@@ -230,20 +308,30 @@ export const declare = Effect.fnUntraced(
     if (declaration._tag === "Override") {
       // Refused, under its capability, where the table says stock WebKit can't apply it, never ignored
       const override = declaration.override
-      if (override._tag === "BypassCsp") {
-        return yield* Effect.fail(
-          Kit.unsupported(
-            "override.BypassCsp",
-            "stock WebKit's inspector can't set a page's Content Security Policy aside"
-          )
-        )
-      }
       const capability = overrideCapability(override)
       const entry = capability === undefined
         ? undefined
         : (yield* SubscriptionRef.get(state.capabilities)).entries.find((each) => each.name === capability)
       if (capability !== undefined && entry?.status === "unsupported") {
         return yield* Effect.fail(Kit.unsupported(capability, entry.limitations.join("; ")))
+      }
+      if (override._tag === "Media") {
+        const refused = refuseWebKitMedia(override)
+        if (refused !== undefined) return yield* Effect.fail(Kit.unsupported(refused.capability, refused.hint))
+      }
+      // A context's scale is its process's, fixed at launch: a viewport that would be in force at another is refused
+      if (override._tag === "Viewport") {
+        const fixed = viewportReaches(state, scope).find((context) =>
+          scaleOfContext(state, context) !== override.deviceScaleFactor
+        )
+        if (fixed !== undefined) {
+          return yield* Effect.fail(
+            Kit.unsupported(
+              "emulation.viewport.deviceScaleFactor",
+              `${WebKitAutomation.wholeScales}; this context's is ${scaleOfContext(state, fixed)}`
+            )
+          )
+        }
       }
     }
     if (declaration._tag === "InitScript" && declaration.world._tag === "Isolated") {
@@ -257,15 +345,10 @@ export const declare = Effect.fnUntraced(
       )
     }
     if (declaration._tag === "Challenges") {
-      return yield* Effect.fail(
-        Kit.unsupported(
-          "network.challenges",
-          "a challenge waits on the MiniBrowser, and neither the inspector nor Automation can answer it"
-        )
-      )
+      return yield* Effect.fail(Kit.unsupported("network.challenges", noChallenges))
     }
     // Pair before registering a page override, so afterPairing cannot apply this new setting twice.
-    if (declaration._tag === "Override" && declaration.override._tag === "Viewport") {
+    if (declaration._tag === "Override" && pageKinds.has(declaration.override._tag)) {
       yield* Effect.forEach(pagesInScope(state, scope), (page) => pageHandleOf(state, page), { discard: true })
     }
     return yield* Effect.uninterruptibleMask((restore) =>

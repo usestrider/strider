@@ -12,10 +12,10 @@
  */
 import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
-import * as FileSystem from "effect/FileSystem"
+import type * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
-import * as Path from "effect/Path"
 import * as Schema from "effect/Schema"
+import * as Version from "../version.ts"
 import * as Node from "./node.ts"
 
 /** A session's name: lowercase letters, digits and dashes, short enough for a Unix socket's path. */
@@ -50,7 +50,7 @@ export const validateName = (name: string): Effect.Effect<void, SessionError> =>
   nameRule.test(name) ? Effect.void : Effect.fail(
     new SessionError({
       reason: "InvalidName",
-      message: JSON.stringify(name) + ": a session name is lowercase letters, digits and dashes, at most 32"
+      message: JSON.stringify(name) + ": a session name is lowercase letters, digits, and dashes, at most 32"
     })
   )
 
@@ -75,7 +75,8 @@ export const validateRoot = (directory: string, create = false, required = false
       const unsafe = (at: string): never => {
         throw new SessionError({
           reason: "Unsafe",
-          message: "Unsafe session directory: " + at + "; requires trusted ownership, permissions and non-symlink roots"
+          message: "Unsafe session directory: " + at +
+            "; requires trusted ownership, permissions, and non-symlink roots"
         })
       }
       const walk = async (input: string, privateLeaf: boolean): Promise<string | undefined> => {
@@ -225,17 +226,8 @@ export const exitCodes: Readonly<Record<string, number>> = {
   NoSession: 20
 }
 
-/** The package's `package.json`, as far as the command reads it. */
-const Manifest = Schema.fromJsonString(Schema.Struct({ version: Schema.String }))
-
 /** The package's version, from its `package.json`: what `--version` prints, and the MCP server reports. */
-export const version = Effect.gen(function*() {
-  const fs = yield* FileSystem.FileSystem
-  const path = yield* Path.Path
-  // This module is three directories below the package's root, in src/ and in dist/ alike
-  const manifest = yield* path.fromFileUrl(new URL("../../../package.json", import.meta.url))
-  return (yield* Schema.decodeEffect(Manifest)(yield* fs.readFileString(manifest))).version
-}).pipe(Effect.orDie)
+export const version = Effect.succeed(Version.version)
 
 /** A process, by its id and when it started, in milliseconds since the epoch, as the ledger names its owner. */
 export const Owner = Schema.Struct({ pid: Schema.Number, startedAt: Schema.Number })

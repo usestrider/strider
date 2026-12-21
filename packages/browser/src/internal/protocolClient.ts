@@ -20,7 +20,7 @@
  * sessions the lifecycle attaches and ends.
  */
 import * as Cause from "effect/Cause"
-import * as Clock from "effect/Clock"
+import type * as Clock from "effect/Clock"
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
@@ -30,14 +30,18 @@ import * as Option from "effect/Option"
 import * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
 import type * as SchemaAST from "effect/SchemaAST"
-import type * as Scope from "effect/Scope"
+import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
+import * as Tracer from "effect/Tracer"
+import * as Deadline from "../Deadline.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import * as Transport from "../protocol/Transport.ts"
 import { ConnectionLost } from "../protocol/Transport.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as EndpointSource from "./endpointSource.ts"
 import * as Ingestion from "./ingestion.ts"
+import * as OperationKey from "./operationKey.ts"
 import { type Subscriber, SubscriberBuffer } from "./subscriberBuffer.ts"
 import * as Tracing from "./tracing.ts"
 
@@ -81,8 +85,15 @@ export interface ErrorMatcher {
 
 /** The session lifecycle a backend's events announce, applied by the reader before the event is queued. */
 export interface Lifecycle {
-  readonly attached: (key: Protocol.SessionKey, parent: Protocol.SessionKey | undefined) => void
+  /** A session attached under `parent`, driving a target of `kind`, which its rejected commands then name. */
+  readonly attached: (
+    key: Protocol.SessionKey,
+    parent: Protocol.SessionKey | undefined,
+    kind?: string | undefined
+  ) => void
   readonly ended: (key: Protocol.SessionKey, why: Protocol.SessionEnded["why"]) => void
+  /** The keys of the sessions attached under `key` that haven't ended. */
+  readonly children: (key: Protocol.SessionKey) => ReadonlyArray<Protocol.SessionKey>
 }
 
 /** What a backend supplies. */
@@ -124,11 +135,20 @@ export const defaultLimits: Limits = { events: 10_000, bytes: 256 * 1024 * 1024 
 
 /**
  * The deadline of the operation a command is sent in, which replaces `Protocol.CommandTimeout` for it
- * (`boundedAdapter.ts`): the command waits for its reply until then, on the live clock, and then fails with
- * `NoReply`. A command in a region that can't be interrupted ends at the deadline too.
+ * (`boundedAdapter.ts`): the command waits for its reply, and for the events received before it to be handled,
+ * until then, on the live clock, and then fails with `NoReply`. A command in a region that can't be interrupted ends at the deadline too.
  */
 export const CommandDeadline: Context.Reference<Option.Option<MonotonicInstant.MonotonicInstant>> = Context.Reference(
   "@usestrider/browser/internal/ProtocolClient/CommandDeadline",
+  { defaultValue: () => Option.none() }
+)
+
+/**
+ * Signaled by `boundedAdapter.ts` when an operation stops waiting on a creation (by deadline or interruption),
+ * so a creation that has already acquired its browser resource can stop waiting on held facts and dispose it at once.
+ */
+export const CreationAbandoned: Context.Reference<Option.Option<Deferred.Deferred<void>>> = Context.Reference(
+  "@usestrider/browser/internal/ProtocolClient/CreationAbandoned",
   { defaultValue: () => Option.none() }
 )
 
@@ -143,12 +163,22 @@ export interface Session extends Protocol.ProtocolSession {
   readonly sendSequenced: <M extends string, P, A>(
     command: Protocol.Command<M, P, A>
   ) => Effect.Effect<{ readonly result: A; readonly received: number }, Protocol.ProtocolError>
+  /** Writes one command now; its reply is awaited separately, and abandoned when the supplied scope closes. */
+  readonly start: <M extends string, P, A>(
+    command: Protocol.Command<M, P, A>,
+    scope: Scope.Scope
+  ) => Effect.Effect<
+    Effect.Effect<{ readonly result: A; readonly received: number }, Protocol.ProtocolError>,
+    Protocol.ProtocolError
+  >
   /**
    * Writes the commands to the transport in order as one step, which interruption doesn't split, then waits for every
    * reply together. A failure or interruption then stops waiting; what was written can't be taken back.
+   * `onWritten` runs synchronously after every transport write succeeds, before restoring interruption for replies.
    */
   readonly sendOrdered: <M extends string, P>(
-    commands: ReadonlyArray<Protocol.Command<M, P, void>>
+    commands: ReadonlyArray<Protocol.Command<M, P, void>>,
+    onWritten?: (() => void) | undefined
   ) => Effect.Effect<void, Protocol.ProtocolError>
 }
 
@@ -158,6 +188,11 @@ export interface Synced {
   readonly through: number
   /** Installs the snapshot into the model, in the worker, before the held events are folded. */
   readonly apply: Effect.Effect<void>
+  /**
+   * Runs in a fiber of its own once the session's snapshot and held events have folded and the session is unheld,
+   * after any overlapping syncs or resyncs settle, unless the session ended.
+   */
+  readonly after?: Effect.Effect<void> | undefined
 }
 
 /** What a fold may do to the client's sessions. */
@@ -165,25 +200,71 @@ export interface FoldControl {
   /**
    * Syncs a session. `sync` runs in a fiber of its own while the session's events are held; once it succeeds,
    * its snapshot is applied in the worker and the held events after it are folded. A sync that fails ends the
-   * session with `modelUnavailable`.
+   * session with `modelUnavailable`. A session that ends during its sync keeps its end until the sync is done, and
+   * its held events are folded first: on the snapshot, or on their own if the sync fails, unless folding them loses
+   * integrity again, when the rest are dropped. A resync isn't started once the end is received, though a first sync
+   * is. Overlapping syncs apply their snapshots as they complete, each with every held event after it folded on
+   * top. Any `after` effect on `Synced` runs in a fiber of its own once the session's pending syncs and resyncs
+   * settle and it is unheld, unless the session ended. `live` selects events the
+   * snapshot does not represent, whose decisions must be folded while syncing so the browser can produce the
+   * snapshot. They are never replayed.
    */
-  readonly sync: (session: Session, sync: Effect.Effect<Synced, unknown>) => void
+  readonly sync: (
+    session: Session,
+    sync: Effect.Effect<Synced, unknown>,
+    live?: (method: string) => boolean
+  ) => void
+  /**
+   * Waits until every sync of the session started so far is done in the worker: its snapshot applied and the held
+   * events after it folded, or the sync failed, or the session ended. It waits on the syncs' own replies, not on
+   * an event, and returns at once for a session with no sync pending.
+   */
+  readonly settled: (session: Session) => Effect.Effect<void>
+  /**
+   * The session attached under a key, as the fold knows it: the last one attached by the message the worker is
+   * handling or one before it, found until the fold has heard of its end. While an event folds, that message is the
+   * event, whether it folds at once, live during a sync, or held and replayed after the sync succeeds or fails; while
+   * a snapshot is applied, it is the snapshot's `through`. So the fold finds a session when it folds the session's
+   * attach even if its end was already received, and the session that attach announced even if a later one has
+   * reused its key.
+   */
   readonly session: (key: Protocol.SessionKey) => Session | undefined
+  /** The session attached under a key, as the reader knows it: not found once its end is received. */
+  readonly received: (key: Protocol.SessionKey) => Session | undefined
   /**
    * Runs an effect in the worker, after every event received so far, and waits for it: for what an operation
    * learns from a reply rather than an event, so that it reaches the model in order. If the connection ends
    * first, the effect doesn't run.
    */
   readonly run: (effect: Effect.Effect<void>) => Effect.Effect<void>
+  /**
+   * Ends a session the browser keeps attached but will never answer, as a crashed target's: the commands waiting
+   * on it and its child sessions fail with `SessionEnded`, and so does any sent after. Its end is folded after
+   * every event received so far.
+   */
+  readonly end: (session: Session, why: Protocol.SessionEnded["why"]) => void
+  /**
+   * Fails every command currently pending on a session with `SessionEnded`, without ending the session or its
+   * children: for a target whose renderer crashed while the browser keeps its session attached and reuses it on
+   * reload (such as a Chromium out-of-process frame). Commands whose `createsResource` trait registered a late-reply
+   * handler keep their pending entry so a late browser-process reply still reaches it.
+   */
+  readonly failPending: (session: Session, why: Protocol.SessionEnded["why"]) => void
 }
 
 /**
- * An adapter's model of each session, kept up to date by the worker. Every hook runs in the worker, in
- * receive order, and must never wait on a command, a subscriber or user code.
+ * An adapter's model of each session, kept up to date by the worker. State-changing hooks run in the worker,
+ * in receive order, and must never wait on a command, a subscriber or user code. Event scopes also run in the reader.
  */
 export interface Fold {
   /** The events the fold needs, by method. Each is decoded before it is folded. */
   readonly events: ReadonlyMap<string, Protocol.EventDef<string, any>>
+  /**
+   * Optional per-method session scopes, checked before queueing and before fold decoding.
+   * A scoped-out event is still published to explicitly registered protocol subscribers.
+   * Predicates run synchronously in the reader as well as the worker; they must only inspect state.
+   */
+  readonly eventScopes?: ReadonlyMap<string, (session: Session) => boolean> | undefined
   /** Folds one event, before it is published. */
   readonly apply: (session: Session, method: string, params: unknown, received: number) => Effect.Effect<void>
   /**
@@ -191,12 +272,17 @@ export interface Fold {
    * Until it is synced, its events are held.
    */
   readonly lost: (session: Session, failure: IntegrityFailure) => Effect.Effect<void>
-  /** The session ended, after every event received before the end was folded and published. */
+  /**
+   * The session ended, after every event received before the end was folded and published, except those dropped
+   * when its model became unavailable and couldn't be synced again before the end.
+   */
   readonly ended: (session: Session, reason: Protocol.SessionEnded) => Effect.Effect<void>
 }
 
 /** Settings for a client. */
 export interface Options {
+  /** Runs on remote transport loss before the client ends its sessions. */
+  readonly beforeRemoteLoss?: (() => Effect.Effect<void>) | undefined
   /** Internal timer seam: omitted clients retain the live browser clock and timers. */
   readonly replyClock?: Clock.Clock | undefined
   /**
@@ -245,6 +331,13 @@ export const match = (table: ReadonlyArray<ErrorMatcher>, error: WireError): Err
   return best
 }
 
+const targetKinds = new WeakMap<Protocol.ProtocolSession, string>()
+
+/** Records the kind of target a session drives (`page`, `iframe`, `worker`), which its rejected commands then name. */
+export const setTargetKind = (session: Protocol.ProtocolSession, kind: string): void => {
+  targetKinds.set(session, kind)
+}
+
 /**
  * Classifies an error reply with a table. A reply that no row matches is `Rejected{Unrecognized}`, never a
  * guess.
@@ -252,16 +345,26 @@ export const match = (table: ReadonlyArray<ErrorMatcher>, error: WireError): Err
 export const classify = (
   table: ReadonlyArray<ErrorMatcher>,
   method: string,
-  error: WireError
+  error: WireError,
+  target?: string | undefined
 ): Protocol.Rejected | Protocol.Unsupported | Protocol.SessionEnded => {
   const becomes: Classification = match(table, error)?.becomes ?? { _tag: "Rejected", reason: "Unrecognized" }
   switch (becomes._tag) {
     case "Unsupported":
-      return new Protocol.Unsupported({ method })
+      return new Protocol.Unsupported({
+        method,
+        ...(error.message === undefined ? {} : { description: error.message })
+      })
     case "SessionEnded":
       return new Protocol.SessionEnded({ why: becomes.why })
     case "Rejected":
-      return new Protocol.Rejected({ method, reason: becomes.reason, code: error.code, description: error.message })
+      return new Protocol.Rejected({
+        method,
+        reason: becomes.reason,
+        code: error.code,
+        description: error.message,
+        ...(target === undefined ? {} : { target })
+      })
   }
 }
 
@@ -360,12 +463,16 @@ interface Pending {
   readonly reply: Deferred.Deferred<unknown, Protocol.ProtocolError>
   /** The receive sequence number of the reply. */
   received: number
+  /** The last message queued for the worker when the reply arrived, which the caller waits to be handled. */
+  through: number | undefined
   onReceipt?: ((received: number) => void) | undefined
   onOutcome?: ((outcome: "success" | "failure" | "sessionEnded") => void) | undefined
   replied: boolean
   raw: unknown
   /** Set once the caller stopped waiting on a command that creates a resource. */
   late: ((reply: Protocol.LateReply) => Effect.Effect<void>) | undefined
+  /** Handler for a late reply to a resource-creating command, kept so `failPending` can arm `late`. */
+  onLate?: ((reply: Protocol.LateReply) => Effect.Effect<void>) | undefined
 }
 
 /** A reply and a failing transport write can race; an owner observes only the first terminal outcome. */
@@ -387,6 +494,17 @@ interface SessionState {
 }
 
 /**
+ * What the client's own fibers run in: the context it's made in, without the operation that made it, its deadlines
+ * or its span. The reader, the worker and the event handlers outlive that operation, such as a launch, so neither
+ * its deadline nor its span is theirs, nor is a span of a command an event handler sends a step of it.
+ */
+const apart = <R>(context: Context.Context<R>): Context.Context<R> =>
+  Context.omit(Context.Service<never, unknown>(OperationKey.CurrentKey), Tracer.ParentSpan)(context).pipe(
+    Context.add(Deadline.CurrentDeadline, Option.none()),
+    Context.add(CommandDeadline, Option.none())
+  ) as Context.Context<R>
+
+/**
  * Starts a client on a transport. The reader and the worker run in the scope; closing the scope stops them
  * and ends every session.
  */
@@ -402,8 +520,16 @@ export const make: (
   const replyClock = options?.replyClock
   const replyBrowserClock = replyClock === undefined ? BrowserClock.live : BrowserClock.fromClock(replyClock)
   const validation = yield* Protocol.CurrentValidation
+  const variable = yield* EndpointSource.Variable
+  // Why the connection was lost, followed by the text that says more, which can quote the endpoint: left out when that
+  // came from a variable
+  const because = (what: string, text: string) => variable === undefined ? `${what}: ${text}` : what
   const pending = new Map<number, Pending>()
   const sessions = new Map<Protocol.SessionKey, SessionState>()
+  // The sessions the fold hasn't heard the end of, by key, oldest first, with the receive sequence of the message
+  // that attached each: the reader removes an ended session from `sessions` at once, but the fold may yet fold its
+  // attach, and a later session may reuse its key meanwhile
+  const folding = new Map<Protocol.SessionKey, Array<{ readonly state: SessionState; readonly attached: number }>>()
   const run = yield* FiberSet.makeRuntime()
   const states = new WeakMap<Session, SessionState>()
   let nextId = 1
@@ -415,31 +541,68 @@ export const make: (
     fold: options?.fold,
     limits: options?.limits ?? defaultLimits,
     decoder: (codec, method) => decoder(codec, method, validation),
-    session: (key) => sessions.get(key)?.handle,
+    session: (key, through) => folding.get(key)?.findLast((entry) => entry.attached <= through)?.state.handle,
+    received: (key) => sessions.get(key)?.handle,
+    released: (session) => {
+      const state = states.get(session)
+      if (state?.key === undefined) return
+      const same = folding.get(state.key)?.filter((other) => other.state !== state)
+      if (same === undefined || same.length === 0) folding.delete(state.key)
+      else folding.set(state.key, same)
+    },
     end: (session, why) => {
       const state = states.get(session)
       if (state !== undefined) end(state, why)
     },
-    lost: () => lost !== undefined
+    failPending: (session, why) => {
+      const state = states.get(session)
+      if (state !== undefined) failPending(state, why)
+    },
+    lost: () => lost
   })
 
   // ── Ending sessions ──
 
   const end = (state: SessionState, why: Protocol.SessionEnded["why"]): void => {
     if (state.endedWith !== undefined) return
-    const reason = new Protocol.SessionEnded({ why })
+    const reason = new Protocol.SessionEnded(
+      why === "connectionLost" && lost !== undefined ? { why, description: lost.description } : { why }
+    )
     state.endedWith = reason
     if (state.key !== undefined && sessions.get(state.key) === state) sessions.delete(state.key)
+    // The reader detaches immediately. Ingestion retains the parent link through the child's folded end.
     state.parent?.children.delete(state)
     for (const child of state.children) end(child, why)
+    // Queue End before rejecting commands that can wake a sync and enqueue SyncFailed.
+    ingestion.end(state.ingest, reason, received)
     for (const entry of state.pending) {
       pending.delete(entry.id)
       settle(entry, "sessionEnded")
       if (entry.late === undefined) Deferred.doneUnsafe(entry.reply, Effect.fail(failure(reason)))
     }
     state.pending.clear()
-    ingestion.end(state.ingest, reason, received)
   }
+
+  const failPending = (state: SessionState, why: Protocol.SessionEnded["why"]): void => {
+    if (state.endedWith !== undefined) return
+    const reason = new Protocol.SessionEnded(
+      why === "connectionLost" && lost !== undefined ? { why, description: lost.description } : { why }
+    )
+    for (const entry of Array.from(state.pending)) {
+      if (entry.late !== undefined) continue
+      settle(entry, "sessionEnded")
+      Deferred.doneUnsafe(entry.reply, Effect.fail(failure(reason)))
+      if (entry.onLate !== undefined) entry.late = entry.onLate
+      else unregister(entry)
+    }
+  }
+
+  // A send the transport refused: the connection is lost, by the reason the reader recorded if it has, else by the
+  // transport's own.
+  const sendFailed = (error: Transport.TransportError): Protocol.ProtocolError =>
+    failure(
+      new Protocol.SessionEnded({ why: "connectionLost", description: (lost ?? error.reason).description })
+    )
 
   const loseConnection = (reason: ConnectionLost): void => {
     if (lost !== undefined) return
@@ -464,6 +627,7 @@ export const make: (
       release,
       reply: Deferred.makeUnsafe(),
       received: 0,
+      through: undefined,
       replied: false,
       raw: undefined,
       late: undefined
@@ -488,7 +652,7 @@ export const make: (
       if (state.endedWith !== undefined) return Effect.fail(failure(state.endedWith))
       const entry = register(state, method, params, [])
       return transport.send(wire.encode(entry.id, method, params, state.key)).pipe(
-        Effect.catch(() => Effect.fail(failure(new Protocol.SessionEnded({ why: "connectionLost" })))),
+        Effect.catch((error) => Effect.fail(sendFailed(error))),
         Effect.andThen(Deferred.await(entry.reply)),
         Effect.ensuring(Effect.sync(() => unregister(entry)))
       )
@@ -521,6 +685,10 @@ export const make: (
     run(handler({ session: state.handle, method: entry.method, params: entry.params, result: entry.raw, release }))
   }
 
+  // Waits until the worker has handled every message received before the entry's reply.
+  const caughtUp = (entry: Pending): Effect.Effect<void> =>
+    Effect.suspend(() => entry.through === undefined ? Effect.void : ingestion.caughtUp(entry.through))
+
   /** A registered command: writing it, the wait for its reply, and giving up on that reply. */
   const prepare = Effect.fnUntraced(function*<M extends string, P, A>(
     state: SessionState,
@@ -544,23 +712,34 @@ export const make: (
       : decoder(definition.Result, method, yield* Protocol.CurrentValidation)
     const onOutcome = yield* ReplyOutcome
     const entry = register(state, method, encoded, definition.traits.release ?? [])
+    entry.onLate = onLate
     entry.onOutcome = onOutcome
     entry.onReceipt = yield* ReplyReceived
     let consumed = false
+    let abandoned = false
     // The caller stopped waiting. A reply still to come is dropped, or handed to the late-reply handler; one
-    // that arrived but wasn't consumed goes straight to the handler.
+    // that arrived but wasn't consumed goes straight to the handler. Only the first call gives the reply up, so
+    // the timeout, a staged command's scope and an ordered command's failure never hand it off twice.
     const abandon = Effect.sync(() => {
-      if (consumed) return
+      if (consumed || abandoned) return
+      abandoned = true
       if (pending.get(entry.id) === entry) {
         if (onLate === undefined) unregister(entry)
         else entry.late = onLate
-      } else if (onLate !== undefined && entry.replied) {
+      } else if (onLate !== undefined && entry.replied && entry.late === undefined) {
         runLate(entry, onLate)
       }
     })
+    // The caller resumes only once every message received before the reply has been handled, and the command's
+    // budget covers that wait too. Running out after the reply arrived leaves the reply to `abandon`, which hands
+    // a resource-creating one to the late-reply handler.
+    const replied = Deferred.await(entry.reply).pipe(
+      Effect.tap(() => caughtUp(entry)),
+      Effect.tapError(() => caughtUp(entry))
+    )
     // The browser clock rechecks the monotonic deadline when a timer fires early.
     const awaited = Duration.isFinite(timeout)
-      ? Deferred.await(entry.reply).pipe(
+      ? replied.pipe(
         BrowserClock.timeoutOn(replyBrowserClock, Duration.toMillis(timeout)),
         Effect.flatMap((reply) =>
           Option.isSome(reply)
@@ -568,17 +747,17 @@ export const make: (
             : Effect.andThen(abandon, Effect.fail(failure(new Protocol.NoReply({ method, timeout }))))
         )
       )
-      : Deferred.await(entry.reply)
+      : replied
     const tracing = yield* Tracing.TraceProtocolCommands
     return {
       write: transport.send(wire.encode(entry.id, method, encoded, state.key)).pipe(
-        Effect.catch(() =>
+        Effect.catch((error) =>
           Effect.andThen(
             Effect.sync(() => {
               unregister(entry)
               settle(entry, "failure")
             }),
-            Effect.fail(failure(new Protocol.SessionEnded({ why: "connectionLost" })))
+            Effect.fail(sendFailed(error))
           )
         )
       ),
@@ -608,9 +787,18 @@ export const make: (
     return yield* traced(write.pipe(Effect.andThen(reply), Effect.onInterrupt(() => abandon)))
   })
 
+  const start = <M extends string, P, A>(state: SessionState, command: Protocol.Command<M, P, A>, scope: Scope.Scope) =>
+    Effect.uninterruptible(Effect.gen(function*() {
+      const prepared = yield* prepare(state, command)
+      yield* Scope.addFinalizer(scope, prepared.abandon)
+      yield* prepared.write
+      return prepared.traced(prepared.reply)
+    }))
+
   const sendOrdered = <M extends string, P>(
     state: SessionState,
-    commands: ReadonlyArray<Protocol.Command<M, P, void>>
+    commands: ReadonlyArray<Protocol.Command<M, P, void>>,
+    onWritten?: (() => void) | undefined
   ) =>
     Effect.uninterruptibleMask((restore) =>
       Effect.suspend(() => {
@@ -624,6 +812,7 @@ export const make: (
             started.push(prepared)
             return prepared.write
           }), { discard: true }).pipe(
+            Effect.andThen(Effect.sync(() => onWritten?.())),
             Effect.andThen(restore(
               Effect.forEach(started, ({ reply, traced }) => traced(reply), { concurrency: "unbounded", discard: true })
             )),
@@ -699,7 +888,8 @@ export const make: (
       key,
       send: (command) => Effect.map(send(state, command), ({ result }) => result),
       sendSequenced: (command) => send(state, command),
-      sendOrdered: (commands) => sendOrdered(state, commands),
+      start: (command, scope) => start(state, command, scope),
+      sendOrdered: (commands, onWritten) => sendOrdered(state, commands, onWritten),
       subscribe: subscribeTo,
       drainObserved: Effect.suspend(() => ingestion.drained(state.ingest)),
       ended: Effect.suspend(() => Deferred.await(state.ingest.ended))
@@ -711,10 +901,13 @@ export const make: (
       pending: new Set(),
       endedWith: undefined,
       handle,
-      ingest: ingestion.track(handle, parent !== undefined, received)
+      ingest: ingestion.track(handle, parent !== undefined, received, parent?.ingest)
     }
     parent?.children.add(state)
-    if (key !== undefined) sessions.set(key, state)
+    if (key !== undefined) {
+      sessions.set(key, state)
+      folding.set(key, [...(folding.get(key) ?? []), { state, attached: received }])
+    }
     states.set(handle, state)
     return state
   }
@@ -722,14 +915,21 @@ export const make: (
   const root = makeSession(undefined, undefined)
 
   const lifecycle: Lifecycle = {
-    attached: (key, parentKey) => {
+    attached: (key, parentKey, kind) => {
       if (sessions.has(key)) return
       const parent = parentKey === undefined ? root : sessions.get(parentKey)
-      if (parent !== undefined && parent.endedWith === undefined) makeSession(key, parent)
+      if (parent === undefined || parent.endedWith !== undefined) return
+      const state = makeSession(key, parent)
+      if (kind !== undefined) setTargetKind(state.handle, kind)
     },
     ended: (key, why) => {
       const state = sessions.get(key)
       if (state !== undefined) end(state, why)
+    },
+    children: (key) => {
+      const keys: Array<Protocol.SessionKey> = []
+      for (const child of sessions.get(key)?.children ?? []) if (child.key !== undefined) keys.push(child.key)
+      return keys
     }
   }
 
@@ -743,7 +943,7 @@ export const make: (
       loseConnection(
         new ConnectionLost({
           initiator: "remote",
-          description: `The browser sent a malformed message: ${decoded.failure}`
+          description: because("The browser sent a malformed message", decoded.failure)
         })
       )
       return
@@ -756,11 +956,17 @@ export const make: (
         if (entry === undefined) return
         unregister(entry)
         entry.received = received
+        entry.through = ingestion.queued()
         entry.onReceipt?.(received)
         settle(entry, incoming._tag === "Reply" ? "success" : "failure")
         if (incoming._tag === "ErrorReply") {
           if (entry.late === undefined) {
-            Deferred.doneUnsafe(entry.reply, Effect.fail(failure(classify(wire.errors, entry.method, incoming.error))))
+            Deferred.doneUnsafe(
+              entry.reply,
+              Effect.fail(
+                failure(classify(wire.errors, entry.method, incoming.error, targetKinds.get(entry.session.handle)))
+              )
+            )
           }
           return
         }
@@ -788,7 +994,10 @@ export const make: (
       Effect.andThen(
         Effect.sync(() =>
           loseConnection(
-            new ConnectionLost({ initiator: "local", description: `The event fold failed: ${Cause.pretty(cause)}` })
+            new ConnectionLost({
+              initiator: "local",
+              description: because("The event fold failed", Cause.pretty(cause))
+            })
           )
         ),
         ingestion.finishAll
@@ -797,28 +1006,31 @@ export const make: (
     Effect.forkScoped
   )
 
+  const transportEnded = (reason: ConnectionLost) =>
+    Effect.suspend(() =>
+      lost === undefined && reason.initiator === "remote" && options?.beforeRemoteLoss !== undefined
+        ? options.beforeRemoteLoss()
+        : Effect.void
+    ).pipe(Effect.ensuring(Effect.sync(() => loseConnection(reason))))
+
   yield* transport.messages.pipe(
     Stream.runForEach((message) => Effect.sync(() => dispatch(message))),
     // Whatever stops the reader, even a defect, ends the connection: nothing may wait on a reader that's gone.
     Effect.matchCauseEffect({
-      onFailure: (cause) =>
-        Effect.sync(() => {
-          const error = Cause.squash(cause)
-          loseConnection(
-            Transport.isTransportError(error)
-              ? error.reason._tag === "ConnectionLost"
-                ? error.reason
-                : new ConnectionLost({ initiator: "remote", description: error.reason.description })
-              : new ConnectionLost({
-                initiator: "local",
-                description: `The reader failed: ${error instanceof Error ? error.message : String(error)}`
-              })
-          )
-        }),
-      onSuccess: () =>
-        Effect.sync(() =>
-          loseConnection(new ConnectionLost({ initiator: "remote", description: "The messages ended" }))
+      onFailure: (cause) => {
+        const error = Cause.squash(cause)
+        return transportEnded(
+          Transport.isTransportError(error)
+            ? error.reason._tag === "ConnectionLost"
+              ? error.reason
+              : new ConnectionLost({ initiator: "remote", description: error.reason.description })
+            : new ConnectionLost({
+              initiator: "local",
+              description: because("The reader failed", error instanceof Error ? error.message : String(error))
+            })
         )
+      },
+      onSuccess: () => transportEnded(new ConnectionLost({ initiator: "remote", description: "The messages ended" }))
     }),
     Effect.forkScoped
   )
@@ -838,4 +1050,4 @@ export const make: (
     children: (session) => Array.from(states.get(session)?.children ?? [], (child) => child.handle),
     closed: Deferred.await(closed)
   } satisfies Client
-})
+}, (self) => Effect.updateContext(self, apart))

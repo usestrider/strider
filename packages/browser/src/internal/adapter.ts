@@ -16,14 +16,14 @@
  */
 import * as Data from "effect/Data"
 import type * as Effect from "effect/Effect"
-import type * as Headers from "effect/http/Headers"
-import type * as Option from "effect/Option"
+import * as Option from "effect/Option"
 import type * as Redacted from "effect/Redacted"
 import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
 import type * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Browser from "../Browser.ts"
 import type * as ConsoleMessage from "../ConsoleMessage.ts"
+import type * as Deadline from "../Deadline.ts"
 import type * as Dialog from "../Dialog.ts"
 import type * as Download from "../Download.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
@@ -35,14 +35,16 @@ import type * as PageNavigation from "../PageNavigation.ts"
 import type * as CdpConnection from "../protocol/CdpConnection.ts"
 import type * as Protocol from "../protocol/Protocol.ts"
 import type * as Transport from "../protocol/Transport.ts"
-import type * as Reason from "../Reason.ts"
+import * as Reason from "../Reason.ts"
 import type * as Route from "../Route.ts"
 import type * as Target from "../Target.ts"
 import type * as UncaughtException from "../UncaughtException.ts"
 import type * as Url from "../Url.ts"
 import type * as UserContext from "../UserContext.ts"
 import type * as WebAuthn from "../WebAuthn.ts"
+import type * as WebSocketRoute from "../WebSocketRoute.ts"
 import * as BrowserClock from "./browserClock.ts"
+import type * as Geometry from "./geometry.ts"
 
 // ── Ids ───────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -107,6 +109,15 @@ export const makeIds = (): Ids => {
 
 /** Now, on the live monotonic clock, in nanoseconds. */
 export const now: () => MonotonicInstant.MonotonicInstant = BrowserClock.now
+
+/** What `observeWebSockets`'s page script can't see, the same on every backend (`networkConnections.script`). */
+export const scriptConnectionLimitations: ReadonlyArray<string> = [
+  "explicit script consent; only sockets opened after registration, through the constructor it replaced",
+  "no saved constructors, WebSocketStream, shared or service workers, EventSource, or sockets a route mocks",
+  "messages as the page sends and receives them, not wire frames; one over 1 MiB is Omitted",
+  "a failed handshake has a fixed message; a flood past the report bound fails frames with EventOverflow",
+  "page scripts can see and interfere with the replacement"
+]
 
 // ── Facts ─────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -179,6 +190,7 @@ export type ObligationSubject =
     readonly request: NetworkRequest.NetworkRequest
     readonly phase: "request" | "response" | "auth"
     readonly response: Option.Option<NetworkResponse.NetworkResponse>
+    readonly authSource?: "server" | "proxy" | undefined
     readonly challenge: Option.Option<{ readonly origin: string; readonly scheme: string; readonly realm: string }>
   }
   | {
@@ -208,9 +220,36 @@ export interface NodeBinding {
  * A protocol-neutral observation about the model, in L1's ids. Facts that interpret protocol traffic carry
  * `evidence`: the events behind them.
  */
+/**
+ * How a dialog closed, as the browser reported it: accepted, with the text a prompt was answered with; dismissed; or
+ * unknown, when the backend reports a close but not its answer, as stock WebKit doesn't for one Strider didn't answer.
+ */
+export type PromptOutcome =
+  | { readonly _tag: "Accepted"; readonly text: Option.Option<string> }
+  | { readonly _tag: "Dismissed" }
+  | { readonly _tag: "Unknown" }
+
 export type Fact =
-  | { readonly _tag: "UserContextAdded"; readonly context: UserContext.Id; readonly isDefault: boolean }
-  | { readonly _tag: "UserContextRemoved"; readonly context: UserContext.Id }
+  | {
+    readonly _tag: "UserContextAdded"
+    readonly context: UserContext.Id
+    readonly isDefault: boolean
+    /** Created by this connection's `createUserContext`, rather than found. */
+    readonly created?: boolean | undefined
+    readonly requestTiming?: boolean | undefined
+    readonly requestSizes?: boolean | undefined
+  }
+  | {
+    readonly _tag: "UserContextRemoved"
+    readonly context: UserContext.Id
+    /** The reason an independent context ended, when its process or connection was lost. */
+    readonly reason?: Target.CloseReason | undefined
+  }
+  /**
+   * The connection no longer creates the context, which stays open: a failed creation whose removal couldn't be
+   * confirmed. It is listed as a context the connection observes.
+   */
+  | { readonly _tag: "UserContextReleased"; readonly context: UserContext.Id }
   | {
     readonly _tag: "PageAdded"
     readonly page: Target.NavigableId
@@ -218,6 +257,13 @@ export type Fact =
     readonly kind: "tab" | "popup"
     readonly origin: PageOrigin
     readonly url: Url.Url
+    /**
+     * The page is published only at its `PageReady`, and never after a `PageInitializationFailed`; until then its
+     * facts fold, but it isn't among its context's pages or its opener's popups, and its context's event channels
+     * receive nothing of it: what it produced is released at `PageReady` and dropped at the failure, which ends a
+     * wait on its opener's popups with the failure.
+     */
+    readonly held?: boolean | undefined
   }
   | { readonly _tag: "PageReady"; readonly page: Target.NavigableId }
   | { readonly _tag: "PageInitializationFailed"; readonly page: Target.NavigableId; readonly description: string }
@@ -239,6 +285,10 @@ export type Fact =
     readonly navigable: Target.NavigableId
     readonly url: Url.Url
     readonly origin: string
+    /**
+     * The frame's name as the backend reports it with the document: `None` when it reports none, or an empty one.
+     */
+    readonly name: Option.Option<string>
     readonly createdBy: DocumentCreatedBy
     /** The document it replaced, which ended with `DocumentReplaced`. */
     readonly replaced: Option.Option<Target.DocumentId>
@@ -285,6 +335,11 @@ export type Fact =
     readonly navigable: Target.NavigableId
     readonly url: Url.Url
     readonly initiatedAs: InitiatedAs
+    /**
+     * Whether it keeps the navigable's document, as a fragment, history API, or same-document traversal does; a
+     * traversal or any other navigation that loads a new document is `false`.
+     */
+    readonly sameDocument: boolean
   }
   | {
     readonly _tag: "NavigationEnded"
@@ -292,20 +347,67 @@ export type Fact =
     readonly outcome: NavigationOutcome
     readonly evidence: string
   }
+  /**
+   * A pointer guard's verdict, sent by the page as the gesture's first trusted event decides it: the element that
+   * stopped the gesture, or `null` when nothing did (`Adapter.guardVerdicts`).
+   */
+  | { readonly _tag: "GuardDecided"; readonly token: string; readonly blocked: string | null }
   /** Associates an already observed error document with an already ended navigation; never commits it again. */
   | {
     readonly _tag: "ErrorDocumentAttributed"
     readonly document: Target.DocumentId
     readonly navigation: PageNavigation.Id
   }
-  | { readonly _tag: "RequestSent"; readonly request: NetworkRequest.NetworkRequest }
+  | {
+    readonly _tag: "RequestSent"
+    readonly request: NetworkRequest.NetworkRequest
+    /**
+     * The page a request was sent in when its initiator names no frame: a WebSocket handshake's, whose events name
+     * the page's target but not the frame whose document opened the socket, or a stock WebKit request for a subframe
+     * removed in flight before committing.
+     */
+    readonly page?: Target.NavigableId | undefined
+    /**
+     * The context of a request whose initiator names no frame or realm but that the backend knows to be the
+     * context's, as stock WebKit's download of a service worker's script: its events reach the context alone.
+     */
+    readonly context?: UserContext.Id | undefined
+    /**
+     * A provisional hop previously announced by `HopIssued` that this hop adopts, as when CDP pauses a redirect
+     * hop before `Network.requestWillBeSent` assigns the real hop id in the redirect chain.
+     */
+    readonly adopted?: NetworkRequest.HopId | undefined
+  }
+  /**
+   * A hop named before its request event, as when a Fetch pause comes before it: the hop's `RequestSent` (or one
+   * that adopts it) follows, or its `HopWithdrawn` if the request event never comes.
+   */
+  | { readonly _tag: "HopIssued"; readonly hop: NetworkRequest.HopId }
+  /** A hop `HopIssued` named whose request event won't come: `targetClosed` when its page or target ended. */
+  | { readonly _tag: "HopWithdrawn"; readonly hop: NetworkRequest.HopId; readonly targetClosed: boolean }
+  | { readonly _tag: "HopSizes"; readonly hop: NetworkRequest.HopId; readonly sizes: NetworkRequest.Sizes }
+  | { readonly _tag: "HopTiming"; readonly hop: NetworkRequest.HopId; readonly timing: NetworkRequest.Timing }
   | { readonly _tag: "ResponseReceived"; readonly response: NetworkResponse.NetworkResponse }
   | {
     readonly _tag: "RequestFinished"
     readonly hop: NetworkRequest.HopId
-    readonly encodedBytes: number
+    /** The response's bytes as transferred, headers and all; `None` where the backend doesn't report them. */
+    readonly transferBytes: Option.Option<number>
+    /**
+     * The response body's own length, content-coded, without transfer framing; `None` where the backend doesn't
+     * report it.
+     */
+    readonly bodyBytes: Option.Option<number>
+    /** The request's header block as sent, in bytes; `None` where the backend doesn't report it. */
+    readonly requestHeadersBytes: Option.Option<number>
+    /** The response's header block as received, in bytes; `None` where the backend doesn't report it. */
+    readonly responseHeadersBytes: Option.Option<number>
     /** The response's protocol, where the backend says it only as the response ends (WebKit). */
     readonly httpVersion?: string | undefined
+    /** The server's address, where the backend says it only as the response ends (WebKit). */
+    readonly serverAddress?: NetworkResponse.ServerAddress | undefined
+    /** The TLS version, such as `TLS 1.3`, where the backend says it only as the response ends (WebKit). */
+    readonly securityProtocol?: string | undefined
     readonly at: MonotonicInstant.MonotonicInstant
   }
   | {
@@ -316,12 +418,17 @@ export type Fact =
     readonly _tag: "HopHeaders"
     readonly hop: NetworkRequest.HopId
     readonly phase: "request" | "response"
-    readonly headers: Headers.Headers
+    /** The header fields in order, a name sent more than once once for each time. */
+    readonly fields: ReadonlyArray<NetworkRequest.HeaderField>
   }
   | {
     readonly _tag: "RequestFailed"
     readonly hop: NetworkRequest.HopId
     readonly error: string
+    /** The request's header block as sent, in bytes, where the backend reported it before the hop failed. */
+    readonly requestHeadersBytes: Option.Option<number>
+    /** The response's header block as received, in bytes, where the backend reported it before the hop failed. */
+    readonly responseHeadersBytes: Option.Option<number>
     readonly canceled: boolean
     readonly at: MonotonicInstant.MonotonicInstant
   }
@@ -331,12 +438,15 @@ export type Fact =
     readonly kind: NetworkConnection.Kind
     readonly url: Url.Url
     readonly navigable: Option.Option<Target.NavigableId>
+    /** A WebSocket's handshake hop, which the backend reports after the socket, with the same request id. */
+    readonly handshake?: NetworkRequest.HopId | undefined
   }
   | {
     readonly _tag: "ConnectionFrame"
     readonly connection: NetworkConnection.Id
     readonly frame: NetworkConnection.Frame
   }
+  | { readonly _tag: "ConnectionFailed"; readonly connection: NetworkConnection.Id; readonly error: string }
   | { readonly _tag: "ConnectionClosed"; readonly connection: NetworkConnection.Id }
   | { readonly _tag: "ObligationOpened"; readonly obligation: ObligationId; readonly subject: ObligationSubject }
   | {
@@ -348,8 +458,13 @@ export type Fact =
   | {
     readonly _tag: "PromptClosed"
     readonly prompt: Dialog.PromptId
-    readonly accepted: boolean
-    readonly userText: Option.Option<string>
+    readonly outcome: PromptOutcome
+    /**
+     * The adapter knows Strider's answer didn't close the dialog, as when the browser found no dialog to answer, so
+     * the close is attributed to `Outside` whatever decision was recorded. Absent where the browser's close event
+     * can't tell.
+     */
+    readonly outside?: boolean | undefined
   }
   | {
     readonly _tag: "DownloadStarted"
@@ -371,7 +486,20 @@ export type Fact =
       | { readonly _tag: "Completed"; readonly path: Option.Option<string> }
       | { readonly _tag: "Canceled" }
   }
-  | { readonly _tag: "ConsoleMessage"; readonly realm: Target.RealmId; readonly message: ConsoleMessage.ConsoleMessage }
+  | {
+    readonly _tag: "ConsoleMessage"
+    readonly realm: Option.Option<Target.RealmId>
+    readonly message: ConsoleMessage.ConsoleMessage
+    /**
+     * The values the page passed, each object with a handle the model owns, where a `ConsoleArguments` declaration
+     * covers the message's page; absent elsewhere, and for the browser's own messages.
+     */
+    readonly args?: {
+      readonly values: ReadonlyArray<RemoteValue>
+      /** Releases the values' handles, which the model owns. */
+      readonly release: (handles: ReadonlyArray<HandleId>) => Effect.Effect<void>
+    } | undefined
+  }
   | {
     readonly _tag: "UncaughtException"
     readonly realm: Option.Option<Target.RealmId>
@@ -432,12 +560,39 @@ export type RemoteValue =
       | "typedarray"
       | "arraybuffer"
       | "window"
+      | "platformobject"
     readonly handle?: HandleId | undefined
   }
 
+/** The node types a protocol's description names with a `#` (`#text`), by that name. */
+const describedTypes: Readonly<Record<string, number>> = {
+  "#text": 3,
+  "#cdata-section": 4,
+  "#comment": 8,
+  "#document": 9,
+  "#document-fragment": 11
+}
+
+/**
+ * A node handle's value, from the description CDP and WebKit's inspector give a node's remote object: an element's
+ * starts with its local name, as CDP's `p#x.note` and WebKit's `<p id="x">` do, and another node's is its name
+ * (`#text`).
+ * `undefined` where the description says neither.
+ */
+export const describedNode = (
+  description: string | undefined
+): Extract<RemoteValue, { readonly type: "node" }>["value"] => {
+  if (description === undefined) return undefined
+  const named = describedTypes[description]
+  if (named !== undefined) return { nodeType: named, nodeName: description }
+  const localName = /^<?([A-Za-z][^\s#.[>]*)/.exec(description)?.[1]
+  return localName === undefined ? undefined : { nodeType: 1, localName: localName.toLowerCase() }
+}
+
 /**
  * An argument for an evaluation: a value to serialize, a handle the caller holds, or a node by its binding,
- * resolved in the realm called, whichever world it came from.
+ * resolved in the realm called, whichever world it came from. A remote value nested in a value that carries a
+ * handle crosses as that handle, as BiDi's `script.LocalValue` takes a remote reference at any depth.
  */
 export type LocalValue =
   | { readonly _tag: "Value"; readonly value: RemoteValue }
@@ -453,6 +608,9 @@ export interface EvaluationCall {
   readonly awaitPromise: boolean
   /** `"value"` serializes the result; `"handle"` keeps objects as handles the caller must release. */
   readonly result: "value" | "handle"
+  /** Releases incidental protocol object ids after a by-value result is decoded; no caller owns them. */
+  readonly releaseResult?: boolean | undefined
+
   /**
    * A backend hint: the object group a handle result joins, so that `releaseHandles` given every handle of a group
    * releases them in one command (QUIRKS.md, Q132). It changes how handles are released, never what they are: a
@@ -490,7 +648,21 @@ export type Override =
     readonly deviceScaleFactor: number
     readonly mobile: boolean
   }
-  | { readonly _tag: "UserAgent"; readonly userAgent: string; readonly platform: Option.Option<string> }
+  | {
+    readonly _tag: "UserAgent"
+    readonly userAgent: string
+    readonly platform: Option.Option<string>
+    /** The user-agent client hints that describe it; CDP's alone. */
+    readonly clientHints: Option.Option<
+      {
+        readonly platform: string
+        readonly platformVersion: string
+        readonly architecture: string
+        readonly model: string
+        readonly mobile: boolean
+      }
+    >
+  }
   | { readonly _tag: "Locale"; readonly locale: string }
   | { readonly _tag: "TimeZone"; readonly timeZone: string }
   | {
@@ -520,11 +692,40 @@ export type Override =
   | { readonly _tag: "Touch"; readonly enabled: boolean; readonly maxTouchPoints: number }
   | { readonly _tag: "FocusEmulation"; readonly enabled: boolean }
   | { readonly _tag: "CacheDisabled"; readonly disabled: boolean }
+  /** Whether the scope's requests go past any service worker to the network. */
+  | { readonly _tag: "ServiceWorkersBypassed"; readonly bypassed: boolean }
+
+/**
+ * A host transport that belongs to one declaration: a WebSocket routing or a binding.
+ *
+ * Adapters deliver `captured`, `receive`, and `failed` for a realm only after that realm's `RealmAdded` fact has
+ * finished in the sink (`FactBuffer.onDelivered`), so L1's model already owns the realm before any connection or
+ * bridge event is reported for it.
+ */
+export interface HostBridge {
+  readonly name: string
+  readonly token: string
+  readonly scope: Scope.Scope
+  /** Takes ownership of an installation reference before any socket commands run. */
+  readonly captured: (realm: Target.RealmId, handle: HandleId, isAlive?: () => boolean) => Effect.Effect<void>
+  readonly receive: (
+    realm: Target.RealmId,
+    payload: Effect.Effect<string, AdapterError>,
+    origin: WebSocketRoute.Initiator,
+    // On true, ownership of release transfers to the host, even if fetch never starts.
+    // isAlive reads the originating adapter realm entry, never a replacement entry.
+    ownership: { readonly isAlive: () => boolean; readonly release?: Effect.Effect<void> | undefined }
+  ) => boolean
+  /** A realm that ended, with why where the adapter knows: its page's or the browser's reason. */
+  readonly ended: (realm: Target.RealmId, reason?: Target.CloseReason | undefined) => void
+  readonly failed: (realm: Target.RealmId) => void
+}
 
 /** A registration: what it declares, where, and when it was made. */
 export type Declaration =
   | {
     readonly _tag: "InitScript"
+    readonly hostBridge?: HostBridge | undefined
     readonly source: string
     readonly world: World
     /** `environment` scripts (library shims such as the page clock) run before `user` scripts. */
@@ -543,25 +744,78 @@ export type Declaration =
     /** URL patterns, as `*` globs over the whole URL. */
     readonly patterns: ReadonlyArray<string>
     readonly phases: ReadonlyArray<"request" | "response" | "auth">
+    /** As on `Downloads`. */
+    readonly retiring?: (() => boolean) | undefined
   }
-  | { readonly _tag: "Override"; readonly override: Override }
+  | {
+    readonly _tag: "Override"
+    readonly override: Override
+    /** As on `Downloads`. */
+    readonly retiring?: (() => boolean) | undefined
+  }
   | {
     readonly _tag: "Downloads"
     readonly behavior: { readonly _tag: "Allow"; readonly directory: string } | { readonly _tag: "Deny" }
+    /**
+     * Whether the context is about to be removed when this declaration is released, which makes undoing it
+     * pointless: the context's removal follows. Absent, or false, the release undoes it. A refused removal
+     * applies what the declarations in force say again.
+     */
+    readonly retiring?: (() => boolean) | undefined
   }
-  | { readonly _tag: "FileChooser" }
+  | {
+    readonly _tag: "FileChooser"
+    /** As on `Downloads`. */
+    readonly retiring?: (() => boolean) | undefined
+  }
+  /** Keeps console messages' arguments in scope as handles, which their `ConsoleMessage` facts carry. */
+  | { readonly _tag: "ConsoleArguments" }
   /**
    * Pauses the authentication challenges in scope that the backend can pause (`network.challenges`), as an `auth`
    * intercept pauses one, so the model answers a challenge no route answers, and the browser's prompt never opens.
    */
-  | { readonly _tag: "Challenges" }
+  | {
+    readonly _tag: "Challenges"
+    /** As on `Downloads`. */
+    readonly retiring?: (() => boolean) | undefined
+  }
   | {
     readonly _tag: "BodyCollection"
     /** Which bodies are kept: requests' (Q164), responses', or both. */
     readonly bodies: ReadonlyArray<"request" | "response">
     /** Bytes kept per body, at most; larger ones aren't kept. */
     readonly maxBytes: number
+    /**
+     * Requests whose response bodies this collection doesn't want, by resource type, such as a trace's scripts.
+     * A backend that can tell keeps none of theirs for this collection; another collection may still keep them.
+     */
+    readonly skipResponses?: ReadonlyArray<NetworkRequest.ResourceType> | undefined
+    /** Reserve native encoding overhead for decoded request-byte subscriptions; legacy collectors keep their encoded limit. */
+    readonly decodedRequestBytes?: true | undefined
+    /**
+     * The response bodies are read as they arrive (`responseBodyChunks`), so the backend keeps them where chunks can
+     * be read from, rather than where they last longest.
+     */
+    readonly streamed?: true | undefined
   }
+
+/** The lifetime of the caller's wait for the navigation outcome. */
+export interface NavigationOutcomeOptions {
+  readonly outcomeScope?: Scope.Scope | undefined
+}
+
+export interface ReloadOptions extends NavigationOutcomeOptions {
+  readonly ignoreCache: boolean
+}
+
+/**
+ * A navigation's referrer and the policy applied to it. A referrer while the navigable's extra headers set
+ * `Referer` fails with `InvalidInput`, before anything is sent.
+ */
+export interface NavigateOptions extends NavigationOutcomeOptions {
+  readonly referrer: Option.Option<string>
+  readonly referrerPolicy: Option.Option<Page.ReferrerPolicy>
+}
 
 /** A decision for an obligation. */
 export type Decision =
@@ -574,16 +828,24 @@ export type Decision =
       readonly body?: Uint8Array | undefined
     }>
   }
+  /**
+   * The request is answered with this response, never reaching the server. Without a `statusText`, or with an
+   * empty one, the adapter sends the status's standard reason phrase, or `Unknown` for an unassigned status
+   * (`statusPhrases.ts`): Firefox and WebKit would report an empty one, and Chromium refuses a status it has
+   * no phrase for.
+   */
   | {
     readonly _tag: "Fulfill"
     readonly status: number
+    readonly statusText?: string | undefined
     readonly headers: Readonly<Record<string, string>>
     readonly body: Uint8Array
   }
   /**
    * A response paused at the response phase continues with its status or headers replaced, and its body as the
    * server sent it (`interception.responseHeaders`, Q93). Several cookies are one `set-cookie` value,
-   * a line each.
+   * a line each. A changed status is sent with its standard reason phrase, as a fulfilled one without a status
+   * text is.
    */
   | {
     readonly _tag: "ContinueResponse"
@@ -595,7 +857,12 @@ export type Decision =
    * (`interception.abortReason`).
    */
   | { readonly _tag: "Fail"; readonly error: Route.AbortReason }
-  | { readonly _tag: "ProvideCredentials"; readonly username: string; readonly password: string }
+  | {
+    readonly _tag: "ProvideCredentials"
+    readonly username: string
+    readonly password: string
+    readonly once?: boolean | undefined
+  }
   | { readonly _tag: "DefaultAuth" }
   | { readonly _tag: "CancelAuth" }
   | { readonly _tag: "Accept"; readonly promptText: Option.Option<string> }
@@ -611,6 +878,18 @@ export interface Modifiers {
   readonly control: boolean
   readonly meta: boolean
   readonly shift: boolean
+}
+
+/**
+ * The frame input is aimed into, with its viewport's origin and that of each frame it is inside, outermost first and
+ * itself last, in the page's coordinates.
+ */
+export interface InputFrame {
+  readonly frame: Target.NavigableId
+  readonly origin: { readonly x: number; readonly y: number }
+  readonly path: ReadonlyArray<
+    { readonly frame: Target.NavigableId; readonly origin: { readonly x: number; readonly y: number } }
+  >
 }
 
 /** One primitive input event, in CSS pixels relative to the page's viewport. */
@@ -663,15 +942,19 @@ export type InputEvent =
 export interface ScreenshotOptions {
   readonly format: "png" | "jpeg" | "webp"
   readonly quality: Option.Option<number>
-  /** A region of the page in CSS pixels, captured even beyond the viewport, never by scrolling. */
+  /** A region of the page in CSS pixels, never captured by scrolling. */
   readonly clip: Option.Option<
     { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
   >
+  /** Keep clip adjustments inside the visual viewport, excluding scrollbars. */
+  readonly clipToViewport?: boolean | undefined
   /** The whole page, beyond the viewport. */
   readonly fullPage: boolean
   /** One image pixel per CSS pixel, or per device pixel (`screenshot.cssScale`). */
   readonly scale: "css" | "device"
-  /** The default white background made transparent (`screenshot.omitBackground`). */
+  /** A multiplier of a clip's image pixels, over `scale`: 1 unless a clip is given (`screenshot.clipScale`). */
+  readonly clipScale: number
+  /** The default white background made transparent for PNG and WebP; ignored for JPEG (`screenshot.omitBackground`). */
   readonly omitBackground: boolean
 }
 
@@ -690,6 +973,12 @@ export interface PdfOptions {
   readonly footer: Option.Option<string>
   /** The page's CSS `@page` size over `paperWidth` and `paperHeight` (`pdf.preferCssPageSize`). */
   readonly preferCssPageSize: boolean
+  /** A tagged, accessible PDF (`pdf.tagged`). */
+  readonly tagged: boolean
+  /** An outline of the document's headings (`pdf.outline`). */
+  readonly outline: boolean
+  /** Printed once `document.fonts.ready` has settled. */
+  readonly waitForFonts: boolean
 }
 
 /** A cookie, as every backend can read and write it. */
@@ -705,7 +994,8 @@ export interface Cookie {
   readonly sameSite: Option.Option<"Strict" | "Lax" | "None">
   /**
    * A partitioned cookie's partition: its top-level site, and whether a cross-site frame set it where the backend
-   * says (`cookies.partitioned`).
+   * says (`cookies.partitioned.crossSiteAncestor`). `None` where the backend doesn't report a listed cookie's
+   * partition (`cookies.partitioned.reported`), except in a list of one partition's cookies.
    */
   readonly partitionKey: Option.Option<{
     readonly topLevelSite: string
@@ -715,8 +1005,15 @@ export interface Cookie {
   readonly priority: Option.Option<"Low" | "Medium" | "High">
 }
 
-/** A normalized HTTP proxy endpoint; credentials stay redacted until protocol encoding. */
+/** A proxy endpoint's scheme. */
+export type ProxyScheme = "http" | "https" | "socks5" | "socks4"
+
+/**
+ * A normalized proxy endpoint, `server` as `host:port`; credentials stay redacted until protocol encoding. A bypass
+ * entry with a leading dot matches the domain's subdomains, not the domain itself.
+ */
 export interface ProxyOptions {
+  readonly scheme: ProxyScheme
   readonly server: string
   readonly bypass: ReadonlyArray<string>
   readonly credentials?: { readonly username: string; readonly password: Redacted.Redacted<string> } | undefined
@@ -724,9 +1021,28 @@ export interface ProxyOptions {
 
 /** Settings for a new user context. */
 export interface UserContextOptions {
+  readonly requestTiming?: boolean | undefined
+  readonly requestSizes?: boolean | undefined
   readonly reclaimable?: boolean | undefined
+  /**
+   * Focus is emulated for the context's whole life, so the backend may place its pages where only emulated focus
+   * keeps them rendering.
+   */
+  readonly focusEmulated?: boolean | undefined
+  /**
+   * The device scale factor the context's viewport is declared with as it's created, for a backend that can set one
+   * only as a context starts.
+   */
+  readonly deviceScaleFactor?: number | undefined
   readonly proxy: Option.Option<ProxyOptions>
+  /** The loopback port of the context's client certificate proxy, which its HTTPS traffic must go through. */
+  readonly certificateProxy?: Option.Option<number> | undefined
   readonly acceptInsecureCerts: boolean
+  /**
+   * A `Downloads` declaration for the context follows its creation, before any page can open in it, so the backend
+   * need not set the context's download behavior as it creates it.
+   */
+  readonly downloadsDeclared?: boolean | undefined
 }
 
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
@@ -783,6 +1099,7 @@ export type TargetDescription = Target.Description
 /** Why an adapter operation failed, beyond the protocol's own errors. */
 export type AdapterErrorReason =
   | Reason.BackendFailure
+  | Reason.InvalidInput
   | Page.CaptureInvalidated
   | {
     readonly _tag: "ViewportMismatch"
@@ -792,15 +1109,25 @@ export type AdapterErrorReason =
   }
   | { readonly _tag: "Gone"; readonly target: TargetDescription; readonly reason: Target.CloseReason }
   | { readonly _tag: "Unsupported"; readonly capability: string; readonly hint: string }
+  /** A local file the browser was given by path and couldn't read, such as one that isn't there. */
+  | { readonly _tag: "FileUnreadable"; readonly path: string; readonly hint: string }
   | { readonly _tag: "Foreign"; readonly id: string }
   | { readonly _tag: "Protocol"; readonly error: Protocol.ProtocolError }
 
-/** An adapter operation's failure. */
-export class AdapterError extends Data.TaggedError("AdapterError")<{ readonly reason: AdapterErrorReason }> {
+/**
+ * An adapter operation's failure. `unsent` marks an operation that failed before reaching the page, such as an input
+ * write before any input was written or an evaluation targeting a realm already replaced before execution, so there is
+ * nothing of it to release and a handle-free retry cannot duplicate side effects.
+ */
+export class AdapterError extends Data.TaggedError("AdapterError")<{
+  readonly reason: AdapterErrorReason
+  readonly unsent?: true | undefined
+}> {
   override get message(): string {
     const reason = this.reason
     switch (reason._tag) {
       case "BackendFailure":
+      case "InvalidInput":
         return reason.message
       case "CaptureInvalidated":
         return reason.message
@@ -810,6 +1137,8 @@ export class AdapterError extends Data.TaggedError("AdapterError")<{ readonly re
         return `${reason.target._tag} gone: ${reason.reason._tag}`
       case "Unsupported":
         return `Unsupported: ${reason.capability} (${reason.hint})`
+      case "FileUnreadable":
+        return `Can't read ${reason.path} (${reason.hint})`
       case "Foreign":
         return `${reason.id} wasn't minted by this connection`
       case "Protocol":
@@ -818,9 +1147,13 @@ export class AdapterError extends Data.TaggedError("AdapterError")<{ readonly re
   }
 }
 
+/** The error, marked as a failure before the operation reached the page. */
+export const unsent = (error: AdapterError): AdapterError => new AdapterError({ reason: error.reason, unsent: true })
+
 /**
  * An adapter error for a protocol failure. A command the browser doesn't implement is `Unsupported`, named by
- * its method, as every missing capability is; anything else is `Protocol`.
+ * its method, as every missing capability is, with the browser's own description as its hint where it gave one;
+ * a time zone the browser refuses is `InvalidInput` naming `timezone`; anything else is `Protocol`.
  */
 export const protocolError = (error: Protocol.ProtocolError): AdapterError =>
   new AdapterError({
@@ -828,10 +1161,28 @@ export const protocolError = (error: Protocol.ProtocolError): AdapterError =>
       ? {
         _tag: "Unsupported",
         capability: error.reason.method,
-        hint: "This browser doesn't implement it"
+        hint: error.reason.description === undefined || error.reason.description === ""
+          ? "This browser doesn't implement it"
+          : error.reason.description
       }
+      : refusedTimeZone(error.reason)
+      ? new Reason.InvalidInput({
+        input: "timezone",
+        expected: "a time zone this browser knows",
+        hint: `the browser refused it: ${error.reason.description}`
+      })
       : { _tag: "Protocol", error }
   })
+
+/**
+ * Whether the browser refused a time zone override's zone as invalid: Chromium's "Invalid timezone id" and
+ * Firefox's `invalid argument`. Strider checks a zone against its own table first, so this is one the browser's
+ * time zone data doesn't have, such as a name newer than it. Any other failure of the command stays a protocol
+ * failure.
+ */
+const refusedTimeZone = (reason: Protocol.ProtocolError["reason"]): reason is Protocol.Rejected =>
+  reason._tag === "Rejected" && reason.reason === "InvalidArgument" &&
+  (reason.method === "Emulation.setTimezoneOverride" || reason.method === "emulation.setTimezoneOverride")
 
 // ── The contract ──────────────────────────────────────────────────────────────────────────────────────────
 
@@ -849,6 +1200,13 @@ export interface ConnectOptions {
   readonly claimClient?: Effect.Effect<CdpConnection.CdpConnection, AdapterError, Scope.Scope> | undefined
   readonly browserIdentity?: string | undefined
   readonly ownership: "launched" | "attached"
+  /** Whether the default context accepts insecure certificates, as a launch sets for the connection's life. */
+  readonly acceptInsecureCerts?: boolean | undefined
+  /**
+   * The default context's proxy, which a launch set for the whole browser. Its credentials answer the proxy's
+   * challenges in the default context, and a context created without a proxy of its own goes direct.
+   */
+  readonly proxy?: ProxyOptions | undefined
 }
 
 /** One connected backend: what L1 asks of it. */
@@ -871,6 +1229,18 @@ export interface Claims {
   readonly findContext: (context: string) => Effect.Effect<UserContext.Id | undefined, AdapterError>
 }
 
+/**
+ * How a page is closed: whether its `beforeunload` handlers run first, and the reason `Page.close` was given, which
+ * the page's `PageClosed` carries when the close ends it. Closes Strider makes itself give none.
+ */
+export interface ClosePage {
+  readonly runBeforeUnload: boolean
+  readonly reason?: string | undefined
+}
+
+/** What a grant or a denial sets a permission to. */
+export type PermissionSetting = "granted" | "denied"
+
 export interface AdapterConnection {
   readonly ownership: "launched" | "attached"
   readonly claims?: Claims | undefined
@@ -882,15 +1252,58 @@ export interface AdapterConnection {
    * in force, when `createPage` returns; what a backend can't pause is in its capabilities (`pauseOnStart.*`).
    */
   readonly pauseScope: PauseScope
+  /**
+   * Whether a request continued with new headers or a new body goes with the `Cookie` it had when it paused, which
+   * the adapter sends again. Elsewhere the browser attaches its store's as the request goes, so the paused request's
+   * isn't evidence of the one sent.
+   */
+  readonly continueKeepsCookie: boolean
+  /**
+   * The focus a context Strider creates has when its options name none: `"emulated"` where the backend can open its
+   * pages as tabs that keep rendering behind one another, `"system"` elsewhere.
+   */
+  readonly defaultFocus: "system" | "emulated"
+  /**
+   * Whether the protocol reports a `document.open()` in a page, ordered after the old document's readiness and
+   * before its replacement's, so `setContent` can wait for the replacement's readiness in the model. Where it
+   * doesn't, `setContent` waits on a listener it registers from its own world, which runs with the page's scripts
+   * off too, or from the page's where the backend makes no worlds.
+   */
+  readonly reportsDocumentOpen: boolean
+  /**
+   * Whether the browser writes a JPEG screenshot itself, running nothing in the page. A trace's polled frames are
+   * JPEG only where it does, and PNG elsewhere, so polling never runs an encoder in the traced page.
+   */
+  readonly writesJpeg: boolean
   /** The default context: it exists for the whole connection. */
   readonly defaultContext: UserContext.Id
   /** Waits as long as the connection lives. */
   readonly closed: Effect.Effect<Transport.ConnectionLost>
+  /** The classified reason for a launched connection, available once it ends. */
+  readonly processEnd?: (() => Target.CloseReason | undefined) | undefined
+  /**
+   * Records that the browser is closing, for `reason`. The browser's layer calls it before the adapter's scope
+   * closes. It sends nothing and waits for nothing. Afterwards, a page, a realm, a pending call or the connection
+   * that ends with no more particular cause ends with `reason`; a known cause, such as a realm's recorded end, a
+   * page closed by command or by its context's removal, or a replaced document, keeps precedence.
+   */
+  readonly closing: (reason: Target.CloseReason) => Effect.Effect<void>
+  /**
+   * Ends the browser for every client, not only this connection: Chromium's `Browser.close`, BiDi's
+   * `browser.close`. It waits for a launched browser's exit, or else for the connection's end, and afterwards a
+   * page or the connection that ends with no more particular cause ends with `BrowserClosed`. A backend with no
+   * command that ends its browser fails with `Unsupported` (`browser.close`).
+   */
+  readonly closeBrowser: () => Effect.Effect<void, AdapterError>
 
   // Contexts and pages
+  /**
+   * Creates a context. A backend that starts a browser process for it, as stock WebKit's launch does, fails with
+   * the calling operation's `Timeout` when that process is still starting at its deadline.
+   */
   readonly createUserContext: (
     options: UserContextOptions
-  ) => Effect.Effect<UserContext.Id, AdapterError>
+  ) => Effect.Effect<UserContext.Id, AdapterError | Deadline.Timeout>
   /**
    * Removes a context, returning once the browser has answered; its end, after its pages', is `UserContextRemoved`,
    * which L1 waits for (`Model.remove`). A second call while the removal is under way does nothing.
@@ -899,30 +1312,39 @@ export interface AdapterConnection {
   /** Creates a page and waits until it is ready: initialized, with the declarations in force. */
   readonly createPage: (context: UserContext.Id) => Effect.Effect<Target.NavigableId, AdapterError>
   /**
-   * Closes a page, returning once the browser has answered, or once the command is sent where the reply waits on a
-   * beforeunload prompt; its end is the page's fact, which L1 waits for.
+   * Closes a page, returning once the browser has answered; with `runBeforeUnload`, a backend whose reply waits on
+   * the beforeunload prompt returns once the command is sent. Its end is the page's fact, which L1 waits for.
+   * Concurrent forced closes (`runBeforeUnload: false`) serialize per page so once one succeeds, later calls return
+   * without resending and preserve its `reason`, while a refused or interrupted forced close rolls back its close
+   * state (including any spare tab or skipped page declarations on BiDi) so a queued forced close can proceed.
+   * `runBeforeUnload` closes run outside that lock so a forced close still preempts an open prompt, keeping ordered
+   * active prompt reasons and returning immediately once a forced close has been confirmed. A wire target-gone failure
+   * (`NoSuchTarget`, `NoSuchFrame`, or `SessionEnded`) maps to `Gone` (preserving any recorded page end or
+   * connection/model/crash session-end reason) and rolls back unconfirmed close state.
    */
-  readonly closePage: (
-    page: Target.NavigableId,
-    options: { readonly runBeforeUnload: boolean }
-  ) => Effect.Effect<void, AdapterError>
+  readonly closePage: (page: Target.NavigableId, options: ClosePage) => Effect.Effect<void, AdapterError>
+  /** Reads the viewport declaration in force, without measuring the browser window. */
+  readonly viewportSize: (page: Target.NavigableId) => Effect.Effect<Option.Option<Page.ViewportSize>, AdapterError>
   readonly activatePage: (page: Target.NavigableId) => Effect.Effect<void, AdapterError>
+  /** Runs a full garbage collection of every heap that holds a frame of the page, returning once it has. */
+  readonly collectGarbage: (page: Target.NavigableId) => Effect.Effect<void, AdapterError>
 
   // Navigation
   /** Starts a navigation and returns its id, minted before the command is sent. */
   readonly navigate: (
     navigable: Target.NavigableId,
     url: string,
-    options: { readonly referrer: Option.Option<string> }
+    options: NavigateOptions
   ) => Effect.Effect<PageNavigation.Id, AdapterError>
   readonly reload: (
     page: Target.NavigableId,
-    options: { readonly ignoreCache: boolean }
+    options: ReloadOptions
   ) => Effect.Effect<PageNavigation.Id, AdapterError>
   /** Moves through history by `delta` entries; `None` when there is no such entry. */
   readonly traverse: (
     page: Target.NavigableId,
-    delta: number
+    delta: number,
+    options?: NavigationOutcomeOptions
   ) => Effect.Effect<Option.Option<PageNavigation.Id>, AdapterError>
 
   // Realms
@@ -931,28 +1353,79 @@ export interface AdapterConnection {
    * waited for, since a backend reports it a moment after the document commits, until the document ends.
    */
   readonly realm: (document: Target.DocumentId, world: World) => Effect.Effect<Target.RealmId, AdapterError>
+  /**
+   * A round trip on a navigable's connection: one command that changes nothing, then a wait until every event the
+   * browser sent before its reply has been folded into the model. A navigable already gone needs no command.
+   */
+  readonly settled: (navigable: Target.NavigableId) => Effect.Effect<void>
+  /**
+   * Calls a function in a realm. `Gone` when the realm had ended, in which case nothing is sent, or when it ends
+   * under the call. An answer to a call by value stands though its page closed before the adapter read it, whichever
+   * the browser sent first (Firefox reports the realm's end before the answer), so a call that closed its own page
+   * succeeds where the browser answers it. A call whose answer misses the command's deadline fails with that
+   * `NoReply`, its page closed or not, since nothing said whether it ran. On Firefox, when a download replaces a
+   * same-document window realm (`regainWindow`), an initial call by value survives onto the replacement realm (so a
+   * late by-value answer, including a primitive, still resolves), and a lookup miss or pre-execution missing-realm
+   * refusal for a live replacement realm is marked `unsent` so a handle-free call can retry without repeating side
+   * effects. A call that returns a handle (whether an object or a primitive `JSHandle`) always ends with its owning
+   * realm (including across same-document recovery, with any executed handle reply arriving after the realm ended
+   * rejected without `unsent` and its root handle disowned), and so does a call whose realm a navigation ended. On
+   * stock WebKit, an answer still to come is waited for only when a script closed the page, and a value that holds
+   * nodes, which go with the realm and take more commands in it to read, ends with the realm however the page closed.
+   */
   readonly evaluate: (realm: Target.RealmId, call: EvaluationCall) => Effect.Effect<RemoteResult, AdapterError>
   /**
    * Releases handles: a group given whole in one command (CDP's and WebKit's `Runtime.releaseObjectGroup`), the
    * handles of a realm on BiDi in one `script.disown`, and any other one at a time (Q132).
    */
   readonly releaseHandles: (handles: ReadonlyArray<HandleId>) => Effect.Effect<void>
+  /** Releases temporary node bindings where the native protocol holds them as remote objects. */
+  readonly releaseNodes: (nodes: ReadonlyArray<NodeBinding>) => Effect.Effect<void>
 
   // Input
   /**
-   * Sends input to a page, in its viewport's coordinates. Input aimed inside a frame names it, with the frame's
-   * viewport origin in the page's coordinates: a backend that can't deliver page coordinates into a frame sends
-   * the frame's own (BiDi).
+   * How the backend inserts text (`InsertText`): with the protocol's own command (CDP's `Input.insertText`), or,
+   * where the protocol has none that sends no key events, with the page's editing command, which L1 runs in the
+   * focused document (`"editingCommand"`, stock WebKit), after a `beforeinput` the engine dispatches where the
+   * browser's command fires none (`"beforeInputAndEditingCommand"`, WebDriver BiDi on Firefox). An adapter that
+   * doesn't insert natively is never sent `InsertText`.
+   */
+  readonly textInsertion: "native" | "editingCommand" | "beforeInputAndEditingCommand"
+  /**
+   * The name of the function in the engine's world that a pointer guard calls with its verdict as it decides,
+   * which the adapter reports as a `GuardDecided` fact; absent where the guard's verdict comes only as the reply
+   * that removes it. Chromium answers no call into a frame that is loading another document until that navigation
+   * ends, so its verdict on a gesture that starts one comes this way.
+   */
+  readonly guardVerdicts?: string | undefined
+  /**
+   * Sends input to a page, in its viewport's coordinates. Input aimed inside a frame names it, with the viewport
+   * origin, in the page's coordinates, of it and each frame it is inside: a backend that can't deliver page
+   * coordinates into a frame sends the frame's own (BiDi). `lands` names the frames the gesture's points land in,
+   * the named one by default. On CDP, pointer input whose points all land in frames of one out-of-process frame
+   * goes on that frame's own session, in its coordinates, which Chromium routes to it even before it has been drawn.
+   * The failures it meets before writing any input, its lookups and refusals, are marked `unsent`, so there is
+   * nothing of them to release.
    */
   readonly dispatchInput: (
     page: Target.NavigableId,
     events: ReadonlyArray<InputEvent>,
-    frame?: { readonly frame: Target.NavigableId; readonly origin: { readonly x: number; readonly y: number } }
+    frame?: InputFrame,
+    lands?: ReadonlyArray<Target.NavigableId>
   ) => Effect.Effect<void, AdapterError>
   /** The frame an iframe element holds, by the element's binding; `None` while it holds none. */
   readonly contentFrame: (node: NodeBinding) => Effect.Effect<Option.Option<Target.NavigableId>, AdapterError>
+  /** Geometry includes its coordinate document; native queries can cross same-process frame boundaries. */
+  readonly geometry: (node: NodeBinding, kind: Geometry.Kind) => Effect.Effect<Geometry.Result, AdapterError>
 
   // Obligations and declarations
+  /**
+   * Sends a decision for an obligation. A `Dismiss` of a `beforeunload` prompt returns once the browser has ended the
+   * close or navigation the prompt held, so the page takes the next one, whichever of the page's frames opened it.
+   * How a backend knows that is its own. Chromium's waits on the session of the renderer that opened the prompt, and
+   * fails with the frame's `Gone` if that frame is removed or that session ends before the renderer has answered,
+   * since neither ends the attempt as refused. Firefox's answers the prompt on its browsing context.
+   */
   readonly resolve: (obligation: ObligationId, decision: Decision) => Effect.Effect<void, AdapterError>
   /** Registers a declaration for the scope: applied to every target in scope before this returns, and to new targets before their scripts run. */
   readonly declare: (
@@ -973,6 +1446,14 @@ export interface AdapterConnection {
     options: ScreenshotOptions
   ) => Effect.Effect<Uint8Array, AdapterError>
   readonly pdf: (page: Target.NavigableId, options: PdfOptions) => Effect.Effect<Uint8Array, AdapterError>
+  /**
+   * A page printed as PDF, its bytes read in chunks as the stream is pulled; what the browser holds of it is
+   * released when the scope closes.
+   */
+  readonly pdfStream: (
+    page: Target.NavigableId,
+    options: PdfOptions
+  ) => Effect.Effect<Stream.Stream<Uint8Array, AdapterError>, AdapterError, Scope.Scope>
 
   // Capabilities: what only some backends have; the others fail with `Unsupported`
   /**
@@ -988,11 +1469,16 @@ export interface AdapterConnection {
     page: Target.NavigableId
   ) => Effect.Effect<Stream.Stream<ScreencastFrame, AdapterError>, AdapterError, Scope.Scope>
   /**
-   * Records a page to a video file while the scope lives, where its context's downloads go: what it returns
-   * completes with the file's path once the scope has closed and the browser has written it (`capability.video`).
+   * Records a page to a video file while the scope lives, in the options' directory or else where its context's
+   * downloads go (on WebKit, its video directory): what it returns completes with the file's path once the
+   * recording has stopped and the file is written, or fails with `BackendFailure` when no file with a frame could
+   * be written (`capability.video`). A recording stops when the scope closes, or before then when its page ends;
+   * on Firefox, also when the connection closes the browser, which would otherwise exit leaving the file empty. A
+   * connection that ends before the recording stops fails it.
    */
   readonly video: (
-    page: Target.NavigableId
+    page: Target.NavigableId,
+    options: VideoOptions
   ) => Effect.Effect<Effect.Effect<string, AdapterError>, AdapterError, Scope.Scope>
   readonly createAuthenticator: (page: Target.NavigableId) => Effect.Effect<Authenticator, AdapterError>
   readonly releaseAuthenticator: (ref: Authenticator) => Effect.Effect<void, AdapterError>
@@ -1000,20 +1486,56 @@ export interface AdapterConnection {
     ref: Authenticator
   ) => Effect.Effect<ReadonlyArray<WebAuthn.Credential>, AdapterError>
   readonly updateAuthenticator: (ref: Authenticator, update: AuthenticatorUpdate) => Effect.Effect<void, AdapterError>
-  readonly cookies: (context: UserContext.Id) => Effect.Effect<ReadonlyArray<Cookie>, AdapterError>
+  /**
+   * The context's cookies; with `within`, a top-level site, at least those in that site's partition. Where the
+   * backend doesn't report a listed cookie's partition (`cookies.partitioned.reported`), `within` lists only that
+   * partition and the site's own unpartitioned cookies: a cookie it can tell is in the partition has its key, and one
+   * it can't tell apart has none.
+   */
+  readonly cookies: (
+    context: UserContext.Id,
+    within?: string | undefined
+  ) => Effect.Effect<ReadonlyArray<Cookie>, AdapterError>
   readonly setCookies: (context: UserContext.Id, cookies: ReadonlyArray<Cookie>) => Effect.Effect<void, AdapterError>
-  readonly clearCookies: (context: UserContext.Id) => Effect.Effect<void, AdapterError>
+  /** Deletes these cookies, each the one of its name, domain, path, and partition. */
+  readonly deleteCookies: (
+    context: UserContext.Id,
+    cookies: ReadonlyArray<Cookie>
+  ) => Effect.Effect<void, AdapterError>
+  readonly clearCookies: (
+    context: UserContext.Id,
+    options?: { readonly page: Target.NavigableId }
+  ) => Effect.Effect<void, AdapterError>
+  /**
+   * The permissions the browser sets for a name the Permissions API writes, each set on its own by
+   * `grantPermissions`: the name alone, unless the browser checks what it covers against several, as Chromium does
+   * `local-network-access`. Two names whose permissions meet set the same thing, so L1 decides which declaration
+   * wins by these.
+   */
+  readonly permissionNames: (name: string) => ReadonlyArray<string>
+  /** Sets each permission, as `permissionNames` writes them, to `setting`, for one origin or, with none, every origin. */
   readonly grantPermissions: (
     context: UserContext.Id,
     origin: Option.Option<string>,
-    permissions: ReadonlyArray<string>
+    permissions: ReadonlyArray<string>,
+    setting: PermissionSetting
   ) => Effect.Effect<void, AdapterError>
   readonly resetPermissions: (context: UserContext.Id) => Effect.Effect<void, AdapterError>
   readonly responseBody: (hop: NetworkRequest.HopId) => Effect.Effect<Uint8Array, AdapterError>
   /**
+   * A hop's body as the browser receives it: the bytes so far, then each chunk, ending when the hop has loaded. Only
+   * a backend that reports chunks has it (`network.bodyChunks`). It isn't bounded by an operation, since a body may
+   * never end.
+   */
+  readonly responseBodyChunks?: ((hop: NetworkRequest.HopId) => Stream.Stream<Uint8Array, AdapterError>) | undefined
+  /**
    * The body a hop's request sent; `None` without one (Q164). Kept only where `BodyCollection` was
    * declared before the request started; `Unsupported` (`body.notCollected`, `body.redirect`) where it wasn't kept.
    */
+  readonly captureRequestBody: (
+    request: NetworkRequest.NetworkRequest,
+    maxBytes: number
+  ) => Effect.Effect<RequestBody, AdapterError>
   readonly requestBody: (hop: NetworkRequest.HopId) => Effect.Effect<Option.Option<Uint8Array>, AdapterError>
   /** The body of a paused request, as it was sent; `None` without one. */
   readonly pausedRequestBody: (obligation: ObligationId) => Effect.Effect<Option.Option<Uint8Array>, AdapterError>
@@ -1045,3 +1567,31 @@ export const pngSize = (bytes: Uint8Array): { readonly width: number; readonly h
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   return bytes.length < 24 ? { width: 0, height: 0 } : { width: view.getUint32(16), height: view.getUint32(20) }
 }
+
+/** A request's native report, without confusing missing, incomplete or text-only data with exact bytes. */
+export type RequestBody =
+  | { readonly _tag: "Absent" }
+  | { readonly _tag: "Bytes"; readonly bytes: Uint8Array }
+  | { readonly _tag: "ReportedText"; readonly text: string }
+  | { readonly _tag: "Incomplete" }
+  | { readonly _tag: "OverLimit" }
+  | { readonly _tag: "Unavailable"; readonly why: "notCollected" | "redirect" | "unavailable" }
+
+/**
+ * How a video is recorded: its size in pixels, an optional constant frame rate, and a directory for its file. Without
+ * a size, the backend fits the viewport into 800 by 800 from what a navigation can't take away: never a page realm.
+ */
+export interface VideoOptions {
+  readonly size: Option.Option<{ readonly width: number; readonly height: number }>
+  readonly fps: Option.Option<number>
+  /** Where the file goes in place of the context's downloads directory, or the backend's own. */
+  readonly directory: Option.Option<string>
+}
+
+/**
+ * Cookies as a browser deletes them: each set again, in its own partition, with an expiry at the epoch's first
+ * second, which is in the past on a browser's wall clock. Each keeps its value: a cookie with an empty name and an
+ * empty value is one a browser refuses to set.
+ */
+export const expired = (cookies: ReadonlyArray<Cookie>): ReadonlyArray<Cookie> =>
+  cookies.map((cookie) => ({ ...cookie, expires: Option.some(1) }))

@@ -1,15 +1,15 @@
 ---
 title: Attached browsers
-description: Connecting to a browser that's already running, and the access levels of the tabs you didn't open.
+description: Driving a browser your program didn't launch.
 order: 5
 ---
 
-A launch starts a new browser. To drive one that a person or another program already has running, with its
-logins and tabs as they are, attach to it; it keeps running after.
+Attaching connects to a browser that a person or another program already has running, with its logins and tabs as
+they are, and leaves it running after, unless the program [closes it](#the-connection).
 
 ## Connecting
 
-`layerConnect` takes the browser's endpoint. Chrome opens its debugging port when started with one, and a
+`layerConnect` takes the browser's endpoint. Start Chrome with a debugging port, which opens the endpoint, and a
 profile of its own ([Chromium](/docs/browsers/chromium#attaching) says why):
 
 ```sh
@@ -17,7 +17,8 @@ google-chrome --remote-debugging-port=9222 --user-data-dir=/tmp/chrome-debug
 ```
 
 `browser.pages` is the browser's open tabs, a [`Watchable`](/docs/pages/expectations#watchables) read as
-`page.url` is. You didn't open them, so they're observed, and [`inspect`](#access-levels) takes read access:
+`page.url` is, without a tab whose page had crashed before you connected. You didn't open them, so they're observed,
+and [`inspect`](#access-levels) takes read access:
 
 ```ts
 import { NodeSocket } from "@effect/platform-node"
@@ -49,11 +50,35 @@ const openTabs = Effect.fn("openTabs")(
 - [`WebKit.layerAttach`](/docs/browsers/webkit#attaching): a WebKitGTK or WPE browser's inspector server. Its pages
   can be read and navigated, not typed into.
 
+### A hosted browser
+
+A hosted-browser service gives you a complete endpoint, such as `wss://browsers.example.com/session?token=…`. Pass
+it to `layerConnect` unchanged. Strider connects to a `ws:` or `wss:` endpoint directly, path and query included,
+so unlike the local Chrome above, there's no debugging port to open and nothing to look up first.
+
+The endpoint usually carries the token that lets you in, so treat it as a secret: read it from the environment, and
+don't log it or commit it. Strider's own errors and spans leave out its query values, username, and password, unless
+you set the [diagnostics preset](/docs/errors#secrets-and-urls) to `"local"`:
+
+```ts
+import { NodeSocket } from "@effect/platform-node"
+import { Chromium } from "@usestrider/browser/chromium"
+import { Config, Effect, Layer, Redacted } from "effect"
+
+const Hosted = Layer.unwrap(Effect.gen(function*() {
+  const endpoint = yield* Config.Redacted("BROWSER_WS_ENDPOINT")
+  return Chromium.layerConnect(Redacted.value(endpoint))
+})).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
+```
+
+The service runs the browser, so it decides when the browser ends: when the layer's scope closes, Strider only
+disconnects. To end the browser sooner, call [`browser.close`](#the-connection).
+
 ## Access levels
 
-A tab you didn't open may be in use, by a person or another program, and a stray click or route there changes
-what they see. Take `inspect` when the program only reads, so acting on the tab doesn't compile, and `control`
-when it must act. A page has one of three types:
+An access level limits what a program can do to a tab it didn't open, which a person or another program may be
+using. Take `inspect` when the program only reads, so acting on the tab doesn't compile, and `control` when it must
+act. A page has one of three types:
 
 | Type                | Can                                                                            |
 | ------------------- | ------------------------------------------------------------------------------ |
@@ -62,7 +87,9 @@ when it must act. A page has one of three types:
 | `Page.Page`         | also act, navigate, evaluate among the page's own scripts, and declare [routes](/docs/events/routes) |
 
 A page you opened is a `Page`; one you didn't, such as an attached browser's tab or a launched browser's first
-tab, is observed. Access lasts for the scope `inspect` or `control` is called in.
+tab (Chromium opens one only with `startupWindow: true`), is observed. Access lasts for the scope `inspect` or `control` is called in. A launch that
+[configures its default context](/docs/pages/contexts#configuring-the-default-context-at-launch) controls that
+context and its pages for the layer's life instead.
 [`browser.defaultContext`](/docs/pages/contexts#logging-in-once), a context you didn't make, takes `control` the
 same way.
 
@@ -115,3 +142,32 @@ const unreadInTab = Effect.fn("unreadInTab")(function*(tab: Page.ObservedPage) {
   return yield* unreadCount(yield* tab.inspect)
 })
 ```
+
+## The connection
+
+The connection to an attached browser lasts until the layer's scope closes, which disconnects and leaves the
+browser running, or until the browser goes away. `browser.closed` waits for that end and says why:
+`ConnectionLost` when the browser's process exits or the connection drops, and `BrowserClosed` when the browser was
+closed. `browser.isConnected` reads whether it still lives.
+
+`browser.close` ends the browser itself, for every client attached to it, not only this one:
+
+```ts
+import { Browser, Target } from "@usestrider/browser"
+import { Console, Effect } from "effect"
+
+const watchConnection = Effect.gen(function*() {
+  const browser = yield* Browser.Browser
+  const reason: Target.CloseReason = yield* browser.closed
+  yield* Console.log(`The browser went away: ${reason._tag}`)
+})
+
+const shutDown = Effect.gen(function*() {
+  const browser = yield* Browser.Browser
+  if (yield* browser.isConnected) yield* browser.close
+})
+```
+
+- Chromium and Firefox close; stock WebKit has no command that ends the browser, so there `close` fails with
+  [`Unsupported`](/docs/api/browser/Reason#Unsupported), naming `browser.close`.
+- `close` on a browser whose connection has already ended does nothing.

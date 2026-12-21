@@ -1,0 +1,46 @@
+{
+  "id": "method-framelocator-locator-value-xpath-and-playwright-selector-dsl",
+  "upstream": [
+    "method:FrameLocator.locator"
+  ],
+  "parent": "method-framelocator-locator",
+  "value": "XPath and Playwright selector DSL",
+  "status": "different",
+  "api": [
+    {
+      "module": "Locator",
+      "symbol": "xpath",
+      "url": "/docs/api/browser/Locator#xpath"
+    },
+    {
+      "module": "Locator",
+      "symbol": "Locator.getByText",
+      "url": "/docs/api/browser/Locator#Locator.getByText"
+    },
+    {
+      "module": "Locator",
+      "symbol": "Locator.filter",
+      "url": "/docs/api/browser/Locator#Locator.filter"
+    },
+    {
+      "module": "Locator",
+      "symbol": "Locator.nth",
+      "url": "/docs/api/browser/Locator#Locator.nth"
+    }
+  ],
+  "notes": "XPath is supported as a typed value, Locator.xpath(expression), rather than an xpath= or // string prefix: element nodes in document order; chained, a / that begins the first step, after optional whitespace, is read from each match, as Playwright does, while a bare /, alone or before |, is left as written; only the very start is rewritten, so a union's later branch and (//a)[1] stay document-relative (.//a | .//b keeps both inside); InvalidInput at once for a malformed, prefixed or non-node-set expression. The string itself is CSS alone: text=, >>, custom selector engines and Playwright's CSS extensions are excluded by decision. getByText covers text= and :text(), filter({ hasText }) covers :has-text(), a locator inside a locator covers >>, and nth covers :nth-match(), counting from 0 rather than 1. filter({ visible: true }) covers :visible, but also leaves out elements with opacity: 0. The layout pseudo-classes (:left-of(), :right-of(), :above(), :below(), :near()) have no equivalent.",
+  "capabilities": [],
+  "decision": {
+    "file": "docs/decisions.md",
+    "anchor": "typed-patterns-and-clock-modes",
+    "quote": "A locator's string is CSS alone, as the browsers define it, and XPath is a typed value, `Locator.xpath`.",
+    "revision": "b18ee171ea2d830f4b33fbf2d1d63c7c0c15ad62"
+  },
+  "audit": {
+    "sources": [
+      "packages/browser/src/Locator.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

@@ -1,0 +1,18 @@
+{
+  "status": "has",
+  "api": [
+    {
+      "module": "StyleTag",
+      "symbol": "Source",
+      "url": "/docs/api/browser/StyleTag#Source"
+    }
+  ],
+  "notes": "{ source } is the CSS text; path and url are the other members of the same union.",
+  "capabilities": [],
+  "id": "option-frame-addstyletag-content",
+  "upstream": [
+    "method:Frame.addStyleTag"
+  ],
+  "option": "content",
+  "requirements": []
+}

@@ -1,0 +1,25 @@
+{
+  "id": "method-worker-evaluatehandle",
+  "upstream": [
+    "method:Worker.evaluateHandle"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "BrowserWorker",
+      "symbol": "BrowserWorker.evaluateHandle",
+      "url": "/docs/api/browser/BrowserWorker#BrowserWorker.evaluateHandle"
+    }
+  ],
+  "notes": "Returns a handle in the worker's realm, owned by the caller's scope and ended with the worker. Dedicated workers; on Chromium it waits for the worker's script to load, as evaluate does.",
+  "capabilities": [
+    "workers.evaluate"
+  ],
+  "audit": {
+    "sources": [
+      "packages/browser/src/BrowserWorker.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

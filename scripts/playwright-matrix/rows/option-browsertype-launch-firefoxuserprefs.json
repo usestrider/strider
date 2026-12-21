@@ -1,0 +1,18 @@
+{
+  "id": "option-browsertype-launch-firefoxuserprefs",
+  "upstream": [
+    "method:BrowserType.launch"
+  ],
+  "option": "firefoxUserPrefs",
+  "status": "has",
+  "api": [
+    {
+      "module": "firefox/Firefox",
+      "symbol": "LaunchOptions",
+      "url": "/docs/api/browser/firefox/Firefox#LaunchOptions"
+    }
+  ],
+  "notes": "prefs, on Firefox's layer only; written to user.js after the launch profile's and Strider's own, so the caller's value wins.",
+  "capabilities": [],
+  "requirements": []
+}

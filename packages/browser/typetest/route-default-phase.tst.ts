@@ -1,5 +1,5 @@
-import { Deadline, Page, Route, Target, UserContext } from "@usestrider/browser"
-import { Effect, Scope } from "effect"
+import { type Deadline, type Page, Route, type Target, type UserContext } from "@usestrider/browser"
+import { Effect, type Scope } from "effect"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Redacted from "effect/Redacted"
 import { describe, expect, it } from "tstyche"

@@ -1,5 +1,5 @@
 /** Paired stock-WebKit sampling probe. Run only under the browser lock, in the pinned integration shell.
- * clutch lock browser -- nix develop .#integration --ignore-environment --keep TERM --command node packages/scenarios/benchmark/webkit-video.ts
+ * nix develop .#integration --ignore-environment --keep TERM --command node packages/scenarios/benchmark/webkit-video.ts
  * Optional arguments: output directory, seconds per sample (default 8), repetitions (default 3).
  * Polling matches trace.ts: wait interval, then capture; encoding repeats the latest PNG at 25fps.
  */
@@ -131,7 +131,10 @@ await Effect.runPromise(
                   let frames = 0
                   const writing = capture && encode ?
                     yield* Effect.gen(function*() {
-                      while (latest === undefined) yield* Effect.sleep(1)
+                      for (;;) {
+                        if (latest !== undefined) break
+                        yield* Effect.sleep(1)
+                      }
                       const initial = Buffer.from(latest)
                       const width = initial.readUInt32BE(16), height = initial.readUInt32BE(20)
                       const started = performance.now()

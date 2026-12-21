@@ -1,0 +1,34 @@
+{
+  "id": "option-page-pageerrors-filter",
+  "upstream": [
+    "method:Page.pageErrors"
+  ],
+  "option": "filter",
+  "status": "has",
+  "api": [
+    {
+      "module": "UncaughtException",
+      "symbol": "HistoryOptions",
+      "url": "/docs/api/browser/UncaughtException#HistoryOptions"
+    }
+  ],
+  "notes": "sinceNavigation: true reads only what came after the page's main frame last loaded a new document; omitted, history reads the whole log.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/UncaughtException.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": [],
+  "valueCoverage": [
+    {
+      "value": "all",
+      "status": "has"
+    },
+    {
+      "value": "since-navigation",
+      "status": "has"
+    }
+  ]
+}

@@ -15,16 +15,18 @@ const rules = [
     ],
     ["entry.verify(value)", `${mark("strider.end")} entry.verify(value)`],
     [
-      "const sample = await elapsed(() => entry.playwright(page, site.origin))",
-      `${mark("playwright.start")} const sample = await elapsed(() => entry.playwright(page, site.origin)); ${
+      "const sample = await elapsed(() => entry.playwright(measuredPage, site.origin))",
+      `${mark("playwright.start")} const sample = await elapsed(() => entry.playwright(measuredPage, site.origin)); ${
         mark("playwright.end")
       }`
     ]
   ]],
   ["/internal/networkResponse.ts", [
     [
-      "yield* collect(found, \"NetworkResponse.next\", limit)",
-      `${mark("collection.start")} yield* collect(found, "NetworkResponse.next", limit); ${mark("collection.ready")}`
+      "yield* collect(found, \"NetworkResponse.next\", limit, decoder === \"stream\")",
+      `${mark("collection.start")} yield* collect(found, "NetworkResponse.next", limit, decoder === "stream"); ${
+        mark("collection.ready")
+      }`
     ],
     [
       "const bytes = yield* runtime.model.adapter.responseBody(response.hop).pipe(",
@@ -62,45 +64,58 @@ const rules = [
     ]
   ]]
 ]
-registerHooks({
-  load(url, context, nextLoad) {
-    const result = nextLoad(url, context)
-    const rule = rules.find(([suffix]) => url.endsWith(suffix))
-    if (!rule) return result
-    let source = String(result.source)
-    sources[url] = createHash("sha256").update(source).digest("hex")
-    for (const [before, after] of rule[1]) {
-      if (source.split(before).length !== 2) {
-        throw new Error(`Body profiler needs exactly one site in ${url}: ${before}`)
-      }
-      source = source.replace(before, after)
+export const transform = (url, source) => {
+  const rule = rules.find(([suffix]) => url.endsWith(suffix))
+  if (!rule) return source
+  let next = source
+  for (const [before, after] of rule[1]) {
+    if (next.split(before).length !== 2) {
+      throw new Error(`Body profiler needs exactly one site in ${url}: ${before}`)
     }
-    return { ...result, source }
+    next = next.replace(before, after)
   }
-})
-process.on("exit", () => {
-  const output = process.argv[process.argv.indexOf("--output") + 1]
-  if (!output?.endsWith(".json")) throw new Error("Body profiler requires an explicit --output JSON path")
-  const missingSources = rules.map(([suffix]) => suffix).filter((suffix) =>
-    !Object.keys(sources).some((url) => url.endsWith(suffix))
-  )
-  if (missingSources.length > 0) {
-    process.stderr.write(`Missing body profiler sources: ${missingSources.join(", ")}\n`)
-    process.exitCode = 1
-  }
-  fs.writeFileSync(
-    output.replace(/\.json$/, ".phases.json"),
-    JSON.stringify(
-      {
-        diagnosticOnly: true,
-        missingSources,
-        node: process.version,
-        loaderHash: createHash("sha256").update(fs.readFileSync(import.meta.filename)).digest("hex"),
-        sources,
-        events
-      },
-      null,
-      2
+  return next
+}
+
+const asPreload = process.execArgv.some((arg, index) =>
+  (arg === "--import" && process.execArgv[index + 1]?.includes("body-profile-hooks")) ||
+  (arg.startsWith("--import=") && arg.includes("body-profile-hooks"))
+)
+if (asPreload) {
+  registerHooks({
+    load(url, context, nextLoad) {
+      const result = nextLoad(url, context)
+      const rule = rules.find(([suffix]) => url.endsWith(suffix))
+      if (!rule) return result
+      const original = String(result.source)
+      sources[url] = createHash("sha256").update(original).digest("hex")
+      return { ...result, source: transform(url, original) }
+    }
+  })
+  process.on("exit", () => {
+    const output = process.argv[process.argv.indexOf("--output") + 1]
+    if (!output?.endsWith(".json")) throw new Error("Body profiler requires an explicit --output JSON path")
+    const missingSources = rules.map(([suffix]) => suffix).filter((suffix) =>
+      !Object.keys(sources).some((url) => url.endsWith(suffix))
     )
-  )
-})
+    if (missingSources.length > 0) {
+      process.stderr.write(`Missing body profiler sources: ${missingSources.join(", ")}\n`)
+      process.exitCode = 1
+    }
+    fs.writeFileSync(
+      output.replace(/\.json$/, ".phases.json"),
+      JSON.stringify(
+        {
+          diagnosticOnly: true,
+          missingSources,
+          node: process.version,
+          loaderHash: createHash("sha256").update(fs.readFileSync(import.meta.filename)).digest("hex"),
+          sources,
+          events
+        },
+        null,
+        2
+      )
+    )
+  })
+}

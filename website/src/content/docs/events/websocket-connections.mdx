@@ -1,0 +1,82 @@
+---
+title: Watching WebSockets
+description: Seeing a page's sockets, their messages, and how they end.
+order: 8.5
+---
+
+A `NetworkConnection` is a WebSocket or EventSource a page opened. Subscribe to them on a page or context, then
+subscribe to a connection's `frames` for the messages that cross it and wait on `closed` for how it ended.
+
+```ts
+import { NetworkConnection, Page } from "@usestrider/browser"
+import { Effect, Stream } from "effect"
+
+const watchChat = Effect.fn("watchChat")(function*(page: Page.Page) {
+  const opened = yield* NetworkConnection.next(page, {
+    kind: "webSocket",
+    url: "wss://chat.example.com/*"
+  })
+  yield* page.goto("https://chat.example.com")
+  const chat = yield* opened
+  const frames = yield* chat.frames
+  yield* frames.pipe(
+    Stream.take(2),
+    Stream.runForEach((frame) => Effect.log(frame.direction, frame.payload._tag))
+  )
+  return yield* chat.closed
+})
+```
+
+Chromium reports connections with their frames, and stock WebKit reports WebSockets. Firefox's WebDriver BiDi
+reports a socket's handshake and nothing after it, so a subscription there fails with `Unsupported` until a page
+script watches the page's sockets.
+
+## Watching through a page script
+
+`observeWebSockets` installs a script in the page or context that reports every WebSocket the page opens from then
+on, on every backend. The `implementation: "script"` option is required: the script replaces the page's
+`WebSocket` constructor, and what it can't see, such as a constructor the page saved earlier or a shared worker's
+sockets, is listed in the
+[Gotchas of `observeWebSockets`](/docs/api/browser/WebSocketObservation). Declare it before the page opens its
+sockets.
+
+```ts
+import { NetworkConnection, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const watchOnFirefox = Effect.fn("watchOnFirefox")(function*(page: Page.Page) {
+  yield* page.context.observeWebSockets({ implementation: "script" })
+  const opened = yield* NetworkConnection.next(page, { kind: "webSocket" })
+  yield* page.goto("https://chat.example.com")
+  return yield* opened
+})
+```
+
+## Which source reported it
+
+Where the browser reports sockets too, as on Chromium and stock WebKit, a watched socket is reported twice: once by
+the browser and once by the script. Each connection's `observedBy` says which, `"browser"` or `"script"`, and the
+filter's `observedBy` takes one source. Without it, a subscription gets both.
+
+```ts
+import { NetworkConnection, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const bothReports = Effect.fn("bothReports")(function*(page: Page.Page) {
+  yield* page.observeWebSockets({ implementation: "script" })
+  const fromBrowser = yield* NetworkConnection.next(page, {
+    kind: "webSocket",
+    observedBy: "browser"
+  })
+  const fromScript = yield* NetworkConnection.next(page, {
+    kind: "webSocket",
+    observedBy: "script"
+  })
+  yield* page.goto("https://chat.example.com")
+  const [browser, script] = yield* Effect.all([fromBrowser, fromScript])
+  return { browser: browser.url, script: script.url }
+})
+```
+
+The script's frames are the messages as the page's own script sends and receives them. On Firefox, `observedBy: "browser"` fails with `Unsupported`, since the browser reports no frames,
+and `observedBy: "script"` is accepted where `observeWebSockets` is in place.

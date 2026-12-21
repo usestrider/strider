@@ -1,0 +1,23 @@
+{
+  "id": "event-browsercontext-framenavigated",
+  "upstream": [
+    "event:BrowserContext.frameNavigated"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "PageNavigation",
+      "symbol": "stream",
+      "url": "/docs/api/browser/PageNavigation#stream"
+    }
+  ],
+  "notes": "`PageNavigation.stream(context, { frames: \"all\" })`; each navigation names its page and frame. Strider reports navigations that got somewhere, not every frame URL change Playwright reports.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/PageNavigation.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

@@ -1,0 +1,31 @@
+{
+  "id": "method-screencast-hideoverlays",
+  "upstream": [
+    "method:Screencast.hideOverlays"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "Capability",
+      "symbol": "Overlay",
+      "url": "/docs/api/browser/Capability#Overlay"
+    },
+    {
+      "module": "Capability",
+      "symbol": "OverlayControl",
+      "url": "/docs/api/browser/Capability#OverlayControl"
+    }
+  ],
+  "notes": "Through Capability.Overlay, on every backend. overlay.hide hides every overlay without removing any.",
+  "capabilities": [
+    "capability.overlay"
+  ],
+  "requirements": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Capability.ts",
+      "packages/browser/src/internal/overlays.ts"
+    ],
+    "scope": "Overlay declarations and their implementation inspected."
+  }
+}

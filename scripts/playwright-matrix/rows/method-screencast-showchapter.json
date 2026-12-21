@@ -1,0 +1,31 @@
+{
+  "id": "method-screencast-showchapter",
+  "upstream": [
+    "method:Screencast.showChapter"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "Capability",
+      "symbol": "Overlay",
+      "url": "/docs/api/browser/Capability#Overlay"
+    },
+    {
+      "module": "Capability",
+      "symbol": "OverlayControl",
+      "url": "/docs/api/browser/Capability#OverlayControl"
+    }
+  ],
+  "notes": "Through Capability.Overlay, on every backend. overlay.chapter shows a title card over a blurred page for its duration and returns once it has gone.",
+  "capabilities": [
+    "capability.overlay"
+  ],
+  "requirements": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Capability.ts",
+      "packages/browser/src/internal/overlays.ts"
+    ],
+    "scope": "Overlay declarations and their implementation inspected."
+  }
+}

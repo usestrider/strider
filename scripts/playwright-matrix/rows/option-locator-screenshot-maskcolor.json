@@ -1,0 +1,25 @@
+{
+  "id": "option-locator-screenshot-maskcolor",
+  "upstream": [
+    "method:Locator.screenshot"
+  ],
+  "option": "maskColor",
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "ControlScreenshotOptions",
+      "url": "/docs/api/browser/Page#ControlScreenshotOptions"
+    }
+  ],
+  "notes": "`Page.screenshot({ area: { element }, mask, maskColor })`: any CSS color, `#FF00FF` by default, with control access only.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Page.ts",
+      "packages/browser/src/internal/captures.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; masks are drawn in each frame's document for the capture and removed after it."
+  },
+  "requirements": []
+}

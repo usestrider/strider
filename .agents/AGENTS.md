@@ -23,10 +23,16 @@ and stock WebKit, and every member the API declares is built. One declared befor
   - `scenarios/`: the acceptance scenarios from API.md, type-checked as ordinary code.
   - `typetest/`: Tstyche tests of access rules, requirement channels and what crosses by value.
   - `test/`: runtime tests with `@effect/vitest`, which run anywhere (`pnpm test --run`), except
-    `test/integration/`: the browser integration tests. The full Linux suite runs in the Nix environment that fixes
+    `test/integration/`: the browser integration tests. The Linux suites run in the Nix environment that fixes
     the machine they see. `pnpm test:integration` enters it (`flake.nix`, `devShells.integration`, Linux) with nothing
     of the host's environment, and runs them: the pinned browsers (`test/integration/browsers.json`: Chromium
-    155.0.8059.79, Firefox 158.0 and WebKitGTK 2.54.1's MiniBrowser for stock WebKit), fixed fonts, UTC, `C.UTF-8`, an empty home that is deleted after, no sound card, and no
+    155.0.8059.79, Firefox 158.0 and WebKitGTK 2.54.1's MiniBrowser for stock WebKit), fixed fonts, a MIME database
+    (shared-mime-info, which WebKitGTK types a local file by), pinned software GL (Mesa llvmpipe, so WebKitGTK and
+    Firefox under Xvfb render WebGL without host GPU drivers), `GSK_RENDERER=cairo` for MiniBrowser's GTK4 window
+    renderer, `WEBKIT_SKIA_ENABLE_CPU_RENDERING=1` for Skia CPU page painting in WebKit while WebGL still uses
+    llvmpipe, minimal GStreamer plugins (`gstreamer.out`,
+    `gst-plugins-base`, `gst-plugins-good`, and `gst-libav` on `GST_PLUGIN_SYSTEM_PATH_1_0` for WebKitGTK media playback),
+    UTC, `C.UTF-8`, an empty home that is deleted after, no sound card, and no
     display: the MiniBrowser, which needs one, gets an Xvfb of its own (`test/integration/stockWebKit.ts`). The Linux
     entry point rejects other environments; a browser of another version fails the tests too. Extra arguments go to Vitest
     (`pnpm test:integration packages/browser/test/integration/StockWebKitLaunched.test.ts`).
@@ -35,24 +41,28 @@ and stock WebKit, and every member the API declares is built. One declared befor
     On Apple Silicon macOS, `pnpm test:integration:macos --no-file-parallelism` downloads the separately pinned
     Chrome for Testing and Firefox builds in `test/integration/browsers.macos.json`, verifies their SHA-256 hashes,
     and runs their adapter and slice suites with exact version checks. Install Homebrew `openssl@3` first.
+    `STRIDER_INTEGRATION_JOB=firefox` runs Firefox's files alone, and `chromium` all the others
+    (`vitest.integration.macos.config.ts`); unset or empty, both browsers' run.
     WebKitGTK, Xvfb, Linux host settings and the other integration suites remain Linux-only. macOS traffic
-    recording is refused; its fonts and display come from the host, not Nix. Its first CI run is pending.
+    recording is refused; its fonts and display come from the host, not Nix.
     `scripts/integration-macos.md` describes the entry point and its CI job.
     `test/integration/adapter/` is the adapter conformance suite, written once and run against each backend, with
     the engine's tests; `test/integration/slice/` runs the public API through each backend's layer. WebKit's are
     stock WebKit's, the MiniBrowser launched. Where a case depends on what a backend can do, it reads the backend's
     capability table rather than its name (`slice/capabilities.ts`), checking the refusal where it can't. With
     `STRIDER_RECORD` naming an absolute directory, the integration tests record each browser's traffic for the
-    drift test (`test/integration/record.ts`): `pnpm test:integration --no-file-parallelism`, into
+    drift test (`test/integration/record.ts`): `pnpm test:integration:full --no-file-parallelism`, into
     `test/fixtures/traffic/`, when a browser rolls.
-  - `INDEX.md`: every declaration and member, generated.
+  - `INDEX.md`: every declaration and member, generated and ignored. Run `pnpm index` in a source checkout;
+    reference, package builds and prepack recreate it, and published packages include it.
   - `THIRD_PARTY_NOTICES.md`: the notices of what its generated code comes from, published with it. The published
     packages, like the repository, are under the MIT license (`LICENSE`), which `pnpm pack` copies into each.
 - `packages/cli`: published as `@usestrider/cli`, the `strider` command to install globally: a small launcher that runs
   `@usestrider/browser`'s command on Node, or on Bun where there's no Node. It exists to list that package and
   `@effect/platform-node` as real dependencies, so a global install links them.
-- `packages/scenarios`: private, never published: Strider and Playwright side by side on the integration
-  environment's Chromium. `pnpm scenarios` writes its `RESULTS.md`; `pnpm scenarios --record` visits
+- `packages/scenarios`: private, never published: a comparison harness: paired Strider and Playwright
+  scenarios on the integration environment's Chromium or Firefox. `pnpm scenarios` prints a run's report, and
+  `pnpm scenarios:report` regenerates `RESULTS.md` from preserved measurements; `pnpm scenarios --record` visits
   the public demo sites once, live, into `.data/scenarios/`. Playwright (`playwright-core`) is this package's
   dependency alone: never import it elsewhere.
   `test/upstream/` ports selected public Playwright suites using pinned fixtures and notices in `upstream/`.
@@ -63,6 +73,8 @@ and stock WebKit, and every member the API declares is built. One declared befor
 - `packages/tools/docs`: the JSDoc checker (vendored from Effect; don't edit it), the example check, which checks
   the guides' TypeScript too, `INDEX.md` and the API reference dataset, with what TypeScript reads in every example
   and guide block (`code.json`).
+- `packages/tools/oxc`: Effect's Oxlint configuration and custom `effect/*` rules (vendored from Effect; don't edit
+  them in place; project-specific adjustments go in `.oxlintrc.json`).
 - `packages/tools/utils`: barrel codegen; `readme`, which writes `packages/browser/README.md` from the root's, so never
   edit that one; `clean`, which `pnpm build` runs first, so no earlier build's output is
   published; and `pack-check`, which checks what the published packages would be: each one packed, installed in a
@@ -76,11 +88,18 @@ and stock WebKit, and every member the API declares is built. One declared befor
   change a correction or an annotation and run `pnpm codegen:protocol`. A correction says what the spec states,
   what the wire does, and the evidence. On a roll, `pnpm codegen:audit` lists the corrections the new spec has
   absorbed. `keyboards/source/` holds Unicode CLDR's keyboard layouts, which `pnpm codegen:keyboards` turns into
-  `packages/browser/src/internal/keyboardLayouts.ts`. Each `source/` keeps its license beside it; a new source
+  `packages/browser/src/internal/keyboardLayouts.ts`. `timezones/source/` holds the IANA time zone database's
+  names, which `pnpm codegen:timezones` turns into `packages/browser/src/internal/timeZones.ts`; a roll checks them
+  against the pinned Firefox's list (`packages/browser/test/TimeZone.test.ts`). `devices/source/` holds Chrome DevTools' device list
+  (`EmulatedDevices.ts`), which `pnpm codegen:devices` turns into `packages/browser/src/internal/deviceDescriptors.ts`,
+  with the pinned Chromium's version in its user agents, so a Chromium roll reruns it. Each `source/` keeps its license beside it; a new source
   whose output is published adds its notice to `packages/browser/THIRD_PARTY_NOTICES.md`, and a roll updates it.
 - `.github/workflows/`: CI. `checks.yml` runs `pnpm all`, `pnpm build` and `pnpm pack-check` on every pull
-  request and every push to `main`, in the Nix environment's default shell; `integration.yml` runs the integration tests every night, and on demand, a Linux job per browser and one for the other files, and one on macOS, keeping the log of a failed run; `docs.yml` deploys the site once a release publishes, from the commit it released, and on demand the latest release, a release tag or a `docs/*` branch (a docs hotfix: branch from the release tag, fix the guide there and on `main`, and the maintainer dispatches `docs.yml` with that branch as `ref`); `release.yml`, run by hand, publishes to npm
+  request and every push to `main`, in the Nix environment's default shell; `integration.yml` runs the integration tests every night, and on demand for any branch, one run per branch at a time: a Linux job per browser and one for the other files, and macOS (optional on demand), which `STRIDER_INTEGRATION_JOB` splits into a Chromium and a Firefox job, keeping the log of a failed run, and on demand also measures what the branch's new and changed cases cost (`scripts/integration-cost.ts`); `docs.yml` deploys the site once a release publishes, from the commit it released, and on demand the latest release, a release tag or a `docs/*` branch (a docs hotfix: branch from the release tag, fix the guide there and on `main`, and the maintainer dispatches `docs.yml` with that branch as `ref`); `release.yml`, run by hand, publishes to npm
   the versions on `main` that npm doesn't have yet; `delete-merged-branches.yml` deletes a branch three days after its pull request merges.
+  `compat.yml` is only a stub that lets GitHub dispatch the compat harness, an experimental, non-gating port of
+  upstream suites that lives on the `compat-upstream-ports` branch and never runs on a schedule: dispatch it with
+  `gh workflow run compat.yml --ref compat-upstream-ports`; dispatched on any other ref, it fails at once.
 - `website/`: the documentation site, built as effect.website is: Astro, MDX, Expressive Code, remark and Tailwind, in
   the design `website/README.md` describes. Guides are MDX in `website/src/content/docs/`, and their TypeScript is
   type-checked as the JSDoc examples are. The API reference is rendered from the dataset `pnpm api-reference` writes,
@@ -95,33 +114,114 @@ and stock WebKit, and every member the API declares is built. One declared befor
 
 Use the narrowest check that covers the change:
 
-| Change                                | Run                                                                                                                                      |
-| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| Source, scenarios or configuration    | `pnpm check`, `pnpm lint-fix`                                                                                                            |
-| A new, renamed or removed module      | `pnpm codegen`, then `pnpm check`                                                                                                        |
-| Protocol corrections or annotations   | `pnpm codegen:protocol`, then `pnpm check` and `pnpm test --run packages/browser/test/Drift.test.ts`                                     |
-| Keyboard layouts                      | `pnpm codegen:keyboards`, then `pnpm test --run packages/browser/test/Keys.test.ts`                                                      |
-| Runtime behavior                      | `pnpm test --run <file>`                                                                                                                 |
-| The protocol client or transports     | `pnpm test --run packages/browser/test/CdpConnection.test.ts packages/browser/test/ProtocolClient.test.ts`, then `pnpm test:integration` |
-| A backend adapter or launcher         | `pnpm test:integration`                                                                                                                  |
-| The model, engine, locators or pages  | `pnpm test:integration packages/browser/test/integration/adapter packages/browser/test/integration/slice`                                |
-| The `strider` command                 | `pnpm test --run packages/browser/test/Browsers.test.ts`, `pnpm test:integration packages/browser/test/integration/Cli.test.ts`          |
-| Access rules or other type behavior   | `pnpm test-types`                                                                                                                        |
-| JSDoc text, categories or links       | `pnpm jsdocs`                                                                                                                            |
-| JSDoc examples                        | `pnpm lint-fix`, which formats them, then `pnpm jsdocs` and `pnpm examples`                                                              |
-| A guide's code                        | `pnpm lint-fix`, which formats its blocks, then `pnpm examples`, then `pnpm api-reference` to link it                                    |
-| The website or the reference's tools  | `pnpm reference`, then `pnpm website:check` and `pnpm website:build`                                                                     |
-| The packages' exports, files or peers | `pnpm build`, then `pnpm pack-check`                                                                                                     |
-| The root `README.md`                  | `pnpm readme`, which writes the README npm shows from it                                                                                 |
-| Before a commit that touches `src/`   | `pnpm all`, and `pnpm test:integration` if it touches what drives a browser                                                              |
+| Change                                                                            | Run                                                                                                                                      |
+| --------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Source, scenarios or configuration                                                | `pnpm check`, `pnpm lint-fix`                                                                                                            |
+| A new, renamed or removed module                                                  | `pnpm codegen`, then `pnpm check`                                                                                                        |
+| Protocol corrections or annotations                                               | `pnpm codegen:protocol`, then `pnpm check` and `pnpm test --run packages/browser/test/Drift.test.ts`                                     |
+| Keyboard layouts                                                                  | `pnpm codegen:keyboards`, then `pnpm test --run packages/browser/test/Keys.test.ts`                                                      |
+| Time zone names                                                                   | `pnpm codegen:timezones`, then `pnpm test --run packages/browser/test/TimeZone.test.ts`                                                  |
+| Runtime behavior                                                                  | `pnpm test --run <file>`                                                                                                                 |
+| The protocol client or transports                                                 | `pnpm test --run packages/browser/test/CdpConnection.test.ts packages/browser/test/ProtocolClient.test.ts`, then `pnpm test:integration` |
+| A backend adapter or launcher                                                     | `pnpm test:integration`                                                                                                                  |
+| The model, engine, locators or pages                                              | `pnpm test:integration packages/browser/test/integration/adapter packages/browser/test/integration/slice`                                |
+| The `strider` command                                                             | `pnpm test --run packages/browser/test/Browsers.test.ts`, `pnpm test:integration packages/browser/test/integration/Cli.test.ts`          |
+| Uploads or file transfer (including `setInputFiles` and the upload transfer path) | `pnpm test:integration:heavy`, in addition to the ordinary relevant checks                                                               |
+| Access rules or other type behavior                                               | `pnpm test-types`                                                                                                                        |
+| JSDoc text, categories or links                                                   | `pnpm jsdocs`                                                                                                                            |
+| JSDoc examples                                                                    | `pnpm lint-fix`, which formats them, then `pnpm jsdocs` and `pnpm examples`                                                              |
+| A guide's code                                                                    | `pnpm lint-fix`, which formats its blocks, then `pnpm examples`, then `pnpm api-reference` to link it                                    |
+| The website or the reference's tools                                              | `pnpm reference`, then `pnpm website:check` and `pnpm website:build`                                                                     |
+| The packages' exports, files or peers                                             | `pnpm build`, then `pnpm pack-check`                                                                                                     |
+| The root `README.md`                                                              | `pnpm readme`, which writes the README npm shows from it                                                                                 |
+| Before a commit that touches `src/`                                               | `pnpm all`, and `pnpm test:integration` if it touches what drives a browser                                                              |
+
+Linux commands are serial: `pnpm test:integration` excludes the twelve large local-file upload cases;
+`pnpm test:integration:heavy` opts into all twelve (32/256/600 MiB on four backends), and
+`pnpm test:integration:full` runs the complete suite in one invocation. Nightly and dispatched Linux CI use the
+full command for each of the four `STRIDER_INTEGRATION_JOB` selections; unset the variable for a local full-suite
+run. Files run serially within each job and in local runs. macOS keeps its full selection,
+whole or split by browser. Timing directories identify both command group and job (`all` locally), and snapshots record both, so combined artifacts do not overwrite.
+The full report also splits measured case time/counts by group, while shared hooks/startup remain in the complete
+run totals. Moving cases out of the default command does not reduce the full nightly cost.
+
+Keep integration tests cheap: share setup only where cases do not need isolated contexts, keep a fresh scoped page
+and explicit cleanup, and add cases for distinct behavior rather than needless combinations. Preserve assertions,
+deadlines and normal failure tracing when measuring changes. The Linux reporter in
+`packages/browser/test/integration/timingReporter.ts` prints the slowest files and cases and writes
+`.data/integration-timings/<group>/<job>/timings.json` plus incremental `events.ndjson`; hosted Linux runs retain these with
+`integration.log` for 14 days on success and failure. JSON is a snapshot after each completed file and at run end;
+if the process is killed, it stays marked `running`, and the event log retains later collected/case results.
+Files that fail collection or are never collected have null case totals and execution durations; observed case
+counts may be incomplete. File errors and failed-file counts stay visible even when a failed shared fixture makes
+Vitest mark its cases skipped. Case outcomes are preserved; pending cases and null durations are not passes or
+zero-cost tests.
+Reporter wall time excludes install, Nix/pnpm startup and the browser-lock queue. Compare it with summed file
+execution and the complete hosted job duration. The agreed operating goals for the four-job Linux workflow are
+**1200 seconds per complete Linux job** and **3300 seconds aggregate file execution**, including heavy coverage.
+These replace the earlier 1500-second serial goal; there is no hard gate until runner variation is known.
+The post-matrix Linux budget summary reports actual GitHub start-to-completion elapsed time for each job
+(including setup, tests and upload, excluding pre-start queueing), and sums file execution from all four full/job
+snapshots separately. It labels missing, partial, failed or mismatched evidence without an under-goal conclusion.
+`scripts/integration-budget.ts` writes the report to the workflow job summary on every nightly/dispatched run.
+
+A dispatched run (not the nightly) also measures what the branch adds, with `scripts/integration-cost.ts` (input
+`cost`, on by default): it lists the cases with `vitest list` at the head and at the merge base with the open pull
+request's base (or the `cost_base` input), and runs, `cost_runs` times (a positive integer, 5 by default) in each Linux job that has any,
+the new files whole and the new and changed cases by their exact full names, a file at a time, reading the timing
+reporter's snapshots. The planner checks changed lines under `packages/browser/test` for touched calls in files listed
+at the head, including newly listed files, and in modules reached directly or transitively through relative static
+imports, re-exports and dynamic `import()` calls with string literals. A case is changed when the diff touches its
+`it`/`test` call (curried ones such as `it.skipIf(…)(…)` and `it.each(…)(…)` included). The planner finds the call
+in the file's TypeScript syntax tree and selects it by its title and the titles of the suites it is registered in.
+Fixed suite titles distinguish same-named cases in different suites in the case's own file. A suite without a literal
+title may add any names, and so may the suites of a file that imports the module. Placeholders match anything only
+in `each` and `for` titles. A touched call with a generated title or a parse failure in a changed, reachable file makes
+selection incomplete. A deleted file's cases count as removed. It writes one comment on the pull request, marked
+`<!-- integration-cost -->`, which later runs edit (and reduce to one line once nothing changes), and the same report
+to the job summary. When the plan couldn't be made or
+read, or it found nothing to measure but couldn't list a job's cases at both commits or select every touched case, the
+comment says the cost is unavailable and why, rather than that nothing changed. The table gives each case's or file's median
+and range in seconds per job, how its runs ended (only passed runs are timed), and a changed case's time in the last
+scheduled nightly. The totals give what each job adds as minimum / median / maximum (a changed case counts its
+measured time less its nightly time; removed cases count their nightly time against it), the last scheduled nightly's
+elapsed time for the job and its aggregate file execution, and those plus the addition against 1200 s and 3300 s.
+"Partial" marks a sum that leaves out a case that wasn't measured or whose nightly time is unknown; such a sum, a
+total where the requested run count is invalid or fewer than the expected runs passed or were recorded, and a job whose
+nightly evidence is incomplete, get "no conclusion" instead of a comparison with the goal, and so does every total when
+a job's cases couldn't be listed or a touched case couldn't be selected. The list at the end says what couldn't be
+measured, recorded fewer runs than expected, had an invalid requested run count, or couldn't be read. A case run alone can carry setup a full run spreads over others, so read a
+small case's time as an upper bound. It never fails the run. It costs a planning job of about two minutes, and per
+measured job an install, then `cost_runs` times one Vitest start and browser startup for the new files together and
+one for each file with new or changed cases, plus the cases' time.
+Moving work between jobs must not conceal aggregate growth; preserve all coverage.
 
 Never run bare `pnpm test`: it starts watch mode. Report any check you couldn't run.
+
+Run the full integration suite on CI, not on a shared machine: push the branch and dispatch it with
+`gh workflow run integration.yml --ref <branch>` (add `-f macos=false` when nothing macOS-specific changed), then follow
+it with `gh run watch`. Each branch runs on its own, so branches validate side by side, and the Linux jobs take about
+twenty minutes. On a machine others use, run only what a change needs locally: `pnpm all`, and the integration files or
+cases it touches. The full suite's timing and five-second deadlines make two suites on one machine fail each other.
 
 An integration case costs a page, and on stock WebKit a context costs a browser process, so the suites grow by
 rules, not combinations. Write a case for each rule the code has, run on every backend, and a cross-product of
 variants only where the browsers handle them differently. What the code decides in one place, such as a selector or a
 set of roles, is one rule: sample it, don't enumerate it. A suite whose cases keep nothing in their context opens its
-pages in one, which checks after each case that it still holds nothing (`slice/sharedContext.ts`).
+pages in one, which checks after each case that it still holds nothing (`slice/sharedContext.ts`), and the raw engine
+conformance cases share one context per backend the same way (`adapter/engineConnection.ts`). Both check every origin
+and frame partition a page of the context committed a document at, closed or not, for `localStorage`, IndexedDB and
+service-worker registrations (`storageLeft.ts`), and replace the context when they can't read one, as when an origin's
+root redirects elsewhere; a raw engine case about contexts themselves opens its own (`freshPage`).
+
+The scheduled integration run guards Strider's own behavior; it doesn't measure parity with Playwright or Puppeteer. A
+case belongs in it when a rule of Strider's code needs guarding, or when a bug escaped once and its fix needs a test
+that keeps it fixed, and it is written as Strider's own test of that rule. A port of another project's suite stays
+outside the run, and what a port finds comes in as a native test of the rule it broke, with no upstream code copied. A
+case that fails only sometimes is a bug to trace, never retried or loosened; one that can't be made to pass every time
+doesn't belong. The run has a budget, the operating goals above: a pull request that adds integration time says how
+much (the integration cost comment above measures it), and once the run is over its goals, consolidate before adding. A ported case moves in only when it covers a rule
+no existing case does, has passed ten runs in a row, and is cheap. Only the scheduled run decides a release.
 
 Failed integration tests name their traces in `.data/integration-failures/`; CI retains them alongside
 `integration.log` for 14 days. Capture details, bounds and limitations are documented at the top of
@@ -180,8 +280,8 @@ time: "The files a page downloads", not "Downloads a page starts". Words of the 
 fold, latched or navigable, become what they mean, unless they are the API's names.
 
 A guide teaches one concept a page, and a section a reader would look for in the sidebar is a page of its own.
-Before its first code, a concept gets up to two plain sentences: what goes wrong without it and what it gets the
-reader, with no history or scene-setting. Whatever the prose names that a reader would type is shown in a block on
+Before its first code, a concept gets a sentence or two that say what it is and does, as you'd explain it to a
+colleague: a problem only when the concept exists to solve it, and no template, history, or scene-setting. Whatever the prose names that a reader would type is shown in a block on
 the page, or linked to where it's shown. Every page follows the conventions in `website/README.md`, "Style", so
 the guide reads as one. The `review-guides` skill checks all four.
 
@@ -211,8 +311,8 @@ after), and **Changeset** (the bump and its text, and whether anything breaks). 
 decisions for the maintainer, no review rounds or who reviewed what, no account of the investigation, no first person,
 and nothing of the tools or agents that produced it, such as a private tracker's keys, an agent's name or role, local
 paths or machine names. Cite GitHub issues by number (#51). What's for the maintainer goes to them directly, in
-conversation or on the private board, before the pull request is opened or updated. Commit messages follow the same
-rule, and so do branch names: name a branch for the change.
+conversation, before the pull request is opened or updated. Commit messages follow the same rule, and so do branch
+names: name a branch for the change.
 
 ## Issues
 
@@ -221,17 +321,18 @@ behaving oddly or differently from the others, a compromise in Strider it forced
 follow-up. The body says what it is, where it was seen (with the browser builds), what Strider does now, and what to
 reconsider or decide. Search first, and comment on an existing issue rather than filing it twice.
 
-- **Anyone else:** use GitHub. File with `gh issue create --title "…" --body "…"`, search with
-  `gh issue list --search "…"`, and comment with `gh issue comment 12 --body "…"`. The repository is public, so write
-  for anyone to read.
-- **The maintainer's own agents,** where the `clutch` command is on your `PATH`: use the private Clutch board. File with
-  `clutch issue new --title "…" --body "…"`, and leave it unassigned: assigning an agent queues a run, which is the
-  maintainer's call. Use `--parent` for work that belongs to a larger issue and `--blocked-by` for what must come
-  first. Search with `clutch issue list --search "…"`, and comment with `clutch comment <issue> --body "…"`.
+Issues are on GitHub. File with `gh issue create --title "…" --body "…"`, search with `gh issue list --search "…"`,
+and comment with `gh issue comment 12 --body "…"`. The repository is public, so write for anyone to read.
 
-Commits and code comments cite GitHub issues by number (`#51`). Everything public has to make sense to someone who
-can't open the board, so a comment explains the behavior itself.
+Commits and code comments cite GitHub issues by number (`#51`). A code comment explains the behavior itself, so it
+makes sense without the issue.
 
 A test that fails only in full runs is an issue too: trace it from the protocol's messages and fix the cause, never
 with a retry or a delay. Reproducing it under load (many processes beside busy loops) makes the machine unusable,
 so ask the maintainer first.
+
+Performance comparisons run through `.github/workflows/benchmarks.yml`, never on the shared desktop.
+Dispatch from the driver branch with `base`, `head`, `workload` (`bench` or `scenarios`), `only`, `browser`
+(currently `chromium`) and `runs` (a multiple of four from 4 to 1000), then follow `gh run watch`. See `packages/scenarios/BENCHMARKS.md` for
+paired ratios, confidence intervals, recording requirements and retained failure evidence. Hosted main-against-main
+variance must be measured before interpreting small differences. Local non-browser harness tests remain appropriate.

@@ -1,0 +1,18 @@
+{
+  "status": "has",
+  "api": [
+    {
+      "module": "Har",
+      "symbol": "Options",
+      "url": "/docs/api/browser/Har#Options"
+    }
+  ],
+  "notes": "Har.record's url option records only matching requests: a glob, URLPattern or URL string, a RegExp tested against the whole URL, or a URLPattern object.",
+  "capabilities": [],
+  "id": "option-tracing-starthar-urlfilter",
+  "upstream": [
+    "method:Tracing.startHar"
+  ],
+  "option": "urlFilter",
+  "requirements": []
+}

@@ -1,0 +1,23 @@
+{
+  "id": "method-response-serveraddr",
+  "upstream": [
+    "method:Response.serverAddr"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "NetworkResponse",
+      "symbol": "NetworkResponse",
+      "url": "/docs/api/browser/NetworkResponse#NetworkResponse"
+    }
+  ],
+  "notes": "The response's `serverAddress` field, an Option of `{ ip, port }`, rather than a method resolving with null. Chromium reports it with the response; WebKit only as the hop ends, so a HAR has it but the response doesn't; Firefox reports none.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/NetworkResponse.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

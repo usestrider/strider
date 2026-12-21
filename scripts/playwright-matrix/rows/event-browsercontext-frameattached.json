@@ -1,0 +1,23 @@
+{
+  "id": "event-browsercontext-frameattached",
+  "upstream": [
+    "event:BrowserContext.frameAttached"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "PageLifecycle",
+      "symbol": "stream",
+      "url": "/docs/api/browser/PageLifecycle#stream"
+    }
+  ],
+  "notes": "`FrameAdded` events on a context, for every page in it, including pages opened after the subscription. Subscribe before the triggering action.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/PageLifecycle.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

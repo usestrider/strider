@@ -41,7 +41,7 @@ const kinds: Record<Model.PromptEvent["kind"], Dialog.Kind> = {
   unknown: "Unknown"
 }
 
-const toDialog = (prompt: Model.PromptEvent): Dialog.Dialog => {
+export const toDialog = (prompt: Model.PromptEvent): Dialog.Dialog => {
   const id = prompt.prompt
   switch (prompt.kind) {
     case "alert":
@@ -51,7 +51,7 @@ const toDialog = (prompt: Model.PromptEvent): Dialog.Dialog => {
     case "prompt":
       return { _tag: "Prompt", id, message: prompt.message, defaultValue: prompt.defaultValue }
     case "beforeunload":
-      return { _tag: "BeforeUnload", id }
+      return { _tag: "BeforeUnload", id, message: prompt.message }
     case "unknown":
       return { _tag: "Unknown", id, message: prompt.message }
   }
@@ -94,6 +94,7 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "Dialog",
   noun: "a dialog",
+  describe: (filter) => Filters.described([Filters.describeAmong("of kind", filter?.kind)]),
   // A backend that reports no dialogs, as attached stock WebKit's inspector doesn't, refuses to wait for one
   prepare: (target, filter, operation) => {
     const behind = Handles.page(target)
@@ -125,6 +126,7 @@ export const handle = <E, R>(
           isDecision(chosen) && "decision" in chosen
             ? Effect.succeed((chosen as DecisionImpl).decision)
             : Effect.die(new Error("Dialog.handle: the handler returned something that isn't a Dialog decision")),
+        attributes: (prompt) => ({ "browser.dialog.kind": prompt.kind }),
         noun: (prompt) => prompt.kind,
         operation: "Dialog.handle.handled.waitFor",
         name: "Dialog.handle",

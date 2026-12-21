@@ -1,0 +1,23 @@
+{
+  "id": "method-locator-drop",
+  "upstream": [
+    "method:Locator.drop"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "Locator",
+      "symbol": "Locator.drop",
+      "url": "/docs/api/browser/Locator#Locator.drop"
+    }
+  ],
+  "notes": "The page dispatches untrusted drag events on every backend. A drop no dragover handler accepts fails with DropRefused after dragleave; FileInput.remote files are InvalidInput, since dropped files are read by the library.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Locator.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

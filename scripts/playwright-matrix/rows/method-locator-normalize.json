@@ -1,0 +1,23 @@
+{
+  "id": "method-locator-normalize",
+  "upstream": [
+    "method:Locator.normalize"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "Locator",
+      "symbol": "ReadonlyLocator.normalize",
+      "url": "/docs/api/browser/Locator#ReadonlyLocator.normalize"
+    }
+  ],
+  "notes": "A value rather than a method. The locator is generated in the element's document from user-facing queries and checked to match it alone.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Locator.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

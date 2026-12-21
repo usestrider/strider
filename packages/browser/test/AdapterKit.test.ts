@@ -11,22 +11,33 @@ import * as Effect from "effect/Effect"
 import * as Base64 from "effect/encoding/Base64"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as Option from "effect/Option"
 import * as Ref from "effect/Ref"
+import * as Scheduler from "effect/Scheduler"
 import * as Scope from "effect/Scope"
+import * as TestClock from "effect/testing/TestClock"
 import { vi } from "vitest"
+import * as CdpBrowser from "../src/cdp/Browser.ts"
 import * as Network from "../src/cdp/Network.ts"
 import * as Page from "../src/cdp/Page.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
+import * as CdpWire from "../src/internal/cdpWire.ts"
 import * as Declarations from "../src/internal/declarations.ts"
 import * as Operation from "../src/internal/operation.ts"
-import type * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Target from "../src/Target.ts"
+import { makeBrowser } from "./utils/FakeBrowser.ts"
+import { withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
 
 /** A client's control whose `run` runs `before` first, as events received ahead of it would be folded. */
 const control = (before: () => void = () => {}): ProtocolClient.FoldControl => ({
   sync: () => {},
+  settled: () => Effect.void,
   session: () => undefined,
+  received: () => undefined,
+  end: () => {},
+  failPending: () => {},
   run: (effect) =>
     Effect.suspend(() => {
       before()
@@ -131,6 +142,177 @@ describe("AdapterKit", () => {
         assert.strictEqual(facts.length, 2)
       }))
 
+    it.effect("delivers what a hold's release emits in the place it took, before the facts held behind it", () =>
+      Effect.gen(function*() {
+        const { buffer, facts } = yield* recording()
+        const ids = Kit.makeIds()
+        const fact = (): Adapter.Fact => ({ _tag: "PageReady", page: ids.navigable() })
+        const [before, first, after, inner, last] = [fact(), fact(), fact(), fact(), fact()]
+        buffer.emit(before)
+        const release = buffer.hold()
+        buffer.emit(after)
+        const nested = buffer.hold()
+        buffer.emit(last)
+        yield* buffer.flush
+        assert.deepStrictEqual(facts, [before])
+        nested(() => buffer.emit(inner))
+        yield* buffer.flush
+        assert.deepStrictEqual(facts, [before])
+        release(() => buffer.emit(first))
+        // A second release changes nothing
+        release(() => buffer.emit(fact()))
+        yield* buffer.flush
+        assert.deepStrictEqual(facts, [before, first, after, inner, last])
+      }))
+
+    it.effect("starts what waits for delivery once the facts before it are delivered, past an unfilled hold", () =>
+      Effect.gen(function*() {
+        const seen: Array<string> = []
+        const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void seen.push(fact._tag)))
+        const note = (name: string) => Effect.sync(() => void seen.push(name))
+        buffer.afterDelivery(note("unheld"))
+        const release = buffer.hold()
+        buffer.emit({ _tag: "PageReady", page: Kit.makeIds().navigable() })
+        buffer.afterDelivery(note("held"))
+        buffer.later(note("later"))
+        yield* buffer.flush
+        yield* Effect.yieldNow
+        assert.deepStrictEqual(seen, ["later", "unheld"])
+        release(() => {})
+        yield* buffer.flush
+        yield* Effect.yieldNow
+        assert.deepStrictEqual(seen, ["later", "unheld", "PageReady", "held"])
+      }).pipe(Effect.scoped))
+
+    it.effect("runs onDelivered synchronously right after preceding facts, honoring hold() and before later facts", () =>
+      Effect.gen(function*() {
+        const seen: Array<string> = []
+        const buffer = yield* Kit.makeFactBuffer((fact) =>
+          Effect.sync(() => void seen.push(fact._tag === "PageReady" ? `ready:${fact.page}` : fact._tag))
+        )
+        const ids = Kit.makeIds()
+        const first = ids.navigable()
+        const second = ids.navigable()
+        const held = ids.navigable()
+        buffer.emit({ _tag: "PageReady", page: first })
+        buffer.onDelivered(() => void seen.push("after-first"))
+        const release = buffer.hold()
+        buffer.emit({ _tag: "PageReady", page: second })
+        buffer.onDelivered(() => void seen.push("after-second"))
+        buffer.emit({ _tag: "PageInitializationFailed", page: second, description: "later" })
+        yield* buffer.flush
+        assert.deepStrictEqual(seen, [`ready:${first}`, "after-first"])
+        release(() => {
+          buffer.emit({ _tag: "PageReady", page: held })
+          buffer.onDelivered(() => void seen.push("after-held"))
+        })
+        yield* buffer.flush
+        assert.deepStrictEqual(seen, [
+          `ready:${first}`,
+          "after-first",
+          `ready:${held}`,
+          "after-held",
+          `ready:${second}`,
+          "after-second",
+          "PageInitializationFailed"
+        ])
+      }).pipe(Effect.scoped))
+
+    it.effect("waits for facts still being delivered by an earlier flush", () =>
+      Effect.gen(function*() {
+        const entered = yield* Deferred.make<void>()
+        const resume = yield* Deferred.make<void>()
+        const seen: Array<string> = []
+        const buffer = yield* Kit.makeFactBuffer((fact) =>
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(resume)),
+            Effect.andThen(Effect.sync(() => void seen.push(fact._tag)))
+          )
+        )
+        buffer.emit({ _tag: "PageReady", page: Kit.makeIds().navigable() })
+        const first = yield* Effect.forkChild(buffer.flush)
+        yield* Deferred.await(entered)
+        buffer.afterDelivery(Effect.sync(() => void seen.push("afterDelivery")))
+        const second = yield* Effect.forkChild(buffer.flush, { startImmediately: true })
+        yield* Effect.yieldNow
+        yield* Deferred.succeed(resume, undefined)
+        yield* Fiber.join(first)
+        yield* Fiber.join(second)
+        yield* Effect.yieldNow
+        assert.deepStrictEqual(seen, ["PageReady", "afterDelivery"])
+      }).pipe(Effect.scoped))
+
+    it.effect("delivers every fact it took when its flush is interrupted, before what waits on them", () =>
+      Effect.gen(function*() {
+        const entered = yield* Deferred.make<void>()
+        const resume = yield* Deferred.make<void>()
+        const seen: Array<string> = []
+        const buffer = yield* Kit.makeFactBuffer((fact) =>
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(resume)),
+            Effect.andThen(Effect.sync(() => void seen.push(fact._tag)))
+          )
+        )
+        const page = Kit.makeIds().navigable()
+        buffer.emit({ _tag: "PageReady", page })
+        buffer.emit({ _tag: "PageInitializationFailed", page, description: "second" })
+        buffer.afterDelivery(Effect.sync(() => void seen.push("afterDelivery")))
+        const first = yield* Effect.forkChild(buffer.flush)
+        yield* Deferred.await(entered)
+        const interrupted = yield* Effect.forkChild(Fiber.interrupt(first), { startImmediately: true })
+        const second = yield* Effect.forkChild(buffer.flush, { startImmediately: true })
+        yield* Effect.yieldNow
+        yield* Deferred.succeed(resume, undefined)
+        yield* Fiber.join(interrupted)
+        yield* Fiber.join(second)
+        yield* Effect.yieldNow
+        assert.deepStrictEqual(seen, ["PageReady", "PageInitializationFailed", "afterDelivery"])
+      }).pipe(Effect.scoped))
+
+    it.effect("keeps the next flush usable when interrupted while acquiring the delivery permit", () =>
+      Effect.gen(function*() {
+        const seen: Array<string> = []
+        const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void seen.push(fact._tag)))
+        // Yield just after the semaphore takes the permit, before the flush enters its delivery.
+        const first = yield* Effect.forkChild(
+          buffer.flush.pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 6)),
+          {
+            startImmediately: true
+          }
+        )
+        assert.isUndefined(first.pollUnsafe())
+        yield* Fiber.interrupt(first)
+
+        buffer.emit({ _tag: "PageReady", page: Kit.makeIds().navigable() })
+        const next = yield* Effect.forkChild(buffer.flush.pipe(Effect.timeoutOption("1 second")), {
+          startImmediately: true
+        })
+        yield* TestClock.adjust("1 second")
+        assert.deepStrictEqual(yield* Fiber.join(next), Option.some(undefined))
+        assert.deepStrictEqual(seen, ["PageReady"])
+      }))
+
+    it.effect("honors a caller's deadline while its flush waits for another delivery", () =>
+      Effect.gen(function*() {
+        const entered = yield* Deferred.make<void>()
+        const resume = yield* Deferred.make<void>()
+        const buffer = yield* Kit.makeFactBuffer(() =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(resume)))
+        )
+        buffer.emit({ _tag: "PageReady", page: Kit.makeIds().navigable() })
+        const first = yield* Effect.forkChild(buffer.flush)
+        yield* Deferred.await(entered)
+        const waiting = yield* Effect.forkChild(buffer.flush.pipe(Effect.timeoutOption("1 second")), {
+          startImmediately: true
+        })
+        yield* TestClock.adjust("1 second")
+        const atDeadline = waiting.pollUnsafe()
+        yield* Deferred.succeed(resume, undefined)
+        yield* Fiber.join(first)
+        yield* Fiber.join(waiting)
+        assert.deepStrictEqual(atDeadline, Exit.succeed(Option.none()))
+      }))
+
     it.effect("wakes a wait after the flush that satisfies it, with what it found", () =>
       Effect.gen(function*() {
         const { buffer, facts } = yield* recording()
@@ -171,6 +353,113 @@ describe("AdapterKit", () => {
         yield* Scope.close(scope, Exit.void)
         yield* Deferred.await(interrupted)
       }))
+
+    it.effect("returns at once from delivered when nothing is held or in flight", () =>
+      Effect.gen(function*() {
+        const { buffer } = yield* recording()
+        assert.isFalse(buffer.hasPending())
+        yield* buffer.delivered
+        assert.isFalse(buffer.hasPending())
+      }).pipe(Effect.scoped))
+
+    it.effect("waits in delivered across an unfilled hold without waiting for a hold added after it", () =>
+      Effect.gen(function*() {
+        const { buffer, facts } = yield* recording()
+        const ids = Kit.makeIds()
+        const fact = (): Adapter.Fact => ({ _tag: "PageReady", page: ids.navigable() })
+        const [first, afterFirst, afterSecond] = [fact(), fact(), fact()]
+        const releaseFirst = buffer.hold()
+        buffer.emit(afterFirst)
+        assert.isTrue(buffer.hasPending())
+
+        const waiting = yield* Effect.forkChild(buffer.delivered, { startImmediately: true })
+        yield* buffer.flush
+        assert.isUndefined(waiting.pollUnsafe())
+
+        const releaseSecond = buffer.hold()
+        buffer.emit(afterSecond)
+
+        releaseFirst(() => buffer.emit(first))
+        yield* buffer.flush
+        yield* Fiber.join(waiting)
+        assert.deepStrictEqual(facts, [first, afterFirst])
+        assert.isTrue(buffer.hasPending())
+
+        releaseSecond(() => {})
+        yield* buffer.flush
+        assert.deepStrictEqual(facts, [first, afterFirst, afterSecond])
+        assert.isFalse(buffer.hasPending())
+      }).pipe(Effect.scoped))
+
+    it.effect("waits in delivered while an earlier flush is still delivering to an async sink", () =>
+      Effect.gen(function*() {
+        const entered = yield* Deferred.make<void>()
+        const resume = yield* Deferred.make<void>()
+        const seen: Array<string> = []
+        const buffer = yield* Kit.makeFactBuffer((fact) =>
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(resume)),
+            Effect.andThen(Effect.sync(() => void seen.push(fact._tag)))
+          )
+        )
+        buffer.emit({ _tag: "PageReady", page: Kit.makeIds().navigable() })
+        const flushing = yield* Effect.forkChild(buffer.flush)
+        yield* Deferred.await(entered)
+        assert.isTrue(buffer.hasPending())
+
+        const waiting = yield* Effect.forkChild(buffer.delivered, { startImmediately: true })
+        yield* Effect.yieldNow
+        assert.isUndefined(waiting.pollUnsafe())
+
+        yield* Deferred.succeed(resume, undefined)
+        yield* Fiber.join(waiting)
+        assert.deepStrictEqual(seen, ["PageReady"])
+        yield* Fiber.join(flushing)
+        assert.isFalse(buffer.hasPending())
+      }).pipe(Effect.scoped))
+
+    it.effect("completes delivery of earlier facts while the sink is busy with a later fact", () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const entered = yield* Deferred.make<void>()
+          const finish = yield* Deferred.make<void>()
+          const ids = Kit.makeIds()
+          const later: Adapter.Fact = { _tag: "PageReady", page: ids.navigable() }
+          const buffer = yield* Kit.makeFactBuffer((fact) =>
+            fact === later
+              ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(finish)))
+              : Effect.void
+          )
+          const release = buffer.hold()
+          const waiting = yield* Effect.forkChild(buffer.delivered, { startImmediately: true })
+          buffer.emit(later)
+          release(() => buffer.emit({ _tag: "PageReady", page: ids.navigable() }))
+          const flushing = yield* Effect.forkChild(buffer.flush)
+          yield* Deferred.await(entered)
+          yield* drain
+          const earlierDelivered = waiting.pollUnsafe()
+          yield* Deferred.succeed(finish, undefined)
+          yield* Fiber.join(flushing)
+          yield* Fiber.join(waiting)
+          assert.isDefined(earlierDelivered)
+        })
+      ).pipe(Effect.scoped))
+
+    it.effect("removes a delivery waiter cleanly when interrupted before the hold releases", () =>
+      Effect.gen(function*() {
+        const { buffer, facts } = yield* recording()
+        const page = Kit.makeIds().navigable()
+        const release = buffer.hold()
+        const waiting = yield* Effect.forkChild(buffer.delivered, { startImmediately: true })
+        assert.isUndefined(waiting.pollUnsafe())
+        assert.isTrue(buffer.hasPending())
+
+        yield* Fiber.interrupt(waiting)
+        release(() => buffer.emit({ _tag: "PageReady", page }))
+        yield* buffer.flush
+        assert.deepStrictEqual(facts, [{ _tag: "PageReady", page }])
+        assert.isFalse(buffer.hasPending())
+      }).pipe(Effect.scoped))
   })
 
   describe("expectations", () => {
@@ -180,8 +469,18 @@ describe("AdapterKit", () => {
       const a = Kit.expect(ids, expectations, "http://a")
       const b = Kit.expect(ids, expectations, "http://b/")
       assert.strictEqual(Kit.take(expectations, "http://b")?.id, b)
-      assert.strictEqual(Kit.take(expectations, "http://elsewhere/")?.id, a)
+      assert.strictEqual(Kit.take(expectations, "http://a/")?.id, a)
       assert.isUndefined(Kit.take(expectations, "http://a/"))
+    })
+
+    it("gives a navigation announced for another URL no command's expectation, but one with no URL", () => {
+      const ids = Kit.makeIds()
+      const expectations = Kit.makeExpectations()
+      const a = Kit.expect(ids, expectations, "http://a/")
+      assert.isUndefined(Kit.take(expectations, "http://elsewhere/"))
+      const traversal = Kit.expect(ids, expectations, "", "traversal")
+      assert.strictEqual(Kit.take(expectations, "http://elsewhere/")?.id, traversal)
+      assert.strictEqual(Kit.take(expectations, "")?.id, a)
     })
 
     it.effect("reports a navigation that never started once, even when its event slips in before the report", () =>
@@ -342,6 +641,52 @@ describe("AdapterKit", () => {
         assert.strictEqual(yield* resolve({ _tag: "Value", value: { type: "null" } }), "value")
       }))
 
+    it.effect("fails a value whose nested handle it can't resolve as Gone", () =>
+      Effect.gen(function*() {
+        const ids = Kit.makeIds()
+        const realm = ids.realm()
+        const held = ids.handle()
+        const resolve = (local: Adapter.LocalValue) =>
+          Kit.argument(local, {
+            ids,
+            realm,
+            value: () => "value",
+            handle: (handle) => handle === held ? "held" : undefined,
+            node: () => undefined
+          })
+        const nested = (handle: Adapter.HandleId): Adapter.LocalValue => ({
+          _tag: "Value",
+          value: { type: "object", value: [["foo", { type: "object", handle }]] }
+        })
+        assert.strictEqual(yield* resolve(nested(held)), "value")
+        const released = yield* resolve(nested(ids.handle())).pipe(Effect.flip)
+        assert.deepStrictEqual(released.reason, {
+          _tag: "Gone",
+          target: { _tag: "Realm", id: realm },
+          reason: new Target.RealmDestroyed({})
+        })
+      }))
+
+    it("numbers the handles nested in a value from where the call's last argument left off", () => {
+      const a = "H1" as Adapter.HandleId
+      const b = "H2" as Adapter.HandleId
+      const { handles, value } = Kit.withReferences({
+        type: "array",
+        value: [
+          { type: "object", handle: a },
+          { type: "map", value: [[{ type: "node", handle: b }, { type: "string", value: "x" }]] }
+        ]
+      }, 2)
+      assert.deepStrictEqual(handles, [a, b])
+      assert.deepStrictEqual(value, {
+        type: "array",
+        value: [
+          { type: "handle", index: 2 },
+          { type: "map", value: [[{ type: "handle", index: 3 }, { type: "string", value: "x" }]] }
+        ]
+      })
+    })
+
     it("matches an intercept's glob over the whole URL, `/` included, and gives its source escaped as text", () => {
       const pattern = "https://*.example.com/api/*?q=(1)"
       assert.isTrue(Declarations.glob(pattern).test("https://a.example.com/api/v1/users?q=(1)"))
@@ -358,9 +703,157 @@ describe("AdapterKit", () => {
       const refused = new Protocol.ProtocolError({
         reason: new Protocol.Unsupported({ method: "Runtime.callFunctionOn" })
       })
-      assert.strictEqual(Kit.realmFailure(realm, () => false)(ended).reason._tag, "Gone")
-      assert.strictEqual(Kit.realmFailure(realm, () => true)(refused).reason._tag, "Gone")
-      assert.strictEqual(Kit.realmFailure(realm, () => false)(refused).reason._tag, "Unsupported")
+      const live = { id: realm, ended: false, pending: false, held: [] }
+      const closed = new Target.PageClosed({ by: "command" })
+      const endedWithPage = { id: realm, ended: true, endedWith: closed, pending: false, held: [] }
+      assert.strictEqual(Kit.realmFailure(live)(ended).reason._tag, "Gone")
+      assert.strictEqual(Kit.realmFailure(endedWithPage)(refused).reason._tag, "Gone")
+      assert.strictEqual(Kit.realmFailure(live)(refused).reason._tag, "Unsupported")
+      const gone = Kit.realmFailure(endedWithPage)(ended).reason
+      assert.deepStrictEqual(gone._tag === "Gone" ? gone.reason : undefined, closed)
+      const destroyed = Kit.realmFailure(live)(ended).reason
+      assert.strictEqual(destroyed._tag === "Gone" ? destroyed.reason._tag : undefined, "RealmDestroyed")
     })
+  })
+})
+
+describe("consoleMethod", () => {
+  it("names each wire's console method as the Console Standard does", () => {
+    // CDP's types
+    assert.strictEqual(Kit.consoleMethod("warning"), "warn")
+    assert.strictEqual(Kit.consoleMethod("startGroup"), "group")
+    assert.strictEqual(Kit.consoleMethod("startGroupCollapsed"), "groupCollapsed")
+    assert.strictEqual(Kit.consoleMethod("endGroup"), "groupEnd")
+    assert.strictEqual(Kit.consoleMethod("timeEnd"), "timeEnd")
+    assert.strictEqual(Kit.consoleMethod("count"), "count")
+    // BiDi's methods are the Standard's own
+    assert.strictEqual(Kit.consoleMethod("warn"), "warn")
+    assert.strictEqual(Kit.consoleMethod("groupEnd"), "groupEnd")
+    assert.strictEqual(Kit.consoleMethod("timeLog"), "timeLog")
+    // WebKit's `timing` is both `timeLog` and `timeEnd`
+    assert.strictEqual(Kit.consoleMethod("timing", "log"), "timeEnd")
+  })
+
+  it("reads a message whose wire names no method as its level's method", () => {
+    assert.strictEqual(Kit.consoleMethod("log", "warning"), "warn")
+    assert.strictEqual(Kit.consoleMethod("log", "error"), "error")
+    assert.strictEqual(Kit.consoleMethod(undefined, "debug"), "debug")
+    assert.strictEqual(Kit.consoleMethod("image", "info"), "info")
+    assert.strictEqual(Kit.consoleMethod("log"), "log")
+    assert.strictEqual(Kit.consoleMethod(undefined), "log")
+  })
+})
+
+describe("browser close and scope release", () => {
+  it.effect("keeps the scope's closing reason when an earlier close is refused", () =>
+    Effect.gen(function*() {
+      const ending: Kit.Ending = {}
+      const sent = yield* Deferred.make<void>()
+      const refuse = yield* Deferred.make<void>()
+      const close = yield* Kit.closeBrowser(
+        ending,
+        Deferred.succeed(sent, undefined).pipe(
+          Effect.andThen(Deferred.await(refuse)),
+          Effect.andThen(Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.Unsupported({ method: "Browser.close" })
+            })
+          ))
+        ),
+        Effect.never
+      ).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(sent)
+      // Scope release marks the same adapter closing while the explicit command is pending.
+      yield* Kit.closing(ending)(new Target.BrowserClosed({}))
+      yield* Deferred.succeed(refuse, undefined)
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(close)))
+      assert.strictEqual(Kit.closed(ending)._tag, "BrowserClosed")
+    }))
+})
+
+describe("browser close without a reply", () => {
+  it.effect("keeps the close reason when the protocol reply deadline expires", () =>
+    Effect.gen(function*() {
+      const clock = yield* Effect.clockWith(Effect.succeed)
+      const browser = yield* makeBrowser
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, { replyClock: clock })
+      const ending: Kit.Ending = {}
+      const close = yield* Kit.closeBrowser(
+        ending,
+        client.root.send(CdpBrowser.close()).pipe(Protocol.withCommandTimeout("1 second")),
+        client.closed
+      ).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
+      const sent = yield* browser.next
+      assert.strictEqual(sent.method, "Browser.close")
+      yield* TestClock.adjust("1 second")
+      const exit = yield* Fiber.join(close)
+      assert.isTrue(Exit.isFailure(exit))
+      const error = Option.getOrThrow(Exit.findErrorOption(exit))
+      assert.strictEqual(error.reason._tag, "Protocol")
+      if (error.reason._tag === "Protocol") assert.strictEqual(error.reason.error.reason._tag, "NoReply")
+      // No reply is not a refusal: the already-sent command can still close the browser.
+      yield* browser.lose("the browser exited after the reply deadline")
+      assert.strictEqual(Kit.closed(ending)._tag, "BrowserClosed")
+    }))
+})
+
+describe("carried header changes", () => {
+  it("records removals of header names that also name Object prototype members", () => {
+    const before = Object.fromEntries([["constructor", "old"], ["__proto__", "old"]])
+    assert.deepStrictEqual(Kit.headerChange({}, before), { set: {}, removed: ["constructor", "__proto__"] })
+  })
+
+  it("compares header names without case and leaves the browser's own headers out", () => {
+    assert.deepStrictEqual(
+      Kit.headerChange(
+        { Cookie: "a=1; b=2", "X-KEEP": "same", "X-New": "a; b", "Content-Length": "20", "Sec-Fetch-Mode": "cors" },
+        { cookie: "a=0", "x-keep": "same", "content-length": "10", origin: "http://localhost" }
+      ),
+      { set: { "x-new": "a; b" }, removed: [] }
+    )
+  })
+})
+
+describe("v8Frames and v8Stack", () => {
+  it("writes a stack as V8 does for named and unnamed frames from 0-based and 1-based wires", () => {
+    const zeroBased = Kit.v8Frames([
+      { functionName: "b", url: "https://a.test/s.js", lineNumber: 5, columnNumber: 8 },
+      { functionName: "", url: "https://a.test/s.js", lineNumber: 0, columnNumber: 0 }
+    ], 0)
+    const oneBased = Kit.v8Frames([
+      { functionName: "b", url: "https://a.test/s.js", lineNumber: 6, columnNumber: 9 },
+      { functionName: "", url: "https://a.test/s.js", lineNumber: 1, columnNumber: 1 }
+    ], 1)
+    assert.deepStrictEqual(zeroBased, oneBased)
+    assert.strictEqual(
+      Kit.v8Stack("TypeError: bad", zeroBased),
+      "TypeError: bad\n    at b (https://a.test/s.js:6:9)\n    at https://a.test/s.js:1:1"
+    )
+  })
+
+  it("keeps relative sourceURL names, writes <anonymous> for empty URLs, and handles positionless native frames", () => {
+    const frames = Kit.v8Frames([
+      { functionName: "a", url: "myscript.js", lineNumber: 3, columnNumber: 9 },
+      { functionName: "", url: "myscript.js", lineNumber: 1, columnNumber: 1 },
+      { functionName: "eval", url: "[native code]", lineNumber: 0, columnNumber: 0 },
+      { functionName: "", url: "[wasm code]", lineNumber: 0, columnNumber: 0 },
+      { functionName: "nativeHelper", url: "", lineNumber: 0, columnNumber: 0 },
+      { functionName: "f", url: "", lineNumber: 2, columnNumber: 3 },
+      { functionName: "", url: "", lineNumber: 4, columnNumber: 5 }
+    ], 1)
+    assert.strictEqual(
+      Kit.v8Stack("Error", frames),
+      [
+        "Error",
+        "    at a (myscript.js:3:9)",
+        "    at myscript.js:1:1",
+        "    at eval",
+        "    at <anonymous>",
+        "    at nativeHelper",
+        "    at f (<anonymous>:2:3)",
+        "    at <anonymous>:4:5"
+      ].join("\n")
+    )
+    assert.deepStrictEqual(Kit.v8Frames(undefined, 0), [])
   })
 })

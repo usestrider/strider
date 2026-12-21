@@ -4,6 +4,7 @@
  */
 import * as http from "node:http"
 import type { AddressInfo } from "node:net"
+import { gzipSync } from "node:zlib"
 
 export interface Site {
   readonly origin: string
@@ -56,10 +57,21 @@ window.tells = (async () => {
 })()
 </script>`
 
-export const responseBody = (size: number): Buffer =>
-  Buffer.from(Uint8Array.from({ length: size }, (_, i) => (i * 31 + (i >>> 8)) & 255))
+export const responseBody = (size: number, seed = 0): Buffer => {
+  const buffer = Buffer.allocUnsafe(size)
+  const offset = seed * 97
+  for (let i = 0; i < size; i++) buffer[i] = (i * 31 + (i >>> 8) + offset) & 255
+  return buffer
+}
 
-const bodies = new Map([4096, 4 * 1024 * 1024].map((size) => [size, responseBody(size)]))
+const largeBodySize = 4 * 1024 * 1024
+const bodies = new Map<string, Buffer>([
+  ["4096:0", responseBody(4096, 0)],
+  ...[0, 1, 2, 3].map((seed): [string, Buffer] => [`${largeBodySize}:${seed}`, responseBody(largeBodySize, seed)])
+])
+const gzipBodies = new Map<number, Buffer>([
+  [largeBodySize, gzipSync(bodies.get(`${largeBodySize}:0`)!)]
+])
 
 const routes: Record<
   string,
@@ -68,14 +80,78 @@ const routes: Record<
     request: http.IncomingMessage
   ) => { status?: number; type?: string; headers?: Record<string, string>; body: string | Buffer; delay?: number }
 > = {
-  "/benchmark/body": (url) => ({
-    type: "application/octet-stream",
-    body: bodies.get(Number(url.searchParams.get("size"))) ?? Buffer.alloc(0)
-  }),
+  "/benchmark/body": (url) => {
+    const size = Number(url.searchParams.get("size"))
+    const seed = Number(url.searchParams.get("seed") ?? "0")
+    return {
+      type: "application/octet-stream",
+      headers: { "cache-control": "no-store" },
+      body: bodies.get(`${size}:${seed}`) ?? Buffer.alloc(0)
+    }
+  },
+  "/benchmark/body-gzip": (url) => {
+    const size = Number(url.searchParams.get("size"))
+    const body = gzipBodies.get(size)
+    return body === undefined
+      ? { status: 404, type: "text/plain", headers: { "cache-control": "no-store" }, body: "not found" }
+      : {
+        type: "application/octet-stream",
+        headers: { "content-encoding": "gzip", "cache-control": "no-store" },
+        body
+      }
+  },
+  "/benchmark/body-redirect": (url) => {
+    const size = url.searchParams.get("size") ?? "0"
+    const seed = url.searchParams.get("seed")
+    const location = seed === null
+      ? `/benchmark/body?size=${encodeURIComponent(size)}`
+      : `/benchmark/body?size=${encodeURIComponent(size)}&seed=${encodeURIComponent(seed)}`
+    return {
+      status: 302,
+      type: "text/plain",
+      headers: { location, "cache-control": "no-store" },
+      body: ""
+    }
+  },
   "/benchmark": () => ({
     body: page(
       "Benchmark",
       `<h1>Benchmark</h1><label>Name <input></label><button onclick="document.querySelector('#count').textContent = String(Number(document.querySelector('#count').textContent) + 1)">Increment</button><p id="count">0</p>`
+    )
+  }),
+  "/benchmark-scroll-layout": () => ({
+    body: page(
+      "Scrolling layout",
+      `<div style="height:200px;overflow:auto"><button onclick="document.querySelector('#count').textContent = String(Number(document.querySelector('#count').textContent) + 1)">Increment</button><div style="height:1200px"></div></div><p id="count">0</p>`
+    )
+  }),
+  // A button at a fixed point, with a cross-site frame beside it when `frame` is set, holding the same page without
+  // a frame: the frame's origin is localhost, the page's 127.0.0.1. With `frame=drawn`, the frame tells the page
+  // once it has run two animation frames, and the page shows it in #drawn
+  "/benchmark-mouse": (url) => ({
+    body: page(
+      "Mouse benchmark",
+      `<button style="position:fixed;left:10px;top:10px;width:100px;height:30px" onclick="document.querySelector('#count').textContent = String(Number(document.querySelector('#count').textContent) + 1)">Increment</button><p id="count" style="position:fixed;left:10px;top:60px">0</p>${
+        url.searchParams.has("drawn")
+          ? `<script>requestAnimationFrame(() => requestAnimationFrame(() => parent.postMessage('drawn', '*')));addEventListener('mousemove', (e) => { if (e.isTrusted) parent.postMessage('routed', '*') })</script>`
+          : ""
+      }${
+        url.searchParams.has("frame")
+          ? `<iframe id="frame" style="position:fixed;left:200px;top:10px;width:400px;height:200px;border:0"></iframe><script>document.querySelector('#frame').src = 'http://localhost:' + location.port + '/benchmark-mouse${
+            url.searchParams.get("frame") === "drawn" ? "?drawn" : ""
+          }'</script>`
+          : ""
+      }${
+        url.searchParams.get("frame") === "drawn"
+          ? `<p id="drawn" style="position:fixed;left:10px;top:90px"></p><p id="routed" style="position:fixed;left:10px;top:120px"></p><script>addEventListener('message', (e) => { if (e.data === 'drawn' || e.data === 'routed') document.querySelector('#' + e.data).textContent = e.data })</script>`
+          : ""
+      }`
+    )
+  }),
+  "/benchmark-viewport": () => ({
+    body: page(
+      "Viewport benchmark",
+      "<h1>Benchmark</h1><div id=\"viewport-target\" style=\"position:fixed;top:2000px;left:0;width:100px;height:100px\">Target</div>"
     )
   }),
   "/benchmark-reads": (url) => ({
@@ -196,12 +272,40 @@ if (!new URLSearchParams(location.search).has("armed")) setTimeout(() => { const
         .join("")
     )
   }),
+  // A page with `n` scripts, each counting itself in `window.loaded`
+  "/scripts": (url) => ({
+    body: page(
+      "Scripts",
+      Array.from(
+        { length: Number(url.searchParams.get("n") ?? "100") },
+        (_, i) => `<script src="/js/${i}.js"></script>`
+      )
+        .join("")
+    )
+  }),
+  // A page that starts `n` dedicated workers, whose scripts Chromium's Fetch domain types `Other`; `window.started`
+  // settles once each has answered
+  "/workers": (url) => ({
+    body: page(
+      "Workers",
+      `<script>window.started = Promise.all(Array.from({ length: ${
+        Number(url.searchParams.get("n") ?? "20")
+      } }, (_, i) => new Promise((resolve) => { new Worker("/js/worker/" + i + ".js").onmessage = resolve }))).then((all) => all.length)</script>`
+    )
+  }),
   // What a page sees of the library driving it
   "/tells": () => ({ body: page("Tells", tells) })
 }
 
 const respond = (request: http.IncomingMessage, response: http.ServerResponse) => {
   const url = new URL(request.url ?? "/", "http://localhost")
+  if (url.pathname.startsWith("/js/")) {
+    response.writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" })
+    response.end(
+      url.pathname.startsWith("/js/worker/") ? "postMessage(1)" : "window.loaded = (window.loaded ?? 0) + 1"
+    )
+    return
+  }
   if (url.pathname.startsWith("/img/")) {
     response.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" })
     response.end(pixel)

@@ -20,10 +20,13 @@ import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as ChildProcess from "effect/process/ChildProcess"
 import * as Stream from "effect/Stream"
+import * as Tracer from "effect/Tracer"
 import * as CdpWire from "../../src/internal/cdpWire.ts"
+import * as ChromiumLauncher from "../../src/internal/chromiumLauncher.ts"
 import * as DevToolsActivePort from "../../src/internal/devToolsActivePort.ts"
 import * as ProtocolClient from "../../src/internal/protocolClient.ts"
 import { assertPinned, chromium } from "./browsers.ts"
+import { freePort, heldPort, listening } from "./ports.ts"
 import { fixtures, record } from "./record.ts"
 
 const executable = chromium.executable
@@ -74,6 +77,90 @@ describe("Chromium over CDP", () => {
   // The real clock: these tests wait on a real browser.
   layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
     (it) => {
+      for (const debugging of ["pipe", "port"] as const) {
+        it.effect(
+          `records the working headless pointer settings for ${debugging} launches`,
+          () =>
+            Effect.gen(function*() {
+              const spans: Array<Tracer.NativeSpan> = []
+              const tracer = Tracer.make({
+                span(options) {
+                  const span = new Tracer.NativeSpan(options)
+                  spans.push(span)
+                  return span
+                }
+              })
+              yield* Effect.scoped(Effect.gen(function*() {
+                const launcher = debugging === "pipe" ? ChromiumLauncher.launch : ChromiumLauncher.launchWithPort
+                const { transport } = yield* launcher({ startupWindow: true, executablePath: executable })
+                const cdp = yield* CdpConnection.make(transport)
+                const { page } = yield* openPage(cdp)
+                const result = yield* Runtime.evaluate({
+                  expression:
+                    "['(hover: hover)', '(any-hover: hover)', '(pointer: fine)', '(any-pointer: fine)'].every(q => matchMedia(q).matches)",
+                  returnByValue: true
+                }).pipe(Protocol.on(page))
+                assert.strictEqual(result.result.value, true)
+              })).pipe(Effect.withTracer(tracer))
+              const launch = spans.find((span) => span.name === "Chromium.launch")
+              assert(launch !== undefined)
+              assert.include(JSON.stringify(Object.fromEntries(launch.attributes)), "primaryHoverType=2")
+            }),
+          timeout
+        )
+      }
+
+      for (const debugging of ["pipe", "port"] as const) {
+        it.effect(
+          `listens on the debugging port the caller's args set, launched over the ${debugging}`,
+          () =>
+            Effect.gen(function*() {
+              const port = yield* freePort
+              const launcher = debugging === "pipe" ? ChromiumLauncher.launch : ChromiumLauncher.launchWithPort
+              const { transport } = yield* launcher({
+                startupWindow: false,
+                executablePath: executable,
+                args: [`--remote-debugging-port=${port}`]
+              })
+              yield* Browser.getVersion().pipe(Protocol.on((yield* CdpConnection.make(transport)).browser))
+              assert.isTrue(yield* listening(port), `nothing listens on ${port}`)
+            }),
+          timeout
+        )
+      }
+
+      it.effect(
+        "fails naming the debugging port the caller's args set when launched over a port another process holds",
+        () =>
+          Effect.gen(function*() {
+            const port = yield* heldPort
+            const error = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: false,
+              executablePath: executable,
+              args: [`--remote-debugging-port=${port}`]
+            }).pipe(Effect.flip)
+            assert(error._tag === "BrowserError" && error.reason._tag === "ConnectionFailed", String(error))
+            assert.include(error.reason.hint, `port ${port}`)
+          }),
+        timeout
+      )
+
+      it.effect(
+        "names the last debugging port when duplicate switches select a busy port",
+        () =>
+          Effect.gen(function*() {
+            const port = yield* heldPort
+            const error = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: false,
+              executablePath: executable,
+              args: ["--remote-debugging-port=0", `--remote-debugging-port=${port}`]
+            }).pipe(Effect.flip)
+            assert(error._tag === "BrowserError" && error.reason._tag === "ConnectionFailed", String(error))
+            assert.include(error.reason.hint, `port ${port}`)
+          }),
+        timeout
+      )
+
       it.effect("drives a page over the pipe", () =>
         Effect.gen(function*() {
           const { cdp } = yield* connect()
@@ -184,6 +271,7 @@ describe("Chromium over CDP", () => {
             ["Target.createTarget", {}, undefined],
             ["Target.attachToTarget", { targetId: "0".repeat(32), flatten: true }, undefined],
             ["Page.createIsolatedWorld", { frameId: "0".repeat(32) }, sessionId],
+            ["Emulation.setTimezoneOverride", { timezoneId: "Mars/Olympus" }, sessionId],
             ["DOM.describeNode", { nodeId: 987654 }, sessionId],
             ["Runtime.evaluate", { expression: "1" }, "F".repeat(32)]
           ]

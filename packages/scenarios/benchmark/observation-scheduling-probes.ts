@@ -97,7 +97,7 @@ export const schedulingProbes = async (browser: Browser) => {
           }
           if (probe === "cssom-visible" || probe === "repeated-cssom") expectation = { _tag: "Visible" }
           if (probe === "attribute-role-layout") {
-            steps = [{ _tag: "Role", role: "checkbox", name: null, includeHidden: false }]
+            steps = [{ _tag: "Role", role: "checkbox", name: null, description: null, includeHidden: false }]
             expectation = attr
           }
           if (probe === "plain-attribute" || probe === "unchanged-between" || probe === "attribute-shadow") {

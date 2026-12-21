@@ -6,13 +6,14 @@
  * before then.
  *
  * A download's bytes can be read only once it completes. Progress is reported only on CDP (`downloads.progress`),
- * and `cancel` fails with `Unsupported` on BiDi (`downloads.cancel`). On a backend without the `downloads`
- * capability, such as WebKit, `next`, `stream` and `history` fail with `Unsupported`.
+ * and `cancel` fails with `Unsupported` on Firefox unless it was launched with
+ * `Firefox.LaunchOptions.allowSystemAccess` (`downloads.cancel`). On a backend without the `downloads`
+ * capability, such as WebKit, `next`, `stream`, and `history` fail with `Unsupported`.
  *
  * @stability unstable
  * @since 0.1.0
  */
-import * as Effect from "effect/Effect"
+import type * as Effect from "effect/Effect"
 import type * as Inspectable from "effect/Inspectable"
 import type * as Pipeable from "effect/Pipeable"
 import * as Predicate from "effect/Predicate"
@@ -77,7 +78,7 @@ export type Status = typeof Status.Type
 const TypeId = "~@usestrider/browser/Download"
 
 /**
- * A file a page downloads: where it came from, its progress and the ways to read, save or cancel it.
+ * A file a page downloads: where it came from, its progress, and the ways to read, save, or cancel it.
  *
  * **Example** (Exporting a CSV)
  *
@@ -108,6 +109,25 @@ export interface Download extends Pipeable.Pipeable, Inspectable.Inspectable {
    * The name the server or page suggested; fixed when the download begins.
    */
   readonly suggestedFilename: FileInput.FileName
+  /**
+   * The page the download came from. It is the `Page` itself where the program controls that page, and an
+   * observed handle otherwise. When a `target="_blank"` link or `window.open` opens a new page to load an
+   * attachment, and that first load becomes the download, the download came from the page that opened it, since
+   * the browser closes the new page once the download starts. If that page isn't known yet or has closed, the
+   * download stays on the new page. A blank page opened earlier, which then starts a download, keeps it.
+   *
+   * **Example** (The address of the page an export came from)
+   *
+   * ```ts import.meta.vitest
+   * import { Download } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const exportingUrl = Effect.fn("exportingUrl")(function*(download: Download.Download) {
+   *   return yield* download.page.url
+   * })
+   * ```
+   */
+  readonly page: Page.ObservedPage
   /**
    * Its progress, through to a terminal state. Byte counts are reported only on CDP (`downloads.progress`).
    *
@@ -147,7 +167,8 @@ export interface Download extends Pipeable.Pipeable, Inspectable.Inspectable {
   readonly finished: Effect.Effect<void, DownloadError | Target.TargetGone | Deadline.Timeout>
   /**
    * The file's bytes, as a stream that first waits, under the deadline in force, for the download to complete.
-   * The file is deleted when its context closes, and reading it after that fails with `TargetGone`.
+   * The file in a context's default temporary download directory is removed when the context closes, and reading
+   * it after that fails with `TargetGone`; after `delete`, reading fails with `DownloadDeleted`.
    *
    * **Example** (Reading a downloaded CSV as text)
    *
@@ -163,7 +184,9 @@ export interface Download extends Pipeable.Pipeable, Inspectable.Inspectable {
   readonly stream: Stream.Stream<Uint8Array, DownloadError | Target.TargetGone | Deadline.Timeout>
   /**
    * Copies the file to a path on this machine, waiting under the deadline in force for the download to complete.
-   * The file is deleted when its context closes, and saving it after that fails with `TargetGone`.
+   * Directories on the way to the path that don't exist yet are created. The file in a context's default temporary
+   * download directory is removed when the context closes, and saving it after that fails with `TargetGone`; after
+   * `delete`, saving fails with `DownloadDeleted`. A `delete` that runs while it copies waits for the copy.
    *
    * **Example** (Saving under the suggested name)
    *
@@ -178,8 +201,71 @@ export interface Download extends Pipeable.Pipeable, Inspectable.Inspectable {
    */
   saveAs(path: FilePath.Local | string): Effect.Effect<void, DownloadError | Target.TargetGone | Deadline.Timeout>
   /**
-   * Cancels the download; one that already ended stays as it ended. Fails with `Unsupported` on BiDi
-   * (`downloads.cancel`).
+   * The path of the file the browser wrote, waiting under the deadline in force for the download to complete.
+   *
+   * **Details**
+   *
+   * In a context's default temporary download directory, the file is removed when the context closes, and asking
+   * after that fails with `TargetGone`; to keep it, copy it with `saveAs` first. In a `{ directory }` of yours,
+   * the file stays after the context closes, and `path` still returns it. After `delete`, it fails with
+   * `DownloadDeleted`.
+   *
+   * **Example** (Checking a download's size on disk)
+   *
+   * ```ts import.meta.vitest
+   * import { Download } from "@usestrider/browser"
+   * import { Effect, FileSystem } from "effect"
+   *
+   * const sizeOf = Effect.fn("sizeOf")(function*(download: Download.Download) {
+   *   const fs = yield* FileSystem.FileSystem
+   *   const info = yield* fs.stat(yield* download.path)
+   *   return info.size
+   * })
+   * ```
+   */
+  readonly path: Effect.Effect<FilePath.Local, DownloadError | Target.TargetGone | Deadline.Timeout>
+  /**
+   * Deletes the file, waiting under the deadline in force for the download to end. Running it again does nothing,
+   * and after it `path`, `saveAs`, and `stream` fail with `DownloadDeleted`.
+   *
+   * **Details**
+   *
+   * A download that didn't complete has no file, and one in a context's default temporary download directory
+   * went with the context once it closed: deleting either succeeds. A file in a `{ directory }` of yours is
+   * removed even after its context closed. A `saveAs` already copying finishes first.
+   *
+   * **Gotchas**
+   *
+   * Removing a file needs the program's `FileSystem`, which a launched browser's layer provides. Without one,
+   * deleting a file that is still there fails with `Unsupported` (`downloads.read`), and the download stays
+   * readable.
+   *
+   * **Example** (Deleting a large export once it is checked)
+   *
+   * ```ts import.meta.vitest
+   * import { Download } from "@usestrider/browser"
+   * import { Effect, Stream } from "effect"
+   *
+   * const checkAndDelete = Effect.fn("checkAndDelete")(
+   *   function*(download: Download.Download) {
+   *     const text = yield* download.stream.pipe(Stream.decodeText, Stream.mkString)
+   *     yield* download.delete
+   *     return text.length
+   *   }
+   * )
+   * ```
+   */
+  readonly delete: Effect.Effect<void, DownloadError | Target.TargetGone | Deadline.Timeout>
+  /**
+   * Cancels the download; one that already ended stays as it ended. Fails with `Unsupported` on Firefox unless it was
+   * launched with `Firefox.LaunchOptions.allowSystemAccess` (`downloads.cancel`).
+   *
+   * **Gotchas**
+   *
+   * On Firefox, Strider finds the download in Firefox's own download list by its page, URL, start time, and the
+   * downloads folder its context set, so it can cancel only a download in a context whose downloads go to a folder
+   * Strider set (`downloads: "temporary"` or `{ directory }`). When that doesn't pick out exactly one download, no
+   * match or several, `cancel` fails with `BackendFailure` and nothing is canceled.
    *
    * **Example** (Canceling a download the test doesn't need)
    *
@@ -231,6 +317,8 @@ export interface Filter {
  * - On a backend without the `downloads` capability, such as WebKit, it fails at once with `SubscriptionError`,
  *   reason `Unsupported`.
  * - It takes a `Page` or a `UserContext`: a page you only observe can't start or save a download.
+ * - A link or script on the page that opens a new page to load an attachment, such as a `target="_blank"` link,
+ *   starts a download of the page's own, not of the new page.
  *
  * **Example** (Waiting for an export by its URL)
  *
@@ -304,6 +392,13 @@ export const stream = <PE = never, PR = never>(
 /**
  * Reads the downloads still in the event log; never waits.
  *
+ * **Details**
+ *
+ * An operation returns only after the events the browser sent before answering it have been handled, so what
+ * it caused is here once it returns, as far as the browser reported it by then and the log still keeps it.
+ * The exception is a target whose state is still being read, as when it has just attached or its events
+ * overflowed: its events reach the log once that read completes.
+ *
  * **Gotchas**
  *
  * On a backend without the `downloads` capability, such as WebKit, it fails with `SubscriptionError`, reason
@@ -332,7 +427,7 @@ export const history = (
   DownloadEventsImpl.history(target, filter)
 
 /**
- * Reason for a download that was canceled: by `cancel`, the page or the browser, or by its context closing before
+ * Reason for a download that was canceled: by `cancel`, the page, or the browser, or by its context closing before
  * it completed.
  *
  * @stability unstable
@@ -366,6 +461,36 @@ export class DownloadFailed extends Schema.Error<DownloadFailed>("@usestrider/br
 }
 
 /**
+ * Reason for reading a download whose file `delete` removed.
+ *
+ * **Example** (Reading a download only while its file is kept)
+ *
+ * ```ts import.meta.vitest
+ * import { Download } from "@usestrider/browser"
+ * import { Effect, Option } from "effect"
+ *
+ * const pathIfKept = Effect.fn("pathIfKept")(function*(download: Download.Download) {
+ *   return yield* download.path.pipe(
+ *     Effect.map(Option.some),
+ *     Effect.catchReason("DownloadError", "DownloadDeleted", () => Effect.succeedNone)
+ *   )
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category reasons
+ * @since 0.1.0
+ */
+export class DownloadDeleted extends Schema.Error<DownloadDeleted>("@usestrider/browser/Download/DownloadDeleted")({
+  _tag: Schema.tag("DownloadDeleted"),
+  hint: Schema.String
+}) {
+  override get message(): string {
+    return `The download's file was deleted (${this.hint})`
+  }
+}
+
+/**
  * Schema for the reasons a download operation can fail.
  *
  * @stability unstable
@@ -375,6 +500,7 @@ export class DownloadFailed extends Schema.Error<DownloadFailed>("@usestrider/br
 export const DownloadErrorReason = Schema.Union([
   DownloadCanceled,
   DownloadFailed,
+  DownloadDeleted,
   Reason.NotPermitted,
   Reason.Unsupported,
   Reason.BackendFailure

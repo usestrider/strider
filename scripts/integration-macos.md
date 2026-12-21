@@ -1,9 +1,13 @@
 # macOS integration
 
-CI runs it as the `integration-macos` job in `.github/workflows/integration.yml`, on GitHub's standard Apple Silicon
-`macos-15` runner ([runner image labels](https://github.com/actions/runner-images#available-images)). It runs independently
-of the Linux job, every night and on manual dispatch.
-No macOS browser execution has been validated on the Linux development machine.
+CI runs it in `.github/workflows/integration.yml`, on GitHub's standard Apple Silicon `macos-15` runner
+([runner image labels](https://github.com/actions/runner-images#available-images)), independently of the Linux jobs,
+every night and on manual dispatch. `STRIDER_INTEGRATION_JOB` splits it into a job per browser (Jobs, below), run one
+at a time (`max-parallel: 1`) so Chromium and Firefox do not compete for simultaneous hosted macOS arm64 runners.
+When a scheduled run on `main` has all executed jobs pass and a macOS job cancelled without acquiring a runner (zero
+steps executed and GitHub's unacquired-runner annotation), `.github/workflows/integration-retry-unacquired.yml` waits
+five minutes and reruns the unacquired job(s) (up to attempt 3). Runs with any real test or job failure are never
+retried.
 
 Run locally on Apple Silicon macOS with Node 24 and the repository's pinned pnpm:
 
@@ -12,6 +16,25 @@ brew install openssl@3
 pnpm install --frozen-lockfile
 pnpm test:integration:macos --no-file-parallelism
 ```
+
+## Jobs
+
+`STRIDER_INTEGRATION_JOB` selects one browser's files (`vitest.integration.macos.config.ts`). Unset or
+empty, both browsers' files run, as above; any other value but these two is refused, including Linux's `webkit` and `other`.
+
+```sh
+STRIDER_INTEGRATION_JOB=firefox pnpm test:integration:macos --no-file-parallelism
+```
+
+- `firefox` runs the files whose names start with `Firefox`.
+- `chromium` runs every other file: those whose names start with `Chromium`, and the two that name no browser.
+  `slice/AttachedUploads.slice.test.ts` attaches to Chromium, and `adapter/StallProbe.test.ts` tests the probe that
+  watches Chromium's launches, on shell children, with no browser.
+
+So every file runs in exactly one job, and a new one whose name starts with neither browser's runs in Chromium's:
+`packages/browser/test/MacosIntegrationJobs.test.ts` checks both. Each job installs both browsers.
+
+## Pinned builds
 
 The entry point downloads Chrome for Testing 155.0.8059.79 (`mac-arm64`) and Firefox 158.0 (Mozilla's universal
 macOS DMG), verifies their SHA-256 before extracting or mounting, and deletes the temporary installation after
@@ -54,10 +77,131 @@ Updating these pins requires downloading and hashing both archives and validatin
   pixel and layout differences are findings to investigate. This does not promise Linux's hermetic machine.
 - `STRIDER_RECORD` is rejected by the entry point, environment setup and recording wrapper on macOS. The drift
   test is not selected, and Linux's traffic fixtures and names remain unchanged.
-- The existing trace plugin and runner retain failed tests' protocol and owned-process traces. The proposed
-  job uploads `.data/integration-failures/` with `integration-macos.log` for 14 days on failure, separately from
-  Linux's artifact. Bash pipefail keeps test failures visible through `tee`.
+- The existing trace plugin and runner retain failed tests' protocol and owned-process traces. The job uploads
+  these with `integration-macos.log` for 14 days, separately from Linux's artifact. Native crash evidence and two
+  passing protocol scopes are retained as described below. Bash pipefail keeps test failures visible through `tee`.
 
-The real macOS run must verify mounting/copying the Firefox app, Gatekeeper behavior, native headed browser
-launches, TLS fixtures with Homebrew OpenSSL 3, and the full adapter/slice outcomes. Investigate failures with the
-retained traces; do not turn macOS findings into skips.
+Only a run on macOS exercises mounting and copying the Firefox app, Gatekeeper, native headed browser launches, and
+TLS fixtures with Homebrew OpenSSL 3, so check a change to any of them there. Investigate failures with the retained
+traces; do not turn macOS findings into skips.
+
+For a reviewed timing investigation, dispatch `gh workflow run integration.yml --ref <reviewed-branch> -f retain_diagnostics=true`.
+This selects only macOS, running `STRIDER_TRACE_RETAIN_PASSES=1 pnpm test:integration:macos --no-file-parallelism`.
+The uploader runs on success, failure or cancellation and retains the log, commit/OS/Node/browser-pin metadata and
+`.data/integration-failures/` for 14 days. Passing artifacts retain host/engine diagnostics, overflow/attribution markers, and one `firefox-page-create` record per
+`browsingContext.create` (whether it built a window, reused an idle one, or made a blank tab, and its outcome), rather
+than raw protocol traffic, with a combined 16 MiB UTF-8 budget per
+file, in addition to the recorder's existing failed-scope bounds. Empty passing scopes cost nothing; headers,
+entries, ownership metadata and omission markers are charged their actual UTF-8 sizes. Budget exhaustion is marked
+in the last passing artifact and logged; the retained tail
+is not a complete traffic history. `packages/browser/test/integration/failureTrace.ts` documents clock domains,
+unavailable observations and supported child-process capture. This mode changes retention and observation only;
+it adds no browser waits and changes no test deadlines or assertions.
+
+## Native Chromium crash evidence
+
+Every hosted macOS run sets `STRIDER_MACOS_CRASH_DATABASE` to a run-owned directory in `runner.temp`.
+The entry point passes `BREAKPAD_DUMP_LOCATION` to Chromium, keeping Crashpad's database outside both the
+downloaded app and scope-owned profiles. No launch flag, assertion or deadline changes. `CHROME_HEADLESS=1`
+marks an unattended bot so Chromium disables uploads in the absence of enforced policy.
+
+In the pinned Chromium source, [ChromeCrashReporterClient::Create](https://github.com/chromium/chromium/blob/155.0.8059.79/chrome/app/chrome_crash_reporter_client.cc)
+overrides `DIR_CRASH_DUMPS` from `BREAKPAD_DUMP_LOCATION`, and
+[Crashpad initialization](https://github.com/chromium/chromium/blob/155.0.8059.79/components/crash/core/app/crashpad.cc)
+enables dumping unconditionally on macOS, irrespective of the legacy `--disable-breakpad` flag.
+The [default database path](https://github.com/chromium/chromium/blob/155.0.8059.79/chrome/common/chrome_paths.cc)
+is based on the default user-data directory, not `--user-data-dir`. The earlier system-report snapshot did not
+inspect this database. Crashpad can intercept a crash without leaving an OS diagnostic report.
+
+An `always()` collector copies native files before the artifact upload, even when the suite fails. It scans
+Crashpad's `pending`, `completed` and `new` directories, then the user's and system's `DiagnosticReports`
+directories and their `Retired` subdirectories. Native copies have a combined 64 MiB limit: at most 32 reports,
+each at most 16 MiB. Each source directory has a 512-entry inspection limit. Files are read one at a time without
+following symlinks; omissions, partial/invalid minidumps and filesystem errors appear in `capture-status.json`.
+The live database remains Crashpad-managed: its default pruning target is 128 MiB, not a hard filesystem quota.
+A single report or reports written between pruning passes can exceed it. The database lives only on that runner;
+only the bounded copies are uploaded. Delayed reports and abrupt runner termination can still prevent capture.
+
+The macOS artifact (`integration-macos-log`, followed by the job's name when there is a job per browser) retains the
+log, bounded failure traces, Firefox's crash reports for a failed test in
+the opted-in Firefox suites (`Firefox.adapter.test.ts`, `FirefoxSpecific.test.ts`, `FirefoxCrashReportsWritten.test.ts`, `Firefox.slice.test.ts`)
+(`.data/integration-failures/*-firefox-crash/`: `.extra` annotations and minidumps up to 8 MiB each, as
+`packages/browser/test/integration/failureTrace.ts` says), `.data/macos-crash-reports/`, and investigation
+metadata when requested, for 14 days on success, failure or cancellation. Capture status includes pinned browser
+version/archive hash, run/commit identity, time, report hashes, dump process/thread/exception IDs and header time.
+`launches.ndjson` records browser root PIDs and arguments, capped at 256 KiB; individual identity records are capped
+at 64 KiB. Metadata write errors are logged and saved separately when possible.
+
+The existing `ChromiumIdentity.test.ts` deliberate renderer-crash case records its target/session, browser version,
+browser PID, renderer PIDs from `SystemInfo.getProcessInfo`, and the interval between requesting `Page.crash` and
+observing `Inspector.targetCrashed`. The collector verifies an exception minidump only when its PID is in that
+isolated browser's renderer list and its header time falls within that interval (rounded down at the start to
+match the header's one-second precision). `verification.state` is `verified`, `missing` or `not-observed`;
+`nativeReports` separately states whether any native files were retained. A successful suite with unverified
+capture fails the collector step after writing metadata, except with `STRIDER_INTEGRATION_JOB=firefox`, which doesn't
+run that case and so stays `not-observed`; `job` names the selection (`all` when unset or empty). An already failing suite
+keeps its result and the
+explicit verification status. No extra crash, browser retry, polling or delay is introduced.
+
+A stall probe (`test/integration/stallProbe.ts`) watches every child launched with `--remote-debugging-pipe`
+while `STRIDER_MACOS_CRASH_DATABASE` is set. If 10 s after its first pipe write nothing has arrived on its fd 4 and
+it is still running, it captures once, in parallel and without blocking the launch: the `ps` rows of the browser and
+its descendants (pid, ppid, pgid, state, elapsed and CPU time, RSS, wait channel, command); `sample <pid> 2` of the
+browser and of up to six descendants; `lsof` of fds 0–4; a two-level listing of its `--user-data-dir` (at most 256
+entries, with sizes and mtimes); `uptime` and `vm_stat`; and the `ps` rows (pid, ppid, pgid, state, elapsed time,
+command) of every Chrome for Testing process, helper and `chrome_crashpad_handler`, whatever its parent, since crash
+handlers are reparented to launchd and are no browser's descendants. Every launched Chromium records upload consent
+in the shared crash database's `settings.dat` under a blocking exclusive `flock` early in startup, and writes nothing
+and answers nothing while another process holds it, so the probe also records `lsof -nP <database>/settings.dat`.
+The file is open only around its lock and is close-on-exec, so that lists the lock's holder and its waiters. For each
+of them but the browser, up to four, it records its `ps` row (pid, ppid, pgid, state, elapsed and CPU time, command)
+and `sample <pid> 2`. Each command has its own timeout (5–15 s) and keeps its
+result, ok or failed, independently; each keeps at most 128 KiB of output. The first received byte or the exit disarms
+it, so healthy launches record nothing. The capture is written to `.data/macos-crash-reports/stall-probe-<node
+pid>-<browser pid>.json`, at most 1 MiB each (samples shortened evenly beyond that) and at most eight files per run,
+and as a `stall-probe` event on the process's connection in the failure trace, with each sample's first 4 KiB. The
+probe's own commands are not traced as processes. `adapter/StallProbe.test.ts` shows it on a shell child that never
+answers, with the threshold lowered, and names a `python3` child holding an exclusive `flock` on a `settings.dat` in a
+crash database the test creates.
+
+A page-call probe (`test/integration/pageCallProbe.ts`) snapshots the runner while `STRIDER_MACOS_CRASH_DATABASE`
+is set: `ps -axo pid,ppid,stat,%cpu,time,rss,etime,wchan,command` of every process and `uptime`, each with its own
+5 s timeout and at most 128 KiB of output. It takes one when a call into a Firefox page, an engine round, or a
+`contentWindow` read that finds an iframe's frame, has gone 50 ms without a reply, in parallel and without
+blocking the call: at most one every 20 s in each test process, and none while another is running. The reply disarms
+it. It also takes one for every case that fails, on any backend, as the case finishes and before its trace is saved,
+whatever the interval. Each is written to `.data/macos-crash-reports/page-call-probe-<node pid>-<n>.json`, at most
+256 files per run, and as a `page-call-probe` entry in the case's failure trace, with each command's first 2 KiB.
+It runs no `sample` and stops no process.
+The page-side timing that goes with it is recorded on every backend and platform (`failureTrace.ts`).
+
+A Firefox script-stall probe (`test/integration/firefoxScriptStallProbe.ts`) watches WebDriver BiDi `script.evaluate`
+and `script.callFunction` calls (`bidiAdapter/evaluation.ts` via `tracePlugin.ts`) while `STRIDER_MACOS_CRASH_DATABASE`
+is set. Fast calls that exit before 10 s disarm without allocating a trace connection. If a call stays unanswered for
+10 s (`thresholdMs`), at most once every 60 s (`intervalMs`) in each test process and one at a time (`busy`), it
+captures in parallel without blocking the call: `ps -axo pid,ppid,stat,%cpu,time,rss,etime,wchan,command`, `uptime`,
+and `vm_stat` (5 s timeout each, 4 MiB child `maxBuffer`, and at most 128 KiB UTF-8 bytes of retained output each,
+sliced on UTF-8 codepoint boundaries; failed commands record a short bounded failure summary capped at 512 UTF-8 bytes
+with exit code/signal metadata rather than duplicating stderr). Target selection inspects the `ps` output captured
+within the 4 MiB `maxBuffer` before applying the 128 KiB retained-output cap (rows beyond 128 KiB are inspected up to
+that 4 MiB buffer; a listing exceeding 4 MiB can still be partial): it selects live Firefox parent process(es) strictly
+descended from the worker and their live `plugin-container` `tab` children sorted by RSS descending (tie-broken by PID
+descending, excluding `socket`, `rdd`, `crashhelper`, zombies and `<defunct>`), and runs `/usr/bin/sample <pid> 1`
+(10 s timeout each) in parallel across up to 8 processes (parents first, then top-RSS tabs). The probe's own commands
+are excluded from process tracing. Each capture writes `.data/macos-crash-reports/firefox-script-stall-<node pid>-<n>.json`
+(at most 8 files per run, strictly within 1 MiB UTF-8 bytes each, shrinking samples and then command outputs evenly on
+UTF-8 codepoint boundaries and refusing to write via `artifactError` if the serialized file still exceeds 1 MiB) and
+emits `firefox-script-stall-start` and compact `firefox-script-stall` entries in the failure trace (call identifiers
+capped at 256 UTF-8 bytes each, `expression`/`functionDeclaration` previews at 120 characters, command heads at 2 KiB
+UTF-8 bytes, sample heads at 4 KiB UTF-8 bytes, command error summaries at 512 UTF-8 bytes, with `retainedInTrace`
+reporting UTF-8 bytes; retained on passes when `STRIDER_TRACE_RETAIN_PASSES=1`). `adapter/FirefoxScriptStallProbe.test.ts`
+(selected by `STRIDER_INTEGRATION_JOB=firefox`) verifies real parent and `tab` `"Call graph"` capture on a slow
+`page.evaluate`, zero captures or starts on a fast one, and removes its synthetic artifact on cleanup.
+`slice/Firefox.slice.test.ts` also opts into `FirefoxCrashReports` and sets `prefs: { "remote.log.level": "Warn" }` on
+its suite browser layer so Firefox's 10 s `MessageHandlerFrameParent` stall ping warnings appear in stderr traces.
+
+The worker test and deliberate-crash test, plus both files' shared contexts, retain their ordinary bounded
+protocol/process histories on passing runs too. These four scopes are independent of the optional 16 MiB
+passing-diagnostics budget. Match native dump time/PID against these traces and the deliberate-crash marker;
+a filename alone does not identify the worker failure. The raw minidumps retain native stacks and modules for
+later symbolization; the collector's small identity parser does not diagnose or symbolize a crash.

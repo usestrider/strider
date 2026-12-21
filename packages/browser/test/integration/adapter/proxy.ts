@@ -1,18 +1,29 @@
 /**
  * A local HTTP/CONNECT proxy. Only proxy.test is forwarded, to loopback at the requested port; other hosts fail.
  * This makes proxy-side DNS and bypass observable without external sites. Credentials never enter its request log.
+ * With `tls`, the browser reaches the proxy itself over TLS (an `https://` proxy endpoint).
  */
 import * as Effect from "effect/Effect"
 import * as http from "node:http"
+import * as https from "node:https"
 import * as net from "node:net"
+import { listening } from "./proxyPorts.ts"
 
-export const proxy = (credentials?: { readonly username: string; readonly password: string }) =>
-  Effect.acquireRelease(
+export const proxy = (
+  credentials?: { readonly username: string; readonly password: string },
+  options?: {
+    readonly websiteChallenge?: boolean | undefined
+    readonly tls?: { readonly key: Buffer; readonly cert: Buffer } | undefined
+  }
+) =>
+  listening(
     Effect.callback<{
-      readonly server: http.Server
+      readonly server: http.Server | https.Server
       readonly sockets: Set<net.Socket>
       readonly address: string
       readonly requests: Array<{ readonly method: string; readonly url: string; readonly authenticated: boolean }>
+      /** TLS handshakes begun, completed or not; always 0 without `tls`. */
+      readonly handshakes: { count: number }
     }>((resume) => {
       const sockets = new Set<net.Socket>()
       const requests: Array<{ method: string; url: string; authenticated: boolean }> = []
@@ -27,9 +38,12 @@ export const proxy = (credentials?: { readonly username: string; readonly passwo
         socket.on("close", () => sockets.delete(socket))
         socket.on("error", () => socket.destroy())
       }
-      const server = http.createServer((request, response) => {
+      const listener: http.RequestListener = (request, response) => {
         if (!authorized(request)) {
-          response.writeHead(407, { "proxy-authenticate": "Basic realm=\"local-proxy\"" })
+          response.writeHead(407, {
+            "proxy-authenticate": "Basic realm=\"local-proxy\"",
+            ...(options?.websiteChallenge === true ? { "www-authenticate": "Basic realm=\"local-proxy\"" } : {})
+          })
           response.end()
           return
         }
@@ -53,12 +67,23 @@ export const proxy = (credentials?: { readonly username: string; readonly passwo
           response.end()
         })
         request.pipe(upstream)
-      })
+      }
+      const server = options?.tls === undefined
+        ? http.createServer(listener)
+        : https.createServer({ key: options.tls.key, cert: options.tls.cert }, listener)
       server.on("connection", track)
+      const handshakes = { count: 0 }
+      server.on("secureConnection", (socket: net.Socket) => {
+        handshakes.count++
+        track(socket)
+      })
+      server.on("tlsClientError", () => handshakes.count++)
       server.on("connect", (request, socket, head) => {
         if (!authorized(request)) {
           socket.end(
-            "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"local-proxy\"\r\nContent-Length: 0\r\n\r\n"
+            "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"local-proxy\"\r\n" +
+              (options?.websiteChallenge === true ? "WWW-Authenticate: Basic realm=\"local-proxy\"\r\n" : "") +
+              "Content-Length: 0\r\n\r\n"
           )
           return
         }
@@ -85,12 +110,8 @@ export const proxy = (credentials?: { readonly username: string; readonly passwo
           server,
           sockets,
           requests,
+          handshakes,
           address: `127.0.0.1:${(server.address() as net.AddressInfo).port}`
         })))
-    }),
-    ({ server, sockets }) =>
-      Effect.callback<void>((resume) => {
-        for (const socket of sockets) socket.destroy()
-        server.close(() => resume(Effect.void))
-      })
+    })
   )

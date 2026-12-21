@@ -13,6 +13,7 @@
  * - **Intercepts** are the union of every pattern in scope, per phase.
  */
 import * as Option from "effect/Option"
+import type * as NetworkRequest from "../NetworkRequest.ts"
 import type * as Target from "../Target.ts"
 import type * as UserContext from "../UserContext.ts"
 import type * as Adapter from "./adapter.ts"
@@ -79,7 +80,14 @@ export interface Registry {
   /** The init-script bundle for each world, by world key. */
   readonly bundles: (
     placement: Placement
-  ) => ReadonlyMap<string, { readonly world: Adapter.World; readonly source: string }>
+  ) => ReadonlyMap<
+    string,
+    {
+      readonly world: Adapter.World
+      readonly source: string
+      readonly hostBridges?: ReadonlyArray<Adapter.HostBridge> | undefined
+    }
+  >
   /** The intercept patterns in force, per phase. */
   readonly intercepts: (placement: Placement) => {
     readonly request: ReadonlyArray<string>
@@ -91,6 +99,8 @@ export interface Registry {
     context: UserContext.Id
   ) => Option.Option<Extract<Adapter.Declaration, { _tag: "Downloads" }>["behavior"]>
   readonly fileChooser: (placement: Placement) => boolean
+  /** Whether a placement's console messages carry their arguments as handles. */
+  readonly consoleArguments: (placement: Placement) => boolean
   /** Whether a placement's authentication challenges are paused, whatever its intercepts. */
   readonly challenges: (placement: Placement) => boolean
   /**
@@ -98,6 +108,18 @@ export interface Registry {
    * where none keeps that kind (QUIRKS.md, Q160 and Q164).
    */
   readonly bodyLimit: (placement: Placement, body: "request" | "response") => Option.Option<number>
+  /**
+   * The collections in force whose responses' bodies leave out a resource type, which a backend that keeps a body
+   * for each collection releases for them once the response has ended.
+   */
+  readonly bodySkippers: (
+    placement: Placement,
+    resourceType: NetworkRequest.ResourceType
+  ) => ReadonlyArray<Adapter.RegistrationId>
+  /** The largest response body a collection in force keeps whole, not streamed, or `None` where none does. */
+  readonly heldBodyLimit: (placement: Placement) => Option.Option<number>
+  /** Whether a collection in force streams a placement's response bodies. */
+  readonly bodyStreams: (placement: Placement) => boolean
 }
 
 export const make = (): Registry => {
@@ -137,13 +159,50 @@ export const make = (): Registry => {
       }
       return limit
     },
+    bodySkippers: (placement, resourceType) =>
+      inScope(placement).filter((entry) =>
+        entry.declaration._tag === "BodyCollection" && entry.declaration.bodies.includes("response") &&
+        entry.declaration.skipResponses?.includes(resourceType) === true
+      ).map((entry) => entry.id),
+    heldBodyLimit: (placement) => {
+      let limit = Option.none<number>()
+      for (const entry of inScope(placement)) {
+        const declaration = entry.declaration
+        if (
+          declaration._tag === "BodyCollection" && declaration.bodies.includes("response") &&
+          declaration.streamed !== true
+        ) limit = Option.some(Math.max(Option.getOrElse(limit, () => 0), declaration.maxBytes))
+      }
+      return limit
+    },
+    bodyStreams: (placement) =>
+      inScope(placement).some((entry) =>
+        entry.declaration._tag === "BodyCollection" && entry.declaration.streamed === true
+      ),
     overrides: (placement) => {
       const effective = new Map<Adapter.Override["_tag"], Adapter.Override>()
+      let headers: Map<number, Readonly<Record<string, string>>> | undefined
       // Least specific and oldest first, so the winner is written last
       for (const entry of inScope(placement).sort(byPrecedence)) {
         if (entry.declaration._tag === "Override") {
-          effective.set(entry.declaration.override._tag, entry.declaration.override)
+          const override = entry.declaration.override
+          effective.set(override._tag, override)
+          if (override._tag === "ExtraHeaders") {
+            headers ??= new Map()
+            headers.set(specificity(entry.scope), override.headers)
+          }
         }
+      }
+      if (headers !== undefined) {
+        // Replace within each scope, then merge broader scopes before more specific ones, as BiDi does natively.
+        effective.set("ExtraHeaders", {
+          _tag: "ExtraHeaders",
+          headers: Object.fromEntries(
+            [...headers.values()].flatMap((map) =>
+              Object.entries(map).map(([name, value]) => [name.toLowerCase(), value])
+            )
+          )
+        })
       }
       return effective
     },
@@ -155,7 +214,10 @@ export const make = (): Registry => {
     },
     bundles: (placement) => {
       const scripts = scriptsOf(placement)
-      const bundles = new Map<string, { world: Adapter.World; sources: Array<string> }>()
+      const bundles = new Map<
+        string,
+        { world: Adapter.World; sources: Array<string>; hostBridges?: Array<Adapter.HostBridge> }
+      >()
       for (const entry of scripts) {
         const key = worldKey(entry.declaration.world)
         let bundle = bundles.get(key)
@@ -164,9 +226,16 @@ export const make = (): Registry => {
           bundles.set(key, bundle)
         }
         bundle.sources.push(wrap(entry.id, entry.declaration.source, entry.declaration.after))
+        if (entry.declaration.hostBridge !== undefined) (bundle.hostBridges ??= []).push(entry.declaration.hostBridge)
       }
       return new Map(
-        [...bundles].map(([key, bundle]) => [key, { world: bundle.world, source: block(bundle.sources) }])
+        [...bundles].map((
+          [key, bundle]
+        ) => [key, {
+          world: bundle.world,
+          source: block(bundle.sources),
+          ...(bundle.hostBridges === undefined ? {} : { hostBridges: bundle.hostBridges })
+        }])
       )
     },
     intercepts: (placement) => {
@@ -190,7 +259,8 @@ export const make = (): Registry => {
       return winner?.declaration._tag === "Downloads" ? Option.some(winner.declaration.behavior) : Option.none()
     },
     fileChooser: (placement) => inScope(placement).some((entry) => entry.declaration._tag === "FileChooser"),
-    challenges: (placement) => inScope(placement).some((entry) => entry.declaration._tag === "Challenges")
+    challenges: (placement) => inScope(placement).some((entry) => entry.declaration._tag === "Challenges"),
+    consoleArguments: (placement) => inScope(placement).some((entry) => entry.declaration._tag === "ConsoleArguments")
   }
   return registry
 }
@@ -208,4 +278,13 @@ const wrap = (id: Adapter.RegistrationId, source: string, after: ReadonlyArray<A
 
 // One block, so its bookkeeping is invisible to the page, while a script's top-level `var` and functions stay
 // global, as they would be on their own.
-const block = (scripts: ReadonlyArray<string>): string => `{ const ${ran} = new Set()\n${scripts.join("\n")}\n}`
+const block = (scripts: ReadonlyArray<string>): string =>
+  `{ let __strider_webSocketRouting__; const ${ran} = new Set()\n${scripts.join("\n")}\n}`
+
+/** Copies only the dimensions, keeping the registry's override private. */
+export const viewportSize = (registry: Registry, placement: Placement) => {
+  const override = registry.overrides(placement).get("Viewport")
+  return override?._tag === "Viewport"
+    ? Option.some({ width: override.width, height: override.height })
+    : Option.none<{ readonly width: number; readonly height: number }>()
+}

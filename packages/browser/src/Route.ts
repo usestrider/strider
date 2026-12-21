@@ -1,17 +1,24 @@
 /**
  * Routes intercept a page's or context's requests, and a route's handler decides what happens to each one.
  *
- * A route works at one phase: before the request is sent (the default), when its response starts or at an
+ * A route works at one phase: before the request is sent (the default), when its response starts, or at an
  * authentication challenge. Its handler returns an Effect that produces a `Decision` valid at that phase. A
- * handler that fails, is interrupted, runs out of time or returns a decision the backend can't apply gets the
- * default, `continue`, and
- * its failure is logged. A fulfilled response is an `HttpServerResponse`, and a change to a request is a function
+ * handler that fails, interrupts itself, runs out of time, or returns a decision the backend can't apply gets the
+ * default, `continue`, and its failure is logged, except an interruption, which is not. A handler interrupted
+ * because its route's scope closed falls
+ * through to the routes below instead, with nothing logged. A fulfilled response is an `HttpServerResponse`, and a change to a request is a function
  * of `HttpClientRequest`. The page's routes are asked before its context's, the most recent first.
  * A route is in force for requests that start after its declaration returns. On Chromium, a request already
  * underway without response interception may miss a later response route. Existing response pauses select
- * the current routes by precedence.
+ * the current routes by precedence. On Chromium, a route added while a dialog is open, on a page with no route
+ * yet, can miss the request the page's script starts as that dialog returns, such as a `fetch` right after
+ * `alert`; requests that start later are routed.
  *
  * **Gotchas**
+ *
+ * A `data:`, `blob:`, or `about:` URL can't be routed: the browser answers it without the network, so no route sees
+ * it. Nor does a route see the request the browser makes on its own for a site's `/favicon.ico`, which goes to the
+ * network untouched; a page's own request for that URL is routed.
  *
  * This module uses `effect/http`'s types, which Effect marks unstable, so it can change when they do.
  *
@@ -45,7 +52,7 @@ import type * as Watchable from "./Watchable.ts"
 const DecisionTypeId = RouteDecision.TypeId
 
 /**
- * Where a request is paused: before it's sent, when its response starts or at an authentication challenge.
+ * Where a request is paused: before it's sent, when its response starts, or at an authentication challenge.
  *
  * @stability unstable
  * @category models
@@ -102,11 +109,12 @@ export interface Challenge {
  */
 export interface Paused {
   /**
-   * The request as it was when paused, which doesn't change.
+   * The request as it was when paused, with the changes the routes above made with `fallthroughWith`.
    */
   readonly request: NetworkRequest.NetworkRequest
   /**
-   * The request's body as it was sent, or `None` if it has none.
+   * The request's body as it was sent, or as the routes above changed it with `fallthroughWith`; `None` if it has
+   * none.
    *
    * **Example** (Logging the orders a page places)
    *
@@ -241,6 +249,37 @@ export interface Options<P extends Phase = "request"> {
    * @default "request"
    */
   readonly phase?: P | undefined
+  /**
+   * How many requests the route handles before it removes itself, so the routes registered before it handle the
+   * rest. Every run of the handler counts, whatever it decides, falling through and failing included.
+   *
+   * **Details**
+   *
+   * Requests the route matches at the same time each take one of its uses before its handler runs, so the handler
+   * runs no more than `times` times; once they are taken, the route falls through at once. It removes itself after
+   * the last request it handled is decided, so a handler still running finishes, and `remove` then does nothing.
+   *
+   * **Gotchas**
+   *
+   * A value that isn't a positive integer fails `route` with `RouteError`, reason `InvalidInput`.
+   *
+   * **Example** (Failing the first request, then letting the rest through)
+   *
+   * ```ts import.meta.vitest
+   * import { Page, Route } from "@usestrider/browser"
+   * import { HttpServerResponse } from "effect/http"
+   *
+   * const failOnce = (page: Page.Page) =>
+   *   page.route(
+   *     "https://shop.example.com/api/cart",
+   *     () => Route.fulfill(HttpServerResponse.empty({ status: 503 })),
+   *     { times: 1 }
+   *   )
+   * ```
+   *
+   * @default unlimited: the route stays until it is removed or its scope closes
+   */
+  readonly times?: number | undefined
 }
 
 // A value, so its export needs a binding at run time
@@ -248,7 +287,8 @@ const _continue: Effect.Effect<Decision<Phase>> = Effect.succeed(RouteDecision.m
 
 export {
   /**
-   * Lets the request continue unchanged; at the `auth` phase, the page gets the challenge's response.
+   * Lets the request continue, with the changes the routes above made with `fallthroughWith`; at the `auth` phase,
+   * the page gets the challenge's response.
    *
    * **Details**
    *
@@ -303,14 +343,36 @@ export interface ResponseChange {
  *
  * **Details**
  *
- * Only what the change altered is sent to the browser, so adding a header doesn't send the body again. At the
- * `response` phase, the change sets the status or headers, and the body stays as the server sent it.
+ * What the change leaves alone is kept: adding a header keeps the request's body. At the `response` phase, the
+ * change sets the status or headers, and the body, and the status or headers it doesn't set, stay as the server sent
+ * them. The response's event, reported once the browser has taken the change, has the changed status and headers.
+ *
+ * A change can't set or remove a request header the browser owns, the ones a page's script can't set either:
+ * `Cookie`, `Origin`, `Host`, `Referer`, `Content-Length`, `Trailer`, `Connection`, `Accept-Encoding`, the other
+ * forbidden request headers of the Fetch standard, any `Sec-` or `Proxy-` header, and a method override naming
+ * `CONNECT`, `TRACE` or `TRACK`. The request keeps the browser's value, and the routes below see that value too. A
+ * continued request's `Cookie` is the context's cookies as they are when it goes, so a cookie the route set through
+ * `page.context.cookies` is sent (on Firefox, see Gotchas); to send other cookies, set them there.
+ *
+ * A request header the change sets or removes carries to each later hop of the request's redirects, applied to the
+ * headers the browser sends that hop. The headers the change leaves alone follow the browser's redirect rules: a
+ * POST that a 303 turns into a GET drops its body's headers, unless the change set one. A route that matches a later
+ * hop sees the change and changes on top of it. While a request carries a change, its page pauses every request,
+ * until the request finishes or fails, the page closes, or Strider's bounded request history lets it go.
  *
  * **Gotchas**
  *
- * A change the backend can't apply fails the decision with `Unsupported`, and the default applies: Firefox
- * can't send a request to a new URL (`interception.continueUrl`), and WebKit can't change a response it paused
- * (`interception.responseHeaders`).
+ * A new URL with another scheme than the request's, such as `file:` for an `http:` request, isn't sent: the decision
+ * fails, is logged, and the request continues unchanged, on every backend. A change the backend can't apply fails the
+ * decision with `Unsupported`, and the default applies: Firefox sends a new URL only for a navigation that keeps its
+ * scheme and host (`interception.continueUrl`), and WebKit can't change a response it paused
+ * (`interception.responseHeaders`). WebKit pauses only a redirect's first hop, so a header change reaches only that hop
+ * (`interception.redirects`). On Firefox, a 301, 302, 303, 307 or 308 with a `Location` that a `redirect: "manual"`
+ * fetch doesn't follow looks like one it follows, so after a header change on such a request the page keeps pausing
+ * every request until it closes or the request history lets the request go.
+ *
+ * On Firefox, a request whose headers the change alters sends the cookies it had when it paused: a cookie set through
+ * `page.context.cookies` while the route ran isn't sent with it.
  *
  * **Example** (Adding a header to API calls)
  *
@@ -372,12 +434,33 @@ export const continueWith: {
  *
  * **Details**
  *
- * The response is read whole, with its cookies as `Set-Cookie` headers. A fulfilled cross-origin response
- * needs CORS headers, as the server's would.
+ * The response is read whole, with its cookies as `Set-Cookie` headers. When it has no `Content-Length` and its
+ * body isn't empty, it is sent with one of the body's byte length. A `Content-Length` the response gives, `0`
+ * included, is kept, and an empty body gets none added; Effect's own rules still apply, so a 204 or 205
+ * response has no body and no `Content-Length`. The response to a `HEAD` request keeps the `Content-Length` of
+ * its body, given or measured, and is sent without the body. A fulfilled cross-origin response needs CORS
+ * headers, as the server's would.
+ *
+ * The page reads the response's status text as given. Without one, it reads the status's standard reason phrase
+ * (`Unprocessable Content` for 422), or `Unknown` for a status with none, such as 430. Any status from 100 to
+ * 599 can be fulfilled, an informational one such as 100 included.
  *
  * **Gotchas**
  *
  * Firefox can't fulfill at the `response` phase (`interception.responseFulfill`).
+ *
+ * Stock WebKit takes a fulfilled response's type from `Content-Type` without its parameters, so a `charset` there is
+ * ignored and the body decodes in the page's default encoding unless it declares its own, as with `<meta charset>`
+ * (`interception.fulfillCharset`). A response with no `Content-Type` is `text/plain` there, so an HTML body shows as
+ * text, where Chromium and Firefox read the type from the body.
+ *
+ * Stock WebKit doesn't follow a redirect a route fulfills (`interception.redirects`), so it never requests the
+ * `Location` target. A document navigation can fail with `Frame load interrupted`, and a redirected script's
+ * target doesn't load.
+ *
+ * Stock WebKit exposes the fulfilled response's `Set-Cookie` headers in response events and skips the cookie
+ * store (`interception.fulfillSetCookie`). To set a cookie explicitly, call `page.context.cookies.set` in
+ * the route handler before returning `Route.fulfill`.
  *
  * **Example** (Stubbing an API response)
  *
@@ -483,6 +566,63 @@ export const abort = (reason?: AbortReason | undefined): Effect.Effect<Decision<
 export const fallthrough: Effect.Effect<Decision<Phase>> = Effect.succeed(RouteDecision.make({ _tag: "Fallthrough" }))
 
 /**
+ * Passes the request, changed by `change`, to the next matching route, or lets the default decide when there is
+ * none.
+ *
+ * **Details**
+ *
+ * - The routes below see the changed URL, method, headers and body, and are matched against the changed URL, so a
+ *   new URL can reach a route registered for it. Each route's changes apply on top of the ones before.
+ * - `Route.continue`, and the default when no route is left or a route fails, send the request with every change
+ *   made. `continueWith` applies its own change on top. Only what differs from the request the browser paused is
+ *   sent. `fulfill` and `abort` leave the changes unsent.
+ * - To remove a header, use `HttpClientRequest.removeHeader`. A header the browser owns, such as `Cookie` or
+ *   `Origin`, keeps the browser's value, as with `continueWith`.
+ *
+ * **Gotchas**
+ *
+ * A new URL with another scheme than the request's, such as `file:` for an `http:` request, reaches the routes below,
+ * and one of them can fulfill or abort it, but it is never continued to: `Route.continue` and the default send the
+ * request on unchanged, on every backend. A change the backend can't send makes the request continue unchanged too:
+ * Firefox sends a new URL only for a navigation that keeps its scheme and host (`interception.continueUrl`).
+ *
+ * **Example** (Tagging requests for the routes below)
+ *
+ * ```ts import.meta.vitest
+ * import { Page, Route } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ * import { HttpClientRequest, HttpServerResponse } from "effect/http"
+ *
+ * const tagThenStub = Effect.fn("tagThenStub")(function*(page: Page.Page) {
+ *   yield* page.route(
+ *     "https://shop.example.com/api/**",
+ *     ({ request }) =>
+ *       request.headers["x-test"] === "1"
+ *         ? Route.fulfill(HttpServerResponse.text("stubbed"))
+ *         : Route.continue
+ *   )
+ *   yield* page.route(
+ *     "https://shop.example.com/api/**",
+ *     () =>
+ *       Route.fallthroughWith((request) =>
+ *         request.pipe(
+ *           HttpClientRequest.setHeader("x-test", "1"),
+ *           HttpClientRequest.removeHeader("x-debug")
+ *         )
+ *       )
+ *   )
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category constructors
+ * @since 0.1.0
+ */
+export const fallthroughWith = (
+  change: (request: HttpClientRequest.HttpClientRequest) => HttpClientRequest.HttpClientRequest
+): Effect.Effect<Decision<"request">> => Effect.succeed(RouteDecision.make({ _tag: "FallthroughWith", change }))
+
+/**
  * Settings for `fromHar`.
  *
  * @stability unstable
@@ -504,9 +644,20 @@ export interface FromHarOptions {
  *
  * **Details**
  *
- * - `path` names a HAR, or the zip `Har.record` writes with `content: "attach"`, told apart by its contents, not
- *   its extension.
- * - An entry matches a request by method and URL, and by body where both have one; the latest match wins.
+ * - `path` names a HAR, or a zip such as `Har.record` writes with `content: "attach"`, told apart by its contents,
+ *   not its extension. A zip's HAR is its one entry whose name ends in `.har`, in any case, such as `har.har` or
+ *   `Recording.HAR`; a zip with no such entry, or more than one, fails with `InvalidInput`, naming what it holds.
+ * - A plain HAR's bodies in files, which its entries name by `_file`, are read relative to its directory as the
+ *   handler is made. One outside that directory, by its name or a symbolic link, fails with `InvalidInput`, and
+ *   one that can't be read with `ReadFailed`, naming the file. They are checked as they are then, not guarded
+ *   against a change to the directory while they are read.
+ * - An entry matches a request by method and URL, and by body where both have one. Bodies match byte for byte,
+ *   except that two `multipart/form-data` bodies are compared with each one's own boundary delimiters removed,
+ *   as a browser picks a new boundary each time it submits a form. Every byte of their fields and files still
+ *   matches exactly. The recorded boundary is read from the entry's
+ *   `Content-Type` request header, or else its body's MIME type. Among the entries that match, the one whose
+ *   recorded request headers the request sent most of wins, names compared in any case and values exactly, and
+ *   of those the latest.
  * - Its response is fulfilled as recorded, a redirect as a redirect. The body is replayed decoded, so the headers
  *   that describe its encoding or length are dropped, as is a `Set-Cookie` whose value the export redacted.
  * - An entry that failed without a response fails the request.
@@ -517,6 +668,13 @@ export interface FromHarOptions {
  *
  * Bodies are matched only where the HAR has them: an export writes requests' bodies when it includes
  * `"requestBodies"`. A response recorded with `content: "omit"` is replayed with an empty body.
+ *
+ * Replay fulfills redirects as recorded. Stock WebKit doesn't follow those redirects (`interception.redirects`),
+ * so it never requests the `Location` target. A document navigation can fail with `Frame load interrupted`, and a
+ * redirected script's target doesn't load from the HAR.
+ *
+ * Stock WebKit skips the cookie store for replayed `Set-Cookie` headers (`interception.fulfillSetCookie`).
+ * Use `page.context.cookies.set` to seed any cookies the replay needs before starting requests that depend on them.
  *
  * **Example** (Answering a page's API calls from a recording)
  *
@@ -546,9 +704,14 @@ export const fromHar: (
  *
  * - An `auth` route fails with `Unsupported` on WebKit, which answers challenges only from credentials set in
  *   advance (`interception.auth`).
+ * - The credentials are submitted once across a request and its redirect chain. A later challenge on that chain,
+ *   as when the server rejects them, still runs the matching `auth` routes, which count it in `hits` and `times`,
+ *   but credentials they answer with aren't sent: the page gets the server's response, such as its `401` page. This
+ *   holds after the route that answered first has run out of uses or been removed.
  * - Without an `auth` route, a challenge in a context Strider created gets the server's response, such as its `401`
- *   page, on Chromium and Firefox. On Chromium only a document's does: a `fetch`'s or an image's waits on the
- *   browser's prompt until it times out (`network.challenges`).
+ *   page, on Firefox. On Chromium a navigation fails with `net::ERR_INVALID_AUTH_CREDENTIALS` instead, unless the
+ *   context was created with `cancelChallenges: true`; then a document's challenge gets the server's response,
+ *   while a `fetch`'s or an image's waits on the browser's prompt until it times out (`network.challenges`).
  *
  * **Example** (Signing in to a page behind HTTP authentication)
  *
@@ -582,6 +745,36 @@ export const provideCredentials = (credentials: {
 
 /**
  * The handle `route` returns.
+ *
+ * **Details**
+ *
+ * `remove` stops the route matching new requests at once. A handler already running for a request finishes within
+ * its budget, and what it returns applies, so a `fallthrough` reaches the routes below; the route's interception
+ * ends once those requests are decided. Closing the scope the route was registered in instead interrupts a handler
+ * still running, and its request falls through to the routes below.
+ *
+ * **Example** (Removing a route without cutting off its handler)
+ *
+ * ```ts import.meta.vitest
+ * import { Page, Route } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ * import { HttpServerResponse } from "effect/http"
+ *
+ * const slowThenLive = Effect.fn("slowThenLive")(function*(page: Page.Page) {
+ *   // Asked last: answers whatever the slow route passes on
+ *   yield* page.route(
+ *     "https://shop.example.com/api/**",
+ *     () => Route.fulfill(HttpServerResponse.jsonUnsafe({ stock: 3 }))
+ *   )
+ *   const slow = yield* page.route(
+ *     "https://shop.example.com/api/**",
+ *     () => Effect.sleep("2 seconds").pipe(Effect.andThen(Route.fallthrough))
+ *   )
+ *   yield* page.goto("https://shop.example.com")
+ *   // Requests still waiting on the slow handler finish it, then reach the route below
+ *   yield* slow.remove
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
@@ -638,6 +831,14 @@ const RouteErrorTypeId = "~@usestrider/browser/Route/RouteError"
 
 /**
  * Error for a route that couldn't be registered, or a body a handler couldn't read.
+ *
+ * **Details**
+ *
+ * `pattern`, pattern-validation `InvalidInput` hints, and the `browser.route.pattern` span and trace attribute follow
+ * `Diagnostics.CurrentPreset`—read at registration time for registration failures and spans, at body-read time when
+ * `requestBody` or `responseBody` fails, and at `exportTrace` time for exported traces. Under `"strict"`, credentials,
+ * query values, fragments, `data:` payloads, unparseable strings, non-hierarchical `URLPattern` objects, and `RegExp`
+ * patterns are redacted or withheld.
  *
  * @stability unstable
  * @category errors

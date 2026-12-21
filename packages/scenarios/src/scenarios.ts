@@ -1,15 +1,14 @@
 /**
- * The scenarios, each written twice: with Strider and with Playwright, as each library's own documentation would
- * write it, against the same stock Chromium. One that only shows Strider, such as the video, has no twin. API.md's call sites that both libraries can do, on the local site
- * (`site.ts`), and a public demo site replayed from a recording, so a run sends nothing to anyone. A Strider program
- * visits the site live, as a reader would copy it, and the runner replays the recording under it (`replay.ts`).
+ * The scenarios, each written twice: with Strider and with Playwright, doing the same work against the same stock
+ * browser, so the two can be compared. Most run on the local site (`site.ts`); the ones that visit a public demo
+ * site (The Internet, SauceDemo, Books to Scrape, TodoMVC) set up their own replay of its recording, so a run sends
+ * nothing to anyone.
  *
  * Each implementation sits between `#region <scenario>/<library>` markers, which the report copies into
  * RESULTS.md side by side. Each returns what it read, which the report compares.
  */
 import {
   Browser,
-  Capability,
   Dialog,
   Expect,
   FileInput,
@@ -22,6 +21,7 @@ import {
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage"
+import * as Option from "effect/Option"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
@@ -38,22 +38,18 @@ export type Scenario =
   & {
     readonly name: string
     readonly title: string
-    /** What the Strider program shows, for its page on the documentation site. */
+    /** What the Strider program shows, above its code in the report. */
     readonly description: string
     /** The value both implementations must return. */
     readonly expected: string
     /** What writing it found, shown under its code. */
     readonly note?: string
-    /** A video the program recorded, kept in the site's `public/videos/`, shown on its page. */
-    readonly video?: string
-    /** The browser the Strider program runs on: Chromium unless it says Firefox */
-    readonly browser?: "firefox"
-    /** Another scenario that does the same on another browser, shown on this one's page, with no page of its own */
-    readonly compare?: string
-    /** The Strider program: given the local site's address, and needing nothing of the runner's */
-    readonly strider: (origin: string) => Effect.Effect<string, unknown, StriderNeeds>
-    /** Its twin, for the comparison; none for a scenario that only shows Strider */
-    readonly playwright?: (browser: Playwright.Browser, origin: string, files: Files) => Promise<string>
+    /** Why the scenario is left out of a Firefox run, where it can't run */
+    readonly chromiumOnly?: string
+    /** The Strider program: given the local site's address and where the files are */
+    readonly strider: (origin: string, files: Files) => Effect.Effect<string, unknown, StriderNeeds>
+    /** Its twin, doing the same work with Playwright */
+    readonly playwright: (browser: Playwright.Browser, origin: string, files: Files) => Promise<string>
   }
   & (
     | { readonly recording?: undefined; readonly requiredPages?: undefined }
@@ -65,7 +61,7 @@ export type Scenario =
     }
   )
 
-/** Where a Playwright twin may write a file, and where the recordings are; a Strider program names its own. */
+/** Where a program may write a file, and where the recordings are. */
 export interface Files {
   readonly temporary: (name: string) => string
   readonly recording: (name: string) => string
@@ -335,8 +331,10 @@ const harPlaywright = async (browser: Playwright.Browser, origin: string, files:
 // #region the-internet/strider
 const theInternet = "https://the-internet.herokuapp.com"
 
-const theInternetStrider = Effect.fn("the-internet")(function*() {
-  const page = yield* Browser.newPage()
+const theInternetStrider = Effect.fn("the-internet")(function*(_: string, files: Files) {
+  const context = yield* Browser.newContext()
+  yield* context.route("**/*", yield* Route.fromHar(files.recording("the-internet")))
+  const page = yield* context.newPage
   yield* page.goto(`${theInternet}/login`)
   yield* page.getByLabel("Username").fill("tomsmith")
   yield* page.getByLabel("Password").fill("SuperSecretPassword!")
@@ -367,8 +365,10 @@ const theInternetPlaywright = async (browser: Playwright.Browser, _: string, fil
 // #region controls/strider
 const controls = "https://the-internet.herokuapp.com/dynamic_controls"
 
-const controlsStrider = Effect.fn("controls")(function*() {
-  const page = yield* Browser.newPage()
+const controlsStrider = Effect.fn("controls")(function*(_: string, files: Files) {
+  const context = yield* Browser.newContext()
+  yield* context.route("**/*", yield* Route.fromHar(files.recording("the-internet")))
+  const page = yield* context.newPage
   yield* page.goto(controls)
   yield* page.getByRole("button", { name: "Enable" }).click()
   // A script enables the box three seconds later: fill waits for it
@@ -397,57 +397,487 @@ const controlsPlaywright = async (browser: Playwright.Browser, _: string, files:
 }
 // #endregion
 
-// #region video/strider
-// The page, and where its video goes
-const dynamicControls = "https://the-internet.herokuapp.com/dynamic_controls"
-const videoFile = "dynamic-controls.webm"
+const saucedemo = "https://www.saucedemo.com/"
 
-const videoStrider = Effect.fn("video")(function*() {
-  const fs = yield* FileSystem.FileSystem
-  const page = yield* Browser.newPage({ emulation: { viewport: { width: 1280, height: 720 } } })
-  yield* page.goto(dynamicControls, { waitUntil: "load" })
-  let value = ""
-  const recording = yield* Effect.scoped(Effect.gen(function*() {
-    const recording = yield* page.capability(Capability.Video)
-    yield* page.getByRole("button", { name: "Enable" }).click()
-    const input = page.getByRole("textbox")
-    yield* input.fill("Strider")
-    yield* page.getByText("It's enabled!").pipe(Expect.toBeVisible)
-    value = yield* input.readValue
-    return recording
-  }))
-  yield* fs.copyFile(yield* recording.file, videoFile)
-  const { size } = yield* fs.stat(videoFile)
-  return size > 0 ? `${value}, recorded` : `${value}, but the video is empty`
+// #region saucedemo/strider
+const saucedemoStrider = Effect.fn("saucedemo")(function*(_: string, files: Files) {
+  const context = yield* Browser.newContext()
+  yield* context.route("**/*", yield* Route.fromHar(files.recording("saucedemo")))
+  const page = yield* context.newPage
+  yield* page.goto(saucedemo)
+  yield* page.getByPlaceholder("Username").fill("standard_user")
+  yield* page.getByPlaceholder("Password").fill("secret_sauce")
+  yield* page.getByRole("button", { name: "Login" }).click()
+  yield* page.locator(".inventory_item").first.pipe(Expect.toBeVisible)
+  yield* page.locator("[data-test='product-sort-container']").selectOption({ value: "lohi" })
+  for (let i = 0; i < 3; i++) {
+    yield* page.locator(".inventory_item").nth(i).getByRole("button", { name: "Add to cart" }).click()
+  }
+  yield* page.locator(".shopping_cart_link").click()
+  yield* page.locator(".cart_item").first.pipe(Expect.toBeVisible)
+  yield* page.locator(".cart_item").first.getByRole("button", { name: "Remove" }).click()
+  yield* page.getByRole("button", { name: "Checkout" }).click()
+  yield* page.getByPlaceholder("First Name").fill("Ada")
+  yield* page.getByPlaceholder("Last Name").fill("Lovelace")
+  yield* page.getByPlaceholder("Zip/Postal Code").fill("90210")
+  yield* page.getByRole("button", { name: "Continue" }).click()
+  yield* page.locator(".summary_total_label").pipe(Expect.toBeVisible)
+  const itemCount = yield* page.locator(".cart_item").count
+  const total = yield* page.locator(".summary_total_label").readText
+  yield* page.getByRole("button", { name: "Finish" }).click()
+  yield* page.locator(".complete-header").pipe(Expect.toBeVisible)
+  const heading = yield* page.locator(".complete-header").readText
+  return `${itemCount} | ${total} | ${heading}`
 })
 // #endregion
 
-// #region video-firefox/strider
-// The page, and where its video goes
-const firefoxControls = "https://the-internet.herokuapp.com/dynamic_controls"
-const firefoxVideoFile = "dynamic-controls-firefox.webm"
+// #region saucedemo/playwright
+const saucedemoPlaywright = async (browser: Playwright.Browser, _: string, files: Files) => {
+  const context = await browser.newContext()
+  try {
+    await context.routeFromHAR(files.recording("saucedemo"), { notFound: "abort" })
+    const page = await context.newPage()
+    await page.goto(saucedemo)
+    await page.getByPlaceholder("Username").fill("standard_user")
+    await page.getByPlaceholder("Password").fill("secret_sauce")
+    await page.getByRole("button", { name: "Login" }).click()
+    await page.locator(".inventory_item").first().waitFor()
+    await page.locator("[data-test='product-sort-container']").selectOption("lohi")
+    for (let i = 0; i < 3; i++) {
+      await page.locator(".inventory_item").nth(i).getByRole("button", { name: "Add to cart" }).click()
+    }
+    await page.locator(".shopping_cart_link").click()
+    await page.locator(".cart_item").first().waitFor()
+    await page.locator(".cart_item").first().getByRole("button", { name: "Remove" }).click()
+    await page.getByRole("button", { name: "Checkout" }).click()
+    await page.getByPlaceholder("First Name").fill("Ada")
+    await page.getByPlaceholder("Last Name").fill("Lovelace")
+    await page.getByPlaceholder("Zip/Postal Code").fill("90210")
+    await page.getByRole("button", { name: "Continue" }).click()
+    await page.locator(".summary_total_label").waitFor()
+    const itemCount = await page.locator(".cart_item").count()
+    const total = (await page.locator(".summary_total_label").textContent()) ?? ""
+    await page.getByRole("button", { name: "Finish" }).click()
+    await page.locator(".complete-header").waitFor()
+    const heading = (await page.locator(".complete-header").textContent()) ?? ""
+    return `${itemCount} | ${total} | ${heading}`
+  } finally {
+    await context.close()
+  }
+}
+// #endregion
 
-const videoFirefoxStrider = Effect.fn("video-firefox")(function*() {
-  const fs = yield* FileSystem.FileSystem
-  const page = yield* Browser.newPage({
-    emulation: { viewport: { width: 1280, height: 720 } }
+const booksHome = "https://books.toscrape.com/"
+const booksCategories = [
+  {
+    name: "Mystery",
+    page1: "https://books.toscrape.com/catalogue/category/books/mystery_3/index.html",
+    page2: "https://books.toscrape.com/catalogue/category/books/mystery_3/page-2.html"
+  },
+  {
+    name: "Historical Fiction",
+    page1: "https://books.toscrape.com/catalogue/category/books/historical-fiction_4/index.html",
+    page2: "https://books.toscrape.com/catalogue/category/books/historical-fiction_4/page-2.html"
+  }
+] as const
+
+const parsePence = (price: string): number => {
+  const match = /£(\d+)\.(\d{2})/.exec(price)
+  if (match === null) throw new Error(`Unexpected price: ${price}`)
+  return Number(match[1]) * 100 + Number(match[2])
+}
+
+// #region books-toscrape/strider
+const booksToscrapeStrider = Effect.fn("books-toscrape")(function*(_: string, files: Files) {
+  const context = yield* Browser.newContext()
+  yield* context.route("**/*", yield* Route.fromHar(files.recording("books-toscrape")))
+  const page = yield* context.newPage
+  yield* page.goto(booksHome)
+  const titles: Array<string> = []
+  let totalPence = 0
+  const collectPage = Effect.gen(function*() {
+    for (const card of yield* page.locator("article.product_pod").all) {
+      titles.push(Option.getOrElse(yield* card.locator("h3 a").readAttribute("title"), () => ""))
+      totalPence += parsePence(yield* card.locator(".price_color").readText)
+    }
   })
-  yield* page.goto(firefoxControls, { waitUntil: "load" })
-  const input = page.getByRole("textbox")
-  // Firefox writes the video itself, for as long as the capability's scope lives
-  const video = yield* Effect.scoped(Effect.gen(function*() {
-    const recording = yield* page.capability(Capability.Video)
-    yield* page.getByRole("button", { name: "Enable" }).click()
-    yield* input.fill("Strider")
-    yield* page.getByText("It's enabled!").pipe(Expect.toBeVisible)
-    // A second more, so the last paint is in it
-    yield* Effect.sleep("1 second")
-    return recording
-  }))
-  // Into the context's temporary downloads, which close with the page: keep a copy
-  yield* fs.copyFile(yield* video.file, firefoxVideoFile)
-  return `${yield* input.readValue}, recorded`
+  for (const category of booksCategories) {
+    const nav1 = yield* PageNavigation.next(page, { url: category.page1 })
+    yield* page.getByRole("link", { name: category.name }).click()
+    yield* nav1
+    yield* page.getByText("Page 1 of 2").pipe(Expect.toBeVisible)
+    yield* collectPage
+    const nav2 = yield* PageNavigation.next(page, { url: category.page2 })
+    yield* page.getByRole("link", { name: "next" }).click()
+    yield* nav2
+    yield* page.getByText("Page 2 of 2").pipe(Expect.toBeVisible)
+    yield* collectPage
+  }
+  return `${titles.length} books | £${(totalPence / 100).toFixed(2)} | ${titles[0]} .. ${titles.at(-1)}`
 })
+// #endregion
+
+// #region books-toscrape/playwright
+const booksToscrapePlaywright = async (browser: Playwright.Browser, _: string, files: Files) => {
+  const context = await browser.newContext()
+  try {
+    await context.routeFromHAR(files.recording("books-toscrape"), { notFound: "abort" })
+    const page = await context.newPage()
+    await page.goto(booksHome)
+    const titles: Array<string> = []
+    let totalPence = 0
+    const collectPage = async () => {
+      for (const card of await page.locator("article.product_pod").all()) {
+        titles.push((await card.locator("h3 a").getAttribute("title")) ?? "")
+        totalPence += parsePence((await card.locator(".price_color").textContent()) ?? "")
+      }
+    }
+    for (const category of booksCategories) {
+      await page.getByRole("link", { name: category.name }).click()
+      await page.waitForURL(category.page1, { waitUntil: "commit" })
+      await page.getByText("Page 1 of 2").waitFor()
+      await collectPage()
+      await page.getByRole("link", { name: "next" }).click()
+      await page.waitForURL(category.page2, { waitUntil: "commit" })
+      await page.getByText("Page 2 of 2").waitFor()
+      await collectPage()
+    }
+    return `${titles.length} books | £${(totalPence / 100).toFixed(2)} | ${titles[0]} .. ${titles.at(-1)}`
+  } finally {
+    await context.close()
+  }
+}
+// #endregion
+
+const todomvc = "https://todomvc.com/examples/react/dist/"
+
+// #region todomvc/strider
+const todomvcStrider = Effect.fn("todomvc")(function*(_: string, files: Files) {
+  const context = yield* Browser.newContext()
+  yield* context.route("**/*", yield* Route.fromHar(files.recording("todomvc")))
+  const page = yield* context.newPage
+  yield* page.goto(todomvc)
+  const input = page.getByPlaceholder("What needs to be done?")
+  for (let i = 1; i <= 25; i++) {
+    yield* input.fill(`Item ${i}`)
+    yield* input.press("Enter")
+  }
+  const items = page.locator(".todo-list li")
+  for (const index of [0, 5, 10, 15, 20]) {
+    const item = items.nth(index)
+    yield* item.locator("label").dblclick()
+    const edit = item.locator("input.edit")
+    yield* edit.fill(`Edited ${index + 1}`)
+    yield* edit.press("Enter")
+  }
+  for (let i = 0; i < 12; i++) {
+    yield* items.nth(i).locator("input.toggle").check()
+  }
+  yield* page.getByRole("link", { name: "Active" }).click()
+  yield* page.locator(".filters a.selected").getByText("Active").pipe(Expect.toBeVisible)
+  const activeCount = yield* items.count
+  yield* page.getByRole("link", { name: "Completed" }).click()
+  yield* page.locator(".filters a.selected").getByText("Completed").pipe(Expect.toBeVisible)
+  const completedCount = yield* items.count
+  yield* page.getByRole("button", { name: "Clear completed" }).click()
+  yield* page.getByRole("link", { name: "All" }).click()
+  yield* page.locator(".filters a.selected").getByText("All").pipe(Expect.toBeVisible)
+  const remainingCount = yield* items.count
+  const counter = (yield* page.locator(".todo-count").readText).trim()
+  const edited = yield* items.nth(3).locator("label").readText
+  return `active=${activeCount} completed=${completedCount} remaining=${remainingCount} counter=${counter} sample=${edited}`
+})
+// #endregion
+
+// #region todomvc/playwright
+const todomvcPlaywright = async (browser: Playwright.Browser, _: string, files: Files) => {
+  const context = await browser.newContext()
+  try {
+    await context.routeFromHAR(files.recording("todomvc"), { notFound: "abort" })
+    const page = await context.newPage()
+    await page.goto(todomvc)
+    const input = page.getByPlaceholder("What needs to be done?")
+    for (let i = 1; i <= 25; i++) {
+      await input.fill(`Item ${i}`)
+      await input.press("Enter")
+    }
+    const items = page.locator(".todo-list li")
+    for (const index of [0, 5, 10, 15, 20]) {
+      const item = items.nth(index)
+      await item.locator("label").dblclick()
+      const edit = item.locator("input.edit")
+      await edit.fill(`Edited ${index + 1}`)
+      await edit.press("Enter")
+    }
+    for (let i = 0; i < 12; i++) {
+      await items.nth(i).locator("input.toggle").check()
+    }
+    await page.getByRole("link", { name: "Active" }).click()
+    await page.locator(".filters a.selected").getByText("Active").waitFor()
+    const activeCount = await items.count()
+    await page.getByRole("link", { name: "Completed" }).click()
+    await page.locator(".filters a.selected").getByText("Completed").waitFor()
+    const completedCount = await items.count()
+    await page.getByRole("button", { name: "Clear completed" }).click()
+    await page.getByRole("link", { name: "All" }).click()
+    await page.locator(".filters a.selected").getByText("All").waitFor()
+    const remainingCount = await items.count()
+    const counter = ((await page.locator(".todo-count").textContent()) ?? "").trim()
+    const edited = (await items.nth(3).locator("label").textContent()) ?? ""
+    return `active=${activeCount} completed=${completedCount} remaining=${remainingCount} counter=${counter} sample=${edited}`
+  } finally {
+    await context.close()
+  }
+}
+// #endregion
+
+const theInternetIframe = `${theInternet}/iframe`
+
+// #region the-internet-iframe/strider
+const theInternetIframeStrider = Effect.fn("the-internet-iframe")(function*(_: string, files: Files) {
+  const context = yield* Browser.newContext()
+  yield* context.route("**/*", yield* Route.fromHar(files.recording("the-internet-workflows")))
+  const page = yield* context.newPage
+  yield* page.goto(theInternetIframe)
+  const frame = page.frame(page.locator("iframe#mce_0_ifr"))
+  const editor = frame.locator("#tinymce")
+  yield* editor.pipe(Expect.toBeVisible)
+  yield* editor.click()
+  yield* editor.fill("Strider inside TinyMCE")
+  yield* editor.selectText()
+  const bold = page.getByRole("button", { name: "Bold", exact: true })
+  yield* bold.click()
+  const strong = frame.locator("#tinymce strong")
+  yield* strong.pipe(Expect.toBeVisible)
+  const text = (yield* editor.readText).trim()
+  const strongText = (yield* strong.readText).trim()
+  const pressed = Option.getOrElse(yield* bold.readAttribute("aria-pressed"), () => "")
+  return `${text} | strong:${strongText} | bold:${pressed}`
+})
+// #endregion
+
+// #region the-internet-iframe/playwright
+const theInternetIframePlaywright = async (browser: Playwright.Browser, _: string, files: Files) => {
+  const context = await browser.newContext()
+  try {
+    await context.routeFromHAR(files.recording("the-internet-workflows"), { notFound: "abort" })
+    const page = await context.newPage()
+    await page.goto(theInternetIframe)
+    const frame = page.frameLocator("iframe#mce_0_ifr")
+    const editor = frame.locator("#tinymce")
+    await editor.waitFor()
+    await editor.click()
+    await editor.fill("Strider inside TinyMCE")
+    await editor.selectText()
+    const bold = page.getByRole("button", { name: "Bold", exact: true })
+    await bold.click()
+    const strong = frame.locator("#tinymce strong")
+    await strong.waitFor()
+    const text = ((await editor.textContent()) ?? "").trim()
+    const strongText = ((await strong.textContent()) ?? "").trim()
+    const pressed = (await bold.getAttribute("aria-pressed")) ?? ""
+    return `${text} | strong:${strongText} | bold:${pressed}`
+  } finally {
+    await context.close()
+  }
+}
+// #endregion
+
+const theInternetDrag = `${theInternet}/drag_and_drop`
+
+// #region the-internet-drag/strider
+const theInternetDragStrider = Effect.fn("the-internet-drag")(function*(_: string, files: Files) {
+  const context = yield* Browser.newContext()
+  yield* context.route("**/*", yield* Route.fromHar(files.recording("the-internet-workflows")))
+  const page = yield* context.newPage
+  yield* page.goto(theInternetDrag)
+  const columnA = page.locator("#column-a")
+  const columnB = page.locator("#column-b")
+  const states: Array<string> = []
+  for (let i = 0; i < 3; i++) {
+    yield* columnA.dragTo(columnB)
+    states.push(`${yield* columnA.locator("header").readText}-${yield* columnB.locator("header").readText}`)
+  }
+  return states.join(",")
+})
+// #endregion
+
+// #region the-internet-drag/playwright
+const theInternetDragPlaywright = async (browser: Playwright.Browser, _: string, files: Files) => {
+  const context = await browser.newContext()
+  try {
+    await context.routeFromHAR(files.recording("the-internet-workflows"), { notFound: "abort" })
+    const page = await context.newPage()
+    await page.goto(theInternetDrag)
+    const columnA = page.locator("#column-a")
+    const columnB = page.locator("#column-b")
+    const states: Array<string> = []
+    for (let i = 0; i < 3; i++) {
+      await columnA.dragTo(columnB)
+      states.push(
+        `${(await columnA.locator("header").textContent()) ?? ""}-${
+          (await columnB.locator("header").textContent()) ?? ""
+        }`
+      )
+    }
+    return states.join(",")
+  } finally {
+    await context.close()
+  }
+}
+// #endregion
+
+const theInternetScroll = `${theInternet}/infinite_scroll`
+const scrollViewport = { width: 1280, height: 720 } as const
+const openingWords = (text: string) => text.trim().split(/\s+/).slice(0, 4).join(" ")
+
+// #region the-internet-scroll/strider
+const theInternetScrollStrider = Effect.fn("the-internet-scroll")(function*(_: string, files: Files) {
+  const context = yield* Browser.newContext({ emulation: { viewport: scrollViewport } })
+  yield* context.route("**/*", yield* Route.fromHar(files.recording("the-internet-workflows")))
+  const page = yield* context.newPage
+  yield* page.goto(theInternetScroll)
+  const chunks = page.locator(".jscroll-added")
+  const loading = page.locator(".jscroll-loading")
+  yield* chunks.nth(0).pipe(Expect.toBeVisible)
+  yield* loading.pipe(Expect.toBeDetached)
+  for (let target = 2; target <= 5; target++) {
+    if ((yield* chunks.count) >= target) continue
+    yield* page.mouse.wheel({ x: 0, y: 2500 })
+    yield* chunks.nth(target - 1).pipe(Expect.toBeVisible)
+    yield* loading.pipe(Expect.toBeDetached)
+  }
+  const count = yield* chunks.count
+  const first = openingWords(yield* chunks.nth(0).readText)
+  const fifth = openingWords(yield* chunks.nth(4).readText)
+  return `${count} | ${first} | ${fifth}`
+})
+// #endregion
+
+// #region the-internet-scroll/playwright
+const theInternetScrollPlaywright = async (browser: Playwright.Browser, _: string, files: Files) => {
+  const context = await browser.newContext({ viewport: scrollViewport })
+  try {
+    await context.routeFromHAR(files.recording("the-internet-workflows"), { notFound: "abort" })
+    const page = await context.newPage()
+    await page.goto(theInternetScroll)
+    const chunks = page.locator(".jscroll-added")
+    const loading = page.locator(".jscroll-loading")
+    await chunks.nth(0).waitFor()
+    await loading.waitFor({ state: "detached" })
+    for (let target = 2; target <= 5; target++) {
+      if ((await chunks.count()) >= target) continue
+      await page.mouse.wheel(0, 2500)
+      await chunks.nth(target - 1).waitFor()
+      await loading.waitFor({ state: "detached" })
+    }
+    const count = await chunks.count()
+    const first = openingWords((await chunks.nth(0).textContent()) ?? "")
+    const fifth = openingWords((await chunks.nth(4).textContent()) ?? "")
+    return `${count} | ${first} | ${fifth}`
+  } finally {
+    await context.close()
+  }
+}
+// #endregion
+
+const theInternetTables = `${theInternet}/tables`
+
+// #region the-internet-tables/strider
+const theInternetTablesStrider = Effect.fn("the-internet-tables")(function*(_: string, files: Files) {
+  const context = yield* Browser.newContext()
+  yield* context.route("**/*", yield* Route.fromHar(files.recording("the-internet-workflows")))
+  const page = yield* context.newPage
+  yield* page.goto(theInternetTables)
+  const readAll = Effect.fnUntraced(function*(selector: string) {
+    const values: Array<string> = []
+    for (const cell of yield* page.locator(selector).all) values.push((yield* cell.readText).trim())
+    return values.join(",")
+  })
+  const lastName = page.locator("#table1 th").filter({ hasText: "Last Name" })
+  yield* lastName.click()
+  yield* page.locator("#table1 th.headerSortDown").filter({ hasText: "Last Name" }).pipe(Expect.toBeVisible)
+  const lastAsc = yield* readAll("#table1 tbody tr td:nth-child(1)")
+  yield* lastName.click()
+  yield* page.locator("#table1 th.headerSortUp").filter({ hasText: "Last Name" }).pipe(Expect.toBeVisible)
+  const lastDesc = yield* readAll("#table1 tbody tr td:nth-child(1)")
+  yield* page.locator("#table1 th").filter({ hasText: "Due" }).click()
+  yield* page.locator("#table1 th.headerSortDown").filter({ hasText: "Due" }).pipe(Expect.toBeVisible)
+  const dueAsc = yield* readAll("#table1 tbody tr td:nth-child(4)")
+  yield* page.locator("#table2 th").filter({ hasText: "First Name" }).click()
+  yield* page.locator("#table2 th.headerSortDown").filter({ hasText: "First Name" }).pipe(Expect.toBeVisible)
+  const firstAsc = yield* readAll("#table2 tbody td.first-name")
+  return `asc=${lastAsc} | desc=${lastDesc} | due=${dueAsc} | t2=${firstAsc}`
+})
+// #endregion
+
+// #region the-internet-tables/playwright
+const theInternetTablesPlaywright = async (browser: Playwright.Browser, _: string, files: Files) => {
+  const context = await browser.newContext()
+  try {
+    await context.routeFromHAR(files.recording("the-internet-workflows"), { notFound: "abort" })
+    const page = await context.newPage()
+    await page.goto(theInternetTables)
+    const readAll = async (selector: string) => {
+      const values: Array<string> = []
+      for (const cell of await page.locator(selector).all()) values.push(((await cell.textContent()) ?? "").trim())
+      return values.join(",")
+    }
+    const lastName = page.locator("#table1 th").filter({ hasText: "Last Name" })
+    await lastName.click()
+    await page.locator("#table1 th.headerSortDown").filter({ hasText: "Last Name" }).waitFor()
+    const lastAsc = await readAll("#table1 tbody tr td:nth-child(1)")
+    await lastName.click()
+    await page.locator("#table1 th.headerSortUp").filter({ hasText: "Last Name" }).waitFor()
+    const lastDesc = await readAll("#table1 tbody tr td:nth-child(1)")
+    await page.locator("#table1 th").filter({ hasText: "Due" }).click()
+    await page.locator("#table1 th.headerSortDown").filter({ hasText: "Due" }).waitFor()
+    const dueAsc = await readAll("#table1 tbody tr td:nth-child(4)")
+    await page.locator("#table2 th").filter({ hasText: "First Name" }).click()
+    await page.locator("#table2 th.headerSortDown").filter({ hasText: "First Name" }).waitFor()
+    const firstAsc = await readAll("#table2 tbody td.first-name")
+    return `asc=${lastAsc} | desc=${lastDesc} | due=${dueAsc} | t2=${firstAsc}`
+  } finally {
+    await context.close()
+  }
+}
+// #endregion
+
+// The twenty pages again, in a context that emulates focus, where Chromium opens pages as tabs
+// #region many-pages-emulated/strider
+const manyPagesEmulatedStrider = Effect.fn("many pages emulated")(function*(origin: string) {
+  const context = yield* Browser.newContext({ focus: "emulated" })
+  const pages = []
+  for (let i = 0; i < 20; i++) {
+    const page = yield* context.newPage
+    yield* page.goto(`${origin}/benchmark`)
+    yield* page.getByRole("button", { name: "Increment" }).click()
+    pages.push(page)
+  }
+  const values = []
+  for (const page of pages) values.push(yield* page.locator("#count").readText)
+  return values.join(",")
+})
+// #endregion
+
+// #region many-pages-emulated/playwright
+const manyPagesEmulatedPlaywright = async (browser: Playwright.Browser, origin: string) => {
+  const context = await browser.newContext()
+  try {
+    const pages = []
+    for (let i = 0; i < 20; i++) {
+      const page = await context.newPage()
+      await page.goto(`${origin}/benchmark`)
+      await page.getByRole("button", { name: "Increment" }).click()
+      pages.push(page)
+    }
+    const values = []
+    for (const page of pages) values.push(await page.locator("#count").textContent())
+    return values.join(",")
+  } finally {
+    await context.close()
+  }
+}
 // #endregion
 
 // #region many-pages/strider
@@ -563,6 +993,16 @@ export const scenarios: ReadonlyArray<Scenario> = [
     playwright: manyPagesPlaywright
   },
   {
+    name: "many-pages-emulated",
+    title: "20 pages in one context, emulating focus",
+    description:
+      "As 20 pages in one context, with Strider's context emulating focus, where Chromium opens its pages as tabs; Playwright is unchanged, as it always emulates focus.",
+    expected: "1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1",
+    chromiumOnly: "focus emulation is unsupported on Firefox",
+    strider: manyPagesEmulatedStrider,
+    playwright: manyPagesEmulatedPlaywright
+  },
+  {
     name: "long-session",
     title: "300 actions in one session",
     description: "Runs 150 fill/click pairs in one page and context, then verifies the counter and final input value.",
@@ -666,28 +1106,95 @@ export const scenarios: ReadonlyArray<Scenario> = [
     playwright: controlsPlaywright
   },
   {
-    name: "video",
-    title: "A video of a run",
+    name: "saucedemo",
+    title: "SauceDemo checkout workflow",
     description:
-      "Records a page to a WebM while it fills The Internet's dynamic controls: on Chromium from its screencast, with ffmpeg, and on Firefox with its own video.",
-    expected: "Strider, recorded",
-    recording: "the-internet",
-    requiredPages: [controls],
-    video: "dynamic-controls.webm",
-    compare: "video-firefox",
-    strider: videoStrider
+      "Logs in to SauceDemo, sorts by price low to high, adds three items, removes one in the cart, completes checkout, and checks the total and confirmation.",
+    expected: "2 | Total: $28.06 | Thank you for your order!",
+    recording: "saucedemo",
+    requiredPages: [saucedemo],
+    strider: saucedemoStrider,
+    playwright: saucedemoPlaywright
   },
   {
-    name: "video-firefox",
-    title: "A video of a run, on Firefox",
+    name: "books-toscrape",
+    title: "Books to Scrape paginated catalog",
     description:
-      "Firefox records the video itself: no recorder and no ffmpeg, only the capability, for as long as its scope lives.",
-    expected: "Strider, recorded",
-    recording: "the-internet",
-    requiredPages: [controls],
-    video: "dynamic-controls-firefox.webm",
-    browser: "firefox",
-    strider: videoFirefoxStrider
+      "Navigates through two paginated categories on Books to Scrape, reading every book's title attribute and price across four pages.",
+    expected: "58 books | £1889.76 | Sharp Objects .. A Spy's Devotion (The Regency Spies of London #1)",
+    recording: "books-toscrape",
+    requiredPages: [
+      booksHome,
+      booksCategories[0].page1,
+      booksCategories[0].page2,
+      booksCategories[1].page1,
+      booksCategories[1].page2
+    ],
+    strider: booksToscrapeStrider,
+    playwright: booksToscrapePlaywright
+  },
+  {
+    name: "todomvc",
+    title: "TodoMVC React session",
+    description:
+      "Adds 25 todos, double-clicks and edits 5, marks 12 completed, checks the Active and Completed filters, clears completed items, and reads back the remaining state.",
+    expected: "active=13 completed=12 remaining=13 counter=13 items left! sample=Edited 16",
+    recording: "todomvc",
+    requiredPages: [todomvc],
+    strider: todomvcStrider,
+    playwright: todomvcPlaywright
+  },
+  {
+    name: "the-internet-iframe",
+    title: "The Internet's TinyMCE iframe editor",
+    description:
+      "Replaces the text inside TinyMCE's iframe editor, selects it, toggles Bold from the outer toolbar, and reads back the formatted content.",
+    expected: "Strider inside TinyMCE | strong:Strider inside TinyMCE | bold:true",
+    recording: "the-internet-workflows",
+    requiredPages: [theInternetIframe],
+    strider: theInternetIframeStrider,
+    playwright: theInternetIframePlaywright
+  },
+  {
+    name: "the-internet-drag",
+    title: "The Internet's HTML drag and drop",
+    description: "Swaps the two draggable columns three times with default dragTo and verifies the headers each time.",
+    expected: "B-A,A-B,B-A",
+    chromiumOnly: "Strider's Firefox backend does not support native HTML drag and drop (input.dragAndDrop)",
+    recording: "the-internet-workflows",
+    requiredPages: [theInternetDrag],
+    strider: theInternetDragStrider,
+    playwright: theInternetDragPlaywright
+  },
+  {
+    name: "the-internet-scroll",
+    title: "The Internet's infinite scroll",
+    description:
+      "Scrolls with the mouse wheel in a fixed 1280×720 viewport until five chunks are loaded and checks the count and opening words of chunks 1 and 5.",
+    expected: "5 | Quis illo sed natus | In rerum itaque aliquam",
+    recording: "the-internet-workflows",
+    requiredPages: [
+      theInternetScroll,
+      `${theInternetScroll}/1`,
+      `${theInternetScroll}/2`,
+      `${theInternetScroll}/3`,
+      `${theInternetScroll}/4`,
+      `${theInternetScroll}/5`
+    ],
+    strider: theInternetScrollStrider,
+    playwright: theInternetScrollPlaywright
+  },
+  {
+    name: "the-internet-tables",
+    title: "The Internet's sortable data tables",
+    description:
+      "Sorts Example 1 by Last Name ascending, descending, and Due ascending, then Example 2 by First Name ascending, verifying the sorted cells.",
+    expected:
+      "asc=Bach,Conway,Doe,Smith | desc=Smith,Doe,Conway,Bach | due=$50.00,$50.00,$51.00,$100.00 | t2=Frank,Jason,John,Tim",
+    recording: "the-internet-workflows",
+    requiredPages: [theInternetTables],
+    strider: theInternetTablesStrider,
+    playwright: theInternetTablesPlaywright
   }
 ]
 
@@ -704,6 +1211,97 @@ export const recordings = {
     yield* page.goto(controls)
     yield* page.getByRole("button", { name: "Enable" }).click()
     yield* page.getByText("It's enabled!").pipe(Expect.toBeVisible)
+    yield* har.exportHar(path, { include: ["cookies", "requestBodies"] })
+  }),
+  saucedemo: Effect.fn("record saucedemo")(function*(path: string) {
+    const page = yield* Browser.newPage()
+    const har = yield* Har.record(page, { content: "embed" })
+    yield* page.goto(saucedemo, { waitUntil: "load" })
+    yield* page.getByPlaceholder("Username").fill("standard_user")
+    yield* page.getByPlaceholder("Password").fill("secret_sauce")
+    yield* page.getByRole("button", { name: "Login" }).click()
+    yield* page.locator(".inventory_item").first.pipe(Expect.toBeVisible)
+    // Wait for all product images on the SPA inventory view to finish loading before moving on
+    yield* Effect.sleep("1 second")
+    yield* page.locator("[data-test='product-sort-container']").selectOption({ value: "lohi" })
+    for (let i = 0; i < 3; i++) {
+      yield* page.locator(".inventory_item").nth(i).getByRole("button", { name: "Add to cart" }).click()
+    }
+    yield* page.locator(".shopping_cart_link").click()
+    yield* page.locator(".cart_item").first.pipe(Expect.toBeVisible)
+    yield* page.locator(".cart_item").first.getByRole("button", { name: "Remove" }).click()
+    yield* page.getByRole("button", { name: "Checkout" }).click()
+    yield* page.getByPlaceholder("First Name").fill("Ada")
+    yield* page.getByPlaceholder("Last Name").fill("Lovelace")
+    yield* page.getByPlaceholder("Zip/Postal Code").fill("90210")
+    yield* page.getByRole("button", { name: "Continue" }).click()
+    yield* page.locator(".summary_total_label").pipe(Expect.toBeVisible)
+    yield* page.getByRole("button", { name: "Finish" }).click()
+    yield* page.locator(".complete-header").pipe(Expect.toBeVisible)
+    yield* Effect.sleep("500 millis")
+    yield* har.exportHar(path, { include: ["cookies", "requestBodies"] })
+  }),
+  "books-toscrape": Effect.fn("record books-toscrape")(function*(path: string) {
+    const page = yield* Browser.newPage()
+    const har = yield* Har.record(page, { content: "embed" })
+    yield* page.goto(booksHome, { waitUntil: "load" })
+    for (const category of booksCategories) {
+      yield* page.goto(category.page1, { waitUntil: "load" })
+      yield* page.getByText("Page 1 of 2").pipe(Expect.toBeVisible)
+      yield* page.goto(category.page2, { waitUntil: "load" })
+      yield* page.getByText("Page 2 of 2").pipe(Expect.toBeVisible)
+    }
+    yield* har.exportHar(path, { include: ["cookies", "requestBodies"] })
+  }),
+  todomvc: Effect.fn("record todomvc")(function*(path: string) {
+    const page = yield* Browser.newPage()
+    const har = yield* Har.record(page, { content: "embed" })
+    yield* page.goto(todomvc, { waitUntil: "load" })
+    const input = page.getByPlaceholder("What needs to be done?")
+    yield* input.pipe(Expect.toBeVisible)
+    yield* input.fill("Item 1")
+    yield* input.press("Enter")
+    yield* page.locator(".todo-list li").first.locator("input.toggle").check()
+    yield* page.getByRole("button", { name: "Clear completed" }).click()
+    yield* har.exportHar(path, { include: ["cookies", "requestBodies"] })
+  }),
+  "the-internet-workflows": Effect.fn("record the-internet-workflows")(function*(path: string) {
+    const context = yield* Browser.newContext({ emulation: { viewport: scrollViewport } })
+    const page = yield* context.newPage
+    const har = yield* Har.record(page, { content: "embed" })
+    yield* page.goto(theInternetIframe, { waitUntil: "load" })
+    const frame = page.frame(page.locator("iframe#mce_0_ifr"))
+    const editor = frame.locator("#tinymce")
+    yield* editor.pipe(Expect.toBeVisible)
+    yield* editor.click()
+    yield* editor.fill("Strider inside TinyMCE")
+    yield* editor.selectText()
+    yield* page.getByRole("button", { name: "Bold", exact: true }).click()
+    yield* frame.locator("#tinymce strong").pipe(Expect.toBeVisible)
+    yield* page.goto(theInternetDrag, { waitUntil: "load" })
+    yield* page.locator("#column-a").dragTo(page.locator("#column-b"))
+    yield* page.goto(theInternetScroll, { waitUntil: "load" })
+    const chunks = page.locator(".jscroll-added")
+    const loading = page.locator(".jscroll-loading")
+    yield* chunks.nth(0).pipe(Expect.toBeVisible)
+    yield* loading.pipe(Expect.toBeDetached)
+    for (let target = 2; target <= 8; target++) {
+      if ((yield* chunks.count) >= target) continue
+      yield* page.mouse.wheel({ x: 0, y: 2500 })
+      yield* chunks.nth(target - 1).pipe(Expect.toBeVisible)
+      yield* loading.pipe(Expect.toBeDetached)
+    }
+    yield* page.goto(theInternetTables, { waitUntil: "load" })
+    const lastName = page.locator("#table1 th").filter({ hasText: "Last Name" })
+    yield* lastName.click()
+    yield* page.locator("#table1 th.headerSortDown").filter({ hasText: "Last Name" }).pipe(Expect.toBeVisible)
+    yield* lastName.click()
+    yield* page.locator("#table1 th.headerSortUp").filter({ hasText: "Last Name" }).pipe(Expect.toBeVisible)
+    yield* page.locator("#table1 th").filter({ hasText: "Due" }).click()
+    yield* page.locator("#table1 th.headerSortDown").filter({ hasText: "Due" }).pipe(Expect.toBeVisible)
+    yield* page.locator("#table2 th").filter({ hasText: "First Name" }).click()
+    yield* page.locator("#table2 th.headerSortDown").filter({ hasText: "First Name" }).pipe(Expect.toBeVisible)
+    yield* Effect.sleep("500 millis")
     yield* har.exportHar(path, { include: ["cookies", "requestBodies"] })
   })
 } as const

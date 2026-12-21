@@ -13,13 +13,17 @@
  *   process's.
  * - **An anchor.** A browser exits when its last window closes (QUIRKS.md, Q213), so each process keeps a window of its own,
  *   minimized and never announced: a context's process keeps its first window; the default context's announces its
- *   first window as the browser's first tab, as every backend does (Q141), and opens one more.
+ *   first window as the browser's first tab, as every backend does (Q141), and opens one more. When the first window
+ *   was given a page among the launch's arguments, the process's first `createBrowsingContext` opens a window
+ *   rather than take it, and that window is the anchor: the default context's first window stays its first tab, and
+ *   a context's is closed.
  * - **The port.** A browser told a port that's taken keeps running without its server, saying so on stderr; the
  *   launch tries another.
  */
+import * as Context from "effect/Context"
 import * as Data from "effect/Data"
 import * as Deferred from "effect/Deferred"
-import * as Duration from "effect/Duration"
+import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as FileSystem from "effect/FileSystem"
@@ -27,22 +31,29 @@ import * as Option from "effect/Option"
 import type * as PlatformError from "effect/PlatformError"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Random from "effect/Random"
+import * as References from "effect/References"
 import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
+import * as Tracer from "effect/Tracer"
 import * as Browser from "../Browser.ts"
+import * as Deadline from "../Deadline.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import * as SocketConnector from "../protocol/SocketConnector.ts"
 import * as Transport from "../protocol/Transport.ts"
+import * as Reason from "../Reason.ts"
+import type * as Target from "../Target.ts"
+import type * as UserContext from "../UserContext.ts"
 import * as Automation from "../webkit-automation-protocol/Automation.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Launch from "./launch.ts"
 import * as Link from "./link.ts"
+import { mediaOverride, refuseWebKitMedia } from "./mediaEmulation.ts"
 import * as Operation from "./operation.ts"
+import * as OperationKey from "./operationKey.ts"
 import * as ProtocolClient from "./protocolClient.ts"
-import * as Proxy from "./proxy.ts"
 import * as Envelope from "./webkitEnvelope.ts"
 import * as InspectorSocket from "./webkitInspectorSocket.ts"
 import * as WebKitWire from "./webkitWire.ts"
@@ -54,6 +65,59 @@ import * as WebKitWire from "./webkitWire.ts"
  */
 export const automationArguments = (executablePath: string): Option.Option<ReadonlyArray<string>> =>
   executablePath.split(/[\\/]/).at(-1) === "MiniBrowser" ? Option.some(["--automation"]) : Option.none()
+
+const profileMigrationHint =
+  "Clicking and typing require a launched MiniBrowser. Use StorageState to reuse cookies and storage between launches, or strider -s <session> state save <file> and strider start --name <name> --webkit <MiniBrowser> --state <file> in the CLI. To inspect or navigate a persistent profile, start MiniBrowser outside Strider with --profile-dir and attach to its inspector HTTP endpoint with WebKit.layerAttach or strider start --name <name> --attach <endpoint>."
+
+/**
+ * MiniBrowser's command line, which GLib parses. A `--` doesn't always end its switches: an option that needs a value
+ * takes a `--` after it as that value, as in `--user-agent --`, so arguments after one are checked too. A launch
+ * manages each process's temporary XDG directories. WebKitGTK's and WPE's MiniBrowser read `--profile-dir` only
+ * outside automation mode, which a launch always uses, so they would ignore the caller's.
+ */
+export const commandLine: Launch.CommandLine = {
+  ignoreCase: false,
+  trims: false,
+  terminator: false,
+  owned: [{
+    switches: ["--profile-dir"],
+    sets: "the profile directory",
+    instead:
+      `launched stock WebKit is always ephemeral and ignores --profile-dir in automation mode. ${profileMigrationHint}`
+  }]
+}
+
+/** A proxy stock WebKit's process can't take, as a context created with it can't have it either. */
+export const refuseProxy = (proxy: Adapter.ProxyOptions): Reason.Unsupported | undefined =>
+  proxy.credentials !== undefined
+    ? new Reason.Unsupported({
+      capability: "userContexts.proxy.credentials",
+      backend: "WebKit",
+      hint: "Stock WebKit does not support proxy credentials"
+    })
+    : proxy.scheme === "https"
+    ? new Reason.Unsupported({
+      capability: "userContexts.proxy.https",
+      backend: "WebKit",
+      hint: "Stock WebKit's TLS connection to a proxy can't be verified"
+    })
+    : proxy.bypass.some((host) => host.startsWith("."))
+    ? new Reason.Unsupported({
+      capability: "userContexts.proxy.bypassSuffix",
+      backend: "WebKit",
+      hint: "Stock WebKit's proxy resolver matches a domain with its subdomains, never its subdomains alone"
+    })
+    : undefined
+
+/**
+ * The proxy a launched process reads from its environment, through GLib's resolver. Its SOCKS4 resolves names
+ * locally, and its SOCKS4a sends them to the proxy, which is what SOCKS4 means elsewhere.
+ */
+const proxyEnvironment = (proxy: Adapter.ProxyOptions) => {
+  const url = `${proxy.scheme === "socks4" ? "socks4a" : proxy.scheme}://${proxy.server}`
+  const all = proxy.scheme === "http" ? "" : url
+  return { http_proxy: url, https_proxy: url, HTTP_PROXY: url, HTTPS_PROXY: url, all_proxy: all, ALL_PROXY: all }
+}
 
 /** `self`'s value, or `None` once `deadline` passes on the live clock: a launched browser's time. */
 const byDeadline = (deadline: MonotonicInstant.MonotonicInstant) => <A, E, R>(self: Effect.Effect<A, E, R>) =>
@@ -67,13 +131,17 @@ export interface Settings {
   readonly headless?: boolean | undefined
   readonly args?: ReadonlyArray<string> | undefined
   readonly userDataDir?: string | undefined
+  /** Where each process's temporary profile is made; the system's temporary directory otherwise. */
+  readonly temporaryDirectory?: string | undefined
+  /** Each process's whole environment, beneath what the launch sets; the launching process's otherwise. */
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined
   /** @default false */
   readonly coreDumps?: boolean | undefined
   /**
    * How long each process has, from its start, to answer on its inspector server and start its session, with its
-   * first windows listed.
+   * first windows listed, in place of the deadline of the operation that starts it, which a test sets shorter.
    *
-   * @default "30 seconds"
+   * @default the deadline in force
    */
   readonly timeout?: Duration.Input | undefined
   /** Wraps each process's Automation transport, as the drift test's recorder does (`test/integration/record.ts`). */
@@ -87,20 +155,58 @@ export interface ProcessOptions {
   readonly timeZone?: string | undefined
   /** Whether the session accepts certificates it can't verify, a capability of the session. */
   readonly acceptInsecureCerts?: boolean | undefined
+  /** The device scale factor, a whole number, which WebKitGTK takes at launch (`GDK_SCALE`); 1 otherwise. */
+  readonly deviceScaleFactor?: number | undefined
+}
+
+/** Whether WebKitGTK can launch at a device scale: a whole number from 1, since `GDK_SCALE` takes no fraction. */
+export const isLaunchScale = (scale: number): boolean => Number.isInteger(scale) && scale >= 1
+
+/**
+ * The device scale a process launches at, which its `GDK_SCALE` is set to over any environment: the one asked for,
+ * which its caller has checked (`isLaunchScale`), and 1 otherwise.
+ */
+export const launchScale = (options: ProcessOptions): number => options.deviceScaleFactor ?? 1
+
+/** Why stock WebKit refuses a device scale factor other than its context's. */
+export const wholeScales =
+  "a whole number, set as the context is created: each context's MiniBrowser takes its scale at launch (GDK_SCALE)"
+
+/** Refuses default context emulation its process can't apply, before the browser starts. */
+export const refuseDefault = (options: UserContext.Options): Reason.Unsupported | undefined => {
+  const scale = options.emulation?.viewport?.deviceScaleFactor
+  if (scale !== undefined && !isLaunchScale(scale)) {
+    return new Reason.Unsupported({
+      capability: "emulation.viewport.deviceScaleFactor",
+      backend: "WebKit",
+      hint: wholeScales
+    })
+  }
+  const media = options.emulation?.media
+  const refused = media === undefined ? undefined : refuseWebKitMedia(mediaOverride(media))
+  return refused === undefined ? undefined : new Reason.Unsupported({ ...refused, backend: "WebKit" })
 }
 
 /** A context's browser process, and its Automation session. */
 export interface Process {
   /** Why its connection ended, once it has, and what it sent before is delivered. */
   readonly closed: Effect.Effect<Transport.ConnectionLost>
+  /** Reads the owned process's status on remote inspector loss. */
+  readonly classifyDisconnect: Effect.Effect<Target.CloseReason>
+  /** The classified reason for an independent context, before its pages are destroyed. */
+  readonly contextEnd: () => Target.CloseReason | undefined
   /** The context's id in the envelope: `default` for the first process. */
   readonly key: string
+  /** The device scale it was launched at (`launchScale`), which nothing changes after. */
+  readonly deviceScaleFactor: number
   readonly browserName: string
   readonly browserVersion: string
   /** The Automation session's root, for the generated `Automation` commands. */
   readonly automation: Protocol.ProtocolSession
   /** The handle of the window that keeps the process alive. */
   readonly anchor: Automation.BrowsingContextHandle
+  /** The anchor window's UI-process inspector session, before any web-process target wrapping. */
+  readonly anchorInspector: Protocol.ProtocolSession
   /** Ends the process. */
   readonly close: Effect.Effect<void>
   /** Kills the process outright, as a crash would end it. */
@@ -114,9 +220,14 @@ export interface Group {
   /** The default context's process. */
   readonly first: Process
   /** A process for a new context. */
-  readonly launch: (options: ProcessOptions) => Effect.Effect<Process, Launch.LaunchError>
+  readonly launch: (options: ProcessOptions) => Effect.Effect<Process, Launch.LaunchError | Deadline.Timeout>
   /** A context's process, by its key. */
   readonly process: (key: string) => Process | undefined
+  /**
+   * Whether a path on the browser's host, which is this machine, is a folder: Automation's file input takes files
+   * only, and sets a folder as one empty, unnamed file
+   */
+  readonly isFolder: (path: string) => Effect.Effect<boolean>
 }
 
 const portRange = [49152, 65535] as const
@@ -160,9 +271,10 @@ export const inspectorListener = Effect.fnUntraced(function*(pid: number, port: 
           : []
       })
     )
-    // Read the descriptor directory even before a listener exists: permission failures are refusals, not readiness.
-    const descriptors = yield* fs.readDirectory(`/proc/${pid}/fd`)
+    // The first read of a live child's descriptors, just after it was spawned, was seen denied and never later, so
+    // they're read only once the table shows a listener on the port.
     if (inodes.size !== 1) return undefined
+    const descriptors = yield* fs.readDirectory(`/proc/${pid}/fd`)
     for (const fd of descriptors) {
       const target = yield* fs.readLink(`/proc/${pid}/fd/${fd}`).pipe(
         Effect.catchIf((error) => error.reason._tag === "NotFound", () => Effect.succeed(""))
@@ -225,14 +337,16 @@ class Startup {
   mark(stage: keyof typeof startupStages): void {
     if (this[stage] !== undefined) return
     const at = this[stage] = BrowserClock.now()
-    this.operation?.observe(
+    this.operation?.observeValue(
       `WebKit startup ${startupStages[stage]}: attempt ${this.attempt}, port ${this.port}, PID ${this.pid}, ${
         ((at - this.began) / 1e6).toFixed(3)
       }ms`
     )
   }
 
-  failure(error: Launch.LaunchError): Launch.LaunchError {
+  failure<E extends Launch.LaunchError | Deadline.Timeout>(error: E): E {
+    // A deadline's Timeout has the stages already, as the operation's observations
+    if (Deadline.isTimeout(error)) return error
     const stages = [
       ["spawned", this.spawned],
       ["listener verified", this.listener],
@@ -248,9 +362,9 @@ class Startup {
     const reason = error.reason
     switch (reason._tag) {
       case "ConnectionFailed":
-        return new Browser.BrowserError({ ...error, reason: new Browser.ConnectionFailed({ ...reason, hint }) })
+        return new Browser.BrowserError({ ...error, reason: new Browser.ConnectionFailed({ ...reason, hint }) }) as E
       case "ProcessExited":
-        return new Browser.BrowserError({ ...error, reason: new Browser.ProcessExited({ ...reason, hint }) })
+        return new Browser.BrowserError({ ...error, reason: new Browser.ProcessExited({ ...reason, hint }) }) as E
       default:
         return error
     }
@@ -263,7 +377,6 @@ class Startup {
  */
 const spawnProcess = Effect.fnUntraced(function*(
   settings: Settings,
-  index: number,
   options: ProcessOptions,
   deadline: MonotonicInstant.MonotonicInstant,
   startup: Startup
@@ -284,7 +397,10 @@ const spawnProcess = Effect.fnUntraced(function*(
       hint: `${path} isn't one this launches in automation mode`
     }, "check the executable")
   }
-  const directory = yield* Launch.profileDirectory(index === 0 ? settings.userDataDir : undefined, "strider-webkit-")
+  const directory = yield* Launch.profileDirectory(
+    { temporaryDirectory: settings.temporaryDirectory },
+    "strider-webkit-"
+  )
   const args = [
     ...automationArgs.value,
     ...(options.timeZone === undefined ? [] : [`--time-zone=${options.timeZone}`]),
@@ -297,17 +413,16 @@ const spawnProcess = Effect.fnUntraced(function*(
     return yield* Effect.gen(function*() {
       const launched = yield* Launch.spawn(path, args, directory, {
         coreDumps: settings.coreDumps,
+        environment: settings.env,
         env: {
           WEBKIT_INSPECTOR_SERVER: `127.0.0.1:${port}`,
+          GDK_SCALE: String(launchScale(options)),
+          ...(options.proxy === undefined ? {} : proxyEnvironment(options.proxy)),
+          // The browser reaches its own inspector server through GLib's proxy resolver, so that one address stays
+          // direct; every other loopback destination goes through the proxy
           ...(options.proxy === undefined ? {} : {
-            http_proxy: `http://${options.proxy.server}`,
-            https_proxy: `http://${options.proxy.server}`,
-            HTTP_PROXY: `http://${options.proxy.server}`,
-            HTTPS_PROXY: `http://${options.proxy.server}`,
-            all_proxy: "",
-            ALL_PROXY: "",
-            no_proxy: [...Proxy.loopback, ...options.proxy.bypass].join(","),
-            NO_PROXY: [...Proxy.loopback, ...options.proxy.bypass].join(",")
+            no_proxy: [`127.0.0.1:${port}`, ...options.proxy.bypass].join(","),
+            NO_PROXY: [`127.0.0.1:${port}`, ...options.proxy.bypass].join(",")
           }),
           XDG_DATA_HOME: `${directory}/data`,
           XDG_CACHE_HOME: `${directory}/cache`,
@@ -317,14 +432,42 @@ const spawnProcess = Effect.fnUntraced(function*(
       startup.pid = Number(launched.handle.pid)
       startup.mark("spawned")
       let unavailable: string | undefined
+      let exited = false
+      const unverified = (reason: string) =>
+        `${reason} No child exit was observed before the launch deadline. ${ownershipGuidance}`
+      // Ownership that can't be verified is known once seen: the launch then waits only for the child's exit, and
+      // fails with the refusal if its deadline passes first. An exit already observed takes precedence.
+      const unverifiable = (reason: string) =>
+        Effect.suspend(() => {
+          unavailable = reason
+          return exited
+            ? Effect.void
+            : Launch.decide(Effect.sync(() =>
+              startup.failure(
+                Launch.failure(new Browser.ConnectionFailed({ stage: "refused", hint: unverified(reason) }), "connect")
+              )
+            ))
+        })
+      const processExited = (
+        exit: Exit.Exit<ChildProcessSpawner.ExitCode, PlatformError.PlatformError>
+      ): Effect.Effect<Launch.LaunchError> =>
+        Effect.map(launched.stderrTail, (stderrTail) =>
+          Launch.failure(
+            new Browser.ProcessExited({
+              code: Exit.isSuccess(exit) ? Option.some(Number(exit.value)) : Option.none(),
+              stderrTail,
+              hint:
+                `The spawned process exited before inspector ownership was verified, and the message ends with its last lines of standard error. ${ownershipGuidance}`
+            }),
+            "connect"
+          ))
       const listener = inspectorListener(Number(launched.handle.pid), port).pipe(
         Effect.tapError((error) =>
-          Effect.sync(() => {
-            if (error._tag === "ProcfsReadFailed") {
-              unavailable =
-                `Cannot read Linux procfs to verify WebKit child PID ${launched.handle.pid}: ${error.cause.message}.`
-            }
-          })
+          error._tag === "ProcfsReadFailed"
+            ? unverifiable(
+              `Cannot read Linux procfs to verify WebKit child PID ${launched.handle.pid}: ${error.cause.message}.`
+            )
+            : Effect.void
         )
       )
       const outcome = yield* Effect.raceAllFirst([
@@ -338,8 +481,9 @@ const spawnProcess = Effect.fnUntraced(function*(
             startup.mark("connected")
             const after = yield* listener
             if (after === undefined) {
-              unavailable =
+              yield* unverifiable(
                 `WebKit child PID ${launched.handle.pid} no longer holds its inspector listener after connecting.`
+              )
               yield* Scope.close(connecting, Exit.void)
               return yield* Effect.never
             }
@@ -371,10 +515,23 @@ const spawnProcess = Effect.fnUntraced(function*(
         ),
         launched.stderrLine(new RegExp(`Failed to start remote inspector server on 127\\.0\\.0\\.1:${port}`)).pipe(
           Effect.flatMap((line) =>
-            Option.isSome(line) && unavailable === undefined ? Effect.succeed({ _tag: "Taken" as const }) : Effect.never
+            Option.isSome(line) && unavailable === undefined && !exited
+              ? Effect.succeed({ _tag: "Taken" as const })
+              : Effect.never
           )
         ),
-        launched.handle.exitCode.pipe(Effect.exit, Effect.map((exit) => ({ _tag: "Exited" as const, exit })))
+        launched.handle.exitCode.pipe(
+          Effect.exit,
+          Effect.flatMap((exit) => {
+            exited = true
+            const failure = processExited(exit)
+            // The exit is known as soon as it is observed, even if a rejected connection's close outlasts the
+            // launch deadline before the race returns
+            return Launch.decide(Effect.map(failure, (error) => startup.failure(error))).pipe(
+              Effect.as({ _tag: "Exited" as const, failure })
+            )
+          })
+        )
       ])
       switch (outcome._tag) {
         case "Connected":
@@ -384,28 +541,14 @@ const spawnProcess = Effect.fnUntraced(function*(
         case "Exited": {
           // Drain stderr if it closes, but descendants can keep it open. Neither case extends the launch deadline.
           yield* launched.stderrLine(/(?!)/).pipe(byDeadline(deadline), BrowserClock.onLive)
-          const stderrTail = yield* launched.stderrTail
-          return yield* Launch.fail(
-            new Browser.ProcessExited({
-              code: Exit.isSuccess(outcome.exit) ? Option.some(Number(outcome.exit.value)) : Option.none(),
-              stderrTail,
-              hint:
-                `The spawned process exited before inspector ownership was verified; its stderr is in stderrTail. ${ownershipGuidance}`
-            }),
-            "connect"
-          )
+          return yield* Effect.flatMap(outcome.failure, Effect.fail)
         }
         default: {
-          const description = `${
+          const description = unverified(
             unavailable ??
               `Its inspector server on port ${port} never answered with verifiable ownership by spawned PID ${launched.handle.pid}.`
-          } No child exit was observed before the launch deadline. ${ownershipGuidance}`
-          return yield* unavailable !== undefined
-            ? Launch.refused(description)
-            : Launch.fail(
-              new Browser.ConnectionFailed({ stage: "handshake", hint: `The browser didn't answer: ${description}` }),
-              "connect"
-            )
+          )
+          return yield* unavailable !== undefined ? Launch.refused(description) : Launch.unanswered(description)
         }
       }
     }).pipe(Effect.onExit((exit) => Exit.isFailure(exit) ? Scope.close(own, exit) : Effect.void))
@@ -431,13 +574,13 @@ const startProcess = Effect.fnUntraced(function*(
   index: number,
   options: ProcessOptions,
   pages: Envelope.Endpoint,
-  startup: Startup
+  startup: Startup,
+  isClosing: () => boolean
 ) {
-  // One deadline for the process to start, on the live clock: a starved machine's browser is slow at each step
-  const timeout = Duration.fromInputUnsafe(settings.timeout ?? "30 seconds")
-  const deadline = (BrowserClock.now() + Duration.toMillis(timeout) * 1e6) as MonotonicInstant.MonotonicInstant
-  const within = `within ${Duration.format(timeout)}`
-  const { connection, launched } = yield* spawnProcess(settings, index, options, deadline, startup)
+  // One deadline for the process to start, the operation's that starts it (the launch's, or `newContext`'s), on the
+  // live clock: a starved machine's browser is slow at each step
+  const deadline = yield* Launch.deadlineOf(settings.timeout)
+  const { connection, launched } = yield* spawnProcess(settings, options, deadline, startup)
   const socket = yield* InspectorSocket.connect(connection)
   startup.mark("inspector")
   const started = yield* Deferred.make<{ readonly browserName: string; readonly browserVersion: string }>()
@@ -449,12 +592,14 @@ const startProcess = Effect.fnUntraced(function*(
       Effect.raceFirst(Deferred.await(ended).pipe(Effect.flatMap((reason) => Launch.refused(reason.description)))),
       byDeadline(deadline),
       Effect.flatMap((value) =>
-        Option.isSome(value) ? Effect.succeed(value.value) : Launch.refused(`${never} ${within}`)
+        Option.isSome(value) ? Effect.succeed(value.value) : Launch.unanswered(`${never} before its deadline`)
       )
     )
   const automationLink = yield* Link.make()
-  let connectionId = 0n
+  const anchorLink = yield* Link.make()
+  let connectionId = BigInt("0")
   let automationTarget: bigint | undefined
+  let anchorTarget: bigint | undefined
   // Page targets announced, by target id, and the ones that are this process's anchors
   const announced = new Map<bigint, string>()
   const anchors = new Set<bigint>()
@@ -511,13 +656,25 @@ const startProcess = Effect.fnUntraced(function*(
 
   // What the socket received, in order, then its loss, after its messages: the Automation session's end, and its
   // pages'. The default context's process is the connection's, whose pages end with it
+  const classifyDisconnect = Launch.disconnectReason(launched.handle)
+  let contextEnd: Target.CloseReason | undefined
   const lose = (reason: Transport.ConnectionLost) =>
     Effect.sync(() => {
       automationLink.lose(reason)
+      anchorLink.lose(reason)
       if (index === 0) pages.lose(reason)
       else for (const pageProxyId of announced.values()) pages.destroyed(pageProxyId)
       announced.clear()
     }).pipe(Effect.andThen(Deferred.succeed(ended, reason)))
+  // For an independent context, classify the process before announcing its pages' ends or allowing cleanup to kill it.
+  const inspectorEnded = (reason: Transport.ConnectionLost) =>
+    Effect.suspend(() =>
+      index !== 0 && reason.initiator === "remote" && !isClosing()
+        ? Effect.map(classifyDisconnect, (how) => {
+          if (!isClosing()) contextEnd = how
+        })
+        : Effect.void
+    ).pipe(Effect.andThen(lose(reason)))
   yield* socket.messages.pipe(
     Stream.runForEach((message) =>
       Effect.gen(function*() {
@@ -529,6 +686,7 @@ const startProcess = Effect.fnUntraced(function*(
             return yield* onTargets(message.targets)
           case "SendMessageToFrontend": {
             if (message.target === automationTarget) return automationLink.receive(message.message)
+            if (message.target === anchorTarget) return anchorLink.receive(message.message)
             const pageProxyId = announced.get(message.target)
             if (pageProxyId !== undefined) pages.message(pageProxyId, message.message)
             return
@@ -538,7 +696,7 @@ const startProcess = Effect.fnUntraced(function*(
         }
       })
     ),
-    Effect.matchEffect({ onFailure: (error) => lose(lossOf(error)), onSuccess: () => lose(scopeClosed()) }),
+    Effect.matchEffect({ onFailure: (error) => inspectorEnded(lossOf(error)), onSuccess: () => lose(scopeClosed()) }),
     Effect.onInterrupt(() => lose(scopeClosed())),
     Effect.forkScoped
   )
@@ -568,9 +726,14 @@ const startProcess = Effect.fnUntraced(function*(
 
   // The first window: the default context's first tab, or this context's anchor
   const first = yield* waitFor(firstList, "The browser didn't list its first page")
-  // The first window has loaded nothing, and the first `createBrowsingContext` takes it rather than open one
-  // (MiniBrowser's `browser_window_get_or_create_web_view_for_automation`; QUIRKS.md, Q213): it's claimed first
+  const before = yield* run(Automation.getBrowsingContexts().pipe(Protocol.on(client.root)))
+  // The first `createBrowsingContext` takes the first window if it has loaded nothing, rather than open one
+  // (MiniBrowser's `browser_window_get_or_create_web_view_for_automation`; QUIRKS.md, Q213). A window given a page
+  // among the launch's arguments has begun to load it, so the command opens a window more, which is held as the anchor
+  const opened = yield* Deferred.make<bigint>()
+  holdNext = opened
   const claimed = (yield* run(Automation.createBrowsingContext({}).pipe(Protocol.on(client.root)))).handle
+  const tookFirst = before.contexts.some((context) => context.handle === claimed)
   let anchor: Automation.BrowsingContextHandle
   if (index === 0) {
     // The default context's first window is the browser's first tab, and the anchor is a window more
@@ -578,28 +741,54 @@ const startProcess = Effect.fnUntraced(function*(
       initial.delete(page.id)
       yield* announce(page.id).pipe(Effect.catch((error) => Launch.refused(error.message)))
     }
-    const opened = yield* Deferred.make<bigint>()
-    holdNext = opened
-    anchor = (yield* run(Automation.createBrowsingContext({}).pipe(Protocol.on(client.root)))).handle
-    yield* waitFor(opened, "The browser didn't list its anchor")
+    anchor = tookFirst
+      ? (yield* run(Automation.createBrowsingContext({}).pipe(Protocol.on(client.root)))).handle
+      : claimed
+    anchorTarget = yield* waitFor(opened, "The browser didn't list its anchor")
   } else {
     for (const page of first) {
       initial.delete(page.id)
       anchors.add(page.id)
     }
     anchor = claimed
+    if (tookFirst) {
+      holdNext = undefined
+      anchorTarget = first[0]?.id
+      if (anchorTarget === undefined) return yield* Launch.refused("The browser didn't list its anchor")
+    } else {
+      // The first window, loading the page it was given, belongs to no page of the context: once the window the
+      // command opened is held as the anchor, it's closed, and the process lives on in the anchor
+      anchorTarget = yield* waitFor(opened, "The browser didn't list its anchor")
+      for (const context of before.contexts) {
+        yield* run(Automation.closeBrowsingContext({ handle: context.handle }).pipe(Protocol.on(client.root)))
+      }
+    }
   }
   yield* run(Automation.hideWindowOfBrowsingContext({ handle: anchor }).pipe(Protocol.on(client.root)))
     .pipe(Effect.ignore)
+  const inspectorTarget = anchorTarget
+  yield* socket.send({ _tag: "Setup", connection: connectionId, target: inspectorTarget }).pipe(
+    Effect.catch((error) => Launch.refused(error.message))
+  )
+  const anchorInspector = yield* ProtocolClient.make({
+    send: (message) =>
+      socket.send({ _tag: "SendMessageToBackend", connection: connectionId, target: inspectorTarget, message }),
+    messages: anchorLink.messages,
+    closed: anchorLink.closed
+  }, WebKitWire.wire)
 
   return {
     key,
+    deviceScaleFactor: launchScale(options),
     kill: launched.handle.kill({ killSignal: "SIGKILL" }).pipe(Effect.ignore),
     closed: Deferred.await(ended),
+    classifyDisconnect,
+    contextEnd: () => contextEnd,
     browserName: browser.browserName,
     browserVersion: browser.browserVersion,
     automation: client.root,
-    anchor
+    anchor,
+    anchorInspector: anchorInspector.root
   } satisfies Omit<Process, "close">
 })
 
@@ -607,12 +796,13 @@ const startProcess = Effect.fnUntraced(function*(
 
 /** Starts the default context's browser, and the transport of every process's pages, for the scope. */
 export const start: (
-  settings: Settings
+  settings: Settings,
+  defaultProcess?: ProcessOptions
 ) => Effect.Effect<
   Group,
-  Launch.LaunchError,
+  Launch.LaunchError | Deadline.Timeout,
   Scope.Scope | FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner | SocketConnector.SocketConnector
-> = Effect.fnUntraced(function*(settings: Settings) {
+> = Effect.fnUntraced(function*(settings: Settings, defaultProcess?: ProcessOptions) {
   if (settings.headless === true) {
     return yield* Launch.invalidInput({
       input: "headless",
@@ -620,19 +810,51 @@ export const start: (
       hint: "Its window opens where DISPLAY or WAYLAND_DISPLAY says; give it one, such as Xvfb's"
     }, "check the options")
   }
+  if (settings.userDataDir !== undefined) {
+    return yield* Launch.fail(
+      new Reason.Unsupported({
+        capability: "userDataDir",
+        backend: "WebKit",
+        hint: `Launched stock WebKit's MiniBrowser automation session is always ephemeral. ${profileMigrationHint}`
+      }),
+      "check the options"
+    )
+  }
+  yield* Launch.checkArgs([{ input: "args", args: settings.args }], commandLine)
   const scope = yield* Effect.scope
-  const context = yield* Effect.context<
-    FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner | SocketConnector.SocketConnector
-  >()
+  // What the layer runs in, such as its ledger, tracer and protocol settings, for every process started later, without
+  // the launch's operation, deadlines, span or frame: a later process starts under the operation that starts it, such
+  // as `newContext`, never the launch's, whose deadline has passed by then
+  const context = Context.omit(
+    Context.Service<never, unknown>(OperationKey.CurrentKey),
+    Deadline.CurrentDeadline,
+    ProtocolClient.CommandDeadline,
+    Tracer.ParentSpan,
+    References.CurrentStackFrame
+  )(
+    yield* Effect.context<
+      FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner | SocketConnector.SocketConnector
+    >()
+  )
   // The pages open are announced as `Envelope.enable` asks: each process announces its own as it starts
   const pages = yield* Envelope.makeEndpoint(Effect.void)
   const processes = new Map<string, Process>()
   let next = 0
+  let released = false
   const launch = Effect.fnUntraced(function*(options: ProcessOptions, key?: string) {
     const index = next++
     const own = yield* Scope.fork(scope)
     const startup = new Startup(Option.getOrUndefined(yield* Operation.current))
-    const started = yield* startProcess(settings, key ?? `context-${index}`, index, options, pages, startup).pipe(
+    let closing = false
+    const started = yield* startProcess(
+      settings,
+      key ?? `context-${index}`,
+      index,
+      options,
+      pages,
+      startup,
+      () => released || closing
+    ).pipe(
       Effect.mapError((error) => startup.failure(error)),
       Scope.provide(own),
       Effect.provide(context),
@@ -641,6 +863,7 @@ export const start: (
     const process: Process = {
       ...started,
       close: Effect.suspend(() => {
+        closing = true
         processes.delete(started.key)
         return Scope.close(own, Exit.void)
       })
@@ -649,12 +872,23 @@ export const start: (
     return process
   })
   // The connection lives as long as the default context's browser
-  const first = yield* launch({}, "default")
-  yield* Effect.addFinalizer(() => Effect.sync(() => pages.lose(scopeClosed())))
+  const first = yield* launch(defaultProcess ?? {}, "default")
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      released = true
+      pages.lose(scopeClosed())
+    })
+  )
   return {
     transport: pages.transport,
     first,
     launch: (options) => launch(options),
-    process: (key) => processes.get(key)
+    process: (key) => processes.get(key),
+    isFolder: (path) =>
+      Effect.flatMap(FileSystem.FileSystem, (fs) => fs.stat(path)).pipe(
+        Effect.map((info) => info.type === "Directory"),
+        Effect.orElseSucceed(() => false),
+        Effect.provideContext(context)
+      )
   } satisfies Group
 })

@@ -1,0 +1,25 @@
+{
+  "id": "method-locator-evaluatehandle",
+  "upstream": [
+    "method:Locator.evaluateHandle"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "Locator",
+      "symbol": "Locator.evaluateHandle",
+      "url": "/docs/api/browser/Locator#Locator.evaluateHandle"
+    }
+  ],
+  "notes": "On the acting Locator. Resolves the one match now, as evaluate does, without waiting, and returns the result as an isolated-world handle in the caller's scope.",
+  "capabilities": [
+    "isolatedWorlds"
+  ],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Locator.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

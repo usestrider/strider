@@ -20,6 +20,19 @@
  * declarations aren't globals there, as they are on Chromium and WebKit: assign to `window` to share something. A
  * function script's declarations are its own on every backend, since it runs as a call.
  *
+ * On Firefox a same-origin iframe's or popup's first document keeps the window of the blank `about:blank` document
+ * the frame starts with, and Firefox runs a script only in a new window, so the script runs once, in that blank
+ * document, reading its URL as `about:blank`. What it put on `window` carries over to the loaded document, but
+ * what it did to `document` doesn't, and the loaded document gets no run of its own (`initScripts.reusedWindow`).
+ *
+ * Launched stock WebKit installs context init scripts as soon as it discovers a popup. They reach its initial URL
+ * load on a best-effort basis. A synchronous `window.open("about:blank")` creates its first document before
+ * Strider can install them, so they run on subsequent navigations.
+ *
+ * On Chromium, an init script added or removed while a cross-site (out-of-process) iframe's renderer is crashed takes
+ * effect from the next document after that frame recovers; pre-crash scripts remain in force on the first recovery
+ * document.
+ *
  * @stability unstable
  * @since 0.1.0
  */

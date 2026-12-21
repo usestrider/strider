@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import { spawn, spawnSync } from "node:child_process"
 import * as fs from "node:fs"
+import * as http from "node:http"
 import * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -126,6 +127,218 @@ describe("session files", () => {
       }
     }
   )
+
+  /**
+   * Runs a command that attaches to an endpoint of a server here, which refuses it, and the command lines any local
+   * user could read as the daemon asked the endpoint what browser it is: the daemon's, and the command's own.
+   */
+  const attaching = async (
+    endpoint: (port: number) => string,
+    command: (endpoint: string) => {
+      readonly args: ReadonlyArray<string>
+      readonly env?: Readonly<Record<string, string>>
+    }
+  ) => {
+    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
+    const commandLine = (pid: number | string | undefined) => {
+      try {
+        return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")
+      } catch {
+        return [] // The process ended, or is another user's
+      }
+    }
+    const daemons = () =>
+      fs.readdirSync("/proc").filter((pid) => /^\d+$/.test(pid)).map(commandLine).filter((args) =>
+        args.includes("__daemon") && args.some((arg) => arg.startsWith(temporary + "/"))
+      )
+    // The daemon is running, with its arguments, as this answers, and so is the command that waits for it
+    const seen: Array<{
+      readonly url: string | undefined
+      readonly daemons: ReadonlyArray<ReadonlyArray<string>>
+      readonly command: ReadonlyArray<string>
+    }> = []
+    let pid: number | undefined
+    const see = (url: string | undefined) => seen.push({ url, daemons: daemons(), command: commandLine(pid) })
+    const server = http.createServer((request, response) => {
+      see(request.url)
+      response.writeHead(404).end()
+    })
+    server.on("upgrade", (request, socket) => {
+      socket.on("error", () => socket.destroy())
+      see(request.url)
+      socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
+    })
+    try {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+      const { port } = server.address() as net.AddressInfo
+      const { args, env } = command(endpoint(port))
+      const { XDG_RUNTIME_DIR: _, ...inherited } = process.env
+      const child = spawn(process.execPath, [bin, ...args], {
+        stdio: ["ignore", "ignore", "pipe"],
+        timeout: 20_000,
+        env: { ...inherited, NO_COLOR: "1", XDG_RUNTIME_DIR: temporary, XDG_STATE_HOME: temporary, ...env }
+      })
+      pid = child.pid
+      let stderr = ""
+      child.stderr.on("data", (data) => void (stderr += String(data)))
+      await new Promise((resolve) => child.once("close", resolve))
+      assert.lengthOf(seen, 1, `the daemon asks the endpoint once: ${stderr}`)
+      assert.include(seen[0]!.url, "token=query-secret", "the daemon still gets the whole endpoint")
+      assert.lengthOf(seen[0]!.daemons, 1, "the session's daemon is running")
+      return { port, stderr, daemon: seen[0]!.daemons[0]!.join(" "), command: seen[0]!.command.join(" ") }
+    } finally {
+      server.close()
+      fs.rmSync(temporary, { recursive: true, force: true })
+    }
+  }
+  it("keeps a variable-sourced endpoint's path out of a failed HTTP probe's diagnostic", () => {
+    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
+    try {
+      const result = strider(
+        {
+          XDG_RUNTIME_DIR: temporary,
+          XDG_STATE_HOME: temporary,
+          no_proxy: "127.0.0.1",
+          REMOTE_BROWSER: "http://127.0.0.1:1/private-route"
+        },
+        "start",
+        "--name",
+        "remote",
+        "--attach-env",
+        "REMOTE_BROWSER"
+      )
+      assert.isUndefined(result.error)
+      assert.notStrictEqual(result.status, 0)
+      assert.include(result.stderr, "Cannot detect attachment backend")
+      assert.notInclude(result.stderr, "private-route")
+      assert.notInclude(result.stderr, "127.0.0.1")
+      assert.include(result.stderr, "the endpoint in REMOTE_BROWSER")
+    } finally {
+      fs.rmSync(temporary, { recursive: true, force: true })
+    }
+  })
+
+  it(
+    "keeps the WebSocket a variable-sourced endpoint resolved to out of a failed connection's diagnostic",
+    async () => {
+      const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
+      const asked: Array<string | undefined> = []
+      const server = http.createServer((request, response) => {
+        asked.push(request.url)
+        const { port } = server.address() as net.AddressInfo
+        response.end(JSON.stringify({
+          Browser: "Chrome/155",
+          "Protocol-Version": "1.3",
+          webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/private-id`
+        }))
+      })
+      server.on("upgrade", (request, socket) => {
+        socket.on("error", () => socket.destroy())
+        asked.push(request.url)
+        socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
+      })
+      try {
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+        const { port } = server.address() as net.AddressInfo
+        const { XDG_RUNTIME_DIR: _, ...inherited } = process.env
+        const child = spawn(process.execPath, [bin, "start", "--name", "remote", "--attach-env", "REMOTE_BROWSER"], {
+          stdio: ["ignore", "ignore", "pipe"],
+          timeout: 20_000,
+          env: {
+            ...inherited,
+            NO_COLOR: "1",
+            no_proxy: "127.0.0.1",
+            XDG_RUNTIME_DIR: temporary,
+            XDG_STATE_HOME: temporary,
+            REMOTE_BROWSER: `http://127.0.0.1:${port}/private-route`
+          }
+        })
+        let stderr = ""
+        child.stderr.on("data", (data) => void (stderr += String(data)))
+        await new Promise((resolve) => child.once("close", resolve))
+        assert.deepStrictEqual(asked, ["/private-route/json/version", "/devtools/browser/private-id"])
+        assert.include(stderr, "the endpoint in REMOTE_BROWSER")
+        for (const part of ["private-route", "private-id", "127.0.0.1", String(port)]) assert.notInclude(stderr, part)
+      } finally {
+        server.close()
+        fs.rmSync(temporary, { recursive: true, force: true })
+      }
+    },
+    30_000
+  )
+
+  const credentials = ["user-secret", "password-secret", "query-secret", "fragment-secret"]
+  const attachCases = [
+    {
+      command: "start",
+      args: ["start", "--name", "a"],
+      endpoint: (port: number) => `http://127.0.0.1:${port}/?token=query-secret#fragment-secret`
+    },
+    {
+      command: "mcp --start",
+      args: ["mcp", "--start", "--name", "a"],
+      // Only a WebSocket endpoint may have a username and password: fetch refuses a URL with them
+      endpoint: (port: number) =>
+        `ws://user-secret:password-secret@127.0.0.1:${port}/devtools/browser/a?token=query-secret`
+    }
+  ]
+
+  // Linux-only: the arguments are read from /proc/<pid>/cmdline, as any local user can.
+  it.skipIf(process.platform !== "linux").each(attachCases)(
+    "keeps an attached endpoint's credentials out of the session daemon's command line ($command)",
+    async ({ args, endpoint }) => {
+      const { daemon } = await attaching(endpoint, (endpoint) => ({ args: [...args, "--attach", endpoint] }))
+      for (const part of credentials) assert.notInclude(daemon, part)
+    },
+    30_000
+  )
+
+  it.skipIf(process.platform !== "linux").each(attachCases)(
+    "keeps an endpoint named by --attach-env out of every command line ($command)",
+    async ({ args, endpoint }) => {
+      const { command, daemon, port, stderr } = await attaching(endpoint, (endpoint) => ({
+        args: [...args, "--attach-env", "REMOTE_BROWSER"],
+        env: { REMOTE_BROWSER: endpoint }
+      }))
+      assert.include(command, "--attach-env REMOTE_BROWSER", "the command is still running")
+      for (const part of [...credentials, "127.0.0.1", String(port)]) {
+        assert.notInclude(command, part)
+        assert.notInclude(daemon, part)
+      }
+      for (const part of [...credentials, "127.0.0.1", String(port)]) assert.notInclude(stderr, part)
+      assert.include(stderr, "the endpoint in REMOTE_BROWSER")
+    },
+    30_000
+  )
+
+  it.each([
+    { input: "no", text: "" },
+    { input: "truncated", text: `["start","--attach","ws://127.0.0.1:1/?token=query-secret` },
+    { input: "mistyped", text: `{"attach":"ws://127.0.0.1:1/?token=query-secret"}` }
+  ])("answers that the start failed when the daemon gets $input arguments", async ({ text }) => {
+    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
+    let answer = ""
+    const server = net.createServer((socket) => void socket.on("data", (data) => void (answer += String(data))))
+    try {
+      const ready = path.join(temporary, "ready.sock")
+      await new Promise<void>((resolve) => server.listen(ready, resolve))
+      const child = spawn(process.execPath, [bin, "__daemon", ready], {
+        stdio: ["pipe", "ignore", "ignore"],
+        timeout: 20_000
+      })
+      child.stdin.end(text)
+      const code = await new Promise((resolve) => child.once("exit", resolve))
+      assert.strictEqual(code, 0, "the daemon ends by itself")
+      assert.deepStrictEqual(JSON.parse(answer), {
+        _tag: "Failed",
+        text: "InvalidStart: the session's daemon didn't get start's arguments on its standard input",
+        code: 1
+      })
+    } finally {
+      server.close()
+      fs.rmSync(temporary, { recursive: true, force: true })
+    }
+  }, 30_000)
 
   it("rejects aliases beneath writable parents and aliases to unsafe ancestry", async () => {
     const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
@@ -450,4 +663,78 @@ describe("session files", () => {
       fs.rmSync(temporary, { recursive: true, force: true })
     }
   })
+
+  it("refuses strider start --webkit --user-data-dir before creating the directory or spawning MiniBrowser", () => {
+    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
+    try {
+      const marker = path.join(temporary, "spawned")
+      const executable = path.join(temporary, "MiniBrowser")
+      fs.writeFileSync(executable, `#!/bin/sh\ntouch ${JSON.stringify(marker)}\nexit 1\n`)
+      fs.chmodSync(executable, 0o755)
+      const missingDir = path.join(temporary, "kept-profile")
+      const result = strider(
+        { XDG_RUNTIME_DIR: temporary, XDG_STATE_HOME: temporary },
+        "start",
+        "--name",
+        "wk-uda",
+        "--webkit",
+        executable,
+        "--user-data-dir",
+        missingDir
+      )
+      assert.isUndefined(result.error)
+      assert.notStrictEqual(result.status, 0)
+      assert.include(result.stderr, "BrowserError")
+      assert.include(result.stderr, "userDataDir is unsupported on WebKit")
+      assert.include(result.stderr, "StorageState")
+      assert.include(result.stderr, "WebKit.layerAttach")
+      assert.isFalse(fs.existsSync(missingDir), "must not create --user-data-dir on WebKit")
+      assert.isFalse(fs.existsSync(marker), "must not spawn MiniBrowser when --user-data-dir is refused")
+      assert.isFalse(
+        fs.existsSync(path.join(temporary, "strider", "wk-uda")),
+        "must clean up the session directory after launch refusal"
+      )
+    } finally {
+      fs.rmSync(temporary, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(process.platform !== "linux")(
+    "passes the session profile directory as temporaryDirectory when starting WebKit without --user-data-dir",
+    () => {
+      const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
+      try {
+        const recorded = path.join(temporary, "xdg-data-home")
+        const executable = path.join(temporary, "MiniBrowser")
+        fs.writeFileSync(
+          executable,
+          `#!/bin/sh\nprintf '%s' "$XDG_DATA_HOME" > ${JSON.stringify(recorded)}\nexit 1\n`
+        )
+        fs.chmodSync(executable, 0o755)
+        const result = strider(
+          { XDG_RUNTIME_DIR: temporary, XDG_STATE_HOME: temporary },
+          "start",
+          "--name",
+          "wk-tmp",
+          "--webkit",
+          executable
+        )
+        assert.isUndefined(result.error)
+        assert.notStrictEqual(result.status, 0)
+        assert.isTrue(fs.existsSync(recorded), `MiniBrowser should have run: ${result.stderr}`)
+        const xdgDataHome = fs.readFileSync(recorded, "utf8")
+        const expectedProfile = path.join(temporary, "strider", "wk-tmp", "profile")
+        assert.isTrue(
+          xdgDataHome.startsWith(path.join(expectedProfile, "strider-webkit-")) && xdgDataHome.endsWith("/data"),
+          `expected temporary profile under ${expectedProfile}, got ${xdgDataHome}`
+        )
+        assert.isFalse(
+          fs.existsSync(path.join(temporary, "strider", "wk-tmp")),
+          "must clean up the session directory after failed launch"
+        )
+      } finally {
+        fs.rmSync(temporary, { recursive: true, force: true })
+      }
+    }
+  )
 })

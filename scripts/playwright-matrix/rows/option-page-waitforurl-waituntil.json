@@ -1,0 +1,40 @@
+{
+  "id": "option-page-waitforurl-waituntil",
+  "upstream": [
+    "method:Page.waitForURL"
+  ],
+  "option": "waitUntil",
+  "status": "has",
+  "api": [
+    {
+      "module": "Expect",
+      "symbol": "toHaveURL",
+      "url": "/docs/api/browser/Expect#toHaveURL"
+    }
+  ],
+  "notes": "Expect.toHaveURL's waitUntil: commit (the default, where Playwright's is load), domContentLoaded or load; networkidle is missing.",
+  "capabilities": [],
+  "requirements": [],
+  "gaps": [
+    "option-page-waitforurl-waituntil-value-networkidle"
+  ],
+  "valueCoverage": [
+    {
+      "value": "commit",
+      "status": "has"
+    },
+    {
+      "value": "domcontentloaded",
+      "status": "has"
+    },
+    {
+      "value": "load",
+      "status": "has"
+    },
+    {
+      "value": "networkidle",
+      "status": "missing",
+      "gap": "option-page-waitforurl-waituntil-value-networkidle"
+    }
+  ]
+}

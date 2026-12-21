@@ -1,0 +1,18 @@
+{
+  "status": "has",
+  "api": [
+    {
+      "module": "Expect",
+      "symbol": "toBeChecked",
+      "url": "/docs/api/browser/Expect#toBeChecked"
+    }
+  ],
+  "notes": "`indeterminate: true` waits for the mixed state: a checkbox input's `indeterminate` property, or `aria-checked=\"mixed\"` on checkbox, menuitemcheckbox, option, and treeitem; radio, menuitemradio, and switch have none. It can't be combined with `checked`.",
+  "capabilities": [],
+  "id": "option-locatorassertions-tobechecked-indeterminate",
+  "upstream": [
+    "method:LocatorAssertions.toBeChecked"
+  ],
+  "option": "indeterminate",
+  "requirements": []
+}

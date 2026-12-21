@@ -1,0 +1,34 @@
+{
+  "id": "method-page-evaluatehandle",
+  "upstream": [
+    "method:Page.evaluateHandle"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "Page.evaluateHandle",
+      "url": "/docs/api/browser/Page#Page.evaluateHandle"
+    },
+    {
+      "module": "Page",
+      "symbol": "Page.evaluateHandleInMainWorld",
+      "url": "/docs/api/browser/Page#Page.evaluateHandleInMainWorld"
+    }
+  ],
+  "notes": "Page.evaluateHandle returns an isolated-world handle, and fails with Unsupported where a backend has no isolated worlds (isolatedWorlds: stock WebKit). Page.evaluateHandleInMainWorld returns one in the page's own world on every backend, so a page handle is available on all of them. A handle crosses only into calls in its own realm.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Page.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": [],
+  "valueCoverage": [
+    {
+      "value": "main-world handles",
+      "status": "has"
+    }
+  ]
+}

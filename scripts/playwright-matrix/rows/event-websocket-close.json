@@ -1,0 +1,24 @@
+{
+  "id": "event-websocket-close",
+  "upstream": [
+    "event:WebSocket.close"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "NetworkConnection",
+      "symbol": "NetworkConnection.closed",
+      "url": "/docs/api/browser/NetworkConnection#NetworkConnection.closed"
+    }
+  ],
+  "notes": "A connection's closed waits for its end and gives the reason; the caller already holds the connection it awaits.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/NetworkConnection.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": [],
+  "patches": []
+}

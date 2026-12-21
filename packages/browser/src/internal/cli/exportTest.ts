@@ -7,6 +7,8 @@
  * Reads (`pages`, `tabs`, `snapshot`, `find`, `screenshot`, `history`) aren't repeated. What runs only in a session,
  * a segment and a tab taken with `control` until its `release`, is a marked placeholder, which `placeholders` lists.
  * A check of a text with a secret in it is left out, with a comment, since a failed check prints the text (Q248).
+ * An attached browser's endpoint that may hold a credential, or that came from a variable, is read from a variable,
+ * which `endpointVariable` names.
  *
  * A page the session came to know without a command that opened it is declared where a later statement names it,
  * as a reader would declare it: a popup with `Popup.next` from just before the command that opened it, or with the
@@ -14,8 +16,12 @@
  * a segment's in its placeholder. One the export can't declare so is a marked placeholder too (Q251).
  */
 import * as Schema from "effect/Schema"
+import type * as PageNavigation from "../../PageNavigation.ts"
+import * as Reason from "../../Reason.ts"
 import type * as Snapshot from "../../Snapshot.ts"
+import * as Keys from "../keys.ts"
 import * as Secrets from "../secrets.ts"
+import * as ToolkitImpl from "../toolkit.ts"
 import * as Tools from "../tools.ts"
 
 /** A popup a command opened, by its name and its opener's as the command ran. */
@@ -40,6 +46,15 @@ export type ToolStep<K extends Tools.ToolName = Tools.ToolName> = {
 }[K]
 
 /** A command the session ran, as the test repeats it, or how it came to know a page no command opened. */
+/**
+ * The options a recorded navigation's `goto` is written with: the toolkit waits for `domContentLoaded` unless told
+ * otherwise and `Page.goto` returns at commit, so the test waits as the session did.
+ */
+const waited = (waitUntil: PageNavigation.LoadState | undefined) => {
+  const resolved = waitUntil ?? ToolkitImpl.defaultWaitUntil
+  return resolved === "commit" ? "" : `, { waitUntil: ${JSON.stringify(resolved)} }`
+}
+
 export type Step =
   | {
     readonly _tag: "Viewport"
@@ -50,6 +65,8 @@ export type Step =
     readonly _tag: "NewPage"
     readonly page: string
     readonly url: string | undefined
+    /** How far its navigation waited, when it was told; the toolkit's default otherwise. */
+    readonly waitUntil?: PageNavigation.LoadState | undefined
     /** The popups it opened, such as one its page's first document opened. */
     readonly popups?: ReadonlyArray<Opened> | undefined
   }
@@ -113,14 +130,31 @@ const namedPages = (steps: ReadonlyArray<Step>): ReadonlySet<string> => {
   return named
 }
 
-/** Names as a sentence lists them: `a`, `a and b`, `a, b and c`. */
+/** Names as a sentence lists them: `a`, `a and b`, `a, b, and c`. */
 const listed = (names: ReadonlyArray<string>) =>
-  names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`
+  names.length < 3 ? names.join(" and ") : `${names.slice(0, -1).join(", ")}, and ${names.at(-1)}`
 
 /** Where the session's browser came from, as the test's layer names it. */
 export type Browser =
-  | { readonly _tag: "Launch"; readonly backend: "chromium" | "firefox" | "webkit"; readonly executablePath: string }
-  | { readonly _tag: "Attach"; readonly backend: "chromium" | "bidi" | "webkit"; readonly endpoint: string }
+  | {
+    readonly _tag: "Launch"
+    readonly backend: "chromium" | "firefox" | "webkit"
+    readonly executablePath: string
+    /** The arguments the session added to the browser's command line, when it added any. */
+    readonly args?: ReadonlyArray<string> | undefined
+    /** `false` when the session showed the browser's window. */
+    readonly headless?: false | undefined
+  }
+  | {
+    readonly _tag: "Attach"
+    readonly backend: "chromium" | "bidi" | "webkit"
+    /** The endpoint the session connects to. */
+    readonly endpoint: string
+    /** The endpoint as `--attach` gave it, when the session connects to another: a BiDi one it added `/session` to. */
+    readonly supplied?: string | undefined
+    /** The variable that held the endpoint, when `--attach-env` named one: nothing written or printed may hold it. */
+    readonly variable?: string | undefined
+  }
 
 const quote = (text: string) => JSON.stringify(text)
 
@@ -128,18 +162,37 @@ const quote = (text: string) => JSON.stringify(text)
 const literal = (text: string) =>
   JSON.stringify(text).slice(1, -1).replace(/\\"/g, `"`).replace(/`|\$\{/g, (match) => `\\${match}`)
 
-/**
- * A session's context's focus: emulated where the backend has focus emulation, which WebDriver BiDi and stock
- * WebKit haven't, so every page keeps rendering while another is in front (QUIRKS.md, Q19). Stock WebKit's pages are
- * windows of their own. The daemon and the exported test agree.
- */
-export const focusFor = (browser: Browser): "emulated" | "system" =>
-  browser.backend === "chromium" ? "emulated" : "system"
-
 /** Whether a session launches WebKit, which reaches its browser over TCP. */
 const launchesWebKit = (browser: Browser) => browser._tag === "Launch" && browser.backend === "webkit"
 
 const isRef = Schema.is(Tools.Ref)
+
+/** Whether a snapshot node is an iframe, whose children are its frame's tree. */
+const isFrame = (node: Snapshot.Node): boolean => node.role._tag === "Aria" && node.role.role === "iframe"
+
+/** A snapshot's iframe nodes, in the depth-first order the snapshot walks them, with or without refs inside. */
+const framesOf = (root: Snapshot.Node): ReadonlyArray<Snapshot.Node> => {
+  const frames: Array<Snapshot.Node> = []
+  const visit = (node: Snapshot.Node) => {
+    if (isFrame(node)) frames.push(node)
+    node.children.forEach(visit)
+  }
+  visit(root)
+  return frames
+}
+
+/** The refs of an iframe's own document: its frame's tree, without the trees of the frames inside it. */
+const ownRefs = (iframe: Snapshot.Node): ReadonlyArray<string> => {
+  const refs: Array<string> = []
+  const visit = (node: Snapshot.Node) => {
+    for (const child of node.children) {
+      if (child.ref._tag === "Some") refs.push(child.ref.value)
+      if (!isFrame(child)) visit(child)
+    }
+  }
+  visit(iframe)
+  return refs
+}
 
 /**
  * A target as a query on its page, such as `getByRole("button")`; a ref as its snapshot named it. The test puts the
@@ -166,17 +219,42 @@ export const queryOf = (
     }
     if (node.role.evidence.includes("password")) {
       if (name === undefined && isRef(target)) return "locator(\"input[type=password]\")"
+      // A frame's ref prefix is the recording page's, which a replay page doesn't give again: the frame is found by
+      // its iframe's place among the snapshot's iframes, in the order the snapshot walks them
+      const frame = snapshot === undefined
+        ? -1
+        : framesOf(snapshot.root).findIndex((iframe) => ownRefs(iframe).includes(target))
       // Match computed names, or unnamed framed controls, without choosing a first match.
       return `pipe((page) => Effect.gen(function*() {
           let matches = page.locator(":not(*)")
           yield* Expect.that(page.snapshot().pipe(Effect.flatMap((snapshot) => Effect.gen(function*() {
             let found = false
-            let documentPrefix
-            for (const [ref, node] of snapshot.refs) {
+            let documentPrefix${
+        name === undefined
+          ? `
+            // The nodes of the document of the snapshot's iframe at the recorded place, without its frames' trees
+            const frames = []
+            const walk = [snapshot.root]
+            for (let node = walk.pop(); node !== undefined; node = walk.pop()) {
+              if (node.role._tag === "Aria" && node.role.role === "iframe") frames.push(node)
+              walk.push(...[...node.children].reverse())
+            }
+            const candidates = []
+            const inside = frames[${frame}] === undefined ? [] : [...frames[${frame}].children]
+            for (let node = inside.pop(); node !== undefined; node = inside.pop()) {
+              candidates.push(node)
+              if (!(node.role._tag === "Aria" && node.role.role === "iframe")) inside.push(...node.children)
+            }`
+          : `
+            const candidates = snapshot.refs.values()`
+      }
+            for (const node of candidates) {
+              if (node.ref._tag !== "Some") continue
+              const ref = node.ref.value
               if (node.role._tag === "Inferred" && node.role.evidence.includes("password") &&
                 ${
         name === undefined
-          ? `node.name._tag === "None" && ref.startsWith(${quote(target.slice(0, target.indexOf("e")) + "e")})`
+          ? `node.name._tag === "None"`
           : `node.name._tag !== "None" && node.name.value === ${quote(name)}`
       }) {
                 const prefix = ref.slice(0, ref.indexOf("e"))
@@ -193,7 +271,7 @@ export const queryOf = (
           }))), Condition.make(${
         quote(
           name === undefined
-            ? `an unnamed password control in recorded snapshot frame ${target.slice(0, target.indexOf("e"))}`
+            ? `an unnamed password control in the document of the snapshot's iframe ${frame + 1}`
             : "a password control with the recorded accessible name"
         )
       }, (found) => found))
@@ -281,7 +359,32 @@ const imports: Readonly<Record<string, string>> = {
   StorageState: "StorageState"
 }
 
-/** The test file, and what each of its placeholders stands for, which `export test` lists. */
+/**
+ * Whether the test file can hold an endpoint, given as `--attach` was: one that parses, with `//` right after its
+ * scheme, no username or password, and no `?` or `#` anywhere, even with nothing after it. Any other may hold a
+ * credential. The text itself is read for all but the username and password, since parsing adds a missing `//` and
+ * drops an empty query or fragment. A token in the path isn't recognized.
+ */
+const isPublic = (supplied: string): boolean => {
+  const url = URL.parse(supplied)
+  return url !== null && url.username === "" && url.password === "" &&
+    /^\s*[a-z][a-z\d+.-]*:\/\//i.test(supplied) && !/[?#]/.test(supplied)
+}
+
+/** The variable the test reads its browser's endpoint from: one that holds none of the session's secrets. */
+const endpointVariableOf = (secrets: Readonly<Record<string, string>>): string => {
+  const taken = new Set(Object.values(secrets))
+  const name = "BROWSER_WS_ENDPOINT"
+  if (!taken.has(name)) return name
+  let n = 2
+  while (taken.has(`${name}_${n}`)) n++
+  return `${name}_${n}`
+}
+
+/**
+ * The test file, what each of its placeholders stands for, and the variable it reads its browser's endpoint from when
+ * the file can't hold that, both of which `export test` lists.
+ */
 export const render = (options: {
   readonly name: string
   readonly browser: Browser
@@ -293,11 +396,14 @@ export const render = (options: {
   readonly userDataDir?: string | undefined
   readonly viewport?: { readonly width: number; readonly height: number } | undefined
   readonly steps: ReadonlyArray<Step>
-}): { readonly text: string; readonly placeholders: ReadonlyArray<string> } => {
+}): {
+  readonly text: string
+  readonly placeholders: ReadonlyArray<string>
+  readonly endpointVariable: string | undefined
+} => {
   const used = new Set<string>(["Browser"])
   const placeholders: Array<string> = []
   const contextOptions = [
-    focusFor(options.browser) === "emulated" ? `focus: "emulated"` : undefined,
     options.viewport === undefined
       ? undefined
       : `emulation: { viewport: { width: ${options.viewport.width}, height: ${options.viewport.height} } }`
@@ -490,7 +596,7 @@ export const render = (options: {
       const page = declare(step.page)
       body.push(`const ${page} = yield* context.newPage`)
       popups.declared()
-      if (step.url !== undefined) body.push(`yield* ${page}.goto(${revealed(step.url)})`)
+      if (step.url !== undefined) body.push(`yield* ${page}.goto(${revealed(step.url)}${waited(step.waitUntil)})`)
       popups.after()
       continue
     }
@@ -550,11 +656,13 @@ export const render = (options: {
         const opened = declare(opens!)
         body.push(`const ${opened} = yield* context.newPage`)
         popups.declared()
-        if (step.params.url !== undefined) body.push(`yield* ${opened}.goto(${revealed(step.params.url)})`)
+        if (step.params.url !== undefined) {
+          body.push(`yield* ${opened}.goto(${revealed(step.params.url)}${waited(step.params.waitUntil)})`)
+        }
         break
       }
       case "goto":
-        body.push(`yield* ${page}.goto(${revealed(step.params.url)})`)
+        body.push(`yield* ${page}.goto(${revealed(step.params.url)}${waited(step.params.waitUntil)})`)
         break
       case "back":
         body.push(`yield* ${page}.back()`)
@@ -565,13 +673,19 @@ export const render = (options: {
       case "fill":
         body.push(`yield* ${target}.fill(${filled(step.params.value)})`)
         break
-      case "press":
+      case "press": {
+        // A chord the session pressed, such as Meta+k, is its key with the library's modifiers held
+        const chord = Keys.chord(step.params.key)
+        const pressed = chord instanceof Reason.InvalidInput || chord.modifiers.length === 0
+          ? quote(step.params.key)
+          : `${quote(chord.key)}, { modifiers: [${chord.modifiers.map(quote).join(", ")}] }`
         body.push(
           step.params.target === undefined
-            ? `yield* ${page}.keyboard.press(${quote(step.params.key)})`
-            : `yield* ${target}.press(${quote(step.params.key)})`
+            ? `yield* ${page}.keyboard.press(${pressed})`
+            : `yield* ${target}.press(${pressed})`
         )
         break
+      }
       case "select":
         body.push(
           `yield* ${target}.selectOption([${
@@ -666,11 +780,34 @@ export const render = (options: {
     : options.browser.backend === "webkit"
     ? { module: "webkit", name: "WebKit" }
     : { module: "bidi", name: "Bidi" }
+  const attachedTo = options.browser._tag === "Attach" ? options.browser : undefined
+  const endpointVariable = attachedTo === undefined ||
+      (attachedTo.variable === undefined && isPublic(attachedTo.supplied ?? attachedTo.endpoint))
+    ? undefined
+    : endpointVariableOf(options.secrets)
+  if (endpointVariable !== undefined) used.add("Config").add("Redacted")
+  // The session adds /session to a BiDi endpoint given without a path, which Bidi.layerConnect takes as it is
+  const endpointPath = attachedTo?.backend === "bidi" && URL.parse(attachedTo.endpoint)?.pathname === "/session"
+    ? ", with the path /session"
+    : ""
+  const connect = (endpoint: string) =>
+    `${layer.name}.${attachedTo?.backend === "webkit" ? "layerAttach" : "layerConnect"}(${endpoint})`
   const browserLayer = options.browser._tag === "Launch"
-    ? `${layer.name}.layer({ executablePath: ${quote(options.browser.executablePath)} })`
-    : `${layer.name}.${options.browser.backend === "webkit" ? "layerAttach" : "layerConnect"}(${
-      quote(options.browser.endpoint)
-    })`
+    ? `${layer.name}.layer({ ${
+      [
+        `executablePath: ${quote(options.browser.executablePath)}`,
+        ...(options.browser.args === undefined ? [] : [`args: [${options.browser.args.map(quote).join(", ")}]`]),
+        ...(options.browser.headless === undefined ? [] : ["headless: false"])
+      ].join(", ")
+    } })`
+    : endpointVariable === undefined
+    ? connect(quote(options.browser.endpoint))
+    : [
+      `Layer.unwrap(Effect.gen(function*() {`,
+      `  const endpoint = yield* Config.Redacted(${quote(endpointVariable)})`,
+      `  return ${connect("Redacted.value(endpoint)")}`,
+      `}))`
+    ].join("\n")
   const library = [...used].filter((each) => each !== "Config" && each !== "Redacted").map((each) =>
     imports[each] ?? each
   ).sort()
@@ -701,6 +838,9 @@ export const render = (options: {
       ? [`import { SocketConnector } from "@usestrider/browser/protocol"`]
       : []),
     ``,
+    ...(endpointVariable === undefined ? [] : [
+      `// Set ${endpointVariable} to the endpoint the session attached to${endpointPath}: it may hold a credential, so it isn't written here`
+    ]),
     launchesWebKit(options.browser)
       ? `const browser = ${browserLayer}.pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, SocketConnector.layer((endpoint) => NodeSocket.makeNet({ host: endpoint.host, port: endpoint.port })))))`
       : options.browser._tag === "Attach"
@@ -717,5 +857,5 @@ export const render = (options: {
     `})`,
     ``
   ]
-  return { text: lines.join("\n"), placeholders }
+  return { text: lines.join("\n"), placeholders, endpointVariable }
 }

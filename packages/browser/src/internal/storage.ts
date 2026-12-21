@@ -4,10 +4,14 @@
  * A change acts once: a scope doesn't undo it.
  *
  * - **A cookie's `sameSite`** is `None` where the cookie didn't say, since the browsers' defaults differ; WebKit
- *   reports `Lax` for it. `priority` is Chromium's alone, and only CDP reports a partition.
- * - **`remove`** sets each match again with an expiry in the past, which every backend removes.
+ *   reports `Lax` for it. `set` without one leaves it unset too, so a listed cookie sets back unchanged.
+ *   `priority` is Chromium's alone, and only CDP reports a partition.
+ * - **`remove`** reads the jar, filters it by the match, and has the adapter delete each cookie that matches, in its
+ *   own partition.
  * - **`listFor`** filters the context's cookies as a top-level request to the URL would send them: by domain, path,
- *   `Secure` and expiry, and a partitioned cookie only in its own top-level site.
+ *   `Secure` and expiry, and a partitioned cookie only in its own top-level site. `Secure` admits an `https:` or `wss:`
+ *   URL, and any URL to a local host, as the browsers do: `localhost`, a host under it, either with a final dot,
+ *   127.0.0.0/8 and `[::1]`.
  */
 import * as DateTime from "effect/DateTime"
 import * as Effect from "effect/Effect"
@@ -18,7 +22,7 @@ import * as Result from "effect/Result"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as CookieJar from "../CookieJar.ts"
 import type * as Deadline from "../Deadline.ts"
-import type * as Diagnostics from "../Diagnostics.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as OriginStorage from "../OriginStorage.ts"
 import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
@@ -28,12 +32,20 @@ import type * as Adapter from "./adapter.ts"
 import * as Evaluation from "./evaluation.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
 
 // ── Cookies ───────────────────────────────────────────────────────────────────────────────────────────────
 
-const cookieError = (operation: string, reason: CookieJar.CookieJarErrorReason, id: Diagnostics.OperationId) =>
-  new CookieJar.CookieJarError({ operation, reason, diagnostics: Operation.diagnostics(id) })
+const cookieError = (operation: string, reason: CookieJar.CookieJarErrorReason, id: Diagnostics.OperationId) => {
+  const error = new CookieJar.CookieJarError({ operation, reason, diagnostics: Operation.diagnostics(id) })
+  return Redaction.hasErrorMessage(reason)
+    ? Redaction.withErrorMessage(
+      error,
+      (p) => `${operation}: ${Redaction.errorMessage(reason, reason.message, p)}`
+    )
+    : error
+}
 
 /** An adapter's failure, as a cookie jar's: a context that ended is `TargetGone` (QUIRKS.md, Q131). */
 const cookieFailure = (runtime: Runtime.Runtime, operation: string, id: Diagnostics.OperationId) =>
@@ -96,29 +108,45 @@ const defaultPath = (pathname: string) => {
 }
 
 /** A cookie to set, as the adapter takes it, or why it can't be one. */
-const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput => {
+const fromInput = (input: CookieJar.Input, preset: Diagnostics.Preset): Adapter.Cookie | Reason.InvalidInput => {
   const invalid = (field: string, expected: string, hint: string) =>
     new Reason.InvalidInput({ input: field, expected, hint })
-  if (input.name === "" || /[\s;=,]/.test(input.name)) {
-    return invalid("name", "a cookie name, without whitespace, ;, = or ,", `${JSON.stringify(input.name)} isn't one`)
+  if (/[\s;=,]/.test(input.name)) {
+    return invalid("name", "a cookie name, without whitespace, ;, =, or ,", `${JSON.stringify(input.name)} isn't one`)
   }
   const value = Redacted.isRedacted(input.value) ? input.value : Redacted.make(input.value)
   if (/[;\r\n]/.test(Redacted.value(value))) {
     return invalid("value", "a cookie value, without ; or a line break", "It has one")
   }
+  // A browser ignores a cookie whose name and value are both empty, so it could never be stored
+  if (input.name === "" && Redacted.value(value) === "") {
+    return invalid("value", "a value, for a cookie with an empty name", "Both are empty")
+  }
   let domain: string
   let path: string
-  if (input.scope._tag === "Url") {
-    const parsed = HttpUrl.fromString(input.scope.url)
+  let secure = input.secure ?? false
+  const scope = input.scope
+  const rawUrl = scope.url
+  if (rawUrl !== undefined) {
+    const parsed = typeof rawUrl === "string" ? HttpUrl.fromString(rawUrl) : Result.fail(undefined)
     if (Result.isFailure(parsed)) {
-      return invalid("scope", "an absolute URL", `${JSON.stringify(input.scope.url)} doesn't parse`)
+      const make = (p: Diagnostics.Preset) =>
+        invalid("scope", "an http or https URL", `${Redaction.describeUrl(rawUrl, p)} doesn't parse`)
+      return Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset)
     }
     const url = parsed.success
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      const make = (p: Diagnostics.Preset) =>
+        invalid("scope", "an http or https URL", `${Redaction.describeUrl(rawUrl, p)} isn't one`)
+      return Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset)
+    }
     domain = url.hostname
     path = defaultPath(url.pathname)
+    // A cookie for an https URL is Secure unless the caller says otherwise, so SameSite=None, which needs Secure, is kept
+    secure = input.secure ?? url.protocol === "https:"
   } else {
-    domain = input.scope.domain
-    path = input.scope.path
+    domain = scope.domain ?? ""
+    path = scope.path ?? ""
     if (domain === "" || !path.startsWith("/")) {
       return invalid("scope", "a domain and a path starting with /", `${domain}${path} isn't one`)
     }
@@ -129,6 +157,10 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
     if (Option.isNone(when)) return invalid("expires", "a date", "It isn't one")
     expires = Option.some(DateTime.toEpochMillis(when.value) / 1000)
   }
+  // Every browser refuses a SameSite=None cookie that isn't Secure, so it could never be stored
+  if (input.sameSite === "none" && !secure) {
+    return invalid("sameSite", "\"lax\" or \"strict\", for a cookie that isn't Secure", "SameSite=None needs Secure")
+  }
   const partition = input.partitionKey
   return {
     name: input.name,
@@ -137,8 +169,8 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
     path,
     expires,
     httpOnly: input.httpOnly ?? false,
-    secure: input.secure ?? false,
-    sameSite: Option.some(capitalized(input.sameSite ?? "lax")),
+    secure,
+    sameSite: Option.map(Option.fromUndefinedOr(input.sameSite), capitalized),
     partitionKey: partition === undefined || partition._tag === "Unpartitioned"
       ? Option.none()
       : Option.some({ topLevelSite: partition.topLevelSite, crossSiteAncestor: partition.crossSiteAncestor }),
@@ -155,11 +187,22 @@ const pathMatches = (requestPath: string, cookiePath: string) =>
   requestPath === cookiePath ||
   (requestPath.startsWith(cookiePath) && (cookiePath.endsWith("/") || requestPath[cookiePath.length] === "/"))
 
+/**
+ * Whether a URL is a secure context's, to which browsers send `Secure` cookies: an `https:` or `wss:` URL, or any URL
+ * to a local host, which is `localhost`, a host under `localhost`, either written with a final dot, 127.0.0.0/8 or
+ * `[::1]`.
+ */
+const secure = (url: URL) => {
+  if (url.protocol === "https:" || url.protocol === "wss:") return true
+  const host = url.hostname.endsWith(".") ? url.hostname.slice(0, -1) : url.hostname
+  return host === "localhost" || host.endsWith(".localhost") || host === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(host)
+}
+
 /** Whether a top-level request to `url` sends the cookie. */
 const sends = (url: URL, cookie: CookieJar.Cookie, now: number) => {
   if (!domainMatches(url.hostname, cookie.domain)) return false
   if (!pathMatches(url.pathname === "" ? "/" : url.pathname, cookie.path)) return false
-  if (cookie.secure && url.protocol !== "https:" && url.protocol !== "wss:") return false
+  if (cookie.secure && !secure(url)) return false
   if (Option.isSome(cookie.expires) && DateTime.toEpochMillis(cookie.expires.value) <= now) return false
   if (cookie.partitionKey._tag === "Partitioned") {
     // A partitioned cookie is sent only in its own top-level site, which a top-level request is in
@@ -170,9 +213,47 @@ const sends = (url: URL, cookie: CookieJar.Cookie, now: number) => {
   return true
 }
 
+/**
+ * Whether a field of a cookie matches: any value when the match doesn't give one, a pattern by testing a copy of it
+ * without `g` or `y`, so neither the caller's `lastIndex` nor one cookie's test affects another's, and a string by
+ * `exact`.
+ */
+const matches = (
+  wanted: string | RegExp | undefined,
+  value: string,
+  exact: (wanted: string) => boolean
+) => {
+  if (wanted === undefined) return true
+  if (typeof wanted === "string") return exact(wanted)
+  // A sticky pattern matches only at the start, as it would from a `lastIndex` of 0
+  const source = wanted.sticky ? `^(?:${wanted.source})` : wanted.source
+  return new RegExp(source, wanted.flags.replace(/[gy]/g, "")).test(value)
+}
+
+/**
+ * Whether a cookie is in the partition a match names. An absent `crossSiteAncestor` is false on both sides, as
+ * setting a cookie reads it, so a key removes the partition it sets.
+ */
+const samePartition = (wanted: CookieJar.PartitionKey, key: Adapter.Cookie["partitionKey"]) =>
+  Option.match(key, {
+    onNone: () => wanted._tag === "Unpartitioned",
+    onSome: (key) =>
+      wanted._tag === "Partitioned" && key.topLevelSite === wanted.topLevelSite &&
+      Option.getOrElse(key.crossSiteAncestor, () => false) ===
+        Option.getOrElse(wanted.crossSiteAncestor, () => false)
+  })
+
 /** A context's cookies. */
-export const cookieJar = (runtime: Runtime.Runtime, context: UserContext.Id): CookieJar.CookieJar => {
+export const cookieJar = (
+  runtime: Runtime.Runtime,
+  context: UserContext.Id,
+  recordCookie?: ((cookie: Adapter.Cookie) => void) | undefined
+): CookieJar.CookieJar => {
   const adapter = runtime.model.adapter
+  const setCookies = recordCookie === undefined ?
+    adapter.setCookies :
+    (context: UserContext.Id, cookies: ReadonlyArray<Adapter.Cookie>) =>
+      Effect.sync(() => cookies.forEach(recordCookie)).pipe(Effect.andThen(adapter.setCookies(context, cookies)))
   const list = (operation: string, id: Diagnostics.OperationId) =>
     adapter.cookies(context).pipe(
       Effect.map((cookies) => cookies.map(fromAdapter)),
@@ -187,17 +268,20 @@ export const cookieJar = (runtime: Runtime.Runtime, context: UserContext.Id): Co
     },
     listFor: Operation.fn("CookieJar.listFor", attributes)(function*(url: Url.Url | string) {
       const { id } = yield* Operation.record
-      const result = HttpUrl.fromString(url)
+      const result = typeof url === "string" ? HttpUrl.fromString(url) : Result.fail(undefined)
       if (Result.isFailure(result)) {
-        return yield* Effect.fail(cookieError(
-          "CookieJar.listFor",
-          new Reason.InvalidInput({
-            input: "url",
-            expected: "an absolute URL",
-            hint: `${JSON.stringify(url)} doesn't parse`
-          }),
-          id
-        ))
+        const preset = yield* Diagnostics.CurrentPreset
+        const make = (p: Diagnostics.Preset) =>
+          cookieError(
+            "CookieJar.listFor",
+            new Reason.InvalidInput({
+              input: "url",
+              expected: "an absolute URL",
+              hint: `${Redaction.describeUrl(url, p)} doesn't parse`
+            }),
+            id
+          )
+        return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
       }
       const parsed = result.success
       const now = Date.now()
@@ -205,26 +289,51 @@ export const cookieJar = (runtime: Runtime.Runtime, context: UserContext.Id): Co
     }),
     set: Operation.fn("CookieJar.set", attributes)(function*(input: CookieJar.Input) {
       const { id } = yield* Operation.record
-      const cookie = fromInput(input)
+      const preset = yield* Diagnostics.CurrentPreset
+      const cookie = fromInput(input, preset)
       if (cookie instanceof Reason.InvalidInput) return yield* Effect.fail(cookieError("CookieJar.set", cookie, id))
-      if (Option.isSome(cookie.partitionKey)) yield* requirePartitions(runtime, "CookieJar.set", id)
-      yield* adapter.setCookies(context, [cookie]).pipe(Effect.mapError(cookieFailure(runtime, "CookieJar.set", id)))
+      if (Option.isSome(cookie.partitionKey)) {
+        yield* requirePartitions(runtime, "CookieJar.set", id, cookie.partitionKey.value.crossSiteAncestor)
+      }
+      if (cookie.name === "") {
+        yield* requireCookies(runtime, "cookies.nameless", "can't set a cookie with an empty name", "CookieJar.set", id)
+      }
+      yield* setCookies(context, [cookie]).pipe(Effect.mapError(cookieFailure(runtime, "CookieJar.set", id)))
     }),
     remove: Operation.fn("CookieJar.remove", attributes)(function*(match: CookieJar.Match) {
       const { id } = yield* Operation.record
-      const matching = (yield* adapter.cookies(context).pipe(
+      const wanted = match.partitionKey
+      let within: string | undefined
+      if (wanted !== undefined) {
+        yield* requirePartitions(
+          runtime,
+          "CookieJar.remove",
+          id,
+          wanted._tag === "Partitioned" ? wanted.crossSiteAncestor : Option.none()
+        )
+        // Where the backend's list doesn't say which partition a cookie is in, it lists one partition instead, so
+        // no cookie can be matched as unpartitioned
+        if (!(yield* reportsPartitions(runtime))) {
+          if (wanted._tag === "Unpartitioned") yield* requireReported(runtime, "CookieJar.remove", id)
+          else within = wanted.topLevelSite
+        }
+      }
+      const fields = (cookie: Adapter.Cookie) =>
+        matches(match.name, cookie.name, (name) => cookie.name === name) &&
+        matches(match.domain, cookie.domain, (domain) => cookie.domain === domain || cookie.domain === `.${domain}`) &&
+        matches(match.path, cookie.path, (path) => cookie.path === path)
+      const listed = (yield* adapter.cookies(context, within).pipe(
         Effect.mapError(cookieFailure(runtime, "CookieJar.remove", id))
-      )).filter((cookie) =>
-        cookie.name === match.name &&
-        (match.domain === undefined || cookie.domain === match.domain || cookie.domain === `.${match.domain}`) &&
-        (match.path === undefined || cookie.path === match.path)
-      )
+      )).filter(fields)
+      // A cookie in that list with no partition may be the top-level site's own: removing it could be wrong either way
+      if (within !== undefined && listed.some((cookie) => Option.isNone(cookie.partitionKey))) {
+        yield* requireReported(runtime, "CookieJar.remove", id)
+      }
+      const matching = listed.filter((cookie) => wanted === undefined || samePartition(wanted, cookie.partitionKey))
       if (matching.length === 0) return
-      // An expiry in the past removes it on every backend
-      yield* adapter.setCookies(
-        context,
-        matching.map((cookie) => ({ ...cookie, value: Redacted.make(""), expires: Option.some(1) }))
-      ).pipe(Effect.mapError(cookieFailure(runtime, "CookieJar.remove", id)))
+      yield* adapter.deleteCookies(context, matching).pipe(
+        Effect.mapError(cookieFailure(runtime, "CookieJar.remove", id))
+      )
     }),
     get clear() {
       return Effect.flatMap(
@@ -235,20 +344,70 @@ export const cookieJar = (runtime: Runtime.Runtime, context: UserContext.Id): Co
   }
 }
 
-/** Fails with `Unsupported` where the backend can't set a partitioned cookie (`cookies.partitioned`). */
-const requirePartitions = (runtime: Runtime.Runtime, operation: string, id: Diagnostics.OperationId) =>
+/** Fails with `Unsupported` where the backend's capability table says it lacks a cookie capability. */
+const requireCookies = (
+  runtime: Runtime.Runtime,
+  capability: string,
+  lacks: string,
+  operation: string,
+  id: Diagnostics.OperationId
+) =>
   Effect.flatMap(SubscriptionRef.get(runtime.model.adapter.capabilities), (capabilities) => {
-    const entry = capabilities.entries.find((each) => each.name === "cookies.partitioned")
+    const entry = capabilities.entries.find((each) => each.name === capability)
     return entry === undefined || entry.status !== "unsupported" ? Effect.void : Effect.fail(cookieError(
       operation,
       new Reason.Unsupported({
-        capability: "cookies.partitioned",
+        capability,
         backend: runtime.backend,
-        hint: entry.limitations.join("; ") || `${runtime.backend} can't set a partitioned cookie`
+        hint: entry.limitations.join("; ") || `${runtime.backend} ${lacks}`
       }),
       id
     ))
   })
+
+/**
+ * Fails with `Unsupported` where the backend can't set a partitioned cookie (`cookies.partitioned`), or one whose
+ * partition has a cross-site ancestor (`cookies.partitioned.crossSiteAncestor`).
+ */
+const requirePartitions = (
+  runtime: Runtime.Runtime,
+  operation: string,
+  id: Diagnostics.OperationId,
+  crossSiteAncestor: Option.Option<boolean>
+) =>
+  requireCookies(runtime, "cookies.partitioned", "can't set a partitioned cookie", operation, id).pipe(
+    Effect.andThen(
+      Option.getOrElse(crossSiteAncestor, () => false)
+        ? requireCookies(
+          runtime,
+          "cookies.partitioned.crossSiteAncestor",
+          "can't set a partition with a cross-site ancestor",
+          operation,
+          id
+        )
+        : Effect.void
+    )
+  )
+
+/** Whether the backend's cookie list says which partition each cookie is in (`cookies.partitioned.reported`). */
+const reportsPartitions = (runtime: Runtime.Runtime) =>
+  Effect.map(
+    SubscriptionRef.get(runtime.model.adapter.capabilities),
+    (capabilities) =>
+      capabilities.entries.every((entry) =>
+        entry.name !== "cookies.partitioned.reported" || entry.status !== "unsupported"
+      )
+  )
+
+/** Fails with `Unsupported` where the backend's cookie list doesn't say which partition a cookie is in. */
+const requireReported = (runtime: Runtime.Runtime, operation: string, id: Diagnostics.OperationId) =>
+  requireCookies(
+    runtime,
+    "cookies.partitioned.reported",
+    "doesn't say which partition a listed cookie is in",
+    operation,
+    id
+  )
 
 // ── Origin storage ────────────────────────────────────────────────────────────────────────────────────────
 
@@ -267,7 +426,7 @@ const storageFailure = (operation: string, record: Operation.Record) =>
     return record.timeout(
       record.dispatch._tag === "MayHaveBeenSent"
         ? Option.some("The page didn't answer before the deadline; a write may have happened")
-        : Option.none()
+        : Option.fromUndefinedOr(failure.hint)
     )
   }
   const reason = failure.reason

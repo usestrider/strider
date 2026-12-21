@@ -45,6 +45,7 @@ for (const browser of ["chromium", "firefox"] as const) {
                 )
                 const { transport } = yield* (browser === "chromium"
                   ? ChromiumLauncher.launch({
+                    startupWindow: true,
                     executablePath: chromium.executable,
                     args: ["--ignore-certificate-errors"]
                   })
@@ -286,13 +287,14 @@ describe("stock WebKit proxy feasibility", () => {
               })
               const refused = yield* adapter.createUserContext({
                 proxy: Option.some({
+                  scheme: "http",
                   server: local.address,
                   bypass: [],
                   credentials: { username: "proxy-user", password: Redacted.make("fixture-secret") }
                 }),
                 acceptInsecureCerts: false
               }).pipe(Effect.flip)
-              assert(refused.reason._tag === "Unsupported")
+              assert("reason" in refused && refused.reason._tag === "Unsupported", String(refused))
               assert.strictEqual(refused.reason.capability, "userContexts.proxy.credentials")
               const context = mode === "environment"
                 ? yield* adapter.createUserContext({ proxy: Option.none(), acceptInsecureCerts: true })
@@ -301,7 +303,7 @@ describe("stock WebKit proxy feasibility", () => {
               const navigation = yield* adapter.navigate(
                 page,
                 `${mode === "flag" ? origin.origin : origin.origin.replace("127.0.0.1", "proxy.test")}/direct`,
-                { referrer: Option.none() }
+                { referrer: Option.none(), referrerPolicy: Option.none() }
               )
               const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
               console.log(`WebKit ${mode}: ${JSON.stringify({ outcome: ended.outcome, requests: local.requests })}`)
@@ -314,7 +316,8 @@ describe("stock WebKit proxy feasibility", () => {
                   local.requests.some((request) => request.url.includes("proxy.test") && request.method === "GET")
                 )
                 const tlsNavigation = yield* adapter.navigate(page, secure.origin.replace("127.0.0.1", "proxy.test"), {
-                  referrer: Option.none()
+                  referrer: Option.none(),
+                  referrerPolicy: Option.none()
                 })
                 const tlsEnded = yield* facts.when("NavigationEnded", (fact) => fact.navigation === tlsNavigation)
                 assert.strictEqual(tlsEnded.outcome._tag, "Committed")
@@ -322,7 +325,8 @@ describe("stock WebKit proxy feasibility", () => {
                   local.requests.some((request) => request.method === "CONNECT" && request.url.includes("proxy.test"))
                 )
                 const directNavigation = yield* adapter.navigate(page, `${origin.crossSite}/bypassed`, {
-                  referrer: Option.none()
+                  referrer: Option.none(),
+                  referrerPolicy: Option.none()
                 })
                 const directEnded = yield* facts.when("NavigationEnded", (fact) => fact.navigation === directNavigation)
                 assert.strictEqual(directEnded.outcome._tag, "Committed")

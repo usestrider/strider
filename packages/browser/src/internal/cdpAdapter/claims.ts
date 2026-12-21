@@ -6,14 +6,15 @@ import type * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Page from "../../cdp/Page.ts"
 import * as Target from "../../cdp/Target.ts"
+import type * as L1Page from "../../Page.ts"
 import type * as CdpConnection from "../../protocol/CdpConnection.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
-import { contextOf, pageOf, type State } from "./state.ts"
+import { contextOf, pageNow, pageOf, type State } from "./state.ts"
 import { contextFor } from "./tree.ts"
 
-const dialogKind = (value: string): import("../../Page.ts").Prompt["kind"] =>
+const dialogKind = (value: string): L1Page.Prompt["kind"] =>
   value === "alert" || value === "confirm" || value === "prompt" || value === "beforeunload" ? value : "unknown"
 
 export const make = (
@@ -64,7 +65,9 @@ export const make = (
   return {
     browser,
     dismiss: Effect.fnUntraced(function*(id, prompt) {
-      const page = yield* pageOf(state, id)
+      // Answering a prompt already known causes no event the model needs, and that prompt can be what holds up the
+      // page's initial sync, so it doesn't wait for it
+      const page = yield* pageNow(state, id)
       const pending = Array.from(state.obligations.values()).find((entry) =>
         entry._tag === "Prompt" && entry.prompt === prompt && entry.target.page === page
       )
@@ -83,7 +86,7 @@ export const make = (
           flatten: true
         }).pipe(Protocol.on(identity.browser))
         const session = yield* identity.session(sessionId)
-        const found: Array<{ readonly kind: import("../../Page.ts").Prompt["kind"]; readonly message: string }> = []
+        const found: Array<{ readonly kind: L1Page.Prompt["kind"]; readonly message: string }> = []
         const opened = yield* session.subscribe(Page.javascriptDialogOpening)
         yield* Stream.runForEach(opened, (event) =>
           Effect.sync(() => {
@@ -124,7 +127,7 @@ export const make = (
             const gone = reason._tag === "Gone" || (reason._tag === "Protocol" && (
               (reason.error.reason._tag === "Rejected" && reason.error.reason.reason === "NoSuchTarget") ||
               (reason.error.reason._tag === "SessionEnded" &&
-                ["detached", "targetDestroyed", "swapped"].includes(reason.error.reason.why))
+                ["detached", "targetDestroyed", "swapped", "crashed"].includes(reason.error.reason.why))
             ))
             return gone ? Effect.never : Effect.fail(error)
           })

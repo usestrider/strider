@@ -1,0 +1,20 @@
+{
+  "status": "has",
+  "api": [
+    {
+      "module": "Browser",
+      "symbol": "LaunchOptions",
+      "url": "/docs/api/browser/Browser#LaunchOptions"
+    }
+  ],
+  "notes": "The launch's defaultContext takes downloads: { directory }.",
+  "capabilities": [
+    "downloads"
+  ],
+  "id": "option-browsertype-launchpersistentcontext-downloadspath",
+  "upstream": [
+    "method:BrowserType.launchPersistentContext"
+  ],
+  "option": "downloadsPath",
+  "requirements": []
+}

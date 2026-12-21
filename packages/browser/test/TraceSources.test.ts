@@ -19,7 +19,7 @@ import * as Recorders from "../src/internal/recorders.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
 import * as Trace from "../src/internal/trace.ts"
 import * as Tracing from "../src/internal/tracing.ts"
-import * as Target from "../src/Target.ts"
+import type * as Target from "../src/Target.ts"
 
 const file = new URL(import.meta.url).pathname
 const sourcePath = `src/${createHash("sha1").update(file).digest("hex")}.ts`
@@ -35,7 +35,11 @@ const scenario = (run: Effect.Effect<void>, read?: "missing" | "interrupt", page
       }
     } as Model.PageEntry
     const runtime = {
-      model: { page: () => Option.some(page), adapter: { info: { protocol: "cdp" } } },
+      model: {
+        page: () => Option.some(page),
+        contexts: { getUnsafe: () => [] },
+        adapter: { info: { protocol: "cdp" } }
+      },
       fileSystem: Option.some(FileSystem.makeNoop({
         readFile: (path) =>
           read === "interrupt"
@@ -56,7 +60,8 @@ const scenario = (run: Effect.Effect<void>, read?: "missing" | "interrupt", page
       screenshots: "off",
       screencast: "off",
       domSnapshots: false,
-      network: false
+      responseBodyLimit: undefined,
+      scriptBodies: false
     }, yield* Effect.scope)
     yield* run
     yield* trace.exportTrace("/trace.zip")
@@ -354,6 +359,33 @@ it.effect("keeps preconstructed guarded getter and method callers", () =>
         function: name
       })
     }
+  })).pipe(Effect.provide(Browser.layerTest(""))))
+
+it.effect("records the construction caller of a preconstructed Page.goto", () =>
+  Effect.scoped(Effect.gen(function*() {
+    const page = yield* Browser.newPage()
+    const navigate = page.goto("https://example.test/")
+    const { events } = yield* scenario(Effect.asVoid(Effect.exit(navigate)), undefined, page.id)
+    const step = events.find((event) => event.type === "before" && event.title === "Page.goto")
+    assert.isDefined(step)
+    const lines = readFileSync(file, "utf8").split("\n")
+    const line = lines.findIndex((line) => line.includes("const navigate = page.goto("))
+    assert.strictEqual(step.stack?.[0]?.file, file)
+    assert.strictEqual(step.stack[0].line, line + 1)
+  })).pipe(Effect.provide(Browser.layerTest(""))))
+
+it.effect("records the construction caller of a preconstructed Frame.goto", () =>
+  Effect.scoped(Effect.gen(function*() {
+    const page = yield* Browser.newPage()
+    const frame = yield* page.frameById(page.id)
+    const navigate = frame.goto("https://example.test/")
+    const { events } = yield* scenario(Effect.asVoid(Effect.exit(navigate)), undefined, page.id)
+    const step = events.find((event) => event.type === "before" && event.title === "Frame.goto")
+    assert.isDefined(step)
+    const lines = readFileSync(file, "utf8").split("\n")
+    const line = lines.findIndex((line) => line.includes("const navigate = frame.goto("))
+    assert.strictEqual(step.stack?.[0]?.file, file)
+    assert.strictEqual(step.stack[0].line, line + 1)
   })).pipe(Effect.provide(Browser.layerTest(""))))
 
 it("filters both source and distribution library frames before selecting the caller", () => {

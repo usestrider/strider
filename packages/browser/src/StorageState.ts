@@ -1,5 +1,6 @@
 /**
- * A context's saved storage: cookies, `localStorage` and IndexedDB, for each origin and partition.
+ * A context's saved storage: cookies, `localStorage`, IndexedDB, and origin-private files, for each origin and
+ * partition.
  *
  * Export a signed-in context's state with `context.exportStorageState`, save it with the `Json` codec, and start
  * new contexts from it with `UserContext.Options.storageState`. It carries secrets: values are `Redacted` in
@@ -35,7 +36,7 @@ export const IndexedDbDatabase = Schema.Struct({
     })),
     /**
      * Each record's key and value in Strider's JSON-safe encoding, which keeps a `Date`, `RegExp`, `Map`,
-     * `Set`, `ArrayBuffer`, typed array, `bigint`, `undefined` and the numbers JSON can't write.
+     * `Set`, `ArrayBuffer`, typed array, `bigint`, `undefined`, and the numbers JSON can't write.
      */
     records: Schema.Array(Schema.Struct({
       key: Schema.Unknown,
@@ -43,6 +44,39 @@ export const IndexedDbDatabase = Schema.Struct({
     }))
   }))
 })
+
+/**
+ * Schema for one entry of an origin's private file system (OPFS): a directory, or a file and its bytes.
+ *
+ * **Details**
+ *
+ * `path` is relative to the origin's root, its names joined by `/`. An origin's entries are sorted by path, so a
+ * directory comes before what it holds; an empty directory is an entry of its own. A file's bytes are `Redacted`
+ * in memory, and `Json` writes them as base64.
+ *
+ * **Example** (Listing the files a saved state carries)
+ *
+ * ```ts import.meta.vitest
+ * import { StorageState } from "@usestrider/browser"
+ * import { Redacted } from "effect"
+ *
+ * const describe = (entry: typeof StorageState.OpfsEntry.Type) =>
+ *   entry._tag === "File"
+ *     ? `${entry.path}: ${Redacted.value(entry.data).byteLength} bytes`
+ *     : `${entry.path}/`
+ *
+ * const listing = (state: StorageState.StorageState) =>
+ *   state.origins.flatMap((origin) => (origin.opfs ?? []).map(describe))
+ * ```
+ *
+ * @stability unstable
+ * @category schemas
+ * @since 0.1.0
+ */
+export const OpfsEntry = Schema.Union([
+  Schema.TaggedStruct("Directory", { path: Schema.String }),
+  Schema.TaggedStruct("File", { path: Schema.String, data: Schema.Redacted(Schema.Uint8Array) })
+])
 
 /**
  * Schema for one origin's storage within one partition.
@@ -54,6 +88,47 @@ export const IndexedDbDatabase = Schema.Struct({
  * default port. WebKit needs it, because it keys a partition by the top-level origin, port included; Chromium
  * and Firefox key it by site.
  *
+ * Chromium and Firefox also give a frame on the page's own site a partition of its own when a frame above it is on
+ * another site. Such an origin is saved partitioned on its own site, with `crossSiteAncestor` true, and restored
+ * from a frame below a frame on another site. Stock WebKit keys that frame's storage as the site's own, so there a
+ * state with such a partition fails `newContext` and `setStorageState` with `Incompatible` before anything changes.
+ *
+ * `opfs` holds the origin's private file system, where it has entries. It is absent for an origin with none, where
+ * the page exposes no origin-private file system (such as stock WebKit by default), and in a state saved before
+ * Strider carried it.
+ *
+ * **Example** (Saving an origin with a private file)
+ *
+ * ```ts import.meta.vitest
+ * import { StorageState, Url } from "@usestrider/browser"
+ * import { Effect, Redacted, Schema } from "effect"
+ *
+ * const saved = Schema.encodeEffect(StorageState.Json)(
+ *   new StorageState.StorageState({
+ *     cookies: [],
+ *     origins: [{
+ *       origin: Url.Origin.make("https://app.example.com"),
+ *       partition: { _tag: "Unpartitioned" },
+ *       localStorage: [],
+ *       indexedDb: [],
+ *       opfs: [
+ *         { _tag: "Directory", path: "cache" },
+ *         {
+ *           _tag: "File",
+ *           path: "cache/token",
+ *           data: Redacted.make(new TextEncoder().encode("s3cret"))
+ *         }
+ *       ]
+ *     }]
+ *   })
+ * )
+ *
+ * const program = Effect.gen(function*() {
+ *   const json = yield* saved
+ *   yield* Effect.log(json.length)
+ * })
+ * ```
+ *
  * @stability unstable
  * @category schemas
  * @since 0.1.0
@@ -63,7 +138,8 @@ export const OriginState = Schema.Struct({
   partition: CookieJar.PartitionKey,
   topLevelOrigin: Schema.optionalKey(Url.Origin),
   localStorage: Schema.Array(Schema.Tuple([Schema.String, Schema.Redacted(Schema.String)])),
-  indexedDb: Schema.Array(IndexedDbDatabase)
+  indexedDb: Schema.Array(IndexedDbDatabase),
+  opfs: Schema.optionalKey(Schema.Array(OpfsEntry))
 })
 
 /**
@@ -116,12 +192,12 @@ export class StorageState extends Schema.Class<StorageState>("@usestrider/browse
 export const Json = Schema.fromJsonString(Schema.toCodecJson(StorageState))
 
 /**
- * Reason for a storage state the new context can't apply in full, such as partitioned cookies on a backend that
+ * Reason for a storage state the context can't apply in full, such as partitioned cookies on a backend that
  * can't set them.
  *
  * **Details**
  *
- * The context isn't created, so nothing is applied.
+ * Creation refuses before making a context; replacement refuses before changing the existing context's storage.
  *
  * **Example** (Starting signed out when the state doesn't apply)
  *
@@ -156,5 +232,49 @@ export class Incompatible extends Schema.Error<Incompatible>("@usestrider/browse
 }) {
   override get message(): string {
     return `Can't apply ${this.partitions.length} partitions (${this.hint})`
+  }
+}
+
+/**
+ * Reason for a failed storage replacement whose changes may already have begun.
+ *
+ * **Details**
+ *
+ * Cookies and origin storage may already have changed; this reason does not confirm that any change occurred.
+ * No rollback is attempted; pending IndexedDB deletions
+ * may complete later when open connections close. Stop writers and release storage handles before retrying.
+ * Deadlines remain `Deadline.Timeout`, and interruption remains interruption; both can also leave partial changes.
+ *
+ * **Example** (Reporting a partially applied login)
+ *
+ * ```ts import.meta.vitest
+ * import { StorageState, UserContext } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const replace = Effect.fn("replace")(
+ *   function*(context: UserContext.UserContext, state: StorageState.StorageState) {
+ *     yield* context.setStorageState(state).pipe(
+ *       Effect.catchReason(
+ *         "UserContextError",
+ *         "PartiallyApplied",
+ *         (reason) => Effect.logWarning(reason.hint)
+ *       )
+ *     )
+ *   }
+ * )
+ * ```
+ *
+ * @stability unstable
+ * @category reasons
+ * @since 0.1.0
+ */
+export class PartiallyApplied
+  extends Schema.Error<PartiallyApplied>("@usestrider/browser/StorageState/PartiallyApplied")({
+    _tag: Schema.tag("PartiallyApplied"),
+    hint: Schema.String
+  })
+{
+  override get message(): string {
+    return `Storage replacement may be partial; pending database deletions may complete later (${this.hint})`
   }
 }

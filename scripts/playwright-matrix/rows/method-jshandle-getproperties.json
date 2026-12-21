@@ -1,0 +1,23 @@
+{
+  "id": "method-jshandle-getproperties",
+  "upstream": [
+    "method:JSHandle.getProperties"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "JSHandle",
+      "symbol": "JSHandle.properties",
+      "url": "/docs/api/browser/JSHandle#JSHandle.properties"
+    }
+  ],
+  "notes": "JSHandle.properties is a ReadonlyMap of the value's own enumerable string-keyed properties, each a handle in the same realm and the caller's scope; each getter runs once, and a primitive gives an empty map.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/JSHandle.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

@@ -1,0 +1,30 @@
+{
+  "id": "event-websocket-socketerror",
+  "upstream": [
+    "event:WebSocket.socketError"
+  ],
+  "status": "different",
+  "api": [
+    {
+      "module": "NetworkConnection",
+      "symbol": "NetworkConnection.closed",
+      "url": "/docs/api/browser/NetworkConnection#NetworkConnection.closed"
+    }
+  ],
+  "notes": "A WebSocket that fails ends with NetworkConnectionFailed, holding the browser's message, as the reason its closed gives; there is no separate error event.",
+  "capabilities": [],
+  "decision": {
+    "file": "docs/decisions.md",
+    "anchor": "a-connections-failure-is-how-it-ends",
+    "quote": "Rejected: a separate stream of socket errors, as Playwright's `socketerror` event",
+    "revision": "4ef4b5704ca7cc17fb7e565ed619a89d11430a0a"
+  },
+  "audit": {
+    "sources": [
+      "packages/browser/src/NetworkConnection.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": [],
+  "patches": []
+}

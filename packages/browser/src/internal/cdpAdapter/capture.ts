@@ -13,10 +13,12 @@ import * as FiberSet from "effect/FiberSet"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Scope from "effect/Scope"
+import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import * as Accessibility from "../../cdp/Accessibility.ts"
 import * as DOM from "../../cdp/DOM.ts"
 import * as Emulation from "../../cdp/Emulation.ts"
+import * as IO from "../../cdp/IO.ts"
 import * as Page from "../../cdp/Page.ts"
 import * as Runtime from "../../cdp/Runtime.ts"
 import * as L1Page from "../../Page.ts"
@@ -30,11 +32,15 @@ import * as BrowserClock from "../browserClock.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Video from "../video.ts"
+import * as VideoOptions from "../videoOptions.ts"
+import * as Evaluation from "./evaluation.ts"
 import { type CaptureGuard, downloadDirectory, pageOf, type State, type TargetEntry } from "./state.ts"
 
 interface Guard {
   readonly check: Effect.Effect<void, Adapter.AdapterError>
   readonly reply: (received: number) => void
+  /** Once the native capture is sent: done when its background is reset and the page's permit released */
+  readonly sent: (freed: Effect.Effect<void>) => void
 }
 const CurrentGuard = Context.Reference<Guard | undefined>("strider/internal/captureGuard", {
   defaultValue: () => undefined
@@ -51,6 +57,7 @@ export const guard = <A, E, R>(
     const invalidated = yield* Deferred.make<never, Adapter.AdapterError>()
     let reply: number | undefined
     let failure: Adapter.AdapterError | undefined
+    let freed: Effect.Effect<void> | undefined
     let registration!: CaptureGuard
     const acquire = state.control.run(Effect.sync(() => {
       registration = {
@@ -77,6 +84,9 @@ export const guard = <A, E, R>(
       check: Effect.suspend(() => failure === undefined ? Effect.void : Effect.fail(failure)),
       reply: (received) => {
         reply = received
+      },
+      sent: (done) => {
+        freed = done
       }
     }
     return yield* Effect.acquireUseRelease(
@@ -84,7 +94,12 @@ export const guard = <A, E, R>(
       () =>
         effect.pipe(
           Effect.provideService(CurrentGuard, current),
-          Effect.raceFirst(Deferred.await(invalidated))
+          Effect.raceFirst(Deferred.await(invalidated)),
+          // An invalidation that interrupts a sent capture returns, like the capture, only once the page is as the
+          // capture found it
+          Effect.catch((error) =>
+            error === failure && freed !== undefined ? Effect.andThen(freed, Effect.fail(error)) : Effect.fail(error)
+          )
         ),
       () =>
         Effect.sync(() => {
@@ -100,62 +115,230 @@ export const guard = <A, E, R>(
 const layoutMetrics = (session: ProtocolClient.Session) =>
   Kit.protocol(Page.getLayoutMetrics().pipe(Protocol.on(session)))
 
+const contains = (area: DOM.Rect, clip: DOM.Rect): boolean =>
+  clip.x >= area.x && clip.y >= area.y &&
+  clip.x + clip.width <= area.x + area.width && clip.y + clip.height <= area.y + area.height
+
+const visualBounds = (viewport: Page.VisualViewport): DOM.Rect => ({
+  x: viewport.pageX,
+  y: viewport.pageY,
+  width: viewport.clientWidth,
+  height: viewport.clientHeight
+})
+
+const captureAxis = (
+  start: number,
+  size: number,
+  areaStart: number,
+  areaSize: number,
+  pixelsPerCssPixel: number,
+  needsExpansion: boolean
+): readonly [start: number, size: number] | undefined => {
+  const areaEnd = areaStart + areaSize
+  const inside = Math.max(start, areaStart)
+  if (!(Math.min(start + size, areaEnd) > inside)) return undefined
+  if (!needsExpansion) return [start, size]
+  // Expand to one output pixel and move inward at the far edge.
+  const expanded = Math.min(1 / pixelsPerCssPixel, areaSize)
+  if (Math.round(expanded * pixelsPerCssPixel) < 1) return undefined
+  return [Math.min(inside, areaEnd - expanded), expanded]
+}
+
+/** Chromium can leave a capture unanswered when a requested side rounds to zero image pixels. */
+const captureClip = (clip: DOM.Rect, area: DOM.Rect, pixelsPerCssPixel: number): DOM.Rect | undefined => {
+  const expandWidth = Math.round(clip.width * pixelsPerCssPixel) < 1
+  const expandHeight = Math.round(clip.height * pixelsPerCssPixel) < 1
+  if (!expandWidth && !expandHeight) return clip
+  // A clip needing expansion must intersect the capture area on both axes.
+  const horizontal = captureAxis(clip.x, clip.width, area.x, area.width, pixelsPerCssPixel, expandWidth)
+  const vertical = captureAxis(clip.y, clip.height, area.y, area.height, pixelsPerCssPixel, expandHeight)
+  if (horizontal === undefined || vertical === undefined) return undefined
+  const [x, width] = horizontal
+  const [y, height] = vertical
+  return { x, y, width, height }
+}
+
 export const screenshot = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ScreenshotOptions) {
     const page = yield* pageOf(state, id)
     const on = Protocol.on(page.target.session)
     let clip = Option.getOrUndefined(options.clip)
-    let scale = 1
+    let scale = options.clipScale
     const guard = yield* CurrentGuard
-    const metrics = yield* layoutMetrics(page.target.session).pipe(
-      Effect.catch((error) => {
-        const reason = error.reason
-        // A terminal metrics error must not overtake an already observed replacement. Metrics are
-        // preparation, not the native capture reply; a lost session or unanswered command keeps its error.
-        if (
-          guard === undefined || reason._tag !== "Protocol" ||
-          (reason.error.reason._tag !== "Rejected" && reason.error.reason._tag !== "Decode")
-        ) {
-          return Effect.fail(error)
-        }
-        return page.target.session.drainObserved.pipe(
-          Effect.andThen(guard.check),
-          Effect.andThen(Effect.fail(error))
-        )
+    // Chromium applies a capture's clip to the whole page while it captures, so captures of one page that overlap
+    // all return the last clip's image. So a page has one capture at a time: a capture takes the page's permit before
+    // its layout metrics, and once `Page.captureScreenshot` is sent the permit belongs to that command, not to the
+    // caller, which can't take it back: it is released when the command settles (its reply or error, the session's
+    // loss, or the protocol's command timeout), or when the page's main document is replaced, since Chromium can
+    // leave a replaced document's capture unanswered and captures the replacement with it outstanding.
+    const lock = page.captureLock ??= Semaphore.makeUnsafe(1)
+    let overridden = false
+    const reset = Effect.suspend(() =>
+      overridden ? Emulation.setDefaultBackgroundColorOverride({}).pipe(on, Effect.ignore) : Effect.void
+    )
+    const native = yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function*() {
+        yield* restore(lock.take(1))
+        let released = false
+        // Done once the background is reset and the permit released, whoever released it
+        const freed = yield* Deferred.make<void>()
+        const release = Effect.suspend(() => {
+          if (released) return Effect.void
+          released = true
+          return reset.pipe(Effect.andThen(lock.release(1)), Effect.ensuring(Deferred.done(freed, Exit.void)))
+        }).pipe(Operation.detached)
+        let registration: CaptureGuard | undefined
+        const unregister = Effect.sync(() => {
+          if (registration !== undefined) state.captures.delete(registration)
+        })
+        return yield* Effect.gen(function*() {
+          const fitsViewport = yield* restore(Effect.gen(function*() {
+            const metrics = yield* layoutMetrics(page.target.session).pipe(
+              Effect.catch((error) => {
+                const reason = error.reason
+                // A terminal metrics error must not overtake an already observed replacement. Metrics are
+                // preparation, not the native capture reply; a lost session or unanswered command keeps its error.
+                if (
+                  guard === undefined || reason._tag !== "Protocol" ||
+                  (reason.error.reason._tag !== "Rejected" && reason.error.reason._tag !== "Decode")
+                ) {
+                  return Effect.fail(error)
+                }
+                return page.target.session.drainObserved.pipe(
+                  Effect.andThen(guard.check),
+                  Effect.andThen(Effect.fail(error))
+                )
+              })
+            )
+            const viewport = metrics.cssVisualViewport
+            const css = options.scale === "css"
+            let viewportBounds: DOM.Rect | undefined
+            if (css || clip !== undefined) {
+              const document = state.navigables.get(id)?.document
+              if (document === undefined) return yield* Effect.fail(Kit.ended({ _tag: "Page", id }))
+              const realm = yield* Evaluation.ensureRealm(state, document.id, {
+                _tag: "Isolated",
+                name: "__strider_utility__"
+              })
+              const result = yield* Evaluation.evaluateNow(state, realm, {
+                functionDeclaration: "function(){return [devicePixelRatio, innerWidth, innerHeight]}",
+                arguments: [],
+                awaitPromise: false,
+                result: "value",
+                userActivation: false
+              })
+              const [ratio, innerWidth, innerHeight] = result._tag === "Value" && result.value.type === "array"
+                ? (result.value.value ?? []).map((entry) => entry.type === "number" ? entry.value : undefined)
+                : []
+              if (
+                typeof ratio !== "number" || !Number.isFinite(ratio) || ratio <= 0 ||
+                typeof innerWidth !== "number" || !Number.isFinite(innerWidth) ||
+                typeof innerHeight !== "number" || !Number.isFinite(innerHeight)
+              ) {
+                return yield* Effect.fail(
+                  Kit.undecodable("Runtime.callFunctionOn", "the viewport size and pixel ratio")
+                )
+              }
+              if (css) scale /= ratio
+              if (!options.fullPage || clip !== undefined) {
+                // CDP's visual viewport excludes classic scrollbars. Add their layout-space gutters in visual
+                // viewport coordinates, keeping the visual viewport's origin and bounds under page scaling.
+                const layout = metrics.cssLayoutViewport
+                const visual = visualBounds(viewport)
+                const gutter = (inner: number, client: number) => Math.max(0, inner - client) / viewport.scale
+                viewportBounds = {
+                  ...visual,
+                  width: visual.width + gutter(innerWidth, layout.clientWidth),
+                  height: visual.height + gutter(innerHeight, layout.clientHeight)
+                }
+                if (clip === undefined) {
+                  clip = viewportBounds
+                } else {
+                  const area = options.clipToViewport === true
+                    ? visual
+                    : contains(viewportBounds, clip)
+                    ? viewportBounds
+                    : metrics.cssContentSize
+                  const pixelsPerCssPixel = options.clipScale * (css ? 1 : ratio)
+                  clip = captureClip(clip, area, pixelsPerCssPixel)
+                  if (clip === undefined) {
+                    return yield* Effect.fail(
+                      new Adapter.AdapterError({
+                        reason: new Reason.InvalidInput({
+                          input: "area",
+                          expected: "a clip with a capturable intersection",
+                          hint: "the clip must overlap the capture area, which must fit a pixel on each expanded axis"
+                        })
+                      })
+                    )
+                  }
+                }
+              }
+            }
+            if (options.fullPage && clip === undefined) {
+              clip = { x: 0, y: 0, width: metrics.cssContentSize.width, height: metrics.cssContentSize.height }
+            }
+            // Capturing beyond the viewport would hide scrollbars and reflow the page.
+            const fitsViewport = clip !== undefined && contains(viewportBounds ?? visualBounds(viewport), clip)
+            if (options.omitBackground && options.format !== "jpeg") {
+              overridden = true
+              yield* Kit.protocol(
+                Emulation.setDefaultBackgroundColorOverride({ color: { r: 0, g: 0, b: 0, a: 0 } }).pipe(on)
+              )
+            }
+            yield* page.target.session.drainObserved
+            if (guard !== undefined) yield* guard.check
+            return fitsViewport
+          }))
+          // Registered before the command is written, so a replacement between the two isn't missed
+          const replaced = yield* Deferred.make<void>()
+          yield* state.control.run(Effect.sync(() => {
+            const document = state.navigables.get(id)?.document?.id
+            if (document === undefined) return
+            registration = {
+              page: id,
+              document,
+              replaced: () => {
+                Deferred.doneUnsafe(replaced, Exit.void)
+              }
+            }
+            state.captures.add(registration)
+          }))
+          // Sent from a fiber of the connection's, so the caller's interruption or deadline can't end the wait that
+          // holds the permit
+          const capture = Page.captureScreenshot({
+            format: options.format,
+            ...(Option.isSome(options.quality) ? { quality: options.quality.value } : {}),
+            ...(clip === undefined ? {} : { clip: { ...clip, scale }, captureBeyondViewport: !fitsViewport }),
+            fromSurface: true
+          }).pipe(on, Effect.provideService(ProtocolClient.ReplyReceived, guard?.reply), Operation.detached)
+          const settled = yield* Deferred.make<Page.CaptureScreenshotResult, Protocol.ProtocolError>()
+          // A connection already tearing down runs no more fibers: its caller waits for the reply itself
+          if (state.cleanupScope.state._tag === "Closed") {
+            yield* Deferred.done(settled, yield* Effect.exit(restore(capture)))
+            yield* unregister
+            yield* release
+            return { settled, freed }
+          }
+          state.buffer.start(capture.pipe(Effect.onExit((exit) => Deferred.done(settled, exit))))
+          guard?.sent(Deferred.await(freed))
+          state.buffer.start(
+            Effect.raceFirst(Effect.exit(Deferred.await(settled)), Deferred.await(replaced)).pipe(
+              Effect.ensuring(unregister),
+              Effect.ensuring(release)
+            )
+          )
+          return { settled, freed }
+        }).pipe(Effect.onError(() => Effect.andThen(unregister, release)))
       })
     )
-    if ((options.fullPage && clip === undefined) || options.scale === "css") {
-      if (options.fullPage && clip === undefined) {
-        clip = { x: 0, y: 0, width: metrics.cssContentSize.width, height: metrics.cssContentSize.height }
-      }
-      if (options.scale === "css") {
-        // A CSS pixel each: the capture scaled by the device pixel ratio's inverse. The layout metrics don't say the
-        // ratio, so the page is asked, without side effects
-        const ratio = yield* Kit.protocol(
-          Runtime.evaluate({ expression: "window.devicePixelRatio", returnByValue: true }).pipe(on)
-        )
-        scale = 1 / (typeof ratio.result.value === "number" && ratio.result.value > 0 ? ratio.result.value : 1)
-        clip ??= {
-          x: metrics.cssVisualViewport.pageX,
-          y: metrics.cssVisualViewport.pageY,
-          width: metrics.cssVisualViewport.clientWidth,
-          height: metrics.cssVisualViewport.clientHeight
-        }
-      }
-    }
-    if (options.omitBackground) {
-      yield* Kit.protocol(Emulation.setDefaultBackgroundColorOverride({ color: { r: 0, g: 0, b: 0, a: 0 } }).pipe(on))
-    }
-    yield* page.target.session.drainObserved
-    if (guard !== undefined) yield* guard.check
-    const { data } = yield* Kit.protocol(
-      Page.captureScreenshot({
-        format: options.format,
-        ...(Option.isSome(options.quality) ? { quality: options.quality.value } : {}),
-        ...(clip === undefined ? {} : { clip: { ...clip, scale }, captureBeyondViewport: true }),
-        fromSurface: true
-      }).pipe(on, Effect.provideService(ProtocolClient.ReplyReceived, guard?.reply))
-    ).pipe(
+    // A capture that settles returns only once the page is as it found it: its background reset and the permit
+    // released. A caller interrupted or out of time leaves that to the fiber holding the permit.
+    const settled = Effect.exit(Deferred.await(native.settled)).pipe(
+      Effect.tap(() => Deferred.await(native.freed)),
+      Effect.flatten
+    )
+    const { data } = yield* Kit.protocol(settled).pipe(
       Effect.catch((error) => {
         const reason = error.reason
         // Only a native terminal reply participates: a lost session or an unanswered command retains its error.
@@ -187,10 +370,7 @@ export const screenshot = Effect.fnUntraced(
           })
         }
         return error
-      }),
-      Effect.ensuring(
-        options.omitBackground ? Emulation.setDefaultBackgroundColorOverride({}).pipe(on, Effect.ignore) : Effect.void
-      )
+      })
     )
     yield* page.target.session.drainObserved
     if (guard !== undefined) yield* guard.check
@@ -198,31 +378,79 @@ export const screenshot = Effect.fnUntraced(
   }
 )
 
+/** `Page.printToPDF`'s settings for a print, once the page's fonts have loaded if the options ask for that. */
+const printing = Effect.fnUntraced(function*(session: Protocol.ProtocolSession, options: Adapter.PdfOptions) {
+  if (options.waitForFonts) {
+    // A page script that throws from `document.fonts` comes back as `exceptionDetails`, and the page prints without
+    // the wait, as `waitForFonts` documents
+    yield* Kit.protocol(
+      Runtime.evaluate({ expression: Kit.fontsSettled, awaitPromise: true }).pipe(Protocol.on(session))
+    )
+  }
+  return {
+    landscape: options.landscape,
+    printBackground: options.printBackground,
+    scale: options.scale,
+    paperWidth: options.paperWidth,
+    paperHeight: options.paperHeight,
+    marginTop: options.margins.top,
+    marginBottom: options.margins.bottom,
+    marginLeft: options.margins.left,
+    marginRight: options.margins.right,
+    ...(Option.isSome(options.pageRanges) ? { pageRanges: options.pageRanges.value } : {}),
+    ...(Option.isNone(options.header) && Option.isNone(options.footer) ? {} : {
+      displayHeaderFooter: true,
+      // An unset one is empty, not Chromium's own (the date, the title, the URL)
+      headerTemplate: Option.getOrElse(options.header, () => "<span></span>"),
+      footerTemplate: Option.getOrElse(options.footer, () => "<span></span>")
+    }),
+    preferCSSPageSize: options.preferCssPageSize,
+    // Both always sent, so Chromium's embedder never picks them
+    generateTaggedPDF: options.tagged,
+    generateDocumentOutline: options.outline
+  } satisfies Page.PrintToPDFParams
+})
+
 export const pdf = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId, options: Adapter.PdfOptions) {
   const page = yield* pageOf(state, id)
-  const { data } = yield* Kit.protocol(
-    Page.printToPDF({
-      landscape: options.landscape,
-      printBackground: options.printBackground,
-      scale: options.scale,
-      paperWidth: options.paperWidth,
-      paperHeight: options.paperHeight,
-      marginTop: options.margins.top,
-      marginBottom: options.margins.bottom,
-      marginLeft: options.margins.left,
-      marginRight: options.margins.right,
-      ...(Option.isSome(options.pageRanges) ? { pageRanges: options.pageRanges.value } : {}),
-      ...(Option.isNone(options.header) && Option.isNone(options.footer) ? {} : {
-        displayHeaderFooter: true,
-        // An unset one is empty, not Chromium's own (the date, the title, the URL)
-        headerTemplate: Option.getOrElse(options.header, () => "<span></span>"),
-        footerTemplate: Option.getOrElse(options.footer, () => "<span></span>")
-      }),
-      preferCSSPageSize: options.preferCssPageSize
-    }).pipe(Protocol.on(page.target.session))
-  )
+  const params = yield* printing(page.target.session, options)
+  const { data } = yield* Kit.protocol(Page.printToPDF(params).pipe(Protocol.on(page.target.session)))
   return yield* Kit.decodeBase64(data, "Page.printToPDF")
 })
+
+/** The PDF as Chromium hands it over, a chunk an `IO.read`, its handle closed with the scope. */
+export const pdfStream = Effect.fnUntraced(
+  function*(state: State, id: L1Target.NavigableId, options: Adapter.PdfOptions) {
+    const page = yield* pageOf(state, id)
+    const session = page.target.session
+    const params = yield* printing(session, options)
+    const handle = yield* Effect.uninterruptible(
+      Effect.flatMap(
+        Kit.protocol(Page.printToPDF({ ...params, transferMode: "ReturnAsStream" }).pipe(Protocol.on(session))),
+        ({ stream }) =>
+          stream === undefined
+            ? Effect.fail(Kit.undecodable("Page.printToPDF", "it returned no stream"))
+            : Effect.as(
+              Effect.addFinalizer(() =>
+                Operation.detached(IO.close({ handle: stream }).pipe(Protocol.on(session), Effect.ignore))
+              ),
+              stream
+            )
+      )
+    )
+    return Stream.paginate(undefined, () =>
+      Kit.protocol(IO.read({ handle }).pipe(Protocol.on(session))).pipe(
+        Effect.flatMap((chunk) =>
+          Effect.map(
+            chunk.base64Encoded === true
+              ? Kit.decodeBase64(chunk.data, "IO.read")
+              : Effect.succeed(new TextEncoder().encode(chunk.data)),
+            (bytes) => [bytes.length === 0 ? [] : [bytes], chunk.eof ? Option.none() : Option.some(undefined)] as const
+          )
+        )
+      ))
+  }
+)
 
 /** The full tree, ignored nodes left out and their children given to their parent. */
 export const accessibilityTree = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId) {
@@ -333,8 +561,7 @@ const ownersOf = Effect.fnUntraced(function*(state: State, session: Protocol.Pro
     return Effect.gen(function*() {
       const run = yield* FiberSet.makeRuntime().pipe(
         Effect.provideService(Scope.Scope, state.cleanupScope),
-        Operation.detached,
-        Effect.provideService(ProtocolClient.CommandDeadline, Option.none())
+        Operation.detached
       )
       const owners: ScreencastOwners = {
         termination: Deferred.makeUnsafe<void, Adapter.AdapterError>(),
@@ -446,7 +673,6 @@ const screencastDeliveries = Effect.fnUntraced(function*(state: State, id: L1Tar
       Effect.asVoid,
       Effect.ignore,
       Operation.detached,
-      Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
       Effect.provideService(Protocol.CommandTimeout, Duration.seconds(1)),
       Effect.ensuring(Effect.sync(() => {
         owners.stopping = undefined
@@ -517,7 +743,7 @@ const screencastDeliveries = Effect.fnUntraced(function*(state: State, id: L1Tar
             owner.stopAtDispatch = owners.stops
             owners.pending.add(owner)
             return Kit.protocol(
-              Page.startScreencast({ format: "jpeg" }).pipe(
+              Page.startScreencast({ format: "jpeg", quality: 90 }).pipe(
                 on,
                 Effect.provideService(ProtocolClient.ReplyOutcome, (outcome) => {
                   owners.pending.delete(owner)
@@ -586,15 +812,32 @@ export const makeScreencastClock = () => {
 
 /** Video is another session consumer; timing and its lifetime are independent of the caller's acquisition deadline. */
 export const video = Effect.fnUntraced(
-  function*(state: State, id: L1Target.NavigableId, writer: Option.Option<VideoWriter.VideoWriter>) {
+  function*(
+    state: State,
+    id: L1Target.NavigableId,
+    options: Adapter.VideoOptions,
+    writer: Option.Option<VideoWriter.VideoWriter>
+  ) {
     if (Option.isNone(writer)) {
       return yield* Effect.fail(Kit.unsupported("capability.video", "Chromium video requires a VideoWriter service"))
     }
     const page = yield* pageOf(state, id)
-    const directory = downloadDirectory(state, page.context.id)
+    const directory = Option.orElse(options.directory, () => downloadDirectory(state, page.context.id))
     if (Option.isNone(directory)) {
       return yield* Effect.fail(Kit.unsupported("capability.video", "The context must allow downloads to a directory"))
     }
+    // Without a size, the window's layout viewport in CSS pixels, read on the page's session, which a navigation
+    // keeps, unlike a realm
+    const size = Option.isSome(options.size)
+      ? options.size.value
+      : yield* layoutMetrics(page.target.session).pipe(
+        Effect.map((metrics) =>
+          VideoOptions.defaultSize({
+            width: metrics.cssLayoutViewport.clientWidth,
+            height: metrics.cssLayoutViewport.clientHeight
+          })
+        )
+      )
     return yield* Video.record(
       Effect.gen(function*() {
         const frames = yield* screencastDeliveries(state, id)
@@ -613,11 +856,28 @@ export const video = Effect.fnUntraced(
             })),
             Stream.catch((error) => normalSourceEnd(error) ? Stream.empty : Stream.fail(error))
           ),
-          ended: Deferred.await(owners.termination)
+          ended: Deferred.await(owners.termination),
+          // A page that has painted and is static sends no screencast frame until it repaints: its viewport now.
+          still: Effect.gen(function*() {
+            const clock = yield* BrowserClock.CurrentClock
+            const reply = yield* Kit.protocol(
+              Page.captureScreenshot({ format: "jpeg", quality: 90, fromSurface: true }).pipe(
+                Protocol.on(page.target.session)
+              )
+            ).pipe(
+              // A page that closes during the capture ends the source, as it ends the frames
+              Effect.catch((error) => normalSourceEnd(error) ? Effect.succeed(undefined) : Effect.fail(error))
+            )
+            if (reply === undefined) return undefined
+            const { data } = reply
+            const jpeg = yield* Kit.decodeBase64(data, "Page.captureScreenshot")
+            return { at: clock.now(), format: "jpeg" as const, data: jpeg, ...Adapter.jpegSize(jpeg) }
+          })
         }
       }),
       writer.value,
-      directory.value
+      directory.value,
+      { size: Option.some(size), fps: options.fps }
     )
   }
 )

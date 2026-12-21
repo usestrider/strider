@@ -6,7 +6,19 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Dialog, Expect, Locator, Page, Popup, Route, Target, UserContext } from "@usestrider/browser"
+import {
+  Browser,
+  Deadline,
+  Dialog,
+  Expect,
+  Har,
+  type Locator,
+  Page,
+  Popup,
+  Route,
+  Target,
+  type UserContext
+} from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Equal from "effect/Equal"
 import * as Exit from "effect/Exit"
@@ -20,7 +32,7 @@ import * as ChromiumLauncher from "../../../src/internal/chromiumLauncher.ts"
 import * as DevToolsActivePort from "../../../src/internal/devToolsActivePort.ts"
 import * as FirefoxLauncher from "../../../src/internal/firefoxLauncher.ts"
 import * as Launch from "../../../src/internal/launch.ts"
-import { site } from "../adapter/harness.ts"
+import { site, tlsSite } from "../adapter/harness.ts"
 import { chromium, firefox } from "../browsers.ts"
 import { supports } from "./capabilities.ts"
 
@@ -65,7 +77,9 @@ export const chromiumAttachable = (
     // Headless Chromium takes one URL on its command line (QUIRKS.md): the second tab is opened through its endpoint
     yield* Launch.spawn(
       chromium.executable,
-      ChromiumLauncher.argsFor({ args: [first] }, dir, "port").filter((arg) => arg !== "about:blank"),
+      ChromiumLauncher.argsFor({ startupWindow: true, args: [first] }, dir, "port").filter((arg) =>
+        arg !== "about:blank"
+      ),
       dir,
       {}
     )
@@ -111,7 +125,8 @@ const byHeading = Effect.fnUntraced(function*(browser: Browser.Browser, heading:
 export const attaching = (
   name: "Chromium" | "Firefox" | "WebKit",
   backend: Layer.Layer<Browser.Browser, unknown>,
-  attachable: Option.Option<Attachable>
+  attachable: Option.Option<Attachable>,
+  persistent: Option.Option<(userDataDir: string) => Layer.Layer<Browser.Browser, unknown>> = Option.none()
 ) =>
   describe(`${name} attaching`, () => {
     layer(Layer.mergeAll(backend, NodeServices.layer, NodeSocket.layerWebSocketConstructor), {
@@ -143,14 +158,27 @@ export const attaching = (
               yield* tab.getByRole("button", { name: "Refresh" }).click()
               yield* tab.locator("#out").pipe(Expect.toHaveText("blocked"))
               assert.strictEqual(yield* blocked.hits, 1)
+              assert.isFalse(yield* tab.getByRole("heading").isEditable)
               kept = tab
             }))
             // Released: what the grant gave fails, and the page stays open
             const read = reasonOf(yield* Effect.exit(kept!.getByRole("heading").readText))
             assert.deepInclude(read, { _tag: "TargetGone" })
             assert.deepStrictEqual((read as unknown as Target.TargetGone).reason, new Target.AccessReleased({}))
+            const selected = reasonOf(yield* Effect.exit(kept!.getByRole("heading").selectText()))
+            assert.deepStrictEqual((selected as unknown as Target.TargetGone).reason, new Target.AccessReleased({}))
+            const viewport = reasonOf(yield* Effect.exit(kept!.viewportSize))
+            assert.deepStrictEqual((viewport as unknown as Target.TargetGone).reason, new Target.AccessReleased({}))
+            const editable = reasonOf(yield* Effect.exit(kept!.getByRole("heading").isEditable))
+            assert.deepStrictEqual((editable as unknown as Target.TargetGone).reason, new Target.AccessReleased({}))
+            for (const matcher of [Expect.toBeAttached, Expect.toBeDetached]) {
+              const attachment = reasonOf(yield* Effect.exit(kept!.getByRole("heading").pipe(matcher)))
+              assert.deepStrictEqual((attachment as unknown as Target.TargetGone).reason, new Target.AccessReleased({}))
+            }
             const navigated = reasonOf(yield* Effect.exit(kept!.reload()))
             assert.deepStrictEqual((navigated as unknown as Target.TargetGone).reason, new Target.AccessReleased({}))
+            const replaced = reasonOf(yield* Effect.exit(kept!.setContent("<title>Forbidden</title>")))
+            assert.deepStrictEqual((replaced as unknown as Target.TargetGone).reason, new Target.AccessReleased({}))
             const routed = reasonOf(
               yield* Effect.exit(Effect.scoped(kept!.route("**", () => Route.abort())))
             )
@@ -160,7 +188,9 @@ export const attaching = (
             // A grant's declarations go with it: the analytics call goes through now
             yield* Effect.scoped(Effect.gen(function*() {
               const reader = yield* first.inspect
+              assert.deepStrictEqual(yield* reader.viewportSize, Option.none())
               assert.strictEqual(yield* reader.getByRole("heading").readText, "Initial")
+              assert.isFalse(yield* reader.getByRole("heading").isEditable)
               const tab = yield* first.control
               yield* tab.activate
               yield* tab.getByRole("button", { name: "Refresh" }).click()
@@ -177,7 +207,7 @@ export const attaching = (
           let page: Page.Page | undefined
           yield* Effect.scoped(Effect.gen(function*() {
             context = yield* browser.defaultContext.control
-            yield* context.cookies.set({ name: "who", value: "me", scope: { _tag: "Url", url: origin } })
+            yield* context.cookies.set({ name: "who", value: "me", scope: { url: origin } })
             page = yield* context.newPage
             yield* page.goto(
               fixtureUrl(
@@ -209,10 +239,218 @@ export const attaching = (
           yield* Effect.scoped(Effect.flatMap(browser.defaultContext.control, (again) => again.cookies.clear))
         }), timeout)
 
+      // ── A page Strider didn't open, driven straight away ──
+
+      if (Option.isSome(persistent)) {
+        const launchPersistent = persistent.value
+        const adopted = `data:text/html,${encodeURIComponent("<h1>Adopted</h1>")}`
+
+        it.effect("records a persistent profile's first navigation in a context HAR", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const fs = yield* FileSystem.FileSystem
+            const dir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-profile-" })
+            const url = fixtureUrl(origin, "<h1>Recorded</h1>")
+            const out = `${dir}/first.har`
+            yield* Effect.scoped(Effect.gen(function*() {
+              const browser = yield* Browser.Browser
+              const context = yield* browser.defaultContext.control
+              const tab = (yield* context.pages)[0]!
+              const har = yield* Har.record(context, { content: "embed", url, inFlightAtStop: "wait" })
+              yield* tab.goto(url)
+              yield* har.entries.waitFor((count) =>
+                count === 1
+              )
+              yield* har.exportHar(out)
+              const entries = JSON.parse(yield* fs.readFileString(out)).log.entries
+              assert.strictEqual(entries.length, 1)
+              assert.strictEqual(entries[0].request.url, url)
+              assert.strictEqual(entries[0].response.status, 200)
+              assert.strictEqual(entries[0].response.content.text, "<h1>Recorded</h1>")
+            })).pipe(Effect.provide(launchPersistent(dir)))
+          }), timeout)
+
+        it.effect("navigates a persistent profile's first tab as soon as it's listed", () =>
+          Effect.gen(function*() {
+            const fs = yield* FileSystem.FileSystem
+            const dir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-profile-" })
+            yield* Effect.scoped(Effect.gen(function*() {
+              const browser = yield* Browser.Browser
+              const context = yield* browser.defaultContext.control
+              const tab = (yield* context.pages)[0]!
+              yield* tab.goto(adopted, { waitUntil: "load" })
+              assert.strictEqual(yield* tab.getByRole("heading").readText, "Adopted")
+            })).pipe(Effect.provide(launchPersistent(dir)))
+          }), timeout)
+
+        it.effect("navigates a persistent profile's first tab through a route installed as soon as it's listed", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const fs = yield* FileSystem.FileSystem
+            const dir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-profile-" })
+            yield* Effect.scoped(Effect.gen(function*() {
+              const browser = yield* Browser.Browser
+              const context = yield* browser.defaultContext.control
+              const tab = (yield* context.pages)[0]!
+              const url = fixtureUrl(origin, "<h1>Routed</h1>")
+              const routed = yield* tab.route(url, () =>
+                Route.continue)
+              yield* tab.goto(url, { waitUntil: "load" })
+              assert.strictEqual(yield* tab.getByRole("heading").readText, "Routed")
+              assert.strictEqual(yield* routed.hits, 1)
+            })).pipe(Effect.provide(launchPersistent(dir)))
+          }), timeout)
+      }
+
       // ── Attaching, where the backend can ──
 
       if (Option.isSome(attachable)) {
         const start = attachable.value.start
+
+        it.effect("handles beforeunload when closing a tab immediately after attaching", () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("close.runBeforeUnload"))) {
+              return
+            }
+            const { origin } = yield* site
+            const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const browser = yield* Browser.Browser
+              for (const observed of yield* browser.pages) {
+                const tab = yield* observed.control
+                yield* tab.goto(
+                  fixtureUrl(
+                    origin,
+                    `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "" })</script>`
+                  ),
+                  { waitUntil: "load" }
+                )
+                yield* tab.activate
+                yield* tab.getByRole("button", { name: "Edit" }).click()
+              }
+            })).pipe(Effect.provide(attached))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const browser = yield* Browser.Browser
+              const tab = yield* (yield* browser.pages)[0]!.control
+              const handler = yield* Dialog.handle(tab, Dialog.acceptAll)
+              yield* tab.close({ runBeforeUnload: true })
+              yield* handler.handled.waitFor((count) =>
+                count === 1
+              )
+            })).pipe(Effect.provide(attached))
+          }), timeout)
+
+        it.effect("keeps new pages visible after closing the attached browser's last tabs concurrently", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const browser = yield* Browser.Browser
+              yield* byHeading(browser, "First")
+              yield* byHeading(browser, "Second")
+              const tabs = yield* Effect.forEach(yield* browser.pages, (page) =>
+                page.control)
+              yield* Effect.forEach(tabs, (tab) =>
+                tab.close(), { concurrency: "unbounded" })
+              assert.deepStrictEqual(yield* browser.pages, [])
+              const first = yield* Browser.newPage()
+              const second = yield* Browser.newPage()
+              // Each new page has its own window, so opening the second must not hide the first.
+              assert.strictEqual(
+                yield* first.evaluateInMainWorld(() =>
+                  document.visibilityState
+                ),
+                "visible"
+              )
+              assert.strictEqual(yield* second.evaluateInMainWorld(() => document.visibilityState), "visible")
+            })).pipe(Effect.provide(attached))
+          }), timeout)
+
+        it.effect("closes every tab of an attached browser, its last included, and opens and drives a new page", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const browser = yield* Browser.Browser
+              yield* byHeading(browser, "First")
+              yield* byHeading(browser, "Second")
+              // Every tab the browser has: the second close takes its last one
+              for (const observed of yield* browser.pages) {
+                const tab = yield* observed.control
+                yield* tab.close()
+                assert.strictEqual((yield* observed.closed)._tag, "PageClosed")
+              }
+              assert.deepStrictEqual(yield* browser.pages, [])
+              const page = yield* Browser.newPage()
+              yield* page.goto(tabUrl(origin, "Third"))
+              yield* page.getByRole("heading").pipe(Expect.toHaveText("Third"))
+            })).pipe(Effect.provide(attached))
+          }), timeout)
+
+        it.effect(
+          "navigates an attached browser's open tab as soon as it's controlled, and names its popup's opener when attached again",
+          () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+              const linked = yield* Effect.scoped(Effect.gen(function*() {
+                const browser = yield* Browser.Browser
+                const pages = yield* browser.pages
+                assert.isAbove(pages.length, 0, "the attached browser lists its open tabs")
+                // A tab whose startup navigation hasn't committed would supersede the goto
+                const tab = yield* (yield* byHeading(browser, "First")).control
+                yield* tab.goto(`data:text/html,${encodeURIComponent("<h1>Adopted</h1>")}`, { waitUntil: "load" })
+                assert.strictEqual(yield* tab.getByRole("heading").readText, "Adopted")
+                if (!(yield* supports("popups.opener"))) {
+                  return false
+                }
+                yield* tab.goto(
+                  fixtureUrl(
+                    origin,
+                    `<h1>Opener</h1><a target="_blank" href="${tabUrl(origin, "Popup")}">Open popup</a>`
+                  )
+                )
+                yield* tab.activate
+                const opened = yield* Popup.next(tab)
+                yield* tab.getByRole("link", { name: "Open popup" }).click()
+                yield* opened
+                return true
+              })).pipe(Effect.provide(attached))
+              if (!linked) {
+                return
+              }
+              // Attached again, the browser lists the popup among pages it already had, in whatever order it keeps
+              yield* Effect.scoped(Effect.gen(function*() {
+                const browser = yield* Browser.Browser
+                const popup = yield* byHeading(browser, "Popup")
+                const opener = yield* Popup.opener(popup)
+                assert(Option.isSome(opener))
+                assert.strictEqual(opener.value.id, (yield* byHeading(browser, "Opener")).id)
+              })).pipe(Effect.provide(attached))
+            }),
+          timeout
+        )
+
+        it.effect("isolates certificate acceptance in new contexts of an attached browser", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const secure = yield* tlsSite
+            const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+            yield* Effect.scoped(Effect.gen(function*() {
+              if (!(yield* supports("acceptInsecureCerts"))) {
+                const error = yield* Browser.newPage({ acceptInsecureCerts: true }).pipe(Effect.flip)
+                assert(Page.isPageError(error) && error.reason._tag === "Unsupported")
+                assert.strictEqual(error.reason.capability, "acceptInsecureCerts")
+              } else {
+                const page = yield* Browser.newPage({ acceptInsecureCerts: true })
+                yield* page.goto(secure.origin, { waitUntil: "load" })
+                assert.strictEqual(yield* page.title, "secure")
+              }
+              const verified = yield* Browser.newPage()
+              const error = yield* verified.goto(secure.origin).pipe(Effect.flip)
+              assert(Page.isPageError(error) && error.reason._tag === "NavigationFailed")
+            })).pipe(Effect.provide(attached))
+          }), timeout)
 
         it.effect("honors required init-script timing or refuses it for an attached context popup", () =>
           Effect.gen(function*() {
@@ -291,6 +529,7 @@ export const attaching = (
               yield* Effect.scoped(Effect.gen(function*() {
                 const reader = yield* first.inspect
                 yield* reader.getByRole("heading").pipe(Expect.toBeVisible)
+                assert.deepStrictEqual(yield* reader.viewportSize, Option.none())
                 const text = yield* reader.getByRole("heading").readText
                 assert.strictEqual(text, "First")
                 const tab = yield* second.control
@@ -348,6 +587,90 @@ export const attaching = (
               }))
             }).pipe(Effect.provide(attached))
           }), timeout)
+
+        it.effect("reports an already loaded page's documents complete when attaching, its child frame's too", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const loaded = fixtureUrl(
+              origin,
+              `<h1>Framed</h1><iframe id="child" src="${fixtureUrl(origin, "<p>child</p>")}"></iframe>`
+            )
+            const { layer: attached } = yield* start(loaded, tabUrl(origin, "Other"))
+            // The first client waits for the frame's content, so the next one attaches to documents already loaded
+            yield* Effect.gen(function*() {
+              const page = yield* byHeading(yield* Browser.Browser, "Framed")
+              yield* Effect.scoped(Effect.gen(function*() {
+                const reader = yield* page.inspect
+                yield* reader.frame(reader.locator("#child")).locator("p").pipe(Expect.toHaveText("child"))
+              }))
+            }).pipe(Effect.provide(attached))
+            yield* Effect.gen(function*() {
+              const page = yield* byHeading(yield* Browser.Browser, "Framed")
+              yield* page.status.waitFor((status) =>
+                status._tag === "Open" && status.document.readiness === "complete"
+              ).pipe(Deadline.within("1 second"))
+              yield* Effect.scoped(Effect.gen(function*() {
+                const reader = yield* page.inspect
+                const frame = yield* reader.frame(reader.locator("#child")).resolve
+                yield* frame.status.waitFor((status) =>
+                  status._tag === "Attached" && Option.isSome(status.document) &&
+                  status.document.value.readiness === "complete"
+                ).pipe(Deadline.within("1 second"))
+              }))
+            }).pipe(Effect.provide(attached))
+          }), timeout)
+
+        if (name === "Chromium") {
+          it.effect("lists an empty context another client created as observed when attaching", () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+              yield* Effect.scoped(Effect.gen(function*() {
+                const created = yield* Browser.newContext()
+                // A second connection of its own, beside the first
+                const seen = yield* Effect.gen(function*() {
+                  const browser = yield* Browser.Browser
+                  const listed = yield* browser.contexts
+                  assert.strictEqual(listed[0], browser.defaultContext)
+                  return listed.find((each) =>
+                    each.id !== browser.defaultContext.id
+                  )
+                }).pipe(Effect.provide(Layer.fresh(attached)))
+                // Found from the browser's own list of contexts, though no page is open in it
+                assert.isDefined(seen)
+                assert.isFalse("newPage" in seen!)
+                assert.notStrictEqual(seen, created)
+              })).pipe(Effect.provide(attached))
+            }), timeout)
+        }
+
+        if (name === "Chromium") {
+          it.effect("keeps one connection's page.evaluate globals from another connected beside it", () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+              yield* Effect.scoped(Effect.gen(function*() {
+                const tab = yield* (yield* byHeading(yield* Browser.Browser, "First")).control
+                yield* tab.evaluate(() => {
+                  ;(globalThis as { foo?: number }).foo = 42
+                })
+                assert.strictEqual(
+                  yield* tab.evaluate(() =>
+                    (globalThis as { foo?: number }).foo
+                  ),
+                  42
+                )
+                // A second connection of its own, beside the first, on the same page
+                const seen = yield* Effect.scoped(Effect.gen(function*() {
+                  const reader = yield* (yield* byHeading(yield* Browser.Browser, "First")).inspect
+                  return yield* reader.evaluate(() =>
+                    (globalThis as { foo?: number }).foo
+                  )
+                })).pipe(Effect.provide(Layer.fresh(attached)))
+                assert.strictEqual(seen, undefined)
+              })).pipe(Effect.provide(attached))
+            }), timeout)
+        }
 
         if (name === "Firefox") {
           it.effect("refuses a second client while one holds Firefox's one session", () =>

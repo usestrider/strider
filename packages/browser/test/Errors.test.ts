@@ -23,6 +23,7 @@ const ambiguous = new Locator.LocatorError({
   operation: "click",
   locator: "getByText(\"Save\")",
   reason: new Locator.StrictViolation({
+    count: 2,
     candidates: [{ description: "button \"Save\"", visible: true }, { description: "link \"Save\"", visible: true }],
     suggestions: ["getByRole('button', { name: 'Save' })"],
     hint: "try getByRole('button', { name: 'Save' })"
@@ -162,5 +163,42 @@ describe("StorageState.Json", () => {
         (yield* Schema.decodeEffect(StorageState.Json)(after)).origins[0]?.topLevelOrigin,
         "https://news.example:8443"
       )
+    }))
+
+  it.effect("writes origin-private files' bytes as base64, and reads a state saved without them", () =>
+    Effect.gen(function*() {
+      const origin = {
+        origin: Url.Origin.make("https://app.example"),
+        partition: { _tag: "Unpartitioned" as const },
+        localStorage: [],
+        indexedDb: []
+      }
+      const before = yield* Schema.encodeEffect(StorageState.Json)(
+        new StorageState.StorageState({ cookies: [], origins: [origin] })
+      )
+      assert.notInclude(before, "opfs")
+      assert.isUndefined((yield* Schema.decodeEffect(StorageState.Json)(before)).origins[0]?.opfs)
+      const bytes = new Uint8Array([0, 1, 254, 255])
+      const json = yield* Schema.encodeEffect(StorageState.Json)(
+        new StorageState.StorageState({
+          cookies: [],
+          origins: [{
+            ...origin,
+            opfs: [
+              { _tag: "Directory", path: "empty" },
+              { _tag: "File", path: "nested/data.bin", data: Redacted.make(bytes) }
+            ]
+          }]
+        })
+      )
+      assert.include(json, "AAH+/w==")
+      const opfs = (yield* Schema.decodeEffect(StorageState.Json)(json)).origins[0]?.opfs
+      assert.deepEqual(opfs?.map((entry) => [entry._tag, entry.path]), [["Directory", "empty"], [
+        "File",
+        "nested/data.bin"
+      ]])
+      const file = opfs?.[1]
+      assert(file?._tag === "File")
+      assert.deepEqual([...Redacted.value(file.data)], [...bytes])
     }))
 })

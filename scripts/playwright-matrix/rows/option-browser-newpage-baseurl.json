@@ -1,0 +1,18 @@
+{
+  "id": "option-browser-newpage-baseurl",
+  "upstream": [
+    "method:Browser.newPage"
+  ],
+  "option": "baseURL",
+  "status": "has",
+  "api": [
+    {
+      "module": "UserContext",
+      "symbol": "Options",
+      "url": "/docs/api/browser/UserContext#Options"
+    }
+  ],
+  "notes": "Relative goto URLs, and URL patterns not starting with * or a scheme, resolve against it.",
+  "capabilities": [],
+  "requirements": []
+}

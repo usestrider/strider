@@ -1,0 +1,23 @@
+{
+  "id": "event-browsercontext-pageclose",
+  "upstream": [
+    "event:BrowserContext.pageClose"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "PageLifecycle",
+      "symbol": "stream",
+      "url": "/docs/api/browser/PageLifecycle#stream"
+    }
+  ],
+  "notes": "`Closed` events on a context, with the close reason; each page's comes before the context's stream ends.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/PageLifecycle.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

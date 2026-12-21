@@ -1,0 +1,23 @@
+{
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "Page.addScriptTag",
+      "url": "/docs/api/browser/Page#Page.addScriptTag"
+    },
+    {
+      "module": "ScriptTag",
+      "symbol": "Options",
+      "url": "/docs/api/browser/ScriptTag#Options"
+    }
+  ],
+  "notes": "ScriptTag.Options.type; a type that isn't JavaScript or a module, such as importmap, is appended without waiting.",
+  "capabilities": [],
+  "id": "option-page-addscripttag-type",
+  "upstream": [
+    "method:Page.addScriptTag"
+  ],
+  "option": "type",
+  "requirements": []
+}

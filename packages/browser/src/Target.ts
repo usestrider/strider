@@ -1,8 +1,8 @@
 /**
  * What operations act on, how each one is identified, and how it ends.
  *
- * A target is a page, a frame, a document, a JavaScript realm, a user context or the browser. A dialog or file
- * chooser awaiting a decision, a download and a request's hop can also end, and are named when they do. Strider gives each an
+ * A target is a page, a frame, a document, a JavaScript realm, a user context, or the browser. A dialog or file
+ * chooser awaiting a decision, a download, and a request's hop can also end, and are named when they do. Strider gives each an
  * id, which only means something where it came from, so ids are accepted only in branded form and checked against
  * their origin when used. When a target ends, every operation on it fails with `TargetGone`, which says what ended
  * and why.
@@ -75,7 +75,7 @@ export type RealmId = typeof RealmId.Type
 const hinted = (hint: string) => Schema.String.pipe(Schema.withConstructorDefault(Effect.succeed(hint)))
 
 /**
- * Reason for a target that ended because the browser closed.
+ * Reason for a target that ended because the browser closed or its launched process exited with a code.
  *
  * @stability unstable
  * @category reasons
@@ -91,7 +91,7 @@ export class BrowserClosed extends Schema.Error<BrowserClosed>("@usestrider/brow
 }
 
 /**
- * Reason for a target that ended because the browser crashed.
+ * Reason for a target that ended after its launched browser process was confirmed to have exited by signal.
  *
  * @stability unstable
  * @category reasons
@@ -303,12 +303,101 @@ export class NetworkConnectionClosed
 }
 
 /**
+ * Reason for a WebSocket whose page-script observation was removed while the socket was still open.
+ *
+ * **Details**
+ *
+ * The socket itself may still be open: nothing more of it is reported, its `frames` end, and `closed` gives this
+ * reason rather than waiting for a close that the script no longer reports.
+ *
+ * **Example** (Telling a removed observation from a closed socket)
+ *
+ * ```ts import.meta.vitest
+ * import type { NetworkConnection } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const stillOpen = Effect.fn("stillOpen")(
+ *   function*(socket: NetworkConnection.NetworkConnection) {
+ *     const reason = yield* socket.closed
+ *     return reason._tag === "NetworkConnectionUnobserved"
+ *   }
+ * )
+ * ```
+ *
+ * @stability unstable
+ * @category reasons
+ * @since 0.1.0
+ */
+export class NetworkConnectionUnobserved
+  extends Schema.Error<NetworkConnectionUnobserved>("@usestrider/browser/Target/NetworkConnectionUnobserved")({
+    _tag: Schema.tag("NetworkConnectionUnobserved"),
+    hint: hinted("Observe the page's WebSockets again before it opens the connection")
+  })
+{
+  override get message(): string {
+    return `The observation reporting the network connection was removed while it was open (${this.hint})`
+  }
+}
+
+/**
+ * Reason for a WebSocket that ended on an error, such as a handshake the server refused, with the browser's message.
+ *
+ * **Details**
+ *
+ * `error` is the browser's own text, such as Chromium's `"Error during WebSocket handshake: Unexpected response
+ * code: 400"`. A socket that closes without an error ends `NetworkConnectionClosed` instead. A page, context or
+ * browser that ends before the socket's own close gives its reason instead, such as `PageClosed`, even after an
+ * error.
+ *
+ * **Example** (Reading why a WebSocket failed)
+ *
+ * ```ts import.meta.vitest
+ * import type { NetworkConnection } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const failure = Effect.fn("failure")(
+ *   function*(socket: NetworkConnection.NetworkConnection) {
+ *     const reason = yield* socket.closed
+ *     return reason._tag === "NetworkConnectionFailed" ? reason.error : undefined
+ *   }
+ * )
+ * ```
+ *
+ * @stability unstable
+ * @category reasons
+ * @since 0.1.0
+ */
+export class NetworkConnectionFailed
+  extends Schema.Error<NetworkConnectionFailed>("@usestrider/browser/Target/NetworkConnectionFailed")({
+    _tag: Schema.tag("NetworkConnectionFailed"),
+    error: Schema.String,
+    hint: hinted("Check the server the connection was opened to, then open it again")
+  })
+{
+  override get message(): string {
+    return `The network connection failed: ${this.error} (${this.hint})`
+  }
+}
+
+/**
  * Reason for a page that closed.
  *
  * **Details**
  *
  * `by` says what closed it: `"command"` when `page.close` did, `"script"` when the page closed itself or the user
- * did, and `"userContextRemoved"` when its context was removed.
+ * did, and `"userContextRemoved"` when its context was removed. `reason` is the text given to `page.close`, if any,
+ * which the message quotes, so an operation that fails with `TargetGone` carrying it, such as an expectation still
+ * waiting as the page closed, says why.
+ *
+ * **Example** (Reading the reason a page was closed with)
+ *
+ * ```ts import.meta.vitest
+ * import { Target } from "@usestrider/browser"
+ *
+ * const closed = new Target.PageClosed({ by: "command", reason: "The checkout finished" })
+ * console.log(closed.message)
+ * // The page closed (by command: "The checkout finished"; Open a new page)
+ * ```
  *
  * @stability unstable
  * @category reasons
@@ -317,15 +406,17 @@ export class NetworkConnectionClosed
 export class PageClosed extends Schema.Error<PageClosed>("@usestrider/browser/Target/PageClosed")({
   _tag: Schema.tag("PageClosed"),
   by: Schema.Literals(["command", "script", "userContextRemoved"]),
+  reason: Schema.optional(Schema.String),
   hint: hinted("Open a new page")
 }) {
   override get message(): string {
-    return `The page closed (by ${this.by}; ${this.hint})`
+    const reason = this.reason === undefined ? "" : `: ${JSON.stringify(this.reason)}`
+    return `The page closed (by ${this.by}${reason}; ${this.hint})`
   }
 }
 
 /**
- * Reason for a dialog, file chooser or paused request that ended before it was decided, or was decided already.
+ * Reason for a dialog, file chooser, or paused request that ended before it was decided, or was decided already.
  *
  * @stability unstable
  * @category reasons
@@ -336,7 +427,7 @@ export class ObligationEnded extends Schema.Error<ObligationEnded>("@usestrider/
   hint: hinted("It was decided or its page moved on; handle the next one")
 }) {
   override get message(): string {
-    return `The dialog, file chooser or paused request ended (${this.hint})`
+    return `The dialog, file chooser, or paused request ended (${this.hint})`
   }
 }
 
@@ -399,16 +490,46 @@ export class Vanished extends Schema.Error<Vanished>("@usestrider/browser/Target
  * **Details**
  *
  * - Browser-wide: `BrowserClosed`, `BrowserCrashed`, `ConnectionLost`, `ModelUnavailable` (Strider lost track
- *   of the browser's state).
+ *   of the browser's state). A context or page still held when its browser's scope closes ends with
+ *   `BrowserClosed`.
  * - Context and access: `UserContextRemoved`, `AccessReleased`.
- * - Pages and frames: `PageClosed` (with what closed it), `PageCrashed`, `FrameDetached`.
- * - Dialogs, file choosers, paused requests, downloads and request hops: `ObligationEnded` (a dialog, file chooser
+ * - Pages and frames: `PageClosed` (with what closed it, and the reason `page.close` was given), `PageCrashed`,
+ *   `FrameDetached`.
+ * - Dialogs, file choosers, paused requests, downloads, and request hops: `ObligationEnded` (a dialog, file chooser,
  *   or paused request), `DownloadEnded`, `HopEnded`.
  * - No cause seen: `Vanished`, for a target Strider knows is gone but not why.
  * - Documents and realms: `DocumentReplaced`, `DocumentEvicted`, `DocumentDestroyed`, `DocumentUnloaded`,
- *   `RealmDestroyed`.
- * - Connections: `NetworkConnectionClosed`, for a WebSocket or EventSource the page or the server closed.
+ *   `RealmDestroyed`. A realm that ends with its page carries the page's reason instead, such as `PageClosed`.
+ *   A dedicated worker can take the reason its frame ended: on Firefox, a removed frame's worker ends with
+ *   `FrameDetached` when the frame's removal arrives before the worker's own destruction (or Firefox omits the
+ *   worker's), and with `RealmDestroyed` when the worker's destruction arrives first; on Chromium and WebKit it ends
+ *   with `RealmDestroyed`.
+ * - Connections: `NetworkConnectionClosed`, for a WebSocket or EventSource the page or the server closed, and
+ *   `NetworkConnectionFailed`, for a WebSocket that ended on an error, with the browser's message, and
+ *   `NetworkConnectionUnobserved`, for a WebSocket whose page-script observation was removed while it was open. A
+ *   connection whose page, context or browser ends first takes that reason instead.
  *   (`ConnectionLost` is the browser's connection.)
+ *
+ * **Example** (Telling why a target ended)
+ *
+ * ```ts import.meta.vitest
+ * import { Target } from "@usestrider/browser"
+ *
+ * const describe = (reason: Target.CloseReason): string => {
+ *   switch (reason._tag) {
+ *     case "PageClosed":
+ *       return `The page closed, by ${reason.by}`
+ *     case "BrowserClosed":
+ *       return "The browser closed"
+ *     case "RealmDestroyed":
+ *       return "The page's document went"
+ *     default:
+ *       return reason.message
+ *   }
+ * }
+ *
+ * console.log(describe(new Target.PageClosed({ by: "command" })))
+ * ```
  *
  * @stability unstable
  * @category schemas
@@ -433,6 +554,8 @@ export const CloseReason = Schema.Union([
   DocumentUnloaded,
   RealmDestroyed,
   NetworkConnectionClosed,
+  NetworkConnectionFailed,
+  NetworkConnectionUnobserved,
   Vanished
 ])
 
@@ -501,7 +624,7 @@ const TargetGoneTypeId = "~@usestrider/browser/Target/TargetGone"
  *
  * **Details**
  *
- * Every operation on a page, frame, document, realm, context or browser can fail this way, so it isn't part of
+ * Every operation on a page, frame, document, realm, context, or browser can fail this way, so it isn't part of
  * any module's error. `reason` is one of the `CloseReason` classes, such as `PageClosed`, each with a `hint` that
  * says what to do next; match one with `Effect.catchReason`. When a page closes normally, its event streams end instead of failing; its waits and other
  * operations still fail.

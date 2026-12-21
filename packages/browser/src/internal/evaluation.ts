@@ -4,7 +4,8 @@
  * is, as a handle the caller's scope owns.
  *
  * - **`page.evaluate`** calls in the isolated world for the caller's code, `__strider_isolated__`, which
- *   isolated init scripts share, in the page's current document. `evaluateInMainWorld` calls in the page's own
+ *   isolated init scripts share, in the page's current document. Each connection names it on the wire with a
+ *   suffix of its own (`worldNames.ts`), so two connections to one browser never share it. `evaluateInMainWorld` calls in the page's own
  *   world, with user activation inside `Page.withUserGesture`.
  * - **A document that ends before the call** is no failure: nothing ran, so the call goes to the new one. One
  *   that ends during it is `TargetGone`, since the function may have run partly, and nothing runs it again.
@@ -13,6 +14,7 @@
  *   one object group, which its close releases in one command (QUIRKS.md, Q132).
  */
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Inspectable from "effect/Inspectable"
 import * as Option from "effect/Option"
 import { pipeArguments } from "effect/Pipeable"
@@ -25,6 +27,7 @@ import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as FunctionSource from "./functionSource.ts"
 import { isolatedWorld } from "./initScripts.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
@@ -41,24 +44,76 @@ export type EvaluationReason =
   | Reason.BackendFailure
   | Reason.PromptBlocking
 
-/** Why an evaluation didn't produce a value. */
-export type Failure =
-  | { readonly _tag: "Gone"; readonly error: Target.TargetGone }
-  | { readonly _tag: "Reason"; readonly reason: EvaluationReason }
-  | { readonly _tag: "Deadline" }
+/** The reasons a call in a realm, or finding the realm, fails with: a value that can't cross is the helpers'. */
+export type CallReason = Exclude<EvaluationReason, Reason.NotSerializable>
+
+/** Why an evaluation didn't produce a value. An adapter deadline retains its original timeout;
+ * a local evaluation timer has no adapter timeout, so the consuming operation supplies its own.
+ */
+export type Failure<R extends EvaluationReason = EvaluationReason> =
+  | { readonly _tag: "Gone"; readonly error: Target.TargetGone; readonly unsent?: true | undefined }
+  | { readonly _tag: "Reason"; readonly reason: R }
+  | {
+    readonly _tag: "Deadline"
+    readonly error?: Deadline.Timeout | undefined
+    readonly hint?: string | undefined
+    readonly pendingNavigation?: true | undefined
+  }
+
+/** Converts a runtime `SendFailure` (such as from `Runtime.awaitNavigations`) into an `Evaluation.Failure`. */
+export const fromSend = (failure: Runtime.SendFailure): Failure<CallReason> => {
+  switch (failure._tag) {
+    case "Gone":
+    case "Reason":
+      return failure
+    case "Deadline":
+      return {
+        _tag: "Deadline",
+        error: failure.error,
+        hint: failure.hint,
+        ...(failure.pendingNavigation === true ? { pendingNavigation: true } : {})
+      }
+  }
+}
 
 /** An adapter's failure, as an evaluation's: a call the browser didn't answer before the deadline is `Deadline`. */
 const fromAdapter = (
   error: Adapter.AdapterError | Deadline.Timeout,
   id: Diagnostics.OperationId,
   backend: string
-): Failure => {
+): Failure<CallReason> => {
   const mapped = Operation.fromAdapter(error, id, backend)
-  return mapped._tag === "Timeout" ? { _tag: "Deadline" } : mapped
+  if (mapped._tag === "Timeout") return { _tag: "Deadline", error: mapped.error }
+  if (mapped._tag === "Gone" && !Deadline.isTimeout(error) && error.unsent === true) {
+    return { ...mapped, unsent: true }
+  }
+  return mapped
 }
 
-/** An exception's name and message, from the text the browser gives (`Uncaught TypeError: boom`). */
+/** The text of a thrown value that isn't an object, as `String` gives it, or `undefined` for an object. */
+const primitiveText = (value: Adapter.RemoteValue): string | undefined => {
+  switch (value.type) {
+    case "undefined":
+    case "null":
+      return value.type
+    case "string":
+    case "bigint":
+      return value.value
+    case "number":
+    case "boolean":
+      return String(value.value)
+    default:
+      return undefined
+  }
+}
+
+/**
+ * An exception's name and message, from the text the browser gives (`Uncaught TypeError: boom`). A thrown value
+ * that isn't an object, such as a string, reads as an `Error` whose message is the value.
+ */
 export const exception = (result: Extract<Adapter.RemoteResult, { readonly _tag: "Exception" }>) => {
+  const primitive = primitiveText(result.exception)
+  if (primitive !== undefined) return { name: "Error", message: primitive, stack: Option.none<string>() }
   // Chromium's text ends with the stack, which `stack` has
   const text = result.text.replace(/^Uncaught (\(in promise\) )?/, "").replace(/\n\s+at [\s\S]*$/, "")
   const colon = text.indexOf(": ")
@@ -76,47 +131,96 @@ const notSerializable = (error: Serialization.Unserializable): Failure => ({
 })
 
 /** What a handle stands for in a call: its remote object, or the primitive it holds. */
-export const localOf = (handle: HandleImpl<unknown>): Adapter.LocalValue =>
+const localOf = (handle: HandleImpl<unknown>): Adapter.LocalValue =>
   handle.value.type !== "undefined" && "handle" in handle.value && handle.value.handle !== undefined
     ? { _tag: "Handle", handle: handle.value.handle }
     : { _tag: "Value", value: handle.value }
 
+/** The kinds of value that cross only by reference, so a handle that holds one without a remote object can't cross. */
+const byReferenceOnly: ReadonlySet<Adapter.RemoteValue["type"]> = new Set([
+  "symbol",
+  "function",
+  "weakmap",
+  "weakset",
+  "generator",
+  "error",
+  "proxy",
+  "promise",
+  "typedarray",
+  "arraybuffer",
+  "window",
+  "platformobject"
+])
+
 /**
- * The arguments as local values. A handle crosses as itself into its own realm; anything else crosses by value,
- * and the first that can't fails with the path to it.
+ * What a handle at `path` of the arguments crosses as, or why it can't. It crosses only into its own realm, and one
+ * that holds its value rather than a remote object, as a console argument may, can't when the value has no by-value
+ * form, such as a function, which would otherwise cross as `undefined`. Only the value itself is checked: what such a
+ * value holds is left out as it is when read. A released handle is a defect.
+ */
+const admit = (handle: HandleImpl<unknown>, path: string, realm: Target.RealmId): Adapter.LocalValue => {
+  if (handle.realm !== realm) {
+    throw new Serialization.Unserializable(
+      path,
+      "A handle crosses only into its own realm; read its value, or evaluate in the handle's realm"
+    )
+  }
+  if (handle.released) throw new Error("A JSHandle was used after it was released")
+  const local = localOf(handle)
+  if (local._tag === "Value" && byReferenceOnly.has(local.value.type)) {
+    throw new Serialization.Unserializable(
+      path,
+      `A ${local.value.type} has no by-value form, and this handle holds no reference to it`
+    )
+  }
+  return local
+}
+
+/**
+ * The arguments as local values, and whether any argument (directly or nested, including a primitive handle) was a
+ * `JSHandle` bound to `realm`. A handle crosses as itself into its own realm; anything else crosses by value, and the
+ * first that can't fails with the path to it.
+ */
+export const toLocalWithHandles = (
+  args: ReadonlyArray<unknown>,
+  realm: Target.RealmId,
+  offset = 0
+): Effect.Effect<{ readonly values: ReadonlyArray<Adapter.LocalValue>; readonly hasHandles: boolean }, Failure> =>
+  Effect.suspend(() => {
+    let hasHandles = false
+    // A nested handle stands as the remote value it holds, which carries its handle when it has a remote object
+    const nested = (value: object, path: string) => {
+      if (!(value instanceof HandleImpl)) return undefined
+      hasHandles = true
+      admit(value, path, realm)
+      return value.value
+    }
+    try {
+      const values = args.map((arg, index): Adapter.LocalValue => {
+        const path = `args[${index + offset}]`
+        if (arg instanceof HandleImpl) {
+          hasHandles = true
+          return admit(arg, path, realm)
+        }
+        return { _tag: "Value", value: Serialization.toRemote(arg, path, nested) }
+      })
+      return Effect.succeed({ values, hasHandles })
+    } catch (error) {
+      if (!(error instanceof Serialization.Unserializable)) throw error
+      return Effect.fail(notSerializable(error))
+    }
+  })
+
+/**
+ * The arguments as local values. A handle crosses as itself into its own realm, whether it is an argument or nested
+ * anywhere inside one; anything else crosses by value, and the first that can't fails with the path to it.
  */
 export const toLocal = (
   args: ReadonlyArray<unknown>,
   realm: Target.RealmId,
   offset = 0
 ): Effect.Effect<ReadonlyArray<Adapter.LocalValue>, Failure> =>
-  Effect.suspend(() => {
-    const values: Array<Adapter.LocalValue> = []
-    for (const [index, arg] of args.entries()) {
-      const path = `args[${index + offset}]`
-      if (arg instanceof HandleImpl) {
-        if (arg.realm !== realm) {
-          return Effect.fail<Failure>({
-            _tag: "Reason",
-            reason: new Reason.NotSerializable({
-              path,
-              hint: "A handle crosses only into its own realm; read its value, or evaluate in the handle's realm"
-            })
-          })
-        }
-        if (arg.released) return Effect.die(new Error("A JSHandle was used after it was released"))
-        values.push(localOf(arg))
-        continue
-      }
-      try {
-        values.push({ _tag: "Value", value: Serialization.toRemote(arg, path) })
-      } catch (error) {
-        if (!(error instanceof Serialization.Unserializable)) throw error
-        return Effect.fail(notSerializable(error))
-      }
-    }
-    return Effect.succeed(values)
-  })
+  Effect.map(toLocalWithHandles(args, realm, offset), ({ values }) => values)
 
 /** A result by value, as a JavaScript value. */
 export const fromRemote = (value: Adapter.RemoteValue): Effect.Effect<unknown, Failure> =>
@@ -129,13 +233,40 @@ export const fromRemote = (value: Adapter.RemoteValue): Effect.Effect<unknown, F
     }
   })
 
+/**
+ * A library function's answer, read as one of the strings it can return. The remote value is checked as it came,
+ * not materialized first, so any other answer, whatever its type, is a backend's answer the library can't read:
+ * `BackendFailure{kind: "IncompatibleResponse"}` naming the operation, its hint naming the type that came back.
+ */
+export const fromRemoteLiteral = <const Literals extends ReadonlyArray<string>>(
+  literals: Literals,
+  method: string
+) =>
+(value: Adapter.RemoteValue): Effect.Effect<Literals[number], Failure> => {
+  if (value.type === "string" && literals.includes(value.value)) {
+    return Effect.succeed(value.value as Literals[number])
+  }
+  const answer = value.type === "string" ? `the string ${JSON.stringify(value.value)}` : `a value of type ${value.type}`
+  return Effect.fail({
+    _tag: "Reason" as const,
+    reason: new Reason.BackendFailure({
+      kind: "IncompatibleResponse",
+      method,
+      hint: `The page answered ${answer}, not one of ${literals.join(", ")}`
+    })
+  })
+}
+
 export interface Call {
+  readonly releaseResult?: boolean | undefined
   /** The operation sending a write; absent for read-only queries. */
   readonly dispatch?: Operation.Record | undefined
   readonly realm: Target.RealmId
   readonly functionDeclaration: string
   readonly arguments: ReadonlyArray<Adapter.LocalValue>
   readonly result: "value" | "handle"
+  /** Waits for a returned promise, and so assimilates a thenable; without it, the promise is the result. */
+  readonly awaitPromise?: boolean | undefined
   /** The object group a handle result joins (`groupOf`). */
   readonly group?: string | undefined
   readonly userActivation: boolean
@@ -146,14 +277,21 @@ export interface Call {
 }
 
 /** Calls a function in a realm, until the deadline: its result, or why there is none. */
-export const call = (runtime: Runtime.Runtime, options: Call): Effect.Effect<Adapter.RemoteValue, Failure> =>
+export const call = (
+  runtime: Runtime.Runtime,
+  options: Call
+): Effect.Effect<Adapter.RemoteValue, Failure<CallReason>> =>
   Effect.gen(function*() {
-    if (options.dispatch !== undefined) options.dispatch.markSent()
+    if (options.dispatch !== undefined) {
+      yield* Operation.applyingInput
+      yield* Operation.sending(options.dispatch)
+    }
     const call = runtime.model.adapter.evaluate(options.realm, {
       functionDeclaration: options.functionDeclaration,
       arguments: options.arguments,
-      awaitPromise: true,
+      awaitPromise: options.awaitPromise ?? true,
       result: options.result,
+      ...(options.releaseResult === true ? { releaseResult: true } : {}),
       ...(options.group === undefined ? {} : { group: options.group }),
       userActivation: options.userActivation
     })
@@ -161,7 +299,7 @@ export const call = (runtime: Runtime.Runtime, options: Call): Effect.Effect<Ada
       Effect.mapError((error) => fromAdapter(error, options.id, runtime.backend)),
       BrowserClock.until(options.at),
       Effect.flatMap(Option.match({
-        onNone: () => Effect.fail<Failure>({ _tag: "Deadline" }),
+        onNone: () => Effect.fail<Failure<CallReason>>({ _tag: "Deadline" }),
         onSome: Effect.succeed
       }))
     )
@@ -170,12 +308,14 @@ export const call = (runtime: Runtime.Runtime, options: Call): Effect.Effect<Ada
       onSome: (page) =>
         Effect.raceFirst(
           evaluated,
-          Effect.mapError(Runtime.promptBlocked(page), (failure): Failure =>
-            failure._tag === "Reason" ? failure : { _tag: "Deadline" })
+          Effect.mapError(
+            Runtime.promptBlocked(page),
+            (failure): Failure<CallReason> => failure._tag === "Reason" ? failure : { _tag: "Deadline" }
+          )
         )
     })
     if (result._tag === "Exception") {
-      return yield* Effect.fail<Failure>({
+      return yield* Effect.fail<Failure<CallReason>>({
         _tag: "Reason",
         reason: new Reason.EvaluationThrown({
           exception: exception(result),
@@ -199,23 +339,33 @@ export const pageRealm = (
 ): Effect.Effect<Target.RealmId, Failure> =>
   Effect.gen(function*() {
     while (true) {
+      yield* Runtime.awaitNavigations(page, page.id, id, at).pipe(Effect.mapError(fromSend))
       if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<Failure>({ _tag: "Deadline" })
-      const open = yield* Runtime.openState(page, id).pipe(
+      const open = yield* Effect.raceFirst(
+        Runtime.openState(page, id).pipe(
+          Effect.mapError(fromSend),
+          Effect.map((state) => ({ _tag: "Open" as const, state }))
+        ),
+        Effect.as(Runtime.navigationPending(page, page.id), { _tag: "Navigating" as const })
+      ).pipe(
         BrowserClock.until(at),
-        Effect.mapError((failure): Failure => failure._tag === "Gone" ? failure : { _tag: "Deadline" }),
         Effect.flatMap(
           Option.match({ onNone: () => Effect.fail<Failure>({ _tag: "Deadline" }), onSome: Effect.succeed })
         )
       )
-      const realm = yield* runtime.model.adapter.realm(open.document.id, world).pipe(
-        Effect.map(Option.some),
-        Effect.catch((error) => {
-          const reason = Deadline.isTimeout(error) ? undefined : error.reason
-          if (reason?._tag === "Gone" && (reason.target._tag === "Document" || reason.target._tag === "Realm")) {
-            return Effect.succeed(Option.none<Target.RealmId>())
-          }
-          return Effect.fail(fromAdapter(error, id, runtime.backend))
-        })
+      if (open._tag === "Navigating") continue
+      const realm = yield* Effect.raceFirst(
+        runtime.model.adapter.realm(open.state.document.id, world).pipe(
+          Effect.map(Option.some),
+          Effect.catch((error) => {
+            const reason = Deadline.isTimeout(error) ? undefined : error.reason
+            if (reason?._tag === "Gone" && (reason.target._tag === "Document" || reason.target._tag === "Realm")) {
+              return Effect.succeed(Option.none<Target.RealmId>())
+            }
+            return Effect.fail(fromAdapter(error, id, runtime.backend))
+          })
+        ),
+        Runtime.navigationPending(page, page.id)
       )
       if (Option.isSome(realm)) return realm.value
     }
@@ -227,7 +377,7 @@ export const documentRealm = (
   document: Target.DocumentId,
   world: Adapter.World,
   id: Diagnostics.OperationId
-): Effect.Effect<Target.RealmId, Failure> =>
+): Effect.Effect<Target.RealmId, Failure<CallReason>> =>
   runtime.model.adapter.realm(document, world).pipe(
     Effect.mapError((error) => fromAdapter(error, id, runtime.backend))
   )
@@ -260,7 +410,42 @@ const asHandleFailure = (operation: string, record: Operation.Record) => (failur
     : handleError(operation, failure.reason, id)
 }
 
+/**
+ * What a handle holds, from the response that made it: a primitive's value, a node's tag or name, and another
+ * object's kind.
+ */
+const preview = (value: Adapter.RemoteValue): string => {
+  switch (value.type) {
+    case "undefined":
+    case "null":
+      return value.type
+    case "string":
+      return JSON.stringify(value.value)
+    case "bigint":
+      return `${value.value}n`
+    case "number":
+    case "boolean":
+      return String(value.value)
+    case "node": {
+      const name = value.value?.localName === undefined ? value.value?.nodeName : `<${value.value.localName}>`
+      return name === undefined ? "node" : `node ${name}`
+    }
+    default:
+      return value.type
+  }
+}
+
 /** A handle: a remote object in one realm, or a primitive held here; released once. */
+/** The kinds of value with no properties of their own to hold. */
+const primitive: ReadonlySet<Adapter.RemoteValue["type"]> = new Set([
+  "undefined",
+  "null",
+  "string",
+  "number",
+  "boolean",
+  "bigint"
+])
+
 export class HandleImpl<A> implements JSHandle.JSHandle<A> {
   readonly [TypeId] = TypeId as typeof TypeId
   readonly realm: Target.RealmId
@@ -268,6 +453,8 @@ export class HandleImpl<A> implements JSHandle.JSHandle<A> {
   readonly runtime: Runtime.Runtime
   readonly page: Option.Option<Model.PageEntry>
   released = false
+  /** What its release does instead of releasing its object, for a handle that shares it with other owners. */
+  disown: Effect.Effect<void> | undefined = undefined
   constructor(
     runtime: Runtime.Runtime,
     realm: Target.RealmId,
@@ -289,7 +476,8 @@ export class HandleImpl<A> implements JSHandle.JSHandle<A> {
     fn: Function,
     args: ReadonlyArray<unknown>,
     result: "value" | "handle",
-    then: (value: Adapter.RemoteValue) => Effect.Effect<B, Failure, R>
+    then: (value: Adapter.RemoteValue) => Effect.Effect<B, Failure, R>,
+    awaitPromise = true
   ): Effect.Effect<B, JSHandle.JSHandleError | Target.TargetGone | Deadline.Timeout, R> {
     return Effect.gen({ self: this }, function*() {
       if (this.released) return yield* Effect.die(new Error(`${operation}: the handle was released`))
@@ -298,14 +486,16 @@ export class HandleImpl<A> implements JSHandle.JSHandle<A> {
       const budget = record.budget
       const group = yield* groupFor(this.runtime, this.realm, result)
       return yield* Effect.gen({ self: this }, function*() {
-        const rest = yield* toLocal(args, this.realm, 1)
+        // The handle is the function's first argument, under the rules of any other
+        const local = yield* toLocal([this, ...args], this.realm)
         // The call is on its way: a deadline after it can't say the function didn't run
         const value = yield* call(this.runtime, {
           dispatch: record,
           realm: this.realm,
-          functionDeclaration: fn.toString(),
-          arguments: [localOf(this as HandleImpl<unknown>), ...rest],
+          functionDeclaration: FunctionSource.declaration(fn),
+          arguments: local,
           result,
+          awaitPromise,
           group,
           userActivation: false,
           page: this.page,
@@ -337,6 +527,54 @@ export class HandleImpl<A> implements JSHandle.JSHandle<A> {
     )
   }
 
+  /**
+   * `fn`'s result as a handle, as it is: a promise it returns is held, not waited for, and a thenable's `then`
+   * isn't called.
+   */
+  private hold<Args extends ReadonlyArray<unknown>, B>(fn: (value: A, ...args: Args) => B, ...args: Args) {
+    return this.run(
+      "JSHandle.evaluateHandle",
+      fn,
+      args,
+      "handle",
+      (value) => own<B>(this.runtime, this.realm, value, this.page),
+      false
+    )
+  }
+
+  /**
+   * The value's own enumerable string-keyed properties, each a handle in the caller's scope. One call collects
+   * every key with its value, so each getter runs once, and one call per key hands its value out; the collection
+   * is released after. Neither call waits for a promise, so a promise property is held as itself and a
+   * thenable's `then` never runs. A primitive, which has no properties of its own to hold, gives an empty map at
+   * once.
+   */
+  get properties(): Effect.Effect<
+    ReadonlyMap<string, JSHandle.JSHandle>,
+    JSHandle.JSHandleError | Target.TargetGone | Deadline.Timeout,
+    Scope.Scope
+  > {
+    const operation = "JSHandle.properties"
+    return Effect.gen({ self: this }, function*() {
+      if (this.released) return yield* Effect.die(new Error(`${operation}: the handle was released`))
+      const properties = new Map<string, JSHandle.JSHandle>()
+      if (primitive.has(this.value.type)) return properties as ReadonlyMap<string, JSHandle.JSHandle>
+      const collected = yield* Scope.make()
+      return yield* Effect.gen({ self: this }, function*() {
+        const entries = (yield* this.hold((value): ReadonlyArray<readonly [string, unknown]> =>
+          Object.keys(value as object).map((key) =>
+            [key, (value as Record<string, unknown>)[key]] as const
+          )
+        ).pipe(Scope.provide(collected))) as unknown as HandleImpl<ReadonlyArray<readonly [string, unknown]>>
+        const keys = yield* entries.evaluate((entries) => entries.map(([key]) => key))
+        for (const [index, key] of keys.entries()) {
+          properties.set(key, yield* entries.hold((entries, at: number) => entries[at]![1], index))
+        }
+        return properties as ReadonlyMap<string, JSHandle.JSHandle>
+      }).pipe(Effect.ensuring(Scope.close(collected, Exit.void)))
+    }).pipe(Operation.named(operation, { attributes: { "browser.realm.id": this.realm } }))
+  }
+
   /** The value, read in its realm, which says whether the realm is still there. */
   get read() {
     return this.run("JSHandle.read", (value: unknown) => value, [], "value", fromRemote) as Effect.Effect<
@@ -349,6 +587,7 @@ export class HandleImpl<A> implements JSHandle.JSHandle<A> {
     return Effect.suspend(() => {
       if (this.released) return Effect.void
       this.released = true
+      if (this.disown !== undefined) return this.disown
       return Option.match(this.remote, {
         onNone: () => Effect.void,
         onSome: (handle) => this.runtime.model.adapter.releaseHandles([handle])
@@ -360,10 +599,10 @@ export class HandleImpl<A> implements JSHandle.JSHandle<A> {
     return pipeArguments(this, arguments)
   }
   toString() {
-    return `JSHandle(${this.realm} ${this.value.type})`
+    return `JSHandle(${this.realm} ${preview(this.value)})`
   }
   toJSON() {
-    return { _id: "JSHandle", realm: this.realm, type: this.value.type }
+    return { _id: "JSHandle", realm: this.realm, type: this.value.type, preview: preview(this.value) }
   }
   [Inspectable.NodeInspectSymbol]() {
     return this.toJSON()

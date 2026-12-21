@@ -1,17 +1,16 @@
 ---
 title: Contexts
-description: Pages in one context, settings for a context's life and for a while, logging in once with storage state, and cookies and storage.
+description: Separate cookies, storage, and settings for each task.
 order: 4
 ---
 
-Pages that share cookies and storage leak state from one task or test into the next. A context has its own, so
-pages in different contexts share nothing, and its settings hold for every page in it.
+A context is a fresh browser profile: its own cookies, storage, cache, and permissions. Give each task or test its
+own, and nothing one leaves behind reaches the next.
 
 ## Pages in one context
 
-A context is like a fresh profile: its own cookies, storage, cache and permissions. `Browser.newPage()` makes a
-context with one page in it. For pages that share them, such as two tabs of one signed-in user, make the context
-and open pages in it:
+`Browser.newPage()` makes a context with one page in it. For pages that share cookies and storage, such as two
+tabs of one signed-in user, make the context and open pages in it:
 
 ```ts
 import { Browser, Expect } from "@usestrider/browser"
@@ -32,11 +31,62 @@ const twoTabs = Effect.fn("twoTabs")(function*() {
 
 A context and its pages close with the scope that made them, popups included.
 
+`browser.contexts` lists the browser's contexts, kept up to date as they open and close: the default context first,
+then the others in the order they were added. A context you made is listed as the handle `newContext` returned:
+
+```ts
+import { Browser } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const listed = Effect.fn("listed")(function*() {
+  const browser = yield* Browser.Browser
+  const context = yield* Browser.newContext()
+  const contexts = yield* browser.contexts
+  return contexts.includes(context)
+}, Effect.scoped)
+```
+
+A context someone else made, such as one in a browser you attached to, is listed as an observed context, whose
+`control` gives access for a scope, as the default context's does, unless the launch
+[configured it](#configuring-the-default-context-at-launch). A context another client makes after you
+connect is listed once a page opens in it. On Chromium, a context another client removes stays listed until you
+disconnect, though its pages close.
+
+## Events across a context
+
+`PageNavigation` and `PageLifecycle` take a context as well as a page, for the events of every page in it, including
+pages opened after you subscribe, and each of their events names its page. This makes two independent waits before
+the click: one for whichever page of the context loads the receipt, and one for the first page of the context to
+close, which need not be the same page:
+
+```ts
+import { Page, PageLifecycle, PageNavigation, UserContext } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const printReceipt = Effect.fn("printReceipt")(
+  function*(context: UserContext.UserContext, page: Page.Page) {
+    const receipt = yield* PageNavigation.next(context, {
+      url: "**/receipt",
+      waitUntil: "load"
+    })
+    const closed = yield* PageLifecycle.next(context, { events: "Closed" })
+    yield* page.getByRole("button", { name: "Print receipt" }).click()
+    const opened = yield* receipt
+    const gone = yield* closed
+    return { opened: opened.page, closed: gone.page }
+  }
+)
+```
+
+[`PageLifecycle`](/docs/events/kinds#frames-loads-and-closes) reports frames added and removed, loads, and closes;
+console messages, requests, responses, uncaught exceptions, downloads, workers, and connections take a context too,
+with [modules of their own](/docs/events/events#event-modules), while `Popup`, `Dialog`, and `FileChooser` take only a
+page. A context's subscription and a page's each get an event once.
+
 ## Settings for a context's life
 
-A page reads its viewport, locale and time zone as it loads, so settings applied after it opens can miss what it
-rendered first. Options to `newContext` or `newPage` hold for the context's life, and apply before its first page
-loads:
+Options to `newContext` or `newPage` hold for the context's life. They apply before its first page loads, so what
+it renders first already uses them:
 
 ```ts
 import { Browser, Expect } from "@usestrider/browser"
@@ -46,6 +96,7 @@ const berlinPhone = Effect.fn("berlinPhone")(function*() {
   const page = yield* Browser.newPage({
     emulation: {
       viewport: { width: 390, height: 844, deviceScaleFactor: 3, mobile: true },
+      extraHTTPHeaders: { "X-Tenant": "demo" },
       locale: "de-DE",
       timezone: "Europe/Berlin",
       geolocation: { latitude: 52.52, longitude: 13.405 },
@@ -56,32 +107,184 @@ const berlinPhone = Effect.fn("berlinPhone")(function*() {
     },
     permissions: ["geolocation"]
   })
+  const viewport = yield* page.viewportSize // Some({ width: 390, height: 844 }), in CSS pixels
   yield* page.goto("https://maps.example.com")
   yield* page.getByRole("button", { name: "Route berechnen" }).pipe(Expect.toBeVisible)
 }, Effect.scoped)
 ```
 
+On Chromium, `cpuSlowdown` accepts finite factors of at least `1`, including fractional factors. A factor of `1`
+means full speed. An invalid factor fails with `InvalidInput` before any emulation settings are applied.
+
+`page.viewportSize` reads the configured width and height, returning `None` when no viewport is declared.
+It follows page, context, and browser declaration precedence, and release restores the next setting.
+It does not measure the window or document layout, and is available with inspect access.
+
+A popup takes its context's viewport, unless on headless Linux or macOS Chromium its opener asked `window.open` for
+both a width and a height and the popup's window confirms that size: then the popup keeps it, with the viewport's
+scale and `mobile`. A viewport declared on the popup itself sizes it. On Firefox, headed Chromium, and unmeasured
+platforms, a popup always takes its context's viewport. Launched WebKit applies the declared viewport when it
+discovers a popup and attempts to confirm it before operations on the popup proceed. On WebKitGTK an opener
+reading the size synchronously after `window.open("about:blank")` can see 0 by 0 while the window opens.
+
 | Option           | Sets                                                                               |
 | ---------------- | ---------------------------------------------------------------------------------- |
 | `emulation`      | viewport, user agent, locale, time zone, position, media features, network, CPU     |
+| [`httpCredentials`](/docs/events/routes#http-authentication) | website credentials, optionally limited to one origin; Chromium and Firefox |
 | `permissions`    | permissions granted to every origin; not on WebKit, nor on Firefox, where [`grant`](#settings-for-a-while) with an `origin` grants to one |
 | [`storageState`](#logging-in-once) | cookies and storage to start from                                |
 | `dialogs`        | what happens to a dialog no [handler](/docs/events/kinds#dialogs-and-file-choosers) decides: `"dismiss"` (the default), `"accept"`, `"leaveOpen"` |
 | [`downloads`](/docs/events/kinds#downloads) | a temporary directory (the default), `"deny"`, or `{ directory }`; on WebKit, which has no downloads, any value fails |
-| [`focus`](/docs/tools/testing#concurrent-pages) | `"emulated"` makes every page behave as if focused, not on Firefox or WebKit; otherwise only one has focus, and `toBeFocused` fails on the rest |
+| [`focus`](/docs/tools/testing#concurrent-pages) | `"emulated"` (the default on Chromium) makes every page behave as if focused: on Chromium, and on a WebKit Strider launches on a display with [no window manager](/docs/browsers/performance#focus); Firefox and a WebKit Strider attaches to refuse it; otherwise a page opened later can take focus from the rest, where `toBeFocused` fails; on a WebKit Strider launches with no window manager, every page you create keeps it |
+| [`baseURL`](#a-base-url) | the URL that relative `goto` URLs and URL patterns resolve against |
+| `bypassCSP`      | `true` lets pages run the inline scripts, `eval`, and added scripts their Content Security Policy forbids, in every frame; Chromium only |
 | [`keyboardLayout`](/docs/pages/actions#keys) | the layout typing uses: `us` (the default), `uk`, `de`, `fr`, `es`, `it`           |
 | `eventLog`       | how many past events of each kind [`history`](/docs/events/events#history) keeps, for each page and for the context; 100 unless set |
+
+`emulation.extraHTTPHeaders` sends extra headers on navigation and subresource requests. A page's map replaces
+its previous map and merges over context headers; page values win when names match. `{}` retains context
+headers while clearing page-specific ones, and removal restores the previous map.
+Names are case-insensitive, values must be strings valid as HTTP field values, and invalid input fails with
+`InvalidInput`. Request route overrides take precedence; header order is not guaranteed. This setting works on
+Chromium, Firefox, and launched stock WebKit; attached stock WebKit refuses it.
 
 A field the browser can't apply, such as touch on Firefox, fails with `Unsupported` naming it, before anything is
 applied. [`browser.capabilities`](/docs/browsers/choosing#capabilities) lists what a backend can do.
 
+For local HTTPS sites with an untrusted certificate, create a context with `acceptInsecureCerts`:
+
+```ts
+import { Browser } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const localHttps = Effect.fn("localHttps")(function*() {
+  const context = yield* Browser.newContext({ acceptInsecureCerts: true })
+  const page = yield* context.newPage
+  yield* page.goto("https://localhost:8443")
+}, Effect.scoped)
+```
+
+Certificate checks remain enabled by default and in sibling contexts. Chromium, Firefox, and launched stock WebKit
+support this option; on Chromium the override applies per page (and dedicated workers inherit their owning page's
+override), while a reclaimable context refuses `true` with `Unsupported`. Because CDP exposes no `Security` domain on
+worker sessions and has no per-context certificate override (browser-wide `Security.setIgnoreCertificateErrors` would
+leak across sibling contexts), registering a service worker on an untrusted HTTPS origin fails on the script fetch,
+service-worker fetches to untrusted HTTPS origins fail, and shared-worker fetches to untrusted HTTPS origins not
+already loaded by the creating page fail. Attached stock WebKit cannot create contexts. `Browser.newPage` accepts the
+same option. It is fixed at creation: `UserContext.reclaim` refuses either explicit value and preserves the existing
+setting when omitted.
+
+A site that asks for a TLS client certificate gets one from `clientCertificates`: each entry names an HTTPS origin
+and gives a PEM certificate with its key, or a PFX archive with its passphrase. The key, archive, and passphrase are
+`Redacted`:
+
+```ts
+import { Browser } from "@usestrider/browser"
+import { Effect, FileSystem, Redacted } from "effect"
+
+const internalSite = Effect.fn("internalSite")(function*() {
+  const fs = yield* FileSystem.FileSystem
+  const context = yield* Browser.newContext({
+    clientCertificates: [{
+      origin: "https://internal.example.com",
+      pfx: Redacted.make(yield* fs.readFile("client.pfx")),
+      passphrase: Redacted.make("archive passphrase")
+    }]
+  })
+  const page = yield* context.newPage
+  yield* page.goto("https://internal.example.com")
+}, Effect.scoped)
+```
+
+The origin matches scheme, hostname, and effective port, and a certificate that can't be loaded fails with
+`InvalidInput` when the context is created. The context's HTTPS traffic goes through a proxy Strider runs on
+127.0.0.1 for that context alone, which presents the certificate and checks the site's own certificate against
+Node's trusted certificates, unless `acceptInsecureCerts` is set. Chromium and a Firefox Strider launched support
+it; stock WebKit, a Firefox Strider connected to, a reclaimable context, and a context with `proxy` refuse it with
+`Unsupported`.
+
+Pages in such a context connect to sites over HTTP/1.1, since the proxy doesn't offer HTTP/2. On Chromium, the
+certificate override for the proxy's self-signed certificate is sent to pages (and dedicated workers inherit their
+owning page's override), not to service workers or shared workers: registering a service worker on a proxied HTTPS
+origin fails on the script fetch, all service-worker HTTPS fetches fail, and a shared worker's fetches to HTTPS
+origins its creating page hasn't already loaded fail (fetches on an origin the creating page already loaded still
+succeed).
+
+## Emulating a device
+
+`Device.descriptors` holds named phones, tablets, and laptops, each with its viewport size, device scale, mobile
+flag, user agent, client hints, and touch. A descriptor is an `emulation` value, so a page takes it as it is, or spread with
+other settings:
+
+```ts
+import { Browser, Device } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const pixelInGerman = Effect.fn("pixelInGerman")(function*() {
+  const page = yield* Browser.newPage({
+    emulation: { ...Device.descriptors["Pixel 7"], locale: "de-DE" }
+  })
+  yield* page.goto("https://example.com")
+  yield* page.emulate(Device.descriptors["Pixel 7 landscape"])
+}, Effect.scoped)
+```
+
+The names are the ones Chrome DevTools' device toolbar shows, such as `"iPhone SE"`, `"Pixel 7"`, and
+`"Galaxy Z Fold 5"`, each with a `" landscape"` entry for the device turned on its side. The three laptops and
+`"Nest Hub Max"`, which DevTools lists in one orientation, have one entry under their plain name. Playwright's
+names, such as `"iPhone 6"`, aren't in the table, and a name that isn't fails to compile. Android user agents carry
+the Chrome version Strider is tested with, in the reduced form `Chrome/155.0.0.0`. On Chromium, a device's
+`clientHints` make its requests' `Sec-CH-UA-*` headers and the page's `navigator.userAgentData` describe it, such as
+an Android phone for `"Pixel 7"`.
+
+Phones and tablets are mobile and have touch, which only Chromium emulates: Firefox and WebKit refuse them with
+`Unsupported`. WebKit sets a device scale only as a context is created, in whole numbers, so `"Laptop with HiDPI
+screen"` applies on Chromium and Firefox, and on WebKit when `newContext` or `newPage` is given it. `"Laptop with
+touch"` applies on Chromium only. `"Laptop with MDPI screen"`, at scale 1, applies on every browser when
+`newContext`, `newPage`, or the launch's `defaultContext` is given it, or when `emulate` gives it to a context already
+at scale 1: WebKit refuses it on a context created at scale 2.
+
+## A base URL
+
+`baseURL` is a URL the context resolves what its pages are given relative against, so a suite can name paths and
+leave the server's address in one place. `goto` resolves a URL that isn't absolute as a link on a page at the base
+would, and a route, WebSocket route, or event filter resolves a pattern that doesn't start with `*` or a scheme:
+
+```ts
+import { Browser, NetworkResponse, Route } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const localCart = Effect.fn("localCart")(function*() {
+  const context = yield* Browser.newContext({ baseURL: "http://localhost:3000/" })
+  const page = yield* context.newPage
+  // Matches http://localhost:3000/analytics/ and everything under it
+  yield* page.route("/analytics/**", () => Route.abort())
+  const cart = yield* NetworkResponse.next(page, { url: "/api/cart" })
+  // Opens http://localhost:3000/cart
+  yield* page.goto("/cart")
+  return (yield* cart).status
+}, Effect.scoped)
+```
+
+For `goto`, a path from `/` replaces the base's path, and one without a leading `/` replaces its last segment. A
+pattern is joined to the base the same way: `"//host/…"` takes the base's scheme, `"/…"` its scheme and host,
+`"?…"` and `"#…"` replace its query or fragment, `""` is the base without its fragment, keeping its path and query,
+and any other replaces its last segment, with `.` and `..` segments removed. The pattern's own text is kept as
+written, so its `*`, `**`, and `:name` parts still match as they would in a full URL. A host after `//` is lowercased
+and decoded as a URL's is only when that adds no pattern syntax, such as a `*` from `%2A`; otherwise it is kept as
+written, so `"//%2A.example/a"` matches no other host, as `"http://%2A.example/a"` doesn't. Userinfo before the host, as in `"//user@host/…"`, is kept as written. A WebSocket route's pattern takes `ws:` for the base's `http:` and `wss:` for `https:`. A pattern that
+starts with `*` or a scheme is used as given. The base is set when the context is created,
+by `newContext`, `newPage`, or a launch's [`defaultContext`](#configuring-the-default-context-at-launch). A base that
+isn't an absolute URL fails with `InvalidInput`; without one, a relative `goto` fails with `InvalidInput` too.
+
 ## Settings for a while
 
-Some states come and go while a context is open, such as the network dropping or a permission granted after a
-prompt. Set as an option, they'd hold for every step; set for a scope, only the steps that test them see them.
-`emulate` and `grant` apply settings until their scope closes, then restore what was there. `emulate` works on a
-context, for every page in it, popups included, or on a page, for that page alone; `grant` works only on a context,
-and not on WebKit:
+`emulate`, `grant`, and `deny` apply settings for a state only some steps should see, such as the network dropping
+or a permission granted after a prompt, and restore what was there when their scope closes, except that a page
+blocked from service workers keeps refusing registration until it navigates
+([Blocking service workers](#blocking-service-workers)). `emulate` works on a
+context, for every page in it, popups included, or on a page, for that page alone; `grant` and `deny` work only on a
+context, and not on WebKit:
 
 ```ts
 import { Expect, Page } from "@usestrider/browser"
@@ -105,11 +308,79 @@ const nearestStore = Effect.fn("nearestStore")(function*(page: Page.Page) {
 })
 ```
 
+When emulating [network conditions](/docs/api/browser/Emulation#NetworkConditions), download and upload rates
+must be finite and non-negative, and are measured in bytes per second. Zero is a valid rate. Latency must be
+non-negative and fit in finite milliseconds. An invalid rate or latency fails with `InvalidInput` before the
+settings apply.
+
+`deny` refuses the permissions it names for its scope, as a visitor who said no would. For each permission and
+origin, the latest grant or denial that covers it wins, whether it names that origin or every origin, so a denial
+overrides an earlier grant of the same permission until it's removed, and removing the last one leaves the
+permission at `prompt` again:
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const locationRefused = Effect.fn("locationRefused")(function*(page: Page.Page) {
+  yield* Effect.scoped(Effect.gen(function*() {
+    yield* page.context.deny(["geolocation"], { origin: "https://shop.example.com" })
+    yield* page.getByRole("button", { name: "Use my location" }).click()
+    yield* page.getByText("Enter your postcode instead").pipe(Expect.toBeVisible)
+  }))
+})
+```
+
+## Blocking service workers
+
+`serviceWorkers: "block"` keeps a context's pages off service workers: `navigator.serviceWorker.register` rejects
+with a `SecurityError` in every document loaded under it, frames of other origins included, so requests and
+navigations go to the network. Given when the context is created, it holds before any page loads:
+
+```ts
+import { Browser, Expect } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const freshFromTheNetwork = Effect.fn("freshFromTheNetwork")(function*() {
+  const page = yield* Browser.newPage({ emulation: { serviceWorkers: "block" } })
+  yield* page.goto("https://shop.example.com")
+  yield* page.getByText("Offline mode unavailable").pipe(Expect.toBeVisible)
+})
+```
+
+On Chromium, `emulate` can block them later too, for a context or a page, and its requests then go past a worker
+already registered until the scope closes. A document already loaded when it's declared keeps its own `register`
+until it navigates, so reload to start under the block:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const pricesFromServer = Effect.fn("pricesFromServer")(function*(page: Page.Page) {
+  yield* Effect.scoped(Effect.gen(function*() {
+    yield* page.emulate({ serviceWorkers: "block" })
+    yield* page.reload()
+    yield* page.getByRole("button", { name: "Refresh prices" }).click()
+  }))
+})
+```
+
+When its scope closes, requests reach the worker again at once, but the document loaded under the block keeps
+refusing registration until it navigates.
+
+Firefox can't send requests past a worker already registered, so it accepts the block only in a new context's
+options, where none can exist yet, and `emulate` fails with `Unsupported`. WebKit refuses it everywhere, a new
+context's options included. A popup's synchronous initial `about:blank` document can register a worker before
+context init scripts can run.
+
 ## Logging in once
 
-Signing in through the form before every task is slow, and fails every task when only the login page is broken.
-Storage state is a context's cookies, and the `localStorage` and IndexedDB of each origin it has open.
-`exportStorageState` reads it; the `storageState` option starts a context from it, already signed in:
+Storage state is a context's cookies, and the `localStorage`, IndexedDB, and origin-private files of every origin it
+has seen: those of its pages and frames, open or since closed or navigated away from, and those of the storage state
+it started from. An origin no page has open is read from a page Strider opens and closes itself, and an origin with
+nothing stored is left out.
+`exportStorageState` reads it after signing in, and the `storageState` option starts a later context from it,
+already signed in:
 
 ```ts
 import { Browser, Expect, StorageState } from "@usestrider/browser"
@@ -138,9 +409,22 @@ const signedIn = Effect.fn("signedIn")(function*() {
 
 - In memory, its secrets are `Redacted`. `StorageState.Json` writes them out in full: keep the file out of version
   control.
-- It doesn't carry `sessionStorage`, service workers or logins bound to a device. For those, use a profile
-  directory: `userDataDir` keeps the profile in a directory of yours instead of a temporary one, so a login made
-  there once, by hand in a headed run, is there at the next launch.
+- Restoring origin-private files needs a backend that supports restoring them and a secure origin: HTTPS, or HTTP on a
+  loopback host such as `localhost` or `127.0.0.1`. For a partitioned origin, the top-level origin it was saved under
+  must qualify too. A state containing origin-private files for any other origin, or any state containing them on stock
+  WebKit (`storageState.opfs` is `unsupported`, including on a persistent attach where the page exposes them), is
+  refused before a context is made or its storage replaced.
+- Firefox restores a state's partitioned cookies, each in its top-level site's partition, but exports every cookie
+  as `Unpartitioned`, since its list doesn't say which partition a cookie is in. A state saved there and restored
+  sends a cross-site frame's cookie to top-level pages too. A partition with a cross-site ancestor
+  (`crossSiteAncestor: true`), which only Chromium has, is refused on Firefox before a context is made or its storage
+  replaced.
+- It doesn't carry `sessionStorage`, service workers, or logins bound to a device. On Chromium and Firefox, use a
+  profile directory: `userDataDir` keeps the profile in a directory of yours instead of a temporary one, so a login
+  made there once, by hand in a headed run, is there at the next launch. Launched stock WebKit is always ephemeral and
+  refuses `userDataDir` with `Unsupported`. Clicking and typing require a launched MiniBrowser. Use `StorageState`
+  to reuse cookies and storage between launches. To inspect or navigate a persistent profile, use
+  [`WebKit.layerAttach`](/docs/browsers/webkit#attaching) with a MiniBrowser started outside Strider with `--profile-dir`.
 
 A browser's default context is the one it starts with, which holds its profile's cookies and storage. A
 profile's logins are there, not in the context `Browser.newPage()` makes, so open the page in it, taking
@@ -169,11 +453,48 @@ const profileInbox = Effect.fn("profileInbox")(
 )
 ```
 
+## Configuring the default context at launch
+
+A launch's `defaultContext` takes the settings `Browser.newContext` takes and applies them to the default context
+and every page in it, for as long as the layer lasts, including a first tab where the browser opens one (Chromium
+does only with `startupWindow: true`). The context is then controlled
+for that time, and closing the layer undoes the settings without removing the context:
+
+```ts
+import { Browser } from "@usestrider/browser"
+import { Chromium } from "@usestrider/browser/chromium"
+import { Effect, Redacted } from "effect"
+
+const IntranetProfile = Chromium.layer({
+  executablePath: "/usr/bin/chromium",
+  userDataDir: "./profiles/ada",
+  defaultContext: {
+    httpCredentials: { username: "ada", password: Redacted.make("secret") },
+    downloads: { directory: "/tmp/intranet-downloads" }
+  }
+})
+
+const intranetHome = Effect.fn("intranetHome")(
+  function*() {
+    const browser = yield* Browser.Browser
+    const context = yield* browser.defaultContext.control
+    const page = yield* context.newPage
+    yield* page.goto("https://intranet.example.com")
+  },
+  Effect.scoped,
+  Effect.provide(IntranetProfile)
+)
+```
+
+Client certificates, request timings and sizes, and storage-state tracking can only be set on a context Strider
+creates, so a launch refuses them before the browser starts. A launch takes a proxy for its default context, as
+[Proxies](/docs/pages/proxies#the-default-contexts-proxy) shows.
+
 ## Cookies and storage
 
-Reaching a state through the UI, such as a feature flag or a dismissed banner, adds steps the task isn't about;
-setting the cookie or storage entry does it in one. `context.cookies` reads and changes a context's cookies; `page.localStorage` and `page.sessionStorage`, the current
-origin's storage:
+`context.cookies` reads and changes a context's cookies, and `page.localStorage` and `page.sessionStorage` the
+current origin's storage. Setting an entry puts a page in a state, such as a feature flag on or a banner dismissed,
+without the steps the UI takes:
 
 ```ts
 import { Expect, Page } from "@usestrider/browser"
@@ -184,7 +505,7 @@ const asReturningBetaUser = Effect.fn("asReturningBetaUser")(
     yield* page.context.cookies.set({
       name: "beta",
       value: "1",
-      scope: { _tag: "Url", url: "https://app.example.com" }
+      scope: { url: "https://app.example.com" }
     })
     yield* page.localStorage.set("theme", "dark")
     yield* page.sessionStorage.set("tourDone", "true")
@@ -207,5 +528,89 @@ const lastVisit = Effect.fn("lastVisit")(function*(page: Page.Page) {
 
 - `listFor` gives the cookies a request to that URL would send. On WebKit, `context.cookies` sees only the cookies
   the context's open pages were sent.
+- A partitioned cookie, which a frame is sent only under one top-level site, can be set on Chromium and Firefox.
+  Firefox's list doesn't say which partition a cookie is in, so there `list` gives it as `Unpartitioned`, and
+  `listFor` gives it for any URL its domain and path match, though a top-level request there doesn't send it.
+  [`remove`](/docs/api/browser/CookieJar#Match) can name a partition on Firefox, but fails with `Unsupported` for
+  `Unpartitioned`, and for a partition when a cookie it matches may be the top-level site's own.
 - Cookie values are `Redacted`.
 - A set cookie stays when the scope closes.
+- A `{ url }` scope accepts only `http:` and `https:` URLs (using the URL's host and default path); any other scheme
+  (such as `about:blank`, `data:`, or `file:`) or an unparseable URL fails `set` with `InvalidInput`.
+- A cookie's name may be empty (`name: ""`), and the browser sends it as its value alone. On Firefox and stock WebKit,
+  `set`, `newContext({ storageState })`, and `setStorageState` fail with `Unsupported` (`cookies.nameless`) if the input
+  has one.
+  On stock WebKit, `remove` fails with the same error before deleting any cookies if any match has an empty name.
+  `clear` removes the listed cookies, including those with empty names.
+- A cookie with `sameSite: "none"` must be Secure, as a cookie for an `https:` URL is unless it says
+  `secure: false`. Browsers refuse one that isn't, so `set` fails with `InvalidInput` for it, and so do `newContext` and `setStorageState` for a saved state that holds one, before they
+  change anything.
+
+A cookie that cross-site requests send, such as an embedded widget's, sets both:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const withWidgetSession = Effect.fn("withWidgetSession")(function*(page: Page.Page) {
+  yield* page.context.cookies.set({
+    name: "widget-session",
+    value: "abc123",
+    scope: { url: "https://widget.example.com" },
+    sameSite: "none",
+    secure: true
+  })
+})
+```
+
+## Replacing storage in a live context
+
+`context.setStorageState` replaces a live context's cookies and storage with a saved state, such as another user's
+login, and keeps its pages open. It works only on a context created with `storageStateTracking: true`. Every
+context records the origins and partitions it visits; the option lets replacement clear them, after their pages
+close too:
+
+```ts
+import { Browser, StorageState } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const replaceLogin = Effect.fn("replaceLogin")(
+  function*(state: StorageState.StorageState) {
+    const context = yield* Browser.newContext({ storageStateTracking: true })
+    const page = yield* context.newPage
+    yield* page.goto("https://example.com")
+    yield* context.setStorageState(state)
+    return page
+  }
+)
+```
+
+Replacement clears all cookies and the localStorage, IndexedDB databases, and available origin-private files of
+incoming and previously visited origins and partitions, then restores the supplied cookies, localStorage,
+IndexedDB, and origin-private files. Omitted data is cleared. Pages keep their identity and URLs; reload a page yourself if its application
+needs to read the new state. Existing-page sessionStorage, HTTP cache, and service-worker registrations are unchanged.
+
+Stop page and worker writes, including storage-writing init scripts, and release IndexedDB connections and file handles first. A blocked database deletion,
+locked file, backend error, or deadline can leave partial changes. Interruption has the same risk. There is no
+rollback. Runtime failures use `UserContextError` with reason `StorageState.PartiallyApplied`, meaning changes
+may have occurred, even if the failure happened before the first deletion; deadlines remain
+`Deadline.Timeout`, and interruption remains interruption. An issued IndexedDB deletion may complete later when its connection closes. Temporary pages and
+routes are released even on failure or interruption. Temporary pages appear in [`context.pages`](/docs/api/browser/UserContext#ObservedUserContext) while replacement
+runs, and the context's routes and init scripts apply to them. A successful call confirms completed storage operations,
+not an atomic snapshot against concurrent writers.
+
+Untracked contexts and contexts with acquired virtual authenticators refuse before mutation. Close the
+authenticator's scope before replacement. Tracking is chosen at creation and cannot be added when reclaiming a
+context. Non-HTTP(S) storage and opaque ancestor partitions cannot be replayed. Those histories remain refused after their pages close: file storage persists, and complete opaque-partition
+unreachability across descendants and workers has not been established. Unreproducible incoming metadata also
+refuses before mutation, including a partition explicitly marked
+`crossSiteAncestor: false`. A top-level origin must belong to its declared site. A partition on the page's own site
+below a frame on another site needs `crossSiteAncestor: true`, and only a browser that keys such a frame's storage
+apart from the site's own restores it: Chromium and Firefox do, and stock WebKit, which doesn't, refuses it with
+`Incompatible` (the capability `storageState.partitioned.crossSiteAncestor`). Nested partition history is replayed
+with its ancestor origins.
+
+This is **not full Playwright equivalence**: it requires opt-in, preserves cache and service-worker registrations,
+and refuses held virtual authenticators. On stock WebKit, Strider refuses a state containing origin-private files
+(`storageState.opfs` is `unsupported`, including on a persistent attach where the page exposes them) before anything
+changes.

@@ -1,0 +1,12 @@
+{
+  "status": "missing",
+  "api": [],
+  "notes": "ScreenshotBaseline.toMatch captures through page.screenshot, which has no masking yet.",
+  "capabilities": [],
+  "id": "option-pageassertions-tohavescreenshot-1-mask",
+  "upstream": [
+    "method:PageAssertions.toHaveScreenshot#1"
+  ],
+  "option": "mask",
+  "requirements": []
+}

@@ -1,18 +1,24 @@
 ---
 title: Requests and responses
-description: A page's requests and responses as events, their bodies decoded with a Schema, who answered them, the headers they sent, and resending a request.
+description: What a page asks the server for, and what it gets back.
 order: 3
 ---
 
-What a page shows can lag behind its calls to the server, or look the same when one failed. Waiting on the
-response an action causes checks what the server said, and decoding its body gives what it returned as typed data.
+A page's requests and responses are events, reported as each is sent and arrives. Wait on the response an action
+causes to check what the server said, and decode its body with a Schema to get typed data.
 
 ## Request and response events
 
-`NetworkRequest` and `NetworkResponse` are event modules, with `next`, `stream` and `history`.
+`NetworkRequest` and `NetworkResponse` are event modules, with `next`, `stream`, and `history`.
 
-- A request is reported when sent and a response when it arrives, one of each per redirect hop.
+- Each redirect hop has its own request and response. On Chromium, a dedicated worker's script reports its redirect
+  hops' responses together with the response it lands on, or as it fails, since Chromium doesn't announce them sooner.
 - Both are Schemas, with Effect's `Headers` and `HttpMethod`.
+- [`NetworkRequest.failure`](/docs/events/request-failures) reads why a request's transfer failed.
+- [`NetworkRequestEnd`](/docs/events/request-ends) reports when a request finishes or fails, and waits for one
+  request's end.
+- `data:`, `blob:`, and `about:` URLs (such as `about:blank` and `about:srcdoc`) are not network requests: the browser
+  answers them without the network, so they have no request or response events.
 
 `next` needs a `url`: a glob such as `"**/api/**"`, a URL, or a `URLPattern` string with `:name` groups, such as
 `"https://shop.example.com/api/orders/:id"`. A filter can also name a `method`; a request filter a `resourceType`,
@@ -33,11 +39,15 @@ const deleteOrder = Effect.fn("deleteOrder")(function*(page: Page.Page) {
 })
 ```
 
+For a request you already observed, [retain its response association](/docs/events/request-responses) to wait for
+that exact hop rather than matching by URL.
+
+[Request origins](/docs/events/request-origins) covers which frame a request came from and what started it.
+
 ## Decoding bodies
 
-A status says the call went through, not what came back. A body decoded with a Schema gives the data the server
-returned, typed, and fails if it isn't that shape. A body is collected only when a subscription asks with `body`: a
-decoder of an Effect `HttpIncomingMessage`, such as `HttpIncomingMessage.schemaBodyJson`. The response arrives
+A body is collected only when a subscription asks with `body`: a decoder of an Effect `HttpIncomingMessage`, such
+as `HttpIncomingMessage.schemaBodyJson`, which fails if the body isn't the Schema's shape. The response arrives
 decoded, and `where`, the [predicate](/docs/events/events#next-stream-and-history) after the filter, gets it typed:
 
 ```ts
@@ -61,15 +71,34 @@ const addToCart = Effect.fn("addToCart")(function*(page: Page.Page) {
 })
 ```
 
-- The body is copied out of the browser, so it outlives the page.
+- The body is copied out of the browser, so it outlives the page. A response a [route](/docs/events/routes) fulfilled
+  is read from the bytes the route sent, which Strider keeps, so it's readable even when the browser kept no copy or
+  the page canceled the load.
+- On Firefox and WebKit, a textual response's body read from the browser, such as JavaScript or HTML, is the text the
+  browser decoded, so bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body that
+  isn't valid UTF-8 as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8
+  character, and WebKit replaces invalid bytes and drops a byte-order mark. Chromium returns the bytes as sent, and a
+  response a route fulfilled gives a subscription the exact bytes the route sent on every browser.
+  [`capabilities.has("network.responseBody.textBytes")`](/docs/browsers/choosing#checking-capabilities) says which
+  browsers return exact bytes when reading from the browser.
+- Collection ends with the subscription's scope or when borrowed inspect access is released; a subscription started with an expired grant fails with `TargetGone`.
 - A body that can't be read fails the wait with a `ResponseError`, whose reason is one of:
   - `BodyUnavailable`: there's no body to read. Its `why` says which: a redirect, over the limit, released by the
-    browser, a failed transfer, or a stream that never ends, such as server-sent events.
+    browser, a failed transfer, or a stream that never ends, such as server-sent events. On Firefox, a response
+    served from its cache, such as a stylesheet a reload takes from the memory cache, has no body: it fails with
+    `why: "notCollected"`.
   - `MalformedBody`: the body isn't what it was read as.
+  - `Unsupported`: the browser cannot supply this body's bytes. On Firefox, a terminal response with status 301,
+    302, 303, 307, or 308 without a `Location` header fails immediately with capability
+    `"network.responseBody.terminalRedirect"`, because Firefox does not answer `network.getData` for it. Other
+    statuses remain readable, and Chromium and WebKit return these bodies normally. A response a route fulfilled
+    is read from the bytes the route sent, so it isn't refused. Followed redirect hops
+    still fail with `BodyUnavailable`, `why: "redirect"`; their final response's body can be collected.
 - Reading a body needs [read access](/docs/pages/attaching#access-levels) to the page.
 
-Bodies are collected up to 10 MiB; `NetworkResponse.withBodyLimit` raises it for the subscriptions inside it. A step
-that can do without the body catches its reason:
+The default response body limit is 10 MiB. `NetworkResponse.withBodyLimit` sets the limit that subscriptions and
+[HAR or network trace recordings](/docs/tools/recordings#har-files) read when they start inside the wrapped effect.
+A step that can do without the body catches its reason:
 
 ```ts
 import { NetworkResponse, Page } from "@usestrider/browser"
@@ -94,6 +123,44 @@ const exportOrders = Effect.fn("exportOrders")(function*(page: Page.Page) {
   )
 })
 ```
+
+A request can also be captured with a decoder; see [Request bodies](/docs/events/request-bodies) for submitted
+text, JSON, forms, byte limits, and browser restrictions.
+
+## Streaming bodies
+
+With `body: "stream"`, the response arrives as soon as its headers do, and its `body` is an Effect `Stream` of
+byte chunks: the bytes received so far, then each chunk as it arrives, ending when the response has loaded.
+
+```ts
+import { NetworkResponse, Page } from "@usestrider/browser"
+import { Effect, Stream } from "effect"
+
+const feedText = Effect.fn("feedText")(function*(page: Page.Page) {
+  const arrived = yield* NetworkResponse.next(page, { url: "**/feed", body: "stream" })
+  yield* page.getByRole("button", { name: "Refresh" }).click()
+  const response = yield* arrived
+  return yield* response.body.pipe(Stream.decodeText(), Stream.mkString)
+})
+```
+
+- The body is readable while the subscription's scope is open; a read after it closes, or after borrowed access is
+  released, fails with `BodyUnavailable`, `why: "released"`, and so does a read under way.
+- No deadline bounds it, so a body that never ends, such as server-sent events, can be read as it comes. Ending the
+  stream early stops reading it.
+- It fails with the same `BodyUnavailable` reasons as a decoded body.
+- Chromium gives each chunk as it arrives, except on a page where a decoded subscription or a recording also keeps
+  bodies: there the body comes whole once it has loaded. Firefox and WebKit always give it whole, as one chunk.
+  `Browser.capabilities` says which (`network.bodyChunks`).
+- A streamed body isn't kept past a navigation on Chromium or WebKit: read after the page navigates away, it fails
+  with `why: "evicted"`. Firefox still has it, and a response a route fulfilled reads the route's bytes, as one
+  chunk, on every browser.
+- On Chromium, a dedicated worker's script body read from the browser goes with the worker: read after the worker
+  ends, it fails with `why: "evicted"`. Firefox and WebKit still have it, and a script a route fulfilled is still
+  read from the route's bytes after the worker ends.
+- On WebKit, a 401 response waits for its body before arriving. On Firefox, a challenged 401 or 407 that Firefox
+  declines without prompting (such as `fetch` with `credentials: "omit"`) is likewise delivered once its body ends,
+  the request fails, or its page closes.
 
 ## Streams and history
 
@@ -130,8 +197,8 @@ const failedCalls = Effect.fn("failedCalls")(function*(page: Page.Page) {
 
 ## Response sources
 
-A response from a cache or a service worker never reached the server, so a check of caching or offline support
-needs to know where it came from. `servedBy` is `"network"`, `"cache"`, `"serviceWorker"`, `"route"` when a
+A response's `servedBy` says what answered it, such as a cache or a service worker rather than the server, so you
+can check caching or offline support. It's `"network"`, `"cache"`, `"serviceWorker"`, `"route"` when a
 [route](/docs/events/routes) fulfilled it, `"cacheOrServiceWorker"` on Firefox, which can't tell them apart, or
 `"unknown"`, which WebKit can report when it doesn't know:
 
@@ -150,11 +217,62 @@ const shellWorksOffline = Effect.fn("shellWorksOffline")(function*(page: Page.Pa
 })
 ```
 
+## Server address and TLS
+
+A response's `serverAddress` is the IP address and port of the server that answered, and its `securityDetails`
+the TLS connection and certificate of an HTTPS response: `protocol`, `subjectName`, `issuer`, and the
+certificate's `validFrom` and `validTo`, in seconds since the epoch. Each is an `Option`. `securityDetails` is
+`None` for plain HTTP. Chromium reports all of them. WebKit reports the certificate without its issuer and with no
+TLS version, and no server address, since it says those only as the response ends; a
+[HAR](/docs/tools/recordings) has them. A WebKit redirect hop has no TLS details or address, in a HAR either. Firefox reports neither:
+
+```ts
+import { NetworkResponse, Page } from "@usestrider/browser"
+import { Effect, Option } from "effect"
+
+const certificateExpiry = Effect.fn("certificateExpiry")(function*(page: Page.Page) {
+  const document = yield* NetworkResponse.next(page, { url: "https://example.com/" })
+  yield* page.goto("https://example.com/")
+  const { securityDetails } = yield* document
+  return Option.flatMap(securityDetails, (details) => details.validTo)
+})
+```
+
+## Header fields
+
+`headers` holds one value per name, so a field sent more than once has its values joined: `Set-Cookie`'s with a
+newline, since a cookie can hold a comma, and every other name's with `, `. `headerFields` lists the fields
+themselves, a `name` and `value` each, as the browser reports them:
+
+```ts
+import { NetworkResponse, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const cookiesSet = Effect.fn("cookiesSet")(function*(page: Page.Page) {
+  const login = yield* NetworkResponse.next(page, {
+    url: "https://shop.example.com/login",
+    method: "POST"
+  })
+  yield* page.getByRole("button", { name: "Sign in" }).click()
+  const { headerFields } = yield* login
+  return headerFields.filter(({ name }) => name.toLowerCase() === "set-cookie").map((
+    { value }
+  ) => value)
+})
+```
+
+The order and grouping are the browser's. Chromium groups a name's fields by the case they were sent in, and
+Strider reads the order they arrived in from the response's header text over HTTP/1 only. Firefox and WebKit can
+report a field sent more than once as one value already joined with `, `, which stays one field; WebKit's
+`Set-Cookie` is split back into a field per cookie.
+
 ## Sent headers
 
 A request event's headers are what the browser reported on sending. Chromium and WebKit leave out some the network
-stack adds, such as `Cookie`. `NetworkRequest.headersSent` waits for the headers as sent (WebKit's still lack
-`Cookie`). Where [`listFor`](/docs/pages/contexts#cookies-and-storage) gives the cookies a request to a URL would
+stack adds, such as `Cookie`. `NetworkRequest.headersSent` waits for the headers as sent (on WebKit, these include
+`Cookie` only for a request a route continued that finishes); where a route changed the request, they are the headers
+the route sent, with those the browser added, or the route's alone if the browser reported none. Where
+[`listFor`](/docs/pages/contexts#cookies-and-storage) gives the cookies a request to a URL would
 send, `headersSent` gives what this request did send, every header and not only cookies:
 
 ```ts
@@ -175,23 +293,63 @@ const sentCookies = Effect.fn("sentCookies")(function*(page: Page.Page) {
 ```
 
 The operation's deadline bounds the wait. If the request ends, is evicted from the retained 1000 hops, or loses
-its frame, worker, context, page or browser connection, the wait returns already-attributed sent headers, or the
-immutable request event's headers when none were reported. A new lookup after eviction returns that snapshot too.
-These fallbacks can omit network additions such as `Cookie`.
+its frame, worker, context, page, or browser connection, the wait returns already-attributed sent headers. When
+none were reported, it returns the headers a route sent where one changed the request, and the immutable request
+event's headers otherwise. A new lookup after eviction returns the request event's snapshot. These fallbacks can omit
+network additions such as `Cookie`.
 
 Inside a request-phase [route handler](/docs/events/routes), awaiting sent headers before continuing the request
 prevents it from being sent. Continue the route first and inspect sent headers outside the handler, as in the
 event subscription example above. On Chromium, the same trap applies while holding the response: attribution
-can need the response or redirect information. Read `request.headers` for an immediate snapshot inside a handler.
+can need the response or redirect information. On Firefox, it applies while a response-phase route holds a challenged
+401 or 407, whose sent headers stay held until the challenge settles or its credentials retry responds. Read
+`request.headers` for an immediate snapshot inside a handler.
 
-Credential headers, such as cookies and authorization, are redacted in logs, errors and spans.
+Credential headers, such as cookies and authorization, are redacted in logs, errors, and spans.
+
+## Requests a route changed
+
+A request event, the history, and a captured body give the request as the page made it, even where a
+[route](/docs/events/routes) changed it on the way out. `NetworkRequest.continued` gives the request the route
+sent: its `url`, `method`, `headers`, and `body`. This returns the address a page asked for and the one the route
+sent it to:
+
+```ts
+import { NetworkRequest, Page, Route } from "@usestrider/browser"
+import { Effect, Option } from "effect"
+import { HttpClientRequest } from "effect/http"
+
+const rewrittenUrl = Effect.fn("rewrittenUrl")(function*(page: Page.Page) {
+  yield* page.route("https://shop.example.com/sale", () =>
+    Route.continueWith(
+      HttpClientRequest.setUrl("https://shop.example.com/sale-preview")
+    ))
+  const made = yield* NetworkRequest.next(page, {
+    url: "https://shop.example.com/sale"
+  })
+  yield* page.goto("https://shop.example.com/sale")
+  const request = yield* made
+  const continued = yield* NetworkRequest.continued(page, request)
+  return { asked: request.url, sent: Option.map(continued, ({ url }) => url) }
+})
+```
+
+- It's `None` when no route changed the request, or when the browser couldn't send the change, so the request went on
+  as the page made it.
+- It doesn't wait, and a request is reported before its route decides, so read it once the response has arrived.
+- `body` is an `Option` of the bytes the route set: empty when it cleared the page's body, and `None` when it left
+  the body alone.
+- `headers` can leave out what the browser adds as it sends, such as `Cookie`, as a request event's can;
+  [`headersSent`](#sent-headers) has those.
+- Each redirect hop is a request of its own. On Chromium and Firefox a route's header change carries to the later
+  hops, but `continued` is `None` for a hop no route changed itself. On WebKit the change reaches only the first hop.
 
 ## Resending requests
 
-Rebuilt by hand, a call to the page's API misses what the page put in it, such as an auth header.
-`NetworkRequest.toHttpClientRequest` turns a captured request into an Effect `HttpClientRequest`, to send again or
-changed: its method, URL and headers, with their values, still redacted in logs. It has no body, so a replay of a
-`POST` sets one. Sent from outside the browser, it goes without the browser's cache, proxy and service workers, and
+`NetworkRequest.toHttpClientRequest` turns a captured request into an Effect `HttpClientRequest` with its method,
+URL, and headers, to send again as it is or changed. It keeps what the page put in, such as an auth header, which
+stays redacted in logs. It has no body, so a replay of a
+`POST` sets one. Sent from outside the browser, it goes without the browser's cache, proxy, and service workers, and
 without its cookies, except on Firefox, whose request events carry the `Cookie` the browser sent:
 
 ```ts
@@ -214,3 +372,9 @@ const nextPageOfOrders = Effect.fn("nextPageOfOrders")(function*(page: Page.Page
 ```
 
 To change what the browser sends or receives, use a [route](/docs/events/routes).
+
+Read a request's predecessor or successor with [scoped redirect access](/docs/events/redirects).
+
+For native phase measurements, opt into [request timings](/docs/events/request-timings) when creating the context.
+
+For native byte accounting, opt into [request sizes](/docs/events/request-sizes) when creating the context.

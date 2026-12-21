@@ -1,0 +1,28 @@
+{
+  "id": "option-page-screenshot-animations",
+  "upstream": [
+    "method:Page.screenshot"
+  ],
+  "option": "animations",
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "ControlScreenshotOptions",
+      "url": "/docs/api/browser/Page#ControlScreenshotOptions"
+    }
+  ],
+  "notes": "animations on Page.ControlScreenshotOptions, control access only, \"allow\" by default; \"disabled\" finishes finite animations and cancels infinite ones for the capture.",
+  "capabilities": [],
+  "requirements": [],
+  "valueCoverage": [
+    {
+      "value": "allow",
+      "status": "has"
+    },
+    {
+      "value": "disabled",
+      "status": "has"
+    }
+  ]
+}

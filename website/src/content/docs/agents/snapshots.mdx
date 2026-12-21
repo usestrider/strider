@@ -1,19 +1,19 @@
 ---
 title: Snapshots
-description: A page's accessibility tree with refs to act through, the controls a snapshot infers, the tree alone, and what changed between two snapshots.
+description: How a model reads a page and points at an element.
 order: 1
 ---
 
-A selector a model guesses can match nothing, or the wrong element. A snapshot gives it the page as text, with
-refs that act on the nodes it saw.
+A snapshot is a page's accessibility tree as text, with a ref on each node, so a model can name the element it
+means rather than guess a selector.
 
 ## Acting through refs
 
 Use a snapshot when a model, not your code, picks the element: it reads `text`,
 [as the CLI prints it](/docs/agents/cli#commands), and answers with a ref. A ref acts on exactly the node the model
 saw, or fails, so in your own code prefer a [locator](/docs/pages/locators), which finds its element again after a
-re-render. A snapshot is a page's accessibility tree as data, with a ref for each
-node that can be acted on:
+re-render. `page.snapshot` returns the tree as data, with its `text` for the model and `ref` to turn the model's
+answer into a locator:
 
 ```ts
 import { Page, Snapshot } from "@usestrider/browser"
@@ -47,11 +47,14 @@ const clickWhatTheModelPicks = Effect.fn("clickWhatTheModelPicks")(
 - A ref is a locator pinned to one node, never resolved again. If the node is removed or its document replaced,
   acting on it fails with a `LocatorError` whose reason, `StaleRef`, says which.
 - A node keeps its ref while its document lives, even if its name changes.
+- To find the element again after the page renders it anew, turn the ref into an ordinary locator with
+  [`normalize`](/docs/pages/locators#narrowing), such as `page.getByRole("button", { name: "Save", exact: true })`.
+  An element with nothing to name it by gets its tag and position, which find whatever is in that place later.
 
 ## Inferred controls
 
 By default a snapshot also infers what the accessibility tree misses: interactivity from `cursor: pointer`,
-`tabindex`, `contenteditable`, `onclick` or password inputs, and names from text, `title`, `placeholder`, `alt` or a nearby label.
+`tabindex`, `contenteditable`, `onclick`, or password inputs, and names from text, `title`, `placeholder`, `alt`, or a nearby label.
 Each inference is tagged, as in `- clickable "Save" [ref=e7] [inferred: cursorPointer]`, so you can list the
 controls a screen reader can't reach:
 
@@ -71,9 +74,26 @@ const unreachableControls = Effect.fn("unreachableControls")(
 ```
 
 A password input without an explicit ARIA role appears as `editable [ref=e1] [inferred: password]`.
-Its label, title or placeholder stays its accessible name; without one it stays unnamed, without nearby-label
+Its label, title, or placeholder stays its accessible name; without one it stays unnamed, without nearby-label
 inference. Its value is excluded, including when another element references it for a name. Disabled and
 read-only password inputs keep the designation; explicit ARIA roles are preserved.
+
+An element with no role, such as a `div`, is a `generic` node with a ref when it has a name or holds text of its
+own: `<div title="Element title">Element content</div>` appears as `- generic "Element title" [ref=e3]:` over its
+text. A wrapper with neither gives its children to its parent, and an inline element holding only text, such as a
+`span` in a paragraph, stays part of its parent's text, even when it has a `title`.
+
+When `content-visibility: hidden` applies to an element, its skipped text and pseudo-elements are absent from
+snapshot text and inferred names. Chromium keeps the contents of table captions, and Firefox and stock WebKit
+keep the contents of table cells. An element with a role can still appear with a name from a label, and a visible
+element it owns through `aria-owns` still appears under it. An `object` contributes its fallback text when
+the browser displays the fallback.
+
+A visible element named in `aria-owns` appears after its owner's own children. The first rendered owner in
+document order that the page snapshot can reach and that shows owned children takes it. Frame nodes claim no
+targets, and owners in suppressed `object` fallback are ignored. If no owner qualifies, the element stays in
+its original position. An owned wrapper with `visibility: hidden` still gives its visible descendants to its owner.
+A locator snapshot follows the same ownership as the page.
 
 ## The accessibility tree alone
 

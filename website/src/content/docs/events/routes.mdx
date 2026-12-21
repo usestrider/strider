@@ -1,11 +1,11 @@
 ---
 title: Routes
-description: Declarations and their scope, route handlers and the decisions they return, the response phase, HTTP authentication, and replaying a recording.
+description: Mocking, changing, or blocking a page's requests.
 order: 4
 ---
 
-A page that talks to a real backend shows whatever data and failures the backend has that run. A route decides
-each matching request before it leaves the browser, so the page gets the answer you chose.
+A route intercepts the requests that match it, and its handler decides what happens to each: let it through,
+change it, answer it, or fail it.
 
 ## Declarations
 
@@ -14,7 +14,7 @@ A declaration is a setting held for a scope: a route, an [init script](/docs/eve
 [emulated setting or a granted permission](/docs/pages/contexts#settings-for-a-while), a
 [dialog or file chooser handler](/docs/events/kinds#dialogs-and-file-choosers).
 
-- The browser confirms it before the call returns. A route is in force for requests that start after its declaration returns.
+- The browser confirms it before the call returns, except a route's [cache setting](#routes-and-the-cache) during a navigation or while a dialog is open. A route is in force for requests that start after its declaration returns, except on Chromium for the request a page's script starts as a dialog returns, when the route was added while that dialog was open on a page with no route yet.
 - It's removed when its scope closes, or earlier with its handle's `remove`.
 
 ## Handlers and decisions
@@ -48,31 +48,70 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
 | --------------------------- | ------------------------------------------------------------------------ |
 | `Route.fulfill(response)`   | answered with `response`; it never reaches the server                    |
 | `Route.continueWith(change)` | sent on, changed: a function of Effect's `HttpClientRequest`             |
-| `Route.continue`            | sent on as it is                                                         |
+| `Route.continue`            | sent on as it is, with the changes the routes above made                 |
 | [`Route.abort(reason?)`](/docs/api/browser/Route#abort) | fails, as a network error would                                          |
 | `Route.fallthrough`         | asks the next route that matches, or lets the request continue           |
+| [`Route.fallthroughWith(change)`](/docs/api/browser/Route#fallthroughWith) | asks the next route that matches its changed URL, with the request changed, or lets it continue changed |
 
-- A pattern is a glob, a URL or a `URLPattern`.
+- A pattern is a glob, a URL, or a `URLPattern` string, or a `RegExp` or `URLPattern` object ([patterns](#patterns)).
+- A `data:`, `blob:`, or `about:` URL can't be routed: the browser answers it without the network, so no route sees it.
+- No route sees the request the browser makes on its own for a site's `/favicon.ico` after a page loads; it goes to
+  the network untouched. A page's own `fetch` or `<img>` of that URL is routed.
 - A handler runs in the request phase, before the request is sent, unless given a `phase`.
+- A fulfilled response can have any status from 100 to 599, an informational one such as 100 included. The page
+  reads its `statusText`, or without one the status's standard phrase (`Unprocessable Content` for 422), or
+  `Unknown` for a status with none, such as 430.
+- Stock WebKit exposes a fulfilled response's `Set-Cookie` headers in response events and skips the cookie store
+  (`interception.fulfillSetCookie`). To set a cookie explicitly, call
+  [`page.context.cookies.set`](/docs/pages/contexts#cookies-and-storage) in the route handler before returning
+  `Route.fulfill`.
 - On Chromium, a request already underway without response interception may miss a later response route, even
   before its headers arrive. Existing response pauses select the current routes by precedence.
-- On Chromium, a route also sees a cross-origin request's CORS preflight, an `OPTIONS` request, which Firefox and
-  WebKit don't show.
+- Cross-origin CORS preflights (`OPTIONS`) differ by browser: on Chromium, a request-phase route pauses `OPTIONS`
+  before the request; on Firefox, it pauses the request first and pauses `OPTIONS` only after the request continues
+  (fulfilling the request skips the preflight); on both, a response-phase route pauses `OPTIONS` before the request. On
+  stock WebKit, routes never pause the CORS preflight at either phase, so continuing a request sends its preflight
+  straight to the server. A fulfilled cross-origin response needs CORS headers on all three.
 - On Chromium, a prefetch sent through `<script type="speculationrules">` isn't passed to the page's or context's
   routes and reaches the server as the page sent it.
+- On stock WebKit, a route doesn't see a synchronous XHR: the request goes to the network unrouted. A route whose
+  pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no request, response,
+  or failure is reported for it.
 - The page's routes are asked before its context's, the newest first; `fallthrough` passes to the next.
 - A route's handle counts the requests it was asked about in [`hits`](/docs/pages/attaching#access-levels), a
   watchable number.
-- A handler that fails, is interrupted or times out lets the request continue. So does a decision the browser
-  can't apply, which fails with `Unsupported`: a `continueWith` to a new URL on Firefox, which would abort the
-  request, or an `abort` reason other than `"failed"` anywhere but Chromium. The failure is logged and reported as
-  an [`AutoResolution`](/docs/events/events#event-modules) event.
+- A `continueWith` can't set or remove a header the browser owns, such as `Cookie`, `Origin`, `Host`, or a `Sec-`
+  header: the request keeps the browser's value. To send another cookie, set it in the context's
+  [cookie jar](/docs/pages/contexts#cookies-and-storage) before the request. Chromium and WebKit send the context's
+  cookies as they are when the request goes; on Firefox, a request whose headers a route changed sends the cookies
+  it had when it paused.
+- A request header a `continueWith` sets or removes carries to the request's redirects, so the redirect's target
+  gets it too; headers it leaves alone follow the browser's redirect rules. On Chromium and Firefox, while a page
+  has such a request in flight, every request of the page pauses for a round trip, matched or not. On Firefox a
+  redirect with a `Location` that a `redirect: "manual"` fetch doesn't follow keeps that up until the page closes
+  or Strider lets the request go. Stock WebKit pauses only a redirect's first hop, so there the change reaches only
+  that hop.
+- Stock WebKit doesn't follow a redirect a route fulfills, so it never requests the `Location` target. A document
+  navigation can fail with `Frame load interrupted`, and a redirected script's target doesn't load.
+- A handler that fails, interrupts itself, or times out lets the request continue. So does a continue to a new URL
+  with another scheme than the request's, such as `http:` to `https:` or `file:`, which Strider refuses on every browser; a
+  route below a `fallthroughWith` still sees the new URL and can fulfill or abort it. So does a decision the browser
+  can't apply, which fails with `Unsupported`: a `continueWith` to a new URL on Firefox, for anything but a
+  navigation that keeps its host, or an `abort` reason other than `"failed"` anywhere but Chromium. Each is reported
+  as an [`AutoResolution`](/docs/events/events#event-modules) event, and its failure is logged, except a handler's
+  own interruption. A handler interrupted because its route's scope closed falls through to the routes below
+  instead, with nothing logged.
+
+Warnings use the [diagnostics preset](/docs/errors#secrets-and-urls) from the route's registration. If pending
+`fallthroughWith` changes can't be applied, the warning uses the preset of the last route to update those changes.
 
 Each decision is an Effect, so a handler returns it directly. After other work in a generator, use
 `return yield*` to return its decision, as in the response handler below.
 
-A handler gets the paused request, so it can decide by method, headers or body, and pass the rest on with
-`fallthrough`. The handle's `remove` ends a route before its scope does, to see the page recover:
+A handler gets the paused request, so it can decide by method, headers, or body, and pass the rest on with
+`fallthrough`. The handle's `remove` ends a route before its scope does, to see the page recover. It stops the
+route matching new requests, and a handler already running finishes and its decision applies; closing the route's
+scope instead interrupts that handler, and its request falls through to the routes below:
 
 ```ts
 import { Expect, Page, Route } from "@usestrider/browser"
@@ -94,6 +133,67 @@ const retryAfterOutage = Effect.fn("retryAfterOutage")(function*(page: Page.Page
   yield* page.getByText("Order placed").pipe(Expect.toBeVisible)
 })
 ```
+
+A route given `times` handles that many requests, then removes itself, so the routes asked after it take the rest.
+Every request its handler runs for counts, a `fallthrough` too:
+
+```ts
+import { Expect, Page, Route } from "@usestrider/browser"
+import { Effect } from "effect"
+import { HttpServerResponse } from "effect/http"
+
+const failFirstOrder = Effect.fn("failFirstOrder")(function*(page: Page.Page) {
+  yield* page.route(
+    "https://shop.example.com/api/orders",
+    () => Route.fulfill(HttpServerResponse.empty({ status: 503 })),
+    { times: 1 }
+  )
+  yield* page.getByRole("button", { name: "Place order" }).click()
+  yield* page.getByText("Try again").pipe(Expect.toBeVisible)
+  yield* page.getByRole("button", { name: "Try again" }).click()
+  yield* page.getByText("Order placed").pipe(Expect.toBeVisible)
+})
+```
+
+## Patterns
+
+A route's pattern is a [`Url.Filter`](/docs/api/browser/Url#Filter). Besides a string, it can be a `RegExp`,
+tested against the whole URL, or a `URLPattern` object, which can ignore case:
+
+```ts
+import { Page, Route } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const blockMedia = Effect.fn("blockMedia")(function*(page: Page.Page) {
+  yield* page.route(/\.(png|jpe?g|mp4)$/, () => Route.abort())
+  yield* page.route(
+    new URLPattern({ pathname: "/Ads/*" }, { ignoreCase: true }),
+    () => Route.abort()
+  )
+  yield* page.goto("https://shop.example.com")
+})
+```
+
+- The browser can't read a `RegExp` or a `URLPattern` object, so while such a route is registered every request
+  pauses, and Strider tests it against the pattern. Each request waits for that round trip, matched or not. A
+  string pattern can pause fewer, though it can still pause some it doesn't match, such as the URLs under a
+  `URLPattern` string's fixed start.
+- A `RegExp`'s `g` and `y` flags are dropped, so each URL is tested from its start.
+- Neither is joined to the context's [`baseURL`](/docs/pages/contexts#a-base-url), as a relative string pattern is.
+
+## Routes and the cache
+
+While a request or response route is in force for a page, the page's requests bypass the browser's HTTP cache, so a
+request a route lets through reaches the server. Once the last such route is removed, the cache answers again. An
+authentication route leaves the cache alone.
+
+- On Chromium, the setting is confirmed before the route's declaration returns, unless a navigation is under way in
+  the page or a dialog is open on it. Then it is sent before the declaration returns, and the page has it from the
+  dialog's close, or shortly after the new document commits. A route added while the page is navigating may not keep
+  that new document's earliest requests out of the cache; add the route before navigating to be sure.
+- On Firefox, a dedicated worker's requests still use the cache.
+- On Firefox, while a context's route is in force, a popup that another context opens may send its first requests
+  past the cache, before it gets its own context's setting.
 
 ## The response phase
 
@@ -124,7 +224,7 @@ const freshApi = Effect.fn("freshApi")(function*(page: Page.Page) {
 - Reading `intercepted.responseBody` and fulfilling with a patched copy: Chromium only.
 - WebKit does neither.
 
-To switch on a feature flag the real server sends off, decode its body, patch it and fulfill with the copy:
+To switch on a feature flag the real server sends off, decode its body, patch it, and fulfill with the copy:
 
 ```ts
 import { Expect, Page, Route } from "@usestrider/browser"
@@ -155,10 +255,43 @@ const enableNewCheckout = Effect.fn("enableNewCheckout")(function*(page: Page.Pa
 
 ## HTTP authentication
 
-A site behind HTTP authentication asks the browser for credentials, where no locator can reach. With no route to
-answer, the page gets the server's own response, such as its `401` page, on Chromium and Firefox, and `goto` returns
-it; on WebKit the navigation waits for an answer nothing gives, until it times out. `{ phase: "auth" }` answers the
-challenge with credentials instead, on Chromium and Firefox:
+A site behind HTTP authentication asks the browser for credentials, where no locator can reach. Set
+`httpCredentials` when creating a context or page to answer challenges for its pages and subresources:
+
+```ts
+import { Browser } from "@usestrider/browser"
+import { Config, Effect } from "effect"
+
+const openStaging = Effect.fn("openStaging")(function*() {
+  const password = yield* Config.Redacted("STAGING_PASSWORD")
+  const page = yield* Browser.newPage({
+    httpCredentials: {
+      origin: "https://staging.example.com",
+      username: "ada",
+      password
+    }
+  })
+  yield* page.goto("https://staging.example.com")
+}, Effect.scoped)
+```
+
+The password is `Redacted`. The optional origin matches scheme, hostname, and effective port; omit it to allow
+any website origin. Credentials answer challenges rather than adding an authorization header to every request.
+The pair is submitted once across the whole request and redirect chain. A later challenge in the chain is
+canceled, even at another origin. Proxy challenges never receive this
+pair; configure [proxy credentials](/docs/pages/proxies) separately. Chromium enables interception for the configured
+context, which can affect request timing. Omitting this option adds no interception or credential retry state.
+Firefox cancels ambiguous website/proxy challenges instead of supplying either automatic pair.
+Stock WebKit refuses the option with `Unsupported`.
+
+For a handler that chooses credentials per challenge, register an auth route. Page routes run first, then context
+routes, then configured credentials if every route falls through. `Route.continue` cancels authentication and
+prevents the configured pair from being used; a failed handler also keeps the existing cancellation behavior.
+With neither credentials nor an auth route, the page gets the server's own `401` response on Firefox, and `goto`
+returns it. On Chromium the navigation fails with `net::ERR_INVALID_AUTH_CREDENTIALS`, unless the context was
+created with `cancelChallenges: true`, which gets the server's `401` there too, at the cost of pausing every document
+the context loads. On WebKit the navigation never commits: it either waits until it times out or fails as cancelled
+(`NavigationFailed`).
 
 ```ts
 import { Page, Route } from "@usestrider/browser"
@@ -176,20 +309,25 @@ const signInToStaging = Effect.fn("signInToStaging")(function*(page: Page.Page) 
 ```
 
 A challenge the route lets continue, with `Route.continue` or a handler that fails, gets the server's own response
-too; the browser's prompt never opens. On WebKit an `auth` route fails with `Unsupported`, since WebKit answers
+too; the browser's prompt never opens. A route's credentials are submitted once across a request and its redirect
+chain, as the configured pair is. If the server rejects them, or a redirect's target challenges again, the matching
+auth routes still run, and count the challenge in `hits` and `times`, but credentials they answer with aren't sent:
+the page gets the server's response. On WebKit an `auth` route fails with `Unsupported`, since WebKit answers
 challenges only from credentials set in advance.
 
-- On Chromium, a challenge to a `fetch`, an image or a script with no route still waits on Chromium's own prompt,
+- On Chromium, a challenge to a `fetch`, an image, or a script with no route still waits on Chromium's own prompt,
   until it times out: only a document's is answered without one, since pausing every request would slow them all.
-  An `auth` route on its URL answers it.
+  An `auth` route on its URL or context HTTP credentials answers it.
 - A page in a context Strider didn't create, such as a tab of a browser it [attached](/docs/pages/attaching) to,
   keeps the browser's own answer.
 
 ## Replaying a recording
 
-A recorded backend answers the same way every run, with no server running. `Route.fromHar` reads a HAR file, from
-[`Har.record`](/docs/tools/recordings) or another tool, and makes a handler that answers each request from the
-entry matching its method, URL and body. Reading the file needs Effect's `FileSystem`, so build the backend's layer
+`Route.fromHar` makes a handler that answers requests from a HAR file, recorded by
+[`Har.record`](/docs/tools/recordings) or another tool, so the page gets the same answers every run, with no server
+running. Each request is answered from the entry matching its method, URL, and body; where several do, the one that
+shares the most request headers with it, and of those the latest. The bodies a plain HAR names by `_file` are read
+from beside it, relative to its directory. Reading the file needs Effect's `FileSystem`, so build the backend's layer
 with `Layer.provideMerge(NodeServices.layer)` instead of `Layer.provide`, and the program gets it too:
 
 ```ts
@@ -219,4 +357,10 @@ const replayCart = Effect.fn("replayCart")(
 ```
 
 A request with no entry is aborted, unless `notFound` is `"fallthrough"`, as here, which lets it through to the
-server.
+server. Each matched entry is fulfilled as recorded, including redirects. Stock WebKit doesn't follow those
+redirects, so it never requests the `Location` target. A document navigation can fail with `Frame load interrupted`,
+and a redirected script's target doesn't load from the HAR.
+
+On stock WebKit, replayed `Set-Cookie` headers also skip the cookie store. Use
+[`page.context.cookies.set`](/docs/pages/contexts#cookies-and-storage) to seed any cookies the replay needs
+before starting requests that depend on them.

@@ -1,0 +1,23 @@
+{
+  "id": "event-browsercontext-pageload",
+  "upstream": [
+    "event:BrowserContext.pageLoad"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "PageLifecycle",
+      "symbol": "stream",
+      "url": "/docs/api/browser/PageLifecycle#stream"
+    }
+  ],
+  "notes": "`Loaded` events on a context; `PageNavigation.next(context, { waitUntil: \"load\" })` waits for a page in it to load. Subscribe before the triggering action.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/PageLifecycle.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

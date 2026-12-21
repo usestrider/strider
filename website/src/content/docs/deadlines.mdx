@@ -1,17 +1,19 @@
 ---
 title: Deadlines
-description: One budget for everything an operation does, what a Timeout says about how far it got, and operations of your own.
+description: Limiting how long a program waits.
 order: 4
 ---
 
-A wait for something that never happens would hang a program, and a limit on each step would add up to more than
-you meant. So each operation has one deadline, and a `Timeout` that says how far it got.
+A deadline is the time by which an operation, such as a click or a navigation, must finish. Past it, the operation
+fails with a `Timeout` that says how far it got, or, for an expectation, an
+[`ExpectationFailed`](/docs/errors#failed-expectations) that says what it saw.
 
 ## Setting a deadline
 
-An operation is one call of Strider's, such as a click, a navigation or an expectation; one that runs inside
+An operation is one call of Strider's, such as a click, a navigation, or an expectation; one that runs inside
 another is a step of it. An operation has one deadline for everything it does, from waiting its turn at the page's
-input to confirming the result. Without one around it, it gets the default budget, 30 seconds.
+input to confirming the result. Without one around it, it gets the default budget, 30 seconds. Launching a browser
+is an operation too, `Browser.launch`, so a launch layer built under a deadline has that deadline.
 
 `Deadline.within` sets one deadline for everything inside, shared rather than per step:
 
@@ -47,6 +49,10 @@ const nightlyReport = Effect.fn("nightlyReport")(function*(page: Page.Page) {
   yield* page.getByText("Export ready").pipe(Expect.toBeVisible)
 }, Deadline.withDefaultBudget("2 minutes"))
 ```
+
+Both combinators accept zero for an immediate deadline. Pass `Infinity`, `"Infinity"`, or `Duration.infinity` for
+an unlimited budget. Any enclosing deadline still applies. Negative durations, non-finite components, and values
+too large to represent in nanoseconds fail with `Reason.InvalidInput` before the wrapped effect runs.
 
 `Deadline.remaining` reads the time left before the deadline around it, so an optional step can be left out when
 time is short. Outside `Deadline.within` and any operation, it's `None`:
@@ -96,11 +102,37 @@ const submitOnce = Effect.fn("submitOnce")(function*(page: Page.Page) {
 Strider never retries input that may have reached the page. It retries only a gesture it stopped before the page
 saw it, such as a click that would have hit a toast.
 
+A `Timeout` from an operation that loads a URL, such as `page.goto`, names that URL in its `url` field and its
+message: `Page.goto timed out while dispatchedUnconfirmed, navigating to "https://shop.example.com/cart?session=REDACTED"`.
+An operation that loads none has `url` as `None`. When an action, read, or evaluation times out while waiting for a
+frame's pending cross-document navigation to end, its `hint` and `message` name that navigation's URL and navigation
+id (`Waiting for the page's pending navigation to "https://shop.example.com/checkout?token=REDACTED" (<id>) to end`).
+In both cases, URLs are shown as the
+[diagnostics preset](/docs/errors#diagnostics) in force shows them: under the default,
+`"strict"`, without credentials or fragment and with each query value `REDACTED`; under `"local"`, whole.
+
+```ts
+import { Deadline, Diagnostics, Page } from "@usestrider/browser"
+import { Console, Effect, Option } from "effect"
+
+const openCart = Effect.fn("openCart")(function*(page: Page.Page) {
+  yield* page.goto("https://shop.example.com/cart?session=abc").pipe(
+    Deadline.within("5 seconds"),
+    Effect.tapErrorTag(
+      "Timeout",
+      (timeout) => Console.log(Option.getOrElse(timeout.url, () => "no URL"))
+    ),
+    // Shows https://shop.example.com/cart?session=abc, whole
+    Diagnostics.withPreset("local")
+  )
+})
+```
+
 ## Operations of your own
 
-With `Effect.fn`, a timeout inside your helper is the step's own, such as the click's, and says nothing of the
-steps before it. `Operation.fn` gives the caller one `Timeout`, named for the helper, whose `diagnostics.progress`
-lists each step:
+`Operation.fn` makes a helper of yours one operation, as a click is: if it runs out of time, its caller gets one
+`Timeout`, named for the helper, whose `diagnostics.progress` lists each step. From a helper made with `Effect.fn`,
+the caller gets the step's own `Timeout`, such as the click's, which says nothing of the steps before it:
 
 ```ts
 import { Deadline, Operation, Page } from "@usestrider/browser"

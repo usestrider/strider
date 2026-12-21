@@ -7,15 +7,17 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
-import { Ledger } from "@usestrider/browser"
-import { Declaration, Reason } from "@usestrider/browser"
+import { Declaration, Diagnostics, Ledger, Reason } from "@usestrider/browser"
 import * as McpSchema from "effect/ai/McpSchema"
 import * as Tool from "effect/ai/Tool"
+import * as Command from "effect/cli/Command"
+import * as ConfigProvider from "effect/ConfigProvider"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
-import * as Scope from "effect/Scope"
+import * as Option from "effect/Option"
+import type * as Scope from "effect/Scope"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -198,6 +200,37 @@ describe("strider mcp", () => {
           ]
         }
       )
+      // Each browser argument goes on joined with =, as one that starts with -- must be
+      assert.deepStrictEqual(
+        yield* parse(
+          [
+            "mcp",
+            "--start",
+            "--chromium",
+            "/bin/chromium",
+            "--browser-arg=--lang=fr",
+            "--browser-arg=--mute-audio",
+            "--headed"
+          ],
+          {}
+        ),
+        {
+          _tag: "Start",
+          session: "mcp-7",
+          start: [
+            "start",
+            "--name",
+            "mcp-7",
+            "--chromium",
+            "/bin/chromium",
+            "--browser-arg=--lang=fr",
+            "--browser-arg=--mute-audio",
+            "--headed",
+            "--owner-pid",
+            "7"
+          ]
+        }
+      )
       assert.deepStrictEqual(
         yield* parse(["mcp", "--start", "--keep", "--name", "kept", "--firefox", "/bin/firefox"], {}),
         {
@@ -217,6 +250,9 @@ describe("strider mcp", () => {
             "5 minutes",
             "--capture",
             "strict",
+            "--ffmpeg",
+            "/bin/ffmpeg",
+            "--allow-video",
             "--secret",
             "pw=PW"
           ],
@@ -235,6 +271,9 @@ describe("strider mcp", () => {
             "5 minutes",
             "--capture",
             "strict",
+            "--ffmpeg",
+            "/bin/ffmpeg",
+            "--allow-video",
             "--secret",
             "pw=PW",
             "--owner-pid",
@@ -242,6 +281,274 @@ describe("strider mcp", () => {
           ]
         }
       )
+    }))
+})
+
+describe("strider state save diagnostics", () => {
+  for (const preset of ["strict", "local"] as const) {
+    it.effect(`formats an invalid --site under ${preset}`, () =>
+      Effect.gen(function*() {
+        const site = "https://fixture:site-password-marker@example.test:badport/?token=site-query-marker"
+        // An invalid site is rejected before state save reads the session.
+        const command = Daemon.commands(() => ({} as ReturnType<Parameters<typeof Daemon.commands>[0]>))
+        const run = Command.runWith(command, { version: "" })(["state", "save", "unused.json", "--site", site])
+        // The other commands in the tree require the daemon's private request and working-directory services.
+        const services = (yield* Effect.context<Layer.Success<typeof NodeServices.layer>>()) as Context.Context<
+          Effect.Services<typeof run>
+        >
+        const exit = yield* run.pipe(Effect.provideContext(services), Diagnostics.withPreset(preset), Effect.exit)
+        const { code, message = "" } = Daemon.exitOf(exit)
+        assert.notStrictEqual(code, 0)
+        assert.include(message, "isn't a site, such as okta.com")
+        if (preset === "local") {
+          assert.include(message, site)
+        } else {
+          assert.notInclude(message, "site-password-marker")
+          assert.notInclude(message, "site-query-marker")
+        }
+      }).pipe(Effect.provide(NodeServices.layer)))
+  }
+})
+
+describe("strider start's launch flags", () => {
+  type StartFlags = Command.Command.Config.Infer<typeof Daemon.startFlags>
+  /** `start`'s flags as the daemon parses them, or the failure parsing them ended in. */
+  const startFlags = Effect.fnUntraced(function*(argv: ReadonlyArray<string>) {
+    let parsed: StartFlags | undefined
+    const start = Command.make("start", Daemon.startFlags, (flags) => Effect.sync(() => void (parsed = flags)))
+    yield* Command.runWith(Command.make("strider").pipe(Command.withSubcommands([start])), { version: "" })(
+      ["start", "--name", "shop", ...argv]
+    )
+    return parsed
+  }, Effect.provide(NodeServices.layer))
+
+  it.effect("parses each --browser-arg as one argument, in order, and --headed", () =>
+    Effect.gen(function*() {
+      const parsed = yield* startFlags([
+        "--chromium",
+        "/bin/chromium",
+        "--browser-arg=--lang=fr",
+        "--headed",
+        "--browser-arg=--window-size=800,600"
+      ])
+      assert.deepStrictEqual(parsed?.browserArgs, ["--lang=fr", "--window-size=800,600"])
+      assert.isTrue(parsed?.headed)
+      const plain = yield* startFlags(["--chromium", "/bin/chromium"])
+      assert.deepStrictEqual(plain?.browserArgs, [])
+      assert.isFalse(plain?.headed)
+    }))
+
+  it.effect("preserves literal browser arguments through MCP forwarding and test export", () =>
+    Effect.gen(function*() {
+      const args = ["--value=a=b=c", "a b", "a\"b", "", "`literal`", "${literal}", "a\\b"]
+      const plan = yield* Mcp.parse(
+        ["mcp", "--start", "--chromium", "/bin/chromium", ...args.map((arg) => `--browser-arg=${arg}`)],
+        7,
+        {}
+      ).pipe(Effect.provide(NodeServices.layer))
+      assert.strictEqual(plan?._tag, "Start")
+      if (plan?._tag !== "Start") return
+      const parsed = yield* startFlags(plan.start.slice(3))
+      assert.deepStrictEqual(parsed?.browserArgs, args)
+      if (parsed === undefined) return
+      const { browser } = yield* Daemon.browserOf(parsed)
+      assert.strictEqual(
+        Daemon.launchSpec(browser),
+        " · browser args --value=a=b=c \"a b\" \"a\\\"b\" \"\" `literal` ${literal} a\\b"
+      )
+      const { text } = ExportTest.render({ name: "shop", browser, secrets: {}, state: undefined, steps: [] })
+      const literal = text.match(/args: (\[.*\])/u)?.[1]
+      assert.isDefined(literal)
+      assert.deepStrictEqual(JSON.parse(literal!), args)
+    }))
+
+  it.effect("refuses a spaced --browser-arg whose argument starts with --, which reads as a flag of its own", () =>
+    Effect.gen(function*() {
+      const refused = yield* Effect.flip(startFlags(["--chromium", "/bin/chromium", "--browser-arg", "--lang=fr"]))
+      assert.strictEqual(refused._tag, "ShowHelp")
+      const errors = refused._tag === "ShowHelp" ? refused.errors : []
+      assert.deepStrictEqual(errors.map((error) => error._tag), ["InvalidValue", "UnrecognizedOption"])
+      assert.include(errors[0], { option: "browser-arg" })
+      assert.include(errors[1], { option: "--lang" })
+      // An argument that doesn't start with - may follow it
+      const spaced = yield* startFlags(["--chromium", "/bin/chromium", "--browser-arg", "about:blank"])
+      assert.deepStrictEqual(spaced?.browserArgs, ["about:blank"])
+    }))
+
+  it.effect("keeps the query when attaching to a bare BiDi endpoint", () =>
+    Effect.gen(function*() {
+      const { browser } = yield* Daemon.browserOf({
+        chromium: Option.none(),
+        firefox: Option.none(),
+        webkit: Option.none(),
+        attach: Option.some("ws://localhost:9222?token=t"),
+        attachEnv: Option.none(),
+        browserArgs: [],
+        headed: false
+      })
+      assert.deepStrictEqual(browser, {
+        _tag: "Attach",
+        backend: "bidi",
+        endpoint: "ws://localhost:9222/session?token=t",
+        supplied: "ws://localhost:9222?token=t"
+      })
+    }))
+
+  it.effect("reads a fragment-bearing BiDi attachment from configuration after adding its session path", () =>
+    Effect.gen(function*() {
+      const parsed = yield* startFlags(["--attach", "ws://example.test#section"])
+      assert.isDefined(parsed)
+      const { browser } = yield* Daemon.browserOf(parsed!)
+      const { endpointVariable, text } = ExportTest.render({
+        name: "shop",
+        browser,
+        secrets: {},
+        state: undefined,
+        steps: []
+      })
+      assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT")
+      assert.notInclude(text, "example.test")
+      assert.match(text, /\/\/ Set .* path \/session/)
+    }))
+
+  it.effect("launches with the arguments and window it was given, and adds nothing when none were", () =>
+    Effect.gen(function*() {
+      const none = {
+        chromium: Option.none(),
+        firefox: Option.none(),
+        webkit: Option.none(),
+        attach: Option.none(),
+        attachEnv: Option.none()
+      }
+      const { browser } = yield* Daemon.browserOf({
+        ...none,
+        firefox: Option.some("/bin/firefox"),
+        browserArgs: ["--lang=fr"],
+        headed: true
+      })
+      assert.deepStrictEqual(browser, {
+        _tag: "Launch",
+        backend: "firefox",
+        executablePath: "/bin/firefox",
+        args: ["--lang=fr"],
+        headless: false
+      })
+      assert.strictEqual(Daemon.launchSpec(browser), " · headed · browser args --lang=fr")
+      const plain = yield* Daemon.browserOf({
+        ...none,
+        chromium: Option.some("/bin/chromium"),
+        browserArgs: [],
+        headed: false
+      })
+      const launched = { _tag: "Launch", backend: "chromium", executablePath: "/bin/chromium" } as const
+      assert.deepStrictEqual(plain.browser, launched)
+      assert.strictEqual(Daemon.launchSpec(plain.browser), "")
+      assert.strictEqual(
+        Daemon.launchSpec({ ...launched, args: ["--lang=fr", "--user-agent=a b", ""] }),
+        ` · browser args --lang=fr "--user-agent=a b" ""`
+      )
+    }))
+
+  it.effect("refuses --browser-arg and --headed with --attach, which launches nothing", () =>
+    Effect.gen(function*() {
+      const attach = {
+        chromium: Option.none(),
+        firefox: Option.none(),
+        webkit: Option.none(),
+        attach: Option.some("ws://127.0.0.1:9222/session"),
+        attachEnv: Option.none()
+      }
+      for (const launch of [{ browserArgs: ["--lang=fr"], headed: false }, { browserArgs: [], headed: true }]) {
+        const refused = yield* Effect.flip(Daemon.browserOf({ ...attach, ...launch }))
+        assert.strictEqual(refused.error, "InvalidInput")
+        assert.include(refused.message, "--attach")
+      }
+      const { browser } = yield* Daemon.browserOf({ ...attach, browserArgs: [], headed: false })
+      assert.strictEqual(browser._tag, "Attach")
+    }))
+
+  /** The browser `start` finds for its flags, run with these environment variables. */
+  const browserIn = (env: Readonly<Record<string, string>>, ...argv: ReadonlyArray<string>) =>
+    Effect.gen(function*() {
+      const parsed = yield* startFlags(argv)
+      assert.isDefined(parsed)
+      return (yield* Daemon.browserOf(parsed!)).browser
+    }).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))))
+
+  it.effect("reads --attach-env's endpoint from the variable, and never exports it", () =>
+    Effect.gen(function*() {
+      // Each would be written into the test, or not, had --attach given it
+      for (
+        const [endpoint, backend] of [
+          ["ws://browser.example/secret-path", "bidi"],
+          ["ws://browser.example", "bidi"],
+          ["ws://browser.example/devtools/browser/a", "chromium"],
+          ["wss://u:PW@browser.example/session?token=t", "bidi"]
+        ] as const
+      ) {
+        const browser = yield* browserIn({ REMOTE_BROWSER: endpoint }, "--attach-env", "REMOTE_BROWSER")
+        assert.strictEqual(browser._tag, "Attach")
+        assert.strictEqual(browser.backend, backend)
+        if (browser._tag === "Attach") {
+          assert.strictEqual(browser.endpoint, endpoint === "ws://browser.example" ? `${endpoint}/session` : endpoint)
+          assert.strictEqual(browser.variable, "REMOTE_BROWSER")
+        }
+        const { endpointVariable, text } = ExportTest.render({
+          name: "shop",
+          browser,
+          secrets: {},
+          state: undefined,
+          steps: []
+        })
+        assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT")
+        assert.include(text, `Config.Redacted("BROWSER_WS_ENDPOINT")`)
+        assert.notInclude(text, "browser.example")
+        assert.notInclude(text, "secret-path")
+      }
+    }))
+
+  it.effect("refuses --attach-env with another browser, with launch flags, or with no endpoint in the variable", () =>
+    Effect.gen(function*() {
+      const env = { REMOTE_BROWSER: "ws://u:PW@browser.example/session", EMPTY: "" }
+      const refuse = Effect.fnUntraced(function*(...argv: ReadonlyArray<string>) {
+        const refused = yield* Effect.flip(browserIn(env, ...argv))
+        assert.strictEqual(refused._tag, "CommandFailed")
+        if (refused._tag !== "CommandFailed") return ""
+        assert.strictEqual(refused.error, "InvalidInput")
+        assert.notInclude(refused.message, "PW")
+        return refused.message
+      })
+      const attach = ["--attach-env", "REMOTE_BROWSER"]
+      for (
+        const other of [
+          ["--attach", "ws://127.0.0.1:9222/session"],
+          ["--chromium", "/bin/chromium"],
+          ["--firefox", "/bin/firefox"],
+          ["--webkit", "/bin/MiniBrowser"]
+        ]
+      ) {
+        assert.match(yield* refuse(...attach, ...other), /exactly one of .*--attach-env/)
+      }
+      for (const launch of ["--headed", "--browser-arg=--lang=fr"]) {
+        assert.match(yield* refuse(...attach, launch), /--headed .*--attach-env/)
+      }
+      for (const name of ["MISSING", "EMPTY"]) {
+        assert.strictEqual(yield* refuse("--attach-env", name), `--attach-env ${name}: ${name} isn't set, or is empty`)
+      }
+      // The endpoint itself, given where its variable's name belongs, isn't repeated
+      assert.include(yield* refuse("--attach-env", env.REMOTE_BROWSER), "takes the name of an environment variable")
+    }))
+
+  it.effect("forwards --attach-env's variable through MCP, not its endpoint", () =>
+    Effect.gen(function*() {
+      const plan = yield* Mcp.parse(["mcp", "--start", "--attach-env", "REMOTE_BROWSER"], 7, {
+        REMOTE_BROWSER: "ws://browser.example/session"
+      }).pipe(Effect.provide(NodeServices.layer))
+      assert.deepStrictEqual(plan, {
+        _tag: "Start",
+        session: "mcp-7",
+        start: ["start", "--name", "mcp-7", "--attach-env", "REMOTE_BROWSER", "--owner-pid", "7"]
+      })
     }))
 })
 
@@ -269,6 +576,19 @@ describe("strider export test", () => {
       "const shopViewport = yield* shop.emulate({ viewport: { width: 640, height: 480 } })\n        yield* mainViewport.remove"
     )
   })
+  it("launches the exported test's browser with the session's arguments and window", () => {
+    const layerOf = (browser: ExportTest.Browser) =>
+      ExportTest.render({ name: "shop", browser, secrets: {}, state: undefined, steps: [] }).text
+    assert.include(layerOf(launched), `Chromium.layer({ executablePath: "/usr/bin/chromium" })`)
+    assert.include(
+      layerOf({ ...launched, args: ["--lang=fr", "--user-agent=\"a b\""], headless: false }),
+      `Chromium.layer({ executablePath: "/usr/bin/chromium", args: ["--lang=fr", "--user-agent=\\"a b\\""], headless: false })`
+    )
+    assert.include(
+      layerOf({ _tag: "Launch", backend: "webkit", executablePath: "/bin/MiniBrowser", headless: false }),
+      `WebKit.layer({ executablePath: "/bin/MiniBrowser", headless: false })`
+    )
+  })
   it("exports the detected WebKit attachment layer", () => {
     const { text } = ExportTest.render({
       name: "remote",
@@ -292,10 +612,112 @@ describe("strider export test", () => {
     })
     assert.include(text, "NodeSocket.layerWebSocketConstructor")
   })
+  const attached = (
+    backend: "chromium" | "bidi" | "webkit",
+    endpoint: string,
+    secrets: Readonly<Record<string, string>> = {}
+  ) =>
+    ExportTest.render({
+      name: "remote",
+      browser: { _tag: "Attach", backend, endpoint },
+      secrets,
+      state: undefined,
+      steps: []
+    })
+  const attaches = {
+    chromium: "Chromium.layerConnect",
+    bidi: "Bidi.layerConnect",
+    webkit: "WebKit.layerAttach"
+  } as const
+  for (const backend of ["chromium", "bidi", "webkit"] as const) {
+    it(`reads a ${backend} endpoint that carries a credential from configuration`, () => {
+      const { endpointVariable, text } = attached(backend, "wss://u:PW@h.example/session?token=SECRET")
+      assert.notInclude(text, "PW")
+      assert.notInclude(text, "SECRET")
+      assert.notInclude(text, "h.example")
+      assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT")
+      assert.match(text, /\/\/ Set BROWSER_WS_ENDPOINT to .*\nconst browser = /)
+      assert.include(text, `import { Config, Effect, Layer, Redacted } from "effect"`)
+      assert.include(
+        text,
+        `const browser = Layer.unwrap(Effect.gen(function*() {
+  const endpoint = yield* Config.Redacted("BROWSER_WS_ENDPOINT")
+  return ${attaches[backend]}(Redacted.value(endpoint))
+})).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor)))`
+      )
+    })
+    it(`writes a ${backend} endpoint without a credential as it was given`, () => {
+      const { endpointVariable, text } = attached(backend, "ws://127.0.0.1:9222/session")
+      assert.isUndefined(endpointVariable)
+      assert.include(
+        text,
+        `\n\nconst browser = ${
+          attaches[backend]
+        }("ws://127.0.0.1:9222/session").pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor)))`
+      )
+      assert.include(text, `import { Effect, Layer } from "effect"`)
+    })
+  }
+  it("takes any part of an endpoint but its origin and path for a credential, and one it can't read", () => {
+    for (
+      const endpoint of [
+        "wss://u:SECRET@h.example/session",
+        "wss://SECRET@h.example/session",
+        "wss://:SECRET@h.example/session",
+        "wss://h.example/session?token=SECRET",
+        "wss://h.example/session?SECRET",
+        "wss://h.example/session#SECRET",
+        // Parsed, its scheme is `u:` and the password is in its path
+        "u:SECRET@h.example",
+        "wss://u:SECRET@h.example:port/session"
+      ]
+    ) {
+      const { endpointVariable, text } = attached("bidi", endpoint)
+      assert.notInclude(text, "SECRET", endpoint)
+      assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT", endpoint)
+    }
+  })
+  for (const endpoint of ["ws://example.test/session?", "ws://example.test/session#", "ws:example.test/session"]) {
+    it(`reads ${endpoint} from configuration even when URL parsing normalizes its spelling`, () => {
+      const { endpointVariable, text } = attached("bidi", endpoint)
+      assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT")
+      assert.notInclude(text, "example.test")
+    })
+  }
+  // The session adds /session to a BiDi endpoint without a path, which Bidi.layerConnect doesn't
+  it("says a BiDi endpoint read from configuration needs the path the session connected to", () => {
+    assert.match(attached("bidi", "ws://h.example/session?token=SECRET").text, /\/\/ Set .* path \/session/)
+    assert.notMatch(attached("bidi", "ws://h.example/other?token=SECRET").text, /path \/session/)
+    assert.notMatch(attached("chromium", "ws://h.example/session?token=SECRET").text, /path \/session/)
+  })
+  it("reads the endpoint from a variable none of the session's secrets is read from", () => {
+    const { endpointVariable, text } = attached("chromium", "wss://h.example/?token=SECRET", {
+      password: "BROWSER_WS_ENDPOINT",
+      other: "BROWSER_WS_ENDPOINT_2"
+    })
+    assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT_3")
+    assert.include(text, `Config.Redacted("BROWSER_WS_ENDPOINT_3")`)
+    assert.notInclude(text, `"BROWSER_WS_ENDPOINT"`)
+  })
   const tool = <K extends Tools.ToolName>(name: K, params: Tools.Params<K>, result?: string): ExportTest.Step => {
     const call: Tools.Call = Tools.call(name, params)
     return { _tag: "Tool", ...call, target: undefined, result }
   }
+
+  it("writes the waitUntil a navigation was given, and none for commit, which Page.goto does by default", () => {
+    const { text } = ExportTest.render({
+      name: "waits",
+      browser: { _tag: "Attach", backend: "chromium", endpoint: "http://127.0.0.1:9222" },
+      secrets: {},
+      state: undefined,
+      steps: [
+        { _tag: "NewPage", page: "main", url: "https://shop.example.com", waitUntil: "commit" },
+        tool("goto", { page: "main", url: "https://shop.example.com/cart", waitUntil: "load" })
+      ]
+    })
+    assert.include(text, `yield* main.goto("https://shop.example.com")\n`)
+    assert.include(text, `yield* main.goto("https://shop.example.com/cart", { waitUntil: "load" })\n`)
+  })
 
   it("marks a tab the session took with control, until its release, which a test takes itself", () => {
     const { placeholders, text } = ExportTest.render({
@@ -317,7 +739,7 @@ describe("strider export test", () => {
       text,
       "// TODO strider control N7: a tab of the browser's own; take it with page.control in the test, as mail\n"
     )
-    assert.include(text, `yield* mail.goto("https://mail.example.com/inbox")\n`)
+    assert.include(text, `yield* mail.goto("https://mail.example.com/inbox", { waitUntil: "domContentLoaded" })\n`)
     assert.include(text, "// TODO strider release -p mail: the session gave the tab back here")
   })
 
@@ -337,12 +759,30 @@ describe("strider export test", () => {
       text,
       [
         `        const shop = yield* context.newPage`,
-        `        yield* shop.goto("https://shop.example.com")`,
+        `        yield* shop.goto("https://shop.example.com", { waitUntil: "domContentLoaded" })`,
         `        const p2 = yield* context.newPage`,
-        `        yield* p2.goto("https://shop.example.com/cart")`,
+        `        yield* p2.goto("https://shop.example.com/cart", { waitUntil: "domContentLoaded" })`,
         ``
       ].join("\n")
     )
+  })
+
+  it("presses a chord as its key with the modifiers held, with and without a target", () => {
+    const { text } = ExportTest.render({
+      name: "shop",
+      browser: launched,
+      secrets: {},
+      state: undefined,
+      steps: [
+        tool("newPage", { name: "main" }, "main"),
+        tool("press", { page: "main", key: "Meta+k" }),
+        tool("press", { page: "main", key: "Control+Shift++", target: "css=#field" }),
+        tool("press", { page: "main", key: "Enter" })
+      ]
+    })
+    assert.include(text, `yield* main.keyboard.press("k", { modifiers: ["Meta"] })\n`)
+    assert.include(text, `.press("+", { modifiers: ["Control", "Shift"] })\n`)
+    assert.include(text, `yield* main.keyboard.press("Enter")\n`)
   })
 
   it("writes a statement for every tool the session records, from the CLI or strider mcp, but the reads", () => {
@@ -481,8 +921,8 @@ describe("strider export test", () => {
     assert.include(text, `const p2 = yield* w1\n        const consentForm = p2\n`)
     assert.include(text, `yield* consentForm.getByRole("button", { name: "Accept", exact: true }).click()`)
     assert.include(text, `const shop = main\n        const main_2 = yield* context.newPage\n`)
-    assert.include(text, `yield* main_2.goto("https://shop.example.com/help")\n`)
-    assert.include(text, `yield* shop.goto("https://shop.example.com/cart")\n`)
+    assert.include(text, `yield* main_2.goto("https://shop.example.com/help", { waitUntil: "domContentLoaded" })\n`)
+    assert.include(text, `yield* shop.goto("https://shop.example.com/cart", { waitUntil: "domContentLoaded" })\n`)
   })
 
   it("builds a secret into a fill's value or a URL wherever the session put it in", () => {
@@ -520,9 +960,18 @@ describe("strider export test", () => {
     )
     assert.include(text, `yield* main.getByLabel("Note").fill(Redacted.make(\`${token}\\\`\\\${x}\\\`\\\\\`))\n`)
     assert.include(text, `yield* main.getByLabel("Name").fill("100% Ada")\n`)
-    assert.include(text, `yield* main.goto(\`https://shop.example.com/login?token=${token}&next=/cart\`)\n`)
-    assert.include(text, `yield* main.goto(Redacted.value(yield* Config.Redacted("API_TOKEN")))\n`)
-    assert.include(text, `yield* admin.goto(\`https://${token}@admin.example.com\`)\n`)
+    assert.include(
+      text,
+      `yield* main.goto(\`https://shop.example.com/login?token=${token}&next=/cart\`, { waitUntil: "domContentLoaded" })\n`
+    )
+    assert.include(
+      text,
+      `yield* main.goto(Redacted.value(yield* Config.Redacted("API_TOKEN")), { waitUntil: "domContentLoaded" })\n`
+    )
+    assert.include(
+      text,
+      `yield* admin.goto(\`https://${token}@admin.example.com\`, { waitUntil: "domContentLoaded" })\n`
+    )
   })
 
   it("builds a secret into the URL page new opened a page at, as into goto's", () => {
@@ -540,9 +989,9 @@ describe("strider export test", () => {
       text,
       [
         `        const account = yield* context.newPage`,
-        `        yield* account.goto(\`https://shop.example.com/account?token=\${Redacted.value(yield* Config.Redacted("API_TOKEN"))}\`)`,
+        `        yield* account.goto(\`https://shop.example.com/account?token=\${Redacted.value(yield* Config.Redacted("API_TOKEN"))}\`, { waitUntil: "domContentLoaded" })`,
         `        const help = yield* context.newPage`,
-        `        yield* help.goto("https://shop.example.com/help")`,
+        `        yield* help.goto("https://shop.example.com/help", { waitUntil: "domContentLoaded" })`,
         ``
       ].join("\n")
     )
@@ -576,10 +1025,10 @@ describe("strider export test", () => {
         }
       ]
     })
-    assert.include(text, `yield* main.goto("https://shop.example.com/caf%C3%A9")\n`)
+    assert.include(text, `yield* main.goto("https://shop.example.com/caf%C3%A9", { waitUntil: "domContentLoaded" })\n`)
     assert.include(
       text,
-      `yield* main.goto(\`https://shop.example.com/caf%C3%A9?token=\${Redacted.value(yield* Config.Redacted("API_TOKEN"))}\`)\n`
+      `yield* main.goto(\`https://shop.example.com/caf%C3%A9?token=\${Redacted.value(yield* Config.Redacted("API_TOKEN"))}\`, { waitUntil: "domContentLoaded" })\n`
     )
     assert.include(text, `yield* main.getByLabel("Token").fill("%tokn%")\n`)
     assert.include(text, "// %tokn% names no secret")
@@ -649,7 +1098,7 @@ describe("strider export test", () => {
         ...origin,
         steps: [{ _tag: "NewPage", page: "main", url: "https://shop.example.com" }]
       }).text
-    const context = `        const context = yield* Browser.newContext({ focus: "emulated" })\n`
+    const context = `        const context = yield* Browser.newContext()\n`
     assert.include(
       exported({ fork: "login" }),
       `      Effect.scoped(Effect.gen(function*() {\n        // The session started from session login's state (start --fork), which no file holds: this test's context starts empty\n${context}`
@@ -716,7 +1165,7 @@ describe("strider export test", () => {
       [
         `        const shop = yield* context.newPage`,
         `        const shopPopups = yield* Popup.next(shop)`,
-        `        yield* shop.goto("https://shop.example.com")`,
+        `        yield* shop.goto("https://shop.example.com", { waitUntil: "domContentLoaded" })`,
         `        const p1 = yield* shopPopups`,
         `        const shopPopups_2 = yield* Popup.next(shop)`,
         `        yield* shop.getByRole("button", { name: "Open", exact: true }).click()`,
@@ -724,9 +1173,9 @@ describe("strider export test", () => {
         // Popup.next gives an opener's first popup alone
         `        // TODO page p3: one of several popups the command above opened, which Popup.next can't single out; declare it here, as p3`,
         `        const help = p2`,
-        `        yield* help.goto("https://shop.example.com/help/faq")`,
-        `        yield* p1.goto("https://shop.example.com/offers")`,
-        `        yield* p3.goto("https://shop.example.com/chat")`,
+        `        yield* help.goto("https://shop.example.com/help/faq", { waitUntil: "domContentLoaded" })`,
+        `        yield* p1.goto("https://shop.example.com/offers", { waitUntil: "domContentLoaded" })`,
+        `        yield* p3.goto("https://shop.example.com/chat", { waitUntil: "domContentLoaded" })`,
         ``
       ].join("\n")
     )
@@ -760,10 +1209,10 @@ describe("strider export test", () => {
       [
         `        yield* main.getByRole("button", { name: "Open", exact: true }).click()`,
         `        const p1 = yield* w1`,
-        `        yield* p1.goto("https://shop.example.com/help")`,
+        `        yield* p1.goto("https://shop.example.com/help", { waitUntil: "domContentLoaded" })`,
         `        yield* w1`,
         `        const p2 = (yield* context.pages.waitFor((pages) => pages.length >= 3))[2]!`,
-        `        yield* p2.goto("https://shop.example.com/chat")`,
+        `        yield* p2.goto("https://shop.example.com/chat", { waitUntil: "domContentLoaded" })`,
         ``
       ].join("\n")
     )
@@ -789,10 +1238,10 @@ describe("strider export test", () => {
       text,
       [
         `        // TODO strider run pay.ts: a segment runs only in a session; put its steps here, declaring receipt`,
-        `        yield* receipt.goto("https://shop.example.com/receipt")`,
+        `        yield* receipt.goto("https://shop.example.com/receipt", { waitUntil: "domContentLoaded" })`,
         `        // TODO page lost: the session had it, but no command the test repeats opened it; declare it here, as lost`,
-        `        yield* lost.goto("https://shop.example.com/lost")`,
-        `        yield* lost.goto("https://shop.example.com/found")`,
+        `        yield* lost.goto("https://shop.example.com/lost", { waitUntil: "domContentLoaded" })`,
+        `        yield* lost.goto("https://shop.example.com/found", { waitUntil: "domContentLoaded" })`,
         ``
       ].join("\n")
     )
@@ -906,6 +1355,16 @@ describe("strider export test's recorder", () => {
     recorder.end(running)
     recorder.popup({ id: "D", name: "p3", opener: "A", openerName: "shop" })
     assert.deepStrictEqual(recorder.steps, [{ _tag: "Segment", file: "pay.ts", pages: ["p1", "p2", "p3"] }])
+  })
+})
+
+describe("CLI artifact names", () => {
+  it("keeps every page name in one file of the artifacts directory", () => {
+    assert.strictEqual(Daemon.artifactName("shop", 1, "png"), "shop-1.png")
+    assert.strictEqual(Daemon.artifactName("checkout/receipt", 2, "webm"), "checkout-receipt-2.webm")
+    assert.strictEqual(Daemon.artifactName("../..\\a\0b", 3, "webm"), "..-..-a-b-3.webm")
+    assert.strictEqual(Daemon.artifactName("..", 4, "webm"), "..-4.webm")
+    assert.isAtMost(Buffer.byteLength(Daemon.artifactName("🎬".repeat(300), 12345, "webm")), 255)
   })
 })
 

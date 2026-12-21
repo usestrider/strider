@@ -2,7 +2,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Capability, Trace, VideoWriter } from "@usestrider/browser"
+import { Browser, Capability, Deadline, Trace, VideoWriter } from "@usestrider/browser"
 import { WebKit } from "@usestrider/browser/webkit"
 import * as Deferred from "effect/Deferred"
 import type * as Duration from "effect/Duration"
@@ -11,6 +11,7 @@ import * as Zip from "effect/encoding/Zip"
 import * as Exit from "effect/Exit"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
+import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Queue from "effect/Queue"
 import * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
@@ -32,7 +33,7 @@ const run = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(Effect.scop
 const launched = Effect.fnUntraced(function*<A, E, R>(
   effect: Effect.Effect<A, E, R>,
   writer:
-    | Layer.Layer<VideoWriter.VideoWriter, never, import("effect/process/ChildProcessSpawner").ChildProcessSpawner>
+    | Layer.Layer<VideoWriter.VideoWriter, never, ChildProcessSpawner.ChildProcessSpawner>
     | null = encoder,
   enabled = true,
   polled: Duration.Input = "100 millis"
@@ -73,6 +74,18 @@ const probe = (file: string) => {
   return info
 }
 
+const frameTimes = (file: string): Array<number> =>
+  JSON.parse(execFileSync(process.env["STRIDER_FFPROBE"]!, [
+    "-v",
+    "error",
+    "-show_frames",
+    "-of",
+    "json",
+    file
+  ], { encoding: "utf8" })).frames.map((frame: { best_effort_timestamp_time: string }) =>
+    Number(frame.best_effort_timestamp_time)
+  )
+
 describe("WebKit polled video", () => {
   for (const [enabled, writer] of [[false, false], [true, false], [false, true]] as const) {
     it.live(`refuses video with polling=${enabled}, writer=${writer}`, () =>
@@ -111,6 +124,55 @@ describe("WebKit polled video", () => {
         "1 hour"
       )
     })), 15_000)
+
+  it.live(
+    "sizes a recording by default when the page navigates as it is acquired",
+    () =>
+      run(launched(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* Browser.newPage()
+        yield* page.goto(`${origin}/fixture?html=${encodeURIComponent("<p>before</p>")}`)
+        const recording = yield* Effect.scoped(Effect.gen(function*() {
+          const video = yield* page.capability(Capability.Video)
+          yield* page.goto(`${origin}/fixture?html=${encodeURIComponent("<p>after</p>")}`)
+          yield* Effect.sleep("300 millis")
+          return video
+        }))
+        const video = probe(yield* recording.file).streams[0]
+        assert.isAtMost(Math.max(video.width, video.height), 800)
+        assert.isAbove(Math.min(video.width, video.height), 0)
+      }))),
+    30_000
+  )
+
+  it.live(
+    "writes to a path at a size and frame rate in place of the layer's directory",
+    () =>
+      run(launched(Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-webkit-video-path-" })
+        const target = `${directory}/run.webm`
+        const page = yield* Browser.newPage({ emulation: { viewport: { width: 640, height: 480 } } })
+        const recording = yield* Effect.scoped(Effect.gen(function*() {
+          const video = yield* page.capability(Capability.Video, {
+            path: target,
+            size: { width: 320, height: 200 },
+            fps: 10
+          })
+          yield* Effect.sleep("500 millis")
+          return video
+        }))
+        assert.strictEqual(yield* recording.file, target)
+        const video = probe(target).streams[0]
+        assert.deepStrictEqual([video.width, video.height], [320, 200])
+        // Frames every 100 milliseconds, the last of them the one-millisecond end marker at the rounded stop time
+        const times = frameTimes(target)
+        assert.isAtLeast(times.length, 3)
+        for (let index = 1; index < times.length; index++) assert.closeTo(times[index]! - times[index - 1]!, 0.1, 0.001)
+        assert.deepStrictEqual(yield* fs.readDirectory(directory), ["run.webm"])
+      }))),
+    30_000
+  )
 
   it.live(
     "records timestamped samples, survives navigation and fits resized PNGs",
@@ -370,7 +432,8 @@ describe("WebKit polled video", () => {
             ? yield* (yield* Browser.Browser).defaultContext.control
             : yield* Browser.newContext().pipe(Scope.provide(contextScope))
           const page = yield* context.newPage
-          const video = yield* page.capability(Capability.Video)
+          // The finish budget is read here, at acquisition.
+          const video = yield* page.capability(Capability.Video).pipe(Deadline.withDefaultBudget("2 seconds"))
           yield* Deferred.await(started)
           const before = performance.now()
           if (end === "connection") yield* group.first.close
@@ -379,7 +442,7 @@ describe("WebKit polled video", () => {
           const error = yield* Effect.flip(video.file)
           assert(Capability.isCapabilityError(error))
           assert.strictEqual(error.reason._tag, "BackendFailure")
-          assert.isBelow(performance.now() - before, 7000)
+          assert.isBelow(performance.now() - before, 4000)
           assert.isTrue(released)
         }).pipe(Effect.provide(backend))
       })), 60_000)
@@ -445,7 +508,11 @@ describe("WebKit polled video", () => {
         yield* Effect.gen(function*() {
           const page = yield* Browser.newPage()
           const scope = yield* Effect.acquireRelease(Scope.make(), (s) => Scope.close(s, Exit.void))
-          const video = yield* page.capability(Capability.Video).pipe(Scope.provide(scope))
+          // A capture that never answers holds a closed recording until its finish budget passes
+          const video = yield* page.capability(Capability.Video).pipe(
+            Scope.provide(scope),
+            Deadline.withDefaultBudget("1 second")
+          )
           yield* Deferred.await(dispatched)
           if (mode === "earlyClose") yield* Scope.close(scope, Exit.void)
           const error = yield* Effect.flip(video.file)
@@ -453,12 +520,32 @@ describe("WebKit polled video", () => {
           assert.strictEqual(error.reason._tag, "BackendFailure")
           assert.match(
             error.message,
-            mode === "earlyClose" ? /before receiving a frame/ : /injected PNG capture failure/
+            mode === "earlyClose"
+              ? /before receiving a frame, and none arrived within 1s/
+              : /injected PNG capture failure/
           )
           assert.strictEqual(writes, 0)
         }).pipe(Effect.provide(backend))
       })), 60_000)
   }
+
+  it.live(
+    "writes the first PNG of a recording closed right after it is acquired",
+    () =>
+      run(launched(Effect.gen(function*() {
+        const page = yield* Browser.newPage({ emulation: { viewport: { width: 640, height: 480 } } })
+        yield* page.setContent("<style>html{background:rgb(0,200,0)}</style>")
+        const recording = yield* Effect.scoped(page.capability(Capability.Video))
+        const file = yield* recording.file
+        const video = probe(file).streams[0]
+        assert.deepStrictEqual([video.width, video.height], [640, 480])
+        const pixels = lastVideoFrame(file, frameTimes(file).length)
+        const center = (240 * 640 + 320) * 3
+        assert.isAbove(pixels[center + 1]!, 150, "the picture is the page's green")
+        assert.isBelow(pixels[center]!, 60)
+      }))),
+    30_000
+  )
 
   it.live("records an attached browser without requiring download support", () =>
     run(Effect.gen(function*() {

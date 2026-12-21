@@ -11,7 +11,7 @@ import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import { TestClock } from "effect/testing"
 import * as Deadline from "../src/Deadline.ts"
-import * as Adapter from "../src/internal/adapter.ts"
+import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
@@ -81,6 +81,7 @@ const fixture = Effect.fnUntraced(function*(collect: boolean, via: "automation" 
     endedPages: new Map(),
     pageHandles: new Map([[page, "handle"]]),
     requests: new Map([[State.requestKey(session, request.requestId), request]]),
+    webSocketUrls: new Map(),
     hops: new Map([[request.hop, request]]),
     registry: Declarations.make(),
     retire: () => {},
@@ -113,6 +114,8 @@ const fixture = Effect.fnUntraced(function*(collect: boolean, via: "automation" 
     pausedRequests: new Map(),
     realms: new Map()
   })
+  target.event = State.eventContext(state, session, page, target, undefined)
+  page.event = State.eventContext(state, session, page, undefined, undefined)
   const endTarget = buffer.run(() => Targets.ended(state, session, { why: "targetClosed" } as never))
   const otherPage = buffer.run(() => {
     Object.assign(request, { frame: { ...frame, page: {} as State.PageEntry } })
@@ -132,7 +135,10 @@ const fixture = Effect.fnUntraced(function*(collect: boolean, via: "automation" 
         Navigation.navigateByScript(state, id, url, options)
         : Automation.navigateLaunched(state, id, url, options)
   } as Adapter.AdapterConnection)
-  const navigate = adapter.navigate(page.id, "https://example.test/second", { referrer: Option.none() }).pipe(
+  const navigate = adapter.navigate(page.id, "https://example.test/second", {
+    referrer: Option.none(),
+    referrerPolicy: Option.none()
+  }).pipe(
     Operation.named("Page.goto")
   )
   const fail = buffer.run(() =>

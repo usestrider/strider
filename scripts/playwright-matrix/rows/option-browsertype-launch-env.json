@@ -1,0 +1,18 @@
+{
+  "id": "option-browsertype-launch-env",
+  "upstream": [
+    "method:BrowserType.launch"
+  ],
+  "option": "env",
+  "status": "has",
+  "api": [
+    {
+      "module": "Browser",
+      "symbol": "LaunchOptions",
+      "url": "/docs/api/browser/Browser#LaunchOptions"
+    }
+  ],
+  "notes": "The browser process's whole environment, as in Playwright; stock WebKit still sets the variables its launch needs.",
+  "capabilities": [],
+  "requirements": []
+}

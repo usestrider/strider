@@ -1,0 +1,12 @@
+{
+  "status": "missing",
+  "api": [],
+  "notes": "ScreenshotBaseline.toMatch captures through page.screenshot, which has no injected stylesheet yet.",
+  "capabilities": [],
+  "id": "option-locatorassertions-tohavescreenshot-1-stylepath",
+  "upstream": [
+    "method:LocatorAssertions.toHaveScreenshot#1"
+  ],
+  "option": "stylePath",
+  "requirements": []
+}

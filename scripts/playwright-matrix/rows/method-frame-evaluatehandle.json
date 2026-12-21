@@ -1,0 +1,23 @@
+{
+  "id": "method-frame-evaluatehandle",
+  "upstream": [
+    "method:Frame.evaluateHandle"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "Frame",
+      "symbol": "Frame.evaluateHandle",
+      "url": "/docs/api/browser/Frame#Frame.evaluateHandle"
+    }
+  ],
+  "notes": "The handle is in the isolated world, as Page.evaluateHandle's is; stock WebKit has no isolated worlds, so it fails with Unsupported there.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Frame.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

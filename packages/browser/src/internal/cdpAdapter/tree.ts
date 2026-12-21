@@ -10,15 +10,24 @@ import * as L1Target from "../../Target.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
-import { releaseDocument } from "./responses.ts"
+import * as HostBridge from "./hostBridge.ts"
+import type { NavigationKind } from "./mapping.ts"
+import { endRemovedDocument } from "./network.ts"
+import { holdForDocument, releaseHeld } from "./responses.ts"
 import {
-  type ContextEntry,
+  canRestore,
+  ContextEntry,
   contextKey,
   type DocumentEntry,
+  dropPendingWhere,
+  endObligations,
   type FrameEntry,
+  keepEndedFramesIfDeclared,
   type NavigationEntry,
+  pageCredentialsScope,
   type PageEntry,
   type RealmEntry,
+  retireFrame,
   type State,
   type TargetEntry
 } from "./state.ts"
@@ -31,6 +40,7 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
     state.realmsByContext.delete(contextKey(realm.target, realm.contextId))
     state.realmsByUnique.delete(realm.uniqueId)
     if (realm.target.realm === realm) realm.target.realm = undefined
+    HostBridge.discard(state, realm)
     forgetHandles(state, realm)
   })
 
@@ -46,22 +56,46 @@ const forgetHandles = (state: State, realm: RealmEntry) => {
   }
 }
 
+const forgetNavigation = (state: State, navigation: NavigationEntry) => {
+  const { frame, loaderId } = navigation
+  if (frame.navigations.get(loaderId) === navigation) frame.navigations.delete(loaderId)
+  if (state.navigations.get(loaderId) === navigation) state.navigations.delete(loaderId)
+}
+
 export const endNavigation = (
   state: State,
   navigation: NavigationEntry,
   outcome: Adapter.NavigationOutcome,
-  evidence: string
+  evidence: string,
+  beforeReport?: Effect.Effect<void>
 ) => {
   if (navigation.ended) return
-  Kit.endNavigation(state.buffer, navigation, outcome, evidence, (navigation) => {
-    releaseDocument(state, navigation)
-    navigation.frame.navigations.delete(navigation.loaderId)
-    // A later commit under the same loader id, such as a restore, mustn't find this one
-    if (state.navigations.get(navigation.loaderId) === navigation) state.navigations.delete(navigation.loaderId)
-  })
-  // Realms held for a document the traversal didn't produce belong to the one that stayed
   const frame = navigation.frame
-  if (frame.document !== undefined) adoptPending(state, frame, frame.document)
+  if (outcome._tag !== "Superseded") {
+    for (const pending of frame.navigations.values()) {
+      if (pending.replacement?.latest === navigation.id) {
+        endNavigation(state, pending, { _tag: "Superseded", by: pending.replacement.first }, evidence)
+      }
+    }
+  }
+  Kit.endNavigation(
+    state.buffer,
+    navigation,
+    outcome,
+    evidence,
+    (navigation) => {
+      // A download's response leaves the frame, which can't wait for its headers
+      holdForDocument(state, navigation, outcome._tag === "Download")
+      forgetNavigation(state, navigation)
+    },
+    beforeReport === undefined
+      ? undefined
+      : (fact) => state.buffer.later(beforeReport.pipe(Effect.andThen(state.buffer.run(() => state.buffer.emit(fact)))))
+  )
+  // Realms held for a document the traversal didn't produce belong to the one that stayed
+  if (frame.document !== undefined && !Array.from(frame.navigations.values()).some((pending) => pending.traversal)) {
+    adoptPending(state, frame, frame.document)
+  }
 }
 
 /** Reports the realms held for a frame's next document as the given document's, then what they logged. */
@@ -69,48 +103,128 @@ export const adoptPending = (state: State, frame: FrameEntry, document: Document
   for (const realm of frame.pendingRealms.splice(0)) {
     if (realm.ended) continue
     document.realms.add(realm)
+    document.mainContextUniqueId ??= realm.uniqueId
     state.buffer.announce(realm, {
       _tag: "RealmAdded",
       realm: realm.id,
       origin: realm.origin,
       kind: { _tag: "Window", navigable: frame.id, document: document.id, world: realm.world }
     })
+    state.buffer.onDelivered(() => {
+      if (realm.ended) return
+      realm.delivered = true
+      HostBridge.flush(state, realm.target)
+    })
   }
 }
 
+/** Drops readiness throughout the subtree before removing any frames and releasing their responses. */
+const discardReadiness = (frame: FrameEntry) => {
+  if (frame.document !== undefined) frame.document.pendingReadiness = undefined
+  for (const child of frame.children) discardReadiness(child)
+}
+
 /** Ends a frame and everything below it, deepest first. */
-export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.CloseReason, evidence: string) =>
+export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.CloseReason, evidence: string) => {
+  discardReadiness(frame)
   Kit.removeNavigable(state.buffer, frame, reason, evidence, (frame, reason) => {
+    if (frame.page.context.requestTiming !== undefined) {
+      for (const [hop, timing] of frame.page.context.requestTiming) {
+        if (timing.owner === frame.id) frame.page.context.requestTiming.delete(hop)
+      }
+    }
+    if (frame.page.context.requestSizes !== undefined) {
+      for (const [hop, timing] of frame.page.context.requestSizes) {
+        if (timing.owner === frame.id) frame.page.context.requestSizes.delete(hop)
+      }
+    }
     state.frames.delete(frame.frameId)
     state.navigables.delete(frame.id)
+    for (const observed of frame.pendingNavigates) observed.clear()
+    frame.pendingNavigates.clear()
+    frame.expectedLoaders.clear()
+    frame.expected.list.length = 0
+    frame.expectedSameDocument.list.length = 0
+    for (const navigation of frame.navigations.values()) {
+      navigation.ended = true
+      forgetNavigation(state, navigation)
+    }
+    for (const realm of frame.pendingRealms.splice(0)) removeRealm(state, realm, reason)
+    // Held responses go with the headers they have when the frame ends
+    releaseHeld(state, (_, held) => held === frame)
+    // A held mouse kept by a frame that is gone goes back to the page, and the frame starts no drag
+    const pressed = state.pressedIn.get(frame.page.id)
+    if (pressed?.includes(frame)) {
+      const left = pressed.filter((each) => each !== frame)
+      state.pressedIn.set(frame.page.id, left)
+      // The session keeps the mouse while a frame the press went to is still on it
+      if (
+        state.pressedOn.get(frame.page.id)?.target === frame.owner && frame.owner !== frame.page.target &&
+        !left.some((each) => each.owner === frame.owner)
+      ) {
+        state.pressedOn.delete(frame.page.id)
+        state.pressedAt.delete(frame.page.id)
+      }
+    }
+    retireFrame(state, frame.page.context, frame.frameId)
+    // A page's document ends with its target; a subframe's can outlive its target's events
+    if (frame.parent !== undefined) endRemovedDocument(state, frame)
     if (frame.document !== undefined) {
       for (const realm of frame.document.realms) removeRealm(state, realm, reason)
       state.documents.delete(frame.document.id)
       if (frame.document.loaderId !== undefined) state.documentsByLoader.delete(frame.document.loaderId)
     }
   })
+}
 
 /** Ends a page: its frames, its obligations, its input state, and a wait for it to be ready. */
+/** Releases the ids an ended popup held for an opener that never attached; safe to run again. */
+const releaseReserved = (state: State, popup: L1Target.NavigableId) => {
+  for (const [targetId, reserved] of state.reservedIds) {
+    reserved.popups.delete(popup)
+    if (reserved.popups.size === 0) state.reservedIds.delete(targetId)
+  }
+}
+
 export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseReason, evidence: string) => {
+  // Every page ends here, by detach or by either crash event, so a popup's hold on its opener's id ends with it
+  releaseReserved(state, page.id)
   if (page.ended) return
   page.ended = true
   state.endedPages.set(page.id, reason)
+  releaseHeld(state, (_, held) => held?.page === page)
   const main = state.frames.get(page.targetId)
   if (main !== undefined) removeFrame(state, main, reason, evidence)
-  for (const [key, pending] of state.pendingAttribution) {
-    if (pending.target.page === page || pending.target === page.target) state.pendingAttribution.delete(key)
+  dropPendingWhere(state, (pending) => pending.target.page === page || pending.target === page.target, true)
+  for (const [key, undecided] of state.undecidedPauses) {
+    if (undecided.target.page === page || undecided.target === page.target) state.undecidedPauses.delete(key)
   }
+  for (const [key, waiting] of state.awaitingInitiator) {
+    if (waiting.target.page !== page && waiting.target !== page.target) continue
+    state.awaitingInitiator.delete(key)
+    state.earlyHeaders.delete(key)
+  }
+  // A chain on a page that's gone carries nothing, whether or not its request reported an end
+  for (const [key, carried] of state.carried) {
+    if (carried.target.page === page || carried.target === page.target) state.carried.delete(key)
+  }
+  state.credentialsAttempted.delete(pageCredentialsScope(page))
   state.pages.delete(page.id)
   state.heldButtons.delete(page.id)
+  state.touchCapture.delete(page.id)
+  state.pressedIn.delete(page.id)
+  state.pressedOn.delete(page.id)
+  state.pressedAt.delete(page.id)
+  state.pointerOn.delete(page.id)
+  state.escapeCanceled.delete(page.id)
   state.drags.delete(page.id)
+  state.pendingDrag.delete(page.id)
   state.interceptingDrags.delete(page.id)
-  for (const [id, obligation] of state.obligations) {
-    if (obligation.target.page === page) {
-      state.obligations.delete(id)
-      state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
-    }
-  }
+  endObligations(state, (obligation) => obligation.target.page === page, evidence)
   Deferred.doneUnsafe(page.ready, Effect.fail(Kit.gone({ _tag: "Page", id: page.id }, reason)))
+  Deferred.doneUnsafe(page.treeRead, Effect.void)
+  // After delivery, so a connection that waits on it lists pages without this one even while facts are held
+  state.buffer.afterDelivery(Effect.sync(() => Deferred.doneUnsafe(page.rendererChecked, Effect.void)))
 }
 
 // ── Documents and navigations ─────────────────────────────────────────────────────────────────────────────
@@ -118,27 +232,47 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
 export const commit = (
   state: State,
   frame: FrameEntry,
-  snapshot: { readonly loaderId: string; readonly url: string; readonly origin: string },
+  snapshot: {
+    readonly loaderId: string
+    readonly url: string
+    readonly unreachableUrl?: string | undefined
+    readonly origin: string
+    /** The frame's name, as `Page.Frame` reports it: the page's main frame has none, an unnamed frame `""`. */
+    readonly name?: string | undefined
+  },
   createdBy: (navigation: NavigationEntry | undefined) => Adapter.DocumentCreatedBy,
   navigation: NavigationEntry | undefined,
   evidence: string
 ): DocumentEntry => {
-  releaseDocument(state, navigation)
+  holdForDocument(state, navigation)
+  const old = frame.document
+  // Releasing descendant responses during removal must not publish readiness for the document being replaced.
+  if (old !== undefined) old.pendingReadiness = undefined
   // Children of the document being replaced end with it: CDP doesn't say so (probe 8)
   for (const child of Array.from(frame.children)) {
     removeFrame(state, child, new L1Target.FrameDetached({}), "cdp: the parent's document was replaced")
   }
-  const old = frame.document
+  const cause = createdBy(navigation)
   const document: DocumentEntry = {
     id: state.ids.document(),
     frame,
     loaderId: snapshot.loaderId,
     url: snapshot.url,
+    unreachableUrl: snapshot.unreachableUrl,
     generation: 0,
-    realms: new Set()
+    readiness: undefined,
+    initialBlank: cause._tag === "InitialBlank",
+    realms: new Set(),
+    mainContextUniqueId: undefined
   }
   state.documents.set(document.id, document)
   state.documentsByLoader.set(snapshot.loaderId, document)
+  // A body stream of its request waits for it (`settled`)
+  const committed = state.commits.get(snapshot.loaderId)
+  if (committed !== undefined) {
+    state.commits.delete(snapshot.loaderId)
+    Deferred.doneUnsafe(committed, Effect.void)
+  }
   frame.document = document
   state.buffer.emit({
     _tag: "DocumentCommitted",
@@ -146,7 +280,8 @@ export const commit = (
     navigable: frame.id,
     url: Urls.reported(snapshot.url),
     origin: snapshot.origin,
-    createdBy: createdBy(navigation),
+    name: Option.fromUndefinedOr(snapshot.name).pipe(Option.filter((name) => name !== "")),
+    createdBy: cause,
     replaced: Option.fromUndefinedOr(old?.id),
     evidence
   })
@@ -169,29 +304,59 @@ export const startNavigation = (
   frame: FrameEntry,
   loaderId: string,
   url: string,
-  type: Adapter.InitiatedAs,
-  sameDocument: boolean
+  kind: NavigationKind,
+  sameDocument: boolean,
+  /**
+   * Whether there is start evidence for URL-based matching and supersession. A commit seen
+   * on its own can still match a loader from Page.navigate.
+   */
+  started = true
 ): NavigationEntry => {
-  const expected = Kit.take(frame.expected, url)
+  const confirmed = sameDocument ? undefined : frame.expectedLoaders.get(loaderId)
+  if (confirmed !== undefined) frame.expectedLoaders.delete(loaderId)
+  // CDP identifies reloads and history moves even when they share the URL of a Page.navigate.
+  const initiatedAs = kind === "reloadBypassingCache" ? "reload" : kind
+  const gotoCompatible = initiatedAs !== "reload" && initiatedAs !== "traversal"
+  const expected = confirmed === undefined && started
+    ? (sameDocument && gotoCompatible ? Kit.take(frame.expectedSameDocument, url) : undefined) ??
+      Kit.take(frame.expected, url, gotoCompatible ? "crossDocument" : kind)
+    : undefined
   const navigation: NavigationEntry = {
-    id: expected?.id ?? state.ids.navigation(),
+    id: confirmed ?? expected?.id ?? state.ids.navigation(),
     frame,
     loaderId,
     url,
     sameDocument,
-    traversal: type === "traversal",
+    started,
+    traversal: kind === "traversal",
+    replacement: undefined,
+    incomingMainContext: undefined,
     documentHop: undefined,
     status: undefined,
+    responded: false,
+    announced: false,
     failed: undefined,
     ended: false
   }
-  if (!sameDocument) {
-    // A frame has one cross-document navigation at a time: a new one replaces the one in flight
+  if (!sameDocument && started) {
     for (const pending of frame.navigations.values()) {
-      if (!pending.sameDocument) {
-        endNavigation(state, pending, { _tag: "Superseded", by: navigation.id }, "cdp:Page.frameStartedNavigating")
+      if (pending.sameDocument) continue
+      // A cached document's pageshow can start another navigation before CDP reports the restore commit.
+      // Keep a requestless traversal eligible for that commit until the competing navigation settles.
+      if (canRestore(pending) && pending.loaderId !== loaderId) {
+        pending.replacement = { first: pending.replacement?.first ?? navigation.id, latest: navigation.id }
+      } else {
+        endNavigation(
+          state,
+          pending,
+          { _tag: "Superseded", by: pending.replacement?.first ?? navigation.id },
+          "cdp:Page.frameStartedNavigating"
+        )
       }
     }
+  }
+  if (gotoCompatible && confirmed === undefined && expected === undefined) {
+    for (const observed of frame.pendingNavigates) observed.add(navigation)
   }
   frame.navigations.set(loaderId, navigation)
   state.navigations.set(loaderId, navigation)
@@ -200,7 +365,8 @@ export const startNavigation = (
     navigation: navigation.id,
     navigable: frame.id,
     url: Urls.reported(url),
-    initiatedAs: type
+    initiatedAs,
+    sameDocument
   })
   return navigation
 }
@@ -219,6 +385,9 @@ export const newFrame = (options: {
   children: new Set(),
   document: undefined,
   expected: Kit.makeExpectations(),
+  expectedSameDocument: Kit.makeExpectations(),
+  pendingNavigates: new Set(),
+  expectedLoaders: new Map(),
   navigations: new Map(),
   failed: new Map(),
   pendingRealms: [],
@@ -246,9 +415,10 @@ export const contextFor = (state: State, browserContextId: string | undefined): 
     return fallback
   }
   // A context someone else created
-  const entry: ContextEntry = { id: state.ids.userContext(), browserContextId, isDefault: false, removing: false }
+  const entry = new ContextEntry(state.ids.userContext(), browserContextId, false)
   state.contexts.set(entry.id, entry)
   state.contextsByCdp.set(browserContextId, entry)
+  keepEndedFramesIfDeclared(state, entry)
   state.buffer.emit({ _tag: "UserContextAdded", context: entry.id, isDefault: false })
   return entry
 }
@@ -256,9 +426,16 @@ export const contextFor = (state: State, browserContextId: string | undefined): 
 /** A realm the fold learned of, in the tables but not yet reported. */
 export const addRealm = (
   state: State,
-  realm: Omit<RealmEntry, "ended" | "pending" | "held" | "id">
+  realm: Omit<RealmEntry, "ended" | "pending" | "held" | "id" | "delivered">
 ): RealmEntry => {
-  const entry: RealmEntry = { ...realm, id: state.ids.realm(), ended: false, pending: false, held: [] }
+  const entry: RealmEntry = {
+    ...realm,
+    id: state.ids.realm(),
+    ended: false,
+    pending: false,
+    delivered: false,
+    held: []
+  }
   state.realms.set(entry.id, entry)
   state.realmsByContext.set(contextKey(entry.target, entry.contextId), entry)
   state.realmsByUnique.set(entry.uniqueId, entry)

@@ -37,7 +37,7 @@ describe("UserContext.withCookies", () => {
         yield* context.cookies.set({
           name,
           value,
-          scope: { _tag: "Domain", domain: "app.example.com", path },
+          scope: { domain: "app.example.com", path },
           httpOnly: true,
           secure
         })

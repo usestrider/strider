@@ -11,12 +11,15 @@ import * as Tool from "effect/ai/Tool"
 import * as Toolkit from "effect/ai/Toolkit"
 import * as Schema from "effect/Schema"
 import * as Snapshot from "../Snapshot.ts"
+import * as NavigationOptions from "./navigationOptions.ts"
 
 /** Why a tool call failed: the library error's tag, its reason's, and its message with the hint. */
 export class ToolFailure extends Schema.Class<ToolFailure>("@usestrider/browser/ai/BrowserToolkit/ToolFailure")({
   error: Schema.String,
   reason: Schema.optional(Schema.String),
-  message: Schema.String
+  message: Schema.String,
+  /** What happened since the previous call, as a result's `sinceLast` says, when the call failed with some of it unreported. */
+  sinceLast: Schema.optional(Schema.Array(Schema.String))
 }) {}
 
 const PageName = Schema.String.annotate({ description: "The page, by the name `pages` or `newPage` gave it" })
@@ -30,7 +33,7 @@ export const Ref = Snapshot.RefId.pipe(Schema.check(Schema.isPattern(/^e\d+$/)))
 /** A target: a ref, which is checked against the page's latest snapshot, or a locator string. */
 const Target = Schema.Union([Ref, Schema.String]).annotate({
   description:
-    "A ref from the page's latest snapshot (e12), or role=button[name=\"Save\"], text=\"Add to cart\", label=Email, testid=cart or css=…"
+    "A ref from the page's latest snapshot (e12), or role=button[name=\"Save\"], text=\"Add to cart\", label=Email, testid=cart, or css=…"
 })
 
 const Digest = Schema.Array(Schema.String).annotate({
@@ -76,10 +79,17 @@ export const pages = tool(
   "reads"
 )
 
+/** How far a navigation goes before the tool returns: the document committed, parsed, or loaded. */
+export const WaitUntil = NavigationOptions.LoadState.annotate({
+  default: "domContentLoaded",
+  description:
+    "When the navigation returns: commit, when the new document exists but may have no content yet; domContentLoaded (the default), once its HTML is parsed; or load, once its images and other resources have loaded too"
+})
+
 export const newPage = tool(
   "newPage",
-  "Opens a page in the context, named as given or p1, p2…, and navigates it when a URL is given. A page whose navigation fails is closed again, so the name stays free.",
-  { name: Schema.optional(Schema.String), url: Schema.optional(Schema.String) },
+  "Opens a page in the context, named as given or p1, p2…, and navigates it when a URL is given, returning once the document's HTML is parsed (waitUntil, domContentLoaded by default). A page whose navigation fails is closed again, so the name stays free.",
+  { name: Schema.optional(Schema.String), url: Schema.optional(Schema.String), waitUntil: Schema.optional(WaitUntil) },
   Schema.Struct({ page: Schema.String, url: Schema.String }),
   "adds"
 )
@@ -114,8 +124,8 @@ export const release = tool(
 
 export const goto = tool(
   "goto",
-  "Navigates a page to a URL; returns when the document commits.",
-  { page: PageName, url: Schema.String },
+  "Navigates a page to a URL; returns once the new document's HTML is parsed (waitUntil, domContentLoaded by default).",
+  { page: PageName, url: Schema.String, waitUntil: Schema.optional(WaitUntil) },
   Schema.Struct({ url: Schema.String, status: Schema.optional(Schema.Number) }),
   "acts"
 )
@@ -152,7 +162,7 @@ export const screenshot = tool(
 
 export const click = tool(
   "click",
-  "Clicks the target once it is visible, stable, enabled and not covered." + front,
+  "Clicks the target once it is visible, stable, enabled, and not covered." + front,
   { page: PageName, target: Target },
   Schema.String,
   "acts"
@@ -168,7 +178,8 @@ export const fill = tool(
 
 export const press = tool(
   "press",
-  "Presses a key, by its UI Events name (Enter, Tab, a), on the target or the focused element." + front,
+  "Presses a key, by its UI Events name (Enter, Tab, a), on the target or the focused element; a chord such as " +
+    "Meta+k or Control+Shift+P holds its modifiers (Alt, Control, Meta, or Shift) for the key." + front,
   { page: PageName, key: Schema.String, target: Schema.optional(Target) },
   Schema.String,
   "acts"
@@ -257,7 +268,7 @@ export const history = tool(
 
 export const find = tool(
   "find",
-  "Searches the page's latest snapshot, taking one if there is none, for elements whose name, text or inferred password designation contains the query (case-insensitive), or equals it with exact (case-sensitive); narrows by role. Inferred password controls use role editable; explicit ARIA roles are preserved. Returns their refs, which are targets, each with its role, name and the named elements it is in.",
+  "Takes a fresh snapshot of the page, which becomes its latest, and searches it for elements whose name, text, or inferred password designation contains the query (case-insensitive), or equals it with exact (case-sensitive); narrows by role. Inferred password controls use role editable; explicit ARIA roles are preserved. Returns their refs, which are targets, each with its role, name, and the named elements it is in. It doesn't wait: content a script adds later needs expect.",
   {
     page: PageName,
     query: Schema.String,

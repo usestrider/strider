@@ -1,0 +1,18 @@
+{
+  "id": "option-frame-getbyrole-description",
+  "upstream": [
+    "method:Frame.getByRole"
+  ],
+  "option": "description",
+  "status": "has",
+  "api": [
+    {
+      "module": "Locator",
+      "symbol": "RoleOptions",
+      "url": "/docs/api/browser/Locator#RoleOptions"
+    }
+  ],
+  "notes": "",
+  "capabilities": [],
+  "requirements": []
+}

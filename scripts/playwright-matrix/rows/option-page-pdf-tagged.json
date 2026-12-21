@@ -1,0 +1,20 @@
+{
+  "id": "option-page-pdf-tagged",
+  "upstream": [
+    "method:Page.pdf"
+  ],
+  "option": "tagged",
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "PdfOptions",
+      "url": "/docs/api/browser/Page#PdfOptions"
+    }
+  ],
+  "notes": "Unsupported on Firefox and WebKit.",
+  "capabilities": [
+    "pdf.tagged"
+  ],
+  "requirements": []
+}

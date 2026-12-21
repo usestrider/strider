@@ -1,0 +1,22 @@
+{
+  "status": "missing",
+  "api": [],
+  "notes": "ScreenshotBaseline.toMatch captures through page.screenshot, which has no option to hide the caret yet.",
+  "capabilities": [],
+  "id": "option-locatorassertions-tohavescreenshot-1-caret",
+  "upstream": [
+    "method:LocatorAssertions.toHaveScreenshot#1"
+  ],
+  "option": "caret",
+  "requirements": [],
+  "valueCoverage": [
+    {
+      "value": "hide",
+      "status": "missing"
+    },
+    {
+      "value": "initial",
+      "status": "missing"
+    }
+  ]
+}

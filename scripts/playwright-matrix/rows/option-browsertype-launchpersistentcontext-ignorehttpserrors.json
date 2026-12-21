@@ -1,0 +1,20 @@
+{
+  "id": "option-browsertype-launchpersistentcontext-ignorehttpserrors",
+  "upstream": [
+    "method:BrowserType.launchPersistentContext"
+  ],
+  "option": "ignoreHTTPSErrors",
+  "status": "has",
+  "api": [
+    {
+      "module": "Browser",
+      "symbol": "LaunchOptions",
+      "url": "/docs/api/browser/Browser#LaunchOptions"
+    }
+  ],
+  "notes": "The launch's defaultContext takes acceptInsecureCerts, which each backend sets at launch for the default context alone.",
+  "capabilities": [
+    "acceptInsecureCerts"
+  ],
+  "requirements": []
+}

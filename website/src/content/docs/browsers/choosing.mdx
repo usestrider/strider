@@ -1,12 +1,11 @@
 ---
 title: Browser support
-description: The three backends, what each can do, running one program on every browser, and checking a capability.
+description: Choosing a browser, and running on all three.
 order: 1
 ---
 
-Each browser's protocol lets Strider do a different set of things, so a step that passes on Chromium can fail with
-`Unsupported` on Firefox or WebKit. Knowing what each backend can do lets you pick the one a program needs, and run
-one program on all three, skipping only what a browser lacks.
+Strider drives Chromium, Firefox, and WebKit, each through its own protocol, which decides what Strider can do
+there.
 
 ## Three backends
 
@@ -19,12 +18,13 @@ one program on all three, skipping only what a browser lacks.
 The rest of the guide works on all three, except where a browser lacks a capability. That fails with
 `Unsupported`, naming it, before anything is sent.
 
-- **[Chromium](/docs/browsers/chromium)** supports the most: start here, and use it for throttling, media emulation
+- **[Chromium](/docs/browsers/chromium)** supports the most: start here, and use it for throttling, media emulation,
   or PDFs.
 - **[Firefox](/docs/browsers/firefox)** runs over WebDriver BiDi, the W3C standard, which covers less emulation and
   interception than CDP.
 - **[WebKit](/docs/browsers/webkit)** is stock WebKitGTK and WPE, Linux only. It supports the least: no
-  [`Popup.next`](/docs/events/kinds#popups), since WebKit names no opener; no downloads or file choosers; and no
+  [`Popup.next`](/docs/events/kinds#popups), since WebKit names no opener; no downloads; file choosers only when
+  Strider launches it; and no
   [`back`](/docs/api/browser/Page#Page.back) or [`forward`](/docs/api/browser/Page#Page.forward).
 
 ## Capabilities
@@ -94,7 +94,9 @@ A step a backend can't do fails with `Unsupported`, so a program meant for every
 without it. Check the capability first when the answer changes what the program does; recover from `Unsupported`
 when the step can be skipped. [`browser.capabilities`](/docs/api/browser/Browser#Browser.capabilities) is the
 connected browser's list, and `has` says whether an entry is fully supported. It takes a capability's name, the one
-an [`Unsupported` reason's `capability`](/docs/errors#recovering) gives, such as `"emulation.media"`:
+an [`Unsupported` reason's `capability`](/docs/errors#recovering) gives, such as `"emulation.media.colorScheme"`
+for dark mode. Launched stock WebKit supports color scheme emulation, and its overall `emulation.media` capability
+is partial.
 
 ```ts
 import { Browser, Page } from "@usestrider/browser"
@@ -104,7 +106,7 @@ import { Effect } from "effect"
 const darkMode = Effect.fn("darkMode")(function*(page: Page.Page) {
   const browser = yield* Browser.Browser
   const capabilities = yield* browser.capabilities
-  if (capabilities.has("emulation.media")) {
+  if (capabilities.has("emulation.media.colorScheme")) {
     yield* page.emulate({ media: { colorScheme: "dark" } })
   } else {
     yield* page.getByRole("button", { name: "Dark theme" }).click()
@@ -133,8 +135,9 @@ const steadyScreenshot = Effect.fn("steadyScreenshot")(function*(page: Page.Page
 
 ## Platform coverage
 
-Linux integration tests cover Chromium 155.0.8059.79, Firefox 158.0 and WebKitGTK 2.54.1 in a pinned Nix
-environment. The macOS entry point covers the Chromium and Firefox adapter and public API slice suites with
-Chrome for Testing 155.0.8059.79 and Firefox 158.0 on Apple Silicon; its first CI run is pending. Browser
-versions are checked exactly on both platforms. macOS uses the runner's fonts and native display, so its
-rendering can differ from Linux. Safari, Intel macOS and Windows are not covered by this macOS entry point.
+Linux and macOS are supported, and Windows is untested. On Linux, the integration tests run Chromium 155.0.8059.79,
+Firefox 158.0, and WebKitGTK 2.54.1 in a pinned Nix environment. On macOS, they run Chrome for Testing 155.0.8059.79
+and Firefox 158.0 on Apple Silicon, with the suites for each browser's adapter and the public API; the other suites,
+such as the `strider` command's, run on Linux only. Browser versions are checked exactly on both platforms. macOS uses
+the host's fonts and native display, so its rendering can differ from Linux. Intel Macs aren't tested, and Safari
+isn't supported.

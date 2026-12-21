@@ -61,3 +61,19 @@ describe("completed event wait retention", () => {
       assert.strictEqual(yield* wait.pipe(Effect.flip), error)
     })))
 })
+
+describe("event history clearing", () => {
+  it.effect("preserves queued recordings and waits across a clear", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const events = Events.make<string>({ _tag: "Browser" }, () => 1)
+      const recording = yield* Events.recorded(events, () => true)
+      const wait = yield* Events.next<string, string, never, never>(kind, events, () => true, undefined)
+      Events.publish(events, "before")
+      Events.clear(events)
+      assert.deepStrictEqual(yield* Events.history(kind, events, () => true), { entries: [], dropped: 0 })
+      Events.publish(events, "after")
+      assert.strictEqual(yield* wait, "before")
+      assert.strictEqual((yield* Queue.take(recording)).value, "before")
+      assert.strictEqual((yield* Queue.take(recording)).value, "after")
+    })))
+})

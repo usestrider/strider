@@ -12,15 +12,19 @@
  * by the handler the fold chose when they opened, and a page's release (`ownership.ts`) waits for its close.
  */
 import type * as DateTime from "effect/DateTime"
-import type * as Deferred from "effect/Deferred"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import type * as Fiber from "effect/Fiber"
-import type * as Headers from "effect/http/Headers"
+import type * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Option from "effect/Option"
+import type * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
 import type * as Semaphore from "effect/Semaphore"
 import type * as BrowserWorker from "../BrowserWorker.ts"
 import type * as ConsoleMessage from "../ConsoleMessage.ts"
+import * as Deadline from "../Deadline.ts"
+import type * as Declaration from "../Declaration.ts"
+import type * as Diagnostics from "../Diagnostics.ts"
 import type * as Download from "../Download.ts"
 import type * as Keyboard from "../Keyboard.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
@@ -28,14 +32,18 @@ import type * as NetworkConnection from "../NetworkConnection.ts"
 import type * as NetworkRequest from "../NetworkRequest.ts"
 import type * as NetworkResponse from "../NetworkResponse.ts"
 import type * as Page from "../Page.ts"
+import type * as PageLifecycle from "../PageLifecycle.ts"
 import type * as PageNavigation from "../PageNavigation.ts"
-import type * as Target from "../Target.ts"
+import * as Target from "../Target.ts"
 import type * as UncaughtException from "../UncaughtException.ts"
 import type * as Url from "../Url.ts"
 import type * as UserContext from "../UserContext.ts"
 import type * as Adapter from "./adapter.ts"
+import * as Kit from "./adapterKit.ts"
 import * as BoundedAdapter from "./boundedAdapter.ts"
+import * as ConsoleArguments from "./consoleArguments.ts"
 import type * as Events from "./events.ts"
+import type * as Execution from "./execution.ts"
 import * as Fold from "./fold.ts"
 import type * as Input from "./input.ts"
 import * as Obligations from "./obligations.ts"
@@ -68,6 +76,8 @@ export interface UndecidedPrompt {
 export interface PopupEvent {
   readonly page: PageEntry
   readonly url: Readable<Option.Option<Url.Url>>
+  /** Why the popup failed to initialize, when it did: it is never published, and a wait for it dies with this. */
+  readonly failure?: string | undefined
 }
 
 /** A dialog, as the adapter reported it. */
@@ -98,55 +108,141 @@ export type AutoResolutionEvent =
     readonly at: MonotonicInstant.MonotonicInstant
   }
 
+/** A dialog a handler decided, once the browser applied its decision. */
+export interface HandledPromptEvent {
+  readonly prompt: PromptEvent
+  readonly decision: Adapter.Decision
+  /** The registration whose handler decided it. */
+  readonly registration: Declaration.Registration
+  readonly at: MonotonicInstant.MonotonicInstant
+}
+
+/** Who decided a dialog: a handler, the context's policy, or something outside Strider, such as the user. */
+export type DialogDecider =
+  | { readonly _tag: "Handler" }
+  | { readonly _tag: "Policy"; readonly policy: DialogPolicy }
+  | { readonly _tag: "Outside" }
+
+/** A dialog that closed, with how it closed and who decided it. */
+export interface DialogCloseEvent {
+  readonly prompt: PromptEvent
+  readonly outcome: Adapter.PromptOutcome
+  readonly decidedBy: DialogDecider
+  readonly at: MonotonicInstant.MonotonicInstant
+}
+
 /** A registered handler, as the model asks it: `Dialog.handle` or `FileChooser.handle`. */
 export interface Handler<A> {
+  /** The registration `handle` returned for it. */
+  readonly registration: Declaration.Registration
   /**
    * Asks the handler, in its own scope, with its own budget: `None` when it failed, was interrupted or ran
    * out of time, so the policy decides.
    */
-  readonly decide: (subject: A) => Effect.Effect<Option.Option<Adapter.Decision>>
+  readonly decide: (subject: A, obligation: Adapter.ObligationId) => Effect.Effect<Option.Option<Adapter.Decision>>
 }
 
 /** A request paused for a decision. */
 export type PausedRequestEvent = Extract<Adapter.ObligationSubject, { readonly _tag: "PausedRequest" }>
 
+/**
+ * A paused request as the routes before changed it, with `Route.fallthroughWith`: what the routes below see, and
+ * what continuing it sends.
+ */
+export interface ChangedRequest {
+  /** The request, changed. */
+  readonly request: HttpClientRequest.HttpClientRequest
+  /** The request as the routes below see it. */
+  readonly seen: NetworkRequest.NetworkRequest
+  /** Its body, when a change set one: empty when a change cleared it. */
+  readonly body: Option.Option<Uint8Array>
+  /** The diagnostics preset of the registration that last updated this pending change. */
+  readonly preset: Diagnostics.Preset
+  /**
+   * Continuing it: only what changed from the request the browser paused, or why it can't be continued with these
+   * changes, so it continues unchanged. The registration reporting the refusal supplies the preset for the reason.
+   */
+  readonly decision: Result.Result<Adapter.Decision, (preset: Diagnostics.Preset) => string>
+}
+
 /** What a route said about a paused request. */
 export type RouteAnswer =
-  | { readonly _tag: "Decided"; readonly decision: Adapter.Decision }
-  | { readonly _tag: "Fallthrough" }
-  /** It failed, was interrupted, ran out of time or returned what isn't a decision; it logged why. */
-  | { readonly _tag: "Failed" }
+  & (
+    | { readonly _tag: "Decided"; readonly decision: Adapter.Decision }
+    /** It passed the request on, changed if it says how. */
+    | { readonly _tag: "Fallthrough"; readonly changed?: ChangedRequest | undefined }
+    /** It failed, was interrupted, ran out of time or returned what isn't a decision; it logged why. */
+    | { readonly _tag: "Failed" }
+  )
+  & {
+    /**
+     * What the route does once the request is decided, by whichever route or default: one that has run as often
+     * as its `times` allows removes itself then, since releasing its intercept sooner could let the request go on
+     * before its decision is sent.
+     */
+    readonly settled?: Effect.Effect<void> | undefined
+  }
 
 /** A route, as the model asks it. */
 export interface RouteEntry {
   readonly phase: "request" | "response" | "auth"
+  readonly preset: Diagnostics.Preset
   readonly matches: (url: string) => boolean
-  /** Asks the route, in its own scope, with its own budget. */
-  readonly ask: (obligation: Adapter.ObligationId, paused: PausedRequestEvent) => Effect.Effect<RouteAnswer>
+  /** Asks the route, in its own scope, with its own budget, about the request as the routes before it changed it. */
+  readonly ask: (
+    obligation: Adapter.ObligationId,
+    paused: PausedRequestEvent,
+    changed: ChangedRequest | undefined
+  ) => Effect.Effect<RouteAnswer>
 }
+
+/**
+ * How a navigation ended, as the navigation channel reports it: what the browser reported, or the removal of the
+ * frame it ran in, which ends a navigation the browser reports no end for.
+ */
+export type NavigationOutcome = Adapter.NavigationOutcome | { readonly _tag: "FrameRemoved" }
 
 /** A navigation of a page, when it ended. */
 export interface NavigationEvent {
   readonly navigation: PageNavigation.Id
+  /** The page it happened in. */
+  readonly page: Target.NavigableId
   /** The navigable it happened in: the page's own id, or a frame's. */
   readonly frame: Target.NavigableId
   /** Where it ended: the committed document's URL, or the one a same-document navigation set; else where it was going. */
   readonly url: Url.Url
-  readonly outcome: Adapter.NavigationOutcome
+  readonly outcome: NavigationOutcome
 }
 
 /** How a request hop ended. */
 export type HopEnd =
   | {
     readonly _tag: "Finished"
-    readonly encodedBytes: number
+    /** The response's bytes as transferred, headers and all, where the backend reports them. */
+    readonly transferBytes: Option.Option<number>
+    /** The response body's own length, content-coded, without transfer framing, where the backend reports it. */
+    readonly bodyBytes: Option.Option<number>
+    /** The request's header block as sent, in bytes, where the backend reports it. */
+    readonly requestHeadersBytes: Option.Option<number>
+    /** The response's header block as received, in bytes, where the backend reports it. */
+    readonly responseHeadersBytes: Option.Option<number>
     readonly at: MonotonicInstant.MonotonicInstant
     /** The protocol, where the backend says it only now (WebKit). */
     readonly httpVersion: Option.Option<string>
+    /** The server's address, where the backend says it only now (WebKit). */
+    readonly serverAddress: Option.Option<NetworkResponse.ServerAddress>
+    /** The TLS version, where the backend says it only now (WebKit). */
+    readonly securityProtocol: Option.Option<string>
   }
   | {
     readonly _tag: "Failed"
     readonly error: string
+    /** The request's header block as sent, in bytes, where the backend reported it before the hop failed. */
+    readonly requestHeadersBytes: Option.Option<number>
+    /** The response's header block as received, in bytes, where the backend reported it before the hop failed. */
+    readonly responseHeadersBytes: Option.Option<number>
+    /** Set only by connection teardown, never inferred from protocol error text. */
+    readonly connectionLost?: true
     /** Canceled by a navigation or the page, which isn't a failure of the network (CLI.md, the digest). */
     readonly canceled: boolean
     readonly at: MonotonicInstant.MonotonicInstant
@@ -158,9 +254,24 @@ export type HopEnd =
 export interface HopState {
   readonly response: Option.Option<NetworkResponse.NetworkResponse>
   /** The headers as the network sent them, where the backend reports them apart (`HopHeaders`). */
-  readonly sent: Option.Option<Headers.Headers>
+  readonly sent: Option.Option<ReadonlyArray<NetworkRequest.HeaderField>>
   /** The headers as the network received them, likewise. */
-  readonly received: Option.Option<Headers.Headers>
+  readonly received: Option.Option<ReadonlyArray<NetworkRequest.HeaderField>>
+  /** The request as a route's changes sent it, once the browser took them (`ContinuedRequest`). */
+  readonly continued: Option.Option<ContinuedRequest>
+}
+
+/**
+ * A request as a route's changes sent it: what continuing it told the browser to send, set once the browser took
+ * the changes. A change the backend refused, so the request went on unchanged, leaves none.
+ */
+export interface ContinuedRequest {
+  readonly url: Url.Url
+  readonly method: NetworkRequest.NetworkRequest["method"]
+  /** The whole set of headers it was given, when a change set them. */
+  readonly headers: Option.Option<Readonly<Record<string, string>>>
+  /** The body it was given, when a change set one: empty when a change cleared it. */
+  readonly body: Option.Option<Uint8Array>
 }
 
 /** One redirect hop of a request, kept until it ends and then while there is room (`maxHops`). */
@@ -173,10 +284,23 @@ export interface HopEntry {
    */
   readonly sentKnown: Deferred.Deferred<void>
   readonly end: Deferred.Deferred<HopEnd>
+  /**
+   * The body a route fulfilled the hop with, set as the decision is sent: its body reads answer from it, since the
+   * browser doesn't always keep a body it was handed, nor read one the page canceled.
+   */
+  fulfilled: Option.Option<Uint8Array>
   /** Fixed: a request is its initiator's from its first fact. */
   readonly page: Option.Option<PageEntry>
   readonly context: Option.Option<ContextEntry>
 }
+
+/**
+ * How an issued hop settles: `Reported` with the hop its request event made, which is held from then on by whoever
+ * holds this, or `Withdrawn` when the event won't come, `targetClosed` when its page, target or connection ended.
+ */
+export type IssuedHop =
+  | { readonly _tag: "Reported"; readonly hop: HopEntry }
+  | { readonly _tag: "Withdrawn"; readonly targetClosed: boolean }
 
 /** A response, with the hop it answers, so a body subscription can wait for the hop to end. */
 export interface ResponseEvent {
@@ -184,10 +308,22 @@ export interface ResponseEvent {
   readonly hop: HopEntry
 }
 
+/** A hop's end as the browser reported it: never `Forgotten`, nor a failure connection teardown made up. */
+export interface RequestEndEvent {
+  readonly hop: HopEntry
+  readonly end: Exclude<HopEnd, { readonly _tag: "Forgotten" }>
+}
+
 /** A download's progress, and where the browser wrote it once it completed. */
 export interface DownloadState {
   readonly status: Download.Status
   readonly path: Option.Option<string>
+}
+
+/** A directory downloads go into: a temporary one made for a context's setup, removed with it, or a caller's. */
+export interface DownloadDirectory {
+  readonly path: string
+  readonly temporary: boolean
 }
 
 export interface DownloadEntry {
@@ -197,6 +333,8 @@ export interface DownloadEntry {
   readonly context: ContextEntry
   readonly url: Url.Url
   readonly suggestedFilename: string
+  /** Fixed when it begins: the directory its context sent it to then, if it set one. */
+  readonly directory?: DownloadDirectory | undefined
   readonly state: Readable<DownloadState>
 }
 
@@ -217,19 +355,52 @@ export interface ConnectionEntry {
   readonly url: Url.Url
   readonly openedAt: DateTime.Utc
   readonly page: PageEntry
+  /** The frame whose document opened it, where its reporter says: a page script's window does. */
+  readonly frame?: Target.NavigableId | undefined
+  /** The hop of a WebSocket's handshake, where its reporter knows it: the browser's protocol does. */
+  readonly handshake?: NetworkRequest.HopId | undefined
+  /** Who reported it: the browser's protocol, or a page script that watches the page's sockets. */
+  readonly observedBy: "browser" | "script"
   readonly frames: Events.Channel<NetworkConnection.Frame>
   readonly closed: Deferred.Deferred<Target.CloseReason>
 }
+
+/**
+ * What a page script reports of a connection, in the realm it runs in: the adapter's connection facts, less the
+ * navigable the realm gives, and an overflow, after which the script reports none of the connection's frames.
+ */
+export type ScriptConnectionFact =
+  | {
+    readonly _tag: "ConnectionOpened"
+    readonly connection: NetworkConnection.Id
+    readonly kind: NetworkConnection.Kind
+    readonly url: Url.Url
+  }
+  | {
+    readonly _tag: "ConnectionFrame"
+    readonly connection: NetworkConnection.Id
+    readonly frame: NetworkConnection.Frame
+  }
+  | { readonly _tag: "ConnectionFailed"; readonly connection: NetworkConnection.Id; readonly error: string }
+  | { readonly _tag: "ConnectionOverflowed"; readonly connection: NetworkConnection.Id }
+  /** The observation that reported it was removed while it was open. */
+  | { readonly _tag: "ConnectionUnobserved"; readonly connection: NetworkConnection.Id }
+  | { readonly _tag: "ConnectionClosed"; readonly connection: NetworkConnection.Id }
 
 /** The events of a page: one channel per kind. */
 export interface PageEvents {
   readonly popup: Events.Channel<PopupEvent>
   readonly dialog: Events.Channel<PromptEvent>
+  /** Dialogs a handler decided; the policy's decisions are `autoResolution`'s. */
+  readonly handledDialog: Events.Channel<HandledPromptEvent>
+  readonly dialogClose: Events.Channel<DialogCloseEvent>
   readonly fileChooser: Events.Channel<FileChooserEvent>
   readonly autoResolution: Events.Channel<AutoResolutionEvent>
   readonly navigation: Events.Channel<NavigationEvent>
+  readonly lifecycle: Events.Channel<PageLifecycle.PageLifecycle>
   readonly request: Events.Channel<NetworkRequest.NetworkRequest>
   readonly response: Events.Channel<ResponseEvent>
+  readonly requestEnd: Events.Channel<RequestEndEvent>
   readonly console: Events.Channel<ConsoleMessage.ConsoleMessage>
   readonly exception: Events.Channel<UncaughtException.UncaughtException>
   readonly download: Events.Channel<DownloadEntry>
@@ -240,8 +411,12 @@ export interface PageEvents {
 /** The events of a context: the kinds its modules take a context for. */
 export interface ContextEvents {
   readonly autoResolution: Events.Channel<AutoResolutionEvent>
+  readonly dialogClose: Events.Channel<DialogCloseEvent>
+  readonly navigation: Events.Channel<NavigationEvent>
+  readonly lifecycle: Events.Channel<PageLifecycle.PageLifecycle>
   readonly request: Events.Channel<NetworkRequest.NetworkRequest>
   readonly response: Events.Channel<ResponseEvent>
+  readonly requestEnd: Events.Channel<RequestEndEvent>
   readonly console: Events.Channel<ConsoleMessage.ConsoleMessage>
   readonly exception: Events.Channel<UncaughtException.UncaughtException>
   readonly download: Events.Channel<DownloadEntry>
@@ -255,6 +430,43 @@ export interface FrameEntry {
   readonly parent: Target.NavigableId
   readonly document: Option.Option<Target.DocumentId>
   readonly url: Url.Url
+  /** Its name, as the backend reported it with its current document. */
+  readonly name: Option.Option<string>
+}
+
+/** A cross-document navigation currently under way in a frame. */
+export interface PendingNavigation {
+  readonly navigation: PageNavigation.Id
+  readonly frame: Target.NavigableId
+  readonly url: Url.Url
+}
+
+/**
+ * The latest cross-document navigation currently under way in `frame` or any of its ancestors up to `page` (always
+ * including `page`), or `undefined` when none is pending. A child frame's navigation does not block its parent or
+ * sibling frames; an ancestor's or the main frame's blocks every descendant frame.
+ */
+export { childPendingNavigation, pendingNavigation } from "./navigated.ts"
+
+/** An unconfirmed input-guard removal (fill guard or stray pointer guard) tracked across pending navigations on its page. */
+export interface PendingInputGuard {
+  readonly document: Target.DocumentId
+  readonly frame: Target.NavigableId
+  readonly removal: Fiber.Fiber<unknown, unknown>
+  /** Whether an unconfirmed cleanup failure permanently blocks page input (true for fill guards, false for stray pointer guards). */
+  readonly failOnError: boolean
+  holding: boolean
+  done: boolean
+}
+
+/**
+ * Page-level input guard cleanup state: active holds keeping `input` closed, whether an unconfirmed
+ * fill-guard cleanup failure permanently closed `input`, and removals still in flight across pending navigations.
+ */
+export interface InputGuardState {
+  holds: number
+  broken: boolean
+  readonly pending: Set<PendingInputGuard>
 }
 
 /** Everything about a page that changes: what the browser says of it, and the caller's settings for it. */
@@ -266,6 +478,11 @@ export interface PageState {
   readonly frames: ReadonlyArray<FrameEntry>
   /** Its dedicated workers. */
   readonly workers: ReadonlyArray<WorkerEntry>
+  /**
+   * The navigations to a new document under way in the page's frames, its main frame's included, from their start
+   * to their end. A browser may answer nothing evaluated in a frame's document until such a navigation commits.
+   */
+  readonly navigating: ReadonlyArray<PendingNavigation>
   /**
    * The scope that releases the page, when the library owns it (CONCEPTS.md §3): its creator's, or for a popup,
    * its opener's; a transfer moves it.
@@ -285,6 +502,7 @@ export interface PageState {
 }
 
 export interface PageEntry {
+  execution: Execution.Dispatch
   readonly id: Target.NavigableId
   /** Fixed: a page never changes context. */
   readonly context: UserContext.Id
@@ -293,12 +511,41 @@ export interface PageEntry {
   readonly closed: Deferred.Deferred<Target.CloseReason>
   /** Input to one page is serialized (CONCEPTS.md §5). */
   readonly input: Semaphore.Semaphore
+  /** Fill-guard cleanup holds and failure state guarding `input` across pending navigations. */
+  readonly inputGuard: InputGuardState
   /**
    * The keys and buttons held and the pointer's position, which every gesture is built from: written only by the
    * gesture holding `input`, the one state the fold doesn't write (CONCEPTS.md §5).
    */
   readonly inputState: Input.State
+  /** The numbers its snapshots prefix a frame document's refs with (`FrameRefs`). */
+  readonly frameRefs: FrameRefs
+  /** Where its main frame last committed a new document, among the events the fold publishes. */
+  readonly navigated: Events.Navigated
   readonly events: PageEvents
+  /**
+   * The id of the page, or of the frame, the backend says opened this one, which can name a page or frame the model
+   * doesn't have yet; `None` when it names none.
+   */
+  readonly openerId: Option.Option<Target.NavigableId>
+  /**
+   * The opener's page, once the model has it, or the page of the frame that opened this one: an adopted page can
+   * be listed before its opener, so this is set when the opener's page or frame is added, and kept after it ends,
+   * so a crashed opener stays readable.
+   */
+  opener: PageEntry | undefined
+}
+
+/**
+ * The numbers a page's snapshots prefix a frame document's refs with (`f2e3`): one for each document and engine
+ * table, given the first time a snapshot reaches it, kept while the document lives, and never given again in the
+ * page, so a ref names the same element in every snapshot and a navigated frame's old refs name nothing.
+ */
+export interface FrameRefs {
+  /** By `${document} ${generation}`. */
+  readonly numbers: Map<string, { readonly document: Target.DocumentId; readonly number: number }>
+  /** The last number given. */
+  last: number
 }
 
 /** A context's settings, from the options it was created with (`UserContext.Options`). */
@@ -316,12 +563,18 @@ export interface ContextSettings {
   readonly eventLog: number
   /** The layout its pages' keyboards type with (`UserContext.Options.keyboardLayout`). */
   readonly keyboardLayout: Keyboard.Layout
+  /** The attribute its pages' `getByTestId` matches (`UserContext.Options.testIdAttribute`). */
+  readonly testIdAttribute: string
+  /** What its pages' relative URLs and URL patterns resolve against (`UserContext.Options.baseURL`). */
+  readonly baseURL: string | undefined
 }
 
 /** Permissions granted to a context, for an origin or every one, until the grant's scope closes. */
 export interface GrantEntry {
   readonly origin: Option.Option<string>
   readonly permissions: ReadonlyArray<string>
+  /** What it sets them to: a grant's `granted`, a denial's `denied`. */
+  readonly setting: Adapter.PermissionSetting
 }
 
 /** Everything about a context that changes: its pages and workers, its end, and the caller's settings. */
@@ -333,11 +586,43 @@ export interface ContextState {
   readonly settings: ContextSettings
   /** Its routes, oldest first: asked after a page's own. */
   readonly routes: ReadonlyArray<RouteEntry>
-  /** The permission grants in force, oldest first, which a reset grants again (`grants.ts`). */
+  /** The permission grants and denials in force, oldest first, which a reset sets again (`grants.ts`). */
   readonly grants: ReadonlyArray<GrantEntry>
 }
 
+export interface StorageSourceObserver {
+  /** Called with the page whose document or request reached the origins, where one did. */
+  readonly observe: (origins: ReadonlyArray<string>, cookieOnly?: boolean, page?: PageEntry) => void
+  readonly origins: Map<Target.NavigableId, string>
+}
+
+/** The emulation a context was created with that a trace's header states, with its defaults applied. */
+export interface CreatedEmulation {
+  readonly viewport?: {
+    readonly width: number
+    readonly height: number
+    readonly deviceScaleFactor: number
+    readonly mobile: boolean
+  } | undefined
+  readonly userAgent?: string | undefined
+}
+
 export interface ContextEntry {
+  /** Created by this connection and not yet handed out: `browser.contexts` leaves it out until it has its handle. */
+  awaitingHandle?: boolean | undefined
+  storageReplacing?: boolean | undefined
+  storageSources?: StorageSourceObserver | undefined
+  timings?: Map<NetworkRequest.HopId, NetworkRequest.Timing> | undefined
+  sizes?: Map<NetworkRequest.HopId, NetworkRequest.Sizes> | undefined
+  /** Where its downloads go now, set on each setup, a reclaim's included; none where it sets no directory. */
+  downloads?: DownloadDirectory | undefined
+  /**
+   * Whether it cancels challenges no route answers, set on each setup, a reclaim's included: its claim carries it, so
+   * a reclaim that doesn't set it keeps it.
+   */
+  cancelsChallenges?: boolean | undefined
+  /** The viewport and user agent it was created with, for its life, set on each setup; none where it declares neither. */
+  created?: CreatedEmulation | undefined
   readonly id: UserContext.Id
   /** Fixed: the default context exists for the whole connection. */
   readonly isDefault: boolean
@@ -346,10 +631,14 @@ export interface ContextEntry {
   readonly events: ContextEvents
 }
 
-/** What changes about a document: its URL, which a same-document navigation changes, and its readiness. */
+/**
+ * What changes about a document: its URL, which a same-document navigation changes, its readiness, and its
+ * generation, which `document.open()` increments as it returns readiness to `loading`.
+ */
 export interface DocumentState {
   readonly url: Url.Url
   readonly readiness: "loading" | "interactive" | "complete"
+  readonly generation: number
 }
 
 export interface DocumentEntry {
@@ -373,13 +662,27 @@ export interface NavigationEntry {
 }
 
 export interface Model {
+  /** Owns background cleanup until the connection ends. */
+  readonly scope: Scope.Scope
   /** The adapter, its calls bounded by the operation they run in (`boundedAdapter.ts`). */
   readonly adapter: BoundedAdapter.Bounded
+  /** Why the connection ended, using the reason for an explicit close or an observed process exit when available. */
+  readonly ended: Effect.Effect<Target.CloseReason>
+  /** Whether the connection hasn't ended. */
+  readonly isConnected: Effect.Effect<boolean>
+  /** Ends the browser for every client (`AdapterConnection.closeBrowser`), and waits for the connection's end. */
+  readonly closeBrowser: Effect.Effect<void, Adapter.AdapterError | Deadline.Timeout>
+  /** The console arguments kept for subscriptions to calls, and their claims. */
+  readonly consoleArguments: ConsoleArguments.Table
 
   // ── Reads: entities by id, and the state they hold ──
 
   /** Every page of the browser, in the order they were added. */
   readonly pages: Readable<ReadonlyArray<PageEntry>>
+  /** Every context of the browser, in the order they were added, until it is removed or the connection is lost. */
+  readonly contexts: Readable<ReadonlyArray<ContextEntry>>
+  /** Announces `contexts` again, unchanged, once a context has its handle. */
+  readonly touchContexts: Effect.Effect<void>
   /** A page the model keeps, by id. */
   readonly page: (id: Target.NavigableId) => Option.Option<PageEntry>
   /** A document the model keeps, by id, until it ends. */
@@ -390,6 +693,11 @@ export interface Model {
   readonly response: (hop: NetworkRequest.HopId) => Option.Option<NetworkResponse.NetworkResponse>
   /** A hop the model still keeps, by id: its request, its response so far, and its end. */
   readonly hop: (hop: NetworkRequest.HopId) => Option.Option<HopEntry>
+  /**
+   * A hop the adapter named before its request event came, as a route's request can be, while the model awaits
+   * that event: done with the hop as the event folds it, or with why the event won't come.
+   */
+  readonly issuedHop: (hop: NetworkRequest.HopId) => Option.Option<Deferred.Deferred<IssuedHop>>
   /** Ends when the connection does. */
   readonly lost: Deferred.Deferred<void>
 
@@ -397,12 +705,26 @@ export interface Model {
 
   /** A context's entry, made now if its fact hasn't arrived yet, as when its creation's reply comes first. */
   readonly context: (id: UserContext.Id) => Effect.Effect<ContextEntry>
+  /**
+   * A context this connection's `createUserContext` just made: when the reply comes before the browser's report, the
+   * entry is made here, marked as awaiting its handle, as the report would have made it.
+   */
+  readonly createdContext: (id: UserContext.Id) => Effect.Effect<ContextEntry>
   /** Sets a context's settings, as the library creates it. */
   readonly configure: (context: ContextEntry, settings: ContextSettings) => Effect.Effect<void>
+  /** Observes storage sources only within the requesting context's scope. */
+  readonly observeStorageSources: (
+    context: ContextEntry,
+    observe: StorageSourceObserver["observe"]
+  ) => Effect.Effect<void, never, Scope.Scope>
   /** The navigation's entry, created by whichever comes first: its first fact, or the caller waiting for it. */
   readonly navigation: (id: PageNavigation.Id) => Effect.Effect<NavigationEntry>
   /** Forgets a navigation once its caller has its outcome. */
   readonly forget: (id: PageNavigation.Id) => Effect.Effect<void>
+  /** Where a pointer guard's verdict arrives, by the token the action armed it with (`Adapter.guardVerdicts`). */
+  readonly guardVerdict: (token: string) => Effect.Effect<Deferred.Deferred<string | null>>
+  /** Forgets a guard's verdict once its action no longer waits for it. */
+  readonly forgetGuard: (token: string) => Effect.Effect<void>
   /** Adds a `Dialog.handle` registration to a page for the scope: the latest decides. */
   readonly handlePrompts: (page: PageEntry, handler: Handler<PromptEvent>) => Effect.Effect<void, never, Scope.Scope>
   /** Adds a `FileChooser.handle` registration to a page for the scope: the latest decides. */
@@ -412,6 +734,13 @@ export interface Model {
   ) => Effect.Effect<void, never, Scope.Scope>
   /** Adds a route to a page or a context for the scope: the most recent is asked first. */
   readonly route: (owner: PageEntry | ContextEntry, route: RouteEntry) => Effect.Effect<void, never, Scope.Scope>
+  /**
+   * Folds what a page script reports of a connection, attributed to the page and context of the realm that reported
+   * it, as the adapter's connection facts are; nothing once the realm is gone.
+   */
+  readonly reportConnection: (realm: Target.RealmId, fact: ScriptConnectionFact) => Effect.Effect<void>
+  /** The page a realm belongs to, a worker's too, while the realm lasts; none for one it doesn't know. */
+  readonly realmPage: (realm: Target.RealmId) => Option.Option<PageEntry>
   /** Adds a permission grant in force to a context for the scope. */
   readonly grant: (context: ContextEntry, grant: GrantEntry) => Effect.Effect<void, never, Scope.Scope>
 
@@ -430,13 +759,14 @@ export interface Model {
    */
   readonly closeApart: (
     page: Target.NavigableId,
-    options: { readonly runBeforeUnload: boolean }
+    options: Adapter.ClosePage
   ) => Effect.Effect<Fiber.Fiber<void, Adapter.AdapterError>>
   /**
    * Removes a context its creator's scope released, and waits for its end, after its pages', under the default
    * budget.
    */
   readonly remove: (context: ContextEntry) => Effect.Effect<void>
+  readonly removedWith: (context: ContextEntry, scope: Scope.Scope, removes: () => boolean) => void
   /** Moves a page's ownership to `to`, which then releases it (CONCEPTS.md §3, transfers). */
   readonly transfer: (page: Target.NavigableId, to: Scope.Scope) => Effect.Effect<void>
 }
@@ -455,41 +785,94 @@ export const maxHops = Fold.maxHops
 export const make = Effect.fnUntraced(function*() {
   const modelScope = yield* Effect.scope
   const ownership = yield* Ownership.make()
-  const fold = yield* Fold.make({ release: ownership.release })
+  const consoleArguments = ConsoleArguments.make()
+  const fold = yield* Fold.make({ release: ownership.release, consoleArguments })
+  // Runs after the browser's own finalizers, which close it, and after the watcher of its connection is gone: what
+  // is still open, such as a context or page held past the browser's scope, ends with the browser
+  const ended = yield* Deferred.make<Target.CloseReason>()
+  /** Whether the browser is closing, so the connection's end says it was closed rather than lost. */
+  const ending: Kit.Ending = {}
+  yield* Effect.addFinalizer(() =>
+    Deferred.succeed(ended, new Target.BrowserClosed({})).pipe(
+      Effect.andThen(fold.loseConnection(new Target.BrowserClosed({})))
+    )
+  )
   yield* Obligations.run({ fold, connected: ownership.connected }).pipe(Effect.forkIn(modelScope))
 
+  let attached: Adapter.AdapterConnection | undefined
   /** Gives the model its adapter, once connected, and folds the connection's loss when it comes. */
   const attach = (connected: Adapter.AdapterConnection): Effect.Effect<Model, never, Scope.Scope> =>
     Effect.gen(function*() {
-      const bounded = BoundedAdapter.make(connected)
+      attached = connected
+      const bounded = BoundedAdapter.make({
+        ...connected,
+        // A removal that fails releases a context still being created, such as one a late cleanup removes after
+        // its creator's deadline: it is listed as observed rather than hidden
+        removeUserContext: (id) =>
+          connected.removeUserContext(id).pipe(
+            Effect.onError(() => fold.sink({ _tag: "UserContextReleased", context: id }))
+          )
+      })
       yield* ownership.attach(connected, bounded.claims)
-      yield* connected.closed.pipe(Effect.andThen(fold.loseConnection), Effect.forkScoped)
+      yield* connected.closed.pipe(
+        // An explicit close keeps its reason. A launched adapter classifies its process before reporting the loss.
+        Effect.andThen(Effect.suspend(() => {
+          const reason = ending.browserEnd ?? connected.processEnd?.() ?? new Target.ConnectionLost({})
+          return Deferred.succeed(ended, reason).pipe(Effect.andThen(fold.loseConnection(reason)))
+        })),
+        Effect.forkScoped
+      )
       const release = (page: Target.NavigableId, by?: Scope.Scope) =>
         Effect.suspend(() => {
           const entry = fold.page(page)
           return Option.isNone(entry) ? Effect.void : ownership.release(entry.value, by)
         })
       const model: Model = {
+        scope: modelScope,
         adapter: bounded,
+        ended: Deferred.await(ended),
+        isConnected: Effect.map(Deferred.isDone(ended), (done) => !done),
+        closeBrowser: Effect.suspend(() => {
+          // A connection that has ended has no browser left to close, whatever the backend can do
+          if (Deferred.isDoneUnsafe(ended)) return Effect.void
+          Kit.requestClose(ending)
+          return bounded.closeBrowser().pipe(
+            Effect.tapError((error) =>
+              Deadline.isTimeout(error) ? Effect.void : Effect.sync(() => Kit.refuseClose(ending))
+            ),
+            Effect.andThen(Deferred.await(ended))
+          )
+        }),
+        consoleArguments,
         pages: fold.pages,
+        contexts: fold.contexts,
+        touchContexts: fold.touchContexts,
         page: fold.page,
         document: fold.document,
         documentOf: fold.documentOf,
         response: fold.response,
         hop: fold.hop,
+        issuedHop: fold.issuedHop,
         lost: fold.lost,
         context: (id) => fold.context(id, false),
+        createdContext: (id) => fold.context(id, false, true),
         configure: fold.configure,
+        observeStorageSources: fold.observeStorageSources,
         navigation: fold.navigation,
         forget: fold.forget,
+        guardVerdict: fold.guardVerdict,
+        forgetGuard: fold.forgetGuard,
         handlePrompts: (page, handler) => fold.register(page, "promptHandlers", handler),
         handleChoosers: (page, handler) => fold.register(page, "chooserHandlers", handler),
         route: fold.route,
+        reportConnection: fold.reportConnection,
+        realmPage: fold.realmPage,
         grant: fold.grant,
         own: fold.own,
         release,
         closeApart: ownership.closeApart,
         remove: ownership.remove,
+        removedWith: ownership.removedWith,
         transfer: (page, to) =>
           Effect.suspend(() => {
             const entry = fold.page(page)
@@ -502,5 +885,11 @@ export const make = Effect.fnUntraced(function*() {
       return model
     })
 
-  return { sink: fold.sink, attach }
+  /** Marks the browser closing, for `BrowserClosed`: what ends from then on, as it shuts down, ends with it. */
+  const closing = Kit.closing(ending)(new Target.BrowserClosed({})).pipe(
+    Effect.andThen(
+      Effect.suspend(() => attached === undefined ? Effect.void : attached.closing(new Target.BrowserClosed({})))
+    )
+  )
+  return { sink: fold.sink, attach, closing }
 })

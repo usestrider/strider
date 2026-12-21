@@ -1,0 +1,23 @@
+{
+  "id": "method-locator-description",
+  "upstream": [
+    "method:Locator.description"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "Locator",
+      "symbol": "ReadonlyLocator.description",
+      "url": "/docs/api/browser/Locator#ReadonlyLocator.description"
+    }
+  ],
+  "notes": "An Option rather than null when the locator has no label.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Locator.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

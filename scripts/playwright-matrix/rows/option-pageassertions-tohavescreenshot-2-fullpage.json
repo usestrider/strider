@@ -1,0 +1,25 @@
+{
+  "status": "has",
+  "api": [
+    {
+      "module": "ScreenshotBaseline",
+      "symbol": "toMatch",
+      "url": "/docs/api/vitest/ScreenshotBaseline#toMatch",
+      "package": "vitest"
+    }
+  ],
+  "notes": "area: \"fullPage\" option, passed to page.screenshot.",
+  "capabilities": [],
+  "id": "option-pageassertions-tohavescreenshot-2-fullpage",
+  "upstream": [
+    "method:PageAssertions.toHaveScreenshot#2"
+  ],
+  "option": "fullPage",
+  "requirements": [],
+  "audit": {
+    "sources": [
+      "packages/vitest/src/ScreenshotBaseline.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  }
+}

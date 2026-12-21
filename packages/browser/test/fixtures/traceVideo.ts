@@ -9,6 +9,7 @@ import * as PlatformError from "effect/PlatformError"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import { vi } from "vitest"
+import * as Deadline from "../../src/Deadline.ts"
 import * as Diagnostics from "../../src/Diagnostics.ts"
 import * as Capabilities from "../../src/internal/capabilities.ts"
 import * as Events from "../../src/internal/events.ts"
@@ -16,7 +17,7 @@ import type * as Model from "../../src/internal/model.ts"
 import type * as Runtime from "../../src/internal/runtime.ts"
 import * as Trace from "../../src/internal/trace.ts"
 import * as Video from "../../src/internal/video.ts"
-import * as Target from "../../src/Target.ts"
+import type * as Target from "../../src/Target.ts"
 
 vi.mock("../../src/internal/capabilities.ts", () => ({ acquire: vi.fn() }))
 
@@ -52,7 +53,7 @@ export const scenario = Effect.fnUntraced(
             Effect.succeed({ frames: Stream.fromEffect(Effect.never), ended: Effect.never }),
             { write: () => Effect.die("No frame was delivered, so the writer must not start") },
             "/tmp"
-          )
+          ).pipe(Deadline.withDefaultBudget("20 millis"))
           return { file: Effect.sync(() => stops++).pipe(Effect.andThen(file)) }
         }
         return yield* Effect.succeed({
@@ -81,6 +82,7 @@ export const scenario = Effect.fnUntraced(
     } as Model.PageEntry
     const runtime = {
       model: {
+        contexts: { getUnsafe: () => [] },
         adapter: {
           info: { protocol: "bidi" },
           capabilities: yield* SubscriptionRef.make({ entries: [{ name: "capability.video", status: "supported" }] })
@@ -113,7 +115,8 @@ export const scenario = Effect.fnUntraced(
       screenshots: "off",
       screencast: "native",
       domSnapshots: false,
-      network: false
+      responseBodyLimit: undefined,
+      scriptBodies: false
     }, yield* Effect.scope)
     yield* Effect.yieldNow
     assert.strictEqual(acquisitions, 1)

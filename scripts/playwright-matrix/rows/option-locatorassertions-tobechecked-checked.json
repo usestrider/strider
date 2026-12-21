@@ -1,0 +1,18 @@
+{
+  "status": "has",
+  "api": [
+    {
+      "module": "Expect",
+      "symbol": "toBeChecked",
+      "url": "/docs/api/browser/Expect#toBeChecked"
+    }
+  ],
+  "notes": "`checked: false` waits for an unchecked element; checked and unchecked read what `isChecked` reads. Combining it with `indeterminate: true` is a type error and dies at run time.",
+  "capabilities": [],
+  "id": "option-locatorassertions-tobechecked-checked",
+  "upstream": [
+    "method:LocatorAssertions.toBeChecked"
+  ],
+  "option": "checked",
+  "requirements": []
+}

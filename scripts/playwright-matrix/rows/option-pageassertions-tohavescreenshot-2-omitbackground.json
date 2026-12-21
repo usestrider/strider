@@ -1,0 +1,25 @@
+{
+  "status": "has",
+  "api": [
+    {
+      "module": "ScreenshotBaseline",
+      "symbol": "toMatch",
+      "url": "/docs/api/vitest/ScreenshotBaseline#toMatch",
+      "package": "vitest"
+    }
+  ],
+  "notes": "omitBackground option, passed to page.screenshot; Unsupported where the backend can't.",
+  "capabilities": [],
+  "id": "option-pageassertions-tohavescreenshot-2-omitbackground",
+  "upstream": [
+    "method:PageAssertions.toHaveScreenshot#2"
+  ],
+  "option": "omitBackground",
+  "requirements": [],
+  "audit": {
+    "sources": [
+      "packages/vitest/src/ScreenshotBaseline.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  }
+}

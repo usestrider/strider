@@ -4,7 +4,7 @@
  * leaves as the enclosing operation's.
  */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline, Dialog, Operation, Popup } from "@usestrider/browser"
+import { Browser, Deadline, Diagnostics, Dialog, Operation, Popup } from "@usestrider/browser"
 import * as Cause from "effect/Cause"
 import * as Data from "effect/Data"
 import * as Duration from "effect/Duration"
@@ -71,7 +71,7 @@ describe("Operation", () => {
 
     it.effect("retains PreparingFocus history when an apply call is unanswered or confirmed blocked", () =>
       Effect.gen(function*() {
-        const preparingFocus = { _tag: "PreparingFocus", from: "input#other" }
+        const preparingFocus = { _tag: "PreparingFocus", from: "input#other" } as const
         const unanswered = yield* timeoutAfter((record) => {
           record.markSent()
           record.markNotSent()
@@ -152,7 +152,7 @@ describe("Operation", () => {
           return yield* record.bound(Effect.never, () => Option.some("covered"))
         }).pipe(Internal.named("Test.operation"), Deadline.within("200 millis"), Effect.flip)
         const elapsed = performance.now() - started
-        assert.isTrue(Deadline.isTimeout(timeout))
+        assert(Deadline.isTimeout(timeout), String(timeout))
         assert.strictEqual(timeout.phase, "waitingForCondition")
         assert.deepStrictEqual(timeout.hint, Option.some("covered"))
         assert.isTrue(elapsed >= 150 && elapsed < 5000, `${elapsed} ms`)
@@ -187,6 +187,7 @@ describe("Operation", () => {
           yield* stuck
         }, Deadline.within("100 millis"))
         const timeout = yield* Effect.flip(outer())
+        assert(Deadline.isTimeout(timeout), String(timeout))
         assert.strictEqual(timeout.operation, "Test.outer")
         assert.strictEqual(timeout.phase, "resolving")
         assert.deepStrictEqual(timeout.hint, Option.some("never found"))
@@ -233,6 +234,73 @@ describe("Operation", () => {
       }))
   })
 
+  describe("the URL an operation was asked to load", () => {
+    const url = "https://shopper:secret@shop.example.com/cart?session=abc&item=1#top"
+
+    /** A goto-style operation, named with the `url.full` it loads, that waits until its deadline. */
+    const loads = (attributes: Readonly<Record<string, unknown>>) =>
+      Effect.gen(function*() {
+        const record = yield* Internal.record
+        record.markSent()
+        return yield* record.bound(Effect.never, () => Option.some("the page never loaded"))
+      }).pipe(Internal.named("Test.goto", { attributes }), Deadline.within("100 millis"), Effect.flip)
+
+    it.effect("is in the Timeout and its message, credentials and query values redacted under strict", () =>
+      Effect.gen(function*() {
+        const timeout = yield* loads({ "url.full": url })
+        const redacted = "https://shop.example.com/cart?session=REDACTED&item=REDACTED"
+        assert(Deadline.isTimeout(timeout), String(timeout))
+        assert.deepStrictEqual(timeout.url, Option.some(redacted))
+        assert.strictEqual(
+          timeout.message,
+          `Test.goto timed out while dispatchedUnconfirmed, navigating to "${redacted}": the page never loaded`
+        )
+        assert.notInclude(timeout.message, "secret")
+        assert.notInclude(timeout.message, "abc")
+      }))
+
+    it.effect("is whole under local", () =>
+      Effect.gen(function*() {
+        const timeout = yield* loads({ "url.full": url }).pipe(Diagnostics.withPreset("local"))
+        assert(Deadline.isTimeout(timeout), String(timeout))
+        assert.deepStrictEqual(timeout.url, Option.some(url))
+        assert.include(timeout.message, `navigating to "${url}"`)
+      }))
+
+    it.effect("is None for an operation that names none, whose message is unchanged", () =>
+      Effect.gen(function*() {
+        const timeout = yield* loads({})
+        assert(Deadline.isTimeout(timeout), String(timeout))
+        assert.deepStrictEqual(timeout.url, Option.none())
+        assert.strictEqual(timeout.message, "Test.goto timed out while dispatchedUnconfirmed: the page never loaded")
+      }))
+
+    it.effect("is the operation's when a step runs out, or the step's when the operation names none", () =>
+      Effect.gen(function*() {
+        const stuck = (attributes: Readonly<Record<string, unknown>>) =>
+          Effect.gen(function*() {
+            const record = yield* Internal.record
+            return yield* record.bound(Effect.never)
+          }).pipe(Internal.named("Test.step", { attributes }))
+        const own = yield* stuck({ "url.full": "https://shop.example.com/step" }).pipe(
+          Internal.named("Test.outer", { attributes: { "url.full": "https://shop.example.com/outer" } }),
+          Deadline.within("100 millis"),
+          Effect.flip
+        )
+        assert(Deadline.isTimeout(own), String(own))
+        assert.strictEqual(own.operation, "Test.outer")
+        assert.deepStrictEqual(own.url, Option.some("https://shop.example.com/outer"))
+        const step = yield* stuck({ "url.full": "https://shop.example.com/step" }).pipe(
+          Internal.named("Test.outer"),
+          Deadline.within("100 millis"),
+          Effect.flip
+        )
+        assert(Deadline.isTimeout(step), String(step))
+        assert.strictEqual(step.operation, "Test.outer")
+        assert.deepStrictEqual(step.url, Option.some("https://shop.example.com/step"))
+      }))
+  })
+
   describe("what a body records", () => {
     it.effect("times out in postcondition after a step that sent and succeeded", () =>
       Effect.gen(function*() {
@@ -242,6 +310,7 @@ describe("Operation", () => {
             return yield* Operation.bound(Effect.never)
           }, Deadline.within("100 millis"))()
         )
+        assert(Deadline.isTimeout(timeout), String(timeout))
         assert.strictEqual(timeout.operation, "Test.pay")
         assert.strictEqual(timeout.phase, "postcondition")
       }))
@@ -254,6 +323,7 @@ describe("Operation", () => {
             return yield* Operation.bound(Effect.never)
           }, Deadline.within("100 millis"))()
         )
+        assert(Deadline.isTimeout(timeout), String(timeout))
         assert.strictEqual(timeout.phase, "dispatchedUnconfirmed")
         assert.deepStrictEqual(timeout.diagnostics.dispatch, { _tag: "MayHaveBeenSent" })
       }))
@@ -268,6 +338,7 @@ describe("Operation", () => {
             return yield* Operation.bound(Effect.never)
           }, Deadline.within("100 millis"))()
         )
+        assert(Deadline.isTimeout(timeout), String(timeout))
         assert.strictEqual(timeout.phase, "waitingForCondition")
         assert.deepStrictEqual(timeout.history.map((each) => each.value), ["processing", "packed"])
       }))

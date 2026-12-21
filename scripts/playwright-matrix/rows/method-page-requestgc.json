@@ -1,0 +1,23 @@
+{
+  "id": "method-page-requestgc",
+  "upstream": [
+    "method:Page.requestGC"
+  ],
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "Page.collectGarbage",
+      "url": "/docs/api/browser/Page#Page.collectGarbage"
+    }
+  ],
+  "notes": "Named for what it does. Chromium also collects in each out-of-process frame, where Playwright collects only in the main frame's process. An attached Firefox needs dom.testing.testutils.enabled, which Strider's Firefox launches set; without it the call is Unsupported.",
+  "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Page.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
+  "requirements": []
+}

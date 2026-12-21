@@ -1,12 +1,12 @@
 ---
 title: Strider for Playwright users
-description: Playwright's calls and Strider's for browsers and pages, reads and waits, subscribing before acting, routes and recordings, timeout options, and tests.
+description: Moving from Playwright to Strider.
 order: 5
 ---
 
-A Playwright program translates to Strider almost line by line, but kept habit for habit, it reads elements
-before they appear, keeps pages open past their step and returns from `goto` before the load. Each section pairs
-Playwright's calls with Strider's and says which habit changes.
+A Playwright program translates almost line by line, except where a habit changes: locator reads don't wait for an
+element, a page closes with its scope, and `goto` returns before the load. Each section pairs Playwright's calls
+with Strider's.
 
 ## Browsers and pages
 
@@ -14,9 +14,9 @@ Playwright's calls with Strider's and says which habit changes.
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------- |
 | `npx playwright install`            | none: Strider runs browsers you've installed, and [`strider browsers`](/docs/installation#a-browser) lists them |
 | `chromium.launch()`                 | [`Chromium.layer({ executablePath })`](/docs/installation#backends), a layer you provide to the program; `Firefox.layer` and `WebKit.layer` likewise |
-| `browser.close()`                   | the end of the program the layer is provided to                                                       |
+| `browser.close()`                   | the end of the program the layer is provided to; `browser.close` to end an attached browser for everyone |
 | `chromium.connectOverCDP(endpoint)` | [`Chromium.layerConnect(endpoint)`](/docs/pages/attaching#connecting), whose tabs you [`control`](/docs/pages/attaching#access-levels) before acting on them |
-| `browser.newContext(options)`       | [`Browser.newContext(options)`](/docs/pages/contexts), with `viewport`, `locale`, `userAgent` and `timezone` (Playwright's `timezoneId`) under `emulation` |
+| `browser.newContext(options)`       | [`Browser.newContext(options)`](/docs/pages/contexts), with `viewport`, `locale`, `userAgent`, and `timezone` (Playwright's `timezoneId`) under `emulation` |
 | `browser.newPage()`                 | `Browser.newPage()`, in a new context, as in Playwright                                               |
 | `context.newPage()`                 | `context.newPage`, a value                                                                            |
 | `page.close()`                      | `page.close()`, or the end of the `Scope` that opened the page                                        |
@@ -40,7 +40,7 @@ const orderStatus = Effect.fn("orderStatus")(function*(orderId: string) {
 
 `Effect.scoped`, as `Effect.fn`'s last argument, gives each call its own scope: the page closes when
 `orderStatus` ends, even on failure. A member with nothing to configure is a value, not a method, so
-`context.newPage`, `locator.first` and `status.readText` take no parentheses.
+`context.newPage`, `locator.first`, and `status.readText` take no parentheses.
 
 ## Reads and waits
 
@@ -51,14 +51,15 @@ const orderStatus = Effect.fn("orderStatus")(function*(orderId: string) {
 | `locator.inputValue()`               | `locator.readValue`                                                                          |
 | `locator.getAttribute(name)`         | `locator.readAttribute(name)`, an `Option`                                                   |
 | `page.evaluate(fn)`                  | `page.evaluateInMainWorld(fn)`; `page.evaluate` runs in an isolated world, where the page's globals are invisible, and fails with `Unsupported` on WebKit |
-| `page.locator(selector)`             | `page.locator(css)`, CSS only: `text=` and `:has-text()` become `getByText` or `filter({ hasText })`, and `>>` a locator inside a locator |
+| `page.addStyleTag({ content })`      | [`page.addStyleTag({ source })`](/docs/events/style-tags), which returns a handle to the element, released with its scope |
+| `page.locator(selector)`             | `page.locator(css)`, CSS only: `text=` and `:has-text()` become `getByText` or `filter({ hasText })`, `:visible` becomes `filter({ visible: true })`, which also leaves out `opacity: 0`, `:nth-match()` becomes `nth`, which counts from 0, and `>>` a locator inside a locator. The layout pseudo-classes, such as `:right-of()` and `:near()`, have no equivalent |
 | `locator.waitFor()`                  | `locator.pipe(Expect.toBeVisible)`                                                           |
 | `locator.waitFor({ state: "hidden" })` | `locator.pipe(Expect.toBeHidden)`                                                          |
 | `expect(locator).toHaveText(text)`, and each matcher | [`locator.pipe(Expect.toHaveText(text))`](/docs/pages/expectations), and so on |
-| `page.waitForURL("**/orders")`       | `page.pipe(Expect.toHaveURL(/\/orders$/))`, which doesn't wait for the load: a string must equal the whole URL |
+| `page.waitForURL("**/orders")`       | `page.pipe(Expect.toHaveURL(/\/orders$/, { waitUntil: "load" }))`: Playwright waits for the load unless told otherwise, Strider at commit; a string must equal the whole URL |
 | `page.waitForTimeout(ms)`            | an expectation of what the pause was for                                                     |
 
-Playwright's `textContent()`, `inputValue()` and `getAttribute()` wait for an element to match. Strider's reads
+Playwright's `textContent()`, `inputValue()`, and `getAttribute()` wait for an element to match. Strider's reads
 take the page as it is and fail with `NoMatch` when nothing matches yet. Actions and expectations wait, as in
 Playwright, so wait with an expectation, then read, as `orderStatus` does.
 
@@ -88,12 +89,13 @@ const openHelp = Effect.fn("openHelp")(function*(page: Page.Page) {
 })
 ```
 
-Subscribe after the click and the wait times out with a hint: "a popup came 12 ms before Popup.next subscribed;
-call Popup.next before the action that causes it".
+Subscribe after the click and the wait times out with a hint: "waited for a popup; a popup came 12 ms before
+Popup.next subscribed; call Popup.next before the action that causes it".
 
-Playwright emulates focus for every page. Strider doesn't by default, so on Chromium the opener stops rendering
-once the popup opens, and actions on it time out until [`page.activate`](/docs/api/browser/Page#Page.activate).
-`Browser.newContext({ focus: "emulated" })` does as Playwright does, on Chromium only. WebKit doesn't say which
+Playwright emulates focus for every page. Strider does too on Chromium, by default, so the opener keeps rendering
+once the popup opens. A context made with `focus: "system"` keeps real focus instead, and there the opener stops
+rendering, and actions on it time out until [`page.activate`](/docs/api/browser/Page#Page.activate).
+`Browser.newContext({ focus: "emulated" })` emulates focus on a WebKit Strider launches too. WebKit doesn't say which
 page opened a popup, so there `Popup.next` fails with `Unsupported`:
 [wait for the context's new page](/docs/browsers/webkit#differences) instead.
 
@@ -101,9 +103,10 @@ page opened a popup, so there `Popup.next` fails with `Unsupported`:
 
 | Playwright                          | Strider                                                                                           |
 | ----------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `page.route(url, handler)`          | [`page.route(url, handler)`](/docs/events/routes), whose handler returns a decision, such as `Route.continue`, `Route.abort()` or `Route.fulfill(response)`, instead of calling `route.continue()` |
+| `page.route(url, handler)`          | [`page.route(url, handler)`](/docs/events/routes), whose handler returns a decision, such as `Route.continue`, `Route.abort()`, or `Route.fulfill(response)`, instead of calling `route.continue()` |
 | `context.routeFromHAR(path)`        | [`context.route("**/*", yield* Route.fromHar(path))`](/docs/events/routes#replaying-a-recording) |
 | `context.storageState()`            | [`context.exportStorageState`](/docs/pages/contexts#logging-in-once)                              |
+| `context.setStorageState(state)` | [`context.setStorageState(state)`](/docs/pages/contexts#replacing-storage-in-a-live-context), with creation-time `storageStateTracking: true`; deliberate limits on cache, service workers, virtual authenticators, and partial failure mean this is not full equivalence |
 | `browser.newContext({ recordHar })` | [`Har.record(context, { content: "embed" })`](/docs/tools/recordings#har-files), then `har.exportHar(path)`; replaying a POST matches its body, which the export keeps only with `include: ["requestBodies"]` |
 | `context.tracing.start()`           | [`Trace.record(context)`](/docs/tools/recordings#traces), then `trace.exportTrace(path)`, which Playwright's trace viewer opens |
 

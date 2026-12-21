@@ -6,29 +6,53 @@ import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import { beforeEach } from "vitest"
+import * as Browser from "../../../src/Browser.ts"
+import * as Expect from "../../../src/Expect.ts"
 import type * as Adapter from "../../../src/internal/adapter.ts"
+import * as BrowserImpl from "../../../src/internal/browser.ts"
 import * as Engine from "../../../src/internal/engine.ts"
+import type { LocatorImpl } from "../../../src/internal/locator.ts"
+import * as Operation from "../../../src/internal/operation.ts"
+import * as Runtime from "../../../src/internal/runtime.ts"
+import { pngRegion } from "../../pngRegion.ts"
 import { type LinkGeometry, linkGeometry, wrappedLinkHtml, wrappedLinks } from "../wrappedLinks.ts"
-import { type Backend, makeRecorder, site } from "./harness.ts"
+import * as Connection from "./engineConnection.ts"
+import { type Backend, site } from "./harness.ts"
 
 const timeout = 60_000
 
 const string = (value: string): Adapter.LocalValue => ({ _tag: "Value", value: { type: "string", value } })
 
+/** The links a snapshot shows, each with the name of the node it is under, or that node's role when it has no name. */
+const linkParents = (node: Engine.SnapNode): Array<[name: string, parent: string]> =>
+  node.children.flatMap((child) =>
+    child.role._tag === "Aria" && child.role.role === "link" && child.name._tag === "Accessible"
+      ? [[child.name.value, node.name._tag === "None" ? node.role.role : node.name.value]]
+      : linkParents(child)
+  )
+
 /** A page showing `html`, and a function that sends the engine a request in the world the library would use. */
-const open = Effect.fnUntraced(function*(backend: Backend, html: string, beforeInstall?: string) {
-  const served = yield* site
-  const facts = makeRecorder()
-  const { adapter } = yield* backend.connect(facts.sink)
-  const context = yield* adapter.createUserContext({ proxy: Option.none(), acceptInsecureCerts: false })
-  const page = yield* adapter.createPage(context)
+const open = Effect.fnUntraced(function*(
+  _backend: Backend,
+  html: string,
+  beforeInstall?: string,
+  origin?: string,
+  context?: "fresh"
+) {
+  const served = origin === undefined ? yield* site : { origin }
+  const connection = yield* Connection.Shared
+  const { adapter, page, context: userContext, facts } = yield* (context === "fresh"
+    ? connection.freshPage
+    : connection.page)
   const navigation = yield* adapter.navigate(
     page,
     `${served.origin}/fixture?html=${encodeURIComponent(html)}`,
-    { referrer: Option.none() }
+    { referrer: Option.none(), referrerPolicy: Option.none() }
   )
   const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
   assert(ended.outcome._tag === "Committed")
@@ -55,7 +79,7 @@ const open = Effect.fnUntraced(function*(backend: Backend, html: string, beforeI
     const prepared = yield* call(beforeInstall, [])
     assert(prepared._tag === "Value", prepared._tag === "Exception" ? prepared.text : "")
   }
-  const installed = yield* call(Engine.install, [])
+  const installed = yield* call(Engine.install, Engine.installArguments(adapter.info))
   assert(installed._tag === "Value", installed._tag === "Exception" ? installed.text : "")
   const send = Effect.fnUntraced(function*(request: Engine.Request) {
     const result = yield* call(Engine.run, [string(JSON.stringify(request))])
@@ -64,7 +88,7 @@ const open = Effect.fnUntraced(function*(backend: Backend, html: string, beforeI
     // Decoded as the library decodes it, so every answer the tests see is one the schema accepts
     return yield* Engine.decodeResponse(result.value.value).pipe(Effect.orDie)
   })
-  return { send, call, adapter, page }
+  return { send, call, adapter, page, context: userContext, document, realm, facts }
 })
 
 const text = (value: string, exact = false): Engine.TextMatcher => ({ _tag: "String", value, exact })
@@ -76,9 +100,11 @@ const role = (
   _tag: "Role",
   role: name,
   name: accessibleName,
+  description: null,
   includeHidden
 })
 const all: Engine.Checks = {
+  rendered: true,
   visible: true,
   enabled: true,
   editable: false,
@@ -91,6 +117,18 @@ const all: Engine.Checks = {
 const count = (response: Engine.Response) => {
   assert(response._tag === "Count", JSON.stringify(response))
   return response.count
+}
+
+// The accessible names of the elements marked data-t, in document order
+const namesOf = (response: Engine.Response) => {
+  assert(response._tag === "Roles", JSON.stringify(response))
+  return response.roles.map((each) => each.name)
+}
+const marked: Engine.Request = { op: "role", steps: [{ _tag: "Css", selector: "[data-t]" }] }
+// The roles of the elements marked data-t, in document order
+const rolesOf = (response: Engine.Response) => {
+  assert(response._tag === "Roles", JSON.stringify(response))
+  return response.roles.map((each) => each.role)
 }
 
 // Count real rendering callbacks in the engine's realm, optionally changing the fixture at a chosen frame.
@@ -149,10 +187,1704 @@ const revalidate = Effect.fnUntraced(function*(
   return { response: yield* Engine.decodeResponse(measured.response).pipe(Effect.orDie), frames: measured.frames }
 })
 
+/** Count live browser resources, rather than assuming that a canceled host fiber stops page execution. */
+const trackCooperativeResources = `() => {
+  const resources = globalThis.engineTestResources = { timers: new Set(), frames: new Set(), observers: new Set(), listeners: new Set() }
+  const timer = globalThis.setTimeout.bind(globalThis)
+  const clear = globalThis.clearTimeout.bind(globalThis)
+  const frame = globalThis.requestAnimationFrame.bind(globalThis)
+  const cancel = globalThis.cancelAnimationFrame.bind(globalThis)
+  globalThis.setTimeout = (callback, delay) => {
+    const id = timer(() => { resources.timers.delete(id); callback() }, delay)
+    resources.timers.add(id)
+    return id
+  }
+  globalThis.clearTimeout = (id) => { resources.timers.delete(id); clear(id) }
+  globalThis.requestAnimationFrame = (callback) => {
+    const id = frame((time) => { resources.frames.delete(id); callback(time) })
+    resources.frames.add(id)
+    return id
+  }
+  globalThis.cancelAnimationFrame = (id) => { resources.frames.delete(id); cancel(id) }
+  // The methods, not the constructor, which launched stock WebKit keeps for the engine before this runs
+  const { observe, disconnect } = MutationObserver.prototype
+  MutationObserver.prototype.observe = function(...args) { resources.observers.add(this); return observe.apply(this, args) }
+  MutationObserver.prototype.disconnect = function() { resources.observers.delete(this); return disconnect.call(this) }
+  // The prototype's, which the engine takes as it installs, not the window's own. Firefox's isolated worlds ignore a
+  // second replacement, so a case that needs registration to fail names the types in engineTestRefusedTypes
+  const { addEventListener: add, removeEventListener: remove } = EventTarget.prototype
+  EventTarget.prototype.addEventListener = function(type, callback, options) {
+    if (globalThis.engineTestRefusedTypes?.includes(type)) throw new Error("No listener for " + type)
+    resources.listeners.add(callback)
+    add.call(this ?? globalThis, type, callback, options)
+  }
+  EventTarget.prototype.removeEventListener = function(type, callback, options) {
+    resources.listeners.delete(callback)
+    remove.call(this ?? globalThis, type, callback, options)
+  }
+  Object.defineProperty(globalThis, Symbol.for("@usestrider/browser/clock/real"), {
+    value: {
+      setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout,
+      requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame,
+      now: performance.now.bind(performance)
+    }
+  })
+  globalThis.cancelAnimationFrame = () => { throw Error("The engine canceled a virtual frame") }
+}`
+
+/** Drive the saved real clock deterministically, including automatic terminal-result eviction. */
+const controlledCooperativeClock = `() => {
+  (${trackCooperativeResources})()
+  const real = globalThis[Symbol.for("@usestrider/browser/clock/real")]
+  const resources = globalThis.engineTestResources
+  let time = 0
+  let sequence = 10000
+  const timers = new Map()
+  real.now = () => time
+  real.setTimeout = (callback, delay) => {
+    const id = ++sequence
+    timers.set(id, { at: time + delay, callback })
+    resources.timers.add(id)
+    return id
+  }
+  real.clearTimeout = (id) => { timers.delete(id); resources.timers.delete(id) }
+  globalThis.engineTestAdvance = (millis) => {
+    time += millis
+    while (true) {
+      const due = [...timers].filter(([, timer]) => timer.at <= time).sort((a, b) => a[1].at - b[1].at)[0]
+      if (!due) break
+      timers.delete(due[0]); resources.timers.delete(due[0]); due[1].callback()
+    }
+  }
+}`
+
+/** Execute the opt-in wire protocol in one evaluation to control frame ordering. */
+const cooperativeExercise = Effect.fnUntraced(function*(
+  call: Effect.Success<ReturnType<typeof open>>["call"],
+  script: string
+) {
+  const declaration = Engine.cooperate
+  assert.strictEqual(typeof declaration, "string", "The engine must expose cooperative execution")
+  const result = yield* call(
+    `async () => {
+    const invoke = ${declaration}
+    const command = async (value) => JSON.parse(await invoke(JSON.stringify({
+      document: "test-document", operation: "test-operation", session: "test-session", ...value
+    })))
+    ${script}
+  }`,
+    []
+  )
+  assert(result._tag === "Value", result._tag === "Exception" ? result.text : "")
+  assert(result.value.type === "string")
+  return JSON.parse(result.value.value)
+})
+
 export const engine = (backend: Backend) =>
   describe(`${backend.name} engine`, () => {
-    layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
+    let shared: Effect.Success<ReturnType<typeof Connection.make>>
+    const isolated = new Set<string>()
+    const fixture = Layer.effect(
+      Connection.Shared,
+      Effect.gen(function*() {
+        shared = yield* Connection.make(backend)
+        return shared
+      })
+    ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor)))
+    layer(fixture, { excludeTestServices: true })(
       (it) => {
+        it.effect("installs where the page has removed the constructors it takes", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              "<p>Seen</p>",
+              // Not deleted: Firefox's sandbox has them from the window behind it, which a delete leaves there
+              `() => {
+                for (const name of [
+                  "CSSStyleSheet", "Event", "InputEvent", "IntersectionObserver", "Map", "MutationObserver",
+                  "WeakMap", "WeakRef", "XMLSerializer"
+                ]) Object.defineProperty(globalThis, name, { value: undefined, configurable: true })
+              }`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector: "p" }] })), 1)
+            // The missing observer is still named if the page removes the error constructor after installation.
+            const removed = yield* call(
+              `() => { Object.defineProperty(globalThis, "TypeError", { value: undefined, configurable: true }) }`,
+              []
+            )
+            assert(removed._tag === "Value")
+            const waited = yield* call(Engine.run, [string(JSON.stringify(
+              {
+                op: "expect",
+                steps: [{ _tag: "Css", selector: "#absent" }],
+                expectation: { _tag: "Visible" },
+                cap: 100
+              } satisfies Engine.Request
+            ))])
+            // Launched stock WebKit kept them as the document started, so there nothing is missing
+            const kept = yield* call(
+              `() => globalThis[Symbol.for("@usestrider/browser/constructors")] !== undefined`,
+              []
+            )
+            assert.deepStrictEqual(kept, {
+              _tag: "Value",
+              value: { type: "boolean", value: backend.name.startsWith("WebKit") }
+            })
+            if (backend.name.startsWith("WebKit")) {
+              assert(waited._tag === "Value" && waited.value.type === "string", JSON.stringify(waited))
+              assert.strictEqual(JSON.parse(waited.value.value)._tag, "Expected")
+              return
+            }
+            assert(waited._tag === "Exception", JSON.stringify(waited))
+            assert.include(waited.text, "The page has no MutationObserver")
+          }), timeout)
+
+        it.effect("reports a missing role cache when a match appears during an expectation round", () =>
+          Effect.gen(function*() {
+            const { adapter, call } = yield* open(
+              backend,
+              "<main></main>",
+              `() => { Object.defineProperty(globalThis, "Map", { value: undefined, configurable: true }) }`
+            )
+            const request = {
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "h1" }],
+              expectation: { _tag: "Role", expected: "heading" },
+              cap: 500
+            } satisfies Engine.Request
+            const result = yield* call(
+              `async function(request) {
+                const round = (${Engine.run})(request)
+                document.querySelector("main").append(document.createElement("h1"))
+                return await round
+              }`,
+              [string(JSON.stringify(request))]
+            )
+            const capabilities = yield* SubscriptionRef.get(adapter.capabilities)
+            if (
+              capabilities.entries.some((entry) =>
+                entry.name === "isolatedWorlds" && entry.status === "unsupported"
+              )
+            ) {
+              assert(result._tag === "Value" && result.value.type === "string", JSON.stringify(result))
+              assert.isTrue(JSON.parse(result.value.value).passed)
+            } else {
+              assert(result._tag === "Exception", JSON.stringify(result))
+              assert.include(result.text, "The page has no Map")
+            }
+          }), timeout)
+
+        it.effect("releases a round's resources when a missing Map rejects an expectation", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              "<main></main>",
+              `() => {
+                (${trackCooperativeResources})()
+                Object.defineProperty(globalThis, "Map", { value: undefined, configurable: true })
+              }`
+            )
+            const result = yield* call(
+              `async () => {
+                const invoke = ${Engine.run}
+                const round = (selector, expectation, token) => invoke(JSON.stringify({
+                  op: "expect", steps: [{ _tag: "Css", selector }], expectation, token, cap: 500
+                }))
+                const resources = globalThis.engineTestResources
+                const counts = () => Object.fromEntries(Object.entries(resources).map(([key, set]) => [key, set.size]))
+                const role = round("h1", { _tag: "Role", expected: "heading" })
+                document.querySelector("main").append(document.createElement("h1"))
+                const outcome = async (pending) => {
+                  try { return JSON.parse(await pending).passed } catch (error) { return String(error) }
+                }
+                const roleResult = await outcome(role)
+                const afterRole = counts()
+                const viewportResult = await outcome(round("#absent", { _tag: "Viewport", inViewport: false, ratio: 0 }, "v"))
+                const afterViewport = counts()
+                const kept = globalThis[Symbol.for("@usestrider/browser/constructors")]?.Map !== undefined
+                return JSON.stringify({ roleResult, afterRole, viewportResult, afterViewport, kept })
+              }`,
+              []
+            )
+            assert(result._tag === "Value" && result.value.type === "string", JSON.stringify(result))
+            const { roleResult, afterRole, viewportResult, afterViewport, kept } = JSON.parse(result.value.value)
+            for (const outcome of [roleResult, viewportResult]) {
+              if (kept) {
+                assert.isTrue(outcome)
+              } else assert.include(outcome, "The page has no Map")
+            }
+            const released = { timers: 0, frames: 0, observers: 0, listeners: 0 }
+            assert.deepStrictEqual({ afterRole, afterViewport }, { afterRole: released, afterViewport: released })
+          }), timeout)
+
+        it.effect("releases what a round, a watch or a cooperative wait started when its setup throws partway", () =>
+          Effect.gen(function*() {
+            // The last listener each one adds fails
+            const { call } = yield* open(
+              backend,
+              "<title>Waiting</title>",
+              `() => {
+                (${trackCooperativeResources})()
+                globalThis.engineTestRefusedTypes = ["focusout", "readystatechange"]
+              }`
+            )
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              const run = (request) => (${Engine.run})(JSON.stringify(request))
+              const request = { op: "expect", steps: [], cap: 2000,
+                expectation: { _tag: "Title", expected: { _tag: "String", value: "Ready", exact: true } } }
+              const observed = {}
+              const record = async (name, start) => {
+                let outcome
+                try { outcome = JSON.stringify(await start()) } catch (error) { outcome = String(error) }
+                const left = Object.values(globalThis.engineTestResources).map((set) => set.size)
+                observed[name] = { outcome, left }
+              }
+              await record("round", () => run(request))
+              await record("watch", () => run({ op: "change", token: null, next: "watch", signals: "all", cap: 2000 }))
+              await record("cooperative", async () => {
+                const first = await command({ command: "start", budget: 2000, request: { ...request,
+                  expectation: { _tag: "URL", expected: { _tag: "String", value: "absent", exact: true } } } })
+                return await command({ command: "resume", token: first.token, left: 2000, decision: "continue" })
+              })
+              return JSON.stringify(observed)
+            `
+            )
+            for (const name of ["round", "watch", "cooperative"]) {
+              assert.include(result[name].outcome, "No listener for", name)
+              assert.deepStrictEqual(result[name].left, [0, 0, 0, 0], name)
+            }
+          }), timeout)
+
+        it.effect("releases an ordinary round when registering a page listener throws", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              "<title>Waiting</title>",
+              `() => {
+                (${trackCooperativeResources})()
+                const add = globalThis.addEventListener
+                const listeners = Object.create(null)
+                globalThis.addEventListener = (type, listener, options) => {
+                  (listeners[type] ??= new Set()).add(listener)
+                  add(type, listener, options)
+                }
+              }`
+            )
+            const result = yield* call(
+              `async () => {
+                // The installed engine still has Set. The page's registration wrapper reads its own global.
+                Object.defineProperty(globalThis, "Set", { value: undefined, configurable: true })
+                const request = { op: "expect", steps: [], cap: 100,
+                  expectation: { _tag: "Title", expected: { _tag: "String", value: "Ready", exact: true } } }
+                let outcome
+                try { outcome = JSON.parse(await (${Engine.run})(JSON.stringify(request))).passed }
+                catch (error) { outcome = String(error) }
+                const left = Object.values(globalThis.engineTestResources).map((set) => set.size)
+                return JSON.stringify({ outcome, left })
+              }`,
+              []
+            )
+            assert(result._tag === "Value" && result.value.type === "string", JSON.stringify(result))
+            const { outcome, left } = JSON.parse(result.value.value)
+            if (outcome !== false) {
+              assert.include(outcome, "Set")
+            }
+            assert.deepStrictEqual(left, [0, 0, 0, 0])
+          }), timeout)
+
+        it.effect("stops Web Animations started by chained finish handlers during a capture", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div id=\"box\"></div>")
+            yield* call(
+              `function() {
+                const box = document.querySelector('#box')
+                const frames = [{ opacity: 0 }, { opacity: 1 }]
+                const first = box.animate(frames, { duration: 1000000 })
+                first.onfinish = () => {
+                  const second = box.animate(frames, { duration: 1000000 })
+                  second.onfinish = () => {
+                    globalThis.captureAnimation = box.animate(frames, { duration: 1000, iterations: Infinity })
+                  }
+                }
+              }`,
+              []
+            )
+            yield* send({ op: "animationsStop", token: "capture" })
+            // Let the finish events queued by preparation run while the capture still holds its token.
+            const during = yield* call(
+              `async function() {
+                await new Promise(resolve => requestAnimationFrame(resolve))
+                return globalThis.captureAnimation?.playState
+              }`,
+              []
+            )
+            yield* send({ op: "animationsResume", token: "capture" })
+            assert.deepStrictEqual(during, { _tag: "Value", value: { type: "string", value: "idle" } })
+          }))
+
+        it.effect("stops animations started after a finish handler replays the same animation", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div id=\"box\"></div>")
+            yield* call(
+              `function() {
+                const box = document.querySelector('#box')
+                const frames = [{ opacity: 0 }, { opacity: 1 }]
+                const first = box.animate(frames, { duration: 1000000 })
+                first.onfinish = () => {
+                  first.play()
+                  first.onfinish = () => {
+                    globalThis.captureAnimation = box.animate(frames, { duration: 1000, iterations: Infinity })
+                  }
+                }
+              }`,
+              []
+            )
+            yield* send({ op: "animationsStop", token: "capture" })
+            // Let the finish events queued by preparation run while the capture still holds its token.
+            const during = yield* call(
+              `async function() {
+                await new Promise(resolve => requestAnimationFrame(resolve))
+                return globalThis.captureAnimation?.playState
+              }`,
+              []
+            )
+            yield* send({ op: "animationsResume", token: "capture" })
+            assert.deepStrictEqual(during, { _tag: "Value", value: { type: "string", value: "idle" } })
+          }))
+
+        it.effect("keeps animations stopped until the last overlapping capture resumes", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div id=\"box\"></div>")
+            yield* call(
+              `function() {
+              globalThis.captureAnimation = document.querySelector('#box').animate(
+                [{ opacity: 0 }, { opacity: 1 }], { duration: 1000, iterations: Infinity }
+              )
+            }`,
+              []
+            )
+            yield* send({ op: "animationsStop", token: "first" })
+            yield* send({ op: "animationsStop", token: "second" })
+            yield* send({ op: "animationsResume", token: "first" })
+            const during = yield* call("function() { return globalThis.captureAnimation.playState }", [])
+            yield* send({ op: "animationsResume", token: "second" })
+            assert.deepStrictEqual(during, { _tag: "Value", value: { type: "string", value: "idle" } })
+            const after = yield* call("function() { return globalThis.captureAnimation.playState }", [])
+            assert.deepStrictEqual(after, { _tag: "Value", value: { type: "string", value: "running" } })
+          }))
+        it.effect("change watch remembers a mutation before its wait without a rendering frame", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, "<p>before</p>", controlledCooperativeClock)
+            const result = yield* call(
+              `async () => {
+              const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+              const send = async (token, next, cap) =>
+                JSON.parse(await engine.run(JSON.stringify({ op: "change", steps: [], token, next, cap })))
+              const first = await send(null, "first", 0)
+              document.querySelector("p").textContent = "after"
+              await Promise.resolve()
+              const next = await send(first.token, "second", 0)
+              const foreign = await send("another-document", "third", 0)
+              return JSON.stringify({ first, next, foreign })
+            }`,
+              []
+            )
+            assert(result._tag === "Value" && result.value.type === "string")
+            const observed = JSON.parse(result.value.value)
+            assert.strictEqual(observed.first.changed, false)
+            assert.strictEqual(observed.first.token, "first")
+            assert.strictEqual(observed.next.changed, true)
+            assert.strictEqual(observed.next.token, "second")
+            assert.strictEqual(observed.foreign.changed, true)
+          }), timeout)
+
+        it.effect("change watch release settles pending waits without rearming and releases resources", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, "<p>unchanged</p>", controlledCooperativeClock)
+            const result = yield* call(
+              `async () => {
+              const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+              const send = async (request) => JSON.parse(await engine.run(JSON.stringify(request)))
+              const arm = (next) => send({ op: "change", steps: [], token: null, next, cap: 0 })
+              const sizes = () =>
+                Object.fromEntries(Object.entries(globalThis.engineTestResources).map(([key, value]) => [key, value.size]))
+              const first = await arm("first")
+              await send({ op: "unwatch", token: first.token })
+              const forgotten = await send({ op: "change", steps: [], token: first.token, next: "forgotten", cap: 0 })
+              await send({ op: "unwatch", token: forgotten.token })
+              const second = await arm("second")
+              const live = sizes().observers
+              const pending = send({ op: "change", steps: [], token: second.token, next: "successor", cap: 1000 })
+              await send({ op: "unwatch", token: second.token })
+              const released = await pending
+              // Released again, the token is unknown, so it is remembered as a marker until a watch would expire
+              await send({ op: "unwatch", token: second.token })
+              const afterRelease = sizes()
+              globalThis.engineTestAdvance(60000)
+              return JSON.stringify({ forgotten: forgotten.changed, live, released, afterRelease, afterExpiry: sizes() })
+            }`,
+              []
+            )
+            assert(result._tag === "Value" && result.value.type === "string")
+            const observed = JSON.parse(result.value.value)
+            assert.isTrue(observed.forgotten)
+            assert.strictEqual(observed.live, 1)
+            assert.deepStrictEqual(observed.released, { _tag: "Watching", changed: false, token: "" })
+            assert.deepStrictEqual(observed.afterRelease, { timers: 1, frames: 0, observers: 0, listeners: 0 })
+            assert.deepStrictEqual(observed.afterExpiry, { timers: 0, frames: 0, observers: 0, listeners: 0 })
+          }), timeout)
+
+        it.effect("change watch released before a pending answer never arms its successor", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, "<p>unchanged</p>", controlledCooperativeClock)
+            const result = yield* call(
+              `async () => {
+              const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+              const send = async (request) => JSON.parse(await engine.run(JSON.stringify(request)))
+              await send({ op: "change", steps: [], token: null, next: "first", cap: 0, signals: "mutations" })
+              const live = globalThis.engineTestResources.observers.size
+              const pending = send({ op: "change", steps: [], token: "first", next: "next", cap: 10, signals: "mutations" })
+              await send({ op: "unwatch", token: "next" })
+              globalThis.engineTestAdvance(10)
+              const answer = await pending
+              const resources = globalThis.engineTestResources
+              const beforeExpiry = { observers: resources.observers.size, frames: resources.frames.size, listeners: resources.listeners.size }
+              globalThis.engineTestAdvance(60000)
+              return JSON.stringify({ answer, live, beforeExpiry,
+                afterExpiry: Object.fromEntries(Object.entries(resources).map(([key, value]) => [key, value.size])) })
+            }`,
+              []
+            )
+            assert(result._tag === "Value" && result.value.type === "string")
+            const observed = JSON.parse(result.value.value)
+            assert.strictEqual(observed.answer.changed, false)
+            assert.strictEqual(observed.live, 1)
+            assert.deepStrictEqual(observed.beforeExpiry, { observers: 0, frames: 0, listeners: 0 })
+            assert.deepStrictEqual(observed.afterExpiry, { timers: 0, frames: 0, observers: 0, listeners: 0 })
+          }), timeout)
+
+        it.effect("change watch expiry settles a wait already consuming that watch", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, "<p>unchanged</p>", controlledCooperativeClock)
+            const result = yield* call(
+              `async () => {
+              const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+              const first = JSON.parse(await engine.run(JSON.stringify({ op: "change", steps: [], token: null, cap: 0 })))
+              globalThis.engineTestAdvance(59999)
+              let settled = false
+              engine.run(JSON.stringify({ op: "change", steps: [], token: first.token, cap: 1000 })).then(() => { settled = true })
+              globalThis.engineTestAdvance(1001)
+              for (let i = 0; i < 10; i++) await Promise.resolve()
+              return JSON.stringify({ settled })
+            }`,
+              []
+            )
+            assert(result._tag === "Value" && result.value.type === "string")
+            assert.isTrue(JSON.parse(result.value.value).settled)
+          }), timeout)
+
+        it.effect("accepts an XPath document root result and skips the non-element node", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<b>inside</b>")
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [{ _tag: "XPath", expression: "/" }]
+                })
+              ),
+              0
+            )
+          }), timeout)
+
+        it.effect(
+          "reads only a chained XPath expression's start from its scope, so a union's later branch is absolute",
+          () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(backend, "<div id=\"scope\"><a>inside</a></div><b>outside</b>")
+              for (const [expression, expected] of [["//a | //b", 2], [".//a | .//b", 1]] as const) {
+                assert.strictEqual(
+                  count(
+                    yield* send({
+                      op: "count",
+                      steps: [{ _tag: "Css", selector: "#scope" }, { _tag: "XPath", expression }]
+                    })
+                  ),
+                  expected,
+                  expression
+                )
+              }
+            }),
+          timeout
+        )
+
+        it.effect("rewrites only an XPath leading step, preserving root unions and parenthesized paths", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<a>outside</a><div id=\"scope\"><a>inside</a></div>")
+            for (
+              const [expression, expected] of [
+                [" \t\n//a", 1],
+                ["/ a", 1],
+                ["(//a)[1]", 1],
+                ["(//a)[.='outside']", 1],
+                ["/ | //a", 2],
+                [" \t/ \n| //a", 2],
+                ["/ \t\n", 0]
+              ] as const
+            ) {
+              assert.strictEqual(
+                count(
+                  yield* send({
+                    op: "count",
+                    steps: [{ _tag: "Css", selector: "#scope" }, { _tag: "XPath", expression }]
+                  })
+                ),
+                expected,
+                expression
+              )
+            }
+          }), timeout)
+
+        it.effect("evaluates XPath within a shadow tree when CSS supplies its context element", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<div id=\"host\"></div>",
+              `() => {
+                document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
+                  '<section id="scope"><b>inside</b></section>'
+              }`
+            )
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [{ _tag: "XPath", expression: "//b" }]
+                })
+              ),
+              0
+            )
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [{ _tag: "Css", selector: "#scope" }, { _tag: "XPath", expression: "//b" }]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("keeps XPath snapshot evaluation independent of a replaced global after installation", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(backend, "<b>inside</b>")
+            const replaced = yield* call(`() => { globalThis.XPathResult = undefined }`, [])
+            assert.strictEqual(replaced._tag, "Value")
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [{ _tag: "XPath", expression: "//b" }]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("reuses same-frame stability inside a reachable scrolling layout", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              `<div style="height:100px;overflow:auto"><button id="go">Go</button><div style="height:600px"></div></div>`,
+              countFrames()
+            )
+            const result = yield* revalidate(call, "")
+            assert.strictEqual(result.response._tag, "Ready")
+            assert.strictEqual(result.frames, 0)
+          }), timeout)
+
+        for (const mutation of ["disable", "replace"] as const) {
+          it.effect(`rechecks readiness after clipping observation: ${mutation}`, () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(
+                backend,
+                `<style>#s{height:40px;overflow:auto}#go{margin-top:120px}#tail{height:300px}</style><div id="s"><button id="go">Go</button><div id="tail"></div></div>`,
+                `() => {
+                  // The engine reads the observed box in its callback, so the page changes right before its answer
+                  let changed = false
+                  Object.defineProperty(IntersectionObserverEntry.prototype, "intersectionRect", { get() {
+                    if (!changed) {
+                      changed = true
+                      const go = document.getElementById("go")
+                      ${
+                  mutation === "disable"
+                    ? "go.disabled = true"
+                    : `go.outerHTML = '<button id="go" disabled>Replacement</button>'`
+                }
+                      document.getElementById("s").scrollTop = 120
+                    }
+                    return { width: 20, height: 20 }
+                  } })
+                }`
+              )
+              const response = yield* send({
+                ...point(0),
+                checks: { ...all, stable: 0, receivesPointer: false },
+                action: { _tag: "Focus" },
+                apply: true,
+                cap: 200
+              })
+              assert.strictEqual(response._tag, "NotReady", JSON.stringify(response))
+              if (response._tag === "NotReady") {
+                assert(response.history.some((reason) =>
+                  reason._tag === "Disabled"
+                ))
+              }
+            }), timeout)
+        }
+
+        for (const ending of ["cancel", "departure"] as const) {
+          it.effect(`cooperative clipping ${ending} stops the pending observation before scrolling`, () =>
+            Effect.gen(function*() {
+              const { call } = yield* open(
+                backend,
+                `<style>#s{height:40px;overflow:auto}#go{margin-top:120px}#tail{height:300px}</style><div id="s"><button id="go">Go</button><div id="tail"></div></div>`,
+                `() => {
+                  const { observe } = IntersectionObserver.prototype
+                  globalThis.clippingObservations = 0
+                  let started
+                  globalThis.clippingStarted = new Promise(resolve => { started = resolve })
+                  IntersectionObserver.prototype.observe = function(element) {
+                    observe.call(this, element)
+                    if (++globalThis.clippingObservations === 2) started()
+                  }
+                }`
+              )
+              const request = point(0)
+              const result = yield* cooperativeExercise(
+                call,
+                `
+                document.querySelector('#s').scrollTop = 0
+                const first = await command({ command: "start", budget: 2000, request: ${JSON.stringify(request)} })
+                const r = document.querySelector('#go').getBoundingClientRect()
+                const geometry = { x: r.x, y: r.y, width: r.width, height: r.height, innerWidth, innerHeight }
+                const pending = command({ command: "resume", token: first.token, left: 2000, decision: "continue" })
+                await globalThis.clippingStarted
+                const observations = globalThis.clippingObservations
+                ${
+                  ending === "cancel"
+                    ? "await command({ command: \"cancel\" })"
+                    : "dispatchEvent(new Event(\"pagehide\"))"
+                }
+                const reply = await pending
+                return JSON.stringify({ geometry, observations, reply, scrollTop: document.querySelector('#s').scrollTop })
+              `
+              )
+              assert.strictEqual(result.observations, 2, JSON.stringify(result))
+              assert.strictEqual(result.reply._tag, ending === "departure" ? "Departed" : "Disposed")
+              assert.strictEqual(result.scrollTop, 0, "A stopped round must not scroll after its observation")
+            }), timeout)
+        }
+
+        for (const cooperative of [false, true]) {
+          it.effect(
+            `keeps waiting after a baseline when a later blocker recovers with cooperative=${cooperative}`,
+            () =>
+              Effect.gen(function*() {
+                const { send, call } = yield* open(
+                  backend,
+                  "<button id=\"go\">Go</button>",
+                  countFrames("document.getElementById(\"go\").disabled = globalThis.engineTestFrames === 1")
+                )
+                for (const sample of [false, true]) {
+                  yield* call(
+                    "() => { globalThis.engineTestFrames = 0; document.getElementById(\"go\").disabled = false }",
+                    []
+                  )
+                  const request = { ...point(2), sample }
+                  const response = cooperative
+                    ? (yield* cooperativeExercise(
+                      call,
+                      `
+                    let reply = await command({ command: "start", budget: 2000, request: ${JSON.stringify(request)} })
+                    for (let i = 0; i < 20 && reply._tag === "Check"; i++) {
+                      reply = await command({ command: "resume", token: reply.token, left: 2000, decision: "continue" })
+                    }
+                    return JSON.stringify(reply)
+                  `
+                    )).response
+                    : yield* send(request)
+                  // The first sample sees only a stable-layout baseline. A later transient blocker must keep
+                  // waiting in that same round, just as the ordinary round above does.
+                  assert(response?._tag === "Ready", JSON.stringify({ sample, response }))
+                }
+              }),
+            timeout
+          )
+        }
+
+        for (const cooperative of [false, true]) {
+          for (const rendered of [false, true]) {
+            it.effect(
+              `waits past a stability baseline to Ready in the first round with cooperative=${cooperative} rendered=${rendered}`,
+              () =>
+                Effect.gen(function*() {
+                  const { send, call } = yield* open(backend, "<button id=\"go\">Go</button>", countFrames())
+                  const request = { ...point(2), checks: { ...point(2).checks, rendered }, sample: true }
+                  const response = cooperative
+                    ? (yield* cooperativeExercise(
+                      call,
+                      `
+                    let reply = await command({ command: "start", budget: 2000, request: ${JSON.stringify(request)} })
+                    // Each later sample asks the host to check its handlers again.
+                    for (let i = 0; i < 20 && reply._tag === "Check"; i++) {
+                      reply = await command({ command: "resume", token: reply.token, left: 2000, decision: "continue" })
+                    }
+                    return JSON.stringify(reply)
+                  `
+                    ))
+                    : { response: yield* send(request) }
+                  // A still, enabled button: the first sample only takes the stability baseline, which is not
+                  // evidence, so the round keeps waiting and comes back Ready instead of returning early.
+                  assert(response.response?._tag === "Ready", JSON.stringify(response))
+                }),
+              timeout
+            )
+          }
+        }
+
+        it.effect("returns initial action evidence before waiting for another sample", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(backend, "<button id=\"go\" disabled>Go</button>", countFrames())
+            const request = { ...point(2), sample: true }
+            const response = yield* send(request)
+            assert(response._tag === "NotReady")
+            assert.deepStrictEqual(response.reason, { _tag: "Disabled" })
+            assert.deepStrictEqual(response.history, [{ _tag: "Disabled" }])
+            assert.strictEqual(response.checked, true)
+            assert.strictEqual(yield* framesRead(call), 0)
+          }), timeout)
+
+        for (const kind of ["expect", "act"] as const) {
+          it.effect(`cooperative initial ${kind} samples after the host checks handlers`, () =>
+            Effect.gen(function*() {
+              const { call } = yield* open(
+                backend,
+                "<button id=\"go\" disabled>Actual</button>",
+                controlledCooperativeClock
+              )
+              const request = kind === "act"
+                ? { ...point(2), sample: true }
+                : {
+                  op: "expect",
+                  steps: [{ _tag: "Css", selector: "#go" }],
+                  cap: 0,
+                  expectation: {
+                    _tag: "Text",
+                    expected: [{ _tag: "String", value: "Expected", exact: true }],
+                    list: false
+                  }
+                }
+              const result = yield* cooperativeExercise(
+                call,
+                `
+                let reply = await command({ command: "start", budget: 500, request: ${JSON.stringify(request)} })
+                const started = reply._tag
+                globalThis.engineTestAdvance(10)
+                reply = await command({ command: "resume", token: reply.token, left: 490, decision: "continue" })
+                if (reply._tag === "Check") await command({ command: "cancel" })
+                return JSON.stringify({ started, reply })
+              `
+              )
+              assert.strictEqual(result.started, "Check")
+              assert.strictEqual(result.reply._tag, "Done")
+              if (kind === "act") {
+                assert.deepStrictEqual(result.reply.response.reason, { _tag: "Disabled" })
+                assert.strictEqual(result.reply.response.checked, true)
+              } else {
+                assert.strictEqual(result.reply.response.observed, "Actual")
+                assert.strictEqual(result.reply.response.passed, false)
+              }
+            }), timeout)
+        }
+
+        for (const ending of ["cancel", "departure"] as const) {
+          it.effect(`cooperative viewport ${ending} releases its pending round immediately`, () =>
+            Effect.gen(function*() {
+              const { call } = yield* open(backend, "<div>Missing target</div>", controlledCooperativeClock)
+              const result = yield* cooperativeExercise(
+                call,
+                `
+                const first = await command({ command: "start", budget: 2000, request: {
+                  op: "expect", steps: [{ _tag: "Css", selector: "#absent" }],
+                  expectation: { _tag: "Viewport", ratio: 0, inViewport: true }, cap: 2000
+                } })
+                const pending = command({ command: "resume", token: first.token, left: 2000, decision: "continue" })
+                ${
+                  ending === "cancel"
+                    ? "await command({ command: \"cancel\" })"
+                    : "dispatchEvent(new Event(\"pagehide\"))"
+                }
+                const remaining = Object.values(globalThis.engineTestResources).map((set) => set.size)
+                globalThis.engineTestAdvance(100)
+                await pending
+                return JSON.stringify(remaining)
+              `
+              )
+              assert.deepStrictEqual(result, [0, 0, 0, 0])
+            }), timeout)
+        }
+        it.effect("cooperative viewport expiry retains observations from its final round", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, "<div>Missing target</div>", controlledCooperativeClock)
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              const first = await command({ command: "start", budget: 50, request: {
+                op: "expect", steps: [{ _tag: "Css", selector: "#absent" }],
+                expectation: { _tag: "Viewport", ratio: 0, inViewport: true }, cap: 50
+              } })
+              const pending = command({ command: "resume", token: first.token, left: 50, decision: "continue" })
+              globalThis.engineTestAdvance(50)
+              const resumed = await pending
+              const terminal = await command({ command: "finish" })
+              return JSON.stringify({ resumed, terminal })
+            `
+            )
+            assert.strictEqual(result.terminal._tag, "Done")
+            assert.deepStrictEqual(result.terminal.response.observed, { matches: 0 })
+            assert.strictEqual(result.resumed._tag, "Done")
+          }), timeout)
+        it.effect("capped rounds end on frames at their cap when the page's timers fire late", () =>
+          Effect.gen(function*() {
+            // The engine's timers never fire, as a coalesced timer can fire late; frames and `now()` keep real time
+            const { call } = yield* open(
+              backend,
+              "<div>Missing target</div>",
+              `() => {
+              (${trackCooperativeResources})()
+              const real = globalThis[Symbol.for("@usestrider/browser/clock/real")]
+              let sequence = 10000
+              real.setTimeout = () => ++sequence
+              real.clearTimeout = () => {}
+            }`
+            )
+            const cap = 150
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+              // A real timer of the test's own bounds a round that waits only for its held cap timer
+              const timed = async (run) => {
+                const start = performance.now()
+                const ended = await Promise.race([
+                  run().then(() => performance.now() - start),
+                  new Promise((resume) => globalThis.setTimeout(() => resume(null), 2000))
+                ])
+                return ended
+              }
+              const missing = [{ _tag: "Css", selector: "#absent" }]
+              const expect = await timed(() => engine.run(JSON.stringify({
+                op: "expect", steps: missing, cap: ${cap},
+                expectation: { _tag: "Text", expected: [{ _tag: "String", value: "x", exact: true }], list: false }
+              })))
+              const viewport = await timed(() => engine.run(JSON.stringify({
+                op: "expect", steps: missing, cap: ${cap},
+                expectation: { _tag: "Viewport", ratio: 0, inViewport: true }
+              })))
+              const cooperative = await timed(async () => {
+                let reply = await command({ command: "start", budget: ${cap}, request: {
+                  op: "expect", steps: missing, cap: ${cap},
+                  expectation: { _tag: "Text", expected: [{ _tag: "String", value: "x", exact: true }], list: false }
+                } })
+                while (reply._tag === "Check") {
+                  reply = await command({ command: "resume", token: reply.token, left: ${cap}, decision: "continue" })
+                }
+              })
+              return JSON.stringify({ expect, viewport, cooperative })
+            `
+            )
+            // A few frames past the cap, far short of the test's own two-second bound
+            for (const round of ["expect", "viewport", "cooperative"] as const) {
+              const elapsed = result[round] as number | null
+              assert(elapsed !== null && elapsed >= cap && elapsed < cap + 150, `${round}: ${JSON.stringify(result)}`)
+            }
+          }), timeout)
+        it.effect("cooperative viewport keeps its last ratio while another observation is pending", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              "<div id=\"target\">Target</div>",
+              `() => {
+              (${controlledCooperativeClock})()
+              let observations = 0
+              const { observe } = IntersectionObserver.prototype
+              // Only the first observation is ever answered
+              IntersectionObserver.prototype.observe = function(element) {
+                if (++observations === 1) observe.call(this, element)
+              }
+              Object.defineProperty(IntersectionObserverEntry.prototype, "intersectionRatio", { get: () => 0 })
+            }`
+            )
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              const first = await command({ command: "start", budget: 50, request: {
+                op: "expect", steps: [{ _tag: "Css", selector: "#target" }],
+                expectation: { _tag: "Viewport", ratio: 0, inViewport: true }, cap: 50
+              } })
+              const next = await command({ command: "resume", token: first.token, left: 50, decision: "continue" })
+              const pending = command({ command: "resume", token: next.token, left: 50, decision: "continue" })
+              globalThis.engineTestAdvance(50)
+              await pending
+              return JSON.stringify(await command({ command: "finish" }))
+            `
+            )
+            assert.strictEqual(result._tag, "Done")
+            assert.deepStrictEqual(result.response.observed, { matches: 1, ratio: 0 })
+          }), timeout)
+        it.effect("cooperative viewport answers at its first complete observation after a provisional one", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, "<div id=\"target\">Target</div>", controlledCooperativeClock)
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              const first = await command({ command: "start", budget: 60000, request: {
+                op: "expect", steps: [{ _tag: "Css", selector: "#target" }],
+                expectation: { _tag: "Viewport", ratio: 0, inViewport: false }, cap: 60000, provisional: true
+              } })
+              const reply = await command({ command: "resume", token: first.token, left: 60000, decision: "continue" })
+              if (reply._tag === "Check") await command({ command: "cancel" })
+              return JSON.stringify(reply)
+            `
+            )
+            assert.deepStrictEqual(result, {
+              _tag: "Done",
+              response: { _tag: "Expected", passed: false, observed: { matches: 1, ratio: 1 }, changed: false }
+            })
+          }), timeout)
+        it.effect("cooperative viewport accepts a target whose geometry keeps changing", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              "<div id=\"moving\" style=\"width:100px;height:100px\">Moving</div>",
+              `() => {
+                const { observe } = IntersectionObserver.prototype
+                let offset = 0
+                // Each observation's target moves before the observer answers
+                IntersectionObserver.prototype.observe = function(element) {
+                  observe.call(this, element)
+                  document.querySelector('#moving').style.transform = 'translateX(' + ++offset + 'px)'
+                }
+              }`
+            )
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              let reply = await command({ command: "start", budget: 2000, request: {
+                op: "expect", steps: [{ _tag: "Css", selector: "#moving" }],
+                expectation: { _tag: "Viewport", ratio: 0, inViewport: true }, cap: 2000
+              } })
+              let checks = 0
+              while (reply._tag === "Check" && checks++ < 8) {
+                reply = await command({ command: "resume", token: reply.token, left: 2000, decision: "continue" })
+              }
+              await command({ command: "cancel" })
+              return JSON.stringify(reply)
+            `
+            )
+            assert.strictEqual(result._tag, "Done")
+            assert.isTrue(result.response.passed)
+          }), timeout)
+        it.effect("cooperative viewport yields before checking an overlay arriving during a round", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              "<div id=\"done\" hidden>Done</div>",
+              countFrames(`
+              document.querySelector('#done').hidden = false
+              if (!document.querySelector('#overlay')) document.body.insertAdjacentHTML('beforeend', '<div id="overlay">Overlay</div>')
+            `)
+            )
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              let reply = await command({ command: "start", budget: 2000, request: {
+                op: "expect", steps: [{ _tag: "Css", selector: "#done" }], expectation: { _tag: "Viewport", ratio: 0, inViewport: true }, cap: 2000
+              } })
+              if (reply._tag !== "Check") throw Error("No initial check")
+              reply = await command({ command: "resume", token: reply.token, left: 2000, decision: "continue" })
+              const overlayBeforeCheck = document.querySelector('#overlay') !== null
+              const yielded = reply._tag
+              document.querySelector('#overlay')?.remove()
+              reply = await command({ command: "resume", token: reply.token, left: 2000, decision: "invalidate" })
+              return JSON.stringify({ yielded, overlayBeforeCheck, reply })
+            `
+            )
+            assert.strictEqual(result.yielded, "Check")
+            assert.isTrue(result.overlayBeforeCheck)
+            assert.strictEqual(result.reply._tag, "Done")
+            assert.isTrue(result.reply.response.passed)
+          }), timeout)
+        it.effect("cooperative expectation yields before checking an overlay arriving during a round", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              "<div id=\"done\" hidden>Done</div>",
+              countFrames(`
+              document.querySelector('#done').hidden = false
+              if (!document.querySelector('#overlay')) document.body.insertAdjacentHTML('beforeend', '<div id="overlay">Overlay</div>')
+            `)
+            )
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              let reply = await command({ command: "start", budget: 2000, request: {
+                op: "expect", steps: [{ _tag: "Css", selector: "#done" }], expectation: { _tag: "Visible" }, cap: 2000
+              } })
+              if (reply._tag !== "Check") throw Error("No initial check")
+              reply = await command({ command: "resume", token: reply.token, left: 2000, decision: "continue" })
+              const overlayBeforeCheck = document.querySelector('#overlay') !== null
+              const yielded = reply._tag
+              document.querySelector('#overlay')?.remove()
+              reply = await command({ command: "resume", token: reply.token, left: 2000, decision: "invalidate" })
+              return JSON.stringify({ yielded, overlayBeforeCheck, reply })
+            `
+            )
+            assert.strictEqual(result.yielded, "Check")
+            assert.isTrue(result.overlayBeforeCheck)
+            assert.strictEqual(result.reply._tag, "Done")
+            assert.isTrue(result.reply.response.passed)
+          }), timeout)
+        it.effect("cooperative no-handler resumes preserve stable-frame sampling", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, "<button id=\"go\">Go</button>", countFrames())
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              let reply = await command({ command: "start", budget: 2000, request: ${JSON.stringify(point(2))} })
+              let checks = 0
+              while (reply._tag === "Check" && checks++ < 10) {
+                reply = await command({ command: "resume", token: reply.token, left: 2000, decision: "continue" })
+              }
+              return JSON.stringify({ reply, checks, frames: globalThis.engineTestFrames })
+            `
+            )
+            assert.strictEqual(result.reply._tag, "Done")
+            assert.strictEqual(result.reply.response._tag, "Ready")
+            assert.strictEqual(result.frames, 2)
+            assert.strictEqual(result.checks, 3)
+          }), timeout)
+        it.effect("cooperative invalidation discards earlier samples and resolved elements", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, "<button id=\"go\">Go</button>", countFrames())
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              let reply = await command({ command: "start", budget: 2000, request: ${JSON.stringify(point(2))} })
+              reply = await command({ command: "resume", token: reply.token, left: 2000, decision: "continue" })
+              document.querySelector('#go').outerHTML = '<button id="go" style="margin-left:80px">New</button>'
+              const before = globalThis.engineTestFrames
+              reply = await command({ command: "resume", token: reply.token, left: 2000, decision: "invalidate" })
+              while (reply._tag === "Check") reply = await command({ command: "resume", token: reply.token, left: 2000, decision: "continue" })
+              const frames = globalThis.engineTestFrames - before
+              const fresh = await command({ command: "start", budget: 2000, request: ${JSON.stringify(point(0))} })
+              const beforeRendered = globalThis.engineTestFrames
+              const invalidated = await command({ command: "resume", token: fresh.token, left: 2000, decision: "invalidate" })
+              const renderedFrames = globalThis.engineTestFrames - beforeRendered
+              const completed = await command({ command: "resume", token: invalidated.token, left: 2000, decision: "continue" })
+              return JSON.stringify({ reply, frames, invalidated, renderedFrames, completed })
+            `
+            )
+            assert.strictEqual(result.reply.response._tag, "Ready")
+            assert.include(result.reply.response.element, "New")
+            assert.strictEqual(result.frames, 2)
+            assert.strictEqual(result.invalidated._tag, "Check")
+            assert.strictEqual(result.renderedFrames, 1)
+            assert.strictEqual(result.completed.response._tag, "Ready")
+          }), timeout)
+        it.effect("cooperative final checks restart before in-page application", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, "<input id=\"go\">")
+            const request = {
+              ...point(0),
+              checks: { ...all, rendered: false, stable: 0 },
+              action: { _tag: "Focus" },
+              apply: true
+            }
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              const first = await command({ command: "start", budget: 2000, request: ${JSON.stringify(request)} })
+              const reply = await command({ command: "resume", token: first.token, left: 2000, decision: "restart" })
+              const replay = await command({ command: "resume", token: first.token, left: 2000, decision: "continue" })
+              return JSON.stringify({ final: first.final, reply, replay, applied: document.activeElement.id === "go" })
+            `
+            )
+            assert.isTrue(result.final)
+            assert.strictEqual(result.reply._tag, "Restart")
+            assert.strictEqual(result.replay._tag, "Disposed")
+            assert.isFalse(result.applied)
+          }), timeout)
+        it.effect("cooperative tokens enforce ownership, single use and cancellation during a frame wait", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, "<button id=\"go\">Go</button>")
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              const first = await command({ command: "start", budget: 2000, request: ${JSON.stringify(point(2))} })
+              const wrongDocument = await command({ command: "resume", document: "other", token: first.token, left: 2000, decision: "continue" })
+              const foreign = await command({ command: "resume", operation: "other", token: first.token, left: 2000, decision: "continue" })
+              const pending = command({ command: "resume", token: first.token, left: 2000, decision: "continue" })
+              const replay = await command({ command: "resume", token: first.token, left: 2000, decision: "continue" })
+              await command({ command: "cancel" })
+              const canceled = await pending
+              const second = await command({ command: "start", budget: 2000, request: ${JSON.stringify(point(2))} })
+              const departing = command({ command: "resume", token: second.token, left: 2000, decision: "continue" })
+              dispatchEvent(new Event("pagehide"))
+              const departed = await departing
+              const afterNavigation = await command({ command: "resume", token: second.token, left: 2000, decision: "continue" })
+              return JSON.stringify({ wrongDocument, foreign, replay, canceled, afterNavigation, departed })
+            `
+            )
+            assert.strictEqual(result.departed._tag, "Departed")
+            delete result.departed
+            for (const response of Object.values(result)) {
+              assert.strictEqual((response as { _tag: string })._tag, "Disposed")
+            }
+          }), timeout)
+        it.effect("cooperative start releases its session when a missing Promise stops its first wait", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              "<button>Go</button>",
+              `() => {
+                (${trackCooperativeResources})()
+                Object.defineProperty(globalThis, "Promise", { value: undefined, configurable: true })
+              }`
+            )
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              const request = {
+                op: "act", steps: [{ _tag: "Css", selector: "button" }], apply: false, cap: 2000,
+                checks: ${JSON.stringify({ ...all, stable: 0 })}, action: { _tag: "Focus" }
+              }
+              const kept = globalThis[Symbol.for("@usestrider/browser/constructors")]?.Promise !== undefined
+              let outcome
+              try {
+                outcome = (await command({ command: "start", budget: 2000, request }))._tag
+                await command({ command: "cancel" })
+              } catch (error) {
+                outcome = String(error)
+              }
+              const left = Object.values(globalThis.engineTestResources).map((set) => set.size)
+              return JSON.stringify({ kept, outcome, left })
+            `
+            )
+            if (result.kept) {
+              assert.strictEqual(result.outcome, "Check")
+            } else assert.include(result.outcome, "The page has no Promise")
+            assert.deepStrictEqual(result.left, [0, 0, 0, 0])
+          }), timeout)
+        it.effect("cooperative cancellation and deadline expiry release observers, frames, timers and listeners", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, "<div id=\"done\" hidden>Done</div>", trackCooperativeResources)
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              const request = { op: "expect", steps: [{ _tag: "Css", selector: "#done" }], expectation: { _tag: "Visible" }, cap: 2000 }
+              const first = await command({ command: "start", budget: 2000, request })
+              const pending = command({ command: "resume", token: first.token, left: 2000, decision: "continue" })
+              // The round arms its observer within a few microtasks, before the frame that ends it
+              for (let i = 0; i < 50 && globalThis.engineTestResources.observers.size === 0; i++) await null
+              const live = globalThis.engineTestResources.observers.size
+              await command({ command: "cancel" })
+              await pending
+              const afterCancel = Object.values(globalThis.engineTestResources).map((set) => set.size)
+              const second = await command({ command: "start", budget: 2000, request })
+              const expired = await command({ command: "resume", token: second.token, left: 0, decision: "continue" })
+              const afterExpiry = Object.values(globalThis.engineTestResources).map((set) => set.size)
+              return JSON.stringify({ live, afterCancel, expired, afterExpiry })
+            `
+            )
+            assert.strictEqual(result.live, 1)
+            assert.deepStrictEqual(result.afterCancel, [0, 0, 0, 0])
+            assert.strictEqual(result.expired._tag, "Done")
+            assert.isFalse(result.expired.response.passed)
+            assert.deepStrictEqual(result.afterExpiry, [0, 0, 0, 0])
+          }), timeout)
+        it.effect("cooperative expiry while the host holds a token still answers with the timeout evidence", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, "<button id=\"go\" hidden>Go</button>", controlledCooperativeClock)
+            // The session expires while the host holds its token, whatever the frame timing: the virtual clock only
+            // moves when advanced. Its resume must receive the terminal response the expiry computed (why the target
+            // wasn't actionable), as a resume that arrives with no time left does, not Disposed.
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              let control = await command({ command: "start", session: "control", budget: 2000, request: ${
+                JSON.stringify(point(0))
+              } })
+              control = await command({ command: "resume", session: "control", token: control.token, left: 2000, decision: "continue" })
+              const answered = await command({ command: "resume", session: "control", token: control.token, left: 0, decision: "continue" })
+              let first = await command({ command: "start", session: "held", budget: 100, request: ${
+                JSON.stringify(point(0))
+              } })
+              first = await command({ command: "resume", session: "held", token: first.token, left: 100, decision: "continue" })
+              globalThis.engineTestAdvance(100)
+              const expired = await command({ command: "resume", session: "held", token: first.token, left: 0, decision: "continue" })
+              return JSON.stringify({ answered, held: first._tag, expired })
+            `
+            )
+            assert.strictEqual(result.held, "Check")
+            assert.strictEqual(result.answered._tag, "Done")
+            assert.strictEqual(result.expired._tag, "Done", JSON.stringify(result.expired))
+            assert.strictEqual(result.expired.response._tag, result.answered.response._tag)
+            assert.deepStrictEqual(result.answered.response.reason, { _tag: "NotVisible" })
+            assert.deepStrictEqual(result.expired.response.reason, { _tag: "NotVisible" })
+            assert.deepStrictEqual(result.expired.response.history, [{ _tag: "NotVisible" }])
+          }), timeout)
+        it.effect("cooperative expiry while a resume waits for a frame answers it, and retains the terminal", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, "<button id=\"go\" hidden>Go</button>", controlledCooperativeClock)
+            // The session's budget runs out while its resume is in the browser's frame wait, so the host holds no
+            // token: the pending resume itself answers with the timeout evidence and no token. A later resume that
+            // carries that missing token, as the original failing test did, is Disposed, and cancel clears the
+            // retained terminal.
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              const resources = () => Object.values(globalThis.engineTestResources).map((set) => set.size)
+              let reply = await command({ command: "start", budget: 100, request: ${JSON.stringify(point(0))} })
+              const pending = command({ command: "resume", token: reply.token, left: 100, decision: "continue" })
+              globalThis.engineTestAdvance(100)
+              const stopped = await pending
+              const afterStop = resources()
+              const tokenless = await command({ command: "resume", token: stopped.token, left: 0, decision: "continue" })
+              await command({ command: "cancel" })
+              const afterCancel = resources()
+              return JSON.stringify({ stopped, tokenless, afterStop, afterCancel })
+            `
+            )
+            assert.strictEqual(result.stopped._tag, "Done", JSON.stringify(result.stopped))
+            assert.isTrue(result.stopped.retained)
+            assert.isUndefined(result.stopped.token)
+            assert.deepStrictEqual(result.stopped.response.reason, { _tag: "NotVisible" })
+            assert.strictEqual(result.tokenless._tag, "Disposed")
+            assert.deepStrictEqual(result.afterStop, [1, 0, 0, 1])
+            assert.deepStrictEqual(result.afterCancel, [0, 0, 0, 0])
+          }), timeout)
+        it.effect("cooperative expired observations are owned, consumed once, and cleared on cancel or departure", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, "<div id=\"go\">actual</div>", controlledCooperativeClock)
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              const resources = () => Object.values(globalThis.engineTestResources).map((set) => set.size)
+              const request = { op: "expect", steps: [{ _tag: "Css", selector: "#go" }], cap: 1000,
+                expectation: { _tag: "Text", expected: [{ _tag: "String", value: "expected", exact: true }], list: false } }
+              const expired = async (session) => {
+                document.querySelector('#go').textContent = "actual"
+                let reply = await command({ command: "start", session, budget: 100, request })
+                reply = await command({ command: "resume", session, token: reply.token, left: 100, decision: "continue" })
+                globalThis.engineTestAdvance(100)
+                document.querySelector('#go').textContent = "changed after expiry"
+                return reply.token
+              }
+              const token = await expired("consume")
+              const retained = resources()
+              const foreignFinish = await command({ command: "finish", session: "consume", operation: "other" })
+              const foreign = await command({ command: "resume", session: "consume", operation: "other", token, left: 0, decision: "continue" })
+              const wrongDocument = await command({ command: "resume", session: "consume", document: "other", token, left: 0, decision: "continue" })
+              const consumed = await command({ command: "resume", session: "consume", token, left: 0, decision: "continue" })
+              const replay = await command({ command: "resume", session: "consume", token, left: 0, decision: "continue" })
+              const afterConsumption = resources()
+              document.querySelector('#go').textContent = "actual"
+              const waiting = await command({ command: "start", session: "pending", budget: 100, request })
+              const pending = command({ command: "resume", session: "pending", token: waiting.token, left: 100, decision: "continue" })
+              globalThis.engineTestAdvance(100)
+              const stopped = await pending
+              const finished = await command({ command: "finish", session: "pending" })
+              const finishedReplay = await command({ command: "resume", session: "pending", token: waiting.token, left: 0, decision: "continue" })
+              const afterFinish = resources()
+              const canceledToken = await expired("cancel")
+              await command({ command: "cancel", session: "cancel" })
+              const canceled = await command({ command: "resume", session: "cancel", token: canceledToken, left: 0, decision: "continue" })
+              const afterCancel = resources()
+              const departedToken = await expired("depart")
+              dispatchEvent(new Event("pagehide"))
+              const departed = await command({ command: "resume", session: "depart", token: departedToken, left: 0, decision: "continue" })
+              const afterDeparture = resources()
+              const abandonedToken = await expired("abandon")
+              globalThis.engineTestAdvance(30000)
+              const afterRetention = resources()
+              const abandoned = await command({ command: "resume", session: "abandon", token: abandonedToken, left: 0, decision: "continue" })
+              return JSON.stringify({ retained, foreignFinish, foreign, wrongDocument, consumed, replay, afterConsumption,
+                stopped, finished, finishedReplay, afterFinish, canceled, afterCancel, departed, afterDeparture, abandoned, afterRetention })
+            `
+            )
+            assert.deepStrictEqual(result.retained, [1, 0, 0, 1])
+            assert.strictEqual(result.consumed._tag, "Done")
+            assert.strictEqual(result.consumed.response.observed, "actual")
+            assert.isFalse(result.consumed.response.passed)
+            assert.isTrue(result.stopped.retained)
+            assert.strictEqual(result.finished.response.observed, "actual")
+            for (
+              const key of [
+                "foreignFinish",
+                "foreign",
+                "wrongDocument",
+                "replay",
+                "finishedReplay",
+                "canceled",
+                "departed",
+                "abandoned"
+              ]
+            ) {
+              assert.strictEqual(result[key]._tag, "Disposed", key)
+            }
+            for (const key of ["afterConsumption", "afterFinish", "afterCancel", "afterDeparture", "afterRetention"]) {
+              assert.deepStrictEqual(result[key], [0, 0, 0, 0], key)
+            }
+          }), timeout)
+        it.effect("cooperative abandoned terminal storage is bounded by count and serialized size", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, "<div id=\"go\">actual</div>", controlledCooperativeClock)
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              const request = { op: "expect", steps: [], cap: 1000, expectation: { _tag: "Title", expected: { _tag: "String", value: "expected", exact: true } } }
+              const tokens = []
+              for (let index = 0; index < 65; index++) {
+                const session = "count-" + index
+                const reply = await command({ command: "start", session, budget: 100, request })
+                tokens.push(reply.token)
+                globalThis.engineTestAdvance(100)
+              }
+              const oldest = await command({ command: "resume", session: "count-0", token: tokens[0], left: 0, decision: "continue" })
+              const newest = await command({ command: "resume", session: "count-64", token: tokens[64], left: 0, decision: "continue" })
+              dispatchEvent(new Event("pagehide"))
+              document.title = "x".repeat(300000)
+              const large = []
+              for (let index = 0; index < 2; index++) {
+                const session = "size-" + index
+                let reply = await command({ command: "start", session, budget: 100, request })
+                reply = await command({ command: "resume", session, token: reply.token, left: 100, decision: "continue" })
+                large.push(reply.token)
+                globalThis.engineTestAdvance(100)
+              }
+              const evicted = await command({ command: "resume", session: "size-0", token: large[0], left: 0, decision: "continue" })
+              const kept = await command({ command: "resume", session: "size-1", token: large[1], left: 0, decision: "continue" })
+              document.title = "x".repeat(600000)
+              let oversized = await command({ command: "start", session: "oversized", budget: 100, request })
+              oversized = await command({ command: "resume", session: "oversized", token: oversized.token, left: 100, decision: "continue" })
+              globalThis.engineTestAdvance(100)
+              oversized = await command({ command: "resume", session: "oversized", token: oversized.token, left: 0, decision: "continue" })
+              return JSON.stringify({ oldest, newest, evicted, oversized, keptTag: kept._tag, observedLength: kept.response?.observed.length,
+                resources: Object.values(globalThis.engineTestResources).map((set) => set.size) })
+            `
+            )
+            assert.strictEqual(result.oldest._tag, "Disposed")
+            assert.strictEqual(result.newest._tag, "Done")
+            assert.strictEqual(result.evicted._tag, "Disposed")
+            assert.strictEqual(result.oversized._tag, "Disposed")
+            assert.strictEqual(result.keptTag, "Done")
+            assert.strictEqual(result.observedLength, 300000)
+            assert.deepStrictEqual(result.resources, [0, 0, 0, 0])
+          }), timeout)
+        it.effect("cooperative runtime probes a top-document trigger while the target is cross-origin", () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const browser = BrowserImpl.layer((sink) =>
+              backend.connect(sink).pipe(Effect.map(({ adapter }) =>
+                adapter
+              ))
+            )
+            yield* Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const child = `${served.crossSite}/fixture?html=${encodeURIComponent("<button id=\"go\">Go</button>")}`
+              yield* page.goto(
+                `${served.origin}/fixture?html=${
+                  encodeURIComponent(
+                    `<div id="overlay">Overlay</div><iframe src="${child.replaceAll("&", "&amp;")}"></iframe>`
+                  )
+                }`
+              )
+              const target = page.frame(page.locator("iframe")).locator("#go") as LocatorImpl
+              const trigger = page.locator("#overlay") as LocatorImpl
+              let probes = 0
+              let removals = 0
+              const reply = yield* Effect.gen(function*() {
+                const record = yield* Operation.record
+                return yield* Runtime.sendCooperative(
+                  target.owner.runtime,
+                  target.owner.page,
+                  {
+                    op: "expect",
+                    steps: target.steps,
+                    expectation: { _tag: "Visible" },
+                    cap: 2000
+                  },
+                  record.id,
+                  record.budget.at,
+                  (routed, final) =>
+                    Effect.gen(function*() {
+                      assert.isFalse(final)
+                      const visible = yield* Runtime.send(
+                        trigger.owner.runtime,
+                        trigger.owner.page,
+                        { op: "visible", steps: trigger.steps },
+                        record.id,
+                        record.budget.at
+                      )
+                      assert.strictEqual(visible._tag, "Visible")
+                      const top = yield* Runtime.openState(trigger.owner.page, record.id)
+                      assert.notStrictEqual(routed.document, top.document.id)
+                      assert.strictEqual(routed.hops.length, 1)
+                      probes++
+                      if (visible._tag === "Visible" && visible.visible) {
+                        yield* page.evaluateInMainWorld(() =>
+                          document.querySelector("#overlay")!.setAttribute("hidden", "")
+                        )
+                        removals++
+                        return "invalidate" as const
+                      }
+                      return "continue" as const
+                    })
+                )
+              }).pipe(Operation.named("Test.cooperativeFrame"))
+              assert(!("_tag" in reply))
+              assert.strictEqual(reply.response._tag, "Expected")
+              if (reply.response._tag === "Expected") {
+                assert.isTrue(reply.response.passed)
+              }
+              assert.isAtLeast(probes, 1)
+              assert.strictEqual(removals, 1)
+            }).pipe(Effect.scoped, Effect.provide(browser))
+          }), timeout)
+        it.effect("cooperative runtime follows a navigation during a waiting round instead of failing", () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const browser = BrowserImpl.layer((sink) =>
+              backend.connect(sink).pipe(Effect.map(({ adapter }) =>
+                adapter
+              ))
+            )
+            yield* Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const next = `${served.origin}/fixture?html=${encodeURIComponent("<div id=\"done\">Done</div>")}`
+              // The page leaves while the engine waits; pagehide disposes the session, as a navigation does in
+              // ordinary dispatch, and the target must then be found again in the new document.
+              yield* page.goto(
+                `${served.origin}/fixture?html=${
+                  encodeURIComponent(
+                    `<div id="done" hidden>Done</div><script>setTimeout(() => { location.href = ${
+                      JSON.stringify(next)
+                    } }, 300)</script>`
+                  )
+                }`
+              )
+              const target = page.locator("#done") as LocatorImpl
+              const reply = yield* Effect.gen(function*() {
+                const record = yield* Operation.record
+                return yield* Runtime.sendCooperative(
+                  target.owner.runtime,
+                  target.owner.page,
+                  { op: "expect", steps: target.steps, expectation: { _tag: "Visible" }, cap: 2000 },
+                  record.id,
+                  record.budget.at,
+                  () =>
+                    Effect.succeed("continue" as const)
+                )
+              }).pipe(Operation.named("Test.cooperativeNavigation"), Effect.result)
+              assert(reply._tag === "Success", JSON.stringify(reply))
+              assert(!("_tag" in reply.success))
+              assert.strictEqual(reply.success.response._tag, "Expected")
+              if (reply.success.response._tag === "Expected") {
+                assert.isTrue(reply.success.response.passed)
+              }
+            }).pipe(Effect.scoped, Effect.provide(browser))
+          }), timeout)
+        it.effect("owns viewport observers only during requested rounds and releases them independently", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div id="go" style="position:absolute;top:100000px;width:100px;height:100px"></div>`,
+              `function() {
+                globalThis.viewportActive = 0;
+                globalThis.viewportCreated = 0;
+                const active = new Set();
+                const { observe, disconnect } = IntersectionObserver.prototype;
+                IntersectionObserver.prototype.observe = function(element) {
+                  if (!active.has(this)) globalThis.viewportCreated++;
+                  active.add(this);
+                  globalThis.viewportActive = active.size;
+                  observe.call(this, element);
+                };
+                IntersectionObserver.prototype.disconnect = function() {
+                  active.delete(this);
+                  globalThis.viewportActive = active.size;
+                  disconnect.call(this);
+                };
+              }`
+            )
+            yield* send({ op: "count", steps: [] })
+            const result = yield* call(
+              `async function() {
+              const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})];
+              const unused = globalThis.viewportCreated;
+              const request = { op: 'expect', steps: [{ _tag: 'Css', selector: '#go' }],
+                expectation: { _tag: 'Viewport', ratio: 0, inViewport: true }, cap: 10000 };
+              const first = engine.run(JSON.stringify({ ...request, token: 'first' }));
+              const second = engine.run(JSON.stringify({ ...request, token: 'second' }));
+              const during = globalThis.viewportActive;
+              await engine.run(JSON.stringify({ op: 'expectStop', token: 'first' }));
+              await first;
+              const remaining = globalThis.viewportActive;
+              await engine.run(JSON.stringify({ op: 'expectStop', token: 'second' }));
+              await second;
+              const stopped = globalThis.viewportActive;
+              await engine.run(JSON.stringify({ ...request, cap: 100, token: 'timeout' }));
+              const timedOut = globalThis.viewportActive;
+              await engine.run(JSON.stringify({ ...request, token: 'success', expectation: {
+                ...request.expectation, inViewport: false
+              } }));
+              return JSON.stringify({ unused, during, remaining, stopped, timedOut, success: globalThis.viewportActive });
+            }`,
+              []
+            )
+            assert(result._tag === "Value")
+            assert(result.value.type === "string")
+            assert.deepStrictEqual(JSON.parse(result.value.value), {
+              unused: 0,
+              during: 2,
+              remaining: 1,
+              stopped: 0,
+              timedOut: 0,
+              success: 0
+            })
+          }), timeout)
+
+        it.effect("returns a viewport round at its first complete observation after a provisional one", () =>
+          Effect.gen(function*() {
+            // The rounds' caps run on a clock only the test advances; frames and observers are the browser's
+            const { call } = yield* open(backend, "<div id=\"target\">Target</div>", controlledCooperativeClock)
+            const result = yield* call(
+              `async function() {
+              const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})];
+              const request = { op: 'expect', steps: [{ _tag: 'Css', selector: '#target' }],
+                expectation: { _tag: 'Viewport', ratio: 0, inViewport: false } };
+              const frames = (count) => new Promise((resume) => {
+                const next = () => count-- > 0 ? requestAnimationFrame(next) : resume();
+                next();
+              });
+              const settle = (round) => Promise.race([
+                round.then((text) => JSON.parse(text)),
+                frames(10).then(() => 'held')
+              ]);
+              const zero = engine.run(JSON.stringify({ ...request, cap: 0 }));
+              globalThis.engineTestAdvance(0);
+              const first = JSON.parse(await zero);
+              // A round told its last observation was provisional answers once the observer has
+              const pending = engine.run(JSON.stringify({ ...request, cap: 60000, token: 'pending', provisional: true }));
+              const second = await settle(pending);
+              if (second === 'held') await engine.run(JSON.stringify({ op: 'expectStop', token: 'pending' }));
+              // Any other round still waits out its cap for the expectation to hold
+              const held = engine.run(JSON.stringify({ ...request, cap: 60000, token: 'held' }));
+              const third = await settle(held);
+              globalThis.engineTestAdvance(60000);
+              return JSON.stringify({ first, second, third, released: JSON.parse(await held) });
+            }`,
+              []
+            )
+            assert(result._tag === "Value")
+            assert(result.value.type === "string")
+            assert.deepStrictEqual(JSON.parse(result.value.value), {
+              first: { _tag: "Expected", passed: false, observed: { matches: 1 }, changed: false, provisional: true },
+              second: { _tag: "Expected", passed: false, observed: { matches: 1, ratio: 1 }, changed: false },
+              third: "held",
+              released: { _tag: "Expected", passed: false, observed: { matches: 1, ratio: 1 }, changed: true }
+            })
+          }), timeout)
+
+        for (const publicExpectation of [false, true]) {
+          const name = `${
+            publicExpectation ? "public expectation" : "ordinary runtime"
+          } follows a navigation during a waiting round`
+          isolated.add(name)
+          it.effect(
+            name,
+            () =>
+              Effect.gen(function*() {
+                const served = yield* site
+                const browser = BrowserImpl.layer((sink) =>
+                  backend.connect(sink).pipe(Effect.map(({ adapter }) =>
+                    adapter
+                  ))
+                )
+                yield* Effect.gen(function*() {
+                  const page = yield* Browser.newPage()
+                  const next = `${served.origin}/fixture?html=${encodeURIComponent("<div id=\"done\">Done</div>")}`
+                  // Replace the document while the engine is waiting for the hidden target.
+                  yield* page.goto(
+                    `${served.origin}/fixture?html=${
+                      encodeURIComponent(
+                        `<div id="done" hidden>Done</div><script>setTimeout(() => { location.href = ${
+                          JSON.stringify(next)
+                        } }, 300)</script>`
+                      )
+                    }`
+                  )
+                  if (publicExpectation) {
+                    yield* page.locator("#done").pipe(Expect.toBeVisible)
+                    return
+                  }
+                  const target = page.locator("#done") as LocatorImpl
+                  const reply = yield* Effect.gen(function*() {
+                    const record = yield* Operation.record
+                    return yield* Runtime.send(
+                      target.owner.runtime,
+                      target.owner.page,
+                      { op: "expect", steps: target.steps, expectation: { _tag: "Visible" }, cap: 2000 },
+                      record.id,
+                      record.budget.at
+                    )
+                  }).pipe(Operation.named("Test.ordinaryNavigation"), Effect.result)
+                  assert(reply._tag === "Success", JSON.stringify(reply))
+                  assert.strictEqual(reply.success._tag, "Expected")
+                  if (reply.success._tag === "Expected") {
+                    assert.isTrue(reply.success.passed)
+                  }
+                }).pipe(Effect.scoped, Effect.provide(browser))
+              }),
+            timeout
+          )
+        }
+        it.effect("returns bounded rendering timing evidence with an ordinary action response", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, "<button id=\"go\">Go</button>")
+            const result = yield* call(Engine.run, [string(JSON.stringify(point(0)))])
+            assert(result._tag === "Value")
+            assert(result.value.type === "string")
+            const response = JSON.parse(result.value.value)
+            assert.strictEqual(response._tag, "Ready")
+            assert.isAtLeast(response.__rendering.events.length, 1)
+            assert.isAtMost(response.__rendering.events.length, 32)
+            assert.strictEqual(response.__rendering.events[0].winner, "callback")
+            assert.strictEqual(response.__rendering.events[0].clock, "page-performance-ms")
+            assert.isNumber(response.__rendering.events[0].callback)
+            const extension = yield* call(
+              `() => Object.prototype.hasOwnProperty.call(
+              globalThis, Symbol.for("@usestrider/browser/engine/cooperative/1")
+            )`,
+              []
+            )
+            assert(extension._tag === "Value" && extension.value.type === "boolean")
+            assert.isFalse(extension.value.value)
+          }), timeout)
         for (const state of ["pressed", "expanded", "selected"] as const) {
           it.effect(`includes ASCII case-insensitive ${state} in snapshots as in role filters`, () =>
             Effect.gen(function*() {
@@ -166,6 +1898,41 @@ export const engine = (backend: Backend) =>
               assert.include(snapshot.root.children[0]!.states, state)
             }), timeout)
         }
+
+        it.effect("keeps a node's sole text child at the depth limit, and no mixed children", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<ul><li>Sole <b>text</b></li><li>Mixed <button>Go</button></li></ul>`
+            )
+            const shape = (node: Engine.SnapNode): unknown => ({
+              role: node.role.role,
+              ...(node.name._tag === "None" ? {} : { name: node.name.value }),
+              children: node.children.map(shape)
+            })
+            const list = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "ul" }],
+              interactivity: false,
+              depth: 1
+            })
+            assert(list._tag === "Snapshot")
+            assert.deepStrictEqual(shape(list.root), {
+              role: "list",
+              children: [
+                { role: "listitem", children: [{ role: "text", name: "Sole text", children: [] }] },
+                { role: "listitem", children: [] }
+              ]
+            })
+            // The document's root at depth 0 is cut the same way
+            const mixed = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: 0 })
+            assert(mixed._tag === "Snapshot")
+            assert.deepStrictEqual(mixed.root.children, [])
+            yield* call(`() => { document.body.innerHTML = "Only <i>text</i>" }`, [])
+            const sole = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: 0 })
+            assert(sole._tag === "Snapshot")
+            assert.deepStrictEqual(sole.root.children.map(shape), [{ role: "text", name: "Only text", children: [] }])
+          }), timeout)
 
         it.effect("uses native option selection before aria-selected in snapshots as in role filters", () =>
           Effect.gen(function*() {
@@ -331,14 +2098,18 @@ export const engine = (backend: Backend) =>
                 globalThis.fieldReads = 0
                 globalThis.editabilityReads = 0
                 const heading = document.querySelector("h2")
-                const editable = heading.isContentEditable
-                Object.defineProperty(heading, "isContentEditable", { get() { globalThis.editabilityReads++; return editable } })
+                const editable = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "isContentEditable")
+                Object.defineProperty(HTMLElement.prototype, "isContentEditable", {
+                  ...editable, get() { if (this === heading) globalThis.editabilityReads++; return editable.get.call(this) }
+                })
                 const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, "assignedSlot")
                 Object.defineProperty(Element.prototype, "assignedSlot", {
                   ...descriptor, get() { globalThis.fieldReads++; return descriptor.get.call(this) }
                 })
               }`
             )
+            // Ordinary snapshots read assigned slots too, for the flat tree: field ancestry is what a masking one adds
+            let ordinaryReads: number | undefined
             for (const provenance of [false, true, false, true]) {
               yield* call(`() => { globalThis.fieldReads = 0; globalThis.editabilityReads = 0 }`, [])
               const response = yield* send(
@@ -353,8 +2124,11 @@ export const engine = (backend: Backend) =>
               const reads = yield* call(`() => String(globalThis.fieldReads)`, [])
               assert(reads._tag === "Value" && reads.value.type === "string")
               if (provenance) {
-                assert.isAbove(Number(reads.value.value), 0)
-              } else assert.strictEqual(Number(reads.value.value), 0)
+                assert.isAbove(Number(reads.value.value), ordinaryReads!)
+              } else {
+                ordinaryReads ??= Number(reads.value.value)
+                assert.strictEqual(Number(reads.value.value), ordinaryReads)
+              }
               const classifications = yield* call(`() => String(globalThis.editabilityReads)`, [])
               assert(classifications._tag === "Value" && classifications.value.type === "string")
               if (provenance) {
@@ -401,6 +2175,31 @@ export const engine = (backend: Backend) =>
             })
             assert.deepStrictEqual(nodes[0]!.name, { _tag: "Accessible", value: "Article" })
           }), timeout)
+
+        it.effect("reports accessible-name mismatches and cardinality on an immediate check", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button id="named" aria-label="Updated"></button><button class="many">One</button><button class="many">Two</button>`
+            )
+            for (
+              const [selector, expected, observed] of [
+                ["#named", { _tag: "String", value: "updated", exact: true }, "Updated"],
+                ["#named", { _tag: "RegExp", source: "updated", flags: "" }, "Updated"],
+                ["#named", { _tag: "RegExp", source: "Updated  ", flags: "" }, "Updated"],
+                ["#missing", { _tag: "String", value: "", exact: true }, { matches: 0 }],
+                [".many", { _tag: "RegExp", source: "One", flags: "" }, { matches: 2 }]
+              ] as const
+            ) {
+              const response = yield* send({
+                op: "expect",
+                steps: [{ _tag: "Css", selector }],
+                cap: 0,
+                expectation: { _tag: "AccessibleName", expected, ignoreCase: false }
+              })
+              assert.deepStrictEqual(response, { _tag: "Expected", passed: false, observed, changed: false })
+            }
+          }))
 
         it.effect("tracks chosen name contributions from fields without tainting public labels", () =>
           Effect.gen(function*() {
@@ -634,6 +2433,8 @@ export const engine = (backend: Backend) =>
               ),
               [
                 { _tag: "Inferred", role: "editable", evidence: ["password"] },
+                // The label holds text of its own, so it is a generic node over the input
+                { _tag: "Aria", role: "generic" },
                 { _tag: "Inferred", role: "editable", evidence: ["password"] }
               ]
             )
@@ -645,7 +2446,7 @@ export const engine = (backend: Backend) =>
             const rendered = Engine.renderText(response.root)
             assert.notInclude(rendered, "private-unlabeled")
             assert.notInclude(rendered, "private-labeled")
-            assert.strictEqual(nodes.length, 2, rendered)
+            assert.strictEqual(nodes.length, 3, rendered)
             assert.isTrue(
               nodes.some((node) =>
                 node.name._tag === "Accessible" && node.name.value === "Account password"
@@ -761,6 +2562,7 @@ export const engine = (backend: Backend) =>
               ...point(0),
               cap: 100,
               checks: {
+                rendered: true,
                 visible: false,
                 enabled: false,
                 editable: false,
@@ -798,6 +2600,72 @@ export const engine = (backend: Backend) =>
             })
             assert(response._tag === "Ready", JSON.stringify(response))
             assert.deepStrictEqual(response.point, { x: 58, y: 76 })
+          }), timeout)
+
+        it.effect("scrolls explicit positions to whole viewport pixels inside the visible interval", () =>
+          Effect.gen(function*() {
+            // Six cases on one page:
+            // 1. Odd-sized scroller [10, 211): (low + high) / 2 = 110.5 snaps to whole pixel 111.
+            // 2. 1 px visible slit [0, 1): Math.round(0.5) = 1 would overshoot, so it falls back to 0.
+            // 3. Cover alignment (scrollAside) on an odd-sized scroller [230, 431) x [10, 211): initial point (280, 60)
+            //    and "end" alignment (430, 210) are covered, so "center" snaps (330.5, 110.5) to (331, 111).
+            // 4. Initial scroll with frameOrigin (10.5, 10.5): page centre 110.5 + 10.5 = 121 lands at local 110.5
+            //    (using .5 offsets so integer-scroll backends reach the exact local .5 target).
+            // 5. Already-exposed point with frameOrigin (10.5, 10.5) at local (110, 110) (page 120.5) does not scroll.
+            // 6. Cover alignment (scrollAside) with frameOrigin (10.5, 10.5): initial (280.5, 60.5) and "end"
+            //    (430.5, 210.5, page 441/221) are covered, so "center" lands at local (330.5, 110.5) (page 341/121).
+            const { send } = yield* open(
+              backend,
+              `<style>
+                body { margin: 0 }
+                .box { position: fixed; overflow: hidden }
+                .big { width: 6000px; height: 6000px }
+                .cover { position: fixed; z-index: 1 }
+              </style>
+              <div class="box" style="left:10px;top:10px;width:201px;height:201px"><div id="odd" class="big"></div></div>
+              <div class="box" style="left:-199px;top:230px;width:200px;height:50px"><div id="slit" class="big"></div></div>
+              <div id="coverBox" class="box" style="left:230px;top:10px;width:201px;height:201px"><div id="covered" class="big"></div></div>
+              <div class="cover" style="left:230px;top:10px;width:80px;height:80px"></div>
+              <div class="cover" style="left:420px;top:200px;width:15px;height:15px"></div>
+              <script>coverBox.scrollTo(1850, 1860)</script>`
+            )
+            const act = (
+              selector: string,
+              position: { readonly x: number; readonly y: number },
+              frameOrigin?: { readonly x: number; readonly y: number }
+            ) =>
+              send({
+                ...point(0),
+                steps: [{ _tag: "Css", selector }],
+                ...(frameOrigin === undefined ? {} : { frameOrigin }),
+                action: { _tag: "Point", position, guard: false }
+              })
+
+            const odd = yield* act("#odd", { x: 1900, y: 1910 })
+            assert(odd._tag === "Ready", JSON.stringify(odd))
+            assert.deepStrictEqual(odd.point, { x: 111, y: 111 })
+
+            const slit = yield* act("#slit", { x: 1900, y: 20 })
+            assert(slit._tag === "Ready", JSON.stringify(slit))
+            assert.deepStrictEqual(slit.point, { x: 0, y: 250 })
+
+            const covered = yield* act("#covered", { x: 1900, y: 1910 })
+            assert(covered._tag === "Ready", JSON.stringify(covered))
+            assert.deepStrictEqual(covered.point, { x: 331, y: 111 })
+
+            const frameOdd = yield* act("#odd", { x: 3900.5, y: 3910.5 }, { x: 10.5, y: 10.5 })
+            assert(frameOdd._tag === "Ready", JSON.stringify(frameOdd))
+            assert.strictEqual(frameOdd.scrolled, true)
+            assert.deepStrictEqual(frameOdd.point, { x: 110.5, y: 110.5 })
+
+            const exposed = yield* act("#odd", { x: 3900, y: 3910 }, { x: 10.5, y: 10.5 })
+            assert(exposed._tag === "Ready", JSON.stringify(exposed))
+            assert.strictEqual(exposed.scrolled, false)
+            assert.deepStrictEqual(exposed.point, { x: 110, y: 110 })
+
+            const frameCovered = yield* act("#covered", { x: 1849.5, y: 1859.5 }, { x: 10.5, y: 10.5 })
+            assert(frameCovered._tag === "Ready", JSON.stringify(frameCovered))
+            assert.deepStrictEqual(frameCovered.point, { x: 330.5, y: 110.5 })
           }), timeout)
 
         it.effect("revalidates fresh stability without another rendering wait", () =>
@@ -897,6 +2765,84 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(yield* framesRead(call), 4)
           }), timeout)
 
+        for (const stable of [0, 2]) {
+          it.effect(`checks immediately with rendered off and retains ${stable} stability frames`, () =>
+            Effect.gen(function*() {
+              const { call, send } = yield* open(backend, `<button id="go">Go</button>`, countFrames())
+              const request = point(stable)
+              const response = yield* send({ ...request, checks: { ...request.checks, rendered: false } })
+              assert(response._tag === "Ready", JSON.stringify(response))
+              assert.strictEqual(yield* framesRead(call), stable)
+            }), timeout)
+        }
+
+        it.effect("retains the readiness reason without a rendering hint when rendered is off", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button id="go" disabled>Go</button>`,
+              "() => { globalThis.requestAnimationFrame = () => 0 }"
+            )
+            const request = point(0)
+            const response = yield* send({ ...request, cap: 100, checks: { ...request.checks, rendered: false } })
+            assert(response._tag === "NotReady", JSON.stringify(response))
+            assert.strictEqual(response.reason._tag, "Disabled")
+            assert(
+              !response.history.some((reason) =>
+                reason._tag === "NoRenderingOpportunity"
+              )
+            )
+          }), timeout)
+
+        it.effect("retains established instability as reportable evidence", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<button id=\"go\">Go</button>",
+              countFrames(
+                "document.getElementById(\"go\").style.marginLeft = (globalThis.engineTestFrames % 2 ? 10 : 20) + \"px\""
+              )
+            )
+            const response = yield* send(point(2))
+            assert(response._tag === "NotReady")
+            assert.strictEqual(response.checked, true)
+            assert.deepStrictEqual(response.reason, { _tag: "NotStable" })
+            assert.deepStrictEqual(response.history, [{ _tag: "NotStable" }])
+          }), timeout)
+
+        it.effect("does not report a stability baseline with rendered off when frames never arrive", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button id="go">Go</button>`,
+              "() => { globalThis.requestAnimationFrame = () => 0 }"
+            )
+            const request = point(2)
+            const response = yield* send({ ...request, cap: 100, checks: { ...request.checks, rendered: false } })
+            assert(response._tag === "NotReady", JSON.stringify(response))
+            assert.strictEqual(response.reason._tag, "NotStable")
+            assert.isFalse(response.checked)
+            assert.deepStrictEqual(response.history, [])
+            assert(
+              !response.history.some((reason) =>
+                reason._tag === "NoRenderingOpportunity"
+              )
+            )
+          }), timeout)
+
+        it.effect("waits for a frame to retry current layout with rendered off", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<button id="go" disabled>Go</button>`,
+              countFrames("document.getElementById('go').disabled = false")
+            )
+            const request = point(0)
+            const response = yield* send({ ...request, checks: { ...request.checks, rendered: false } })
+            assert(response._tag === "Ready", JSON.stringify(response))
+            assert.strictEqual(yield* framesRead(call), 1)
+          }), timeout)
+
         it.effect("still waits for rendering when stability is disabled", () =>
           Effect.gen(function*() {
             const { call, send } = yield* open(backend, `<button id="go">Go</button>`, countFrames())
@@ -915,6 +2861,226 @@ export const engine = (backend: Backend) =>
             const response = yield* send({ ...point(2), cap: 100 })
             assert(response._tag === "NotReady", JSON.stringify(response))
             assert.strictEqual(response.reason._tag, "NoRenderingOpportunity")
+          }), timeout)
+
+        const measure = (stable: number): Extract<Engine.Request, { op: "act" }> => ({
+          op: "act",
+          steps: [{ _tag: "Css", selector: "#go" }],
+          checks: {
+            ...all,
+            rendered: false,
+            enabled: false,
+            notInert: false,
+            inViewport: false,
+            receivesPointer: false,
+            stable
+          },
+          cap: 1000,
+          action: { _tag: "Measure" },
+          apply: false
+        })
+
+        it.effect("measures a still element on a timer when its document renders no frame", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button id="go" style="position:absolute;left:10px;top:20px;width:30px;height:40px">Go</button>`,
+              "() => { globalThis.requestAnimationFrame = () => 0 }"
+            )
+            const response = yield* send(measure(2))
+            assert(response._tag === "Ready", JSON.stringify(response))
+            assert.deepInclude(response.box?.rect, { x: 10, y: 20, width: 30, height: 40 })
+          }), timeout)
+
+        it.effect("doesn't measure an element a timer keeps moving when its document renders no frame", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button id="go" style="position:absolute;left:10px;top:20px">Go</button>`,
+              `() => {
+                globalThis.requestAnimationFrame = () => 0
+                let left = 10
+                setInterval(() => { document.getElementById("go").style.left = (left += 1) + "px" }, 30)
+              }`
+            )
+            const response = yield* send(measure(2))
+            assert(response._tag === "NotReady", JSON.stringify(response))
+            assert.deepStrictEqual(response.reason, { _tag: "NotStable" })
+          }), timeout)
+
+        it.effect("doesn't shorten a measure's timer interval at a round boundary", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              `<button id="go">Go</button>`,
+              `() => {
+                (${controlledCooperativeClock})()
+                globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
+              }`
+            )
+            const result = yield* call(
+              `async (json) => {
+                const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+                let response
+                engine.run(json).then(value => { response = JSON.parse(value) })
+                const advance = async (ms) => {
+                  globalThis.engineTestAdvance(ms)
+                  for (let i = 0; i < 20; i++) await Promise.resolve()
+                }
+                await advance(100)
+                await advance(50)
+                const early = response?._tag ?? "Pending"
+                // A sample at 200 ms would observe this movement; one at 150 ms misses it.
+                document.getElementById("go").style.marginLeft = "10px"
+                await advance(50)
+                return early
+              }`,
+              [string(JSON.stringify({ ...measure(2), cap: 150 }))]
+            )
+            assert(result._tag === "Value" && result.value.type === "string")
+            assert.notStrictEqual(result.value.value, "Ready", "two 100 ms intervals have not elapsed")
+          }), timeout)
+
+        it.effect("keeps independent measure samples when captures alternate rounds", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              `<button id="go">Go</button>`,
+              `() => {
+                (${controlledCooperativeClock})()
+                globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
+              }`
+            )
+            const result = yield* call(
+              `async (json) => {
+                const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+                const request = JSON.parse(json)
+                const ready = new Set()
+                const samples = {}
+                for (let round = 0; round < 4; round++) {
+                  for (const capture of ["first", "second"]) {
+                    if (ready.has(capture)) continue
+                    let response
+                    engine.run(JSON.stringify({ ...request, samples: samples[capture] })).then(value => {
+                      response = JSON.parse(value)
+                    })
+                    for (let sample = 0; sample < 10; sample++) {
+                      globalThis.engineTestAdvance(100)
+                      for (let i = 0; i < 20; i++) await Promise.resolve()
+                    }
+                    samples[capture] = response?.samples
+                    if (response?._tag === "Ready") ready.add(capture)
+                  }
+                }
+                return ready.size
+              }`,
+              [string(JSON.stringify(measure(20)))]
+            )
+            assert(result._tag === "Value" && result.value.type === "number")
+            assert.strictEqual(result.value.value, 2, "both captures must accumulate their own stable samples")
+          }), timeout)
+
+        it.effect("keeps active capture samples when more than 32 captures overlap", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              `<button id="go">Go</button>`,
+              `() => {
+                (${controlledCooperativeClock})()
+                globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
+              }`
+            )
+            const result = yield* call(
+              `async (json) => {
+                const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+                const request = JSON.parse(json)
+                const ready = new Set()
+                const samples = []
+                for (let round = 0; round < 4; round++) {
+                  const pending = []
+                  for (let capture = 0; capture < 33; capture++) {
+                    if (ready.has(capture)) continue
+                    pending.push(engine.run(JSON.stringify({ ...request, samples: samples[capture] })).then(value => {
+                      const response = JSON.parse(value)
+                      samples[capture] = response.samples
+                      if (response._tag === "Ready") ready.add(capture)
+                    }))
+                  }
+                  for (let sample = 0; sample < 10; sample++) {
+                    globalThis.engineTestAdvance(100)
+                    for (let i = 0; i < 20; i++) await Promise.resolve()
+                  }
+                  await Promise.all(pending)
+                }
+                return ready.size
+              }`,
+              [string(JSON.stringify(measure(20)))]
+            )
+            assert(result._tag === "Value" && result.value.type === "number")
+            assert.strictEqual(result.value.value, 33, "active captures must retain their progress")
+          }), timeout)
+
+        // Two buttons with one box, so only which element the samples are of can tell them apart. A round runs 150 ms,
+        // time for two samples: one that goes on from another's two reads its third and answers Ready, and one that
+        // starts afresh answers NotReady with its own two.
+        const measurable = Effect.gen(function*() {
+          const { call } = yield* open(
+            backend,
+            ["go", "other"].map((id) =>
+              `<button id="${id}" style="position:absolute;left:10px;top:20px;width:30px;height:40px">Go</button>`
+            ).join(""),
+            `() => {
+              (${controlledCooperativeClock})()
+              globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
+            }`
+          )
+          return Effect.fnUntraced(function*(selector: string, samples?: Engine.MeasureSamples) {
+            const result = yield* call(
+              `async (json) => {
+                const pending = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})].run(json)
+                for (const ms of [100, 50]) {
+                  globalThis.engineTestAdvance(ms)
+                  for (let i = 0; i < 20; i++) await Promise.resolve()
+                }
+                return await pending
+              }`,
+              [string(JSON.stringify({
+                ...measure(2),
+                steps: [{ _tag: "Css", selector }],
+                cap: 150,
+                ...(samples === undefined ? {} : { samples })
+              }))]
+            )
+            assert(result._tag === "Value" && result.value.type === "string")
+            return yield* Engine.decodeResponse(result.value.value)
+          })
+        })
+
+        it.effect("starts a measure afresh when its samples are of another element", () =>
+          Effect.gen(function*() {
+            const round = yield* measurable
+            const first = yield* round("#go")
+            assert(first._tag === "NotReady" && first.samples !== undefined, JSON.stringify(first))
+            assert.strictEqual((yield* round("#go", first.samples))._tag, "Ready")
+            const other = yield* round("#other", first.samples)
+            assert(other._tag === "NotReady", JSON.stringify(other))
+            assert.strictEqual(other.samples?.still, 2)
+            assert.notStrictEqual(other.samples?.element, first.samples.element)
+          }), timeout)
+
+        it.effect("starts a measure afresh when its samples are from another document's engine", () =>
+          Effect.gen(function*() {
+            // The first page closes before the second opens: raw engine cases have one page at a time
+            const before = yield* Effect.scoped(Effect.flatMap(measurable, (round) =>
+              round("#go")))
+            assert(before._tag === "NotReady" && before.samples !== undefined, JSON.stringify(before))
+            const round = yield* measurable
+            // This engine has sampled an element of its own, the first it named, as the other's was
+            const own = yield* round("#go")
+            assert(own._tag === "NotReady" && own.samples !== undefined, JSON.stringify(own))
+            const after = yield* round("#go", before.samples)
+            assert(after._tag === "NotReady", JSON.stringify(after))
+            assert.strictEqual(after.samples?.still, 2)
           }), timeout)
 
         it.effect("filters role queries by native and ARIA states", () =>
@@ -997,7 +3163,7 @@ export const engine = (backend: Backend) =>
             yield* check("checkbox", true, 1)
             yield* check("checkbox", false, 3)
             yield* check("option", true, 0)
-            yield* check("option", false, 0)
+            yield* check("option", false, 4)
             yield* check("treeitem", false, 0)
             const read = yield* send({
               op: "read",
@@ -1291,6 +3457,1703 @@ export const engine = (backend: Backend) =>
             ])
           }), timeout)
 
+        it.effect("gives an svg the img role", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<svg data-t width="10" height="10"></svg>`)
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), ["img"])
+          }), timeout)
+
+        it.effect("makes an input a combobox only when its list names a datalist", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<input data-t list="choices"><datalist id="choices"><option value="a"></datalist>
+<input data-t list="missing">
+<input data-t type="search" list="other"><p id="other">Not a datalist</p>`
+            )
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), ["combobox", "textbox", "searchbox"])
+          }), timeout)
+
+        it.effect("keeps header and footer generic inside a sectioning element or its explicit role", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<header data-t>Site</header>
+<aside><footer data-t>Aside</footer></aside>
+<div role="main"><header data-t>Main</header></div>
+<div role="region" aria-label="R"><footer data-t>Region</footer></div>
+<article role="none"><header data-t>Not an article</header></article>`
+            )
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), [
+              "banner",
+              "generic",
+              "generic",
+              "generic",
+              "banner"
+            ])
+          }), timeout)
+
+        it.effect("keeps native sectioning when role tokens are unknown or empty", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<article role="foo"><header data-t>Article</header></article>
+<aside role=""><footer data-t>Aside</footer></aside>`
+            )
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), ["generic", "generic"])
+          }), timeout)
+
+        it.effect("reads table rows in a shadow root with descendants named rows", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div id="host"></div>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
+  '<table><tr id="rows"><th data-t>Alone<input name="rows"></th></tr></table>' +
+  '<table><tr><th data-t>Heading</th></tr><tr><td>Data</td></tr></table>';</script>`
+            )
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), [null, "columnheader"])
+          }), timeout)
+
+        it.effect("gives th its header role from scope, or from its row and table", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<table><tr><th data-t scope="colgroup">A</th><th data-t scope="rowgroup">B</th></tr></table>
+<table><tr><th data-t>Name</th><td>Ada</td></tr><tr><th>Born</th><td>1815</td></tr></table>
+<table><tr><th data-t>Alone</th></tr></table>
+<table><tr><th data-t>One</th><th>Two</th></tr><tr><td>1</td><td>2</td></tr></table>`
+            )
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), [
+              "columnheader",
+              "rowheader",
+              "rowheader",
+              null,
+              "columnheader"
+            ])
+          }), timeout)
+
+        it.effect(
+          "keeps img with an empty alt an img when it has a title, is focusable or has a global ARIA attribute",
+          () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(
+                backend,
+                `<span id="d">Described</span>
+<img data-t alt="">
+<img data-t alt="" title="Title">
+<img data-t alt="" tabindex="0">
+<img data-t alt="" aria-describedby="d">
+<img data-t alt="" aria-label="">`
+              )
+              assert.deepStrictEqual(rolesOf(yield* send(marked)), ["presentation", "img", "img", "img", "img"])
+            }),
+          timeout
+        )
+
+        it.effect("makes form and section landmarks only from aria-label or aria-labelledby", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<h2 id="h">News</h2>
+<form data-t title="Sign in"></form>
+<form data-t aria-label="Sign in"></form>
+<section data-t title="News"></section>
+<section data-t aria-labelledby="h"></section>`
+            )
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), [null, "form", "generic", "region"])
+          }), timeout)
+
+        it.effect("gives file inputs the button role and date and time inputs the textbox role", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<input data-t type="file">
+<input data-t type="date">
+<input data-t type="datetime-local">
+<input data-t type="time">
+<input data-t type="password">
+<input data-t type="color">`
+            )
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), [
+              "button",
+              "textbox",
+              "textbox",
+              "textbox",
+              null,
+              null
+            ])
+          }), timeout)
+
+        it.effect(
+          "finds the options of a closed select by role, named by their content, unless the select is hidden",
+          () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(
+                backend,
+                `<select id="shown"><option>Hi</option><option>&nbsp;HTML</option></select>
+<select style="display:none"><option>Gone</option></select>`
+              )
+              // A dropdown's options have no box, but they are in the accessibility tree while their select is
+              assert.strictEqual(count(yield* send({ op: "count", steps: [role("option")] })), 2)
+              assert.strictEqual(count(yield* send({ op: "count", steps: [role("option", text("HTML", true))] })), 1)
+              assert.strictEqual(count(yield* send({ op: "count", steps: [role("option", text("Gone"))] })), 0)
+              assert.strictEqual(count(yield* send({ op: "count", steps: [role("option", null, true)] })), 3)
+              const snapshot = yield* send({
+                op: "snapshot",
+                steps: [{ _tag: "Css", selector: "#shown" }],
+                interactivity: false,
+                depth: null
+              })
+              assert(snapshot._tag === "Snapshot")
+              assert.deepStrictEqual(
+                snapshot.root.children.map((child) => [child.role, child.name]),
+                [
+                  [{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Hi" }],
+                  [{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "HTML" }]
+                ]
+              )
+            }),
+          timeout
+        )
+
+        it.effect("names a closed select option from its descendant content", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>select, select::picker(select) { appearance: base-select }</style>
+<select><option><span>Rich</span></option></select>`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("option")] })), 1)
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [role("option", text("Rich", true))] })),
+              1
+            )
+          }), timeout)
+
+        it.effect("snapshots a closed select option nested in a picker container", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>select, select::picker(select) { appearance: base-select }</style>
+<select><div><option>Nested</option></div><optgroup style="visibility:hidden"><option style="visibility:visible">Revealed</option></optgroup></select>`
+            )
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [role("option", text("Nested", true))] })),
+              1
+            )
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [role("option", text("Revealed", true))] })),
+              1
+            )
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "select" }],
+              interactivity: false,
+              depth: null
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(
+              snapshot.root.children.map((child) => [child.role, child.name]),
+              [
+                [{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Nested" }],
+                [{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Revealed" }]
+              ]
+            )
+          }), timeout)
+
+        it.effect("omits skipped direct text and pseudo-elements from names and snapshots", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>
+.skip { content-visibility: hidden }
+.generated::before { content: "Before " }
+.generated::after { content: " After" }
+</style>
+<div class="skip generated" tabindex="0">Focusable</div>
+<button class="skip generated">Button</button>
+<div class="skip generated">Block</div>
+<button><span class="skip generated">Inline</span></button>
+<button class="skip generated" style="display:contents">Contents</button>
+<select><option class="skip">Option</option></select>`
+            )
+            const option = role("option", text("Option", true))
+            const query = (step: ReturnType<typeof role>) =>
+              send({ op: "count", steps: [step] }).pipe(Effect.map(count))
+            const namedOption = yield* query(option)
+            const hiddenOption = yield* query({ ...option, includeHidden: true })
+            const hiddenButton = yield* query(role("button", text("Before Button After", true), true))
+            const snapshots = yield* Effect.forEach([false, true], (interactivity) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+                assert(snapshot._tag === "Snapshot")
+                const summarize = (node: typeof snapshot.root): unknown => [
+                  node.role._tag === "Aria" ? node.role.role : node.role._tag,
+                  node.name._tag === "None" ? null : node.name.value,
+                  node.children.map(summarize)
+                ]
+                return snapshot.root.children.map(summarize)
+              }))
+            const children = [
+              ["button", null, []],
+              ["button", "Before Inline After", []],
+              ["button", "Before Contents After", []],
+              ["combobox", null, [["option", null, []]]]
+            ]
+            assert.deepStrictEqual(
+              { namedOption, hiddenOption, hiddenButton, snapshots },
+              {
+                namedOption: 0,
+                hiddenOption: 1,
+                hiddenButton: 1,
+                snapshots: [children, [["Inferred", null, []], ...children]]
+              }
+            )
+          }), timeout)
+
+        it.effect("retains hidden references and visible owned content when rendering is skipped", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>.skip { content-visibility: hidden }</style>
+<div id="shown" class="skip">Skipped label</div>
+<div class="skip"><div id="hidden" class="skip">Hidden <span>label</span></div></div>
+<button data-t aria-labelledby="shown" aria-label="Fallback"></button>
+<button data-t aria-labelledby="hidden"></button>
+<button data-t id="owner" class="skip" aria-owns="owned">Skipped owner text</button>
+<strong id="owned">Owned text</strong>`
+            )
+            const names = namesOf(yield* send(marked))
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "#owner" }],
+              interactivity: false,
+              depth: null
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(
+              [
+                names,
+                snapshot.root.children.map((child) =>
+                  child.role
+                )
+              ],
+              [["Fallback", "Hidden label", "Owned text"], [{ _tag: "Aria", role: "strong" }]]
+            )
+          }), timeout)
+
+        it.effect("reads the table cell and caption contents that the browser renders", () =>
+          Effect.gen(function*() {
+            const { adapter, send } = yield* open(
+              backend,
+              `<style>
+caption, td { content-visibility: hidden }
+.generated caption::before { content: "Generated caption" }
+.generated td::after { content: "Generated cell" }
+</style>
+<table data-t>
+  <caption>Direct caption</caption>
+  <tr><td data-t>Direct cell</td><td aria-label="Labelled cell">Direct snapshot text</td></tr>
+</table>
+<table data-t class="generated">
+  <caption></caption>
+  <tr><td data-t></td><td aria-label="Labelled cell"></td></tr>
+</table>`
+            )
+            const chromium = adapter.info.protocol === "cdp"
+            const caption = (value: string) =>
+              chromium ? value : ""
+            const cell = (value: string) =>
+              chromium ? "" : value
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const entries = (node: typeof snapshot.root): Array<readonly [string, string]> => {
+              const children = node.children.flatMap(entries)
+              if (node.role._tag !== "Aria" || !["table", "caption", "cell", "text"].includes(node.role.role)) {
+                return children
+              }
+              return [[node.role.role, node.name._tag === "None" ? "" : node.name.value], ...children]
+            }
+            assert.deepStrictEqual(
+              [namesOf(yield* send(marked)), entries(snapshot.root)],
+              [
+                [caption("Direct caption"), cell("Direct cell"), caption("Generated caption"), cell("Generated cell")],
+                [
+                  ["table", caption("Direct caption")],
+                  ["caption", ""],
+                  ...(chromium ? [["text", "Direct caption"]] : []),
+                  ["cell", cell("Direct cell")],
+                  ["cell", "Labelled cell"],
+                  ...(chromium ? [] : [["text", "Direct snapshot text"]]),
+                  ["table", caption("Generated caption")],
+                  ["caption", ""],
+                  ...(chromium ? [["text", "Generated caption"]] : []),
+                  ["cell", cell("Generated cell")],
+                  ["cell", "Labelled cell"],
+                  ...(chromium ? [] : [["text", "Generated cell"]])
+                ]
+              ]
+            )
+          }), timeout)
+
+        it.effect("reads skipped content by whether the box is atomic, not by its computed display alone", () =>
+          Effect.gen(function*() {
+            // A button is an atomic inline box even when its computed display stays inline, so its contents are
+            // skipped; an inline list item is a non-atomic inline box, so its contents render.
+            const { adapter, send } = yield* open(
+              backend,
+              `<style>.skip { content-visibility: hidden }</style>
+<button data-t class="skip" style="display:inline">Inline button</button>
+<button data-t><span class="skip" style="display:inline list-item">List item</span></button>
+<button data-t class="skip" style="display:inline; appearance:none">Styled button</button>
+<select class="skip" style="display:inline"><option>Inline select option</option></select>`
+            )
+            assert.deepStrictEqual(
+              [
+                namesOf(yield* send(marked)),
+                count(yield* send({ op: "count", steps: [role("option", text("Inline select option"))] }))
+              ],
+              [["", "List item", adapter.info.protocol === "webkit" ? "Styled button" : ""], 0]
+            )
+          }), timeout)
+
+        it.effect("skips the direct text of an inline fieldset, whose box is atomic", () =>
+          Effect.gen(function*() {
+            // A fieldset displayed inline lays out as an inline block, though Chromium and Firefox compute its display
+            // as inline, so its contents are skipped; stock WebKit lays it out as a non-atomic inline box and renders
+            // them.
+            const { adapter, send } = yield* open(
+              backend,
+              `<style>
+fieldset { display: inline; content-visibility: hidden }
+fieldset[data-t]::before { content: "Before " }
+</style>
+<fieldset>Fieldset text</fieldset>
+<fieldset data-t><legend>Legend</legend>Named fieldset text</fieldset>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Legend"])
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const texts = snapshot.root.children.map((group) =>
+              group.children.map((child) =>
+                child.name
+              )
+            )
+            assert.deepStrictEqual(
+              texts,
+              adapter.info.protocol === "webkit"
+                ? [
+                  [{ _tag: "Accessible", value: "Fieldset text" }],
+                  [{ _tag: "Accessible", value: "Before Legend Named fieldset text" }]
+                ]
+                : [[], []]
+            )
+          }), timeout)
+
+        it.effect("reads object fallback in names and snapshot text only while it renders", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<style>object { display: inline } b { display: contents }</style>
+<h1>Loaded <object id="image" type="image/png" onload="this.dataset.loaded = 'true'"
+  data="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII=">Image plain <b id="image-bold">image bold</b></object></h1>
+<h1>Fallback <object id="fallback" type="image/png" data="data:image/png,invalid">Fallback plain <b>fallback bold</b></object></h1>
+<button data-t aria-labelledby="image"></button>
+<button data-t aria-labelledby="image-bold"></button>`
+            )
+            const loaded = yield* call("() => document.querySelector('#image').dataset.loaded === 'true'", [])
+            assert(loaded._tag === "Value" && loaded.value.type === "boolean" && loaded.value.value)
+            const references = namesOf(yield* send(marked))
+            const hiddenHeading = count(
+              yield* send({ op: "count", steps: [role("heading", text("Loaded Image plain image bold", true), true)] })
+            )
+            const headings = yield* Effect.forEach(
+              [
+                "Loaded",
+                "Loaded Image plain",
+                "Loaded Image plain image bold",
+                "Fallback Fallback plain fallback bold"
+              ],
+              (name) =>
+                send({ op: "count", steps: [role("heading", text(name, true))] }).pipe(Effect.map(count))
+            )
+            const objects = yield* Effect.forEach(["#image", "#fallback"], (selector) =>
+              Effect.gen(function*() {
+                const scope = { _tag: "Css", selector } as const
+                const nested = count(yield* send({ op: "count", steps: [scope, role("generic")] }))
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [scope],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return { nested, text: snapshot.root.children.map((child) => [child.role, child.name]) }
+              }))
+            assert.deepStrictEqual(
+              { headings, objects, references, hiddenHeading },
+              {
+                headings: [1, 0, 0, 1],
+                references: ["", "image bold"],
+                hiddenHeading: 1,
+                objects: [
+                  { nested: 0, text: [] },
+                  {
+                    nested: 1,
+                    text: [[{ _tag: "Aria", role: "text" }, {
+                      _tag: "Accessible",
+                      value: "Fallback plain fallback bold"
+                    }]]
+                  }
+                ]
+              }
+            )
+          }), timeout)
+
+        it.effect("reads an object's own generated text only while it renders", () =>
+          Effect.gen(function*() {
+            const { adapter, call, page, send } = yield* open(
+              backend,
+              `<style>
+body { margin: 0 }
+h1 { position: relative; margin: 0; height: 40px }
+object { display: inline }
+object::before, object::after {
+  position: absolute; top: 0; padding: 8px; perspective-origin: 3px 7px; transform-origin: 4px 6px;
+}
+object::before { left: 0; background: rgb(0, 255, 0); content: "Before" }
+object::after { left: 128px; background: rgb(255, 0, 255); content: "After" }
+</style>
+<h1 data-t><object id="loaded" type="image/png" onload="this.dataset.loaded = 'true'"
+  data="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII="></object></h1>
+<h1 data-t><object id="fallback" type="image/png" data="data:image/png,invalid"></object></h1>`
+            )
+            const loaded = yield* call("() => document.querySelector('#loaded').dataset.loaded === 'true'", [])
+            assert(loaded._tag === "Value" && loaded.value.type === "boolean" && loaded.value.value)
+            const ratio = yield* call("() => devicePixelRatio", [])
+            assert(ratio._tag === "Value" && ratio.value.type === "number")
+            const scale = ratio.value.value
+            assert(typeof scale === "number")
+            const screenshot = yield* adapter.screenshot(page, {
+              format: "png",
+              quality: Option.none(),
+              clip: Option.some({ x: 0, y: 0, width: 132, height: 44 }),
+              fullPage: false,
+              scale: "device",
+              clipScale: 1,
+              omitBackground: false
+            })
+            const paints = (y: number) =>
+              [4, 130].map((x, index) =>
+                pngRegion(screenshot, { x: Math.floor(x * scale), y: Math.floor(y * scale), width: 1, height: 1 }).some(
+                  ([r, g, b]) =>
+                    index === 0 ? r === 0 && g === 255 && b === 0 : r === 255 && g === 0 && b === 255
+                )
+              )
+            assert.deepStrictEqual([paints(4), paints(43)], [[false, false], [true, true]])
+            const names = namesOf(yield* send(marked))
+            const texts = yield* Effect.forEach(["#loaded", "#fallback"], (selector) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [{ _tag: "Css", selector }],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return snapshot.root.children.map((child) =>
+                  child.name
+                )
+              }))
+            assert.deepStrictEqual({ names, texts }, {
+              names: ["", "Before After"],
+              texts: [[], [{ _tag: "Accessible", value: "Before After" }]]
+            })
+          }), timeout)
+
+        it.effect("keeps object fallback rendered through a slot, a shadow tree, or generated content", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<style>
+#slotted, #shadow { --object-size: 300px }
+object { display: inline; width: var(--object-size, auto); height: var(--object-size, auto) }
+.contents { display: contents }
+.generated::before { content: "Generated"; perspective-origin: 3px 7px; transform-origin: 4px 6px }
+</style>
+<h1 data-t><span id="slotted"><template shadowrootmode="open"><object type="image/png" data="data:image/png,invalid"><slot></slot></object></template>Slotted</span></h1>
+<h1 data-t><span id="shadow"><object type="image/png" data="data:image/png,invalid"><span class="contents"><template shadowrootmode="open">Shadow</template></span></object></span></h1>
+<h1 data-t><span id="generated"><object type="image/png" data="data:image/png,invalid"><span class="contents generated"></span></object></span></h1>`
+            )
+            // Inline fallback ignores the fixed dimensions inherited through the hosts and sizes to its text.
+            const displayed = yield* call(
+              `() => ["slotted", "shadow", "generated"].every((id) => {
+                const host = document.getElementById(id)
+                const { width } = (host.shadowRoot ?? host).querySelector("object").getBoundingClientRect()
+                return width > 20 && width < 300
+              })`,
+              []
+            )
+            assert(displayed._tag === "Value" && displayed.value.type === "boolean" && displayed.value.value)
+            const names = namesOf(yield* send(marked))
+            const texts = yield* Effect.forEach(["#slotted", "#shadow", "#generated"], (selector) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [{ _tag: "Css", selector }],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return snapshot.root.children.map((child) =>
+                  child.name
+                )
+              }))
+            const expected = ["Slotted", "Shadow", "Generated"]
+            assert.deepStrictEqual({ names, texts }, {
+              names: expected,
+              texts: expected.map((value) => [{ _tag: "Accessible", value }])
+            })
+          }), timeout)
+
+        it.effect("reads the fallback of an object without data only while it renders", () =>
+          Effect.gen(function*() {
+            const types = ["image/png", "image/svg+xml", "text/html"]
+            const { call, send } = yield* open(
+              backend,
+              types.map((type) =>
+                `<h1 data-t><object type="${type}">Plain <b>bold</b></object></h1>`
+              ).join("\n")
+            )
+            // Chromium and WebKit give a typed object an empty image or frame, and Firefox displays its fallback.
+            const rendered = yield* call(
+              `() => JSON.stringify(Array.from(document.querySelectorAll("b"), (bold) => bold.getClientRects().length > 0))`,
+              []
+            )
+            assert(rendered._tag === "Value" && rendered.value.type === "string")
+            const shown: ReadonlyArray<boolean> = JSON.parse(rendered.value.value)
+            assert.strictEqual(shown.length, types.length)
+            const names = namesOf(yield* send(marked))
+            const texts = yield* Effect.forEach(types, (type) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [{ _tag: "Css", selector: `object[type="${type}"]` }],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return snapshot.root.children.map((child) =>
+                  child.name
+                )
+              }))
+            assert.deepStrictEqual({ names, texts }, {
+              names: shown.map((each) =>
+                each ? "Plain bold" : ""
+              ),
+              texts: shown.map((each) =>
+                each ? [{ _tag: "Accessible", value: "Plain bold" }] : []
+              )
+            })
+          }), timeout)
+
+        it.effect("reads object fallback once a displayed image or document is replaced by one that fails", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<style>object::after { content: " After" }</style>
+<h1 data-t><object id="image" type="image/png" data="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII=">Plain <b>bold</b></object></h1>
+<h1 data-t><object id="document" type="text/html" data="data:text/html,<p>Document</p>">Plain <b>bold</b></object></h1>`
+            )
+            const read = Effect.gen(function*() {
+              const shown = yield* call(
+                `() => JSON.stringify(Array.from(document.querySelectorAll("b"), (bold) => bold.getClientRects().length > 0))`,
+                []
+              )
+              assert(shown._tag === "Value" && shown.value.type === "string")
+              const names = namesOf(yield* send(marked))
+              const texts = yield* Effect.forEach(["#image", "#document"], (selector) =>
+                Effect.gen(function*() {
+                  const snapshot = yield* send({
+                    op: "snapshot",
+                    steps: [{ _tag: "Css", selector }],
+                    interactivity: false,
+                    depth: null
+                  })
+                  assert(snapshot._tag === "Snapshot")
+                  return snapshot.root.children.map((child) =>
+                    child.name
+                  )
+                }))
+              return { shown: JSON.parse(shown.value.value), names, texts }
+            })
+            const before = yield* read
+            const changed = yield* call(
+              `async () => {
+                for (const object of document.querySelectorAll("object")) {
+                  object.type = "image/png"
+                  object.data = "data:image/png,invalid"
+                }
+                // The browser displays the fallback once the new resource fails
+                const displayed = () =>
+                  Array.from(document.querySelectorAll("b")).every((bold) => bold.getClientRects().length > 0)
+                while (!displayed()) await new Promise((resolve) => setTimeout(resolve, 10))
+              }`,
+              []
+            )
+            assert(changed._tag === "Value")
+            const fallback = [{ _tag: "Accessible", value: "Plain bold After" }]
+            assert.deepStrictEqual({ before, after: yield* read }, {
+              before: { shown: [false, false], names: ["", ""], texts: [[], []] },
+              after: {
+                shown: [true, true],
+                names: ["Plain bold After", "Plain bold After"],
+                texts: [fallback, fallback]
+              }
+            })
+          }), timeout)
+
+        it.effect("reads fallback made only of generated text in block objects and inline ones with a fixed size", () =>
+          Effect.gen(function*() {
+            const objects = [
+              { id: "block", style: "display: block", content: "" },
+              { id: "contents", style: "display: block", content: "<b></b>" },
+              { id: "sized", style: "display: inline; width: 300px; height: 200px", content: "" }
+            ]
+            const resources = {
+              loaded:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII=",
+              failed: "data:image/png,invalid"
+            }
+            const { call, send } = yield* open(
+              backend,
+              `<style>
+b { display: contents }
+object:empty::before, b::before { content: "Generated" }
+</style>` +
+                Object.entries(resources).flatMap(([state, data]) =>
+                  objects.map(({ content, id, style }) =>
+                    `<h1 data-t><object id="${state}-${id}" type="image/png" style="${style}" data="${data}">${content}</object></h1>`
+                  )
+                ).join("\n")
+            )
+            // The generated text alone gives a failed block object its height, and a failed inline one its width.
+            const displayed = yield* call(
+              `() => JSON.stringify(Array.from(document.querySelectorAll("object"), (object) => {
+                const { height, width } = object.getBoundingClientRect()
+                return object.id.endsWith("sized") ? width > 20 && width < 300 : height > 10
+              }))`,
+              []
+            )
+            assert(displayed._tag === "Value" && displayed.value.type === "string")
+            assert.deepStrictEqual(JSON.parse(displayed.value.value), [false, false, false, true, true, true])
+            const names = namesOf(yield* send(marked))
+            const texts = yield* Effect.forEach(
+              Object.keys(resources).flatMap((state) =>
+                objects.map(({ id }) =>
+                  `#${state}-${id}`
+                )
+              ),
+              (selector) =>
+                Effect.gen(function*() {
+                  const snapshot = yield* send({
+                    op: "snapshot",
+                    steps: [{ _tag: "Css", selector }],
+                    interactivity: false,
+                    depth: null
+                  })
+                  assert(snapshot._tag === "Snapshot")
+                  return snapshot.root.children.map((child) =>
+                    child.name
+                  )
+                })
+            )
+            const generated = [{ _tag: "Accessible", value: "Generated" }]
+            assert.deepStrictEqual({ names, texts }, {
+              names: ["", "", "", "Generated", "Generated", "Generated"],
+              texts: [[], [], [], generated, generated, generated]
+            })
+          }), timeout)
+
+        it.effect("keeps ambiguous generated object text apart from suppressed fallback children", () =>
+          Effect.gen(function*() {
+            const image =
+              "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII="
+            const { call, send } = yield* open(
+              backend,
+              `<style>
+#zero { display: inline; width: 0; height: 0 }
+#ambiguous, #matching { display: block; width: 100px; height: 40px }
+#zero::before { content: "Unpainted"; perspective-origin: 3px 7px }
+#ambiguous::after { content: "Generated"; perspective-origin: 3px 7px; transform-origin: 4px 6px }
+#matching i { display: contents }
+#matching i::before { content: "Matching"; perspective-origin: 3px 7px; transform-origin: 3px 7px }
+</style>
+<h1 data-t><object id="zero" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'">Plain <b>bold</b></object></h1>
+<h1 data-t><object id="ambiguous" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'">Plain <b>bold</b></object></h1>
+<h1 data-t><object id="matching" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'">Suppressed <i role="button" aria-label="Suppressed label"></i></object></h1>`
+            )
+            const loaded = yield* call(
+              `() => {
+                const zero = document.getElementById("zero")
+                return Array.from(document.querySelectorAll("object")).every((object) => object.dataset.loaded === "true") &&
+                  zero.clientWidth === 0 && zero.clientHeight === 0 &&
+                  Array.from(document.querySelectorAll("b")).every((bold) => bold.getClientRects().length === 0)
+              }`,
+              []
+            )
+            assert(loaded._tag === "Value" && loaded.value.type === "boolean" && loaded.value.value)
+            const names = namesOf(yield* send(marked))
+            const suppressed = count(
+              yield* send({ op: "count", steps: [role("button", text("Suppressed label", true))] })
+            )
+            const texts = yield* Effect.forEach(["#zero", "#ambiguous", "#matching"], (selector) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [{ _tag: "Css", selector }],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return snapshot.root.children.map((child) =>
+                  child.name
+                )
+              }))
+            assert.deepStrictEqual({ names, suppressed, texts }, {
+              names: ["", "Generated", "Matching"],
+              suppressed: 0,
+              texts: [[], [{ _tag: "Accessible", value: "Generated" }], [{ _tag: "Accessible", value: "Matching" }]]
+            })
+          }), timeout)
+
+        it.effect("leaves hidden descendants out of an object's generated fallback text", () =>
+          Effect.gen(function*() {
+            const objects = {
+              failed: "data:image/png,invalid",
+              loaded:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII="
+            }
+            const { send } = yield* open(
+              backend,
+              `<style>
+object { display: block }
+details, summary, i { display: contents }
+i::before { content: attr(class) }
+#loaded-closed i::before, #loaded-hidden i::before { perspective-origin: 3px 7px; transform-origin: 4px 6px }
+</style>` +
+                Object.entries(objects).map(([state, data]) =>
+                  `<h1 data-t><object id="${state}-closed" type="image/png" data="${data}"><details><summary></summary><i class="Closed"></i></details><i class="Shown"></i></object></h1>
+<h1 data-t><object id="${state}-hidden" type="image/png" data="${data}"><i class="Hidden" style="visibility: hidden"><i class="Nested" style="visibility: visible"></i></i><i class="Shown"></i></object></h1>`
+                ).join("\n")
+            )
+            const textOf = (node: Engine.SnapNode): string =>
+              node.children.length === 0 && node.name._tag === "Accessible"
+                ? node.name.value
+                : node.children.map(textOf).join("")
+            const names = namesOf(yield* send(marked))
+            const texts = yield* Effect.forEach(
+              ["#failed-closed", "#failed-hidden", "#loaded-closed", "#loaded-hidden"],
+              (selector) =>
+                Effect.gen(function*() {
+                  const snapshot = yield* send({
+                    op: "snapshot",
+                    steps: [{ _tag: "Css", selector }],
+                    interactivity: false,
+                    depth: null
+                  })
+                  assert(snapshot._tag === "Snapshot")
+                  return textOf(snapshot.root)
+                })
+            )
+            // As elsewhere, a hidden element gives a name nothing, and a snapshot its visible descendants' text.
+            assert.deepStrictEqual({ names, texts }, {
+              names: ["Shown", "Shown", "Shown", "Shown"],
+              texts: ["Shown", "NestedShown", "Shown", "NestedShown"]
+            })
+          }), timeout)
+
+        it.effect("reads only generated text when object layout cannot establish that fallback renders", () =>
+          Effect.gen(function*() {
+            const image =
+              "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII="
+            const { adapter, call, page, send } = yield* open(
+              backend,
+              `<style>
+body { margin: 0 }
+h1 { position: relative; margin: 0; height: 40px }
+object { display: block; width: 132px; height: 40px; pointer-events: none }
+i { display: contents }
+i::before {
+  content: "Icon"; display: block; position: absolute; inset: 0;
+  width: 80px; height: 32px; padding: 8px; background: rgb(0, 255, 0);
+}
+#loaded i::before { perspective-origin: 48px 24px; transform-origin: 48px 24px }
+</style>
+<h1><object id="loaded" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'"><i role="button" aria-label="Label" aria-owns="loaded-owned"></i></object></h1>
+<h1><object id="fallback" type="image/png" data="data:image/png,invalid"><i role="button" aria-label="Label" aria-owns="fallback-owned"></i></object></h1>
+<p><a id="loaded-owned" href="#">Loaded owned</a> <a id="fallback-owned" href="#">Fallback owned</a></p>`
+            )
+            const matchingLayout = yield* call(
+              `() => document.querySelector("#loaded").dataset.loaded === "true" &&
+                Array.from(document.querySelectorAll("object > i")).every((child) => {
+                  const pseudo = getComputedStyle(child, "::before")
+                  return child.getClientRects().length === 0 && pseudo.perspectiveOrigin === "48px 24px" &&
+                    pseudo.transformOrigin === "48px 24px"
+                })`,
+              []
+            )
+            assert(
+              matchingLayout._tag === "Value" && matchingLayout.value.type === "boolean" && matchingLayout.value.value
+            )
+            const ratio = yield* call("() => devicePixelRatio", [])
+            assert(ratio._tag === "Value" && ratio.value.type === "number")
+            const scale = ratio.value.value
+            assert(typeof scale === "number")
+            const screenshot = yield* adapter.screenshot(page, {
+              format: "png",
+              quality: Option.none(),
+              clip: Option.some({ x: 0, y: 0, width: 132, height: 80 }),
+              fullPage: false,
+              scale: "device",
+              clipScale: 1,
+              omitBackground: false
+            })
+            const paints = (y: number) =>
+              pngRegion(screenshot, { x: Math.floor(4 * scale), y: Math.floor(y * scale), width: 1, height: 1 }).some(
+                ([r, g, b]) =>
+                  r === 0 && g === 255 && b === 0
+              )
+            assert.deepStrictEqual([paints(4), paints(44)], [false, true])
+
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("heading", text("Icon", true))] })), 2)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("button")] })), 0)
+            const nodes = yield* Effect.forEach(["#loaded", "#fallback"], (selector) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [{ _tag: "Css", selector }],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return snapshot.root.children.map(({ children, name, role }) => ({ children, name, role }))
+              }))
+            const generated = {
+              role: { _tag: "Aria", role: "text" },
+              name: { _tag: "Accessible", value: "Icon" },
+              children: []
+            } satisfies Pick<Engine.SnapNode, "children" | "name" | "role">
+            assert.deepStrictEqual(nodes, [[generated], [generated]])
+          }), timeout)
+
+        it.effect("skips inline replaced contents while preserving rendered object fallback", () =>
+          Effect.gen(function*() {
+            const { adapter, send } = yield* open(
+              backend,
+              `<style>canvas, object { display: inline; content-visibility: hidden }</style>
+<div data-t role="heading" aria-level="1"><canvas>Canvas fallback</canvas></div>
+<div data-t role="heading" aria-level="1"><object>Object fallback</object></div>
+<div data-t role="heading" aria-level="1"><object data="about:blank">Object with a document</object></div>`
+            )
+            assert.deepStrictEqual(
+              namesOf(yield* send(marked)),
+              ["", adapter.info.protocol === "webkit" ? "" : "Object fallback", ""]
+            )
+          }), timeout)
+
+        it.effect("skips the inline rendered legend's content while retaining an ordinary legend", () =>
+          Effect.gen(function*() {
+            const { adapter, send } = yield* open(
+              backend,
+              `<style>legend { display: inline; content-visibility: hidden }</style>
+<fieldset data-t><legend title="Rendered legend title">Rendered legend text</legend></fieldset>
+<fieldset><legend>First legend</legend><legend data-t role="heading" aria-level="1">Second legend</legend></fieldset>`
+            )
+            // Chromium and stock WebKit compute both legends' display to block. Firefox leaves them inline.
+            assert.deepStrictEqual(
+              namesOf(yield* send(marked)),
+              ["Rendered legend title", adapter.info.protocol === "bidi" ? "Second legend" : ""]
+            )
+          }), timeout)
+
+        it.effect("keeps a hidden select's explicitly visible option out of snapshots", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<select style="visibility:hidden"><option style="visibility:visible">Hidden select</option></select>`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("option")] })), 0)
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "body" }],
+              interactivity: false,
+              depth: null
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(snapshot.root.children, [])
+          }), timeout)
+
+        it.effect("excludes options while the select or an ancestor skips rendering its content", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<select id="s" style="content-visibility:hidden"><option>Skipped</option></select>
+<select id="g"><optgroup style="content-visibility:hidden"><option>Grouped</option></optgroup></select>`
+            )
+            const snapshot = (selector: string) =>
+              send({ op: "snapshot", steps: [{ _tag: "Css", selector }], interactivity: false, depth: null })
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("option")] })), 0)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("option", null, true)] })), 2)
+            const hiddenS = yield* snapshot("#s")
+            assert(hiddenS._tag === "Snapshot")
+            assert.deepStrictEqual(hiddenS.root.children, [])
+            const hiddenG = yield* snapshot("#g")
+            assert(hiddenG._tag === "Snapshot")
+            assert.deepStrictEqual(
+              hiddenG.root.children.map((child) => [child.role, child.children]),
+              [[{ _tag: "Aria", role: "group" }, []]]
+            )
+            const revealed = yield* call(
+              `() => {
+  document.getElementById("s").style.contentVisibility = "visible"
+  document.querySelector("#g optgroup").style.contentVisibility = "visible"
+}`,
+              []
+            )
+            assert(revealed._tag === "Value", revealed._tag === "Exception" ? revealed.text : "")
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("option")] })), 2)
+            const shownS = yield* snapshot("#s")
+            assert(shownS._tag === "Snapshot")
+            assert.deepStrictEqual(
+              shownS.root.children.map((child) => [child.role, child.name]),
+              [[{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Skipped" }]]
+            )
+            const shownG = yield* snapshot("#g")
+            assert(shownG._tag === "Snapshot")
+            assert.deepStrictEqual(
+              shownG.root.children.map((child) => [
+                child.role,
+                child.children.map((grandchild) => [grandchild.role, grandchild.name])
+              ]),
+              [[
+                { _tag: "Aria", role: "group" },
+                [[{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Grouped" }]]
+              ]]
+            )
+          }), timeout)
+
+        it.effect("matches role tokens ASCII case-insensitively", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div role="Button">Mixed</div><div role="LINK x">Upper</div><div data-t role="Generic" aria-label="No name">Text</div>`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("button", text("Mixed", true))] })), 1)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("link", text("Upper", true))] })), 1)
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [""])
+          }), timeout)
+
+        it.effect("names and describes from references set as elements", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<span id="label">Remove item</span><span id="note">Cannot be undone</span><button id="go">−</button>
+<input id="field" aria-invalid="true"><span id="problem">Too short</span>`
+            )
+            const set = yield* call(
+              `() => {
+  const button = document.getElementById("go")
+  button.ariaLabelledByElements = [document.getElementById("label")]
+  button.ariaDescribedByElements = [document.getElementById("note")]
+  document.getElementById("field").ariaErrorMessageElements = [document.getElementById("problem")]
+  // The browser reflects the references, so the attributes name no ids
+  return "ariaLabelledByElements" in Element.prototype && "ariaDescribedByElements" in Element.prototype &&
+    "ariaErrorMessageElements" in Element.prototype && button.getAttribute("aria-labelledby") === "" &&
+    button.getAttribute("aria-describedby") === "" &&
+    document.getElementById("field").getAttribute("aria-errormessage") === ""
+}`,
+              []
+            )
+            assert(set._tag === "Value", set._tag === "Exception" ? set.text : "")
+            assert.deepStrictEqual(set.value, { type: "boolean", value: true })
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [role("button", text("Remove item", true))] })),
+              1
+            )
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [{ ...role("button"), description: text("Cannot be undone", true) }]
+                })
+              ),
+              1
+            )
+            const error = yield* send({
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "#field" }],
+              cap: 0,
+              expectation: {
+                _tag: "AccessibleErrorMessage",
+                expected: { _tag: "String", value: "Too short", exact: true },
+                ignoreCase: false,
+                not: false
+              }
+            })
+            assert(error._tag === "Expected")
+            assert.deepStrictEqual([error.passed, error.observed], [true, "Too short"])
+          }), timeout)
+
+        it.effect("names from a reference skip its hidden descendants unless the reference itself is hidden", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<span id="shown">visible<span style="display:none"> none</span><span style="visibility:hidden"> hidden</span><span aria-hidden="true"> aria</span></span>
+<button data-t aria-labelledby="shown">x</button>
+<span id="gone" style="display:none">all <span>of it</span></span>
+<button data-t aria-labelledby="gone">y</button>
+<label for="field" aria-hidden="true">Hidden label</label><input data-t id="field">`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["visible", "all of it", "Hidden label"])
+          }), timeout)
+
+        it.effect("names keep the space of whitespace-only content and trim only the whole name", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<button data-t>button<span> </span>label</button>`)
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["button label"])
+          }), timeout)
+
+        it.effect("names separate every child that isn't display inline, and br", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button data-t><span style="display:inline-block">one</span><span style="display:inline-block">two</span><span style="display:inline-block">three</span></button>
+<button data-t>one<br>two</button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["one two three", "one two"])
+          }), timeout)
+
+        it.effect("names drop soft hyphens and zero-width spaces and keep non-breaking spaces", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button data-t>1&shy;2&#8203;3</button><button data-t>a&nbsp;b</button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["123", "a\u00a0b"])
+            // A name still matches as text does, a non-breaking space as a space
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("button", text("a b", true))] })), 1)
+          }), timeout)
+
+        it.effect("names from content skip descendants whose role doesn't allow it", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div role="tree"><div data-t role="treeitem"><span>Top-level</span><div role="group"><div role="treeitem">Nested 1</div><div role="treeitem">Nested 2</div></div></div></div>
+<h2 data-t>Heading <i role="alert">alert</i></h2>
+<input data-t type="checkbox" id="flash"><label for="flash">Flash <span role="menu"><span role="menuitem" aria-selected="true">1</span><span role="menuitem">2</span></span> times</label>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Top-level", "Heading", "Flash times"])
+          }), timeout)
+
+        it.effect("an embedded combobox or listbox contributes its selected option", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label for="size">Size <div role="combobox"><div role="listbox"><div role="option">Small</div><div role="option" aria-selected="true">Medium</div></div></div></label><input data-t id="size">
+<label for="colour">Colour <div role="listbox"><div role="option">Red</div><div role="option" aria-selected="true">Blue</div></div></label><input data-t id="colour">`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Size Medium", "Colour Blue"])
+          }), timeout)
+
+        it.effect("names with hidden elements included keep the hidden descendants", () =>
+          Effect.gen(function*() {
+            // Hidden by its style, and inert: both count with hidden elements included
+            const { send } = yield* open(
+              backend,
+              `<button><span style="display:none">Save</span></button><button><span inert>Save</span></button>`
+            )
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [role("button", text("Save", true), true)] })),
+              2
+            )
+          }), timeout)
+
+        it.effect("names read CSS content: alternative text, attr(), the element's own, hidden and block pseudos", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>
+#alt::before { content: "x" / "alt" }
+#image::before { content: url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) / "alt" }
+#attr::before { content: attr(data-x) }
+#own { content: url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) / "alt" }
+#none::before { content: "x"; display: none }
+#invisible::after { content: "x"; visibility: hidden }
+#block::before { content: "x"; display: block }
+</style>
+<button data-t id="alt">label</button>
+<button data-t id="image">label</button>
+<button data-t id="attr" data-x="pre">label</button>
+<div data-t role="button" id="own">label</div>
+<button data-t id="none">label</button>
+<button data-t id="invisible">label</button>
+<button data-t id="block">label</button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [
+              "altlabel",
+              "altlabel",
+              "prelabel",
+              "alt",
+              "label",
+              "label",
+              "x label"
+            ])
+          }), timeout)
+
+        it.effect("selected options preserve the surrounding reference traversal", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label for="colour">Colour <span role="listbox"><span role="option" aria-selected="true"><span role="alert">Blue</span></span></span></label><input data-t id="colour">
+<button data-t aria-labelledby="choice"></button><span id="choice" role="listbox" aria-owns="selected"></span><span id="selected" role="option" aria-selected="true"><span role="alert">Green</span></span>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Colour Blue", "Green"])
+          }), timeout)
+
+        it.effect("a native select in a label contributes its chosen option's label, or its first option's", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label for="flash">Flash <select><option>1</option><option selected label="Two">2</option></select> times</label><input data-t id="flash">
+<label for="size">Size <select><option>Small</option><option>Large</option></select></label><input data-t id="size">`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Flash Two times", "Size Small"])
+          }), timeout)
+
+        it.effect("title doesn't name a presentational element", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<button data-t>Go <span role="none" title="Bryan"></span></button>`)
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Go"])
+          }), timeout)
+
+        it.effect("an implicit generic role takes an author's name, and an explicit one doesn't", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<span id="label">Labelled</span><a data-t aria-label="Label"></a><a data-t title="Title"></a><a data-t aria-labelledby="label"></a>
+<div data-t role="associationlist" aria-label="Unknown"></div><div data-t role="generic" aria-label="Explicit"></div><div data-t>text</div>
+<div data-t role="none" aria-label="Conflict"></div><div data-t role="none" aria-roledescription="thing"></div>`
+            )
+            const response = yield* send(marked)
+            assert(response._tag === "Roles", JSON.stringify(response))
+            assert.deepStrictEqual(response.roles.map((each) => [each.role, each.name]), [
+              ["generic", "Label"],
+              ["generic", "Title"],
+              ["generic", "Labelled"],
+              ["generic", "Unknown"],
+              ["generic", ""],
+              ["generic", ""],
+              ["generic", "Conflict"],
+              ["generic", ""]
+            ])
+          }), timeout)
+
+        it.effect("an element that lists itself in aria-labelledby gives its own label there", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<span id="file">Documentation.pdf</span><button data-t id="self" aria-label="Delete" aria-labelledby="self file">x</button>
+<input data-t id="search" value="typed" aria-label="Search" aria-labelledby="search">`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Delete Documentation.pdf", "Search"])
+          }), timeout)
+
+        it.effect("ID reference lists split on ASCII whitespace only", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<span id="for&nbsp;save">Label</span><button data-t id="save" aria-labelledby="for&nbsp;save\n\tsave">More</button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Label More"])
+          }), timeout)
+
+        it.effect("an image input is named by its label, then alt, value and title, then Submit", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label for="flag">States</label><input data-t id="flag" type="image" alt="Flag">
+<input data-t type="image" alt="Go" value="Send" title="Tip">
+<input data-t type="image" value="Send" title="Tip">
+<input data-t type="image" title="Tip">
+<input data-t type="image">
+<input data-t type="submit" title="Tip">`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["States", "Go", "Send", "Tip", "Submit", "Submit"])
+          }), timeout)
+
+        it.effect("button-like inputs use their associated label before their value or default", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label for="send">Send form</label><input data-t id="send" type="submit" value="Go">
+<label for="clear">Clear form</label><input data-t id="clear" type="reset">
+<label for="run">Run action</label><input data-t id="run" type="button" value="Go">`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Send form", "Clear form", "Run action"])
+          }), timeout)
+
+        it.effect("an image input ignores placeholder when falling back to its default name", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<input data-t type="image" placeholder="Wrong">`)
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Submit"])
+          }), timeout)
+
+        it.effect("button-like inputs with an explicit blank value are named by it, not a default or title", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<input data-t type="submit" value=" " title="Send form">
+<input data-t type="reset" value="" title="Clear form">
+<input data-t type="image" value="" title="Search">`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", "", ""])
+          }), timeout)
+
+        it.effect("a summary is named by its content, then its title", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<details><summary data-t title="Show shipping">Shipping</summary>Free</details>
+<details><summary data-t title="Show returns"></summary>Free</details>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Shipping", "Show returns"])
+          }), timeout)
+
+        it.effect("a table's caption, even empty, precedes its summary; an empty figcaption is skipped", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<table data-t summary="Totals" title="Tip"><caption>Sales</caption><tr><td>1</td></tr></table>
+<table data-t summary="Totals" title="Tip"><caption></caption><tr><td>1</td></tr></table>
+<table data-t summary="Totals" title="Tip"><tr><td>1</td></tr></table>
+<figure data-t title="Tip"><figcaption></figcaption>Chart</figure>
+<figure data-t title="Tip">Chart</figure>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Sales", "", "Totals", "Tip", "Tip"])
+          }), timeout)
+
+        it.effect("an SVG element is named by its title child, and an SVG link by xlink:title", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<svg><g data-t><title>Chart</title><circle r="1"></circle></g><a data-t href="#" xlink:title="Home"><text>x</text></a></svg>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Chart", "Home"])
+          }), timeout)
+
+        it.effect("names from content follow aria-owns after the children", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button data-t aria-owns="extra">Open</button><div id="extra">menu</div>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Open menu"])
+          }), timeout)
+
+        it.effect("snapshot text includes ::before and ::after content", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>#p::before { content: "Hello " } #p::after { content: " world" }</style><p id="p">there</p>`
+            )
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            assert.include(JSON.stringify(snapshot.root), `"Hello there world"`)
+          }), timeout)
+
+        it.effect("snapshot text separates block siblings with a space, as a name does", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<div>One</div><div>Two</div><div>Three</div>`)
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(
+              snapshot.root.children.map((child) =>
+                child.name
+              ),
+              [
+                { _tag: "Accessible", value: "One Two Three" }
+              ]
+            )
+          }), timeout)
+
+        it.effect("a closed details gives only its summary, in a snapshot and in a name that references it", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<details id="details"><summary>Summary</summary>Hidden text<p>Hidden paragraph</p></details>
+<button data-t aria-labelledby="details"></button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Summary"])
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const tree = JSON.stringify(snapshot.root)
+            assert.include(tree, `"Summary"`)
+            assert.notInclude(tree, "Hidden")
+          }), timeout)
+
+        it.effect("text a closed details hides doesn't make a roleless element a generic node", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<div><details role="generic"><summary></summary>Hidden text</details></div>`
+            )
+            const snapshot = send({ op: "snapshot", steps: null, interactivity: true, depth: null })
+            const closed = yield* snapshot
+            assert(closed._tag === "Snapshot")
+            assert.deepStrictEqual(closed.root.children, [])
+            yield* call(`() => { document.querySelector('details').open = true }`, [])
+            const opened = yield* snapshot
+            assert(opened._tag === "Snapshot")
+            assert.deepStrictEqual(
+              opened.root.children.map((child) =>
+                child.role
+              ),
+              [{ _tag: "Aria", role: "generic" }]
+            )
+            assert.include(JSON.stringify(opened.root), `"Hidden text"`)
+          }), timeout)
+
+        it.effect("snapshots place visible aria-owns targets only under eligible owners", () =>
+          Effect.gen(function*() {
+            const image =
+              "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII="
+            const { call, send } = yield* open(
+              backend,
+              `<div style="display:none"><div role="group" aria-owns="none-move none-stay"></div></div>
+<details><summary>Closed</summary><div role="group" style="display:contents" aria-owns="closed-move closed-stay"></div></details>
+<object id="image" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'">
+  <div role="group" aria-owns="object-move object-stay">Fallback owner</div>
+</object>
+<div id="first" role="group" aria-label="First owner" aria-owns="none-move closed-move object-move"></div>
+<div role="group" aria-label="Second owner" aria-owns="none-move closed-move object-move"></div>
+<p id="original">
+  <a href="#" id="none-move">None moved</a><a href="#" id="none-stay">None stayed</a>
+  <a href="#" id="closed-move">Closed moved</a><a href="#" id="closed-stay">Closed stayed</a>
+  <a href="#" id="object-move">Object moved</a><a href="#" id="object-stay">Object stayed</a>
+</p>`
+            )
+            const loaded = yield* call(`() => document.querySelector("#image").dataset.loaded === "true"`, [])
+            assert(loaded._tag === "Value" && loaded.value.type === "boolean" && loaded.value.value)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("link")] })), 6)
+
+            const moved = ["None moved", "Closed moved", "Object moved"].map((name) => [name, "First owner"])
+            const stayed = ["None stayed", "Closed stayed", "Object stayed"].map((name) => [name, "paragraph"])
+            for (const interactivity of [false, true]) {
+              const snapshot = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+              assert(snapshot._tag === "Snapshot")
+              assert.deepStrictEqual(linkParents(snapshot.root), [...moved, ...stayed])
+            }
+            for (const [selector, expected] of [["#first", moved], ["#original", stayed]] as const) {
+              const snapshot = yield* send({
+                op: "snapshot",
+                steps: [{ _tag: "Css", selector }],
+                interactivity: false,
+                depth: null
+              })
+              assert(snapshot._tag === "Snapshot")
+              assert.deepStrictEqual(linkParents(snapshot.root), expected)
+            }
+          }), timeout)
+
+        it.effect("snapshots never place an aria-owns target under an iframe", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<iframe aria-owns="move stay"></iframe><div role="group" aria-label="Owner" aria-owns="move"></div>
+<p><a href="#" id="move">Moved</a><a href="#" id="stay">Stayed</a></p>`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("link")] })), 2)
+            for (const interactivity of [false, true]) {
+              const snapshot = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+              assert(snapshot._tag === "Snapshot")
+              // An iframe's children are its document's, so it can't show what it names
+              assert.deepStrictEqual(linkParents(snapshot.root), [["Moved", "Owner"], ["Stayed", "paragraph"]])
+            }
+          }), timeout)
+
+        it.effect("snapshots keep an aria-owns target whose owner is in a hidden element another owns", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div role="group" aria-label="Outer" aria-owns="hidden suppressed"></div>
+<div id="hidden" style="visibility:hidden">
+  Hidden text
+  <div role="group" aria-label="Inner" style="visibility:visible" aria-owns="target"></div>
+  <a href="#" style="visibility:visible">Direct link</a>
+  <span style="visibility:visible">Visible text</span>
+</div>
+<div aria-hidden="true"><div id="suppressed" style="visibility:hidden">
+  <a href="#" style="visibility:visible">Suppressed link</a>
+</div></div>
+<p><a href="#" id="target">Target</a></p>`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("link")] })), 2)
+            assert.strictEqual(
+              count(
+                yield* send({ op: "count", steps: [role("group", { _tag: "String", value: "Inner", exact: true })] })
+              ),
+              1
+            )
+            for (const interactivity of [false, true]) {
+              const snapshot = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+              assert(snapshot._tag === "Snapshot")
+              assert.deepStrictEqual(linkParents(snapshot.root), [["Target", "Inner"], ["Direct link", "Outer"]])
+              assert.include(JSON.stringify(snapshot.root), "\"Visible text\"")
+              assert.notInclude(JSON.stringify(snapshot.root), "Hidden text")
+            }
+          }), timeout)
+
+        it.effect("an owner gets display contents text inside details only while the details is open", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<div aria-owns="extra"></div><details><summary>More</summary><span role="presentation" id="extra" style="display:contents">Extra</span></details>`
+            )
+            const capture = Effect.fnUntraced(function*(interactivity: boolean) {
+              const result = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+              assert(result._tag === "Snapshot")
+              return result.root.children
+            })
+            const closed = yield* capture(true)
+            const closedAria = yield* capture(false)
+            yield* call(`() => { document.querySelector('details').open = true }`, [])
+            const opened = yield* capture(true)
+            assert.deepStrictEqual(opened[0]?.role, { _tag: "Aria", role: "generic" })
+            assert.include(JSON.stringify(opened[0]), "\"Extra\"")
+            assert.deepStrictEqual(
+              [closed, closedAria].map((children) =>
+                children.map((child) =>
+                  child.role
+                )
+              ),
+              [[{ _tag: "Aria", role: "group" }], [{ _tag: "Aria", role: "group" }]]
+            )
+          }), timeout)
+
+        it.effect("an owner gets nothing a closed details or a textarea doesn't render, with a box or without", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<div aria-owns="inside box nested second boxed-value value"></div>
+<details><summary>More <span id="inside" style="display:contents">Inside</span></summary><span id="box">Box</span>
+<div style="display:contents"><span id="nested" style="display:contents">Nested</span></div>
+<summary id="second" style="display:contents">Second</summary></details><textarea></textarea>`
+            )
+            yield* call(
+              `() => {
+                for (const [id, display] of [["boxed-value", "inline"], ["value", "contents"]]) {
+                  const span = document.createElement("span")
+                  span.id = id
+                  span.style.display = display
+                  span.textContent = "Value"
+                  document.querySelector("textarea").append(span)
+                }
+              }`,
+              []
+            )
+            for (const interactivity of [true, false]) {
+              const snapshot = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+              assert(snapshot._tag === "Snapshot")
+              assert.include(JSON.stringify(snapshot.root.children[0]), `"Inside"`)
+              assert.notMatch(JSON.stringify(snapshot.root), /Box|Nested|Second|Value/)
+            }
+          }), timeout)
+
+        it.effect("a role query finds a display: contents element in a details only where it is rendered", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<details><summary>More <button style="display:contents">Inside</button></summary>
+<button style="display:contents">Outside</button></details>`
+            )
+            const buttons = (name: string, includeHidden = false) =>
+              send({ op: "count", steps: [role("button", text(name, true), includeHidden)] })
+            assert.strictEqual(count(yield* buttons("Inside")), 1)
+            assert.strictEqual(count(yield* buttons("Outside")), 0)
+            assert.strictEqual(count(yield* buttons("Outside", true)), 1)
+            yield* call(`() => { document.querySelector('details').open = true }`, [])
+            assert.strictEqual(count(yield* buttons("Outside")), 1)
+          }), timeout)
+
+        it.effect("a textarea's initial text is its value, not a child of its textbox", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<textarea>Initial</textarea>`)
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const [textbox] = snapshot.root.children
+            assert(textbox !== undefined && textbox.role._tag === "Aria", JSON.stringify(snapshot.root))
+            assert.strictEqual(textbox.role.role, "textbox")
+            assert.deepStrictEqual(textbox.children, [])
+          }), timeout)
+
+        it.effect("snapshot text keeps display contents transparent to inline text", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<span>One<span style="display:contents">Two</span>Three</span>`)
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(
+              snapshot.root.children.map((child) =>
+                child.name
+              ),
+              [
+                { _tag: "Accessible", value: "OneTwoThree" }
+              ]
+            )
+          }), timeout)
+
+        it.effect("snapshot text puts a block boundary after its owned inline content", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div aria-owns="owned">One</div><span>Three</span><span id="owned">Two</span>`
+            )
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(
+              snapshot.root.children.map((child) =>
+                child.name
+              ),
+              [
+                { _tag: "Accessible", value: "OneTwo Three" }
+              ]
+            )
+          }), timeout)
+
+        it.effect("snapshot inferred text excludes the hidden content of closed details", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div tabindex="0"><details><summary>Summary</summary>Hidden</details></div>`
+            )
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "div" }],
+              interactivity: true,
+              depth: 0
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(snapshot.root.name, { _tag: "Inferred", value: "Summary", from: "text" })
+          }), timeout)
+
+        it.effect("snapshot nearby labels exclude the hidden content of closed details", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<details><summary>Summary</summary>Hidden</details><div tabindex="0"></div>`
+            )
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "div" }],
+              interactivity: true,
+              depth: 0
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(snapshot.root.name, { _tag: "Inferred", value: "Summary", from: "nearbyLabel" })
+          }), timeout)
+
+        it.effect("snapshot inferred text separates rendered block children", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<div tabindex="0"><div>One</div><div>Two</div></div>`)
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "[tabindex]" }],
+              interactivity: true,
+              depth: 0
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(snapshot.root.name, { _tag: "Inferred", value: "One Two", from: "text" })
+          }), timeout)
+
+        it.effect("snapshot inferred text excludes unrendered descendant elements", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<div tabindex="0">Shown<span hidden>Hidden</span></div>`)
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "[tabindex]" }],
+              interactivity: true,
+              depth: 0
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(snapshot.root.name, { _tag: "Inferred", value: "Shown", from: "text" })
+          }), timeout)
+
+        it.effect("snapshot rendered text caches stay separate from raw filters and refresh with details state", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<div tabindex="0"><details><summary>Summary</summary><span contenteditable>Private</span></details></div>`
+            )
+            const capture = () =>
+              send({
+                op: "snapshot",
+                steps: [{ _tag: "Css", selector: "[tabindex]" }, {
+                  _tag: "Filter",
+                  hasText: text("Private"),
+                  hasNotText: null,
+                  has: null,
+                  hasNot: null,
+                  visible: null
+                }],
+                interactivity: true,
+                depth: 0,
+                provenance: true
+              })
+            const closed = yield* capture()
+            assert(closed._tag === "Snapshot")
+            assert.deepStrictEqual(closed.root.name, { _tag: "Inferred", value: "Summary", from: "text" })
+            yield* call(`() => { document.querySelector('details').open = true }`, [])
+            const opened = yield* capture()
+            assert(opened._tag === "Snapshot")
+            assert(opened.root.name._tag === "Inferred")
+            assert.include(opened.root.name.value, "Private")
+            assert.strictEqual(opened.root.name.fieldContent, true)
+            yield* call(
+              `() => { document.querySelector('details').open = false; document.querySelector('summary').textContent = 'Changed' }`,
+              []
+            )
+            const changed = yield* capture()
+            assert(changed._tag === "Snapshot")
+            assert.deepStrictEqual(changed.root.name, { _tag: "Inferred", value: "Changed", from: "text" })
+            assert.deepStrictEqual(
+              yield* send({ op: "read", steps: [{ _tag: "Css", selector: "[tabindex]" }], read: { _tag: "Text" } }),
+              { _tag: "Read", value: "ChangedPrivate" }
+            )
+          }), timeout)
+
+        it.effect("names preserve child boundaries in owned display contents elements and owned breaks", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<button data-t aria-owns="owned br tail">One</button><span id="owned" style="display:contents">Two</span><br id="br"><span id="tail">Three</span>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["OneTwo Three"])
+            yield* call(`() => { document.querySelector('#owned').innerHTML = '<div>Two</div>' }`, [])
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["One Two Three"])
+          }), timeout)
+
+        it.effect("snapshot names show a non-breaking space as a space, and names keep it", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<button data-t>a&nbsp;b</button>`)
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["a\u00a0b"])
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const name = snapshot.root.children[0]!.name
+            assert(name._tag === "Accessible", JSON.stringify(name))
+            assert.strictEqual(name.value, "a b")
+          }), timeout)
+
         it.effect("finds by role and name: substring by default, exact when asked, hidden only when asked", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
@@ -1319,6 +5182,448 @@ export const engine = (backend: Backend) =>
             )
           }), timeout)
 
+        it.effect(
+          "finds a display: contents element by role, unless aria-hidden, its visibility or a display: none ancestor hides it",
+          () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(
+                backend,
+                `<button id="shown" style="display:contents">Buy</button>
+<div aria-hidden="true"><button style="display:contents">Buy</button></div>
+<button style="display:contents;visibility:hidden">Buy</button>
+<div style="display:none"><button style="display:contents">Buy</button></div>`
+              )
+              assert.strictEqual(count(yield* send({ op: "count", steps: [role("button", text("Buy", true))] })), 1)
+              assert.strictEqual(
+                count(yield* send({ op: "count", steps: [role("button", text("Buy", true), true)] })),
+                4
+              )
+            }),
+          timeout
+        )
+
+        it.effect("names an element through a slot's assigned nodes and fallback content", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div id="button"><span>foo</span></div><div id="assigned"><span>Email</span></div><div id="fallback"></div>`,
+              `() => {
+                document.getElementById('button').attachShadow({mode:'open'}).innerHTML = '<button><slot></slot></button>'
+                document.getElementById('assigned').attachShadow({mode:'open'}).innerHTML = '<label><slot></slot><input></label>'
+                document.getElementById('fallback').attachShadow({mode:'open'}).innerHTML = '<label><slot>Phone</slot><input></label>'
+              }`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("button", text("foo", true))] })), 1)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("textbox", text("Email", true))] })), 1)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("textbox", text("Phone", true))] })), 1)
+          }), timeout)
+
+        it.effect(
+          "counts a display: contents element's text as visible, unless its visibility or opacity hides it",
+          () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(
+                backend,
+                `<span id="shown" style="display:contents">hello</span>
+<span id="hidden" style="display:contents;visibility:hidden">hello</span>
+<span id="transparent" style="display:contents;opacity:0">hello</span>`
+              )
+              const shown = yield* send({ op: "visible", steps: [{ _tag: "Css", selector: "#shown" }] })
+              assert.deepStrictEqual(shown, { _tag: "Visible", count: 1, visible: true })
+              const hidden = yield* send({ op: "visible", steps: [{ _tag: "Css", selector: "#hidden" }] })
+              assert.deepStrictEqual(hidden, { _tag: "Visible", count: 1, visible: false })
+              const transparent = yield* send({ op: "visible", steps: [{ _tag: "Css", selector: "#transparent" }] })
+              assert.deepStrictEqual(transparent, { _tag: "Visible", count: 1, visible: false })
+            }),
+          timeout
+        )
+
+        it.effect("resolves a pointer action on display: contents by its text or its children, scrolling to them", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<span id="go" style="display:contents">hello</span>
+<div id="children" style="display:contents"><button>Buy</button></div>
+<div style="height:3000px"></div><span id="far" style="display:contents">below</span>`
+            )
+            const text = yield* send(point(0))
+            assert(text._tag === "Ready", JSON.stringify(text))
+            const children = yield* send({ ...point(0), steps: [{ _tag: "Css", selector: "#children" }] })
+            assert(children._tag === "Ready", JSON.stringify(children))
+            const far = yield* send({ ...point(0), steps: [{ _tag: "Css", selector: "#far" }] })
+            assert(far._tag === "Ready", JSON.stringify(far))
+          }), timeout)
+
+        it.effect("scrolls display: contents text using a transformed container's scroll coordinates", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div style="position:absolute;top:20px;left:20px;width:200px;height:80px;overflow:auto;transform:scale(2);transform-origin:top left">
+<div style="height:1000px"></div><span id="go" style="display:contents">hello</span><div style="height:1000px"></div></div>`
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        it.effect("scrolls display: contents text into view in a right-to-left scroller", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div dir="rtl" style="width:200px;overflow:auto;white-space:nowrap">
+<span style="display:inline-block;width:1000px"></span><span id="go" style="display:contents">hello</span></div>
+<div style="display:flex;flex-direction:column-reverse;height:80px;overflow:auto">
+<div style="flex:none;height:1000px"></div><span id="up" style="display:contents">above</span></div>`
+            )
+            const request = { ...point(0), checks: { ...all, stable: 0, receivesPointer: false } }
+            const response = yield* send(request)
+            yield* call("() => { document.getElementById('go').parentElement.scrollLeft = -1000 }", [])
+            const reachable = yield* send(request)
+            assert(reachable._tag === "Ready", JSON.stringify(reachable))
+            assert(response._tag === "Ready", JSON.stringify(response))
+            const vertical = yield* send({ ...request, steps: [{ _tag: "Css", selector: "#up" }] })
+            assert(vertical._tag === "Ready", JSON.stringify(vertical))
+          }), timeout)
+
+        it.effect("scrolls display: contents text clipped by a container inside the viewport", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div style="position:absolute;top:20px;left:20px;width:200px;height:80px;overflow:auto">
+<div style="height:200px"></div><span id="go" style="display:contents">hello</span></div>`
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        // Real-clock Viewport checks below use a 1000 ms round cap (matching point() and Runtime.roundCap)
+        // so IntersectionObserver can deliver its initial observation even on slower headless frames.
+        for (
+          const [name, html, inViewport] of [
+            [
+              "ignores overflow on a boxless ancestor",
+              "<div style=\"display:contents;overflow:hidden\"><span id=\"go\" style=\"display:contents\">hello</span></div>",
+              true
+            ],
+            [
+              "clips only the overflow axis",
+              "<div style=\"width:50px;height:20px;overflow-x:clip;overflow-y:visible\"><span id=\"go\" style=\"display:contents\"><span style=\"display:block;position:relative;top:60px;width:20px;height:20px\">text</span></span></div>",
+              true
+            ],
+            [
+              "preserves a fixed child escaping overflow",
+              "<div style=\"width:50px;height:20px;overflow:hidden\"><span id=\"go\" style=\"display:contents\"><span style=\"position:fixed;left:100px;top:100px\">hello</span></span></div>",
+              true
+            ],
+            [
+              "counts ancestor clip paths",
+              "<div style=\"clip-path:inset(100%)\"><span id=\"go\" style=\"display:contents\">hello</span></div>",
+              false
+            ]
+          ] as const
+        ) {
+          it.effect(`display: contents viewport ${name}`, () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(backend, html)
+              const response = yield* send({
+                op: "expect",
+                steps: [{ _tag: "Css", selector: "#go" }],
+                expectation: { _tag: "Viewport", ratio: 0, inViewport },
+                cap: 1000
+              })
+              assert(response._tag === "Expected" && response.passed, JSON.stringify(response))
+            }), timeout)
+        }
+
+        it.effect("scrolls past an empty boxed child to display: contents text", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<div style=\"padding-top:3000px\"><span id=\"go\" style=\"display:contents\"><span style=\"position:absolute;top:0;left:0;width:0;height:0\"></span>hello</span></div>"
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        it.effect("scrolls display: contents text in a rotated scroller", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<div style=\"position:absolute;top:20px;left:220px;width:200px;height:80px;overflow:auto;transform:rotate(90deg);transform-origin:top left\"><div style=\"height:1000px\"></div><span id=\"go\" style=\"display:contents\">hello</span><div style=\"height:1000px\"></div></div>"
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        it.effect("measures nested slotted display: contents with wrapped text and boxed children", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<div id=\"host\" style=\"width:100px\">one two three four five six <b>boxed</b></div>",
+              `() => { document.getElementById('host').attachShadow({mode:'open'}).innerHTML = '<span id="go" style="display:contents"><span style="display:contents"><slot></slot></span></span>' }`
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+            const viewport = yield* send({
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "#go" }],
+              expectation: { _tag: "Viewport", ratio: 1, inViewport: true },
+              cap: 1000
+            })
+            assert(viewport._tag === "Expected" && viewport.passed, JSON.stringify(viewport))
+          }), timeout)
+
+        it.effect("uses kept Range and ShadowRoot methods for display: contents readiness and viewport checks", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div id="host"></div>`,
+              `() => {
+                document.getElementById('host').attachShadow({mode:'open'}).innerHTML =
+                  '<div style="clip-path:inset(0)"><span id="go" style="display:contents">hello</span></div>'
+              }`
+            )
+            yield* call(
+              `() => {
+                Range.prototype.selectNodeContents = () => { throw new Error("patched selectNodeContents") }
+                Range.prototype.getClientRects = () => { throw new Error("patched getClientRects") }
+                ShadowRoot.prototype.elementFromPoint = () => { throw new Error("patched shadow elementFromPoint") }
+                ShadowRoot.prototype.elementsFromPoint = () => { throw new Error("patched shadow elementsFromPoint") }
+              }`,
+              []
+            )
+            const ready = yield* send(point(0))
+            assert(ready._tag === "Ready", JSON.stringify(ready))
+            const viewport = yield* send({
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "#go" }],
+              expectation: { _tag: "Viewport", ratio: 1, inViewport: true },
+              cap: 1000
+            })
+            assert(viewport._tag === "Expected" && viewport.passed, JSON.stringify(viewport))
+          }), timeout)
+
+        it.effect("does not count a hidden slot's text as visible display: contents", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div id="host">secret</div>`,
+              `() => {
+                document.getElementById('host').attachShadow({mode:'open'}).innerHTML =
+                  '<span id="contents" style="display:contents"><slot style="visibility:hidden"></slot></span>'
+              }`
+            )
+            const response = yield* send({ op: "visible", steps: [{ _tag: "Css", selector: "#contents" }] })
+            assert.deepStrictEqual(response, { _tag: "Visible", count: 1, visible: false })
+          }), timeout)
+
+        it.effect("leaves the text of a visibility: hidden display: contents element out of snapshots", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<p>public</p><span style="display:contents;visibility:hidden">secret</span>`
+            )
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const serialized = JSON.stringify(snapshot.root)
+            assert.include(serialized, "public")
+            assert.notInclude(serialized, "secret")
+          }), timeout)
+
+        // HTML takes inert nodes out of the accessibility tree: `inert` on the element or a flat-tree ancestor, and,
+        // while a modal dialog is open, everything outside the topmost one.
+        const roles = Effect.fnUntraced(
+          function*(send: Effect.Success<ReturnType<typeof open>>["send"], step: Engine.Step) {
+            const found = yield* send({ op: "role", steps: [step] })
+            assert(found._tag === "Roles", JSON.stringify(found))
+            return found.roles.map((each) =>
+              each.name
+            )
+          }
+        )
+        const snapshotText = Effect.fnUntraced(function*(send: Effect.Success<ReturnType<typeof open>>["send"]) {
+          const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+          assert(snapshot._tag === "Snapshot", JSON.stringify(snapshot))
+          return JSON.stringify(snapshot.root)
+        })
+        const showModal = (ids: ReadonlyArray<string>) =>
+          `() => { for (const id of ${JSON.stringify(ids)}) document.getElementById(id).showModal() }`
+
+        it.effect("leaves inert elements out of role queries and snapshots unless hidden ones are asked for", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<button inert>Self</button><div inert><button>Ancestor</button></div><div id="host" inert></div>
+<button>Shown</button>`
+            )
+            const attached = yield* call(
+              `() => { document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = "<button>Shadow</button>" }`,
+              []
+            )
+            assert(attached._tag === "Value", attached._tag === "Exception" ? attached.text : "")
+            assert.deepStrictEqual(yield* roles(send, role("button")), ["Shown"])
+            assert.deepStrictEqual(yield* roles(send, role("button", null, true)), [
+              "Self",
+              "Ancestor",
+              "Shadow",
+              "Shown"
+            ])
+            const snapshot = yield* snapshotText(send)
+            assert.include(snapshot, "Shown")
+            for (const name of ["Self", "Ancestor", "Shadow"]) {
+              assert.notInclude(snapshot, name)
+            }
+          }), timeout)
+
+        it.effect("leaves inert descendants out of an accessible name", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<button>Save <span inert>later</span></button>`)
+            assert.deepStrictEqual(yield* roles(send, role("button")), ["Save"])
+          }), timeout)
+
+        it.effect("leaves out what is outside an open modal dialog, an open non-modal dialog included", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<button>Outside</button><dialog open><button>Modeless</button></dialog>
+<dialog id="modal"><button>Inside</button></dialog>`
+            )
+            yield* call(showModal(["modal"]), [])
+            assert.deepStrictEqual(yield* roles(send, role("button")), ["Inside"])
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("dialog")] })), 1)
+            assert.deepStrictEqual(yield* roles(send, role("button", null, true)), ["Outside", "Modeless", "Inside"])
+            const snapshot = yield* snapshotText(send)
+            assert.include(snapshot, "Inside")
+            for (const name of ["Outside", "Modeless"]) {
+              assert.notInclude(snapshot, name)
+            }
+          }), timeout)
+
+        it.effect("lets only the topmost of several open modal dialogs block the rest", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<dialog id="first"><button>First</button></dialog>
+<dialog id="outer"><button>Outer</button><dialog id="inner"><button id="go">Inner</button></dialog></dialog>`
+            )
+            yield* call(showModal(["first", "outer", "inner"]), [])
+            assert.deepStrictEqual(yield* roles(send, role("button")), ["Inner"])
+            const ready = yield* send({ ...point(0), checks: { ...all, stable: 0, receivesPointer: false } })
+            assert.strictEqual(ready._tag, "Ready", JSON.stringify(ready))
+            const blocked = yield* send({
+              ...point(0),
+              steps: [{ _tag: "Css", selector: "#first button" }],
+              checks: { ...all, stable: 0, receivesPointer: false }
+            })
+            assert(blocked._tag === "NotReady", JSON.stringify(blocked))
+            assert.strictEqual(blocked.reason._tag, "BlockedByModal")
+          }), timeout)
+
+        it.effect("lets a modal dialog escape the inert subtree it opens in", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div inert><button>Under</button><dialog id="modal"><input id="go" aria-label="Inner"></dialog></div>
+<button>Outside</button>`
+            )
+            yield* call(showModal(["modal"]), [])
+            assert.deepStrictEqual(yield* roles(send, role("textbox")), ["Inner"])
+            assert.deepStrictEqual(yield* roles(send, role("button")), [])
+            const snapshot = yield* snapshotText(send)
+            assert.include(snapshot, "Inner")
+            for (const name of ["Under", "Outside"]) {
+              assert.notInclude(snapshot, name)
+            }
+            const focused = yield* send({
+              ...point(0),
+              checks: { ...all, stable: 0, receivesPointer: false },
+              action: { _tag: "Focus" },
+              apply: true
+            })
+            assert.strictEqual(focused._tag, "Ready", JSON.stringify(focused))
+          }), timeout)
+
+        it.effect("refreshes inertness between role queries, readiness checks and snapshots", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<button id="go">Outside</button><dialog id="modal"><button>Inside</button></dialog>`
+            )
+            for (const state of ["plain", "inert", "modal", "plain"]) {
+              yield* call(
+                `() => {
+                const button = document.getElementById("go")
+                const dialog = document.getElementById("modal")
+                dialog.close()
+                button.inert = ${state === "inert"}
+                ${state === "modal" ? "dialog.showModal()" : ""}
+              }`,
+                []
+              )
+              assert.deepStrictEqual(
+                yield* roles(send, role("button")),
+                state === "plain" ? ["Outside"] : state === "modal" ? ["Inside"] : []
+              )
+              const ready = yield* send({ ...point(0), checks: { ...all, stable: 0, receivesPointer: false } })
+              assert.strictEqual(ready._tag, state === "plain" ? "Ready" : "NotReady", JSON.stringify(ready))
+              const snapshot = yield* snapshotText(send)
+              assert.strictEqual(snapshot.includes("Outside"), state === "plain")
+              assert.strictEqual(snapshot.includes("Inside"), state === "modal")
+            }
+          }), timeout)
+
+        it.effect("finds an escaped modal through inert slots, shadow hosts and display contents", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div id="host" inert><dialog id="modal"><button>Inside</button></dialog><button>Outside</button></div>`
+            )
+            yield* call(
+              `() => {
+              document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
+                '<div style="display: contents">Hidden text<slot inert></slot></div>'
+              document.getElementById("modal").showModal()
+            }`,
+              []
+            )
+            assert.deepStrictEqual(yield* roles(send, role("button")), ["Inside"])
+            const snapshot = yield* snapshotText(send)
+            assert.include(snapshot, "Inside")
+            assert.notInclude(snapshot, "Outside")
+            assert.notInclude(snapshot, "Hidden text")
+          }), timeout)
+
+        it.effect("does not repeat every ancestor walk in snapshots when an unrelated inert element exists", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div inert></div>`,
+              `() => {
+              globalThis.inertParentReads = 0
+              const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, "assignedSlot")
+              Object.defineProperty(Element.prototype, "assignedSlot", {
+                ...descriptor, get() { globalThis.inertParentReads++; return descriptor.get.call(this) }
+              })
+            }`
+            )
+            const reads: Array<number> = []
+            for (const depth of [80, 160]) {
+              yield* call(
+                `() => {
+                document.body.innerHTML = '<div inert></div>' + '<div>'.repeat(${depth}) +
+                  '<button>Visible</button>' + '</div>'.repeat(${depth})
+                globalThis.inertParentReads = 0
+              }`,
+                []
+              )
+              assert.include(yield* snapshotText(send), "Visible")
+              const measured = yield* call(`() => globalThis.inertParentReads`, [])
+              assert(measured._tag === "Value" && measured.value.type === "number")
+              reads.push(Number(measured.value.value))
+            }
+            // Doubling a branch should not quadruple the work of classifying its inertness.
+            assert.isAtMost(reads[1]!, reads[0]! * 3, JSON.stringify(reads))
+          }), timeout)
+
         it.effect("finds the smallest element that says a text, outside head and scripts", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
@@ -1333,6 +5638,159 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(
               count(yield* send({ op: "count", steps: [{ _tag: "Text", matcher: text("1 item", true) }] })),
               1
+            )
+          }), timeout)
+
+        it.effect("matches a text's scope element itself, and still the smallest element under it", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<div class="row"><span class="badge">Resolved</span></div>`)
+            const className = (scope: string) =>
+              send({
+                op: "read",
+                steps: [{ _tag: "Css", selector: scope }, { _tag: "Text", matcher: text("Resolved") }],
+                read: { _tag: "Attribute", name: "class" }
+              })
+            assert.deepStrictEqual(yield* className(".row"), { _tag: "Read", value: "badge" })
+            assert.deepStrictEqual(yield* className(".badge"), { _tag: "Read", value: "badge" })
+          }), timeout)
+
+        it.effect("counts the candidate itself when a filter has a text", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<div class="row"><span class="badge">Resolved</span></div>`)
+            const resolved = [{ _tag: "Text", matcher: text("Resolved") }] as const
+            const filtered = (has: typeof resolved | null, hasNot: typeof resolved | null) =>
+              send({
+                op: "count",
+                steps: [{ _tag: "Css", selector: "span" }, {
+                  _tag: "Filter",
+                  hasText: null,
+                  hasNotText: null,
+                  has,
+                  hasNot,
+                  visible: null
+                }]
+              })
+            assert.strictEqual(count(yield* filtered(resolved, null)), 1)
+            assert.strictEqual(count(yield* filtered(null, resolved)), 0)
+          }), timeout)
+
+        it.effect("deduplicates text matches across overlapping element scopes in tree order", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div class="scope"><div class="scope" id="first">Resolved</div></div><div class="scope" id="second">Resolved</div>`
+            )
+            const steps: ReadonlyArray<Engine.Step> = [
+              { _tag: "Css", selector: ".scope" },
+              { _tag: "Text", matcher: text("Resolved") }
+            ]
+            assert.strictEqual(count(yield* send({ op: "count", steps })), 2)
+            for (const [index, id] of ["first", "second"].entries()) {
+              assert.deepStrictEqual(
+                yield* send({
+                  op: "read",
+                  steps: [...steps, { _tag: "Nth", index }],
+                  read: { _tag: "Attribute", name: "id" }
+                }),
+                { _tag: "Read", value: id }
+              )
+            }
+          }), timeout)
+
+        it.effect("matches text scopes around assigned and fallback slots without matching slots", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div id="assigned">Checkout</div><div id="fallback"></div>
+<script>
+document.getElementById("assigned").attachShadow({ mode: "open" }).innerHTML =
+  '<button id="checkout"><slot></slot></button>'
+document.getElementById("fallback").attachShadow({ mode: "open" }).innerHTML =
+  '<button id="default"><slot>Default</slot></button>'
+</script>`
+            )
+            for (const [id, said] of [["checkout", "Checkout"], ["default", "Default"]] as const) {
+              assert.deepStrictEqual(
+                yield* send({
+                  op: "read",
+                  steps: [{ _tag: "Css", selector: `#${id}` }, { _tag: "Text", matcher: text(said) }],
+                  read: { _tag: "Attribute", name: "id" }
+                }),
+                { _tag: "Read", value: id }
+              )
+              assert.strictEqual(
+                count(
+                  yield* send({
+                    op: "count",
+                    steps: [{ _tag: "Css", selector: "slot" }, { _tag: "Text", matcher: text(said) }]
+                  })
+                ),
+                0
+              )
+            }
+          }), timeout)
+
+        it.effect("never matches a role's scope element itself", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<button>Go</button>`)
+            const found = yield* send({ op: "count", steps: [{ _tag: "Css", selector: "button" }, role("button")] })
+            assert.strictEqual(count(found), 0)
+          }), timeout)
+
+        it.effect("finds the element around a slot as the smallest that says a slotted text", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div id="assigned">Checkout</div><div id="fallback"></div><div id="list"><li id="item">Pear</li></div>
+<script>
+document.getElementById("assigned").attachShadow({ mode: "open" }).innerHTML =
+  '<button id="checkout"><slot></slot></button>'
+document.getElementById("fallback").attachShadow({ mode: "open" }).innerHTML =
+  '<button id="default"><slot>Default</slot></button>'
+document.getElementById("list").attachShadow({ mode: "open" }).innerHTML = '<ul><slot></slot></ul>'
+</script>`
+            )
+            const id = (said: string) =>
+              send({
+                op: "read",
+                steps: [{ _tag: "Text", matcher: text(said) }],
+                read: { _tag: "Attribute", name: "id" }
+              })
+            assert.deepStrictEqual([yield* id("Checkout"), yield* id("Default"), yield* id("Pear")], [
+              { _tag: "Read", value: "checkout" },
+              { _tag: "Read", value: "default" },
+              { _tag: "Read", value: "item" }
+            ])
+          }), timeout)
+
+        it.effect("boolean operands in a has filter start at each candidate", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<b>Outside</b><section><a>A</a><b>B</b></section><section><b>C</b><b>D</b></section><section></section>"
+            )
+            const css = (selector: string): Engine.Step => ({ _tag: "Css", selector })
+            const matching = (has: ReadonlyArray<Engine.Step>) =>
+              send({
+                op: "count",
+                steps: [css("section"), {
+                  _tag: "Filter",
+                  has,
+                  hasNot: null,
+                  hasText: null,
+                  hasNotText: null,
+                  visible: null
+                }]
+              })
+            assert.strictEqual(count(yield* matching([css("a"), { _tag: "Or", other: [css("b")] }])), 2)
+            assert.strictEqual(
+              count(
+                yield* matching([css("b"), {
+                  _tag: "And",
+                  other: [css("b"), { _tag: "First" }]
+                }])
+              ),
+              2
             )
           }), timeout)
 
@@ -1360,21 +5818,504 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(invalid._tag, "InvalidSelector")
           }), timeout)
 
-        it.effect("checks actionability at each frame: ready, covered, disabled, scrolled into view", () =>
+        it.effect(
+          "keeps list and shadow combinator boundaries after a CSS comment-open token followed by a URL token",
+          () =>
+            Effect.gen(function*() {
+              const { call, send } = yield* open(backend, "<main><div id=\"host\"><p></p></div></main><aside></aside>")
+              const selector = "main :is(div, <!--url([)) > p, aside"
+              const matches = () =>
+                send({ op: "count", steps: [{ _tag: "Css", selector }] }).pipe(Effect.map(count))
+              const native = yield* call("(selector) => document.querySelectorAll(selector).length", [string(selector)])
+              assert.deepStrictEqual(native, { _tag: "Value", value: { type: "number", value: 2 } })
+              const plain = yield* matches()
+              yield* call(
+                `() => { document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = "<p></p>" }`,
+                []
+              )
+              assert.deepStrictEqual([plain, yield* matches()], [2, 3])
+            }),
+          timeout
+        )
+
+        it.effect("keeps a CSS URL token in a forgiving pseudo-class from changing attribute boundaries", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div><p data-a=\"b c\"></p></div>")
+            const selector = ":is(div, url(])) > [data-a~=b]"
+            const native = yield* call("(selector) => document.querySelectorAll(selector).length", [string(selector)])
+            assert.deepStrictEqual(native, { _tag: "Value", value: { type: "number", value: 1 } })
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })), 1)
+          }), timeout)
+
+        it.effect("preserves CSS scope after a URL token in a forgiving pseudo-class", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div><p></p></div>")
+            const selector = ":is(div, url(])):scope > p"
+            const native = yield* call("(selector) => document.querySelectorAll(selector).length", [string(selector)])
+            assert.deepStrictEqual(native, { _tag: "Value", value: { type: "number", value: 0 } })
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })), 0)
+          }), timeout)
+
+        it.effect("keeps CSS block contents inside a forgiving pseudo-class", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div><p></p><p></p></div>")
+            const selector = ":is(div, {) > p"
+            // Some browsers reject this syntax; those that accept it consume the unclosed block through EOF.
+            const native = yield* call(
+              `(selector) => {
+              try { return document.querySelectorAll(selector).length }
+              catch { return -1 }
+            }`,
+              [string(selector)]
+            )
+            assert(native._tag === "Value" && native.value.type === "number")
+            const actual = yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })
+            if (native.value.value === -1) {
+              assert.strictEqual(actual._tag, "InvalidSelector")
+            } else assert.strictEqual(count(actual), native.value.value)
+          }), timeout)
+
+        it.effect("ends a CSS bad string at a newline inside a forgiving pseudo-class", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div id="host"></div>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<p></p>'</script>`
+            )
+            const selector = ":is(div, \"\n) > p"
+            const native = yield* call(
+              `(selector) => {
+              const box = document.createElement('section');
+              box.innerHTML = '<div><p></p></div>';
+              try { return box.querySelectorAll(selector).length }
+              catch { return -1 }
+            }`,
+              [string(selector)]
+            )
+            assert(native._tag === "Value" && native.value.type === "number")
+            const actual = yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })
+            if (native.value.value === -1) {
+              assert.strictEqual(actual._tag, "InvalidSelector")
+            } else {
+              assert.strictEqual(native.value.value, 1)
+              assert.strictEqual(count(actual), 1)
+            }
+          }), timeout)
+
+        it.effect("reads a CSS nesting selector outside a style rule as the scope", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div><p></p></div>")
+            const selector = "& > p, :is(&) > div > p"
+            const native = yield* call("(selector) => document.querySelectorAll(selector).length", [string(selector)])
+            assert.deepStrictEqual(native, { _tag: "Value", value: { type: "number", value: 0 } })
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })), 0)
+          }), timeout)
+
+        it.effect("crosses an open shadow boundary with a CSS combinator, from the host to its shadow tree", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
+              backend,
+              `<section><host-tag id="host"></host-tag></section>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<p class="child">Inside</p>'</script>`
+            )
+            const css = (selector: string) =>
+              send({ op: "count", steps: [{ _tag: "Css", selector }] }).pipe(Effect.map(count))
+            assert.strictEqual(yield* css(".child"), 1)
+            // The host is the parent of its shadow tree's top-level elements, and an ancestor of all of it.
+            assert.strictEqual(yield* css("host-tag > .child"), 1)
+            assert.strictEqual(yield* css("section .child"), 1)
+          }), timeout)
+
+        it.effect(
+          "walks CSS combinators over open shadow trees, keeping siblings and pseudo-class arguments in one tree",
+          () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(
+                backend,
+                `<section><span class="before"></span><outer-host id="outer"></outer-host><closed-host id="closed"></closed-host></section>
+<script>
+document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
+  '<i class="first"></i><div class="mid"><inner-host id="inner"></inner-host></div>'
+document.getElementById("outer").shadowRoot.getElementById("inner").attachShadow({ mode: "open" }).innerHTML =
+  '<p class="deep">Deep</p>'
+document.getElementById("closed").attachShadow({ mode: "closed" }).innerHTML = '<p class="deep">Closed</p>'
+</script>`
+              )
+              const css = (selector: string) =>
+                send({ op: "count", steps: [{ _tag: "Css", selector }] })
+              // A descendant combinator crosses each open boundary on the way up, through a nested root
+              assert.strictEqual(count(yield* css("section .deep")), 1)
+              assert.strictEqual(count(yield* css(".mid .deep")), 1)
+              assert.strictEqual(count(yield* css("section > outer-host .mid > inner-host > .deep")), 1)
+              // Siblings stay in their tree: the host's light siblings aren't its shadow tree's
+              assert.strictEqual(count(yield* css(".first + .mid")), 1)
+              assert.strictEqual(count(yield* css(".before + .first")), 0)
+              assert.strictEqual(count(yield* css(".before ~ .mid")), 0)
+              // A combinator inside a pseudo-class's argument keeps its native meaning, within one tree
+              assert.strictEqual(count(yield* css(":is(outer-host > .mid)")), 0)
+              assert.strictEqual(count(yield* css("outer-host:has(> .mid)")), 0)
+              // A closed root is never searched
+              assert.strictEqual(count(yield* css("closed-host > .deep")), 0)
+              const invalid = yield* css("section > p[")
+              assert.strictEqual(invalid._tag, "InvalidSelector")
+            }),
+          timeout
+        )
+
+        it.effect("matches CSS compounds under a shadow host scope", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<section><host-tag id="host"></host-tag></section>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<div class="a"><p data-label="x > y, (z)" class="b"></p></div>'</script>`
+            )
+            for (
+              const selector of [
+                ".a > .b",
+                "host-tag > .a > .b",
+                "section .b",
+                ":is(.a, :not(div)) > [data-label=\"x > y, (z)\"]"
+              ]
+            ) {
+              assert.strictEqual(
+                count(
+                  yield* send({
+                    op: "count",
+                    steps: [
+                      { _tag: "Css", selector: "host-tag" },
+                      { _tag: "Css", selector }
+                    ]
+                  })
+                ),
+                1,
+                selector
+              )
+            }
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [
+                    { _tag: "Css", selector: ".a" },
+                    { _tag: "Css", selector: ":scope > .b" }
+                  ]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("preserves a CSS scope name separated from its colon by a comment", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<section><p></p><div><p></p></div></section>")
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [
+                    { _tag: "Css", selector: "section" },
+                    { _tag: "Css", selector: ":/**/scope > p" }
+                  ]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("consumes a CRLF ending a CSS hex escape as one newline", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<div class=\"abc\"></div>")
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [
+                    { _tag: "Css", selector: ".a\\62\r\nc" }
+                  ]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("keeps CSS comments inside compounds", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<div class=\"target\"></div>")
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [{ _tag: "Css", selector: "div/**/.target" }] })),
+              1
+            )
+          }), timeout)
+
+        it.effect("keeps non-ASCII whitespace in CSS identifiers", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<div class=\"a\u00a0b\"></div>")
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector: ".a\u00a0b" }] })), 1)
+          }), timeout)
+
+        it.effect("preserves escaped CSS scope in a chained selector", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<section><p></p><div><p></p></div></section>")
+            const steps: ReadonlyArray<Engine.Step> = [
+              { _tag: "Css", selector: "section" },
+              { _tag: "Css", selector: ":sc\\6f pe > p" }
+            ]
+            assert.strictEqual(count(yield* send({ op: "count", steps })), 1)
+          }), timeout)
+
+        it.effect("does not treat CSS attribute text as the scope pseudo-class", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<host-tag id="host" data-label=":scope"></host-tag>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<p class="child"></p>'</script>`
+            )
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [
+                    { _tag: "Css", selector: "host-tag[data-label=\":scope\"] > .child" }
+                  ]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("rejects malformed CSS after an empty scope", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<p></p>")
+            const result = yield* send({
+              op: "count",
+              steps: [
+                { _tag: "Css", selector: ".missing" },
+                { _tag: "Css", selector: "section > p[" }
+              ]
+            })
+            assert.strictEqual(result._tag, "InvalidSelector")
+          }), timeout)
+
+        it.effect("matches test ids exactly as written, by string or by pattern", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<p data-testid="row-1">a</p><p data-testid="row-2">b</p><p data-testid="Row-3">c</p>` +
+                `<p data-testid="row  4">d</p><p data-testid=" row-5">e</p><p>none</p>`
+            )
+            const testId = (matcher: Engine.TextMatcher) =>
+              send({ op: "count", steps: [{ _tag: "TestId", matcher, attribute: "data-testid" }] }).pipe(
+                Effect.map(count)
+              )
+            const pattern = (source: string, flags = ""): Engine.TextMatcher => ({ _tag: "RegExp", source, flags })
+            // A string is exact, case-sensitive and compared with the raw value.
+            assert.strictEqual(yield* testId(text("row-1", true)), 1)
+            assert.strictEqual(yield* testId(text("row", true)), 0)
+            assert.strictEqual(yield* testId(text("row-3", true)), 0)
+            assert.strictEqual(yield* testId(text("row-5", true)), 0)
+            // A pattern is tested against the raw value, with its own flags.
+            assert.strictEqual(yield* testId(pattern("^row-")), 2)
+            assert.strictEqual(yield* testId(pattern("^row-", "i")), 3)
+            assert.strictEqual(yield* testId(pattern("row  4")), 1)
+            assert.strictEqual(yield* testId(pattern("^row 4$")), 0)
+            assert.strictEqual(yield* testId(pattern("^ row-5$")), 1)
+            // An element without the attribute never matches, even a pattern that matches the empty string.
+            assert.strictEqual(yield* testId(pattern("")), 5)
+          }), timeout)
+
+        it.effect("searches a scope's own open shadow root, and a root nested in it, with every kind of step", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div id="host"></div><div id="outer"></div>
+<script>
+document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
+  '<button title="tip" data-testid="go">Go</button><label>Name <input placeholder="who"></label>' +
+  '<img alt="logo"><p>Hello</p><div id="inner"></div>'
+document.getElementById("host").shadowRoot.getElementById("inner").attachShadow({ mode: "open" }).innerHTML =
+  "<button>Deep</button>"
+document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
+  "<div><span>chained</span></div>"
+</script>`
+            )
+            const host: Engine.Step = { _tag: "Css", selector: "#host" }
+            const inHost = (step: Engine.Step) =>
+              send({ op: "count", steps: [host, step] }).pipe(Effect.map(count))
+            assert.strictEqual(yield* inHost({ _tag: "Css", selector: "button" }), 2)
+            assert.strictEqual(yield* inHost(role("button", text("Go"))), 1)
+            assert.strictEqual(yield* inHost(role("button", text("Deep"))), 1)
+            assert.strictEqual(yield* inHost({ _tag: "Text", matcher: text("Hello") }), 1)
+            assert.strictEqual(yield* inHost({ _tag: "Label", matcher: text("Name") }), 1)
+            assert.strictEqual(yield* inHost({ _tag: "Placeholder", matcher: text("who") }), 1)
+            assert.strictEqual(yield* inHost({ _tag: "AltText", matcher: text("logo") }), 1)
+            assert.strictEqual(yield* inHost({ _tag: "Title", matcher: text("tip") }), 1)
+            assert.strictEqual(
+              yield* inHost({ _tag: "TestId", matcher: text("go", true), attribute: "data-testid" }),
+              1
+            )
+            const hasDeep: Engine.Step = {
+              _tag: "Filter",
+              hasText: null,
+              hasNotText: null,
+              has: [role("button", text("Deep"))],
+              hasNot: null,
+              visible: null
+            }
+            // The host and the nested root's host both have the button under them.
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [{ _tag: "Css", selector: "div" }, hasDeep] })),
+              2
+            )
+            const chain = [{ _tag: "Css", selector: "div" }, { _tag: "Css", selector: "div" }, {
+              _tag: "Css",
+              selector: "span"
+            }] as const
+            assert.strictEqual(count(yield* send({ op: "count", steps: chain })), 1)
+          }), timeout)
+
+        it.effect("times out a rendered action with a zero cap without changing the target", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<select><option>Red</option><option>Blue</option></select>")
+            const steps = [{ _tag: "Css", selector: "select" }] as const
+            const response = yield* send({
+              op: "act",
+              steps,
+              checks: { ...all, rendered: true, stable: 0, inViewport: false, receivesPointer: false },
+              cap: 0,
+              action: { _tag: "Select", choices: [{ label: "Blue" }] },
+              apply: true
+            })
+            const value = yield* send({ op: "read", steps, read: { _tag: "Value" } })
+            assert.deepStrictEqual({ response, value }, {
+              response: {
+                _tag: "NotReady",
+                reason: { _tag: "NoMatch" },
+                history: [],
+                scrolled: false,
+                alignment: 0,
+                checked: false
+              },
+              value: { _tag: "Read", value: "Red" }
+            })
+          }), timeout)
+
+        it.effect("rechecks a label's enabled state after focusing its control for fill", () =>
+          Effect.gen(function*() {
+            const { send, adapter, page } = yield* open(
+              backend,
+              // aria-disabled disables only an element whose role supports it, so the label's part is a group
+              `<label for="field"><span id="part" role="group">Date</span></label>
+<input id="field" type="date" value="2026-01-01"
+  onfocus="document.getElementById('part').setAttribute('aria-disabled', 'true')">`
+            )
+            yield* adapter.activatePage(page)
+            const response = yield* send({
+              op: "act",
+              steps: [{ _tag: "Css", selector: "#part" }],
+              checks: { ...all, editable: true, inViewport: false, stable: 0, receivesPointer: false },
+              cap: 1000,
+              action: { _tag: "Fill", value: "2026-02-02" },
+              apply: true,
+              sample: true
+            })
+            const value = yield* send({
+              op: "read",
+              steps: [{ _tag: "Css", selector: "#field" }],
+              read: { _tag: "Value" }
+            })
+            const disabled = yield* send({
+              op: "read",
+              steps: [{ _tag: "Css", selector: "#part" }],
+              read: { _tag: "Attribute", name: "aria-disabled" }
+            })
+            assert.deepStrictEqual(disabled, { _tag: "Read", value: "true" })
+            assert.deepStrictEqual(value, { _tag: "Read", value: "2026-01-01" })
+            assert(response._tag === "NotReady", JSON.stringify(response))
+            assert.deepStrictEqual(response.reason, { _tag: "Disabled" })
+          }), timeout)
+
+        it.effect("reads and acts on the control a label stands for", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label id="off">Off <input disabled value="x"></label>
+<label id="locked">Locked <input readonly value="kept"></label>
+<label id="agree">Agree <input type="checkbox" checked></label>
+<label id="own" role="checkbox" aria-checked="false">Own <input type="checkbox" checked></label>
+<label id="name">Name <input value="Ada"></label>
+<label id="colour">Colour <select><option>Red</option><option>Blue</option></select></label>
+<label id="upload">Upload <input type="file"></label>`
+            )
+            const steps = (id: string): ReadonlyArray<Engine.Step> => [{ _tag: "Css", selector: `#${id}` }]
+            const read = Effect.fnUntraced(function*(id: string, read: Engine.Read) {
+              const response = yield* send({ op: "read", steps: steps(id), read })
+              assert(response._tag === "Read", JSON.stringify(response))
+              return response.value
+            })
+            const expect = Effect.fnUntraced(function*(id: string, expectation: Engine.Expectation) {
+              const response = yield* send({ op: "expect", steps: steps(id), cap: 0, expectation })
+              assert(response._tag === "Expected", JSON.stringify(response))
+              return response.passed
+            })
+            const edit: Engine.Checks = { ...all, editable: true, inViewport: false, stable: 0, receivesPointer: false }
+            const act = (id: string, action: Engine.Action, checks: Engine.Checks = edit) =>
+              send({ op: "act", steps: steps(id), checks, cap: 1000, action, apply: true, sample: true })
+            assert.isFalse(yield* read("off", { _tag: "Enabled" }))
+            assert.isTrue(yield* expect("off", { _tag: "Disabled" }))
+            assert.isFalse(yield* read("locked", { _tag: "Editable" }))
+            assert.isFalse(yield* expect("locked", { _tag: "Editable" }))
+            assert.isTrue(yield* read("name", { _tag: "Editable" }))
+            assert.isTrue(yield* read("agree", { _tag: "Checked" }))
+            assert.isTrue(yield* expect("agree", { _tag: "Checked", expected: "checked" }))
+            // An ARIA checkable label keeps its own state
+            assert.isFalse(yield* read("own", { _tag: "Checked" }))
+            assert.strictEqual(yield* read("name", { _tag: "Value" }), "Ada")
+            assert.isTrue(
+              yield* expect("name", { _tag: "Value", expected: { _tag: "String", value: "Ada", exact: true } })
+            )
+            const disabled = yield* act("off", { _tag: "Fill", value: "y" })
+            assert(disabled._tag === "NotReady", JSON.stringify(disabled))
+            assert.deepStrictEqual(disabled.reason, { _tag: "Disabled" })
+            const locked = yield* act("locked", { _tag: "Fill", value: "y" })
+            assert(locked._tag === "NotReady", JSON.stringify(locked))
+            assert.deepStrictEqual(locked.reason, { _tag: "ReadOnly" })
+            const filled = yield* act("name", { _tag: "Fill", value: "Grace" })
+            assert(filled._tag === "Ready", JSON.stringify(filled))
+            assert.strictEqual(filled.fill, "type")
+            const focused = yield* send({
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "#name input" }],
+              cap: 0,
+              expectation: { _tag: "Focused" }
+            })
+            assert(focused._tag === "Expected" && focused.passed, JSON.stringify(focused))
+            const selected = yield* act("colour", { _tag: "Select", choices: [{ label: "Blue" }] }, {
+              ...edit,
+              editable: false
+            })
+            assert(selected._tag === "Ready", JSON.stringify(selected))
+            assert.deepStrictEqual(selected.selected, ["Blue"])
+            assert.strictEqual(yield* read("colour", { _tag: "Value" }), "Blue")
+            const upload = yield* act("upload", { _tag: "FileInput" }, { ...edit, editable: false, visible: false })
+            assert(upload._tag === "Ready", JSON.stringify(upload))
+          }), timeout)
+        it.effect("checks actionability at each frame: ready, covered, disabled, scrolled into view", () =>
+          Effect.gen(function*() {
+            const { adapter, call, page, send } = yield* open(
               backend,
               `<button id="go">Go</button>
 <div style="position:relative"><button id="under">Under</button>
 <div style="position:absolute;inset:0;background:white" class="overlay">Saving</div></div>
 <button id="off" disabled>Off</button>
-<div style="height:3000px"></div><button id="far">Far</button>`
+<div style="height:3000px"></div><button id="far" onclick="this.dataset.clicked = 'yes'">Far</button>`,
+              countFrames(`document.querySelector("#far").hidden = false`)
             )
-            const act = (selector: string) =>
+            const act = (selector: string, checks = all, sample = false) =>
               send({
                 op: "act",
                 steps: [{ _tag: "Css", selector }],
-                checks: all,
+                checks,
+                sample,
                 cap: 1000,
                 action: { _tag: "Point", position: null, guard: false },
                 apply: false
@@ -1391,6 +6332,41 @@ export const engine = (backend: Backend) =>
             const far = yield* act("#far")
             assert(far._tag === "Ready", JSON.stringify(far))
             assert.isTrue(far.scrolled)
+            const hide = yield* call(
+              `() => {
+              window.scrollTo(0, 0);
+              document.querySelector("#far").hidden = true;
+              document.querySelector("#off").hidden = true;
+            }`,
+              []
+            )
+            assert(hide._tag === "Value")
+            const immediate = { ...all, rendered: false, visible: false, stable: 0 }
+            const hiddenDisabled = yield* act("#off", immediate, true)
+            assert(hiddenDisabled._tag === "NotReady", JSON.stringify(hiddenDisabled))
+            assert.deepStrictEqual(hiddenDisabled.reason, { _tag: "Disabled" })
+            const shownLater = yield* act("#far", immediate)
+            assert(shownLater._tag === "Ready" && shownLater.point !== null, JSON.stringify(shownLater))
+            assert.isTrue(shownLater.scrolled)
+            const modifiers = { alt: false, control: false, meta: false, shift: false }
+            yield* adapter.dispatchInput(page, [
+              {
+                _tag: "Mouse",
+                type: "down",
+                ...shownLater.point,
+                button: "left",
+                clickCount: 1,
+                modifiers,
+                buttons: 1
+              },
+              { _tag: "Mouse", type: "up", ...shownLater.point, button: "left", clickCount: 1, modifiers, buttons: 0 }
+            ])
+            const clicked = yield* send({
+              op: "read",
+              steps: [{ _tag: "Css", selector: "#far" }],
+              read: { _tag: "Attribute", name: "data-clicked" }
+            })
+            assert.deepStrictEqual(clicked, { _tag: "Read", value: "yes" })
             const none = yield* act("#missing")
             assert(none._tag === "NotReady")
             assert.deepStrictEqual(none.reason, { _tag: "NoMatch" })
@@ -1398,6 +6374,368 @@ export const engine = (backend: Backend) =>
             assert(twice._tag === "Strict")
             assert.strictEqual(twice.count, 4)
           }), timeout)
+        it.effect("rejects a raw-engine service worker registration left for the next case", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const call = Effect.fnUntraced(
+              function*(opened: Effect.Success<ReturnType<typeof open>>, functionDeclaration: string) {
+                const realm = yield* opened.adapter.realm(opened.document, { _tag: "Main" })
+                return yield* opened.adapter.evaluate(realm, {
+                  functionDeclaration,
+                  arguments: [],
+                  awaitPromise: true,
+                  result: "value",
+                  userActivation: false
+                })
+              }
+            )
+            const leaked = yield* Effect.scoped(Effect.gen(function*() {
+              const opened = yield* open(backend, "<p>register</p>", undefined, origin)
+              const registered = yield* call(
+                opened,
+                `async () => {
+                await navigator.serviceWorker.register("/sw.js");
+                await navigator.serviceWorker.ready;
+                return (await navigator.serviceWorker.getRegistrations()).length;
+              }`
+              )
+              assert.deepStrictEqual(registered, { _tag: "Value", value: { type: "number", value: 1 } })
+            })).pipe(Effect.exit)
+            const next = yield* Effect.scoped(Effect.gen(function*() {
+              const opened = yield* open(backend, "<p>next</p>", undefined, origin)
+              return yield* call(
+                opened,
+                `async () => {
+                const registrations = await navigator.serviceWorker.getRegistrations();
+                await Promise.all(registrations.map(registration => registration.unregister()));
+                return registrations.length;
+              }`
+              )
+            })).pipe(Effect.exit)
+            assert.isTrue(
+              Exit.isFailure(leaked),
+              `cleanup accepted a service worker; next case: ${JSON.stringify(next)}`
+            )
+            assert.include(String(Exit.isFailure(leaked) ? leaked.cause : ""), "worker")
+            assert.deepStrictEqual(next, Exit.succeed({ _tag: "Value", value: { type: "number", value: 0 } }))
+          }), timeout)
+
+        it.effect("rejects raw-engine storage left by a closed second page", () =>
+          Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const leaked = yield* Effect.scoped(Effect.gen(function*() {
+              const opened = yield* open(backend, "<p>first</p>", undefined, origin)
+              const second = yield* opened.adapter.createPage(opened.context)
+              const navigation = yield* opened.adapter.navigate(second, `${crossSite}/fixture`, {
+                referrer: Option.none(),
+                referrerPolicy: Option.none()
+              })
+              const ended = yield* opened.facts.when("NavigationEnded", (fact) =>
+                fact.navigation === navigation)
+              assert(ended.outcome._tag === "Committed")
+              const realm = yield* opened.adapter.realm(ended.outcome.document, { _tag: "Main" })
+              const written = yield* opened.adapter.evaluate(realm, {
+                functionDeclaration:
+                  "() => { localStorage.setItem(\"closed-page\", \"left\"); return localStorage.getItem(\"closed-page\") }",
+                arguments: [],
+                awaitPromise: true,
+                result: "value",
+                userActivation: false
+              })
+              assert.deepStrictEqual(written, { _tag: "Value", value: { type: "string", value: "left" } })
+              yield* opened.adapter.closePage(second, { runBeforeUnload: false })
+              yield* opened.facts.when("NavigableRemoved", (fact) =>
+                fact.navigable === second)
+            })).pipe(Effect.exit)
+            const next = yield* Effect.scoped(Effect.gen(function*() {
+              const opened = yield* open(backend, "<p>next</p>", undefined, crossSite)
+              return yield* opened.call(
+                "() => { const value = localStorage.getItem(\"closed-page\"); localStorage.clear(); return value }",
+                []
+              )
+            }))
+            assert.isTrue(
+              Exit.isFailure(leaked),
+              `cleanup accepted the closed page's storage; next case: ${JSON.stringify(next)}`
+            )
+            assert.include(String(Exit.isFailure(leaked) ? leaked.cause : ""), "localStorage")
+            assert.deepStrictEqual(next, { _tag: "Value", value: { type: "null" } })
+          }), timeout)
+
+        it.effect("rejects a raw-engine popup left open after its opener closes", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const leaked = yield* Effect.scoped(Effect.gen(function*() {
+              const opened = yield* open(backend, "<p>opener</p>", undefined, origin)
+              const realm = yield* opened.adapter.realm(opened.document, { _tag: "Main" })
+              const result = yield* opened.adapter.evaluate(realm, {
+                functionDeclaration: `() => new Promise(resolve => {
+                  const popup = window.open("/fixture?popup");
+                  if (!popup) return resolve(false);
+                  popup.addEventListener("load", () => resolve(true), { once: true });
+                })`,
+                arguments: [],
+                awaitPromise: true,
+                result: "value",
+                userActivation: true
+              })
+              assert.deepStrictEqual(result, { _tag: "Value", value: { type: "boolean", value: true } })
+            })).pipe(Effect.exit)
+            assert.isTrue(Exit.isFailure(leaked))
+            assert.include(String(Exit.isFailure(leaked) ? leaked.cause : ""), "page(s) open")
+            yield* Effect.scoped(open(backend, "<p>next</p>", undefined, origin))
+          }), timeout)
+
+        for (const source of ["previous document", "cross-origin frame"] as const) {
+          it.effect(`rejects raw-engine storage left by a ${source} and replaces the context`, () =>
+            Effect.gen(function*() {
+              const { origin, crossSite } = yield* site
+              // Keep the server alive across both cases, as a suite-level fixture would be.
+              const leaked = yield* Effect.scoped(Effect.gen(function*() {
+                const child = `${crossSite}/fixture?html=${
+                  encodeURIComponent(
+                    "<script>localStorage.setItem(\"left\", \"1\")</script>"
+                  )
+                }`
+                const opened = yield* open(
+                  backend,
+                  source === "cross-origin frame" ? `<iframe src="${child}"></iframe>` : "<p>first</p>",
+                  source === "previous document" ? "() => localStorage.setItem(\"left\", \"1\")" : undefined,
+                  origin
+                )
+                if (source === "previous document") {
+                  const navigation = yield* opened.adapter.navigate(opened.page, `${crossSite}/fixture`, {
+                    referrer: Option.none(),
+                    referrerPolicy: Option.none()
+                  })
+                  const ended = yield* opened.facts.when("NavigationEnded", (fact) =>
+                    fact.navigation === navigation)
+                  assert(ended.outcome._tag === "Committed")
+                  const document = ended.outcome.document
+                  yield* opened.facts.when("DocumentReadiness", (fact) =>
+                    fact.document === document && fact.readiness === "complete")
+                }
+                return opened.context
+              })).pipe(Effect.exit)
+              // Read and clear the actual leftover before asserting, so this regression cannot poison later cases.
+              const next = yield* Effect.scoped(Effect.gen(function*() {
+                const child = `${crossSite}/fixture?html=${
+                  encodeURIComponent(
+                    "<script>parent.postMessage(localStorage.getItem(\"left\"), \"*\"); localStorage.clear()</script>"
+                  )
+                }`
+                const opened = yield* open(
+                  backend,
+                  source === "previous document" ?
+                    "<p>next</p>" :
+                    `<script>globalThis.stored = new Promise(resolve => addEventListener("message", event => resolve(event.data), { once: true }))</script><iframe src="${child}"></iframe>`,
+                  undefined,
+                  origin
+                )
+                const realm = yield* opened.adapter.realm(opened.document, { _tag: "Main" })
+                const stored = yield* opened.adapter.evaluate(realm, {
+                  functionDeclaration: source === "previous document"
+                    ? "() => { const value = localStorage.getItem(\"left\"); localStorage.clear(); return value }"
+                    : "() => globalThis.stored",
+                  arguments: [],
+                  awaitPromise: true,
+                  result: "value",
+                  userActivation: false
+                })
+                return { context: opened.context, stored }
+              }))
+              assert.isTrue(
+                Exit.isFailure(leaked),
+                `cleanup accepted the leak; the next case read ${JSON.stringify(next.stored)}`
+              )
+              assert.include(String(Exit.isFailure(leaked) ? leaked.cause : ""), "localStorage")
+              assert.deepStrictEqual(next.stored, { _tag: "Value", value: { type: "null" } })
+            }), timeout)
+        }
+
+        // About the harness's contexts themselves, so each half opens a context of its own
+        it.effect("keeps raw-engine documents, realms and storage private to each scoped context", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const first = yield* Effect.scoped(Effect.gen(function*() {
+              const opened = yield* open(backend, "<p>First</p>", undefined, origin, "fresh")
+              const written = yield* opened.call(
+                `() => {
+                localStorage.setItem("engine-fixture", "first");
+                document.cookie = "engineFixture=first; path=/";
+                globalThis.engineFixture = "first";
+                return JSON.stringify({
+                  storage: localStorage.getItem("engine-fixture"),
+                  cookie: document.cookie,
+                  global: globalThis.engineFixture
+                });
+              }`,
+                []
+              )
+              assert(written._tag === "Value" && written.value.type === "string")
+              assert.deepStrictEqual(JSON.parse(written.value.value), {
+                storage: "first",
+                cookie: "engineFixture=first",
+                global: "first"
+              })
+              return opened
+            }))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const second = yield* open(backend, "<p>Second</p>", undefined, origin, "fresh")
+              assert.strictEqual(first.adapter, second.adapter)
+              assert.notStrictEqual(first.context, second.context)
+              assert.notStrictEqual(first.page, second.page)
+              assert.notStrictEqual(first.document, second.document)
+              assert.notStrictEqual(first.realm, second.realm)
+              const fresh = yield* second.call(
+                `() => JSON.stringify({
+                storage: localStorage.getItem("engine-fixture"),
+                cookie: document.cookie,
+                global: typeof globalThis.engineFixture
+              })`,
+                []
+              )
+              assert(fresh._tag === "Value" && fresh.value.type === "string")
+              assert.deepStrictEqual(JSON.parse(fresh.value.value), {
+                storage: null,
+                cookie: "",
+                global: "undefined"
+              })
+              assert.strictEqual(
+                count(yield* second.send({ op: "count", steps: [{ _tag: "Text", matcher: text("Second") }] })),
+                1
+              )
+            }))
+          }), timeout)
+
+        // A form's named controls, and the document's named images, forms and embeds, are properties of the form or
+        // the document that win over the built-in ones, in whichever worlds the browser exposes them to.
+        it.effect("reads a form's role, name and action point when its controls are named for DOM members", () =>
+          Effect.gen(function*() {
+            const controls = ["localName", "tagName", "nodeName", "id", "getAttribute", "hasAttribute"]
+              .map((name) =>
+                `<input name="${name}">`
+              ).join("")
+            const { send } = yield* open(backend, `<form aria-label="Signup">${controls}<button>Join</button></form>`)
+            const form = role("form", text("Signup", true))
+            assert.strictEqual(count(yield* send({ op: "count", steps: [form] })), 1)
+            const response = yield* send({ ...point(0), steps: [form], checks: { ...all, stable: 0 } })
+            assert.strictEqual(response._tag, "Ready", JSON.stringify(response))
+          }), timeout)
+
+        it.effect("finds roles elsewhere on a page whose form has a control named getAttribute", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<form><input name="getAttribute"></form><button>Go</button>`)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("button")] })), 1)
+          }), timeout)
+
+        for (const member of ["firstElementChild", "nextElementSibling"] as const) {
+          it.effect(`walks the real tree when a form control is named ${member}`, () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(
+                backend,
+                `<form><button>Inside</button><input name="${member}"></form><button>Outside</button>`
+              )
+              assert.strictEqual(count(yield* send({ op: "count", steps: [role("button")] })), 2)
+            }), timeout)
+        }
+
+        it.effect("infers a nearby snapshot label when a form control is named previousElementSibling", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<span>Nearby</span><form tabindex="0"><input name="previousElementSibling"></form>`
+            )
+            const response = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "form" }],
+              interactivity: true,
+              depth: 0
+            })
+            assert(response._tag === "Snapshot")
+            assert.deepStrictEqual(response.root.name, { _tag: "Inferred", value: "Nearby", from: "nearbyLabel" })
+          }), timeout)
+
+        for (const member of ["scrollWidth", "clientWidth", "scrollHeight", "clientHeight"] as const) {
+          it.effect(`scrolls a form ancestor when its control is named ${member}`, () =>
+            Effect.gen(function*() {
+              const horizontal = member.endsWith("Width")
+              const { send } = yield* open(
+                backend,
+                `<form style="width:100px;height:100px;overflow:auto;position:relative">` +
+                  `<input type="hidden" name="${member}">` +
+                  `<div style="${horizontal ? "width:400px;height:50px" : "height:400px;width:50px"}">` +
+                  `<button id="go" style="position:absolute;${
+                    horizontal ? "left:200px;top:10px" : "top:200px;left:10px"
+                  }">Go</button>` +
+                  `</div></form>`
+              )
+              const response = yield* send({ ...point(0), checks: { ...all, stable: 0 } })
+              assert.strictEqual(response._tag, "Ready", JSON.stringify(response))
+            }), timeout)
+        }
+
+        it.effect("does not treat form controls named labels as native labels", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<form aria-labelledby="missing" title="Signup"><input type="submit" name="labels" value="Wrong"><input type="submit" name="labels" value="Name"></form>`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("form", text("Signup", true))] })), 1)
+          }), timeout)
+
+        it.effect("describes strict form matches whose controls shadow description members", () =>
+          Effect.gen(function*() {
+            const controls = ["id", "matches", "closest"].map((name) =>
+              `<input name="${name}">`
+            ).join("")
+            const { send } = yield* open(backend, `<form id="first">${controls}</form><form id="second"></form>`)
+            const response = yield* send({ ...point(0), steps: [{ _tag: "Css", selector: "form" }] })
+            assert(response._tag === "Strict")
+            assert.deepStrictEqual(
+              response.candidates.map((candidate) =>
+                candidate.description
+              ),
+              ["form#first", "form#second"]
+            )
+          }), timeout)
+
+        it.effect("reads the document root and hit test through named document elements", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<form name="documentElement"></form><img name="elementFromPoint"><img name="elementsFromPoint"><button id="go">Go</button>`
+            )
+            const response = yield* send({ ...point(0), checks: { ...all, stable: 0 } })
+            assert.strictEqual(response._tag, "Ready", JSON.stringify(response))
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            assert.include(JSON.stringify(snapshot.root), "\"Go\"")
+          }), timeout)
+
+        it.effect("sees focus on a page with an image named activeElement", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<img name="activeElement"><input id="go">`)
+            const focused = yield* send({
+              ...point(0),
+              checks: { ...all, stable: 0, receivesPointer: false },
+              action: { _tag: "Focus" },
+              apply: true
+            })
+            assert.strictEqual(focused._tag, "Ready", JSON.stringify(focused))
+            const response = yield* send({
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "#go" }],
+              cap: 0,
+              expectation: { _tag: "Focused" }
+            })
+            assert(response._tag === "Expected" && response.passed, JSON.stringify(response))
+          }), timeout)
       }
+    )
+    beforeEach(({ task }) =>
+      Effect.runPromise(
+        isolated.has(task.name) ? shared.reset : shared.prepare
+      )
     )
   })
