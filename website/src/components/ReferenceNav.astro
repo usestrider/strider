@@ -30,7 +30,8 @@ const bySection = sectionOrder.map((key) => ({
         label: section.key === "core" || section.key === "testing" ? entry.data.name : entry.data.path,
         href: routeOf(entry),
         current: entry.id === current,
-        note: moduleStabilityOf(entry)
+        // Unstable before 1.0 and stable after are the norm, which each page states; experimental stands out
+        note: moduleStabilityOf(entry) === "experimental" ? "experimental" : undefined
       }))}
     />
   ))
