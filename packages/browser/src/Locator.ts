@@ -313,11 +313,13 @@ export interface Queries<L> {
    * select is, unless its own styles hide it or the select or an ancestor hides or skips its content.
    * Where `content-visibility: hidden` applies, the element stays eligible for a role match and its skipped
    * contents, including text and pseudo-elements, are omitted from its name. Table cells and captions contribute
-   * the contents the browser renders. An `object` omits fallback children when layout gives no evidence they render.
-   * A pseudo-element with `perspective-origin` and `transform-origin` set in pixels can still contribute its generated
-   * text. Names computed with `includeHidden` or from a hidden reference can use hidden descendants and skipped
-   * contents. An element is inert
-   * when it or an ancestor has the `inert` attribute, or, while a modal dialog opened with `showModal()` is open,
+   * the contents the browser renders. When an `object`'s layout cannot establish that its fallback children render,
+   * only eligible `::before` and `::after` text contributes to the name. Fallback elements with `display: contents`
+   * can paint generated text and still be omitted from role matches along with their labels and `aria-owns` structure.
+   * A pseudo-element with both `perspective-origin` and `transform-origin` set in pixels can contribute text even
+   * while the object displays an image or document. Names computed with `includeHidden` or from a hidden reference
+   * can use hidden descendants and skipped contents. An element is inert when it or an ancestor has the `inert`
+   * attribute, or, while a modal dialog opened with `showModal()` is open,
    * when it is outside the topmost one. The topmost modal dialog isn't inert because of its ancestors, so it and its
    * content stay matched inside an inert subtree. The topmost is the open modal dialog that comes last in document
    * order, open shadow roots included, which isn't always the one opened last.

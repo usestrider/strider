@@ -4266,24 +4266,62 @@ i::before { content: attr(class) }
             })
           }), timeout)
 
-        it.effect("keeps the roles, labels and owned elements of fallback laid out only as generated text", () =>
+        it.effect("reads only generated text when object layout cannot establish that fallback renders", () =>
           Effect.gen(function*() {
-            const { send } = yield* open(
+            const image =
+              "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII="
+            const { adapter, call, page, send } = yield* open(
               backend,
               `<style>
-object { display: block }
+body { margin: 0 }
+h1 { position: relative; margin: 0; height: 40px }
+object { display: block; width: 132px; height: 40px; pointer-events: none }
 i { display: contents }
-i::before { content: "Icon" }
+i::before {
+  content: "Icon"; display: block; position: absolute; inset: 0;
+  width: 80px; height: 32px; padding: 8px; background: rgb(0, 255, 0);
+}
+#loaded i::before { perspective-origin: 48px 24px; transform-origin: 48px 24px }
 </style>
-<h1 data-t><object id="role" type="image/png" data="data:image/png,invalid"><i role="button"></i></object></h1>
-<h1 data-t><object id="label" type="image/png" data="data:image/png,invalid"><i role="button" aria-label="Label"></i></object></h1>
-<h1 data-t><object id="owner" type="image/png" data="data:image/png,invalid"><i aria-owns="owned"></i></object></h1>
-<p><button id="owned">Owned</button></p>`
+<h1><object id="loaded" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'"><i role="button" aria-label="Label" aria-owns="loaded-owned"></i></object></h1>
+<h1><object id="fallback" type="image/png" data="data:image/png,invalid"><i role="button" aria-label="Label" aria-owns="fallback-owned"></i></object></h1>
+<p><a id="loaded-owned" href="#">Loaded owned</a> <a id="fallback-owned" href="#">Fallback owned</a></p>`
             )
-            const names = namesOf(yield* send(marked))
-            const buttons = yield* Effect.forEach(["Icon", "Label"], (name) =>
-              send({ op: "count", steps: [role("button", text(name, true))] }).pipe(Effect.map(count)))
-            const nodes = yield* Effect.forEach(["#role", "#label", "#owner"], (selector) =>
+            const matchingLayout = yield* call(
+              `() => document.querySelector("#loaded").dataset.loaded === "true" &&
+                Array.from(document.querySelectorAll("object > i")).every((child) => {
+                  const pseudo = getComputedStyle(child, "::before")
+                  return child.getClientRects().length === 0 && pseudo.perspectiveOrigin === "48px 24px" &&
+                    pseudo.transformOrigin === "48px 24px"
+                })`,
+              []
+            )
+            assert(
+              matchingLayout._tag === "Value" && matchingLayout.value.type === "boolean" && matchingLayout.value.value
+            )
+            const ratio = yield* call("() => devicePixelRatio", [])
+            assert(ratio._tag === "Value" && ratio.value.type === "number")
+            const scale = ratio.value.value
+            assert(typeof scale === "number")
+            const screenshot = yield* adapter.screenshot(page, {
+              format: "png",
+              quality: Option.none(),
+              clip: Option.some({ x: 0, y: 0, width: 132, height: 80 }),
+              fullPage: false,
+              scale: "device",
+              clipScale: 1,
+              omitBackground: false
+            })
+            const paints = (y: number) =>
+              pngRegion(screenshot, { x: Math.floor(4 * scale), y: Math.floor(y * scale), width: 1, height: 1 }).some(
+                ([r, g, b]) =>
+                  r === 0 && g === 255 && b === 0
+              )
+            assert.deepStrictEqual([paints(4), paints(44)], [false, true])
+
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("heading", text("Icon", true))] })), 2)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("button")] })), 0)
+            const nodes = yield* Effect.forEach(["#loaded", "#fallback"], (selector) =>
               Effect.gen(function*() {
                 const snapshot = yield* send({
                   op: "snapshot",
@@ -4292,16 +4330,14 @@ i::before { content: "Icon" }
                   depth: null
                 })
                 assert(snapshot._tag === "Snapshot")
-                return snapshot.root.children.map((child) => [
-                  child.role._tag === "Aria" ? child.role.role : child.role._tag,
-                  child.name._tag === "Accessible" ? child.name.value : child.name._tag
-                ])
+                return snapshot.root.children.map(({ children, name, role }) => ({ children, name, role }))
               }))
-            assert.deepStrictEqual({ names, buttons, nodes }, {
-              names: ["Icon", "Label", "Icon Owned"],
-              buttons: [1, 1],
-              nodes: [[["button", "Icon"]], [["button", "Label"]], [["text", "Icon"], ["button", "Owned"]]]
-            })
+            const generated = {
+              role: { _tag: "Aria", role: "text" },
+              name: { _tag: "Accessible", value: "Icon" },
+              children: []
+            } satisfies Pick<Engine.SnapNode, "children" | "name" | "role">
+            assert.deepStrictEqual(nodes, [[generated], [generated]])
           }), timeout)
 
         it.effect("skips inline replaced contents while preserving rendered object fallback", () =>
