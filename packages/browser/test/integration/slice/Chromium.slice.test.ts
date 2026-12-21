@@ -8,7 +8,9 @@ import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
 import { Browser, Deadline, Dialog, Expect, Page } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import { site } from "../adapter/harness.ts"
@@ -130,6 +132,68 @@ describe("Chromium reload with beforeunload", () => {
         )
         assert.strictEqual(marker, "edited")
         yield* staying.handled.waitFor((count) => count === 1).pipe(Deadline.within("2 seconds"))
+        assert.deepStrictEqual(prompts, ["BeforeUnload"])
+      })))
+  })
+})
+
+describe("Chromium beforeunload shared by a reload and a later request", () => {
+  /** A page whose reload is held by an open `beforeunload` prompt, which `dismiss` answers. */
+  const heldReload = Effect.gen(function*() {
+    const { origin } = yield* site
+    const page = yield* Browser.newPage()
+    const html = `<button onclick="document.body.dataset.marker = 'edited'">Edit</button>
+      <script>window.addEventListener("beforeunload", (event) => event.preventDefault())</script>`
+    yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(html)}`, { waitUntil: "load" })
+    yield* page.getByRole("button", { name: "Edit" }).click()
+    const opened = yield* Deferred.make<void>()
+    const dismiss = yield* Deferred.make<void>()
+    const prompts: Array<string> = []
+    yield* Dialog.handle(page, (dialog) =>
+      Effect.gen(function*() {
+        prompts.push(dialog._tag)
+        yield* Deferred.succeed(opened, undefined)
+        yield* Deferred.await(dismiss)
+        return yield* Dialog.dismissAll(dialog)
+      }))
+    const reload = yield* page.reload().pipe(Deadline.within("2 seconds"), Effect.flip, Effect.forkChild)
+    yield* Deferred.await(opened).pipe(Deadline.within("2 seconds"))
+    return { page, dismiss, prompts, reload, next: `${origin}/fixture?html=next` }
+  })
+
+  layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
+    it.effect("cancels a navigation started while the reload's prompt was open", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { page, dismiss, next, prompts, reload } = yield* heldReload
+        const goto = yield* page.goto(next).pipe(Deadline.within("2 seconds"), Effect.flip, Effect.forkChild)
+        // The later navigation has started once it replaces the reload
+        const replaced = yield* Fiber.join(reload)
+        assert(Page.isPageError(replaced) && replaced.reason._tag === "NavigationSuperseded", String(replaced))
+        // Chromium holds the later navigation on the prompt already open, and drops it with the refusal
+        yield* Deferred.succeed(dismiss, undefined)
+        const refused = yield* Fiber.join(goto)
+        assert(Page.isPageError(refused) && refused.reason._tag === "NavigationCanceled", String(refused))
+        assert.strictEqual(refused.reason.why, "beforeunload")
+        const marker = yield* page.evaluateInMainWorld(() => document.body.dataset.marker).pipe(
+          Deadline.within("1 second")
+        )
+        assert.strictEqual(marker, "edited")
+        assert.deepStrictEqual(prompts, ["BeforeUnload"])
+      })))
+
+    it.effect("refuses a page close sent as the reload's prompt is dismissed", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { page, dismiss, prompts } = yield* heldReload
+        const close = yield* page.close({ runBeforeUnload: true }).pipe(
+          Deadline.within("2 seconds"),
+          Effect.flip,
+          Effect.forkChild
+        )
+        // Chromium can take the close after it closes the prompt and before the renderer's refusal arrives. It then
+        // opens no prompt of the close's own.
+        yield* Deferred.succeed(dismiss, undefined)
+        const refused = yield* Fiber.join(close)
+        assert(Page.isPageError(refused) && refused.reason._tag === "CloseCanceled", String(refused))
         assert.deepStrictEqual(prompts, ["BeforeUnload"])
       })))
   })
