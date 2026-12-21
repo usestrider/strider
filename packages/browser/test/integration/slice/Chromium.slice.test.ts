@@ -238,6 +238,27 @@ describe("Chromium beforeunload shared by a reload and a later request", () => {
         assert.deepStrictEqual(prompts, ["BeforeUnload"])
       })))
 
+    it.effect("refuses a close dismissed with the reload when the next accepted navigation becomes a download", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { page, dismiss, next } = yield* heldReload("accept")
+        yield* Deferred.succeed(dismiss, undefined)
+        const close = yield* page.close({ runBeforeUnload: true }).pipe(
+          Deadline.within("2 seconds"),
+          Effect.flip,
+          Effect.forkChild
+        )
+        // The dismissal and the close are sent together, so Chromium refuses the close with the reload. The client is
+        // then too busy to read that the dialog closed until it has sent the navigation, which opens its own prompt.
+        for (let turn = 0; turn < 25; turn++) yield* Effect.yieldNow
+        yield* Effect.sync(() => {
+          const end = performance.now() + 60
+          while (performance.now() < end) { /* busy */ }
+        })
+        yield* page.goto(new URL("/download", next).href).pipe(Deadline.within("2 seconds"), Effect.exit)
+        const refused = yield* Fiber.join(close)
+        assert(Page.isPageError(refused) && refused.reason._tag === "CloseCanceled", String(refused))
+      })))
+
     it.effect("closes by command when a second beforeunload is accepted after DialogClose", () =>
       Effect.scoped(Effect.gen(function*() {
         const { page, dismiss, prompts, reload } = yield* heldReload("accept")

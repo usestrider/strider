@@ -949,6 +949,48 @@ describe("CDP beforeunload refusal", () => {
       assert.strictEqual(page.closeRequested, later.reason)
     }).pipe(Effect.scoped))
 
+  it.effect("refuses a carried close when the accepted navigation ends without committing", () =>
+    Effect.gen(function*() {
+      const { close, joined, outcomes, page, refusal, renderer, resume, state, stop } = yield* closePromptJoined
+      close("T1", true, 8)
+      yield* Deferred.succeed(renderer, undefined)
+      yield* Deferred.succeed(resume, undefined)
+      yield* state.buffer.flush
+      // The document request went ahead, so the prompt was the navigation's, then it was aborted before a response
+      joined.announced = true
+      joined.failed = "net::ERR_ABORTED"
+      stop("T1", 9)
+      yield* state.buffer.flush
+      assert.strictEqual(outcomes().at(-1)?.[1]._tag, "Failed")
+      assert.isTrue(yield* Deferred.isDone(refusal), "the page stayed open, and the close was left waiting")
+      assert.isUndefined(page.closeRequested)
+    }).pipe(Effect.scoped))
+
+  it.effect("refuses a carried close when another navigation replaces the accepted one and commits", () =>
+    Effect.gen(function*() {
+      const { apply, close, joined, outcomes, page, refusal, renderer, resume, start, state } = yield* closePromptJoined
+      close("T1", true, 8)
+      yield* Deferred.succeed(renderer, undefined)
+      yield* Deferred.succeed(resume, undefined)
+      yield* state.buffer.flush
+      joined.announced = true
+      const replacement = start("T1", "replacement", "differentDocument", 9)
+      apply("Page.frameNavigated", {
+        frame: {
+          id: "T1",
+          loaderId: replacement.loaderId,
+          url: replacement.url,
+          securityOrigin: "null",
+          mimeType: "text/html"
+        },
+        type: "Navigation"
+      }, 10)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes().slice(-2).map(([, outcome]) => outcome._tag), ["Superseded", "Committed"])
+      assert.isTrue(yield* Deferred.isDone(refusal), "the page stayed open, and the close was left waiting")
+      assert.isUndefined(page.closeRequested)
+    }).pipe(Effect.scoped))
+
   /** A navigation started as the reload's dialog closed, whose own prompt is open and holds the frame. */
   const secondPrompt = Effect.gen(function*() {
     const harness = yield* heldRenderer
