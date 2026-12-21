@@ -39,7 +39,7 @@ const firstLine = (c: DeclarationView) => {
     {d.stability !== undefined && <a class="tag" href={`${versioningPage}#stability`} title="Stability">{d.stability}</a>}
     {d.deprecated !== undefined && <a class="tag" href={`${versioningPage}#deprecation`}>deprecated</a>}
     {
-      d.openOutput && (
+      d.openOutput !== undefined && (
         <a class="tag" href={`${versioningPage}#open-outputs`} title="A minor release may add a case">open output</a>
       )
     }
@@ -70,6 +70,14 @@ const firstLine = (c: DeclarationView) => {
       <p class="mt-2 font-sans text-[0.9rem]">
         <span class="label mr-2">Deprecated{d.deprecated.since !== undefined && ` since ${d.deprecated.since}`}</span>
         <Fragment set:html={d.deprecated.html} />
+      </p>
+    )
+  }
+  {
+    d.openOutput !== undefined && d.openOutput !== "" && (
+      <p class="mt-2 font-sans text-[0.9rem]">
+        <a class="label mr-2" href={`${versioningPage}#open-outputs`}>Open output</a>
+        <Fragment set:html={d.openOutput} />
       </p>
     )
   }

@@ -4,9 +4,11 @@
 // Versioning guide page:
 //
 //   @see [Open output](https://usestrider.dev/docs/versioning#open-outputs)
+//   @see [Open output](https://usestrider.dev/docs/versioning#open-outputs): `why`
 //   @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/FileSystem`
 //
-// Here they become labels, not "See" entries. `@deprecated` reads "Since <version>: <why, and what to use instead>".
+// An open-output label with nothing after it is the declaration itself, a union; one that names fields, as `why`,
+// is those literal fields of the declaration. Here they become labels, not "See" entries. `@deprecated` reads "Since <version>: <why, and what to use instead>".
 
 /** The guide page the labels link to */
 export const versioningPage = "/docs/versioning"
@@ -19,14 +21,14 @@ const label =
  */
 export const readLabels = (
   texts: ReadonlyArray<string>
-): { openOutput: boolean; effectTypes: string | undefined; see: Array<string> } => {
-  let openOutput = false
+): { openOutput: string | undefined; effectTypes: string | undefined; see: Array<string> } => {
+  let openOutput: string | undefined = undefined
   let effectTypes: string | undefined = undefined
   const see: Array<string> = []
   for (const text of texts) {
     const match = label.exec(text)
     if (match === null) see.push(text)
-    else if (match[1] === "open-outputs") openOutput = true
+    else if (match[1] === "open-outputs") openOutput = match[2]!.replace(/\s+/g, " ").trim()
     else effectTypes = match[2]!.replace(/\s+/g, " ").trim()
   }
   return { openOutput, effectTypes, see }

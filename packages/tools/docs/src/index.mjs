@@ -34,7 +34,9 @@ export const index = (root) => {
       out.push(deprecated.message === "" ? since : `${since}: ${deprecated.message}`)
     }
     const labels = readLabels(tagsOf(node, "see"))
-    if (labels.openOutput) out.push("open output")
+    if (labels.openOutput !== undefined) {
+      out.push(`open output${labels.openOutput === "" ? "" : `: ${labels.openOutput}`}`)
+    }
     if (labels.effectTypes !== undefined) {
       out.push(`uses unstable Effect types${labels.effectTypes === "" ? "" : `: ${labels.effectTypes}`}`)
     }

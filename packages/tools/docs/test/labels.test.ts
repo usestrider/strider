@@ -7,7 +7,7 @@ const effect = "[Uses unstable Effect types](https://usestrider.dev/docs/version
 describe("readLabels", () => {
   it("reads the open-output label and keeps other links", () => {
     expect(readLabels([open, "{@link Page.goto}"])).toEqual({
-      openOutput: true,
+      openOutput: "",
       effectTypes: undefined,
       see: ["{@link Page.goto}"]
     })
@@ -15,15 +15,19 @@ describe("readLabels", () => {
 
   it("reads the Effect types a label names", () => {
     expect(readLabels([`${effect} \`effect/FileSystem\`,\n \`effect/unstable/socket/Socket\``])).toEqual({
-      openOutput: false,
+      openOutput: undefined,
       effectTypes: "`effect/FileSystem`, `effect/unstable/socket/Socket`",
       see: []
     })
   })
 
+  it("reads the literal fields an open-output label names", () => {
+    expect(readLabels([`${open}: \`why\``]).openOutput).toBe("`why`")
+  })
+
   it("leaves other links to the guide as links", () => {
     const other = "[Stability](https://usestrider.dev/docs/versioning#stability)"
-    expect(readLabels([other])).toEqual({ openOutput: false, effectTypes: undefined, see: [other] })
+    expect(readLabels([other])).toEqual({ openOutput: undefined, effectTypes: undefined, see: [other] })
   })
 })
 

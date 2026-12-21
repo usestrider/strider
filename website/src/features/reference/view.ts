@@ -42,8 +42,8 @@ export interface DeclarationView {
   readonly since: string | undefined
   /** Its `@deprecated` tag: the version that deprecated it, and the rest as HTML */
   readonly deprecated: { readonly since: string | undefined; readonly html: string } | undefined
-  /** Labelled an open output: a minor release may add a case */
-  readonly openOutput: boolean
+  /** Labelled an open output, a minor release may add a case to: `""` for the declaration, or the fields, as HTML */
+  readonly openOutput: string | undefined
   /** Labelled as using Effect's unstable types: the types it names, as HTML */
   readonly effectTypes: string | undefined
   readonly defaultValue: string | undefined
@@ -318,7 +318,7 @@ export const moduleView = async (entry: Entry, entries: ReadonlyArray<Entry>): P
       deprecated: deprecated === undefined
         ? undefined
         : { since: deprecated.since, html: renderInline(deprecated.message, resolve) },
-      openOutput: labels.openOutput,
+      openOutput: labels.openOutput === undefined ? undefined : renderInline(labels.openOutput, resolve),
       effectTypes: labels.effectTypes === undefined ? undefined : renderInline(labels.effectTypes, resolve),
       defaultValue: api?.tags.default ?? tagOf(comment, "@default"),
       sourceUrl: source === undefined ? undefined : sourceUrl(source.fileName, source.line),

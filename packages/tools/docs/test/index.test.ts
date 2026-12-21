@@ -62,6 +62,15 @@ export type Reason = "broken" | "missing"
  * @since 0.1.0
  */
 export const read = (): number => 2
+
+/**
+ * A body that can't be read.
+ *
+ * @see [Open output](https://usestrider.dev/docs/versioning#open-outputs): \`why\`
+ * @category reasons
+ * @since 0.1.0
+ */
+export type Unreadable = { readonly why: "gone" | "late" }
 `,
   "src/proto/index.ts": `export * as Alpha from "./Alpha.ts"\nexport * as Beta from "./Beta.ts"\n`,
   "src/proto/Alpha.ts":
@@ -111,6 +120,9 @@ describe("INDEX.md", () => {
     expect(written).toContain("- `type Reason = \"broken\" | \"missing\"` (unstable; open output)\n")
     expect(written).toContain(
       "- `const read: () => number` (unstable; uses unstable Effect types: `effect/FileSystem`)\n"
+    )
+    expect(written).toContain(
+      "- `type Unreadable = { readonly why: \"gone\" | \"late\" }` (unstable; open output: `why`)\n"
     )
   })
 
