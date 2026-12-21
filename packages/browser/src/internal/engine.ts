@@ -1718,19 +1718,30 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   /**
    * The flat-tree child nodes whose content a node renders: none for a textarea, whose child text is its default
-   * value, and for a closed details only its first summary, unless `hidden` asks for the content it hides too.
+   * value, and only the first summary of a closed details or the displayed fallback of an object, unless
+   * `hidden` asks for hidden content too.
    */
   const renderedChildNodes = (node: Node, hidden = false): Array<Node> => {
     if (node instanceof HTMLTextAreaElement) return []
     const children = flatChildNodes(node)
-    if (hidden || !(node instanceof HTMLDetailsElement) || node.open) return children
-    const summary = children.find((child) => child instanceof Element && dom.localName(child) === "summary")
-    return summary === undefined ? [] : [summary]
+    if (hidden || children.length === 0) return children
+    if (node instanceof HTMLDetailsElement && !node.open) {
+      const summary = children.find((child) => child instanceof Element && dom.localName(child) === "summary")
+      return summary === undefined ? [] : [summary]
+    }
+    if (node instanceof HTMLObjectElement && dom.hasAttribute(node, "data")) {
+      // A replaced object has no fallback boxes. A range also sees direct text and text under display: contents.
+      const range = dom.createRange(document)
+      dom.rangeSelectNodeContents(range, node)
+      if (dom.rangeGetClientRects(range).length === 0) return []
+    }
+    return children
   }
 
   /** Whether `parent`, the flat-tree parent of `child`, renders it: `renderedChildNodes`, asked from the child. */
   const rendersChild = (parent: Element, child: Element): boolean =>
-    !(parent instanceof HTMLTextAreaElement || parent instanceof HTMLDetailsElement) ||
+    !(parent instanceof HTMLTextAreaElement || parent instanceof HTMLDetailsElement ||
+      parent instanceof HTMLObjectElement) ||
     renderedChildNodes(parent).includes(child)
 
   /**
@@ -2382,9 +2393,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * Whether a `display: contents` element shows what it holds. It has no box of its own, so it's judged by its
    * computed `visibility` and by its nearest flat-tree ancestor with a box: that one must not be `display: none`,
    * inside one, or skipping its content (`content-visibility: hidden`, or `auto` off screen with
-   * `contentVisibilityAuto`). Each ancestor up to that one must also render the child on the way, which a closed
-   * details does only for its first summary and a textarea for none. With `opacityProperty`, opacity 0 hides it too: its own, a `display: contents`
-   * ancestor's on the way up, or that boxed ancestor's or one above it.
+   * `contentVisibilityAuto`). Each ancestor up to that one must also render the child on the way. With
+   * `opacityProperty`, opacity 0 hides it too: its own, a `display: contents` ancestor's on the way up, or that boxed
+   * ancestor's or one above it.
    */
   const contentsShown = (
     element: Element,

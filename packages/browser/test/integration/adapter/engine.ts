@@ -3848,11 +3848,17 @@ fieldset[data-t]::before { content: "Before " }
               backend,
               `<style>object { display: inline } b { display: contents }</style>
 <h1>Loaded <object id="image" type="image/png" onload="this.dataset.loaded = 'true'"
-  data="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII=">Image plain <b>image bold</b></object></h1>
-<h1>Fallback <object id="fallback">Fallback plain <b>fallback bold</b></object></h1>`
+  data="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII=">Image plain <b id="image-bold">image bold</b></object></h1>
+<h1>Fallback <object id="fallback" type="image/png" data="data:image/png,invalid">Fallback plain <b>fallback bold</b></object></h1>
+<button data-t aria-labelledby="image"></button>
+<button data-t aria-labelledby="image-bold"></button>`
             )
             const loaded = yield* call("() => document.querySelector('#image').dataset.loaded === 'true'", [])
             assert(loaded._tag === "Value" && loaded.value.type === "boolean" && loaded.value.value)
+            const references = namesOf(yield* send(marked))
+            const hiddenHeading = count(
+              yield* send({ op: "count", steps: [role("heading", text("Loaded Image plain image bold", true), true)] })
+            )
             const headings = yield* Effect.forEach(
               [
                 "Loaded",
@@ -3863,25 +3869,35 @@ fieldset[data-t]::before { content: "Before " }
               (name) =>
                 send({ op: "count", steps: [role("heading", text(name, true))] }).pipe(Effect.map(count))
             )
-            const snapshots = yield* Effect.forEach(["#image", "#fallback"], (selector) =>
+            const objects = yield* Effect.forEach(["#image", "#fallback"], (selector) =>
               Effect.gen(function*() {
+                const scope = { _tag: "Css", selector } as const
+                const nested = count(yield* send({ op: "count", steps: [scope, role("generic")] }))
                 const snapshot = yield* send({
                   op: "snapshot",
-                  steps: [{ _tag: "Css", selector }],
+                  steps: [scope],
                   interactivity: false,
                   depth: null
                 })
                 assert(snapshot._tag === "Snapshot")
-                return snapshot.root.children.map((child) => [child.role, child.name])
+                return { nested, text: snapshot.root.children.map((child) => [child.role, child.name]) }
               }))
             assert.deepStrictEqual(
-              { headings, snapshots },
+              { headings, objects, references, hiddenHeading },
               {
                 headings: [1, 0, 0, 1],
-                snapshots: [[], [[{ _tag: "Aria", role: "text" }, {
-                  _tag: "Accessible",
-                  value: "Fallback plain fallback bold"
-                }]]]
+                references: ["", "image bold"],
+                hiddenHeading: 1,
+                objects: [
+                  { nested: 0, text: [] },
+                  {
+                    nested: 1,
+                    text: [[{ _tag: "Aria", role: "text" }, {
+                      _tag: "Accessible",
+                      value: "Fallback plain fallback bold"
+                    }]]
+                  }
+                ]
               }
             )
           }), timeout)
