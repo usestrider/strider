@@ -1,7 +1,7 @@
 {
   "status": "missing",
   "api": [],
-  "notes": "The parent capability is missing; this option is not implemented by that contract.",
+  "notes": "The cookie wrapper takes only the browser context. Request options belong to the supplied Effect HTTP client.",
   "capabilities": [],
   "id": "option-apirequestcontext-head-ignorehttpserrors",
   "upstream": [

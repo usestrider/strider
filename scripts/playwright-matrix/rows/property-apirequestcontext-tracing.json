@@ -5,7 +5,7 @@
   ],
   "status": "missing",
   "api": [],
-  "notes": "No built-in APIRequestContext equivalent, including cookie-sharing API testing.",
+  "notes": "Wrapped Effect HTTP requests run in the program. They do not appear in browser routes, network events, traces or HAR recordings.",
   "capabilities": [],
   "requirements": []
 }

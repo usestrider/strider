@@ -5,7 +5,7 @@
   ],
   "status": "missing",
   "api": [],
-  "notes": "No built-in APIRequestContext equivalent, including cookie-sharing API testing.",
+  "notes": "The wrapper owns no HTTP request context. The underlying Effect client owns request and response lifetimes.",
   "capabilities": [],
   "requirements": []
 }

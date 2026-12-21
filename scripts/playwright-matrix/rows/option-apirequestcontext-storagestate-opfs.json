@@ -1,7 +1,7 @@
 {
   "status": "missing",
   "api": [],
-  "notes": "The parent capability is missing; this option is not implemented by that contract.",
+  "notes": "Storage state is exported from the browser context rather than from the HTTP client.",
   "capabilities": [],
   "id": "option-apirequestcontext-storagestate-opfs",
   "upstream": [

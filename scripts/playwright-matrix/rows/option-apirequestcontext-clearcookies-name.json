@@ -1,7 +1,7 @@
 {
   "status": "missing",
   "api": [],
-  "notes": "The parent capability is missing; this option is not implemented by that contract.",
+  "notes": "Cookie removal uses the context's CookieJar.remove match rather than HTTP-client options.",
   "capabilities": [],
   "id": "option-apirequestcontext-clearcookies-name",
   "upstream": [
