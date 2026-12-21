@@ -35,3 +35,27 @@ export type Outcome = "closed" | "failed"
  * @stability experimental
  */
 export const Outcome = "closed"
+
+/**
+ * A reader.
+ *
+ * @stability unstable
+ */
+export interface Reader {
+  readonly enabled: boolean
+}
+
+/**
+ * Makes a reader.
+ *
+ * @deprecated Since 1.3.0: Use layer instead.
+ * @stability unstable
+ */
+export const Reader: (options?: {
+  /**
+   * Request detailed output.
+   *
+   * @stability experimental
+   */
+  readonly verbose?: boolean
+} | undefined) => Reader = (options) => ({ enabled: options?.verbose === true })

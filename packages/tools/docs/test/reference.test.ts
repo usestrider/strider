@@ -101,4 +101,29 @@ describe("release labels in the generated reference", () => {
     expect(details).toContain("readOutcome")
     expect(details).toContain("effect/FileSystem")
   })
+  it("keeps the option name beside the parameter in the index member path", () => {
+    const member = indexText.split("\n").find((line) => line.startsWith("  - ") && line.includes("trace"))
+    expect(member).toContain("options.trace")
+  })
+
+  it("indexes the tagged option in a function's explicit type", () => {
+    const member = indexText.split("\n").find((line) =>
+      line.startsWith("  - ") && line.includes("verbose") &&
+      line.includes("experimental")
+    )
+    expect(member).toBeDefined()
+  })
+
+  it("gives a tagged option of a folded function a reference anchor", () => {
+    expect(html).toContain("id=\"Reader.verbose\"")
+  })
+
+  it("keeps a folded value's deprecation when it shares the type's stability", () => {
+    const details = html.match(/<section[^>]*id="Reader"[^>]*>[\s\S]*?<details\b[^>]*>([\s\S]*?)<\/details>/)?.[1]
+    const summary = details?.match(/<summary[^>]*>([\s\S]*?)<\/summary>/)?.[1]
+    expect(summary).toContain("#deprecation")
+    expect(summary).not.toContain("#stability")
+    expect(details).toContain("Deprecated since 1.3.0")
+    expect(details).toContain("Use layer instead.")
+  })
 })
