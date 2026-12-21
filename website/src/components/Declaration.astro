@@ -4,8 +4,9 @@
 // folded to a line, and its members, as a compact list.
 import { Code } from "astro-expressive-code/components"
 import type { DeclarationView } from "../features/reference/view.ts"
-import { versioningPage } from "../../../packages/tools/docs/src/labels.ts"
 import Blocks from "./Blocks.astro"
+import ReleaseNotices from "./ReleaseNotices.astro"
+import ReleaseTags from "./ReleaseTags.astro"
 
 interface Props {
   readonly declaration: DeclarationView
@@ -36,20 +37,7 @@ const firstLine = (c: DeclarationView) => {
         : <h3 class="font-mono text-[1.2rem] font-medium"><a href={`#${d.anchor}`}>{d.name}</a></h3>
     }
     <span class="label !normal-case !tracking-normal">{d.kind}</span>
-    {d.stability !== undefined && <a class="tag" href={`${versioningPage}#stability`} title="Stability">{d.stability}</a>}
-    {d.deprecated !== undefined && <a class="tag" href={`${versioningPage}#deprecation`}>deprecated</a>}
-    {
-      d.openOutput !== undefined && (
-        <a class="tag" href={`${versioningPage}#open-outputs`} title="A minor release may add a case">open output</a>
-      )
-    }
-    {
-      d.effectTypes !== undefined && (
-        <a class="tag" href={`${versioningPage}#unstable-effect-types`} title="Uses types Effect marks unstable">
-          unstable Effect types
-        </a>
-      )
-    }
+    <ReleaseTags declaration={d} />
     <span class="ml-auto flex items-baseline gap-4 font-sans text-[0.78rem] text-labels">
       {d.since !== undefined && <span>Since {d.since}</span>}
       {d.sourceUrl !== undefined && <a class="underline underline-offset-2" href={d.sourceUrl}>Source</a>}
@@ -65,30 +53,7 @@ const firstLine = (c: DeclarationView) => {
       </p>
     )
   }
-  {
-    d.deprecated !== undefined && (
-      <p class="mt-2 font-sans text-[0.9rem]">
-        <span class="label mr-2">Deprecated{d.deprecated.since !== undefined && ` since ${d.deprecated.since}`}</span>
-        <Fragment set:html={d.deprecated.html} />
-      </p>
-    )
-  }
-  {
-    d.openOutput !== undefined && d.openOutput !== "" && (
-      <p class="mt-2 font-sans text-[0.9rem]">
-        <a class="label mr-2" href={`${versioningPage}#open-outputs`}>Open output</a>
-        <Fragment set:html={d.openOutput} />
-      </p>
-    )
-  }
-  {
-    d.effectTypes !== undefined && d.effectTypes !== "" && (
-      <p class="mt-2 font-sans text-[0.9rem]">
-        <a class="label mr-2" href={`${versioningPage}#unstable-effect-types`}>Unstable Effect types</a>
-        <Fragment set:html={d.effectTypes} />
-      </p>
-    )
-  }
+  <ReleaseNotices declaration={d} />
   {
     sections.map(([title, blocks]) =>
       blocks.length > 0 && (
@@ -114,11 +79,23 @@ const firstLine = (c: DeclarationView) => {
         <summary class="flex cursor-pointer items-baseline gap-3 font-sans text-[0.9rem]">
           <span class="label">{companionLabel(d.companion)}</span>
           <span class="font-mono text-[0.82rem] whitespace-nowrap">{d.companion.kind} {d.companion.name}</span>
+          <ReleaseTags declaration={d.companion} />
           <span class="min-w-0 truncate text-labels">{firstLine(d.companion)}</span>
         </summary>
         {d.companion.signatures.map((signature) => <Fragment set:html={signature} />)}
+        <ReleaseNotices declaration={d.companion} />
         {d.companion.examples.map((example) => <Code code={example.code} lang="ts" title={example.title ?? "Example"} />)}
       </details>
+    )
+  }
+  {
+    d.options.length > 0 && (
+      <div class="mt-6">
+        <p class="label mb-1">Options</p>
+        <div class="divide-y divide-hairline border-y border-hairline">
+          {d.options.map((o) => <Astro.self declaration={o} member />)}
+        </div>
+      </div>
     )
   }
   {

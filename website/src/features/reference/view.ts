@@ -12,7 +12,7 @@ import type { Block, Resolve } from "./markdown.ts"
 import { renderBlocks, renderInline } from "./markdown.ts"
 import type { Context } from "./signature.ts"
 import { declaration, memberDeclaration, sortBySource } from "./signature.ts"
-import type { Comment, DisplayPart, ReferenceTarget, Reflection } from "./typedoc.ts"
+import type { Comment, DisplayPart, ReferenceTarget, Reflection, Type } from "./typedoc.ts"
 import { Kind } from "./typedoc.ts"
 
 export type Entry = CollectionEntry<"reference">
@@ -51,6 +51,8 @@ export interface DeclarationView {
   /** The value that shares a type's name: its Schema, or a service's tag */
   readonly companion: DeclarationView | undefined
   readonly members: ReadonlyArray<DeclarationView>
+  /** A function's inline options that carry a stability, deprecation or label of their own, each at its anchor */
+  readonly options: ReadonlyArray<DeclarationView>
 }
 
 export interface CategoryView {
@@ -271,6 +273,31 @@ export const moduleView = async (entry: Entry, entries: ReadonlyArray<Entry>): P
       gotchas: renderBlocks(sections.gotchas, resolve)
     }
   }
+  // The properties of a function's inline option objects, `options?: { … } | undefined`, that carry a tag of their
+  // own; the rest are read in the signature
+  const labelTags = new Set(["@stability", "@deprecated", "@see"])
+  const taggedOptions = (declared: Reflection): ReadonlyArray<Reflection> => {
+    const signatures = declared.signatures
+      ?? (declared.type?.type === "reflection" ? declared.type.declaration.signatures : undefined)
+      ?? []
+    const literals = (type: Type | undefined): ReadonlyArray<Reflection> =>
+      type === undefined
+        ? []
+        : type.type === "reflection"
+        ? [type.declaration]
+        : type.type === "union"
+        ? type.types.flatMap(literals)
+        : []
+    return signatures.flatMap((signature) =>
+      (signature.parameters ?? []).flatMap((parameter) =>
+        literals(parameter.type).flatMap((literal) =>
+          (literal.children ?? []).filter((child) =>
+            (commentOf(child)?.blockTags ?? []).some((tag) => labelTags.has(tag.tag))
+          )
+        )
+      )
+    )
+  }
   const differs = (value: string | null | undefined, from: string | undefined) =>
     value === null || value === undefined || value === from ? undefined : value
 
@@ -288,6 +315,9 @@ export const moduleView = async (entry: Entry, entries: ReadonlyArray<Entry>): P
     // Members listed apart are left out of the signature
     const listed = listsMembers.has(declared.id)
     const members = listed ? await Promise.all(ownMembers.map((member) => view(member, declared))) : []
+    const options = parent === undefined
+      ? await Promise.all(taggedOptions(declared).map((option) => view(option, declared)))
+      : []
     const docs = parent === undefined
       ? declaration(declared, context, { elideBody: listed })
       : memberDeclaration(declared, context)
@@ -323,7 +353,8 @@ export const moduleView = async (entry: Entry, entries: ReadonlyArray<Entry>): P
       defaultValue: api?.tags.default ?? tagOf(comment, "@default"),
       sourceUrl: source === undefined ? undefined : sourceUrl(source.fileName, source.line),
       companion: undefined,
-      members
+      members,
+      options
     }
   }
 
