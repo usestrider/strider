@@ -6642,6 +6642,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   // Snapshots
 
+  const isFrameElement = (element: Element): boolean =>
+    element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement
+
   interface Walk {
     readonly interactivity: boolean
     readonly depth: number | null
@@ -6682,6 +6685,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     // Read candidates in document order, including open shadow roots, which have no document-wide selector.
     const claims = new Map<Element, ReadonlyArray<Element>>()
     for (const element of documentElements()) {
+      // A frame node exposes its own document, so it has nowhere to put owned children.
+      if (isFrameElement(element)) continue
       const targets = referencedElements(element, "aria-owns")
       if (targets.length > 0) claims.set(element, targets)
     }
@@ -6689,7 +6694,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     for (const [owner, targets] of claims) {
       if (!eligible.has(owner)) continue
       for (const target of targets) {
-        if (owners.has(target) || above(owner, target)) continue
+        if (owners.has(target) || above(owner, target) || !canMoveOwned(target)) continue
         owners.set(target, owner)
         const list = owns.get(owner)
         if (list === undefined) owns.set(owner, [target])
@@ -6959,9 +6964,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         if (shown) reader.text?.(cssContent(parent, "::after") ?? "", parent)
       }
       // Owned elements follow the parent's contents and are judged where they render.
-      for (const owned of reader.owns(parent)) {
-        if (!hiddenFromAccessibility(owned)) visit(owned, true, true)
-      }
+      for (const owned of reader.owns(parent)) visit(owned, true, true)
     }
     return { visit, contents }
   }
@@ -6977,7 +6980,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       enters: () => eligible.size < claims.size,
       node: (element) => {
         if (claims.has(element)) eligible.add(element)
-        return element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement
+        return isFrameElement(element)
       },
       owns: () => []
     }).contents(root)
@@ -7069,6 +7072,24 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return shown ? "shown" : "hidden"
   }
 
+  /**
+   * An ownership edge can move a visible target or a visibility-hidden wrapper whose descendants can still show.
+   * Check the wrapper's original ancestry before moving it, so ownership cannot bypass a pruned subtree.
+   */
+  const canMoveOwned = (element: Element): boolean => {
+    if (!hiddenFromAccessibility(element)) return true
+    if (getComputedStyle(element).visibility === "visible" || presence(element) !== "hidden") return false
+    let child = element
+    for (let parent = flatParent(child); parent !== null; child = parent, parent = flatParent(parent)) {
+      const style = getComputedStyle(parent)
+      if (
+        dom.getAttribute(parent, "aria-hidden") === "true" || style.display === "none" ||
+        skipsContent(parent, style) || !rendersChild(parent, child)
+      ) return false
+    }
+    return true
+  }
+
   const showsText = (text: string | null | undefined): boolean =>
     collapse((text ?? "").replace(/[\u200b\u00ad]/g, "")) !== ""
 
@@ -7082,7 +7103,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       (showsText(cssContent(element, "::before")) || showsText(cssContent(element, "::after")) ||
         showsText(generatedObjectChildren(element)) ||
         renderedChildNodes(element).some((child) => textIn(child, true, walk, false)))) ||
-      (walk.owns.get(element) ?? []).some((owned) => !hiddenFromAccessibility(owned) && textIn(owned, true, walk, true))
+      (walk.owns.get(element) ?? []).some((owned) => textIn(owned, true, walk, true))
     walk.texts.set(element, holds)
     return holds
   }
@@ -7097,14 +7118,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (present === "hidden") {
       return (!skipsContent(node) &&
         renderedChildNodes(node).some((child) => textIn(child, false, walk, false))) ||
-        (walk.owns.get(node) ?? []).some((child) => !hiddenFromAccessibility(child) && textIn(child, true, walk, true))
+        (walk.owns.get(node) ?? []).some((child) => textIn(child, true, walk, true))
     }
     return !isNode(node, walk) && holdsText(node, walk)
   }
 
   /** Whether an element shown in the interactivity snapshot is a node of its own. */
   const isNode = (element: Element, walk: Walk): boolean => {
-    if (element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement) return true
+    if (isFrameElement(element)) return true
     const role = roleOf(element)
     if (role !== null && role !== "generic" && role !== "none" && role !== "presentation") return true
     if (evidenceOf(element).length > 0) return true
@@ -7145,7 +7166,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   /** An element's own node, or `null` when it gives its children to its parent. */
   const elementNode = (element: Element, level: number, walk: Walk): SnapNode | null => {
-    const frame = element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement
+    const frame = isFrameElement(element)
     const role = frame ? "iframe" : roleOf(element)
     const plain = role === null || role === "generic" || role === "none" || role === "presentation"
     let inferred: Extract<SnapNode["role"], { _tag: "Inferred" }> | null = null

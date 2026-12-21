@@ -316,8 +316,6 @@ export interface Queries<L> {
    * the contents the browser renders. When an `object`'s layout cannot establish that its fallback children render,
    * only eligible `::before` and `::after` text contributes to the name. Fallback elements with `display: contents`
    * can paint generated text while being excluded from role matches and contributing none of their labels.
-   * An otherwise visible element owned by omitted fallback through `aria-owns` can disappear from the
-   * whole-page snapshot and still match `getByRole`.
    * A pseudo-element with both `perspective-origin` and `transform-origin` set in pixels can contribute text even
    * while the object displays an image or document. Names computed with `includeHidden` or from a hidden reference
    * can use hidden descendants and skipped contents. An element is inert when it or an ancestor has the `inert`
