@@ -4050,6 +4050,124 @@ object { display: inline; width: var(--object-size, auto); height: var(--object-
             })
           }), timeout)
 
+        it.effect("reads object fallback once a displayed image or document is replaced by one that fails", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<style>object::after { content: " After" }</style>
+<h1 data-t><object id="image" type="image/png" data="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII=">Plain <b>bold</b></object></h1>
+<h1 data-t><object id="document" type="text/html" data="data:text/html,<p>Document</p>">Plain <b>bold</b></object></h1>`
+            )
+            const read = Effect.gen(function*() {
+              const shown = yield* call(
+                `() => JSON.stringify(Array.from(document.querySelectorAll("b"), (bold) => bold.getClientRects().length > 0))`,
+                []
+              )
+              assert(shown._tag === "Value" && shown.value.type === "string")
+              const names = namesOf(yield* send(marked))
+              const texts = yield* Effect.forEach(["#image", "#document"], (selector) =>
+                Effect.gen(function*() {
+                  const snapshot = yield* send({
+                    op: "snapshot",
+                    steps: [{ _tag: "Css", selector }],
+                    interactivity: false,
+                    depth: null
+                  })
+                  assert(snapshot._tag === "Snapshot")
+                  return snapshot.root.children.map((child) =>
+                    child.name
+                  )
+                }))
+              return { shown: JSON.parse(shown.value.value), names, texts }
+            })
+            const before = yield* read
+            const changed = yield* call(
+              `async () => {
+                for (const object of document.querySelectorAll("object")) {
+                  object.type = "image/png"
+                  object.data = "data:image/png,invalid"
+                }
+                // The browser displays the fallback once the new resource fails
+                const displayed = () =>
+                  Array.from(document.querySelectorAll("b")).every((bold) => bold.getClientRects().length > 0)
+                while (!displayed()) await new Promise((resolve) => setTimeout(resolve, 10))
+              }`,
+              []
+            )
+            assert(changed._tag === "Value")
+            const fallback = [{ _tag: "Accessible", value: "Plain bold After" }]
+            assert.deepStrictEqual({ before, after: yield* read }, {
+              before: { shown: [false, false], names: ["", ""], texts: [[], []] },
+              after: {
+                shown: [true, true],
+                names: ["Plain bold After", "Plain bold After"],
+                texts: [fallback, fallback]
+              }
+            })
+          }), timeout)
+
+        it.effect("reads fallback made only of generated text in block objects and inline ones with a fixed size", () =>
+          Effect.gen(function*() {
+            const objects = [
+              { id: "block", style: "display: block", content: "" },
+              { id: "contents", style: "display: block", content: "<b></b>" },
+              { id: "sized", style: "display: inline; width: 300px; height: 200px", content: "" }
+            ]
+            const resources = {
+              loaded:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII=",
+              failed: "data:image/png,invalid"
+            }
+            const { call, send } = yield* open(
+              backend,
+              `<style>
+b { display: contents }
+object:empty::before, b::before { content: "Generated" }
+</style>` +
+                Object.entries(resources).flatMap(([state, data]) =>
+                  objects.map(({ content, id, style }) =>
+                    `<h1 data-t><object id="${state}-${id}" type="image/png" style="${style}" data="${data}">${content}</object></h1>`
+                  )
+                ).join("\n")
+            )
+            // The generated text alone gives a failed block object its height, and a failed inline one its width.
+            const displayed = yield* call(
+              `() => JSON.stringify(Array.from(document.querySelectorAll("object"), (object) => {
+                const { height, width } = object.getBoundingClientRect()
+                return object.id.endsWith("sized") ? width > 20 && width < 300 : height > 10
+              }))`,
+              []
+            )
+            assert(displayed._tag === "Value" && displayed.value.type === "string")
+            assert.deepStrictEqual(JSON.parse(displayed.value.value), [false, false, false, true, true, true])
+            const names = namesOf(yield* send(marked))
+            const texts = yield* Effect.forEach(
+              Object.keys(resources).flatMap((state) =>
+                objects.map(({ id }) =>
+                  `#${state}-${id}`
+                )
+              ),
+              (selector) =>
+                Effect.gen(function*() {
+                  const snapshot = yield* send({
+                    op: "snapshot",
+                    steps: [{ _tag: "Css", selector }],
+                    interactivity: false,
+                    depth: null
+                  })
+                  assert(snapshot._tag === "Snapshot")
+                  return snapshot.root.children.map((child) =>
+                    child.name
+                  )
+                })
+            )
+            const generated = [{ _tag: "Accessible", value: "Generated" }]
+            assert.deepStrictEqual({ names, texts }, {
+              names: ["", "", "", "Generated", "Generated", "Generated"],
+              texts: [[], [], [], generated, generated, generated]
+            })
+          }), timeout)
+
         it.effect("skips inline replaced contents while preserving rendered object fallback", () =>
           Effect.gen(function*() {
             const { adapter, send } = yield* open(
