@@ -2084,6 +2084,15 @@ the browser before the response returns. The browser stays out of these requests
 context and no request state is retained for cookie sharing, following [Pay for what you use](#pay-for-what-you-use).
 A separate request service would duplicate the client's configuration and ownership.
 
+<a id="request-routes-fetch-through-the-programs-client"></a>
+
+A request-phase route can explicitly use the same client and cookie sharing while the original request waits for
+its decision. A separate host request can apply the effective method, body and overrides on every backend and give
+each hop's cookies to the next one. Browser commands that continue the paused request can't leave it available for
+the handler's decision. Evaluating a fetch inside the page would re-enter interception and inherit the page's
+origin and lifetime. Proxy and TLS settings that a supplied client cannot reproduce, and inherited settings the
+connection cannot verify, cause a refusal before the host client sends anything.
+
 ## Console arguments on a scoped subscription
 
 A console message stays a value, kept in the event log, and its arguments come only through a subscription to
