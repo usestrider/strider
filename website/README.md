@@ -67,7 +67,7 @@ The chapters are the groups in `src/features/docs/navigation.ts`, each a directo
 
 | Chapter                   | Directory | Pages                                                         |
 | ------------------------- | --------- | ------------------------------------------------------------- |
-| 1. Getting started        | (top)     | introduction, installation, first program, errors, deadlines, Playwright users |
+| 1. Getting started        | (top)     | introduction, installation, first program, errors, deadlines, Playwright users, versioning |
 | 2. Pages and locators     | `pages/`  | locators, actions, expectations and reads, contexts, attached browsers, cookie-sharing HTTP clients |
 | 3. Events and the network | `events/` | events, navigations, popups, dialogs and downloads, console messages, requests and responses, routes, init scripts, page clock |
 | 4. Testing and recordings | `tools/`  | Vitest, screenshot baselines, snapshot baselines, traces and HAR files, video |
@@ -154,10 +154,14 @@ A module's TypeDoc JSON is read when its page renders, never stored in Astro's d
 the dataset is about 40 MB, two thirds of it the generated protocol domains.
 
 Prose comes from the JSDoc model (`jsdocs.json`), which has each declaration's sections split out and its import
-line; structure, signatures, and sources come from TypeDoc. A member the model doesn't list, such as one an interface
-inherits from a generic, falls back on TypeDoc's comment, split into the same sections. A type and the value that
-shares its name, a model and its Schema or a service and its tag, are one entry. Stability and `@since` are shown on
-a declaration only where they differ from its module's.
+line; structure, signatures, and sources come from TypeDoc. A member the model doesn't list, such as one an
+interface inherits from a generic, falls back on TypeDoc's comment, split into the same sections. A type and the
+value that shares its name, a model and its Schema or a service and its tag, are one entry, and the value shows its
+own stability, deprecation, and labels beside the type's. Every module and declaration shows its stability, and a
+member or inline option one only where it carries its own tag; `@since` is shown on a declaration only where it
+differs from its module's. A deprecation and the open-output and unstable-Effect-types labels show as tags linked to
+the Versioning guide, with what they say beneath the signature (`packages/tools/docs/src/labels.ts` reads them, for
+`INDEX.md` too).
 
 The dataset also holds `code.json`: what TypeScript read in every example and guide block (each identifier's
 classification, quick info, and the declaration it names). The site doesn't use it yet; an Expressive Code plugin
