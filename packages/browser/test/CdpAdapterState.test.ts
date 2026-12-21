@@ -6717,6 +6717,7 @@ describe("CDP history traversal correlation", () => {
 describe("CDP Page.navigate correlation", () => {
   const navigationHarness = Effect.fnUntraced(function*() {
     const commands = yield* Queue.unbounded<{
+      readonly method: string
       readonly params: unknown
       readonly reply: Deferred.Deferred<unknown, Protocol.ProtocolError>
     }>()
@@ -6725,7 +6726,7 @@ describe("CDP Page.navigate correlation", () => {
       drainObserved: Effect.void,
       send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
         const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
-        yield* Queue.offer(commands, { params: command.params, reply })
+        yield* Queue.offer(commands, { method: command.method, params: command.params, reply })
         return yield* Deferred.await(reply)
       })
     } as ProtocolClient.Session)
@@ -6896,6 +6897,55 @@ describe("CDP Page.navigate correlation", () => {
       yield* state.buffer.flush
       assert.strictEqual(outcome(reloadId)?._tag, "Committed")
     }).pipe(Effect.scoped))
+
+  for (
+    const { method, navigationType } of [
+      { method: "Page.reload", navigationType: "reload" },
+      { method: "Page.navigateToHistoryEntry", navigationType: "historyDifferentDocument" }
+    ] as const
+  ) {
+    it.effect(`correlates the next start to its own command after a failed ${method}`, () =>
+      Effect.gen(function*() {
+        const { state, main, commands, apply, commit, outcome } = yield* navigationHarness()
+        const url = `${origin}/same`
+        const current = method === "Page.reload" ? url : `${origin}/current`
+        commit("T1", "current", current)
+        const entry = (id: number, at: string) => ({
+          id,
+          url: at,
+          userTypedURL: at,
+          title: "",
+          transitionType: "typed"
+        })
+        const send = Effect.fnUntraced(function*() {
+          const command = method === "Page.reload"
+            ? Navigation.reload(state, main.id, { ignoreCache: false }).pipe(Effect.map(Option.some))
+            : Navigation.traverse(state, main.id, -1)
+          const fiber = yield* command.pipe(Effect.forkScoped)
+          if (method === "Page.navigateToHistoryEntry") {
+            const history = yield* Queue.take(commands)
+            assert.strictEqual(history.method, "Page.getNavigationHistory")
+            yield* Deferred.succeed(history.reply, { currentIndex: 1, entries: [entry(1, url), entry(2, current)] })
+          }
+          const { method: sent, reply } = yield* Queue.take(commands)
+          assert.strictEqual(sent, method)
+          return { fiber, reply }
+        })
+
+        const rejected = yield* send()
+        yield* Deferred.fail(rejected.reply, crashedReply)
+        assert.isTrue(Exit.isFailure(yield* Fiber.await(rejected.fiber)))
+
+        const accepted = yield* send()
+        apply("Page.frameStartedNavigating", { frameId: "T1", loaderId: "next", url, navigationType })
+        yield* Deferred.succeed(accepted.reply, {})
+        const id = Option.getOrThrow(yield* Fiber.join(accepted.fiber))
+        commit("T1", "next", url)
+        yield* state.buffer.flush
+        assert.strictEqual(outcome(id)?._tag, "Committed")
+        assert.isEmpty(main.expected.list)
+      }).pipe(Effect.scoped))
+  }
 
   it.effect("drops an interrupted command so its URL cannot claim a subsequent start", () =>
     Effect.gen(function*() {
