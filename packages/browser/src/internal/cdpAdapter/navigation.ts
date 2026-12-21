@@ -33,7 +33,15 @@ import {
   type State
 } from "./state.ts"
 import { restoreWorkers } from "./targets.ts"
-import { addFrame, commit, endNavigation, endRefusedNavigation, removeFrame, startNavigation } from "./tree.ts"
+import {
+  addFrame,
+  commit,
+  endNavigation,
+  endRefusedNavigation,
+  finishBeforeUnload,
+  removeFrame,
+  startNavigation
+} from "./tree.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -78,10 +86,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (frame === undefined || params.reason === "swap") return
       removeFrame(state, frame, new L1Target.FrameDetached({}), "cdp:Page.frameDetached")
     })
-    .on(Page.frameStartedNavigating, (params, { state }) => {
+    .on(Page.frameStartedNavigating, (params, { state, received }) => {
       const frame = state.frames.get(params.frameId)
       if (frame === undefined) return
-      startNavigation(
+      if (frame.beforeUnload !== undefined) finishBeforeUnload(state, frame.beforeUnload, received)
+      const navigation = startNavigation(
         state,
         frame,
         params.loaderId,
@@ -89,6 +98,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         navigationKind(params.navigationType),
         isSameDocument(params.navigationType)
       )
+      const attempt = frame.beforeUnload
+      if (!navigation.sameDocument && attempt !== undefined) {
+        if (attempt.navigation !== undefined) attempt.navigation.beforeUnload = undefined
+        attempt.navigation = navigation
+        navigation.beforeUnload = "open"
+      }
     })
     .on(Page.frameStoppedLoading, (params, { state }) => {
       const frame = state.frames.get(params.frameId)

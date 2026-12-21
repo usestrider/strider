@@ -1557,6 +1557,9 @@ export interface Page extends ReadonlyPage {
    * the base would. Without a base, or when `url` or `options.referer` doesn't parse, it fails with `InvalidInput`,
    * with rejected URLs and the context's `baseURL` formatted under `Diagnostics.CurrentPreset`.
    *
+   * On Chromium, dismissing a `beforeunload` prompt that holds the navigation fails with
+   * `NavigationCanceled` and `why: "beforeunload"`. The original document stays available for evaluation.
+   *
    * **Gotchas**
    *
    * On Chromium, a page in any context but the browser's default one can't open the browser's own pages

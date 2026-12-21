@@ -15,6 +15,8 @@ import type { NavigationKind } from "./mapping.ts"
 import { endRemovedDocument } from "./network.ts"
 import { holdForDocument, releaseHeld } from "./responses.ts"
 import {
+  type BeforeUnloadAttempt,
+  beforeUnloadRendererGone,
   canRestore,
   ContextEntry,
   contextKey,
@@ -27,6 +29,7 @@ import {
   pageCredentialsScope,
   type PageEntry,
   type RealmEntry,
+  removeCloseRequest,
   retireFrame,
   type State,
   type TargetEntry
@@ -109,6 +112,33 @@ export const endRefusedNavigation = (state: State, navigation: NavigationEntry):
     { _tag: "Canceled", reason: "beforeunload" },
     "cdp:Page.javascriptDialogClosed+Page.frameStoppedLoading"
   )
+}
+
+/** The renderer's reply bounds which starts and acknowledged closes can share a refused attempt. */
+export const finishBeforeUnload = (state: State, attempt: BeforeUnloadAttempt, through: number): void => {
+  const { initiator, source, renderer, confirmedAt, navigation } = attempt
+  if (
+    initiator === undefined || initiator.beforeUnload !== attempt || confirmedAt === undefined || through < confirmedAt
+  ) return
+  initiator.beforeUnload = undefined
+  if (
+    !attempt.dismissed || source === undefined || renderer === undefined || beforeUnloadRendererGone(source, renderer)
+  ) {
+    if (navigation !== undefined) navigation.beforeUnload = undefined
+    return
+  }
+  if (navigation !== undefined && !navigation.ended) {
+    if (navigation.beforeUnload === "stopped") endRefusedNavigation(state, navigation)
+    else navigation.beforeUnload = "dismissed"
+  }
+  if (initiator.parent !== undefined) return
+  const page = initiator.page
+  for (const request of page.closeRequests?.slice() ?? []) {
+    if (request.acknowledged === undefined || request.acknowledged > confirmedAt) continue
+    removeCloseRequest(page, request)
+    const refusal = request.refusal
+    if (refusal !== undefined) state.buffer.onDelivered(() => Deferred.doneUnsafe(refusal, Effect.void))
+  }
 }
 
 /** Reports the realms held for a frame's next document as the given document's, then what they logged. */

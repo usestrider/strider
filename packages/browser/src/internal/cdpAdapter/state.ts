@@ -331,6 +331,8 @@ export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
   /** Page.navigate replies whose cross-document navigation the browser has yet to announce. */
   readonly expectedLoaders: Map<string, NavigationEntry["id"]>
   readonly navigations: Map<string, NavigationEntry>
+  /** The beforeunload attempt initiated by this frame. The prompt can come from a descendant. */
+  beforeUnload?: BeforeUnloadAttempt | undefined
   /**
    * Navigations that failed, by loader id, until the frame's next commit: Chromium commits a failed
    * navigation's error page under its loader id after the failure is reported, with no new navigation.
@@ -390,6 +392,7 @@ export const closeLock = (page: PageEntry) => page.closeLock ??= Semaphore.makeU
 export interface PageCloseRequest {
   readonly reason: L1Target.PageClosed
   readonly refusal?: Deferred.Deferred<void> | undefined
+  acknowledged?: number | undefined
 }
 
 /** Records an active `runBeforeUnload` close request, keeping the earliest active reason in `closeRequested`. */
@@ -450,6 +453,20 @@ export interface NavigationEntry extends Kit.NavigationNode {
 
 export const canRestore = (navigation: NavigationEntry): boolean =>
   navigation.traversal && !navigation.sameDocument && !navigation.announced && navigation.failed === undefined
+
+export interface BeforeUnloadAttempt {
+  readonly initiator: FrameEntry | undefined
+  readonly source: FrameEntry | undefined
+  readonly renderer: TargetEntry | undefined
+  readonly confirmation: Deferred.Deferred<void, Adapter.AdapterError>
+  navigation: NavigationEntry | undefined
+  dismissed: boolean
+  confirming: boolean
+  confirmedAt?: number | undefined
+}
+
+export const beforeUnloadRendererGone = (source: FrameEntry, renderer: TargetEntry): boolean =>
+  source.removed || source.owner !== renderer || renderer.ended || rendererGone(renderer)
 
 /** A hop's headers as the network sent or received them, from an `ExtraInfo` event. */
 export interface ExtraInfo {
@@ -725,21 +742,12 @@ export type ObligationEntry =
     readonly id: Adapter.ObligationId
     readonly prompt: Dialog.PromptId
     readonly target: TargetEntry
-    readonly beforeUnload: boolean
+    readonly beforeUnload: BeforeUnloadAttempt | undefined
     /**
      * The frame whose document opened the prompt, when the adapter knows it. Chromium reports every prompt on the
      * page's session, but the frame's renderer, out of process or not, is the one that answers `beforeunload`.
      */
     readonly frame: FrameEntry | undefined
-    /**
-     * The target whose session owned `frame` as the prompt opened: the renderer that answers its `beforeunload`. A
-     * frame's owner can change after, as when an out-of-process frame's session ends and its parent takes it over.
-     */
-    readonly renderer: TargetEntry | undefined
-    readonly navigation: NavigationEntry | undefined
-    /** Close requests that share this beforeunload attempt. */
-    readonly closeRequests: Set<PageCloseRequest>
-    refusedCloses: ReadonlyArray<PageCloseRequest>
   }
   | {
     readonly _tag: "FileChooser"

@@ -1428,7 +1428,8 @@ export interface AdapterConnection {
    * How a backend knows that is its own. Chromium's waits on the session of the renderer that opened the prompt, and
    * fails with the frame's `Gone` if that frame is removed or that session ends before the renderer has answered,
    * since neither ends the attempt as refused. Firefox's answers the prompt on its browsing context.
-   * `CloseRequestsResolved` means the adapter signaled any refused close through that close's own `refusal`.
+   * `CloseRequestsResolved` means the adapter confirmed the refusal with the renderer and notified the close
+   * requests that shared the attempt through their own `refusal`.
    */
   readonly resolve: (
     obligation: ObligationId,
