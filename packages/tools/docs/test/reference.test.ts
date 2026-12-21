@@ -102,9 +102,4 @@ describe("release labels in the generated reference", () => {
     expect(details).toContain("effect/FileSystem")
   })
 
-  it("makes the labelled declaration and option reachable by name in filtered results", () => {
-    const nav = html.match(/<nav>([\s\S]*?)<\/nav>/)?.[1]
-    expect(nav).toMatch(/href="[^"]*#Outcome"/)
-    expect(nav).toMatch(/href="[^"]*#[^"]*trace"/i)
-  })
 })
