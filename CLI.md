@@ -34,16 +34,19 @@ interface SessionSpec {                                   // what `strider start
 type Handle = PageHandle | WaitHandle | DownloadHandle | RegistrationHandle   // p1, w1, d1, r1: per session, printed on acquisition
                                                           // a page takes its --name instead of p1 when given one
 
-interface CommandResult {                                 // a Schema: text by default; --json is its encoding, NDJSON (effect/encoding) for streams
-  readonly page: Option<PageHandle>                       // every line names its page
+interface CommandResult {                                 // text by default; --json prints it as one line of JSON
+  readonly page?: PageHandle                              // the page the command names; absent for one that names none
   readonly outcome:
-    | { readonly _tag: "Ok"; readonly value: string }
-    | { readonly _tag: "Failed"; readonly tag: string; readonly hint: string; readonly dispatch: Diagnostics.DispatchState }
-  readonly elapsed: Duration
-  readonly acquired: ReadonlyArray<Handle>
-  readonly sinceLast: ReadonlyArray<DigestEntry>          // navigations, popups, dialogs and who decided them, downloads,
+    | { readonly _tag: "Ok"; readonly value: unknown }    // the tool's outcome
+    | { readonly _tag: "Failed"                           // the failure's own fields, spread beside the tag
+        readonly error: string                            // the error's tag
+        readonly reason?: string                          // its reason's tag, when it has one
+        readonly message: string                          // with the hint
+        readonly sinceLast?: ReadonlyArray<string> }      // what happened since the previous call, when the failure left some of it unreported
+  readonly elapsed: string                                // "412 ms"
+  readonly sinceLast?: ReadonlyArray<string>              // Ok only: navigations, popups, dialogs and who decided them, downloads,
                                                           // uncaught exceptions, console errors, failed requests, validation observed during clicks, crashes, latched waits
-  readonly files: ReadonlyArray<FilePath.Local>           // screenshots, snapshots, traces: written to artifacts/, only the path printed
+  readonly files?: ReadonlyArray<FilePath.Local>          // Ok only, possibly empty: screenshots, snapshots, traces written to artifacts/, only the path printed
 }
 
 // CurrentSession, from "@usestrider/browser/cli"
@@ -313,12 +316,14 @@ output or the exit code.
 - **Results.** What goes to stdout and to stderr, the fields and tags of `--json` and NDJSON output, what each exit
   status means, the documented structure of text output, the meaning of session, page, wait, download, and
   registration handles, and the MCP tools' names and input and result schemas. Help, agent instructions, and
-  messages for people may be reworded.
+  messages for people may be reworded. The machine-readable shapes a script can rely on are `CommandResult`, under
+  Top data models, for page commands, and the result and failure of `run` and `eval`, under Contracts (Segments) and
+  Browser evaluation; the MCP tools' schemas are the toolkit's, which `strider mcp` lists.
 - **Saved inputs and outputs.** Files `state save` writes stay readable through `--state`; `--fork` keeps its
   documented behavior; documented session and artifact paths and formats, the capture policy, and session cleanup
   hold. Programs `export test` writes and scripts `run` runs use the public API, whose own compatibility applies.
-  Traces and videos keep the documented command behavior and container; a trace's records stay `experimental` where
-  this document says so.
+  Videos and traces keep the documented command behavior and container. The records inside a trace follow the
+  library's `Trace` module, which is `experimental`, so they may change in a minor release.
 - **Upgrading.** A new release can manage sessions a supported earlier one started. When a major can't, its release
   notes give a drain and restart path that stops the old sessions with the old binary before upgrading.
 
