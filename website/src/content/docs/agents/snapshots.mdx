@@ -86,7 +86,8 @@ text. A wrapper with neither gives its children to its parent, and an inline ele
 When `content-visibility: hidden` applies to an element, its skipped text and pseudo-elements are absent from
 snapshot text and inferred names. Chromium keeps the contents of table captions, and Firefox and stock WebKit
 keep the contents of table cells. An element with a role can still appear with a name from a label, and a visible
-element it owns through `aria-owns` still appears under it.
+element it owns through `aria-owns` still appears under it. An `object` contributes its fallback text when
+the browser displays the fallback.
 
 ## The accessibility tree alone
 

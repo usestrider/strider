@@ -1716,21 +1716,56 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return Array.from(dom.childNodes(node))
   }
 
+  /** Look for fallback boxes, including text distributed through slots and shadow trees. */
+  const hasFallbackBox = (node: Node): boolean => {
+    if (node instanceof Text) {
+      const range = dom.createRange(document)
+      dom.rangeSelectNodeContents(range, node)
+      return dom.rangeGetClientRects(range).length > 0
+    }
+    if (!(node instanceof Element)) return false
+    return dom.getClientRects(node).length > 0 ||
+      (getComputedStyle(node).display === "contents" && flatChildNodes(node).some(hasFallbackBox))
+  }
+
+  const objectFallback = new Map<HTMLObjectElement, boolean>()
+
+  /**
+   * DOM fallback is laid out when a flat-tree child has a box, or when an inline object's dimension stays
+   * automatic. Its client size alone is inconclusive, since a replaced image can have zero size. A child window
+   * can outlive an embedded document's display in WebKit. Generated text is checked separately.
+   */
+  const rendersObjectFallback = (object: HTMLObjectElement): boolean => {
+    const known = objectFallback.get(object)
+    if (known !== undefined) return known
+    const style = getComputedStyle(object)
+    const renders = (style.display === "inline" && (style.width === "auto" || style.height === "auto") &&
+      dom.checkVisibility(object)) || flatChildNodes(object).some(hasFallbackBox)
+    objectFallback.set(object, renders)
+    return renders
+  }
+
   /**
    * The flat-tree child nodes whose content a node renders: none for a textarea, whose child text is its default
-   * value, and for a closed details only its first summary, unless `hidden` asks for the content it hides too.
+   * value, and only the first summary of a closed details or the displayed fallback of an object, unless
+   * `hidden` asks for hidden content too.
    */
   const renderedChildNodes = (node: Node, hidden = false): Array<Node> => {
     if (node instanceof HTMLTextAreaElement) return []
     const children = flatChildNodes(node)
-    if (hidden || !(node instanceof HTMLDetailsElement) || node.open) return children
-    const summary = children.find((child) => child instanceof Element && dom.localName(child) === "summary")
-    return summary === undefined ? [] : [summary]
+    if (hidden || children.length === 0) return children
+    if (node instanceof HTMLDetailsElement && !node.open) {
+      const summary = children.find((child) => child instanceof Element && dom.localName(child) === "summary")
+      return summary === undefined ? [] : [summary]
+    }
+    if (node instanceof HTMLObjectElement && !rendersObjectFallback(node)) return []
+    return children
   }
 
   /** Whether `parent`, the flat-tree parent of `child`, renders it: `renderedChildNodes`, asked from the child. */
   const rendersChild = (parent: Element, child: Element): boolean =>
-    !(parent instanceof HTMLTextAreaElement || parent instanceof HTMLDetailsElement) ||
+    !(parent instanceof HTMLTextAreaElement || parent instanceof HTMLDetailsElement ||
+      parent instanceof HTMLObjectElement) ||
     renderedChildNodes(parent).includes(child)
 
   /**
@@ -2382,20 +2417,22 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * Whether a `display: contents` element shows what it holds. It has no box of its own, so it's judged by its
    * computed `visibility` and by its nearest flat-tree ancestor with a box: that one must not be `display: none`,
    * inside one, or skipping its content (`content-visibility: hidden`, or `auto` off screen with
-   * `contentVisibilityAuto`). Each ancestor up to that one must also render the child on the way, which a closed
-   * details does only for its first summary and a textarea for none. With `opacityProperty`, opacity 0 hides it too: its own, a `display: contents`
-   * ancestor's on the way up, or that boxed ancestor's or one above it.
+   * `contentVisibilityAuto`). Each ancestor up to that one must also render the child on the way. With
+   * `opacityProperty`, opacity 0 hides it too: its own, a `display: contents` ancestor's on the way up, or that boxed
+   * ancestor's or one above it. When reading a generated fallback string, `generatedIn` exempts only the owning
+   * object's child check.
    */
   const contentsShown = (
     element: Element,
-    options?: { readonly contentVisibilityAuto?: boolean; readonly opacityProperty?: boolean }
+    options?: { readonly contentVisibilityAuto?: boolean; readonly opacityProperty?: boolean },
+    generatedIn?: HTMLObjectElement
   ): boolean => {
     const opacityProperty = options?.opacityProperty ?? false
     const own = getComputedStyle(element)
     if (own.visibility !== "visible" || (opacityProperty && own.opacity === "0")) return false
     let child = element
     for (let current = flatParent(element); current !== null; child = current, current = flatParent(current)) {
-      if (!rendersChild(current, child)) return false
+      if (current !== generatedIn && !rendersChild(current, child)) return false
       const style = getComputedStyle(current)
       if (style.display === "contents") {
         if (opacityProperty && style.opacity === "0") return false
@@ -2845,18 +2882,59 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   }
 
   /**
+   * A replaced inline object can have a nonzero client size. Otherwise the pseudo-element's origins supply
+   * evidence: an unresolved percentage means it has no layout box. Both origins can also be authored in pixels,
+   * so in that case keep the generated string without treating it as evidence for any DOM children.
+   */
+  const readsObjectPseudo = (object: HTMLObjectElement, style: CSSStyleDeclaration): boolean =>
+    !(getComputedStyle(object).display === "inline" && (dom.clientWidth(object) > 0 || dom.clientHeight(object) > 0)) &&
+    !style.perspectiveOrigin.includes("%") && !style.transformOrigin.includes("%")
+
+  /**
    * The CSS content an element or one of its pseudo-elements contributes to a name, or `undefined` for none. A
    * `display: none` or `visibility: hidden` pseudo-element contributes nothing, and one that isn't inline is
    * separated by spaces.
    */
-  const cssContent = (element: Element, pseudo?: "::before" | "::after"): string | undefined => {
+  const cssContent = (
+    element: Element,
+    pseudo?: "::before" | "::after",
+    hidden = false,
+    object = element instanceof HTMLObjectElement ? element : undefined
+  ): string | undefined => {
     const style = getComputedStyle(element, pseudo)
     const value = style.content
     if (value === "" || value === "none" || value === "normal") return undefined
     if (style.display === "none" || style.visibility === "hidden") return undefined
     const content = parseCssContent(element, value, pseudo !== undefined)
     if (content === undefined || pseudo === undefined) return content
+    if (!hidden && object !== undefined && !rendersObjectFallback(object) && !readsObjectPseudo(object, style)) {
+      return undefined
+    }
     return style.display === "inline" || style.display === "" ? content : ` ${content} `
+  }
+
+  /**
+   * A boxless fallback can still contribute generated strings. Apply the normal child and visibility rules below
+   * the object. Its own child gate stays closed to ordinary traversal until layout establishes DOM fallback.
+   */
+  const generatedObjectChildren = (element: Element, forName = false): string => {
+    if (!(element instanceof HTMLObjectElement) || rendersObjectFallback(element)) return ""
+    const read = (children: ReadonlyArray<Node>): string => {
+      let value = ""
+      for (const child of children) {
+        if (
+          !(child instanceof Element) || SKIPPED.has(dom.localName(child)) || drawn(child) ||
+          getComputedStyle(child).display !== "contents"
+        ) continue
+        const present = presence(child, element)
+        if (present === "absent" || present === "inert" || (forName && present === "hidden")) continue
+        if (present === "shown") value += cssContent(child, "::before", false, element) ?? ""
+        value += read(renderedChildNodes(child))
+        if (present === "shown") value += cssContent(child, "::after", false, element) ?? ""
+      }
+      return value
+    }
+    return read(flatChildNodes(element))
   }
 
   const nameOfNode = (node: Node, context: NameContext): string => {
@@ -2903,13 +2981,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const contentOf = (element: Element, child: NameContext): string => {
     const hidden = child.includeHidden || child.hiddenReference
     const renders = hidden || !skipsContent(element)
-    let content = renders ? cssContent(element, "::before") ?? "" : ""
+    let content = renders ? cssContent(element, "::before", hidden) ?? "" : ""
     const own = renders ? cssContent(element) : undefined
     if (own !== undefined) {
       // Content on the element itself replaces its children.
       content += own
     } else {
       if (renders) {
+        if (!hidden) content += generatedObjectChildren(element, true)
         for (const node of renderedChildNodes(element, hidden)) {
           if (node instanceof Element && SKIPPED.has(dom.localName(node))) continue
           const name = nameOfNode(node, child)
@@ -2922,7 +3001,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         content += runsInline(target) ? name : ` ${name} `
       }
     }
-    return content + (renders ? cssContent(element, "::after") ?? "" : "")
+    return content + (renders ? cssContent(element, "::after", hidden) ?? "" : "")
   }
 
   const nameOfElementValue = (element: Element, context: NameContext): string => {
@@ -6736,6 +6815,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     rawText.clear()
     shownText.clear()
     shownTextOf.clear()
+    objectFallback.clear()
     roleCache.clear()
     nameCache.clear()
     hiddenNameCache.clear()
@@ -6864,7 +6944,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         return
       }
       if (!skipsContent(parent)) {
-        if (shown) reader.text(cssContent(parent, "::before") ?? "", parent)
+        if (shown) {
+          reader.text(cssContent(parent, "::before") ?? "", parent)
+          reader.text(generatedObjectChildren(parent), parent)
+        }
         for (const child of renderedChildNodes(parent)) visit(child, shown)
         if (shown) reader.text(cssContent(parent, "::after") ?? "", parent)
       }
@@ -6944,7 +7027,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * `inert` when it is inert, and otherwise whether it is shown or only holds what may be (`visibility: hidden`, a
    * `display: contents` element).
    */
-  const presence = (element: Element): "absent" | "inert" | "hidden" | "shown" => {
+  const presence = (element: Element, generatedIn?: HTMLObjectElement): "absent" | "inert" | "hidden" | "shown" => {
     if (dom.getAttribute(element, "aria-hidden") === "true") return "absent"
     if (inert(element)) return "inert"
     const display = getComputedStyle(element).display
@@ -6956,7 +7039,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (select !== null) return selectPresence(element, select)
     if (display !== "contents" && !dom.checkVisibility(element)) return "absent"
     const shown = display === "contents"
-      ? contentsShown(element)
+      ? contentsShown(element, undefined, generatedIn)
       : dom.checkVisibility(element, { visibilityProperty: true })
     return shown ? "shown" : "hidden"
   }
@@ -6972,6 +7055,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     walk.texts.set(element, false)
     const holds = (!skipsContent(element) &&
       (showsText(cssContent(element, "::before")) || showsText(cssContent(element, "::after")) ||
+        showsText(generatedObjectChildren(element)) ||
         renderedChildNodes(element).some((child) => textIn(child, true, walk, false)))) ||
       (walk.owns.get(element) ?? []).some((owned) => !hiddenFromAccessibility(owned) && textIn(owned, true, walk, true))
     walk.texts.set(element, holds)

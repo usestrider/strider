@@ -56,6 +56,14 @@ and pseudo-elements are omitted from its accessible name unless the query sets `
 traverses a hidden label reference. With this property, Chromium renders table caption contents, and Firefox
 and stock WebKit render table cell contents. Those rendered contents still contribute to accessible names.
 
+An `object` contributes fallback children when its layout shows them. When layout cannot establish that the
+children render, Strider reads only eligible `::before` and `::after` text for accessible names and snapshots.
+A fallback element with `display: contents` can paint generated text while its role and label are omitted.
+An otherwise visible link owned by omitted fallback through `aria-owns` can disappear from the whole-page snapshot
+and still match `getByRole`.
+A pseudo-element with both `perspective-origin` and `transform-origin` set in pixels can contribute text even
+while the object displays an image or document.
+
 CSS searches open shadow roots, and its combinators cross into them: a shadow root's top-level elements are its
 host's children, so `my-host > .child` and `section .child` find `.child` in the shadow tree of a `my-host` inside a
 `section`. `+` and `~` stay among the siblings of one tree, and a combinator inside `:is()`, `:not()`, `:has()`, or

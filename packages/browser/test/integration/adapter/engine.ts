@@ -19,6 +19,7 @@ import * as Engine from "../../../src/internal/engine.ts"
 import type { LocatorImpl } from "../../../src/internal/locator.ts"
 import * as Operation from "../../../src/internal/operation.ts"
 import * as Runtime from "../../../src/internal/runtime.ts"
+import { pngRegion } from "../../pngRegion.ts"
 import { type LinkGeometry, linkGeometry, wrappedLinkHtml, wrappedLinks } from "../wrappedLinks.ts"
 import * as Connection from "./engineConnection.ts"
 import { type Backend, site } from "./harness.ts"
@@ -3840,6 +3841,503 @@ fieldset[data-t]::before { content: "Before " }
                 ]
                 : [[], []]
             )
+          }), timeout)
+
+        it.effect("reads object fallback in names and snapshot text only while it renders", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<style>object { display: inline } b { display: contents }</style>
+<h1>Loaded <object id="image" type="image/png" onload="this.dataset.loaded = 'true'"
+  data="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII=">Image plain <b id="image-bold">image bold</b></object></h1>
+<h1>Fallback <object id="fallback" type="image/png" data="data:image/png,invalid">Fallback plain <b>fallback bold</b></object></h1>
+<button data-t aria-labelledby="image"></button>
+<button data-t aria-labelledby="image-bold"></button>`
+            )
+            const loaded = yield* call("() => document.querySelector('#image').dataset.loaded === 'true'", [])
+            assert(loaded._tag === "Value" && loaded.value.type === "boolean" && loaded.value.value)
+            const references = namesOf(yield* send(marked))
+            const hiddenHeading = count(
+              yield* send({ op: "count", steps: [role("heading", text("Loaded Image plain image bold", true), true)] })
+            )
+            const headings = yield* Effect.forEach(
+              [
+                "Loaded",
+                "Loaded Image plain",
+                "Loaded Image plain image bold",
+                "Fallback Fallback plain fallback bold"
+              ],
+              (name) =>
+                send({ op: "count", steps: [role("heading", text(name, true))] }).pipe(Effect.map(count))
+            )
+            const objects = yield* Effect.forEach(["#image", "#fallback"], (selector) =>
+              Effect.gen(function*() {
+                const scope = { _tag: "Css", selector } as const
+                const nested = count(yield* send({ op: "count", steps: [scope, role("generic")] }))
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [scope],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return { nested, text: snapshot.root.children.map((child) => [child.role, child.name]) }
+              }))
+            assert.deepStrictEqual(
+              { headings, objects, references, hiddenHeading },
+              {
+                headings: [1, 0, 0, 1],
+                references: ["", "image bold"],
+                hiddenHeading: 1,
+                objects: [
+                  { nested: 0, text: [] },
+                  {
+                    nested: 1,
+                    text: [[{ _tag: "Aria", role: "text" }, {
+                      _tag: "Accessible",
+                      value: "Fallback plain fallback bold"
+                    }]]
+                  }
+                ]
+              }
+            )
+          }), timeout)
+
+        it.effect("reads an object's own generated text only while it renders", () =>
+          Effect.gen(function*() {
+            const { adapter, call, page, send } = yield* open(
+              backend,
+              `<style>
+body { margin: 0 }
+h1 { position: relative; margin: 0; height: 40px }
+object { display: inline }
+object::before, object::after {
+  position: absolute; top: 0; padding: 8px; perspective-origin: 3px 7px; transform-origin: 4px 6px;
+}
+object::before { left: 0; background: rgb(0, 255, 0); content: "Before" }
+object::after { left: 128px; background: rgb(255, 0, 255); content: "After" }
+</style>
+<h1 data-t><object id="loaded" type="image/png" onload="this.dataset.loaded = 'true'"
+  data="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII="></object></h1>
+<h1 data-t><object id="fallback" type="image/png" data="data:image/png,invalid"></object></h1>`
+            )
+            const loaded = yield* call("() => document.querySelector('#loaded').dataset.loaded === 'true'", [])
+            assert(loaded._tag === "Value" && loaded.value.type === "boolean" && loaded.value.value)
+            const ratio = yield* call("() => devicePixelRatio", [])
+            assert(ratio._tag === "Value" && ratio.value.type === "number")
+            const scale = ratio.value.value
+            assert(typeof scale === "number")
+            const screenshot = yield* adapter.screenshot(page, {
+              format: "png",
+              quality: Option.none(),
+              clip: Option.some({ x: 0, y: 0, width: 132, height: 44 }),
+              fullPage: false,
+              scale: "device",
+              clipScale: 1,
+              omitBackground: false
+            })
+            const paints = (y: number) =>
+              [4, 130].map((x, index) =>
+                pngRegion(screenshot, { x: Math.floor(x * scale), y: Math.floor(y * scale), width: 1, height: 1 }).some(
+                  ([r, g, b]) =>
+                    index === 0 ? r === 0 && g === 255 && b === 0 : r === 255 && g === 0 && b === 255
+                )
+              )
+            assert.deepStrictEqual([paints(4), paints(43)], [[false, false], [true, true]])
+            const names = namesOf(yield* send(marked))
+            const texts = yield* Effect.forEach(["#loaded", "#fallback"], (selector) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [{ _tag: "Css", selector }],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return snapshot.root.children.map((child) =>
+                  child.name
+                )
+              }))
+            assert.deepStrictEqual({ names, texts }, {
+              names: ["", "Before After"],
+              texts: [[], [{ _tag: "Accessible", value: "Before After" }]]
+            })
+          }), timeout)
+
+        it.effect("keeps object fallback rendered through a slot, a shadow tree, or generated content", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<style>
+#slotted, #shadow { --object-size: 300px }
+object { display: inline; width: var(--object-size, auto); height: var(--object-size, auto) }
+.contents { display: contents }
+.generated::before { content: "Generated"; perspective-origin: 3px 7px; transform-origin: 4px 6px }
+</style>
+<h1 data-t><span id="slotted"><template shadowrootmode="open"><object type="image/png" data="data:image/png,invalid"><slot></slot></object></template>Slotted</span></h1>
+<h1 data-t><span id="shadow"><object type="image/png" data="data:image/png,invalid"><span class="contents"><template shadowrootmode="open">Shadow</template></span></object></span></h1>
+<h1 data-t><span id="generated"><object type="image/png" data="data:image/png,invalid"><span class="contents generated"></span></object></span></h1>`
+            )
+            // Inline fallback ignores the fixed dimensions inherited through the hosts and sizes to its text.
+            const displayed = yield* call(
+              `() => ["slotted", "shadow", "generated"].every((id) => {
+                const host = document.getElementById(id)
+                const { width } = (host.shadowRoot ?? host).querySelector("object").getBoundingClientRect()
+                return width > 20 && width < 300
+              })`,
+              []
+            )
+            assert(displayed._tag === "Value" && displayed.value.type === "boolean" && displayed.value.value)
+            const names = namesOf(yield* send(marked))
+            const texts = yield* Effect.forEach(["#slotted", "#shadow", "#generated"], (selector) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [{ _tag: "Css", selector }],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return snapshot.root.children.map((child) =>
+                  child.name
+                )
+              }))
+            const expected = ["Slotted", "Shadow", "Generated"]
+            assert.deepStrictEqual({ names, texts }, {
+              names: expected,
+              texts: expected.map((value) => [{ _tag: "Accessible", value }])
+            })
+          }), timeout)
+
+        it.effect("reads the fallback of an object without data only while it renders", () =>
+          Effect.gen(function*() {
+            const types = ["image/png", "image/svg+xml", "text/html"]
+            const { call, send } = yield* open(
+              backend,
+              types.map((type) =>
+                `<h1 data-t><object type="${type}">Plain <b>bold</b></object></h1>`
+              ).join("\n")
+            )
+            // Chromium and WebKit give a typed object an empty image or frame, and Firefox displays its fallback.
+            const rendered = yield* call(
+              `() => JSON.stringify(Array.from(document.querySelectorAll("b"), (bold) => bold.getClientRects().length > 0))`,
+              []
+            )
+            assert(rendered._tag === "Value" && rendered.value.type === "string")
+            const shown: ReadonlyArray<boolean> = JSON.parse(rendered.value.value)
+            assert.strictEqual(shown.length, types.length)
+            const names = namesOf(yield* send(marked))
+            const texts = yield* Effect.forEach(types, (type) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [{ _tag: "Css", selector: `object[type="${type}"]` }],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return snapshot.root.children.map((child) =>
+                  child.name
+                )
+              }))
+            assert.deepStrictEqual({ names, texts }, {
+              names: shown.map((each) =>
+                each ? "Plain bold" : ""
+              ),
+              texts: shown.map((each) =>
+                each ? [{ _tag: "Accessible", value: "Plain bold" }] : []
+              )
+            })
+          }), timeout)
+
+        it.effect("reads object fallback once a displayed image or document is replaced by one that fails", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<style>object::after { content: " After" }</style>
+<h1 data-t><object id="image" type="image/png" data="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII=">Plain <b>bold</b></object></h1>
+<h1 data-t><object id="document" type="text/html" data="data:text/html,<p>Document</p>">Plain <b>bold</b></object></h1>`
+            )
+            const read = Effect.gen(function*() {
+              const shown = yield* call(
+                `() => JSON.stringify(Array.from(document.querySelectorAll("b"), (bold) => bold.getClientRects().length > 0))`,
+                []
+              )
+              assert(shown._tag === "Value" && shown.value.type === "string")
+              const names = namesOf(yield* send(marked))
+              const texts = yield* Effect.forEach(["#image", "#document"], (selector) =>
+                Effect.gen(function*() {
+                  const snapshot = yield* send({
+                    op: "snapshot",
+                    steps: [{ _tag: "Css", selector }],
+                    interactivity: false,
+                    depth: null
+                  })
+                  assert(snapshot._tag === "Snapshot")
+                  return snapshot.root.children.map((child) =>
+                    child.name
+                  )
+                }))
+              return { shown: JSON.parse(shown.value.value), names, texts }
+            })
+            const before = yield* read
+            const changed = yield* call(
+              `async () => {
+                for (const object of document.querySelectorAll("object")) {
+                  object.type = "image/png"
+                  object.data = "data:image/png,invalid"
+                }
+                // The browser displays the fallback once the new resource fails
+                const displayed = () =>
+                  Array.from(document.querySelectorAll("b")).every((bold) => bold.getClientRects().length > 0)
+                while (!displayed()) await new Promise((resolve) => setTimeout(resolve, 10))
+              }`,
+              []
+            )
+            assert(changed._tag === "Value")
+            const fallback = [{ _tag: "Accessible", value: "Plain bold After" }]
+            assert.deepStrictEqual({ before, after: yield* read }, {
+              before: { shown: [false, false], names: ["", ""], texts: [[], []] },
+              after: {
+                shown: [true, true],
+                names: ["Plain bold After", "Plain bold After"],
+                texts: [fallback, fallback]
+              }
+            })
+          }), timeout)
+
+        it.effect("reads fallback made only of generated text in block objects and inline ones with a fixed size", () =>
+          Effect.gen(function*() {
+            const objects = [
+              { id: "block", style: "display: block", content: "" },
+              { id: "contents", style: "display: block", content: "<b></b>" },
+              { id: "sized", style: "display: inline; width: 300px; height: 200px", content: "" }
+            ]
+            const resources = {
+              loaded:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII=",
+              failed: "data:image/png,invalid"
+            }
+            const { call, send } = yield* open(
+              backend,
+              `<style>
+b { display: contents }
+object:empty::before, b::before { content: "Generated" }
+</style>` +
+                Object.entries(resources).flatMap(([state, data]) =>
+                  objects.map(({ content, id, style }) =>
+                    `<h1 data-t><object id="${state}-${id}" type="image/png" style="${style}" data="${data}">${content}</object></h1>`
+                  )
+                ).join("\n")
+            )
+            // The generated text alone gives a failed block object its height, and a failed inline one its width.
+            const displayed = yield* call(
+              `() => JSON.stringify(Array.from(document.querySelectorAll("object"), (object) => {
+                const { height, width } = object.getBoundingClientRect()
+                return object.id.endsWith("sized") ? width > 20 && width < 300 : height > 10
+              }))`,
+              []
+            )
+            assert(displayed._tag === "Value" && displayed.value.type === "string")
+            assert.deepStrictEqual(JSON.parse(displayed.value.value), [false, false, false, true, true, true])
+            const names = namesOf(yield* send(marked))
+            const texts = yield* Effect.forEach(
+              Object.keys(resources).flatMap((state) =>
+                objects.map(({ id }) =>
+                  `#${state}-${id}`
+                )
+              ),
+              (selector) =>
+                Effect.gen(function*() {
+                  const snapshot = yield* send({
+                    op: "snapshot",
+                    steps: [{ _tag: "Css", selector }],
+                    interactivity: false,
+                    depth: null
+                  })
+                  assert(snapshot._tag === "Snapshot")
+                  return snapshot.root.children.map((child) =>
+                    child.name
+                  )
+                })
+            )
+            const generated = [{ _tag: "Accessible", value: "Generated" }]
+            assert.deepStrictEqual({ names, texts }, {
+              names: ["", "", "", "Generated", "Generated", "Generated"],
+              texts: [[], [], [], generated, generated, generated]
+            })
+          }), timeout)
+
+        it.effect("keeps ambiguous generated object text apart from suppressed fallback children", () =>
+          Effect.gen(function*() {
+            const image =
+              "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII="
+            const { call, send } = yield* open(
+              backend,
+              `<style>
+#zero { display: inline; width: 0; height: 0 }
+#ambiguous, #matching { display: block; width: 100px; height: 40px }
+#zero::before { content: "Unpainted"; perspective-origin: 3px 7px }
+#ambiguous::after { content: "Generated"; perspective-origin: 3px 7px; transform-origin: 4px 6px }
+#matching i { display: contents }
+#matching i::before { content: "Matching"; perspective-origin: 3px 7px; transform-origin: 3px 7px }
+</style>
+<h1 data-t><object id="zero" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'">Plain <b>bold</b></object></h1>
+<h1 data-t><object id="ambiguous" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'">Plain <b>bold</b></object></h1>
+<h1 data-t><object id="matching" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'">Suppressed <i role="button" aria-label="Suppressed label"></i></object></h1>`
+            )
+            const loaded = yield* call(
+              `() => {
+                const zero = document.getElementById("zero")
+                return Array.from(document.querySelectorAll("object")).every((object) => object.dataset.loaded === "true") &&
+                  zero.clientWidth === 0 && zero.clientHeight === 0 &&
+                  Array.from(document.querySelectorAll("b")).every((bold) => bold.getClientRects().length === 0)
+              }`,
+              []
+            )
+            assert(loaded._tag === "Value" && loaded.value.type === "boolean" && loaded.value.value)
+            const names = namesOf(yield* send(marked))
+            const suppressed = count(
+              yield* send({ op: "count", steps: [role("button", text("Suppressed label", true))] })
+            )
+            const texts = yield* Effect.forEach(["#zero", "#ambiguous", "#matching"], (selector) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [{ _tag: "Css", selector }],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return snapshot.root.children.map((child) =>
+                  child.name
+                )
+              }))
+            assert.deepStrictEqual({ names, suppressed, texts }, {
+              names: ["", "Generated", "Matching"],
+              suppressed: 0,
+              texts: [[], [{ _tag: "Accessible", value: "Generated" }], [{ _tag: "Accessible", value: "Matching" }]]
+            })
+          }), timeout)
+
+        it.effect("leaves hidden descendants out of an object's generated fallback text", () =>
+          Effect.gen(function*() {
+            const objects = {
+              failed: "data:image/png,invalid",
+              loaded:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII="
+            }
+            const { send } = yield* open(
+              backend,
+              `<style>
+object { display: block }
+details, summary, i { display: contents }
+i::before { content: attr(class) }
+#loaded-closed i::before, #loaded-hidden i::before { perspective-origin: 3px 7px; transform-origin: 4px 6px }
+</style>` +
+                Object.entries(objects).map(([state, data]) =>
+                  `<h1 data-t><object id="${state}-closed" type="image/png" data="${data}"><details><summary></summary><i class="Closed"></i></details><i class="Shown"></i></object></h1>
+<h1 data-t><object id="${state}-hidden" type="image/png" data="${data}"><i class="Hidden" style="visibility: hidden"><i class="Nested" style="visibility: visible"></i></i><i class="Shown"></i></object></h1>`
+                ).join("\n")
+            )
+            const textOf = (node: Engine.SnapNode): string =>
+              node.children.length === 0 && node.name._tag === "Accessible"
+                ? node.name.value
+                : node.children.map(textOf).join("")
+            const names = namesOf(yield* send(marked))
+            const texts = yield* Effect.forEach(
+              ["#failed-closed", "#failed-hidden", "#loaded-closed", "#loaded-hidden"],
+              (selector) =>
+                Effect.gen(function*() {
+                  const snapshot = yield* send({
+                    op: "snapshot",
+                    steps: [{ _tag: "Css", selector }],
+                    interactivity: false,
+                    depth: null
+                  })
+                  assert(snapshot._tag === "Snapshot")
+                  return textOf(snapshot.root)
+                })
+            )
+            // As elsewhere, a hidden element gives a name nothing, and a snapshot its visible descendants' text.
+            assert.deepStrictEqual({ names, texts }, {
+              names: ["Shown", "Shown", "Shown", "Shown"],
+              texts: ["Shown", "NestedShown", "Shown", "NestedShown"]
+            })
+          }), timeout)
+
+        it.effect("reads only generated text when object layout cannot establish that fallback renders", () =>
+          Effect.gen(function*() {
+            const image =
+              "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII="
+            const { adapter, call, page, send } = yield* open(
+              backend,
+              `<style>
+body { margin: 0 }
+h1 { position: relative; margin: 0; height: 40px }
+object { display: block; width: 132px; height: 40px; pointer-events: none }
+i { display: contents }
+i::before {
+  content: "Icon"; display: block; position: absolute; inset: 0;
+  width: 80px; height: 32px; padding: 8px; background: rgb(0, 255, 0);
+}
+#loaded i::before { perspective-origin: 48px 24px; transform-origin: 48px 24px }
+</style>
+<h1><object id="loaded" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'"><i role="button" aria-label="Label" aria-owns="loaded-owned"></i></object></h1>
+<h1><object id="fallback" type="image/png" data="data:image/png,invalid"><i role="button" aria-label="Label" aria-owns="fallback-owned"></i></object></h1>
+<p><a id="loaded-owned" href="#">Loaded owned</a> <a id="fallback-owned" href="#">Fallback owned</a></p>`
+            )
+            const matchingLayout = yield* call(
+              `() => document.querySelector("#loaded").dataset.loaded === "true" &&
+                Array.from(document.querySelectorAll("object > i")).every((child) => {
+                  const pseudo = getComputedStyle(child, "::before")
+                  return child.getClientRects().length === 0 && pseudo.perspectiveOrigin === "48px 24px" &&
+                    pseudo.transformOrigin === "48px 24px"
+                })`,
+              []
+            )
+            assert(
+              matchingLayout._tag === "Value" && matchingLayout.value.type === "boolean" && matchingLayout.value.value
+            )
+            const ratio = yield* call("() => devicePixelRatio", [])
+            assert(ratio._tag === "Value" && ratio.value.type === "number")
+            const scale = ratio.value.value
+            assert(typeof scale === "number")
+            const screenshot = yield* adapter.screenshot(page, {
+              format: "png",
+              quality: Option.none(),
+              clip: Option.some({ x: 0, y: 0, width: 132, height: 80 }),
+              fullPage: false,
+              scale: "device",
+              clipScale: 1,
+              omitBackground: false
+            })
+            const paints = (y: number) =>
+              pngRegion(screenshot, { x: Math.floor(4 * scale), y: Math.floor(y * scale), width: 1, height: 1 }).some(
+                ([r, g, b]) =>
+                  r === 0 && g === 255 && b === 0
+              )
+            assert.deepStrictEqual([paints(4), paints(44)], [false, true])
+
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("heading", text("Icon", true))] })), 2)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("button")] })), 0)
+            const nodes = yield* Effect.forEach(["#loaded", "#fallback"], (selector) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [{ _tag: "Css", selector }],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return snapshot.root.children.map(({ children, name, role }) => ({ children, name, role }))
+              }))
+            const generated = {
+              role: { _tag: "Aria", role: "text" },
+              name: { _tag: "Accessible", value: "Icon" },
+              children: []
+            } satisfies Pick<Engine.SnapNode, "children" | "name" | "role">
+            assert.deepStrictEqual(nodes, [[generated], [generated]])
           }), timeout)
 
         it.effect("skips inline replaced contents while preserving rendered object fallback", () =>
