@@ -4887,13 +4887,19 @@ i::before {
           Effect.gen(function*() {
             const { send } = yield* open(
               backend,
-              `<div role="group" aria-label="Outer" aria-owns="hidden"></div>
+              `<div role="group" aria-label="Outer" aria-owns="hidden suppressed"></div>
 <div id="hidden" style="visibility:hidden">
+  Hidden text
   <div role="group" aria-label="Inner" style="visibility:visible" aria-owns="target"></div>
+  <a href="#" style="visibility:visible">Direct link</a>
+  <span style="visibility:visible">Visible text</span>
 </div>
+<div aria-hidden="true"><div id="suppressed" style="visibility:hidden">
+  <a href="#" style="visibility:visible">Suppressed link</a>
+</div></div>
 <p><a href="#" id="target">Target</a></p>`
             )
-            assert.strictEqual(count(yield* send({ op: "count", steps: [role("link")] })), 1)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("link")] })), 2)
             assert.strictEqual(
               count(
                 yield* send({ op: "count", steps: [role("group", { _tag: "String", value: "Inner", exact: true })] })
@@ -4903,13 +4909,9 @@ i::before {
             for (const interactivity of [false, true]) {
               const snapshot = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
               assert(snapshot._tag === "Snapshot")
-              // Under its owner or where it is, but shown once
-              assert.deepStrictEqual(
-                linkParents(snapshot.root).map(([name]) =>
-                  name
-                ),
-                ["Target"]
-              )
+              assert.deepStrictEqual(linkParents(snapshot.root), [["Target", "Inner"], ["Direct link", "Outer"]])
+              assert.include(JSON.stringify(snapshot.root), "\"Visible text\"")
+              assert.notInclude(JSON.stringify(snapshot.root), "Hidden text")
             }
           }), timeout)
 
