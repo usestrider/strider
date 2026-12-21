@@ -327,12 +327,17 @@ export const packCheck = (root) => {
           "require-zip",
           "import { createRequire } from \"node:module\"; createRequire(import.meta.url)(\"effect/encoding/Zip\")"
         ],
-        ["zip-url", "await import(new URL(\"./Zip.js?copy\", import.meta.resolve(\"effect/encoding\")))"]
+        ["zip-url", "await import(new URL(\"./Zip.js?copy#instance\", import.meta.resolve(\"effect/encoding\")))"]
       ]
     ) {
       const fixture = `./${name}.mjs`
-      fs.writeFileSync(path.join(consumer, fixture), source)
+      const completed = `${name}.loaded`
+      fs.writeFileSync(
+        path.join(consumer, fixture),
+        `import { writeFileSync } from "node:fs"\n${source}\nwriteFileSync(${JSON.stringify(completed)}, "")\n`
+      )
       if (!checkImport(fixture)?.includes("attempt(s)")) fail(`Zip guard missed ${name}`)
+      if (fs.existsSync(path.join(consumer, completed))) fail(`Zip guard allowed ${name} to load Zip`)
     }
     fs.writeFileSync(path.join(consumer, "rejected.mjs"), "throw \"module unavailable\"")
     if (checkImport("./rejected.mjs") === undefined) fail("Zip guard accepted an import that threw a string")
