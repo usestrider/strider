@@ -226,9 +226,11 @@ answers a matching Basic authentication challenge if the context has website cre
 needs to be accessible to the route. Fetch refuses proxy or custom TLS settings, including settings from the
 browser launch's arguments, preferences and environment, and inherited settings Strider can't verify.
 
-The fetched body can stream into the browser's response, as in the example. Fetch normally receives decoded bytes
-from the HTTP client and removes the original coding and length headers. A client that keeps the server's encoding
-uses `Route.fetch(paused, { responseBodyEncoding: "encoded" })` to retain those headers and bytes. Use the
+`Route.fulfill` reads the fetched body whole, then answers the browser with it, as in the example. Fetch normally
+receives decoded bytes from the HTTP client and removes the original coding and length headers. A client that keeps
+the server's encoding uses `Route.fetch(paused, { responseBodyEncoding: "encoded" })` to retain those headers and
+bytes. Either way the page reads the decoded content: a fulfilled body with a `Content-Encoding` is encoded, and
+every browser receives it decoded. Use the
 [fetch reference](/docs/api/browser/Route#fetch) for redirect behavior and requirements for a supplied client.
 
 ## The response phase

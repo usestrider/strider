@@ -2095,7 +2095,11 @@ connection cannot verify, cause a refusal before the host client sends anything.
 and the effective process environment can set these policies outside context options. The host fetch also needs
 the client's body encoding behavior, since headers retained by a decoding transport can describe the bytes on
 the wire. The handler declares that behavior at the fetch boundary, so the browser receives headers that match
-the body the handler fulfills.
+the body the handler fulfills. A fulfilled body with a `Content-Encoding` means what it means in HTTP, encoded
+content the page reads decoded, as Firefox applies it; on Chromium and stock WebKit, whose fulfill commands deliver
+the body as content, the adapter decodes the codings browsers decode before the command. Sending such a body
+unchanged would give it a different meaning per backend, and stripping the header in `Route.fetch` alone would leave
+a direct fulfill inconsistent.
 
 ## Console arguments on a scoped subscription
 

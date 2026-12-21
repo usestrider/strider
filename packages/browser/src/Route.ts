@@ -180,8 +180,9 @@ export interface FetchOptions {
   readonly maxRedirects?: number | undefined
   /**
    * Whether the supplied client's response body still uses the server's content coding. Use `"encoded"`
-   * for clients that return compressed bytes. For a decoded body with a content coding, the returned
-   * response drops the original `Content-Encoding` and `Content-Length` headers before it can be fulfilled.
+   * for clients that return compressed bytes, which the response keeps with their `Content-Encoding`, and which
+   * `fulfill` gives the page decoded. For a decoded body with a content coding, the returned response drops the
+   * original `Content-Encoding` and `Content-Length` headers, which would otherwise have it decoded again.
    *
    * @default "decoded", as with a platform Fetch client that decodes compressed responses
    */
@@ -206,6 +207,8 @@ export interface FetchOptions {
  * supplied client, and use a replayable request body if a redirect or a challenge can re-send it.
  * Set `responseBodyEncoding: "encoded"` when the client returns compressed bytes. A platform Fetch client
  * that decompresses the body uses the default `"decoded"`, so fulfillment sends the decoded bytes with matching headers.
+ * `fulfill` reads the response's body whole before it answers the browser, so the browser receives nothing until
+ * the body has ended.
  * The response body is available until the caller's scope or the handler ends, whichever comes first.
  * The program's request runs outside browser routes, cache, service workers and recordings. Contexts with
  * configured proxies, custom TLS or launch settings that change routing, name resolution or trust, or with
@@ -537,6 +540,13 @@ export const continueWith: {
  * response has no body and no `Content-Length`. The response to a `HEAD` request keeps the `Content-Length` of
  * its body, given or measured, and is sent without the body. A fulfilled cross-origin response needs CORS
  * headers, as the server's would.
+ *
+ * A `Content-Encoding` header says the body is encoded: the page receives the decoded content, with the headers as
+ * given, on every backend. Chromium and stock WebKit deliver a fulfilled body as it is, so on those Strider decodes
+ * `gzip`, `x-gzip`, `deflate`, `br`, and `zstd` (where the program's Node.js has it) before answering, several in
+ * the reverse of the order they are listed; a body whose codings include any other goes to the page as given. A
+ * body that doesn't decode fails the page's request, as it does on Firefox, except at the `response` phase on stock
+ * WebKit, which can't fail a request there, so the page receives the body as given.
  *
  * The page reads the response's status text as given. Without one, it reads the status's standard reason phrase
  * (`Unprocessable Content` for 422), or `Unknown` for a status with none, such as 430. Any status from 100 to
