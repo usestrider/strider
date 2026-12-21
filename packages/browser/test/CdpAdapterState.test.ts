@@ -14,6 +14,7 @@ import * as Fiber from "effect/Fiber"
 import * as Headers from "effect/http/Headers"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
+import * as Queue from "effect/Queue"
 import * as Redacted from "effect/Redacted"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
@@ -6711,6 +6712,110 @@ describe("CDP history traversal correlation", () => {
         assert.isEmpty(state.navigations)
       }).pipe(Effect.scoped))
   }
+})
+
+describe("CDP Page.navigate correlation", () => {
+  const navigationHarness = Effect.fnUntraced(function*() {
+    const commands = yield* Queue.unbounded<{
+      readonly params: unknown
+      readonly reply: Deferred.Deferred<unknown, Protocol.ProtocolError>
+    }>()
+    const { facts, page, state, target } = yield* withPage({
+      ...session,
+      drainObserved: Effect.void,
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.gen(function*() {
+          const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+          yield* Queue.offer(commands, { params: command.params, reply })
+          return yield* Deferred.await(reply)
+        })
+    } as ProtocolClient.Session)
+    const main = state.navigables.get(page.id)!
+    const handlers = Navigation.register(Kit.handlers<State.Event>())
+    const apply = (method: string, params: object) => handlers.apply(method, params, { state, target, received: 0 })
+    const navigate = (url: string, frame = main) =>
+      Navigation.navigate(state, frame.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      }).pipe(Effect.forkScoped)
+    const start = (frameId: string, loaderId: string, url: string) =>
+      apply("Page.frameStartedNavigating", { frameId, loaderId, url, navigationType: "differentDocument" })
+    const commit = (id: string, loaderId: string, url: string) =>
+      apply("Page.frameNavigated", {
+        frame: { id, loaderId, url, securityOrigin: "null", mimeType: "text/html" },
+        type: "Navigation"
+      })
+    const outcome = (id: unknown) =>
+      facts.find((fact) => fact._tag === "NavigationEnded" && fact.navigation === id)?.outcome
+    return { facts, state, main, target, commands, navigate, apply, start, commit, outcome }
+  })
+
+  it.effect("uses the reply loader after the browser has already committed a rewritten URL", () =>
+    Effect.gen(function*() {
+      const { facts, state, commands, navigate, start, commit, outcome } = yield* navigationHarness()
+      const goto = yield* navigate("chrome://version")
+      const { reply } = yield* Queue.take(commands)
+      start("T1", "loader", "chrome://version/")
+      commit("T1", "loader", "chrome://version/")
+      yield* Deferred.succeed(reply, { frameId: "T1", loaderId: "loader" })
+      const id = yield* Fiber.join(goto)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.flatMap((fact) => fact._tag === "NavigationStarted" ? [fact.navigation] : []),
+        [id]
+      )
+      assert.strictEqual(outcome(id)?._tag, "Committed")
+    }).pipe(Effect.scoped))
+
+  it.effect("uses a frame's reply loader when the first event for it is a later commit", () =>
+    Effect.gen(function*() {
+      const { state, main, target, commands, navigate, commit, outcome } = yield* navigationHarness()
+      const frame = Tree.addFrame(state, "child", main, target)
+      const goto = yield* navigate(`${origin}/requested`, frame)
+      const { params, reply } = yield* Queue.take(commands)
+      assert.deepStrictEqual(params, { frameId: "child", url: `${origin}/requested` })
+      yield* Deferred.succeed(reply, { frameId: "child", loaderId: "loader" })
+      const id = yield* Fiber.join(goto)
+      commit("child", "loader", `${origin}/actual`)
+      yield* state.buffer.flush
+      assert.strictEqual(outcome(id)?._tag, "Committed")
+    }).pipe(Effect.scoped))
+
+  it.effect("matches concurrent same-URL commands to their own loaders when replies reverse start order", () =>
+    Effect.gen(function*() {
+      const { state, commands, navigate, start, commit, outcome } = yield* navigationHarness()
+      const url = `${origin}/same`
+      const first = yield* navigate(url)
+      const firstCommand = yield* Queue.take(commands)
+      const second = yield* navigate(url)
+      const secondCommand = yield* Queue.take(commands)
+      // The start order differs from the command order. Chromium can acknowledge the winner before the loser.
+      start("T1", "second", url)
+      start("T1", "first", url)
+      yield* Deferred.succeed(firstCommand.reply, { frameId: "T1", loaderId: "first" })
+      const winner = yield* Fiber.join(first)
+      yield* Deferred.succeed(secondCommand.reply, { frameId: "T1", loaderId: "second", errorText: "net::ERR_ABORTED" })
+      const loser = yield* Fiber.join(second)
+      commit("T1", "first", url)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcome(loser), { _tag: "Superseded", by: winner })
+      assert.strictEqual(outcome(winner)?._tag, "Committed")
+    }).pipe(Effect.scoped))
+
+  it.effect("drops an interrupted command so its URL cannot claim a subsequent start", () =>
+    Effect.gen(function*() {
+      const { state, main, commands, navigate, start } = yield* navigationHarness()
+      const url = `${origin}/same`
+      const abandoned = yield* navigate(url)
+      yield* Queue.take(commands)
+      yield* Fiber.interrupt(abandoned)
+      const goto = yield* navigate(url)
+      const { reply } = yield* Queue.take(commands)
+      start("T1", "current", url)
+      yield* Deferred.succeed(reply, { frameId: "T1", loaderId: "current" })
+      assert.strictEqual(yield* Fiber.join(goto), state.navigations.get("current")?.id)
+      assert.isEmpty(main.expected.list)
+    }).pipe(Effect.scoped))
 })
 
 describe("CDP history traversals to one URL", () => {
