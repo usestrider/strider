@@ -6,7 +6,7 @@ import { locatorHandlers } from "./locatorHandlers.ts"
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, Dialog, Expect, Page } from "@usestrider/browser"
+import { Browser, Deadline, Dialog, DialogClose, Expect, Page } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -139,7 +139,7 @@ describe("Chromium reload with beforeunload", () => {
 
 describe("Chromium beforeunload shared by a reload and a later request", () => {
   /** A page whose reload is held by an open `beforeunload` prompt, which `dismiss` answers. */
-  const heldReload = Effect.gen(function*() {
+  const heldReload = Effect.fnUntraced(function*(acceptNext = false) {
     const { origin } = yield* site
     const page = yield* Browser.newPage()
     const html = `<button onclick="document.body.dataset.marker = 'edited'">Edit</button>
@@ -152,6 +152,7 @@ describe("Chromium beforeunload shared by a reload and a later request", () => {
     yield* Dialog.handle(page, (dialog) =>
       Effect.gen(function*() {
         prompts.push(dialog._tag)
+        if (acceptNext && prompts.length > 1) return yield* Dialog.acceptAll(dialog)
         yield* Deferred.succeed(opened, undefined)
         yield* Deferred.await(dismiss)
         return yield* Dialog.dismissAll(dialog)
@@ -164,7 +165,7 @@ describe("Chromium beforeunload shared by a reload and a later request", () => {
   layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
     it.effect("cancels a navigation started while the reload's prompt was open", () =>
       Effect.scoped(Effect.gen(function*() {
-        const { page, dismiss, next, prompts, reload } = yield* heldReload
+        const { page, dismiss, next, prompts, reload } = yield* heldReload()
         const goto = yield* page.goto(next).pipe(Deadline.within("2 seconds"), Effect.flip, Effect.forkChild)
         // The later navigation has started once it replaces the reload
         const replaced = yield* Fiber.join(reload)
@@ -183,7 +184,7 @@ describe("Chromium beforeunload shared by a reload and a later request", () => {
 
     it.effect("refuses a page close sent as the reload's prompt is dismissed", () =>
       Effect.scoped(Effect.gen(function*() {
-        const { page, dismiss, prompts } = yield* heldReload
+        const { page, dismiss, prompts } = yield* heldReload()
         const close = yield* page.close({ runBeforeUnload: true }).pipe(
           Deadline.within("2 seconds"),
           Effect.flip,
@@ -195,6 +196,27 @@ describe("Chromium beforeunload shared by a reload and a later request", () => {
         const refused = yield* Fiber.join(close)
         assert(Page.isPageError(refused) && refused.reason._tag === "CloseCanceled", String(refused))
         assert.deepStrictEqual(prompts, ["BeforeUnload"])
+      })))
+
+    it.effect("closes by command when a second beforeunload is accepted after DialogClose", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { page, dismiss, prompts, reload } = yield* heldReload(true)
+        const closedPrompt = yield* DialogClose.next(page)
+        yield* Deferred.succeed(dismiss, undefined)
+        const refused = yield* closedPrompt.pipe(Deadline.within("2 seconds"))
+        assert.strictEqual(refused.outcome._tag, "Dismissed")
+
+        yield* page.close({ runBeforeUnload: true, reason: "close after refused reload" }).pipe(
+          Deadline.within("2 seconds")
+        )
+        const ended = yield* page.closed
+        assert(ended._tag === "PageClosed")
+        assert.strictEqual(ended.by, "command")
+        assert.strictEqual(ended.reason, "close after refused reload")
+        assert.deepStrictEqual(prompts, ["BeforeUnload", "BeforeUnload"])
+        const canceled = yield* Fiber.join(reload)
+        assert(Page.isPageError(canceled) && canceled.reason._tag === "NavigationCanceled", String(canceled))
+        assert.strictEqual(canceled.reason.why, "beforeunload")
       })))
   })
 })
