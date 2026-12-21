@@ -580,7 +580,9 @@ describe("CDP beforeunload refusal", () => {
           : protocolSession.send(command)
     } as ProtocolClient.Session)
     Object.assign(target, { page })
-    const handlers = Navigation.register(Obligations.register(Kit.handlers<State.Event>()))
+    const handlers = Contexts.register(
+      Network.register(Navigation.register(Obligations.register(Kit.handlers<State.Event>())))
+    )
     const apply = (method: string, params: object, received = 0) =>
       handlers.apply(method, params, { state, target, received })
     const url = "https://example.test/"
@@ -869,6 +871,14 @@ describe("CDP beforeunload refusal", () => {
   const closePromptJoined = Effect.gen(function*() {
     const harness = yield* heldRenderer
     const { close, open, page, start, state, stop } = harness
+    Tree.commit(
+      state,
+      state.frames.get("T1")!,
+      { loaderId: "source", url: "https://example.test/", origin: "https://example.test" },
+      () => ({ _tag: "Adopted" }),
+      undefined,
+      "test"
+    )
     start("T1", "reload", "reload", 1)
     open("T1", 2)
     const refusal = yield* Deferred.make<void>()
@@ -964,6 +974,50 @@ describe("CDP beforeunload refusal", () => {
       assert.strictEqual(outcomes().at(-1)?.[1]._tag, "Failed")
       assert.isTrue(yield* Deferred.isDone(refusal), "the page stayed open, and the close was left waiting")
       assert.isUndefined(page.closeRequested)
+    }).pipe(Effect.scoped))
+
+  it.effect("refuses a carried close when the accepted navigation becomes a download", () =>
+    Effect.gen(function*() {
+      const { apply, close, joined, outcomes, page, refusal, renderer, resume, state } = yield* closePromptJoined
+      close("T1", true, 8)
+      yield* Deferred.succeed(renderer, undefined)
+      yield* Deferred.succeed(resume, undefined)
+      yield* state.buffer.flush
+      const document = joined.frame.document
+      apply("Browser.downloadWillBegin", {
+        frameId: "T1",
+        guid: "download",
+        url: joined.url,
+        suggestedFilename: "download.txt"
+      }, 9)
+      yield* state.buffer.flush
+      assert.strictEqual(outcomes().at(-1)?.[1]._tag, "Download")
+      assert.isTrue(yield* Deferred.isDone(refusal))
+      assert.isUndefined(page.closeRequested)
+      assert.strictEqual(joined.frame.document, document)
+    }).pipe(Effect.scoped))
+
+  it.effect("refuses a carried close when the accepted navigation receives no content", () =>
+    Effect.gen(function*() {
+      const { apply, close, joined, outcomes, page, refusal, renderer, resume, state } = yield* closePromptJoined
+      close("T1", true, 8)
+      yield* Deferred.succeed(renderer, undefined)
+      yield* Deferred.succeed(resume, undefined)
+      yield* state.buffer.flush
+      const document = joined.frame.document
+      joined.status = 204
+      apply("Network.loadingFailed", {
+        requestId: joined.loaderId,
+        timestamp: 1,
+        type: "Document",
+        errorText: "net::ERR_ABORTED",
+        canceled: true
+      }, 9)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes().at(-1), [joined.id, { _tag: "NoContent", status: 204, response: Option.none() }])
+      assert.isTrue(yield* Deferred.isDone(refusal))
+      assert.isUndefined(page.closeRequested)
+      assert.strictEqual(joined.frame.document, document)
     }).pipe(Effect.scoped))
 
   it.effect("refuses a carried close when another navigation replaces the accepted one and commits", () =>
