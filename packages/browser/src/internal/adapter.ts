@@ -15,6 +15,7 @@
  * serialization and WebKit's patched protocol can be mapped onto.
  */
 import * as Data from "effect/Data"
+import type * as Deferred from "effect/Deferred"
 import type * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import type * as Redacted from "effect/Redacted"
@@ -1236,6 +1237,8 @@ export interface Claims {
 export interface ClosePage {
   readonly runBeforeUnload: boolean
   readonly reason?: string | undefined
+  /** Completed after dismissal by adapters that can identify the specific close the prompt refused. */
+  readonly refusal?: Deferred.Deferred<void> | undefined
 }
 
 /** What a grant or a denial sets a permission to. */
@@ -1425,8 +1428,12 @@ export interface AdapterConnection {
    * How a backend knows that is its own. Chromium's waits on the session of the renderer that opened the prompt, and
    * fails with the frame's `Gone` if that frame is removed or that session ends before the renderer has answered,
    * since neither ends the attempt as refused. Firefox's answers the prompt on its browsing context.
+   * `CloseRequestsResolved` means the adapter signaled any refused close through that close's own `refusal`.
    */
-  readonly resolve: (obligation: ObligationId, decision: Decision) => Effect.Effect<void, AdapterError>
+  readonly resolve: (
+    obligation: ObligationId,
+    decision: Decision
+  ) => Effect.Effect<void | "CloseRequestsResolved", AdapterError>
   /** Registers a declaration for the scope: applied to every target in scope before this returns, and to new targets before their scripts run. */
   readonly declare: (
     scope: DeclarationScope,

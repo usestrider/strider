@@ -1644,6 +1644,9 @@ export interface Page extends ReadonlyPage {
    *
    * **Gotchas**
    *
+   * On Chromium, dismissing a `beforeunload` prompt that interrupts the reload fails with
+   * `NavigationCanceled` and `why: "beforeunload"`. The original document stays available for evaluation.
+   *
    * On stock WebKit, a plain `reload()` refetches the main document without `If-Modified-Since` or `If-None-Match`.
    * WebKit can reuse eligible subresources from its memory cache or revalidate them with those conditional headers.
    * A MiniBrowser launched by `WebKit.layer` has no HTTP disk cache, so neither documents nor `fetch()` responses

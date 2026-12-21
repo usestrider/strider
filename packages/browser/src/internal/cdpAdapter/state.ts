@@ -299,8 +299,8 @@ export interface PageEntry {
    * since the page stays usable until the prompt is answered.
    */
   closeRequested: L1Target.PageClosed | undefined
-  /** Active `runBeforeUnload` close requests in arrival order, with `closeRequested` kept synced to `[0]`. */
-  closeRequests?: Array<L1Target.PageClosed> | undefined
+  /** Active `runBeforeUnload` close requests in arrival order. */
+  closeRequests?: Array<PageCloseRequest> | undefined
   ended: boolean
   /**
    * One screenshot of the page at a time, since Chromium applies a capture's clip to the whole page: taken before its
@@ -387,30 +387,29 @@ export const closingReason = (state: State, page: PageEntry): L1Target.CloseReas
 /** Serializes forced closes of `page` so concurrent calls do not clobber `closing` or send duplicate closes. */
 export const closeLock = (page: PageEntry) => page.closeLock ??= Semaphore.makeUnsafe(1)
 
-/** Records an active `runBeforeUnload` close request, keeping the earliest active request in `closeRequested`. */
-export const addCloseRequest = (page: PageEntry, request: L1Target.PageClosed): void => {
+export interface PageCloseRequest {
+  readonly reason: L1Target.PageClosed
+  readonly refusal?: Deferred.Deferred<void> | undefined
+}
+
+/** Records an active `runBeforeUnload` close request, keeping the earliest active reason in `closeRequested`. */
+export const addCloseRequest = (page: PageEntry, request: PageCloseRequest): void => {
   const requests = page.closeRequests ??= []
   requests.push(request)
-  page.closeRequested = requests[0]
+  page.closeRequested = requests[0]?.reason
 }
 
 /** Removes a failed or interrupted `runBeforeUnload` close request, falling back to the next active one if any. */
-export const removeCloseRequest = (page: PageEntry, request: L1Target.PageClosed): void => {
+export const removeCloseRequest = (page: PageEntry, request: PageCloseRequest): void => {
   const requests = page.closeRequests
   if (requests === undefined) {
-    if (page.closeRequested === request) page.closeRequested = undefined
+    if (page.closeRequested === request.reason) page.closeRequested = undefined
     return
   }
   const index = requests.indexOf(request)
   if (index !== -1) requests.splice(index, 1)
   if (requests.length === 0) page.closeRequests = undefined
-  page.closeRequested = requests[0]
-}
-
-/** Clears every pending `runBeforeUnload` close request after a prompt refuses the close. */
-export const clearCloseRequests = (page: PageEntry): void => {
-  page.closeRequests = undefined
-  page.closeRequested = undefined
+  page.closeRequested = requests[0]?.reason
 }
 
 /**
@@ -445,6 +444,8 @@ export interface NavigationEntry extends Kit.NavigationNode {
   /** Whether `Network.requestWillBeSent` announced the document request, which a navigation blocked before it has none. */
   announced: boolean
   failed: string | undefined
+  /** The prompt's refusal and the frame's loading stop can arrive in either order. */
+  beforeUnload: "open" | "stopped" | "dismissed" | undefined
 }
 
 export const canRestore = (navigation: NavigationEntry): boolean =>
@@ -735,6 +736,10 @@ export type ObligationEntry =
      * frame's owner can change after, as when an out-of-process frame's session ends and its parent takes it over.
      */
     readonly renderer: TargetEntry | undefined
+    readonly navigation: NavigationEntry | undefined
+    /** Close requests that share this beforeunload attempt. */
+    readonly closeRequests: Set<PageCloseRequest>
+    refusedCloses: ReadonlyArray<PageCloseRequest>
   }
   | {
     readonly _tag: "FileChooser"

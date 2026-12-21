@@ -27,16 +27,18 @@ import { failReasons, fetchHeaders, postData, resourceTypes } from "./mapping.ts
 import {
   type Answer,
   type Attribution,
-  clearCloseRequests,
   credentialsScope,
   dropPendingEntry,
   endObligations,
   type Event,
+  type FrameEntry,
   frameOf,
   hasDedicatedWorkers,
+  type NavigationEntry,
   type ObligationEntry,
   pendingHop,
   placementOf,
+  removeCloseRequest,
   rendererGone,
   type RequestEntry,
   requestInitiator,
@@ -46,6 +48,19 @@ import {
   type State,
   type TargetEntry
 } from "./state.ts"
+import { endRefusedNavigation } from "./tree.ts"
+
+/** The prompt names the renderer's frame. Its beforeunload can hold a navigation of that frame or an ancestor. */
+const navigationAtPrompt = (frame: FrameEntry | undefined): NavigationEntry | undefined => {
+  for (let ancestor = frame; ancestor !== undefined; ancestor = ancestor.parent) {
+    for (const navigation of ancestor.navigations.values()) {
+      if (
+        navigation.started && !navigation.sameDocument && !navigation.announced &&
+        navigation.failed === undefined && navigation.replacement === undefined
+      ) return navigation
+    }
+  }
+}
 
 const pausedRequest = (
   state: State,
@@ -498,14 +513,21 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const prompt = state.ids.prompt()
       const obligation = state.ids.obligation()
       const frame = frameOf(state, params.frameId)
+      const beforeUnload = params.type === "beforeunload"
+      const navigation = beforeUnload ? navigationAtPrompt(frame?.page === page ? frame : undefined) : undefined
+      if (navigation !== undefined) navigation.beforeUnload = "open"
       state.obligations.set(obligation, {
         _tag: "Prompt",
         id: obligation,
         prompt,
         target,
-        beforeUnload: params.type === "beforeunload",
+        beforeUnload,
         frame,
-        renderer: frame?.owner
+        renderer: frame?.owner,
+        navigation,
+        // A subframe navigation and a page close have separate beforeunload attempts.
+        closeRequests: new Set(beforeUnload && navigation?.frame.parent === undefined ? page.closeRequests : undefined),
+        refusedCloses: []
       })
       state.buffer.emit({
         _tag: "ObligationOpened",
@@ -529,10 +551,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Page.javascriptDialogClosed, (params, { state, target }) => {
       for (const [id, obligation] of state.obligations) {
         if (obligation._tag !== "Prompt" || obligation.target !== target) continue
+        if (
+          obligation.frame !== undefined && params.frameId !== undefined && obligation.frame.frameId !== params.frameId
+        ) continue
         state.obligations.delete(id)
-        // A refused beforeunload prompt keeps the page open, so a later end isn't the close's
         if (obligation.beforeUnload && !params.result && target.page !== undefined) {
-          clearCloseRequests(target.page)
+          const page = target.page
+          obligation.refusedCloses = [...obligation.closeRequests].filter((request) =>
+            page.closeRequests?.includes(request)
+          )
+          for (const request of obligation.refusedCloses) removeCloseRequest(page, request)
         }
         state.buffer.emit({
           _tag: "PromptClosed",
@@ -547,6 +575,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           reason: "resolved",
           evidence: "cdp:Page.javascriptDialogClosed"
         })
+        const navigation = obligation.navigation
+        if (navigation !== undefined && !navigation.ended) {
+          if (params.result) navigation.beforeUnload = undefined
+          else if (navigation.beforeUnload === "stopped") endRefusedNavigation(state, navigation)
+          else navigation.beforeUnload = "dismissed"
+        }
         return
       }
     })
@@ -875,6 +909,10 @@ export const resolve = Effect.fnUntraced(
             Effect.mapError((error) => lost() || error.reason._tag === "SessionEnded" ? gone : Kit.protocolError(error))
           )
           if (lost()) return yield* Effect.fail(gone)
+          for (const request of obligation.refusedCloses) {
+            if (request.refusal !== undefined) yield* Deferred.succeed(request.refusal, undefined)
+          }
+          return "CloseRequestsResolved" as const
         }
         return
       }

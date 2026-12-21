@@ -421,7 +421,10 @@ export const closePage = Effect.fnUntraced(
       if (initial.closeConfirmed) return
       const page = yield* pageOf(state, id)
       if (page.closeConfirmed) return
-      const requested = new L1Target.PageClosed({ by: "command", reason: options.reason })
+      const requested = {
+        reason: new L1Target.PageClosed({ by: "command", reason: options.reason }),
+        refusal: options.refusal
+      }
       addCloseRequest(page, requested)
       yield* closeProtocol(
         state,
@@ -430,6 +433,17 @@ export const closePage = Effect.fnUntraced(
           Effect.onError(() => Effect.sync(() => removeCloseRequest(page, requested)))
         )
       )
+      // Chromium joins a close into a beforeunload already running for the main frame. The reply folds the
+      // earlier dialog events first, so the attempt must still be open for this request to join its refusal.
+      for (const obligation of state.obligations.values()) {
+        if (
+          obligation._tag === "Prompt" && obligation.beforeUnload && obligation.target === page.target &&
+          (obligation.closeRequests.size > 0 ||
+            (obligation.navigation !== undefined && obligation.navigation.frame.parent === undefined))
+        ) {
+          obligation.closeRequests.add(requested)
+        }
+      }
       return
     }
     yield* closeLock(initial).withPermits(1)(Effect.gen(function*() {

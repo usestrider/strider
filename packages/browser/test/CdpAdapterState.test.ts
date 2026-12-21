@@ -566,6 +566,122 @@ describe("CDP iframe snapshot lifetime", () => {
 })
 
 describe("CDP beforeunload refusal", () => {
+  const refusalHarness = Effect.fnUntraced(function*(protocolSession = session) {
+    const { facts, page, state, target } = yield* withPage(protocolSession)
+    Object.assign(target, { page })
+    const handlers = Navigation.register(Obligations.register(Kit.handlers<State.Event>()))
+    const apply = (method: string, params: object) => handlers.apply(method, params, { state, target, received: 0 })
+    const url = "https://example.test/"
+    const start = (frameId: string, loaderId: string, navigationType: string) => {
+      apply("Page.frameStartedNavigating", { frameId, loaderId, url, navigationType })
+      return state.frames.get(frameId)!.navigations.get(loaderId)!
+    }
+    const open = (frameId: string) =>
+      apply("Page.javascriptDialogOpening", {
+        frameId,
+        url,
+        type: "beforeunload",
+        message: "",
+        hasBrowserHandler: true
+      })
+    const close = (frameId: string, result: boolean) =>
+      apply("Page.javascriptDialogClosed", { frameId, result, userInput: "" })
+    const stop = (frameId: string) => apply("Page.frameStoppedLoading", { frameId })
+    const outcomes = () =>
+      facts.flatMap((fact) => fact._tag === "NavigationEnded" ? [[fact.navigation, fact.outcome]] : [])
+    return { apply, close, open, outcomes, page, start, state, stop }
+  })
+
+  it.effect("ends an ancestor navigation when a child refuses it and the ancestor stops loading", () =>
+    Effect.gen(function*() {
+      const { apply, close, open, outcomes, start, state, stop } = yield* refusalHarness()
+      apply("Page.frameAttached", { frameId: "prompting", parentFrameId: "T1" })
+      apply("Page.frameAttached", { frameId: "sibling", parentFrameId: "T1" })
+      const main = start("T1", "main", "differentDocument")
+      const sibling = start("sibling", "sibling", "differentDocument")
+      open("prompting")
+      close("prompting", false)
+      stop("prompting")
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(), [])
+      stop("T1")
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(), [[main.id, { _tag: "Canceled", reason: "beforeunload" }]])
+      assert.strictEqual(state.navigations.get(sibling.loaderId), sibling)
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a replacement navigation and a later close distinct from a refused traversal", () =>
+    Effect.gen(function*() {
+      const { close, open, outcomes, page, start, state, stop } = yield* refusalHarness()
+      const history = start("T1", "history", "historyDifferentDocument")
+      open("T1")
+      const replacement = start("T1", "replacement", "differentDocument")
+      const laterClose = new Target.PageClosed({ by: "command", reason: "later close" })
+      State.addCloseRequest(page, { reason: laterClose })
+      stop("T1")
+      close("T1", false)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(), [])
+      assert.strictEqual(state.navigations.get(history.loaderId), history)
+      assert.strictEqual(state.navigations.get(replacement.loaderId), replacement)
+      assert.strictEqual(page.closeRequested, laterClose)
+    }).pipe(Effect.scoped))
+
+  it.effect("clears only the requests for the refused page close", () =>
+    Effect.gen(function*() {
+      const { close, open, outcomes, page, start, state, stop } = yield* refusalHarness()
+      const first = { reason: new Target.PageClosed({ by: "command", reason: "first close" }) }
+      const later = { reason: new Target.PageClosed({ by: "command", reason: "later close" }) }
+      State.addCloseRequest(page, first)
+      open("T1")
+      const navigation = start("T1", "later", "differentDocument")
+      State.addCloseRequest(page, later)
+      stop("T1")
+      close("T1", false)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(), [])
+      assert.strictEqual(state.navigations.get(navigation.loaderId), navigation)
+      assert.deepStrictEqual(page.closeRequests, [later])
+      assert.strictEqual(page.closeRequested, later.reason)
+    }).pipe(Effect.scoped))
+
+  it.effect("refuses a close that Chromium acknowledged while the main frame's prompt was open", () =>
+    Effect.gen(function*() {
+      const answered = yield* Deferred.make<void>()
+      const renderer = yield* Deferred.make<void>()
+      const { close, open, outcomes, page, start, state, stop } = yield* refusalHarness({
+        ...session,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          command.method === "Page.handleJavaScriptDialog"
+            ? Deferred.succeed(answered, undefined).pipe(Effect.as({}))
+            : command.method === "Runtime.getIsolateId"
+            ? Deferred.await(renderer).pipe(Effect.as({ id: "main" }))
+            : Effect.succeed({})
+      } as ProtocolClient.Session)
+      const reload = start("T1", "reload", "reload")
+      open("T1")
+      const refusal = yield* Deferred.make<void>()
+      yield* Contexts.closePage(state, page.id, { runBeforeUnload: true, reason: "close during reload", refusal })
+      assert.strictEqual(page.closeRequested?.reason, "close during reload")
+      const unrelated = {
+        reason: new Target.PageClosed({ by: "command", reason: "unrelated close" }),
+        refusal: yield* Deferred.make<void>()
+      }
+      State.addCloseRequest(page, unrelated)
+      const obligation = [...state.obligations.keys()][0]!
+      const resolving = yield* Obligations.resolve(state, obligation, { _tag: "Dismiss" }).pipe(Effect.forkChild)
+      stop("T1")
+      yield* Deferred.await(answered)
+      close("T1", false)
+      yield* Deferred.succeed(renderer, undefined)
+      assert.strictEqual(yield* Fiber.join(resolving), "CloseRequestsResolved")
+      yield* state.buffer.flush
+      assert.isTrue(yield* Deferred.isDone(refusal))
+      assert.isFalse(yield* Deferred.isDone(unrelated.refusal))
+      assert.strictEqual(page.closeRequested, unrelated.reason)
+      assert.deepStrictEqual(outcomes(), [[reload.id, { _tag: "Canceled", reason: "beforeunload" }]])
+    }).pipe(Effect.scoped))
+
   /** A page with an out-of-process iframe whose `beforeunload` prompt is open, each session answering with `reply`. */
   const iframePrompt = Effect.fnUntraced(function*(
     reply: (key: string, method: string) => Effect.Effect<unknown, Protocol.ProtocolError>

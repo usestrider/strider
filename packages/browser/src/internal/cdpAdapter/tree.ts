@@ -98,6 +98,19 @@ export const endNavigation = (
   }
 }
 
+export const endRefusedNavigation = (state: State, navigation: NavigationEntry): void => {
+  navigation.beforeUnload = undefined
+  // The stop has no loader id. A request that went ahead, or an older traversal retained for a possible
+  // cache restore, can't be identified by the stop of the frame's current navigation.
+  if (navigation.announced || navigation.failed !== undefined || navigation.replacement !== undefined) return
+  endNavigation(
+    state,
+    navigation,
+    { _tag: "Canceled", reason: "beforeunload" },
+    "cdp:Page.javascriptDialogClosed+Page.frameStoppedLoading"
+  )
+}
+
 /** Reports the realms held for a frame's next document as the given document's, then what they logged. */
 export const adoptPending = (state: State, frame: FrameEntry, document: DocumentEntry) => {
   for (const realm of frame.pendingRealms.splice(0)) {
@@ -336,6 +349,7 @@ export const startNavigation = (
     responded: false,
     announced: false,
     failed: undefined,
+    beforeUnload: undefined,
     ended: false
   }
   if (!sameDocument && started) {
