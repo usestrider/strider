@@ -294,6 +294,39 @@ A page the segment opens itself belongs to the segment's scope, and closes with 
 - **`strider` forwards argv to the daemon as an `effect/rpc` call.** Every caller, the command, `strider mcp`, `strider sessions`, and `start --fork`, uses one RPC client, so the protocol is one typed group and Ctrl-C is the call's interruption. The daemon parses the command and holds the model. A forwarded command loads only the client, about 175 ms a command where the Effect-free client of revision 5.25 took about 45 ms (docs/decisions.md, Agents).
 - **Packaging** is the `@usestrider/browser/cli` subpath plus a `bin`, not a separate package (revision 5.10).
 
+## Compatibility from 1.0
+
+Until 1.0 the command is `unstable`, as `.changeset/README.md` says: a breaking change ships in a minor release. From
+1.0 the documented `strider` command is stable, whether it runs through `@usestrider/cli`'s launcher or
+`@usestrider/browser`'s own bin, and a breaking change to it is a major release of both packages, after the
+deprecation notice the [release policy](.changeset/README.md#deprecation-and-removal) sets. A flag, command, or format
+being deprecated says so in help and in this document; a warning, if any, goes to stderr, never into machine-readable
+output or the exit code.
+
+**Covered**
+- **Invocation.** Command names, positional arguments, aliases, flag names, their meanings and defaults, and the
+  environment it reads: `start`, `browsers`, `sessions`, `prune`, `agent instructions`, `mcp`, and the session
+  commands (`pages`, `snapshot`, `find`, `screenshot`, `goto`, `back`, `click`, `fill`, `press`, `select`, `scroll`,
+  `next`, `await`, `expect`, `history`, `route`, `dialog handle`, `remove`, `page new`, `page name`, `page viewport`,
+  `tabs`, `control`, `release`, `eval`, `run`, `state save`, `video start`, `video stop`, `export test`, and `stop`),
+  with `-s`/`--session`, `STRIDER_SESSION`, and `-p`/`--page`.
+- **Results.** What goes to stdout and to stderr, the fields and tags of `--json` and NDJSON output, what each exit
+  status means, the documented structure of text output, the meaning of session, page, wait, download, and
+  registration handles, and the MCP tools' names and input and result schemas. Help, agent instructions, and
+  messages for people may be reworded.
+- **Saved inputs and outputs.** Files `state save` writes stay readable through `--state`; `--fork` keeps its
+  documented behavior; documented session and artifact paths and formats, the capture policy, and session cleanup
+  hold. Programs `export test` writes and scripts `run` runs use the public API, whose own compatibility applies.
+  Traces and videos keep the documented command behavior and container; a trace's records stay `experimental` where
+  this document says so.
+- **Upgrading.** A new release can manage sessions a supported earlier one started. When a major can't, its release
+  notes give a drain and restart path that stops the old sessions with the old binary before upgrading.
+
+**Not covered**
+- The daemon's private RPC methods, its `__daemon` entry, the encoding of its lock and socket files, and its process
+  bookkeeping. They may change in any release, and nothing outside Strider should call or read them.
+- Undocumented output, such as diagnostic text the documentation never describes.
+
 ## Built
 
 The commands above run as written: a daemon per session (`src/internal/cli/daemon.ts`), started detached by `strider start`, holding the browser, the session's one context, and the agent toolkit's session; the client (`src/internal/cli/client.ts`), which forwards a command as a call of the session's `effect/rpc` group (`src/internal/cli/protocol.ts`): `Command`, which streams what the command prints and fails with its exit code, `Tool`, `Info`, and `State`; and `browsers`, `sessions`, and `prune`, which run in the client's process.

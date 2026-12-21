@@ -1130,6 +1130,42 @@ inferring CLI stability from its implementation's location under `internal/`, wh
 contract.
 
 
+## Each Strider minor sets the supported Effect minors
+
+From 1.0, the declarations whose signatures use Effect types that Effect marks unstable, such as the launch and attach
+layers, `Route`, and `SocketConnector`, stay stable and say which native types they use. Because Effect may change
+those types in a minor release, the `effect` and `@effect/platform-node` ranges of the published packages admit only
+the tested Effect minors (`~4.2.1`). A Strider minor may admit a newer Effect minor, preferably by widening the range
+when one build works on both, and may drop an older one with a release note; a patch never changes the range. The
+[release policy](../.changeset/README.md#effect-versions) states the rules.
+
+Rejected: an open caret range, under which a new install could pick up an Effect change before Strider could react;
+keeping every admitted Effect minor for a whole major, which would test about six at once and make a feature needing a
+newer Effect wait for the next major; and making the launch and attach layers experimental, which would leave no
+stable way to start a browser.
+
+## Error and close reasons are open outputs
+
+From 1.0, the error-reason unions of stable modules, `Target.CloseReason`, and literal fields labelled open one by
+one, starting with both `BodyUnavailable.why` fields, may gain a case in a minor release, and callers keep a fallback
+for values they don't know. A browser or protocol change often brings a new way to fail, and it can be reported
+precisely without a major. Every other union and literal field in a stable output stays closed.
+
+Rejected: closed unions everywhere, which makes each new failure reason a major, as the 0.x changelog treated new
+`BrowserError` and close reasons; and opening every literal field, which takes exhaustive matching away from callers
+where nothing needs to grow.
+
+## Deprecations and the previous major get 180 days
+
+From 1.0, a stable API is removed or changed only in a major at least 180 days after the first generally available
+release that carries both its deprecation notice and a migration path, and the previous major's final minor gets 180
+days of security and critical data-loss fixes after the next major ships. A security exposure, or a browser or
+dependency that removes what a stable contract needs, may shorten the window, only in an expedited major with notice.
+Experimental APIs break in minors with a release note and no window.
+
+Rejected: removing in the next major whatever the notice, which gives users no guaranteed time to migrate; and longer
+windows or supporting more than one older major, which Strider can't test and maintain.
+
 ## BiDi viewport precedence belongs to the declaration registry
 
 BiDi viewport declarations use the shared registry's Page, Context, Browser precedence for both dimensions and
