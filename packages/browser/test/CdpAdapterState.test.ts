@@ -6898,6 +6898,32 @@ describe("CDP Page.navigate correlation", () => {
       assert.strictEqual(outcome(reloadId)?._tag, "Committed")
     }).pipe(Effect.scoped))
 
+  it.effect("keeps an interrupted reload's start from the reload that follows it", () =>
+    Effect.gen(function*() {
+      const { state, main, commands, apply, commit, outcome } = yield* navigationHarness()
+      const url = `${origin}/same`
+      commit("T1", "current", url)
+      const abandoned = yield* Navigation.reload(state, main.id, { ignoreCache: false }).pipe(Effect.forkScoped)
+      const abandonedCommand = yield* Queue.take(commands)
+      yield* Fiber.interrupt(abandoned)
+      const reload = yield* Navigation.reload(state, main.id, { ignoreCache: true }).pipe(Effect.forkScoped)
+      const reloadCommand = yield* Queue.take(commands)
+      // Interrupting the caller doesn't cancel its reload: Chromium still starts it, and then the one that replaces it
+      apply("Page.frameStartedNavigating", { frameId: "T1", loaderId: "abandoned", url, navigationType: "reload" })
+      yield* Deferred.succeed(abandonedCommand.reply, {})
+      apply("Page.frameStartedNavigating", {
+        frameId: "T1",
+        loaderId: "next",
+        url,
+        navigationType: "reloadBypassingCache"
+      })
+      yield* Deferred.succeed(reloadCommand.reply, {})
+      const id = yield* Fiber.join(reload)
+      commit("T1", "next", url)
+      yield* state.buffer.flush
+      assert.strictEqual(outcome(id)?._tag, "Committed")
+    }).pipe(Effect.scoped))
+
   for (
     const { method, navigationType } of [
       { method: "Page.reload", navigationType: "reload" },
