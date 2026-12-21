@@ -5610,8 +5610,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           state.scrolled = true
         }
       } else if (
-        // An explicit position's point is scrolled before stability is sampled, since the scroll moves the box:
-        // stability is then sampled once, after the round's last scroll
+        // An explicit position's point is scrolled before stability is sampled, since the scroll moves the box and
+        // would start a stability pass sampled before it over
         request.diagnoseBlockedFrame !== true && position !== null && checks.inViewport &&
         scrollToPoint(element, position, request.clip, request.frameOrigin)
       ) {
