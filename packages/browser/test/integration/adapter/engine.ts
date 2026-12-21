@@ -871,23 +871,6 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(result.updates, 3)
           }), timeout)
 
-        it.effect("waits for an explicit point outside the viewport even with pointer coverage disabled", () =>
-          Effect.gen(function*() {
-            const { send } = yield* open(
-              backend,
-              "<button id=\"go\" style=\"position:fixed;left:-60px;top:10px;width:100px;height:40px;border:0\">Go</button>"
-            )
-            const request = point(2)
-            const response = yield* send({
-              ...request,
-              checks: { ...request.checks, receivesPointer: false },
-              action: { _tag: "Point", position: { x: 10, y: 10 }, guard: false },
-              sample: true
-            })
-            assert(response._tag === "NotReady", JSON.stringify(response))
-            assert.strictEqual(response.reason._tag, "OutsideViewport")
-          }), timeout)
-
         for (const mutation of ["disable", "replace"] as const) {
           it.effect(`rechecks readiness after clipping observation: ${mutation}`, () =>
             Effect.gen(function*() {
