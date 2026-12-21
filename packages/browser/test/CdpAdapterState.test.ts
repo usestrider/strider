@@ -859,6 +859,85 @@ describe("CDP beforeunload refusal", () => {
       assert.strictEqual(page.closeRequested, later.reason)
     }).pipe(Effect.scoped))
 
+  /**
+   * A close that opened the second prompt, with a navigation that started before the prompt did. Chromium
+   * 155.0.8059.79 sends this order when the page takes a while in its second `beforeunload`: the close's attempt is
+   * already under way, so the navigation joins it, and accepting the prompt closes the page. A close refused with the
+   * reload, before the navigation opened the prompt itself, sends the same events up to the answer: there, accepting
+   * commits the navigation instead.
+   */
+  const closePromptJoined = Effect.gen(function*() {
+    const harness = yield* heldRenderer
+    const { close, open, page, start, state, stop } = harness
+    start("T1", "reload", "reload", 1)
+    open("T1", 2)
+    const refusal = yield* Deferred.make<void>()
+    const closing: State.PageCloseRequest = {
+      reason: new Target.PageClosed({ by: "command", reason: "later" }),
+      refusal
+    }
+    // Sent once Chromium has ended the reload's attempt, and before the client reads that the dialog closed
+    State.addCloseRequest(page, closing)
+    stop("T1", 3)
+    close("T1", false, 4)
+    yield* state.buffer.flush
+    closing.acknowledged = 5
+    const joined = start("T1", "joined", "differentDocument", 6)
+    open("T1", 7)
+    yield* state.buffer.flush
+    return { ...harness, closing, joined, refusal }
+  })
+
+  it.effect("keeps the reason of a close whose prompt a navigation joined before it opened", () =>
+    Effect.gen(function*() {
+      const { close, closing, page, refusal, renderer, resume, state } = yield* closePromptJoined
+      close("T1", true, 8)
+      yield* Deferred.succeed(renderer, undefined)
+      yield* Deferred.succeed(resume, undefined)
+      yield* state.buffer.flush
+      assert.isFalse(yield* Deferred.isDone(refusal), "the accepted close was reported as refused")
+      assert.strictEqual(page.closeRequested, closing.reason)
+    }).pipe(Effect.scoped))
+
+  it.effect("refuses a close and the navigation that joined its prompt only once that prompt is dismissed", () =>
+    Effect.gen(function*() {
+      const { close, joined, outcomes, page, refusal, renderer, resume, state, stop } = yield* closePromptJoined
+      const early = yield* Deferred.isDone(refusal)
+      stop("T1", 8)
+      const confirmation = close("T1", false, 9)!
+      yield* state.buffer.flush
+      yield* Deferred.succeed(renderer, undefined)
+      yield* Deferred.succeed(resume, undefined)
+      yield* Deferred.await(confirmation)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes().at(-1), [joined.id, { _tag: "Canceled", reason: "beforeunload" }])
+      assert.isTrue(yield* Deferred.isDone(refusal))
+      assert.isUndefined(page.closeRequested)
+      assert.isFalse(early, "the close was refused while its prompt was open")
+    }).pipe(Effect.scoped))
+
+  it.effect("refuses a close acknowledged after the first dialog closed when accepting the next prompt navigates", () =>
+    Effect.gen(function*() {
+      const { apply, close, joined, outcomes, page, refusal, renderer, resume, state } = yield* closePromptJoined
+      close("T1", true, 8)
+      yield* Deferred.succeed(renderer, undefined)
+      yield* Deferred.succeed(resume, undefined)
+      apply("Page.frameNavigated", {
+        frame: {
+          id: "T1",
+          loaderId: joined.loaderId,
+          url: joined.url,
+          securityOrigin: "null",
+          mimeType: "text/html"
+        },
+        type: "Navigation"
+      }, 12)
+      yield* state.buffer.flush
+      assert.strictEqual(outcomes().at(-1)?.[1]._tag, "Committed")
+      assert.isTrue(yield* Deferred.isDone(refusal), "the page stayed open, and the close was left waiting")
+      assert.isUndefined(page.closeRequested)
+    }).pipe(Effect.scoped))
+
   /** A navigation started as the reload's dialog closed, whose own prompt is open and holds the frame. */
   const secondPrompt = Effect.gen(function*() {
     const harness = yield* heldRenderer
