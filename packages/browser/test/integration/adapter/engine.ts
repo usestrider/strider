@@ -3842,6 +3842,50 @@ fieldset[data-t]::before { content: "Before " }
             )
           }), timeout)
 
+        it.effect("reads object fallback in names and snapshot text only while it renders", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<style>object { display: inline } b { display: contents }</style>
+<h1>Loaded <object id="image" type="image/png" onload="this.dataset.loaded = 'true'"
+  data="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII=">Image plain <b>image bold</b></object></h1>
+<h1>Fallback <object id="fallback">Fallback plain <b>fallback bold</b></object></h1>`
+            )
+            const loaded = yield* call("() => document.querySelector('#image').dataset.loaded === 'true'", [])
+            assert(loaded._tag === "Value" && loaded.value.type === "boolean" && loaded.value.value)
+            const headings = yield* Effect.forEach(
+              [
+                "Loaded",
+                "Loaded Image plain",
+                "Loaded Image plain image bold",
+                "Fallback Fallback plain fallback bold"
+              ],
+              (name) =>
+                send({ op: "count", steps: [role("heading", text(name, true))] }).pipe(Effect.map(count))
+            )
+            const snapshots = yield* Effect.forEach(["#image", "#fallback"], (selector) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [{ _tag: "Css", selector }],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return snapshot.root.children.map((child) => [child.role, child.name])
+              }))
+            assert.deepStrictEqual(
+              { headings, snapshots },
+              {
+                headings: [1, 0, 0, 1],
+                snapshots: [[], [[{ _tag: "Aria", role: "text" }, {
+                  _tag: "Accessible",
+                  value: "Fallback plain fallback bold"
+                }]]]
+              }
+            )
+          }), timeout)
+
         it.effect("skips inline replaced contents while preserving rendered object fallback", () =>
           Effect.gen(function*() {
             const { adapter, send } = yield* open(
