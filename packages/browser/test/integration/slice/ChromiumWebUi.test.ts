@@ -5,7 +5,7 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, type Page } from "@usestrider/browser"
+import { Browser, Deadline, type Page } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
@@ -60,6 +60,18 @@ describe("Chromium WebUI pages", () => {
         if (Option.isSome(navigation)) assert.strictEqual(navigation.value.url, "chrome://settings/")
         assert.isTrue(yield* browser.isConnected)
         assert.strictEqual(yield* page.evaluateInMainWorld(() => 1 + 1), 2)
+      }), 30_000)
+
+    it.effect("commits chrome://version in the default context", () =>
+      Effect.gen(function*() {
+        const browser = yield* Browser.Browser
+        assertPinned("Chromium", browser.info.version, chromium.version)
+        const page = yield* (yield* browser.defaultContext.control).newPage
+        const navigation = yield* page.goto("chrome://version", { waitUntil: "commit" }).pipe(
+          Deadline.within("5 seconds")
+        )
+        assert.strictEqual(navigation._tag, "Committed")
+        assert.strictEqual(navigation.url, "chrome://version/")
       }), 30_000)
   })
 })
