@@ -138,7 +138,7 @@ describe("UserContext.withCookies", () => {
       assert.strictEqual(reads, 1)
       assert.strictEqual(writes, 1)
       const cookies = yield* context.cookies.listFor(origin)
-      assert.strictEqual(Redacted.value(cookies[0].value), "hello%20world")
+      assert.strictEqual(Redacted.value(cookies[0]!.value), "hello%20world")
     })))
 
   it.effect("stores redirect cookies before sending the next hop", () =>

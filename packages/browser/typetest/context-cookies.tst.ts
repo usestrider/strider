@@ -1,4 +1,4 @@
-import { CookieJar, Deadline, Target, UserContext } from "@usestrider/browser"
+import { type CookieJar, type Deadline, type Target, UserContext } from "@usestrider/browser"
 import type { HttpClient } from "effect/http"
 import { describe, expect, it } from "tstyche"
 

@@ -7093,9 +7093,7 @@ register(function (self, n) {
             assert.deepStrictEqual(names(yield* jar.listFor(crossSite)), ["other"])
             yield* page.reload()
             assert.include(
-              yield* page.evaluateInMainWorld(() =>
-                document.cookie
-              ),
+              yield* page.evaluateInMainWorld(() => document.cookie),
               "plain=1"
             )
             assert.include(

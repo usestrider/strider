@@ -283,7 +283,7 @@ export const prune = Command.make(
 
 /** Reuses a command's parser and help metadata, with no executable session handlers. */
 const forHelp = (command: Command.Command.Any): Command.Command<any, any> =>
-  (command as Command.Command<any, any, any, any, any>).pipe(
+  (command as Command.Command<any, any>).pipe(
     Command.withHandler(() => Effect.void),
     Command.withSubcommands(command.subcommands.flatMap((group) => group.commands.map(forHelp)))
   )

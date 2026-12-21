@@ -56,6 +56,14 @@ import type * as UserContext from "../src/UserContext.ts"
 /** A child process's argument or environment value as the test wrote it. */
 const plain = (word: CommandLine.Word): string => Redacted.isRedacted(word) ? Redacted.value(word) : word
 
+const makeHandle = (
+  options: Omit<Parameters<typeof ChildProcessSpawner.makeHandle>[0], "exitStatus">
+) =>
+  ChildProcessSpawner.makeHandle({
+    ...options,
+    exitStatus: Effect.map(options.exitCode, (code) => ({ _tag: "Exited", code }))
+  })
+
 describe("DevToolsActivePort", () => {
   for (const port of [1, 9222, 65535]) {
     it.effect(`accepts port ${port} with or without a final newline`, () =>
@@ -323,7 +331,7 @@ describe("Chromium launcher", () => {
                     stopped = true
                   })
                 )
-                return ChildProcessSpawner.makeHandle({
+                return makeHandle({
                   pid: ChildProcessSpawner.ProcessId(9000002),
                   exitCode: exited ? Effect.succeed(ChildProcessSpawner.ExitCode(3)) : Effect.never,
                   isRunning: Effect.succeed(!exited),
@@ -398,7 +406,7 @@ describe("Chromium launcher", () => {
         const spawner = ChildProcessSpawner.make(() =>
           Effect.sync(() => {
             spawned = true
-            return ChildProcessSpawner.makeHandle({
+            return makeHandle({
               pid: ChildProcessSpawner.ProcessId(1),
               exitCode: Effect.never,
               isRunning: Effect.succeed(true),
@@ -502,7 +510,7 @@ describe("Chromium launcher", () => {
         Effect.provideService(
           ChildProcessSpawner.ChildProcessSpawner,
           ChildProcessSpawner.make(() =>
-            Effect.succeed(ChildProcessSpawner.makeHandle({
+            Effect.succeed(makeHandle({
               pid: ChildProcessSpawner.ProcessId(9000002),
               exitCode,
               isRunning: Effect.succeed(running),
@@ -805,7 +813,7 @@ describe("Chromium launcher", () => {
               : fs.readFileString(path, options)
         }
         const spawner = ChildProcessSpawner.make(() =>
-          Effect.succeed(ChildProcessSpawner.makeHandle({
+          Effect.succeed(makeHandle({
             pid: ChildProcessSpawner.ProcessId(9000001),
             exitCode: Effect.never,
             isRunning: Effect.succeed(true),
@@ -857,7 +865,7 @@ describe("Chromium launcher", () => {
           makeDirectory: () => Effect.void
         }
         const spawner = ChildProcessSpawner.make(() =>
-          Effect.succeed(ChildProcessSpawner.makeHandle({
+          Effect.succeed(makeHandle({
             pid: ChildProcessSpawner.ProcessId(9000002),
             exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(3)),
             isRunning: Effect.succeed(false),
@@ -938,7 +946,7 @@ describe("Chromium launcher", () => {
                 released = true
               })
             )
-            return ChildProcessSpawner.makeHandle({
+            return makeHandle({
               pid: ChildProcessSpawner.ProcessId(pid),
               exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
               isRunning: Effect.succeed(false),
@@ -1038,7 +1046,7 @@ describe("Chromium launcher", () => {
         readLink: (path) => orMissing(() => processOf(path).exe)
       })
       const spawner = ChildProcessSpawner.make(() =>
-        Effect.succeed(ChildProcessSpawner.makeHandle({
+        Effect.succeed(makeHandle({
           pid: ChildProcessSpawner.ProcessId(pid),
           exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
           isRunning: Effect.succeed(false),
@@ -1272,7 +1280,7 @@ describe("Chromium launcher", () => {
           )
         )
         const spawner = ChildProcessSpawner.make(() =>
-          Effect.succeed(ChildProcessSpawner.makeHandle({
+          Effect.succeed(makeHandle({
             pid: ChildProcessSpawner.ProcessId(9000001),
             exitCode: Deferred.succeed(exitObserved, undefined).pipe(
               Effect.as(ChildProcessSpawner.ExitCode(3))
@@ -1382,7 +1390,7 @@ describe("Chromium launcher", () => {
         let running = true
         const stderr = Stream.make(new TextEncoder().encode("reaped after eof\n"))
         const spawner = ChildProcessSpawner.make(() =>
-          Effect.succeed(ChildProcessSpawner.makeHandle({
+          Effect.succeed(makeHandle({
             pid: ChildProcessSpawner.ProcessId(9000010),
             exitCode: Deferred.await(exitDeferred),
             isRunning: Effect.sync(() => running),
@@ -1436,7 +1444,7 @@ describe("Chromium launcher", () => {
         let running = true
         const stderr = Stream.make(new TextEncoder().encode("profile locked before reaping\n"))
         const spawner = ChildProcessSpawner.make(() =>
-          Effect.succeed(ChildProcessSpawner.makeHandle({
+          Effect.succeed(makeHandle({
             pid: ChildProcessSpawner.ProcessId(9000011),
             exitCode: Deferred.await(exitDeferred),
             isRunning: Effect.sync(() => running),
@@ -1544,7 +1552,7 @@ describe("Chromium launcher", () => {
           Stream.concat(Stream.never)
         )
         const spawner = ChildProcessSpawner.make(() =>
-          Effect.succeed(ChildProcessSpawner.makeHandle({
+          Effect.succeed(makeHandle({
             pid: ChildProcessSpawner.ProcessId(9000012),
             exitCode: Deferred.await(exitDeferred),
             isRunning: Effect.sync(() => running),
@@ -1660,7 +1668,7 @@ describe("Chromium launcher", () => {
         const closed1 = yield* Deferred.make<void>()
         let running1 = true
         const spawner1 = ChildProcessSpawner.make(() =>
-          Effect.succeed(ChildProcessSpawner.makeHandle({
+          Effect.succeed(makeHandle({
             pid: ChildProcessSpawner.ProcessId(9000013),
             exitCode: Deferred.await(exit1),
             isRunning: Effect.sync(() => running1),
@@ -1710,7 +1718,7 @@ describe("Chromium launcher", () => {
         const sent2 = yield* Deferred.make<void>()
         let running2 = true
         const spawner2 = ChildProcessSpawner.make(() =>
-          Effect.succeed(ChildProcessSpawner.makeHandle({
+          Effect.succeed(makeHandle({
             pid: ChildProcessSpawner.ProcessId(9000014),
             exitCode: Deferred.await(exit2),
             isRunning: Effect.sync(() => running2),
@@ -1793,7 +1801,7 @@ describe("Chromium launcher", () => {
         const fs = yield* FileSystem.FileSystem
         const stderr = Stream.make(new TextEncoder().encode("Cannot start http server for devtools\n"))
         const spawner = ChildProcessSpawner.make(() =>
-          Effect.succeed(ChildProcessSpawner.makeHandle({
+          Effect.succeed(makeHandle({
             pid: ChildProcessSpawner.ProcessId(9000015),
             exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
             isRunning: Effect.succeed(false),
@@ -1866,7 +1874,7 @@ describe("Chromium launcher", () => {
           )
         )
         const chromiumSpawner = ChildProcessSpawner.make(() =>
-          Effect.succeed(ChildProcessSpawner.makeHandle({
+          Effect.succeed(makeHandle({
             pid: ChildProcessSpawner.ProcessId(9000016),
             exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(9)),
             isRunning: Effect.succeed(false),
@@ -1901,7 +1909,7 @@ describe("Chromium launcher", () => {
           new TextEncoder().encode("WebDriver BiDi listening on ws://127.0.0.1:9222\nfirefox exited after listening\n")
         )
         const firefoxSpawner = ChildProcessSpawner.make(() =>
-          Effect.succeed(ChildProcessSpawner.makeHandle({
+          Effect.succeed(makeHandle({
             pid: ChildProcessSpawner.ProcessId(9000017),
             exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(11)),
             isRunning: Effect.succeed(false),
@@ -1934,7 +1942,7 @@ describe("Chromium launcher", () => {
           new TextEncoder().encode("WebDriver BiDi listening on ws://127.0.0.1:9222\n")
         ).pipe(Stream.concat(Stream.never))
         const liveSpawner = ChildProcessSpawner.make(() =>
-          Effect.succeed(ChildProcessSpawner.makeHandle({
+          Effect.succeed(makeHandle({
             pid: ChildProcessSpawner.ProcessId(9000018),
             exitCode: Effect.never,
             isRunning: Effect.succeed(true),
@@ -2009,7 +2017,7 @@ describe("Chromium launcher", () => {
             : "WebDriver BiDi listening on ws://127.0.0.1:9222"
           const stderr = Stream.make(new TextEncoder().encode(`${endpoint}\nexited after listening\n`))
           const spawner = ChildProcessSpawner.make(() =>
-            Effect.succeed(ChildProcessSpawner.makeHandle({
+            Effect.succeed(makeHandle({
               pid: ChildProcessSpawner.ProcessId(9000019),
               exitCode: Effect.promise(() => reaped),
               isRunning: Effect.sync(() => running),
@@ -2166,7 +2174,7 @@ describe("Firefox launcher", () => {
                   Stream.concat(open ? Stream.never : Stream.empty)
                 )
               const spawner = ChildProcessSpawner.make(() =>
-                Effect.succeed(ChildProcessSpawner.makeHandle({
+                Effect.succeed(makeHandle({
                   pid: ChildProcessSpawner.ProcessId(9000003),
                   exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(3)),
                   isRunning: Effect.succeed(false),
@@ -2448,7 +2456,7 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
       Effect.gen(function*() {
         yield* Effect.addFinalizer(() => (exiting ?? Effect.void).pipe(Effect.orDie))
         yield* (running ?? Effect.void).pipe(Effect.orDie)
-        return ChildProcessSpawner.makeHandle({
+        return makeHandle({
           pid: ChildProcessSpawner.ProcessId(9000004),
           exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(3)),
           isRunning: Effect.succeed(false),
@@ -2934,7 +2942,7 @@ describe("WebKit launcher", () => {
               Stream.map(() => new TextEncoder().encode(`Failed to start remote inspector server on ${endpoint}\n`)),
               Stream.concat(Stream.never)
             )
-            return ChildProcessSpawner.makeHandle({
+            return makeHandle({
               pid: ChildProcessSpawner.ProcessId(1),
               exitCode: Effect.never,
               isRunning: Effect.succeed(true),
@@ -3051,7 +3059,7 @@ describe("WebKit launcher", () => {
                 Stream.concat(Stream.never)
               )
               : Stream.never
-            return ChildProcessSpawner.makeHandle({
+            return makeHandle({
               pid: ChildProcessSpawner.ProcessId(9000001),
               exitCode: Effect.never,
               isRunning: Effect.succeed(true),
@@ -3442,7 +3450,7 @@ describe("WebKit launcher", () => {
             : exits
             ? Stream.concat(Stream.make(new TextEncoder().encode("MiniBrowser startup failed\n")), Stream.never)
             : Stream.never
-          return ChildProcessSpawner.makeHandle({
+          return makeHandle({
             pid: ChildProcessSpawner.ProcessId(base + spawn),
             exitCode: exits
               ? Effect.succeed(ChildProcessSpawner.ExitCode(1))

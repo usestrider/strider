@@ -10,7 +10,7 @@
       "package": "effect",
       "module": "Fiber",
       "symbol": "interrupt",
-      "url": "https://unpkg.com/effect@4.1.2/src/Fiber.ts",
+      "url": "https://unpkg.com/effect@4.2.1/src/Fiber.ts",
       "source": {
         "file": "node_modules/effect/src/Fiber.ts",
         "quote": "Interruption is cooperative. A fiber can continue running while it is inside\n * uninterruptible work or finalizers."
