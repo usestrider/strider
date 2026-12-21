@@ -731,6 +731,99 @@ describe("CDP beforeunload refusal", () => {
       assert.strictEqual(state.navigations.get(separate.loaderId), separate)
     }).pipe(Effect.scoped))
 
+  /** The renderer's reply is received at 10 once `renderer` lets it, and its command resumes once `resume` does. */
+  const heldRenderer = Effect.gen(function*() {
+    const asked = yield* Deferred.make<void>()
+    const renderer = yield* Deferred.make<void>()
+    const replied = yield* Deferred.make<void>()
+    const resume = yield* Deferred.make<void>()
+    const harness = yield* refusalHarness({
+      ...session,
+      send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+        if (command.method !== "Runtime.getIsolateId") return {}
+        const onReceipt = yield* ProtocolClient.ReplyReceived
+        const onOutcome = yield* ProtocolClient.ReplyOutcome
+        yield* Deferred.succeed(asked, undefined)
+        yield* Deferred.await(renderer)
+        onReceipt?.(10)
+        onOutcome?.("success")
+        yield* Deferred.succeed(replied, undefined)
+        yield* Deferred.await(resume)
+        return { id: "main" }
+      })
+    } as ProtocolClient.Session)
+    return { ...harness, asked, renderer, replied, resume }
+  })
+
+  it.effect("keeps a close sent after the renderer was asked to confirm out of the earlier refusal", () =>
+    Effect.gen(function*() {
+      const { asked, close, open, page, renderer, resume, start, state, stop } = yield* heldRenderer
+      start("T1", "reload", "reload")
+      open("T1")
+      stop("T1")
+      const confirmation = close("T1", false)!
+      yield* state.buffer.flush
+      yield* Deferred.await(asked)
+      // The browser acknowledges a close at once, ahead of the renderer's reply to the command sent before it. The
+      // reload's attempt is over, so the close gets a prompt of its own
+      const refusal = yield* Deferred.make<void>()
+      const closing = yield* Contexts.closePage(state, page.id, { runBeforeUnload: true, reason: "later", refusal })
+        .pipe(
+          Effect.forkChild({ startImmediately: true })
+        )
+      yield* Deferred.succeed(renderer, undefined)
+      yield* Deferred.succeed(resume, undefined)
+      yield* Deferred.await(confirmation)
+      yield* Fiber.join(closing)
+      open("T1")
+      close("T1", true)
+      yield* state.buffer.flush
+      assert.isFalse(yield* Deferred.isDone(refusal))
+      assert.strictEqual(page.closeRequested?.reason, "later")
+    }).pipe(Effect.scoped))
+
+  it.effect("ends a refused reload when a later close opens its prompt before the renderer confirms", () =>
+    Effect.gen(function*() {
+      const { close, open, outcomes, page, renderer, resume, start, state, stop } = yield* heldRenderer
+      const reload = start("T1", "reload", "reload")
+      open("T1")
+      stop("T1")
+      close("T1", false)
+      yield* state.buffer.flush
+      // The later close starts an attempt of its own, whose prompt keeps the renderer from answering the first one's
+      // confirmation. The frame has already stopped loading, and doesn't again
+      State.addCloseRequest(page, {
+        reason: new Target.PageClosed({ by: "command", reason: "later" }),
+        acknowledged: 5
+      })
+      open("T1")
+      const second = close("T1", false)!
+      yield* state.buffer.flush
+      yield* Deferred.succeed(renderer, undefined)
+      yield* Deferred.succeed(resume, undefined)
+      yield* Deferred.await(second)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(), [[reload.id, { _tag: "Canceled", reason: "beforeunload" }]])
+    }).pipe(Effect.scoped))
+
+  it.effect("ends a refused reload when the prompting frame is removed after the renderer's reply", () =>
+    Effect.gen(function*() {
+      const { apply, close, open, outcomes, renderer, replied, resume, start, state, stop } = yield* heldRenderer
+      apply("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
+      const reload = start("T1", "reload", "reload")
+      open("child")
+      const confirmation = close("child", false)!
+      stop("T1")
+      yield* state.buffer.flush
+      yield* Deferred.succeed(renderer, undefined)
+      yield* Deferred.await(replied)
+      apply("Page.frameDetached", { frameId: "child", reason: "remove" }, 11)
+      yield* Deferred.succeed(resume, undefined)
+      yield* Effect.exit(Deferred.await(confirmation))
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(), [[reload.id, { _tag: "Canceled", reason: "beforeunload" }]])
+    }).pipe(Effect.scoped))
+
   it.effect("accepts the prompt for a replacement navigation and lets it commit", () =>
     Effect.gen(function*() {
       const { apply, close, open, outcomes, start, state, stop } = yield* refusalHarness()
