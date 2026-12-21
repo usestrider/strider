@@ -287,6 +287,48 @@ export const packCheck = (root) => {
       path.join(consumer, "zip-refusing-register.mjs"),
       `import { register } from "node:module"\nregister("./zip-refusing-hook.mjs", import.meta.url)\n`
     )
+    const checkImport = (specifier) => {
+      const attempts = path.join(work, "zip-attempts")
+      fs.rmSync(attempts, { force: true })
+      let failed
+      try {
+        run("node", [
+          "--import",
+          "./zip-refusing-register.mjs",
+          "--input-type=module",
+          "-e",
+          `await import(${JSON.stringify(specifier)})`
+        ], {
+          cwd: consumer,
+          env: { ...process.env, STRIDER_ZIP_ATTEMPTS: attempts }
+        })
+      } catch (error) {
+        failed = String(error.stderr || error.message).trim().split("\n").find((line) => /Error/.test(line))
+      }
+      const tried = fs.existsSync(attempts) ? fs.readFileSync(attempts, "utf8").trim().split("\n") : []
+      if (tried.length > 0) return `${specifier}: ${tried.length} attempt(s), first ${tried[0]}`
+      if (failed !== undefined) return `${specifier}: failed to import: ${failed}`
+    }
+
+    // Exercise the guard in the installed consumer, including module loads initiated by a dependency.
+    for (
+      const [name, source] of [
+        ["import-zip", "await import(\"effect/encoding/Zip\")"],
+        ["encoding-barrel", "await import(\"effect/encoding\")"],
+        [
+          "require-zip",
+          "import { createRequire } from \"node:module\"; createRequire(import.meta.url)(\"effect/encoding/Zip\")"
+        ],
+        ["zip-url", "await import(new URL(\"./Zip.js?copy\", import.meta.resolve(\"effect/encoding\")))"]
+      ]
+    ) {
+      const fixture = `./${name}.mjs`
+      fs.writeFileSync(path.join(consumer, fixture), source)
+      if (!checkImport(fixture)?.includes("attempt(s)")) fail(`Zip guard missed ${name}`)
+    }
+    fs.writeFileSync(path.join(consumer, "rejected.mjs"), "throw \"module unavailable\"")
+    if (checkImport("./rejected.mjs") === undefined) fail("Zip guard accepted an import that threw a string")
+
     const loadedZip = []
     for (const [name, entries] of Object.entries(stableEntryPoints)) {
       if (!packed.some((each) => each.name === name)) {
@@ -295,26 +337,8 @@ export const packCheck = (root) => {
       }
       for (const entry of entries) {
         const specifier = entry === "." ? name : `${name}/${entry.slice(2)}`
-        const attempts = path.join(work, "zip-attempts")
-        fs.rmSync(attempts, { force: true })
-        let failed
-        try {
-          run("node", [
-            "--import",
-            "./zip-refusing-register.mjs",
-            "--input-type=module",
-            "-e",
-            `await import(${JSON.stringify(specifier)})`
-          ], {
-            cwd: consumer,
-            env: { ...process.env, STRIDER_ZIP_ATTEMPTS: attempts }
-          })
-        } catch (error) {
-          failed = String(error.stderr || error.message).trim().split("\n").find((line) => /Error/.test(line))
-        }
-        const tried = fs.existsSync(attempts) ? fs.readFileSync(attempts, "utf8").trim().split("\n") : []
-        if (tried.length > 0) loadedZip.push(`${specifier}: ${tried.length} attempt(s), first ${tried[0]}`)
-        else if (failed !== undefined) loadedZip.push(`${specifier}: failed to import: ${failed}`)
+        const failure = checkImport(specifier)
+        if (failure !== undefined) loadedZip.push(failure)
       }
     }
     if (loadedZip.length > 0) {
