@@ -64,6 +64,8 @@ describe("UserContext.withCookies", () => {
   it.effect("stores every response cookie before returning, applies defaults and Max-Age precedence", () =>
     run(Effect.gen(function*() {
       const context = yield* Browser.newContext()
+      yield* context.cookies.set({ name: "deleted", value: "old", scope: { domain: "app.example.com", path: "/" } })
+      yield* context.cookies.set({ name: "deleted", value: "keep", scope: { domain: "app.example.com", path: "/app" } })
       const client = UserContext.withCookies(
         HttpClient.make((request) =>
           Effect.succeed(response(request, [
@@ -82,6 +84,7 @@ describe("UserContext.withCookies", () => {
       assert.deepStrictEqual(cookies.map((c) => [c.name, Redacted.value(c.value), c.domain, c.path]).sort(), [
         ["alive", "yes", "app.example.com", "/app"],
         ["default", "value", "app.example.com", "/app"],
+        ["deleted", "keep", "app.example.com", "/app"],
         ["same", "app", "app.example.com", "/app"],
         ["same", "root", "app.example.com", "/"]
       ])
@@ -141,6 +144,42 @@ describe("UserContext.withCookies", () => {
       assert.strictEqual(Redacted.value(cookies[0]!.value), "hello%20world")
     })))
 
+  it.effect("only accepts response domains the server can set", () =>
+    run(Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      const client = HttpClient.make((request) =>
+        Effect.succeed(response(request, [
+          "ordinary=yes; Domain=example.co.uk; Path=/",
+          "suffix=no; Domain=co.uk; Path=/",
+          "foreign=no; Domain=elsewhere.co.uk; Path=/",
+          "partitioned=no; Secure; Partitioned; Path=/"
+        ]))
+      ).pipe(UserContext.withCookies(context))
+      yield* client.get("https://api.example.co.uk/login")
+      const cookies = yield* context.cookies.list
+      assert.deepStrictEqual(cookies.map(({ name, domain }) => [name, domain]), [["ordinary", ".example.co.uk"]])
+    })))
+
+  it.effect("keeps the transport's response body and request scope", () =>
+    run(Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      const source = new Response("body", { headers: { "set-cookie": "session=yes; Path=/" } })
+      let signal: AbortSignal | undefined
+      const base = HttpClient.make((request, _url, abort) => {
+        signal = abort
+        return Effect.succeed(HttpClientResponse.fromWeb(request, source))
+      })
+      const client = base.pipe(UserContext.withCookies(context), HttpClient.withScope)
+      yield* Effect.scoped(Effect.gen(function*() {
+        const response = yield* client.get(origin)
+        assert.isFalse(source.bodyUsed)
+        assert.isFalse(signal?.aborted)
+        assert.strictEqual(yield* response.text, "body")
+        assert.lengthOf(yield* context.cookies.listFor(origin), 1)
+      }))
+      assert.isTrue(signal?.aborted)
+    })))
+
   it.effect("stores redirect cookies before sending the next hop", () =>
     run(Effect.gen(function*() {
       const context = yield* Browser.newContext()
@@ -150,8 +189,12 @@ describe("UserContext.withCookies", () => {
         if (calls === 1) return Effect.succeed(response(request, ["login=yes; Path=/"], 302))
         assert.strictEqual(request.headers.cookie, "login=yes")
         return Effect.succeed(response(request, []))
-      }).pipe(UserContext.withCookies(context), HttpClient.followRedirects())
-      yield* client.get(`${origin}/login`)
+      }).pipe(
+        UserContext.withCookies(context),
+        HttpClient.mapRequest(HttpClientRequest.prependUrl(origin)),
+        HttpClient.followRedirects()
+      )
+      yield* client.get("/login")
       assert.strictEqual(calls, 2)
     })))
 })

@@ -90,3 +90,21 @@ export const iconPath = (url: string | URL): boolean => {
   const parsed = typeof url === "string" ? URL.parse(url) : url
   return parsed !== null && parsed.pathname === "/favicon.ico" && parsed.search === ""
 }
+
+/** RFC 6265's default path: the URL's path up to its last `/`. */
+export const defaultCookiePath = (pathname: string) => {
+  if (!pathname.startsWith("/")) return "/"
+  const last = pathname.lastIndexOf("/")
+  return last <= 0 ? "/" : pathname.slice(0, last)
+}
+
+/**
+ * Whether a URL is a secure context's, to which browsers send `Secure` cookies: an `https:` or `wss:` URL, or any URL
+ * to a local host, which is `localhost`, a host under `localhost`, either written with a final dot, 127.0.0.0/8 or
+ * `[::1]`.
+ */
+export const isSecureCookieUrl = (url: URL) => {
+  if (url.protocol === "https:" || url.protocol === "wss:") return true
+  const host = url.hostname.endsWith(".") ? url.hostname.slice(0, -1) : url.hostname
+  return host === "localhost" || host.endsWith(".localhost") || host === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(host)
+}

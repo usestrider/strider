@@ -34,6 +34,7 @@ import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
+import { defaultCookiePath, isSecureCookieUrl } from "./urls.ts"
 
 // ── Cookies ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -100,13 +101,6 @@ export const toAdapter = (cookie: CookieJar.Cookie): Adapter.Cookie => ({
   priority: Option.map(cookie.priority, capitalized)
 })
 
-/** RFC 6265's default path: the URL's path up to its last `/`. */
-const defaultPath = (pathname: string) => {
-  if (!pathname.startsWith("/")) return "/"
-  const last = pathname.lastIndexOf("/")
-  return last <= 0 ? "/" : pathname.slice(0, last)
-}
-
 /** A cookie to set, as the adapter takes it, or why it can't be one. */
 const fromInput = (input: CookieJar.Input, preset: Diagnostics.Preset): Adapter.Cookie | Reason.InvalidInput => {
   const invalid = (field: string, expected: string, hint: string) =>
@@ -141,7 +135,7 @@ const fromInput = (input: CookieJar.Input, preset: Diagnostics.Preset): Adapter.
       return Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset)
     }
     domain = url.hostname
-    path = defaultPath(url.pathname)
+    path = defaultCookiePath(url.pathname)
     // A cookie for an https URL is Secure unless the caller says otherwise, so SameSite=None, which needs Secure, is kept
     secure = input.secure ?? url.protocol === "https:"
   } else {
@@ -187,22 +181,11 @@ const pathMatches = (requestPath: string, cookiePath: string) =>
   requestPath === cookiePath ||
   (requestPath.startsWith(cookiePath) && (cookiePath.endsWith("/") || requestPath[cookiePath.length] === "/"))
 
-/**
- * Whether a URL is a secure context's, to which browsers send `Secure` cookies: an `https:` or `wss:` URL, or any URL
- * to a local host, which is `localhost`, a host under `localhost`, either written with a final dot, 127.0.0.0/8 or
- * `[::1]`.
- */
-const secure = (url: URL) => {
-  if (url.protocol === "https:" || url.protocol === "wss:") return true
-  const host = url.hostname.endsWith(".") ? url.hostname.slice(0, -1) : url.hostname
-  return host === "localhost" || host.endsWith(".localhost") || host === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(host)
-}
-
 /** Whether a top-level request to `url` sends the cookie. */
 const sends = (url: URL, cookie: CookieJar.Cookie, now: number) => {
   if (!domainMatches(url.hostname, cookie.domain)) return false
   if (!pathMatches(url.pathname === "" ? "/" : url.pathname, cookie.path)) return false
-  if (cookie.secure && !secure(url)) return false
+  if (cookie.secure && !isSecureCookieUrl(url)) return false
   if (Option.isSome(cookie.expires) && DateTime.toEpochMillis(cookie.expires.value) <= now) return false
   if (cookie.partitionKey._tag === "Partitioned") {
     // A partitioned cookie is sent only in its own top-level site, which a top-level request is in

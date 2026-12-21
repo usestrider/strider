@@ -2,7 +2,8 @@
 
 `@usestrider/browser` is under the MIT license (`LICENSE`). Some of its modules are generated from the work of
 others: the protocol modules from each protocol's definition, the keyboard layouts from Unicode CLDR, the device
-descriptors from Chrome DevTools, and the time zone names from the IANA time zone database. Their notices follow;
+descriptors from Chrome DevTools, the time zone names from the IANA time zone database, and cookie domain rules
+from the Public Suffix List. Their notices follow;
 each covers the modules named and their compiled output in `dist/`.
 
 ## The Chrome DevTools Protocol
@@ -244,3 +245,11 @@ this LICENSE file) are in the public domain.
 If the files date.c, newstrftime.3, and strftime.c are present, they
 contain material derived from BSD and use the BSD 3-clause license.
 ```
+
+## Public Suffix List
+
+`src/internal/cookiePublicSuffix.ts` includes the ICANN and private rules of the
+[Public Suffix List](https://publicsuffix.org/list/) at revision
+[`12c041cdee5e0c1f58bbb79e9b5bb8866d556023`](https://github.com/publicsuffix/list/blob/12c041cdee5e0c1f58bbb79e9b5bb8866d556023/public_suffix_list.dat).
+The rules are distributed under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/).
+The published rules omit upstream comments and represent internationalized domain names in ASCII.

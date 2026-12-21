@@ -16,12 +16,19 @@
  * @stability unstable
  * @since 0.1.0
  */
-import type * as Effect from "effect/Effect"
+import * as Duration from "effect/Duration"
+import * as Effect from "effect/Effect"
 import type * as Equal from "effect/Equal"
+import { dual } from "effect/Function"
+import type * as Cookies from "effect/http/Cookies"
+import * as HttpClient from "effect/http/HttpClient"
+import * as HttpClientRequest from "effect/http/HttpClientRequest"
+import type * as HttpClientResponse from "effect/http/HttpClientResponse"
 import type * as Inspectable from "effect/Inspectable"
+import * as Option from "effect/Option"
 import type * as Pipeable from "effect/Pipeable"
 import * as Predicate from "effect/Predicate"
-import type * as Redacted from "effect/Redacted"
+import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import type * as Binding from "./Binding.ts"
@@ -34,6 +41,7 @@ import type * as Emulation from "./Emulation.ts"
 import type * as InitScript from "./InitScript.ts"
 import * as ReasonCause from "./internal/reasonCause.ts"
 import type * as RoutePhaseDiagnostic from "./internal/routePhaseDiagnostic.ts"
+import { defaultCookiePath, isSecureCookieUrl } from "./internal/urls.ts"
 import type * as Keyboard from "./Keyboard.ts"
 import type * as Page from "./Page.ts"
 import type * as PageClock from "./PageClock.ts"
@@ -671,6 +679,128 @@ export interface UserContext extends ObservedUserContext {
  * @since 0.1.0
  */
 export const isUserContext = (u: unknown): u is ObservedUserContext => Predicate.hasProperty(u, TypeId)
+
+type CookieFailure = CookieJar.CookieJarError | Target.TargetGone | Deadline.Timeout
+
+const addRequestCookies = (jar: CookieJar.CookieJar, request: HttpClientRequest.HttpClientRequest) => {
+  const url = Option.getOrUndefined(HttpClientRequest.toUrl(request))
+  if (url === undefined || (url.protocol !== "http:" && url.protocol !== "https:")) return Effect.succeed(request)
+  return Effect.map(jar.listFor(url.href), (cookies) => {
+    if (cookies.length === 0) return request
+    const cookie = cookies.slice()
+      .sort((left, right) => right.path.length - left.path.length)
+      .map(({ name, value }) => name === "" ? Redacted.value(value) : `${name}=${Redacted.value(value)}`)
+      .join("; ")
+    const explicit = request.headers.cookie
+    return HttpClientRequest.setHeader(request, "cookie", explicit ? `${explicit}; ${cookie}` : cookie)
+  })
+}
+
+const responseCookie = Effect.fnUntraced(function*(url: URL, cookie: Cookies.Cookie, now: number) {
+  const options = cookie.options
+  if (options?.partitioned || (options?.secure && !isSecureCookieUrl(url))) return undefined
+  const host = url.hostname
+  const domain = options?.domain?.replace(/^\./, "").toLowerCase()
+  let storedDomain = host
+  if (domain !== undefined && domain.includes(".") && !/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+    if (domain !== host && !host.endsWith(`.${domain}`)) return
+    const { isPublicSuffix } = yield* Effect.promise(() => import("./internal/cookiePublicSuffix.ts"))
+    if (!isPublicSuffix(domain)) storedDomain = `.${domain}`
+    else if (domain !== host) return
+  } else if (domain !== undefined && domain !== host) return
+  const maxAge = options?.maxAge === undefined ? undefined : Duration.toMillis(options.maxAge)
+  const expires = maxAge === undefined ? options?.expires?.getTime() : maxAge <= 0 ? 0 : now + maxAge
+  const epochMillis = expires === undefined ? undefined : Math.min(8.64e15, Math.max(0, expires))
+  return {
+    name: cookie.name,
+    value: Redacted.make(cookie.valueEncoded),
+    scope: {
+      domain: storedDomain,
+      path: options?.path ?? defaultCookiePath(url.pathname)
+    },
+    expires: epochMillis,
+    httpOnly: options?.httpOnly,
+    secure: options?.secure,
+    sameSite: options?.sameSite
+  } satisfies CookieJar.Input
+})
+
+const storeResponseCookies = Effect.fnUntraced(function*(
+  jar: CookieJar.CookieJar,
+  response: HttpClientResponse.HttpClientResponse
+) {
+  const cookies = response.cookies.cookies
+  if (cookies.length === 0) return
+  const url = URL.parse(response.url)
+  if (url === null || (url.protocol !== "http:" && url.protocol !== "https:")) return
+  const now = Date.now()
+  for (const cookie of cookies) {
+    const input = yield* responseCookie(url, cookie, now)
+    if (input !== undefined) yield* jar.set(input)
+  }
+})
+
+/**
+ * Wraps an Effect HTTP client so its requests share a context's cookies.
+ *
+ * **Details**
+ *
+ * Before each request, appends the cookies for its URL, including HttpOnly cookies, to any Cookie header the
+ * request already has. Before returning a response, applies its Set-Cookie headers to the context's jar, so
+ * navigation immediately afterward can use them. The client keeps its response body and its original errors.
+ * Cookie read and write failures stay typed. Cookie scope and expiry come from the response URL and cookie
+ * attributes. Cookies for a foreign domain or parent public suffix, Secure cookies from insecure URLs, and
+ * Partitioned response cookies are ignored. The HTTP client has no browser top-level site for assigning a
+ * cookie to a partition.
+ *
+ * **Gotchas**
+ *
+ * Apply this wrapper before `HttpClient.followRedirects()` to share cookies on each hop. With FetchHttpClient,
+ * also configure `FetchHttpClient.RequestInit` with `redirect: "manual"` so the client can see each hop.
+ * Requests run in the program, outside the browser's routes, network events, traces, and HAR recordings.
+ * On stock WebKit, the client can send only the cookies that the jar can read from its open pages.
+ * Cookie writes follow the browser's jar rules. A failed write can leave earlier cookies from that response
+ * in the jar.
+ *
+ * **Example** (Signing in through an API)
+ *
+ * ```ts import.meta.vitest
+ * import { Page, UserContext } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ * import { HttpClient } from "effect/http"
+ *
+ * const signIn = Effect.fn("signIn")(function*(page: Page.Page, token: string) {
+ *   const client = (yield* HttpClient.HttpClient).pipe(
+ *     UserContext.withCookies(page.context),
+ *     HttpClient.filterStatusOk
+ *   )
+ *   yield* client.post("https://app.example.com/api/session", {
+ *     headers: { authorization: `Bearer ${token}` }
+ *   })
+ *   yield* page.goto("https://app.example.com/account")
+ * })
+ * ```
+ *
+ * @see {@link CookieJar.CookieJar} for the context's cookie operations
+ * @stability unstable
+ * @category combinators
+ * @since 0.1.0
+ */
+export const withCookies: {
+  (
+    context: UserContext
+  ): <E, R>(self: HttpClient.HttpClient.With<E, R>) => HttpClient.HttpClient.With<E | CookieFailure, R>
+  <E, R>(self: HttpClient.HttpClient.With<E, R>, context: UserContext): HttpClient.HttpClient.With<E | CookieFailure, R>
+} = dual(2, <E, R>(self: HttpClient.HttpClient.With<E, R>, context: UserContext) =>
+  HttpClient.makeWith(
+    (request) =>
+      request.pipe(
+        Effect.flatMap((request) => addRequestCookies(context.cookies, request)),
+        Effect.flatMap((request) => self.postprocess(Effect.succeed(request))),
+        Effect.tap((response) => storeResponseCookies(context.cookies, response))
+      ),
+    self.preprocess
+  ))
 
 /**
  * Settings for a new context. An unset option keeps the browser's own value unless a default is stated.

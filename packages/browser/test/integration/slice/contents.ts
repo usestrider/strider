@@ -6965,7 +6965,11 @@ register(function (self, n) {
               return Effect.succeed(HttpClientResponse.fromWeb(
                 request,
                 new Response(null, {
-                  headers: { "set-cookie": "api=shared; Path=/; HttpOnly" }
+                  headers: request.url.endsWith("/api/login")
+                    ? { "set-cookie": "api=shared; Path=/; HttpOnly" }
+                    : request.url.endsWith("/api/logout")
+                    ? { "set-cookie": "api=; Path=/; Max-Age=0" }
+                    : {}
                 })
               ))
             })
@@ -6994,6 +6998,14 @@ register(function (self, n) {
             assert.isFalse((yield* other.cookies.list).some((c) =>
               c.name === "api"
             ))
+            yield* client.get(`${origin}/api/logout`)
+            yield* page.goto(`${origin}/echo?expired-cookie`)
+            assert.notInclude(
+              served.findLast((r) =>
+                r.path === "/echo?expired-cookie"
+              )!.headers.cookie ?? "",
+              "api="
+            )
           }))
         }), timeout)
 
@@ -7084,10 +7096,7 @@ register(function (self, n) {
             // A cookie that didn't say: WebKit reports Lax, the others nothing (QUIRKS.md)
             assert.deepStrictEqual(plain.sameSite, name === "WebKit" ? Option.some("lax") : Option.none())
             assert.strictEqual(Option.isSome(plain.priority), name === "Chromium")
-            const names = (cookies: ReadonlyArray<CookieJar.Cookie>) =>
-              cookies.map((cookie) =>
-                cookie.name
-              ).sort()
+            const names = (cookies: ReadonlyArray<CookieJar.Cookie>) => cookies.map((cookie) => cookie.name).sort()
             assert.deepStrictEqual(names(yield* jar.listFor(`${origin}/app/x`)), ["plain", "safe", "token"])
             assert.deepStrictEqual(names(yield* jar.listFor(`${origin}/other`)), ["plain", "safe"])
             assert.deepStrictEqual(names(yield* jar.listFor(crossSite)), ["other"])
@@ -7211,7 +7220,9 @@ register(function (self, n) {
             // Where a context's list is the cookies its pages are sent (QUIRKS.md, Q225), this page is sent all four
             yield* page.goto(`${origin}/app/page`)
             const names = Effect.map(jar.list, (cookies) =>
-              cookies.map((cookie) => cookie.name).sort())
+              cookies.map((cookie) =>
+                cookie.name
+              ).sort())
             assert.deepStrictEqual(yield* names, ["keep", "pref_a", "pref_b", "scoped"])
             yield* jar.remove({ name: /^pref_/g })
             assert.deepStrictEqual(yield* names, ["keep", "scoped"])
@@ -7254,9 +7265,9 @@ register(function (self, n) {
               })
               yield* jar.remove({ name: "chip", partitionKey: news })
               const values = Effect.map(jar.list, (cookies) =>
-                cookies.filter((cookie) =>
-                  cookie.name !== "keep"
-                ).map((cookie) => Redacted.value(cookie.value))
+                cookies.filter((cookie) => cookie.name !== "keep").map((cookie) =>
+                  Redacted.value(cookie.value)
+                )
                   .sort())
               assert.deepStrictEqual(yield* values, ["1", "unpartitioned"])
               // With no partition, a remove reaches every one
@@ -7879,9 +7890,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() =>
-                  Reflect.get(window, "innerGlobal") ?? null
-                ),
+                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
                 null
               )
               assert.strictEqual(
