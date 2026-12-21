@@ -4214,6 +4214,90 @@ object:empty::before, b::before { content: "Generated" }
             })
           }), timeout)
 
+        it.effect("leaves hidden descendants out of an object's generated fallback text", () =>
+          Effect.gen(function*() {
+            const objects = {
+              failed: "data:image/png,invalid",
+              loaded:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII="
+            }
+            const { send } = yield* open(
+              backend,
+              `<style>
+object { display: block }
+details, summary, i { display: contents }
+i::before { content: attr(class) }
+#loaded-closed i::before, #loaded-hidden i::before { perspective-origin: 3px 7px; transform-origin: 4px 6px }
+</style>` +
+                Object.entries(objects).map(([state, data]) =>
+                  `<h1 data-t><object id="${state}-closed" type="image/png" data="${data}"><details><summary></summary><i class="Closed"></i></details><i class="Shown"></i></object></h1>
+<h1 data-t><object id="${state}-hidden" type="image/png" data="${data}"><i class="Hidden" style="visibility: hidden"><i class="Nested" style="visibility: visible"></i></i><i class="Shown"></i></object></h1>`
+                ).join("\n")
+            )
+            const textOf = (node: Engine.SnapNode): string =>
+              node.children.length === 0 && node.name._tag === "Accessible"
+                ? node.name.value
+                : node.children.map(textOf).join("")
+            const names = namesOf(yield* send(marked))
+            const texts = yield* Effect.forEach(
+              ["#failed-closed", "#failed-hidden", "#loaded-closed", "#loaded-hidden"],
+              (selector) =>
+                Effect.gen(function*() {
+                  const snapshot = yield* send({
+                    op: "snapshot",
+                    steps: [{ _tag: "Css", selector }],
+                    interactivity: false,
+                    depth: null
+                  })
+                  assert(snapshot._tag === "Snapshot")
+                  return textOf(snapshot.root)
+                })
+            )
+            // As elsewhere, a hidden element gives a name nothing, and a snapshot its visible descendants' text.
+            assert.deepStrictEqual({ names, texts }, {
+              names: ["Shown", "Shown", "Shown", "Shown"],
+              texts: ["Shown", "NestedShown", "Shown", "NestedShown"]
+            })
+          }), timeout)
+
+        it.effect("keeps the roles, labels and owned elements of fallback laid out only as generated text", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>
+object { display: block }
+i { display: contents }
+i::before { content: "Icon" }
+</style>
+<h1 data-t><object id="role" type="image/png" data="data:image/png,invalid"><i role="button"></i></object></h1>
+<h1 data-t><object id="label" type="image/png" data="data:image/png,invalid"><i role="button" aria-label="Label"></i></object></h1>
+<h1 data-t><object id="owner" type="image/png" data="data:image/png,invalid"><i aria-owns="owned"></i></object></h1>
+<p><button id="owned">Owned</button></p>`
+            )
+            const names = namesOf(yield* send(marked))
+            const buttons = yield* Effect.forEach(["Icon", "Label"], (name) =>
+              send({ op: "count", steps: [role("button", text(name, true))] }).pipe(Effect.map(count)))
+            const nodes = yield* Effect.forEach(["#role", "#label", "#owner"], (selector) =>
+              Effect.gen(function*() {
+                const snapshot = yield* send({
+                  op: "snapshot",
+                  steps: [{ _tag: "Css", selector }],
+                  interactivity: false,
+                  depth: null
+                })
+                assert(snapshot._tag === "Snapshot")
+                return snapshot.root.children.map((child) => [
+                  child.role._tag === "Aria" ? child.role.role : child.role._tag,
+                  child.name._tag === "Accessible" ? child.name.value : child.name._tag
+                ])
+              }))
+            assert.deepStrictEqual({ names, buttons, nodes }, {
+              names: ["Icon", "Label", "Icon Owned"],
+              buttons: [1, 1],
+              nodes: [[["button", "Icon"]], [["button", "Label"]], [["text", "Icon"], ["button", "Owned"]]]
+            })
+          }), timeout)
+
         it.effect("skips inline replaced contents while preserving rendered object fallback", () =>
           Effect.gen(function*() {
             const { adapter, send } = yield* open(
