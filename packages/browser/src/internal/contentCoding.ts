@@ -36,15 +36,15 @@ const decoders: ReadonlyMap<string, Decoder> = new Map<string, Decoder>([
  * applied, which decode in reverse.
  */
 export const codings = (headers: Readonly<Record<string, string>>): ReadonlyArray<string> | undefined => {
-  const named: Array<string> = []
-  for (const [name, value] of Object.entries(headers)) {
-    if (name.toLowerCase() !== "content-encoding") continue
-    for (const token of value.split(/[,\n]/)) {
+  let named: Array<string> | undefined
+  for (const name in headers) {
+    if (name.length !== 16 || name.toLowerCase() !== "content-encoding") continue
+    for (const token of headers[name]!.split(/[,\n]/)) {
       const coding = token.trim().toLowerCase()
-      if (coding !== "" && coding !== "identity") named.push(coding)
+      if (coding !== "" && coding !== "identity") (named ??= []).push(coding)
     }
   }
-  if (named.length === 0 || named.some((coding) => !decoders.has(coding))) return undefined
+  if (named === undefined || named.some((coding) => !decoders.has(coding))) return undefined
   return named
 }
 
@@ -54,8 +54,10 @@ export type Decoded =
   | { readonly _tag: "Decoded"; readonly body: Uint8Array }
   | { readonly _tag: "Undecodable" }
 
-/** Decodes a fulfilled body by its headers' content codings. */
+/** Decodes a fulfilled body by its headers' content codings; an empty body is left as given. */
 export const decode = (headers: Readonly<Record<string, string>>, body: Uint8Array): Decoded => {
+  // An empty body has nothing to decode, and every decoder rejects zero bytes
+  if (body.length === 0) return { _tag: "Unchanged" }
   const named = codings(headers)
   if (named === undefined) return { _tag: "Unchanged" }
   try {
@@ -67,14 +69,17 @@ export const decode = (headers: Readonly<Record<string, string>>, body: Uint8Arr
   }
 }
 
+const bodyless = (status: number): boolean => status < 200 || status === 204 || status === 304
+
 /**
  * A decision as a backend that doesn't decode a fulfilled body should send it: a fulfillment with a content
  * coding carries its decoded body, and its headers as given. One whose body doesn't decode fails the request, as
  * the page's load fails on Firefox, where the backend can fail it (`failable`); where it can't, the body goes as
- * given.
+ * given. A fulfillment without a message body, an empty one or one whose status carries none (1xx, 204, 304),
+ * goes as given: the browser drops such a body, so there is nothing to decode.
  */
 export const forPage = (decision: Adapter.Decision, failable: boolean): Adapter.Decision => {
-  if (decision._tag !== "Fulfill") return decision
+  if (decision._tag !== "Fulfill" || bodyless(decision.status)) return decision
   const decoded = decode(decision.headers, decision.body)
   switch (decoded._tag) {
     case "Unchanged":
