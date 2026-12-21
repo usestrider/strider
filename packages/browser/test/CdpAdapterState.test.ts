@@ -6947,6 +6947,45 @@ describe("CDP Page.navigate correlation", () => {
       }).pipe(Effect.scoped))
   }
 
+  it.effect("drops an acknowledged traversal's unused registration when its caller stops waiting", () =>
+    Effect.gen(function*() {
+      const { state, main, commands, apply, commit, outcome } = yield* navigationHarness()
+      const url = `${origin}/previous`
+      const current = `${origin}/current`
+      commit("T1", "current", current)
+      const entry = (id: number, at: string) => ({ id, url: at, userTypedURL: at, title: "", transitionType: "typed" })
+      const traverse = Effect.fnUntraced(function*(outcomeScope: Scope.Scope) {
+        const fiber = yield* Navigation.traverse(state, main.id, -1, { outcomeScope }).pipe(Effect.forkScoped)
+        const history = yield* Queue.take(commands)
+        assert.strictEqual(history.method, "Page.getNavigationHistory")
+        yield* Deferred.succeed(history.reply, { currentIndex: 1, entries: [entry(1, url), entry(2, current)] })
+        const command = yield* Queue.take(commands)
+        assert.strictEqual(command.method, "Page.navigateToHistoryEntry")
+        yield* Deferred.succeed(command.reply, {})
+        return Option.getOrThrow(yield* Fiber.join(fiber))
+      })
+
+      const abandoned = yield* Scope.make()
+      const oldId = yield* traverse(abandoned)
+      assert.deepStrictEqual(main.expected.list.map(({ id }) => id), [oldId])
+      yield* Scope.close(abandoned, Exit.void)
+
+      const claimed = yield* Scope.make()
+      const id = yield* traverse(claimed)
+      apply("Page.frameStartedNavigating", {
+        frameId: "T1",
+        loaderId: "next",
+        url,
+        navigationType: "historyDifferentDocument"
+      })
+      yield* Scope.close(claimed, Exit.void)
+      commit("T1", "next", url)
+      yield* state.buffer.flush
+      assert.isUndefined(outcome(oldId))
+      assert.strictEqual(outcome(id)?._tag, "Committed")
+      assert.isEmpty(main.expected.list)
+    }).pipe(Effect.scoped))
+
   it.effect("drops an interrupted command so its URL cannot claim a subsequent start", () =>
     Effect.gen(function*() {
       const { state, main, commands, navigate, start } = yield* navigationHarness()
