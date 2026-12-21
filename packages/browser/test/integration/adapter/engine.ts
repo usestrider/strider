@@ -4817,6 +4817,54 @@ i::before {
             assert.include(JSON.stringify(opened.root), `"Hidden text"`)
           }), timeout)
 
+        it.effect("snapshots place visible aria-owns targets only under eligible owners", () =>
+          Effect.gen(function*() {
+            const image =
+              "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a56kAAAAASUVORK5CYII="
+            const { call, send } = yield* open(
+              backend,
+              `<div style="display:none"><div role="group" aria-owns="none-move none-stay"></div></div>
+<details><summary>Closed</summary><div role="group" style="display:contents" aria-owns="closed-move closed-stay"></div></details>
+<object id="image" type="image/png" data="${image}" onload="this.dataset.loaded = 'true'">
+  <div role="group" aria-owns="object-move object-stay">Fallback owner</div>
+</object>
+<div id="first" role="group" aria-label="First owner" aria-owns="none-move closed-move object-move"></div>
+<div role="group" aria-label="Second owner" aria-owns="none-move closed-move object-move"></div>
+<p id="original">
+  <a href="#" id="none-move">None moved</a><a href="#" id="none-stay">None stayed</a>
+  <a href="#" id="closed-move">Closed moved</a><a href="#" id="closed-stay">Closed stayed</a>
+  <a href="#" id="object-move">Object moved</a><a href="#" id="object-stay">Object stayed</a>
+</p>`
+            )
+            const loaded = yield* call(`() => document.querySelector("#image").dataset.loaded === "true"`, [])
+            assert(loaded._tag === "Value" && loaded.value.type === "boolean" && loaded.value.value)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("link")] })), 6)
+
+            const links = (node: Engine.SnapNode): Array<[name: string, parent: string]> =>
+              node.children.flatMap((child) =>
+                child.role._tag === "Aria" && child.role.role === "link" && child.name._tag === "Accessible"
+                  ? [[child.name.value, node.name._tag === "None" ? node.role.role : node.name.value]]
+                  : links(child)
+              )
+            const moved = ["None moved", "Closed moved", "Object moved"].map((name) => [name, "First owner"])
+            const stayed = ["None stayed", "Closed stayed", "Object stayed"].map((name) => [name, "paragraph"])
+            for (const interactivity of [false, true]) {
+              const snapshot = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+              assert(snapshot._tag === "Snapshot")
+              assert.deepStrictEqual(links(snapshot.root), [...moved, ...stayed])
+            }
+            for (const [selector, expected] of [["#first", moved], ["#original", stayed]] as const) {
+              const snapshot = yield* send({
+                op: "snapshot",
+                steps: [{ _tag: "Css", selector }],
+                interactivity: false,
+                depth: null
+              })
+              assert(snapshot._tag === "Snapshot")
+              assert.deepStrictEqual(links(snapshot.root), expected)
+            }
+          }), timeout)
+
         it.effect("an owner gets display contents text inside details only while the details is open", () =>
           Effect.gen(function*() {
             const { send, call } = yield* open(
