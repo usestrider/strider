@@ -462,7 +462,7 @@ export interface BeforeUnloadAttempt {
   /** Requests already dispatched when the dialog closes. */
   closes: ReadonlyArray<PageCloseRequest>
   navigation: NavigationEntry | undefined
-  dismissed: boolean
+  dismissedAt: number | undefined
   confirming: boolean
   settled: boolean
   confirmedAt?: number | undefined

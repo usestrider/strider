@@ -122,7 +122,8 @@ export const finishBeforeUnload = (state: State, attempt: BeforeUnloadAttempt, t
   ) return
   initiator.beforeUnload = undefined
   if (
-    !attempt.dismissed || source === undefined || renderer === undefined || beforeUnloadRendererGone(source, renderer)
+    attempt.dismissedAt === undefined || source === undefined || renderer === undefined ||
+    beforeUnloadRendererGone(source, renderer)
   ) {
     if (navigation !== undefined) navigation.beforeUnload = undefined
     return

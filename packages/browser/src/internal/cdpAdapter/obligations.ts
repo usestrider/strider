@@ -58,15 +58,30 @@ const navigationAtPrompt = (frame: FrameEntry | undefined): NavigationEntry | un
       if (
         navigation.started && !navigation.sameDocument && !navigation.announced &&
         navigation.failed === undefined && navigation.replacement === undefined &&
-        navigation.beforeUnload !== "stopped" && navigation.beforeUnload !== "dismissed"
+        navigation.beforeUnload !== "stopped"
       ) return navigation
     }
   }
 }
 
 /** Chromium opens only one prompt per attempt. The next one can arrive ahead of the renderer's reply. */
-const finishBeforeNextPrompt = (state: State, attempt: BeforeUnloadAttempt, received: number) => {
-  if (attempt.dismissed) attempt.confirmedAt = Math.min(attempt.confirmedAt ?? received, received)
+const finishBeforeNextPrompt = (
+  state: State,
+  attempt: BeforeUnloadAttempt,
+  received: number,
+  openedByClose: boolean
+) => {
+  const dismissedAt = attempt.dismissedAt
+  if (dismissedAt !== undefined) {
+    attempt.confirmedAt = Math.min(attempt.confirmedAt ?? received, received)
+    if (openedByClose) {
+      // A close acknowledged after the dismissal may have opened this prompt. The earlier refusal can only
+      // resolve closes already acknowledged while its dialog was open.
+      attempt.closes = attempt.closes.filter((request) =>
+        request.acknowledged !== undefined && request.acknowledged <= dismissedAt
+      )
+    }
+  }
   finishBeforeUnload(state, attempt, received)
 }
 
@@ -569,11 +584,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const frame = observed?.page === page ? observed : undefined
       let beforeUnload: BeforeUnloadAttempt | undefined
       if (params.type === "beforeunload") {
+        const navigation = navigationAtPrompt(frame)
+        const openedByClose = navigation === undefined && page.closeRequested !== undefined
         for (let ancestor = frame; ancestor !== undefined; ancestor = ancestor.parent) {
           const prior = ancestor.beforeUnload
-          if (prior !== undefined && prior.source === frame) finishBeforeNextPrompt(state, prior, received)
+          if (prior !== undefined && prior.source === frame) {
+            finishBeforeNextPrompt(state, prior, received, openedByClose)
+          }
         }
-        const navigation = navigationAtPrompt(frame)
         const initiator = navigation?.frame ??
           (page.closeRequested === undefined ? undefined : state.navigables.get(page.id))
         beforeUnload = {
@@ -582,15 +600,18 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           renderer: frame?.owner,
           closes: [],
           navigation,
-          dismissed: false,
+          dismissedAt: undefined,
           confirming: false,
           settled: false,
           confirmation: Deferred.makeUnsafe()
         }
         if (initiator !== undefined) {
-          if (initiator.beforeUnload !== undefined) finishBeforeNextPrompt(state, initiator.beforeUnload, received)
+          if (initiator.beforeUnload !== undefined) {
+            finishBeforeNextPrompt(state, initiator.beforeUnload, received, openedByClose)
+          }
           initiator.beforeUnload = beforeUnload
         }
+        // A pending start tentatively assigned to an earlier refusal can own the new prompt if it has not stopped.
         if (navigation !== undefined) navigation.beforeUnload = "open"
       }
       state.obligations.set(obligation, {
@@ -620,7 +641,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         }
       })
     })
-    .on(Page.javascriptDialogClosed, (params, { state, target }) => {
+    .on(Page.javascriptDialogClosed, (params, { state, target, received }) => {
       for (const [id, obligation] of state.obligations) {
         if (obligation._tag !== "Prompt" || obligation.target !== target) continue
         if (
@@ -646,7 +667,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             if (attempt.initiator?.beforeUnload === attempt) attempt.initiator.beforeUnload = undefined
             if (attempt.navigation !== undefined) attempt.navigation.beforeUnload = undefined
           } else {
-            attempt.dismissed = true
+            attempt.dismissedAt = received
             if (attempt.initiator !== undefined) {
               if (attempt.initiator.parent === undefined) {
                 attempt.closes = attempt.initiator.page.closeRequests?.slice() ?? []

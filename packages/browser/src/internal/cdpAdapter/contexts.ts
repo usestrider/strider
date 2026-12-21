@@ -428,7 +428,7 @@ export const closePage = Effect.fnUntraced(
           // A close dispatched after the dialog closes starts a fresh attempt. Let Chromium finish processing the
           // first refusal before dispatching it. Apply the same boundary if Chromium asks us to retry the command.
           let attempt = state.navigables.get(id)?.beforeUnload
-          while (attempt?.dismissed) {
+          while (attempt?.dismissedAt !== undefined) {
             yield* Effect.ignore(Deferred.await(attempt.confirmation))
             attempt = state.navigables.get(id)?.beforeUnload
           }
