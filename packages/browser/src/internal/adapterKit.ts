@@ -602,33 +602,38 @@ export const removeNavigable = <F extends NavigableNode<F>>(
 // ── Navigations a command started ─────────────────────────────────────────────────────────────────────────
 
 /** A navigation a command started, which the browser hasn't announced yet. */
-export interface Expected {
+export interface Expected<AdditionalKind extends string = never> {
   readonly id: PageNavigation.Id
   readonly url: string
-  readonly initiatedAs: Adapter.InitiatedAs
+  readonly initiatedAs: Adapter.InitiatedAs | AdditionalKind
 }
 
 /** A navigable's expected navigations, oldest first. */
-export interface Expectations {
-  readonly list: Array<Expected>
+export interface Expectations<AdditionalKind extends string = never> {
+  readonly list: Array<Expected<AdditionalKind>>
 }
 
-export const makeExpectations = (): Expectations => ({ list: [] })
+export const makeExpectations = <AdditionalKind extends string = never>(): Expectations<AdditionalKind> => ({
+  list: []
+})
 
 /** Mints a navigation's id before its command is sent, for the browser's event to take. */
-export const expect = (
+export const expect = <AdditionalKind extends string>(
   ids: Ids,
-  expectations: Expectations,
+  expectations: Expectations<AdditionalKind>,
   url: string,
-  initiatedAs: Adapter.InitiatedAs = "crossDocument"
+  kind: Adapter.InitiatedAs | NoInfer<AdditionalKind> = "crossDocument"
 ): PageNavigation.Id => {
   const id = ids.navigation()
-  expectations.list.push({ id, url, initiatedAs })
+  expectations.list.push({ id, url, initiatedAs: kind })
   return id
 }
 
 /** Takes an expectation back, as when its command failed; whether it was still there. */
-export const unexpect = (expectations: Expectations, id: PageNavigation.Id): boolean => {
+export const unexpect = <AdditionalKind extends string>(
+  expectations: Expectations<AdditionalKind>,
+  id: PageNavigation.Id
+): boolean => {
   const index = expectations.list.findIndex((expected) => expected.id === id)
   if (index < 0) return false
   expectations.list.splice(index, 1)
@@ -642,13 +647,13 @@ export const unexpect = (expectations: Expectations, id: PageNavigation.Id): boo
  * is another navigation, such as one the page started that the command replaces.
  * When a kind is given, only expectations of that kind can match.
  */
-export const take = (
-  expectations: Expectations,
+export const take = <AdditionalKind extends string>(
+  expectations: Expectations<AdditionalKind>,
   url: string,
-  initiatedAs?: Adapter.InitiatedAs
-): Expected | undefined => {
+  kind?: Adapter.InitiatedAs | NoInfer<AdditionalKind>
+): Expected<AdditionalKind> | undefined => {
   const normalized = normalize(url)
-  const compatible = (expected: Expected) => initiatedAs === undefined || expected.initiatedAs === initiatedAs
+  const compatible = (expected: Expected<AdditionalKind>) => kind === undefined || expected.initiatedAs === kind
   let index = expectations.list.findIndex((expected) => compatible(expected) && normalize(expected.url) === normalized)
   if (index < 0) {
     index = expectations.list.findIndex((expected) => compatible(expected) && (expected.url === "" || url === ""))

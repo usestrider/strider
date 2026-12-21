@@ -11,6 +11,7 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import * as HostBridge from "./hostBridge.ts"
+import type { NavigationKind } from "./mapping.ts"
 import { endRemovedDocument } from "./network.ts"
 import { holdForDocument, releaseHeld } from "./responses.ts"
 import {
@@ -301,7 +302,7 @@ export const startNavigation = (
   frame: FrameEntry,
   loaderId: string,
   url: string,
-  type: Adapter.InitiatedAs,
+  kind: NavigationKind,
   sameDocument: boolean,
   /**
    * Whether there is start evidence for URL-based matching and supersession. A commit seen
@@ -312,10 +313,11 @@ export const startNavigation = (
   const confirmed = sameDocument ? undefined : frame.expectedLoaders.get(loaderId)
   if (confirmed !== undefined) frame.expectedLoaders.delete(loaderId)
   // CDP identifies reloads and history moves even when they share the URL of a Page.navigate.
-  const gotoCompatible = type !== "reload" && type !== "traversal"
+  const initiatedAs = kind === "reloadBypassingCache" ? "reload" : kind
+  const gotoCompatible = initiatedAs !== "reload" && initiatedAs !== "traversal"
   const expected = confirmed === undefined && started
     ? (sameDocument && gotoCompatible ? Kit.take(frame.expectedSameDocument, url) : undefined) ??
-      Kit.take(frame.expected, url, gotoCompatible ? "crossDocument" : type)
+      Kit.take(frame.expected, url, gotoCompatible ? "crossDocument" : kind)
     : undefined
   const navigation: NavigationEntry = {
     id: confirmed ?? expected?.id ?? state.ids.navigation(),
@@ -324,7 +326,7 @@ export const startNavigation = (
     url,
     sameDocument,
     started,
-    traversal: type === "traversal",
+    traversal: kind === "traversal",
     replacement: undefined,
     incomingMainContext: undefined,
     documentHop: undefined,
@@ -361,7 +363,7 @@ export const startNavigation = (
     navigation: navigation.id,
     navigable: frame.id,
     url: Urls.reported(url),
-    initiatedAs: type,
+    initiatedAs,
     sameDocument
   })
   return navigation

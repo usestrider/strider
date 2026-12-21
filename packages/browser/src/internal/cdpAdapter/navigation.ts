@@ -3,8 +3,7 @@
  *
  * Outcomes are reported only on affirmative evidence (PROTOCOL.md, CDP specifics). A cross-document Page.navigate
  * reply identifies the navigation by frame and loader, independently of the order of reply and events.
- * URL-based matching also checks the announced navigation kind, so reload and history moves cannot take
- * a Page.navigate start at the same URL.
+ * URL-based matching also checks the announced navigation kind, including whether a reload bypasses the cache.
  */
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -19,7 +18,7 @@ import * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
-import { frameUrl, initiatedAs, isSameDocument } from "./mapping.ts"
+import { frameUrl, isSameDocument, navigationKind, type ReloadKind } from "./mapping.ts"
 import { emptyErrorStatus, endLeftDocument } from "./network.ts"
 import { reportReadiness } from "./responses.ts"
 import {
@@ -87,7 +86,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         frame,
         params.loaderId,
         params.url,
-        initiatedAs(params.navigationType),
+        navigationKind(params.navigationType),
         isSameDocument(params.navigationType)
       )
     })
@@ -464,7 +463,7 @@ const sendExpected = Effect.fnUntraced(function*(
   state: State,
   frame: FrameEntry,
   url: string,
-  kind: "reload" | "traversal",
+  kind: ReloadKind | "traversal",
   command: Effect.Effect<unknown, Protocol.ProtocolError>,
   outcomeScope: Scope.Scope | undefined
 ) {
@@ -487,7 +486,7 @@ export const reload = Effect.fnUntraced(
       state,
       frame,
       frame.document?.url ?? "",
-      "reload",
+      options.ignoreCache ? "reloadBypassingCache" : "reload",
       Page.reload({ ignoreCache: options.ignoreCache }).pipe(Protocol.on(page.target.session)),
       options.outcomeScope
     )

@@ -322,8 +322,8 @@ export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
   /** The session that owns the frame now: its page's, or its own when out of process. */
   owner: TargetEntry
   document: DocumentEntry | undefined
-  /** URL expectations for reload, traversal or a Page.navigate whose session detached, oldest first. */
-  readonly expected: Kit.Expectations
+  /** URL expectations for either reload mode, traversal or a Page.navigate whose session detached, oldest first. */
+  readonly expected: Kit.Expectations<"reloadBypassingCache">
   /** Same-document Page.navigate replies that precede their event. */
   readonly expectedSameDocument: Kit.Expectations
   /** The events each in-flight Page.navigate can claim, including navigations that already ended. */
