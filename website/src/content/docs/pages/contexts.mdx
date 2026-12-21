@@ -526,6 +526,8 @@ const lastVisit = Effect.fn("lastVisit")(function*(page: Page.Page) {
 })
 ```
 
+Use the same jar from your program with a [cookie-sharing HTTP client](/docs/pages/http-cookies).
+
 - `listFor` gives the cookies a request to that URL would send. On WebKit, `context.cookies` sees only the cookies
   the context's open pages were sent.
 - A partitioned cookie, which a frame is sent only under one top-level site, can be set on Chromium and Firefox.

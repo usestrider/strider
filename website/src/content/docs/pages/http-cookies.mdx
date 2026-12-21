@@ -1,0 +1,74 @@
+---
+title: Cookie-sharing HTTP clients
+description: Sign in through an API and continue in the browser with the same session.
+order: 7
+---
+
+An Effect HTTP client can use a browser context's cookie jar. Wrap the client with
+`UserContext.withCookies` so a session cookie from an HTTP response is available to the
+next browser navigation.
+
+## Signing in through an API
+
+Pass the context of the page you want to sign in. Before sending the request, the client appends the
+context's matching cookies, including HttpOnly cookies, to any Cookie header you supplied.
+
+```ts
+import { Page, UserContext } from "@usestrider/browser"
+import { Effect } from "effect"
+import { HttpClient } from "effect/http"
+
+const openAccount = Effect.fn("openAccount")(function*(
+  page: Page.Page,
+  token: string
+) {
+  const transport = yield* HttpClient.HttpClient
+  const client = UserContext.withCookies(transport, page.context).pipe(
+    HttpClient.filterStatusOk
+  )
+  yield* client.post("https://app.example.com/api/session", {
+    headers: { authorization: `Bearer ${token}` }
+  })
+  yield* page.goto("https://app.example.com/account")
+})
+```
+
+The wrapper applies the response's supported cookies to the jar before the client returns.
+See [the cookie rules](/docs/api/browser/UserContext#withCookies) for which cookies it accepts.
+For sign-in endpoints that redirect, see [Following redirects](#following-redirects). The context's
+[storage state](/docs/api/browser/UserContext#UserContext.exportStorageState) then includes
+those cookies wherever the browser can list them. Stock WebKit lists only cookies sent to open
+pages, so a stored cookie can reach a browser navigation before the HTTP client can read it back.
+
+The HTTP client runs in your program with its own proxy and TLS settings. The browser's
+[routes](/docs/events/routes), [network events](/docs/events/network), and
+[traces and HAR files](/docs/tools/recordings) show browser traffic.
+
+## Following redirects
+
+Apply `HttpClient.followRedirects()` after the cookie wrapper so each hop stores its response
+cookies before the next hop selects cookies for its own URL. With FetchHttpClient, set
+`redirect: "manual"` so Effect can see the intermediate responses.
+
+```ts
+import { Page, UserContext } from "@usestrider/browser"
+import { Effect, Schema } from "effect"
+import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http"
+
+const Account = Schema.Struct({ name: Schema.String })
+
+const readAccount = Effect.fn("readAccount")(
+  function*(page: Page.Page) {
+    const client = (yield* HttpClient.HttpClient).pipe(
+      UserContext.withCookies(page.context),
+      HttpClient.followRedirects(),
+      HttpClient.filterStatusOk
+    )
+    const response = yield* client.get("https://app.example.com/api/account")
+    const account = yield* HttpClientResponse.schemaBodyJson(Account)(response)
+    return account.name
+  },
+  Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+  Effect.provide(FetchHttpClient.layer)
+)
+```
