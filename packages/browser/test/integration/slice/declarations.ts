@@ -3,6 +3,7 @@
  * phase, init scripts and their order, emulation, permission grants and the page clock, with call sites 6, 7,
  * 10 and 11, and `Unsupported` wherever a backend can't do something.
  */
+import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient"
 import { assert, describe, layer } from "@effect/vitest"
 import {
   AutoResolution,
@@ -759,6 +760,25 @@ export const declarations = (
           assert.lengthOf(requests, 1)
           assert.strictEqual(requests[0]?.headers["x-route-fetch"], "host")
           assert.strictEqual(yield* route.hits, 1)
+        }), timeout)
+
+      it.effect("fulfills from a host client that returns the encoded response body", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const path = "/echo?encoding=gzip"
+          yield* page.route(`${origin}${path}`, (paused) =>
+            Route.fetch(paused, { responseBodyEncoding: "encoded" }).pipe(
+              Effect.flatMap((response) =>
+                Route.fulfill(HttpServerResponse.fromClientResponse(response))
+              )
+            )).pipe(Effect.provide(NodeHttpClient.layerNodeHttp))
+          const received = yield* run(
+            page,
+            origin,
+            `return fetch('${path}').then(r => r.json()).then(body => body.url)`
+          )
+          assert.strictEqual(received, path)
         }), timeout)
 
       it.effect("applies and releases a route immediately before navigation on a live page", () =>
