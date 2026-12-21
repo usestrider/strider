@@ -71,6 +71,7 @@ export const endNavigation = (
   navigation: NavigationEntry,
   outcome: Adapter.NavigationOutcome,
   evidence: string,
+  received: number,
   beforeReport?: Effect.Effect<void>
 ) => {
   if (navigation.ended) return
@@ -78,7 +79,7 @@ export const endNavigation = (
   if (outcome._tag !== "Superseded") {
     for (const pending of frame.navigations.values()) {
       if (pending.replacement?.latest === navigation.id) {
-        endNavigation(state, pending, { _tag: "Superseded", by: pending.replacement.first }, evidence)
+        endNavigation(state, pending, { _tag: "Superseded", by: pending.replacement.first }, evidence, received)
       }
     }
   }
@@ -88,6 +89,11 @@ export const endNavigation = (
     outcome,
     evidence,
     (navigation) => {
+      // The navigation settled with its page still open. A page that ends instead keeps its command close reason.
+      if (navigation.pendingCloses !== undefined) {
+        refuseCloseRequests(state, frame.page, navigation.pendingCloses, received)
+        navigation.pendingCloses = undefined
+      }
       // A download's response leaves the frame, which can't wait for its headers
       holdForDocument(state, navigation, outcome._tag === "Download")
       forgetNavigation(state, navigation)
@@ -102,7 +108,7 @@ export const endNavigation = (
   }
 }
 
-export const endRefusedNavigation = (state: State, navigation: NavigationEntry): void => {
+export const endRefusedNavigation = (state: State, navigation: NavigationEntry, received: number): void => {
   navigation.beforeUnload = undefined
   // The stop has no loader id. A request that went ahead, or an older traversal retained for a possible
   // cache restore, can't be identified by the stop of the frame's current navigation.
@@ -111,7 +117,8 @@ export const endRefusedNavigation = (state: State, navigation: NavigationEntry):
     state,
     navigation,
     { _tag: "Canceled", reason: "beforeunload" },
-    "cdp:Page.javascriptDialogClosed+Page.frameStoppedLoading"
+    "cdp:Page.javascriptDialogClosed+Page.frameStoppedLoading",
+    received
   )
 }
 
@@ -130,7 +137,7 @@ export const finishBeforeUnload = (state: State, attempt: BeforeUnloadAttempt, t
     return
   }
   if (navigation !== undefined && !navigation.ended) {
-    if (navigation.beforeUnload === "stopped") endRefusedNavigation(state, navigation)
+    if (navigation.beforeUnload === "stopped") endRefusedNavigation(state, navigation, confirmedAt)
     else navigation.beforeUnload = "dismissed"
   }
   refuseCloseRequests(state, initiator.page, attempt.closes, confirmedAt)
@@ -260,7 +267,7 @@ export const removeFrame = (
     }
     retireFrame(state, frame.page.context, frame.frameId)
     // A page's document ends with its target; a subframe's can outlive its target's events
-    if (frame.parent !== undefined) endRemovedDocument(state, frame)
+    if (frame.parent !== undefined) endRemovedDocument(state, frame, received)
     if (frame.document !== undefined) {
       for (const realm of frame.document.realms) removeRealm(state, realm, reason)
       state.documents.delete(frame.document.id)
@@ -337,9 +344,6 @@ export const commit = (
   evidence: string,
   received?: number | undefined
 ): DocumentEntry => {
-  if (navigation?.pendingCloses !== undefined && received !== undefined) {
-    refuseCloseRequests(state, frame.page, navigation.pendingCloses, received)
-  }
   holdForDocument(state, navigation)
   const old = frame.document
   // Releasing descendant responses during removal must not publish readiness for the document being replaced.
@@ -402,6 +406,7 @@ export const startNavigation = (
   url: string,
   kind: NavigationKind,
   sameDocument: boolean,
+  received: number,
   /**
    * Whether there is start evidence for URL-based matching and supersession. A commit seen
    * on its own can still match a loader from Page.navigate.
@@ -447,7 +452,8 @@ export const startNavigation = (
           state,
           pending,
           { _tag: "Superseded", by: pending.replacement?.first ?? navigation.id },
-          "cdp:Page.frameStartedNavigating"
+          "cdp:Page.frameStartedNavigating",
+          received
         )
       }
     }

@@ -2342,6 +2342,8 @@ export interface Page extends ReadonlyPage {
    *   out.
    * - A handler that decides `stay` fails the close with `CloseCanceled` once the browser has ended the close, and
    *   the page stays usable: another close or a navigation can follow at once.
+   * - On Chromium, a prompt can be shared with a navigation. If the prompt is accepted and the navigation
+   *   ends with the page still open, a refused close fails with `CloseCanceled`.
    * - Browsers prompt only once the user has interacted with the page, so a page nobody has touched closes at once.
    * - `Unsupported` on WebKit (`close.runBeforeUnload`).
    *

@@ -682,7 +682,13 @@ const resume = (session: ProtocolClient.Session, waiting: boolean) =>
   waiting ? Runtime.runIfWaitingForDebugger().pipe(Protocol.on(session), Effect.ignore) : Effect.void
 
 /** Installs a frame tree snapshot: the documents it shows, which the events after it build on. */
-const installTree = (state: State, target: TargetEntry, tree: Page.FrameTree, adopted: boolean): void => {
+const installTree = (
+  state: State,
+  target: TargetEntry,
+  tree: Page.FrameTree,
+  adopted: boolean,
+  received: number
+): void => {
   const visit = (node: Page.FrameTree, parent: FrameEntry | undefined) => {
     let frame = state.frames.get(node.frame.id)
     if (frame === undefined) {
@@ -711,7 +717,8 @@ const installTree = (state: State, target: TargetEntry, tree: Page.FrameTree, ad
           state,
           navigation,
           { _tag: "Committed", document: document.id, response: Option.fromUndefinedOr(navigation.documentHop) },
-          "cdp:Page.getFrameTree"
+          "cdp:Page.getFrameTree",
+          received
         )
       }
     }
@@ -991,7 +998,7 @@ const snapshot = Effect.fnUntraced(function*(
         result === undefined || target.ended || (gone !== undefined && Deferred.isDoneUnsafe(gone)) ||
         (target.kind === "page" && page?.ended)
       ) return state.buffer.flush
-      installTree(state, target, result.frameTree, adopted)
+      installTree(state, target, result.frameTree, adopted, received)
       if (page !== undefined && target.kind === "page") {
         if (failure._tag === "Some") {
           state.buffer.emit({ _tag: "PageInitializationFailed", page: page.id, description: failure.value.message })

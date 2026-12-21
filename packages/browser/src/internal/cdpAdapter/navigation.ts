@@ -96,7 +96,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         params.loaderId,
         params.url,
         navigationKind(params.navigationType),
-        isSameDocument(params.navigationType)
+        isSameDocument(params.navigationType),
+        received
       )
       const attempt = frame.beforeUnload
       if (!navigation.sameDocument && attempt !== undefined) {
@@ -105,7 +106,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         navigation.beforeUnload = "open"
       }
     })
-    .on(Page.frameStoppedLoading, (params, { state }) => {
+    .on(Page.frameStoppedLoading, (params, { state, received }) => {
       const frame = state.frames.get(params.frameId)
       if (frame === undefined) return
       // A frame stops loading once no navigation request is left on it, so one a newer navigation replaced has
@@ -114,7 +115,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // An error status with no body whose error page never committed ended its navigation too
       for (const navigation of Array.from(frame.navigations.values())) {
         if (navigation.beforeUnload === "dismissed") {
-          endRefusedNavigation(state, navigation)
+          endRefusedNavigation(state, navigation, received)
         } else if (navigation.beforeUnload === "open") {
           navigation.beforeUnload = "stopped"
         }
@@ -124,7 +125,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           state,
           navigation,
           { _tag: "Failed", error: navigation.failed, errorDocument: Option.none() },
-          "cdp:Page.frameStoppedLoading"
+          "cdp:Page.frameStoppedLoading",
+          received
         )
       }
     })
@@ -140,7 +142,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       // The document the frame leaves takes its unfinished load with it
       const left = frame.document?.loaderId
-      if (left !== undefined && left !== f.loaderId) endLeftDocument(state, frame, left)
+      if (left !== undefined && left !== f.loaderId) endLeftDocument(state, frame, left, received)
       const errorPage = f.url.startsWith("chrome-error://")
       // The error page of a navigation that already failed: its document, not a navigation of its own, which
       // would replace one started since
@@ -166,7 +168,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // replaced the navigations in flight, nor that it is a command's
       const navigation = state.navigations.get(f.loaderId) ??
         (restored ? restoredTraversal(frame, snapshot.url, mainContextUniqueId) : undefined) ??
-        startNavigation(state, frame, f.loaderId, snapshot.url, "crossDocument", false, false)
+        startNavigation(state, frame, f.loaderId, snapshot.url, "crossDocument", false, received, false)
       // Chromium shows an error status with no body as an error page, where Firefox and WebKit commit the empty
       // body: it is the response's document. It keeps the error page's URL, whose opaque origin is the one the
       // document has, so nothing reads the response's origin's storage in it
@@ -194,10 +196,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           ? { _tag: "Restored", document: document.id }
           : { _tag: "Committed", document: document.id, response: Option.fromUndefinedOr(navigation.documentHop) },
         "cdp:Page.frameNavigated",
+        received,
         restored ? restoreWorkers(state, target, document) : undefined
       )
     })
-    .on(Page.navigatedWithinDocument, (params, { state }) => {
+    .on(Page.navigatedWithinDocument, (params, { state, received }) => {
       const frame = state.frames.get(params.frameId)
       const document = frame?.document
       if (frame === undefined || document === undefined) return
@@ -212,7 +215,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           `same:${frame.frameId}:${params.url}:${Math.random()}`,
           params.url,
           via,
-          true
+          true,
+          received
         )
       }
       document.url = params.url
@@ -227,7 +231,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state,
         navigation,
         { _tag: "SameDocument", document: document.id, via },
-        "cdp:Page.navigatedWithinDocument"
+        "cdp:Page.navigatedWithinDocument",
+        received
       )
     })
     .on(Page.documentOpened, (params, { state }) => {

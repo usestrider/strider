@@ -1005,16 +1005,27 @@ describe("CDP beforeunload refusal", () => {
       yield* Deferred.succeed(resume, undefined)
       yield* state.buffer.flush
       const document = joined.frame.document
-      joined.status = 204
+      const request = { loaderId: joined.loaderId, requestId: joined.loaderId, type: "Document" }
+      apply("Network.requestWillBeSent", { ...sent(joined.url), ...request }, 9)
+      apply("Network.responseReceived", {
+        ...landed,
+        ...request,
+        hasExtraInfo: false,
+        response: { ...landed.response, url: joined.url, status: 204, statusText: "No Content" }
+      }, 10)
       apply("Network.loadingFailed", {
-        requestId: joined.loaderId,
+        ...request,
         timestamp: 1,
-        type: "Document",
         errorText: "net::ERR_ABORTED",
         canceled: true
-      }, 9)
+      }, 11)
       yield* state.buffer.flush
-      assert.deepStrictEqual(outcomes().at(-1), [joined.id, { _tag: "NoContent", status: 204, response: Option.none() }])
+      assert.isDefined(joined.documentHop)
+      assert.deepStrictEqual(outcomes().at(-1), [joined.id, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.fromUndefinedOr(joined.documentHop)
+      }])
       assert.isTrue(yield* Deferred.isDone(refusal))
       assert.isUndefined(page.closeRequested)
       assert.strictEqual(joined.frame.document, document)
@@ -6093,7 +6104,7 @@ describe("CDP operations during held fact delivery", () => {
         yield* drain
         assert.isUndefined(finding.pollUnsafe())
         const url = "https://example.test"
-        const navigation = Tree.startNavigation(state, document.frame, "next", url, "crossDocument", false)
+        const navigation = Tree.startNavigation(state, document.frame, "next", url, "crossDocument", false, 0)
         Tree.removeRealm(state, realm, new Target.RealmDestroyed({}))
         Tree.commit(
           state,
@@ -7928,7 +7939,8 @@ describe("CDP navigation failures without a request record", () => {
         "L1",
         `${origin}/document`,
         "crossDocument",
-        false
+        false,
+        0
       )
       const other: State.TargetEntry = {
         ...target,
@@ -7955,7 +7967,8 @@ describe("CDP navigation failures without a request record", () => {
         "L1",
         `${origin}/document`,
         "crossDocument",
-        false
+        false,
+        0
       )
       const handlers = Network.register(Kit.handlers<State.Event>())
       const event = { state, target, received: 0 }
@@ -8806,9 +8819,17 @@ describe("CdpAdapter state", () => {
       )
       const url = "http://example.test/fixture?html=Arrived"
       const reserved = Kit.expect(state.ids, frame.expected, url)
-      const first = Tree.startNavigation(state, frame, "slow", "http://example.test/slow-page", "crossDocument", false)
+      const first = Tree.startNavigation(
+        state,
+        frame,
+        "slow",
+        "http://example.test/slow-page",
+        "crossDocument",
+        false,
+        0
+      )
       assert.notStrictEqual(first.id, reserved)
-      const own = Tree.startNavigation(state, frame, "goto", url, "crossDocument", false)
+      const own = Tree.startNavigation(state, frame, "goto", url, "crossDocument", false, 0)
       assert.strictEqual(own.id, reserved)
       const document = Tree.commit(
         state,
@@ -8822,7 +8843,8 @@ describe("CdpAdapter state", () => {
         state,
         own,
         { _tag: "Committed", document: document.id, response: Option.none() },
-        "test"
+        "test",
+        0
       )
       yield* state.buffer.flush
       const ends = facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === reserved)

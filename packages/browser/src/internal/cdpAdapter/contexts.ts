@@ -56,7 +56,7 @@ import { endNavigation } from "./tree.ts"
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
-    .on(BrowserCdp.downloadWillBegin, (params, { state }) => {
+    .on(BrowserCdp.downloadWillBegin, (params, { state, received }) => {
       const frame = frameOf(state, params.frameId)
       // A frame that has ended still names its context, which the download's end is waited for by
       const context = frame?.page.context ?? state.retiredFrames.get(params.frameId)
@@ -87,7 +87,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             state,
             navigation,
             { _tag: "Download", download: Option.some(download.id) },
-            "cdp:Browser.downloadWillBegin"
+            "cdp:Browser.downloadWillBegin",
+            received
           )
         }
       }
