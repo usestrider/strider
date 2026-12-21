@@ -1,0 +1,110 @@
+import { execFileSync } from "node:child_process"
+import * as fs from "node:fs"
+import * as os from "node:os"
+import * as path from "node:path"
+import { afterAll, beforeAll, describe, expect, it } from "vitest"
+// oxlint-disable-next-line effect/no-js-extension-imports -- a plain JavaScript module
+import { index } from "../src/index.mjs"
+
+const repo = path.resolve(import.meta.dirname, "../../../..")
+const website = path.join(repo, "website")
+const fixture = path.join(import.meta.dirname, "fixtures/reference")
+let root: string
+let html: string
+let indexText: string
+beforeAll(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "strider-reference-"))
+  fs.mkdirSync(path.join(root, "src/pages"), { recursive: true })
+  fs.mkdirSync(path.join(root, "node_modules"))
+  for (
+    const name of Object.keys(JSON.parse(fs.readFileSync(path.join(website, "package.json"), "utf8")).dependencies)
+  ) {
+    const link = path.join(root, "node_modules", name)
+    fs.mkdirSync(path.dirname(link), { recursive: true })
+    fs.symlinkSync(path.join(website, "node_modules", name), link, "dir")
+  }
+  const site = path.join(root, "website/src")
+  for (const dir of ["components", "features"]) {
+    fs.cpSync(path.join(website, "src", dir), path.join(site, dir), { recursive: true })
+  }
+  const tools = path.join(root, "packages/tools/docs/src")
+  fs.mkdirSync(tools, { recursive: true })
+  fs.copyFileSync(path.join(repo, "packages/tools/docs/src/labels.ts"), path.join(tools, "labels.ts"))
+  fs.writeFileSync(
+    path.join(root, "package.json"),
+    JSON.stringify({
+      name: "fixture",
+      version: "0.0.0",
+      type: "module",
+      exports: { ".": "./src/index.ts", "./Policy": "./src/Policy.ts" }
+    })
+  )
+  fs.writeFileSync(path.join(root, "tsconfig.json"), JSON.stringify({ include: ["src/Policy.ts"] }))
+  fs.copyFileSync(path.join(fixture, "Policy.ts.txt"), path.join(root, "src/Policy.ts"))
+  fs.writeFileSync(path.join(root, "src/index.ts"), "// @barrel:\nexport * as Policy from \"./Policy.ts\"\n")
+  index(root)
+  indexText = fs.readFileSync(path.join(root, "INDEX.md"), "utf8")
+
+  // Use the production TypeDoc extractor and render the same collection and components as a module page.
+  const data = path.join(root, "data")
+  execFileSync(process.execPath, [
+    "--input-type=module",
+    "-e",
+    "import { apiReference } from \"./packages/tools/docs/src/api-reference.mjs\"; await apiReference(...process.argv.slice(1))",
+    repo,
+    root,
+    path.join(data, "fixture")
+  ], { cwd: repo })
+  fs.writeFileSync(
+    path.join(root, "astro.config.mjs"),
+    `
+    import expressiveCode from "astro-expressive-code"
+    export default {
+      integrations: [expressiveCode()],
+      vite: { resolve: { alias: { site: ${JSON.stringify(site)} } } }
+    }
+  `
+  )
+  fs.writeFileSync(
+    path.join(root, "src/content.config.ts"),
+    `
+    import { defineCollection } from "astro:content"
+    import { referenceLoader } from "site/features/reference/loader.ts"
+    export const collections = { reference: defineCollection({ loader: referenceLoader() }) }
+  `
+  )
+  fs.copyFileSync(path.join(fixture, "page.astro"), path.join(root, "src/pages/index.astro"))
+  execFileSync(process.execPath, [path.join(website, "node_modules/astro/bin/astro.mjs"), "build"], {
+    cwd: root,
+    env: { ...process.env, STRIDER_REFERENCE_DATA: data }
+  })
+  html = fs.readFileSync(path.join(root, "dist/index.html"), "utf8")
+}, 30_000)
+afterAll(() => fs.rmSync(root, { recursive: true, force: true }))
+
+describe("release labels in the generated reference", () => {
+  it("lists a tagged inline option and its stability in INDEX.md", () => {
+    expect(indexText.split("\n").filter((line) => line.includes("trace"))).toContainEqual(
+      expect.stringContaining("experimental")
+    )
+  })
+
+  it("gives a tagged inline option a direct anchor with its own stability", () => {
+    const option = html.match(/<section\b[^>]*id="[^"]*trace"[^>]*>([\s\S]*?)<\/header>/i)
+    expect(option?.[1]).toContain("experimental")
+  })
+
+  it("distinguishes the stability, deprecation and Effect label of a value from its same-named type", () => {
+    const details = html.match(/<main>[\s\S]*?<details\b[^>]*>([\s\S]*?)<\/details>/)?.[1]
+    expect(details).toContain("experimental")
+    expect(details).toContain("1.2.0")
+    expect(details).toContain("readOutcome")
+    expect(details).toContain("effect/FileSystem")
+  })
+
+  it("makes the labelled declaration and option reachable by name in filtered results", () => {
+    const nav = html.match(/<nav>([\s\S]*?)<\/nav>/)?.[1]
+    expect(nav).toMatch(/href="[^"]*#Outcome"/)
+    expect(nav).toMatch(/href="[^"]*#[^"]*trace"/i)
+  })
+})

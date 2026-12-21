@@ -1,0 +1,37 @@
+/**
+ * A module with mixed stability.
+ *
+ * @stability unstable
+ * @since 0.1.0
+ */
+
+/**
+ * Provides the backend.
+ *
+ * @stability unstable
+ */
+export const layer = (options?: {
+  /**
+   * Record a trace.
+   *
+   * @stability experimental
+   */
+  readonly trace?: boolean
+}): boolean => options?.trace === true
+
+/**
+ * Reasons a run ended.
+ *
+ * @see [Open output](https://usestrider.dev/docs/versioning#open-outputs)
+ * @stability unstable
+ */
+export type Outcome = "closed" | "failed"
+
+/**
+ * Reads the outcome.
+ *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/FileSystem`
+ * @deprecated Since 1.2.0: Use readOutcome instead.
+ * @stability experimental
+ */
+export const Outcome = "closed"
