@@ -307,21 +307,29 @@ export const navigationHint = (
 }
 
 /**
- * Which of the navigations reported in a frame since its command was sent the command started: for a command to a
- * URL, the one first seen going to it, compared without the fragment a request never carries; for a reload or a
- * traversal, which name no URL, the only one, if only one was. None where that isn't plain, as when another
- * navigation of the frame started meanwhile.
+ * The navigation a navigation command still unanswered started, where nothing else could have: the one navigation
+ * first reported in its frame since the command was sent, when it was the only one and was first seen going to
+ * `expected`, compared without the fragment a request never carries. None for a command with no URL to compare, as a
+ * traversal's. The caller also checks that no other navigation command was in flight in the frame meanwhile; no
+ * backend's protocol ties a navigation to its command before the reply, so a navigation that passes both checks
+ * could still be the page's own, started at the same URL.
  */
 export const commandsNavigation = (
   since: ReadonlyArray<Model.ReportedNavigation>,
-  url: Option.Option<Url.Url>
+  expected: Option.Option<string>
 ): Option.Option<PageNavigation.Id> => {
-  if (Option.isNone(url)) return since.length === 1 ? Option.some(since[0]!.navigation) : Option.none()
+  if (Option.isNone(expected) || since.length !== 1) return Option.none()
   const comparable = (raw: string) => Urls.sent(URL.parse(raw)?.href ?? raw)
-  const target = comparable(url.value)
-  const matching = since.filter((each) => comparable(each.url) === target)
-  return matching.length === 1 ? Option.some(matching[0]!.navigation) : Option.none()
+  return comparable(since[0]!.url) === comparable(expected.value) ? Option.some(since[0]!.navigation) : Option.none()
 }
+
+/** The URL of a page's or a frame's current document, if it has one. */
+const documentUrl = Effect.fnUntraced(function*(model: Model.Model, navigable: Target.NavigableId) {
+  const id = yield* model.documentOf(navigable)
+  if (Option.isNone(id)) return Option.none<string>()
+  const document = model.document(id.value)
+  return Option.isSome(document) ? Option.some<string>((yield* document.value.state.get).url) : Option.none<string>()
+})
 
 /**
  * Waits for a navigation the adapter started, then for `waitUntil` on the document it committed. A frame's
@@ -336,7 +344,8 @@ export const navigateIn = <E>(
     outcomeScope: Scope.Scope
   ) => Effect.Effect<Option.Option<PageNavigation.Id>, Target.TargetGone | E | Deadline.Timeout>,
   waitUntil: PageNavigation.LoadState,
-  accept: ReadonlyArray<typeof NavigationOptions.GotoAccept.Type> = []
+  accept: ReadonlyArray<typeof NavigationOptions.GotoAccept.Type> = [],
+  reloads = false
 ) => {
   const model = target.runtime.model
   return Effect.gen(function*() {
@@ -355,18 +364,26 @@ export const navigateIn = <E>(
       }
     }
     // The command that starts it is bounded too: a browser that never answers it can't keep the caller waiting.
-    // Chromium and Firefox answer only once the response comes, so the reply's navigation id may never arrive; a
-    // navigation reported in the frame since the command was sent is named only where it is plainly the command's
+    // Chromium and Firefox answer only once the response comes, and nothing before the reply ties a navigation to
+    // the command, so a navigation reported in the frame meanwhile is named only where nothing else Strider sent
+    // could have started it (`commandsNavigation`)
+    // Where the command should go: a goto's URL, or the document a reload reloads; a traversal's is unknown
+    const reloaded = reloads ? yield* documentUrl(model, target.navigable) : Option.none<string>()
+    const expected = Option.isSome(url) ? Option.some<string>(url.value) : reloaded
     const before = model.reportedSequence()
+    const command = model.navigationCommand(target.navigable)
     const unanswered = (): Operation.TimeoutHint => {
       const since = model.reportedNavigations(target.navigable).filter((each) => each.sequence > before)
-      const own = commandsNavigation(since, url)
+      const own = command.overlapped() ? Option.none() : commandsNavigation(since, expected)
       return Option.isSome(own)
         ? stageOf(own.value)
         : Option.some("The browser didn't answer the navigation before the deadline; it may have started")
     }
     record.markSent()
-    const started = yield* record.bound(record.waitingOn(unanswered, start(id, yield* Effect.scope)), unanswered)
+    const started = yield* record.bound(
+      record.waitingOn(unanswered, start(id, yield* Effect.scope)).pipe(Effect.ensuring(Effect.sync(command.end))),
+      unanswered
+    )
     if (Option.isNone(started)) return Option.none<PageNavigation.PageNavigation>()
     record.markConfirmed()
     const navigation = yield* model.navigation(started.value)
@@ -863,7 +880,9 @@ export const make = (owner: PageOwner): Page.Page => {
               Effect.map(Option.some),
               Effect.mapError((error) => failure("Page.reload", id, error))
             ),
-          waitUntil
+          waitUntil,
+          [],
+          true
         ).pipe(Effect.map(Option.getOrThrow))),
     back: (options) =>
       withWaitUntil("Page.back", options, "commit", (waitUntil) =>

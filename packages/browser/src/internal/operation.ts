@@ -265,18 +265,22 @@ export class Record implements Operation.Operation {
   readonly clock: BrowserClock.BrowserClock
   /** The URL the operation was asked to load, as the diagnostics preset showed it when the operation opened. */
   readonly url: Option.Option<string>
+  /** The diagnostics preset in force when the operation opened, which a hint noted from a step renders under. */
+  readonly preset: Diagnostics.Preset
   constructor(
     name: string,
     id: Diagnostics.OperationId,
     budget: Budget,
     clock: BrowserClock.BrowserClock,
-    url: Option.Option<string> = Option.none()
+    url: Option.Option<string> = Option.none(),
+    preset: Diagnostics.Preset = "strict"
   ) {
     this.name = name
     this.id = id
     this.budget = budget
     this.clock = clock
     this.url = url
+    this.preset = preset
   }
 
   /** Active writes have no reply yet; merely running steps do not hold an overlap open. */
@@ -388,7 +392,7 @@ export class Record implements Operation.Operation {
    * A call the browser left unanswered at the deadline `at`: its `Timeout`'s hint, which this operation's and its
    * enclosing operations' `Timeout`s take where their callers give none. An enclosing operation with a later deadline
    * didn't end with the call, so it takes the hint only at its own deadline. A hint in both presets keeps both, so
-   * an enclosing operation's `Timeout` renders it under whichever preset reads it.
+   * an enclosing operation's `Timeout` takes the rendering for its own preset (`preset`), in its hint and message.
    */
   noteUnanswered(hint: TimeoutHint, at: MonotonicInstant.MonotonicInstant = this.budget.at): void {
     if (at >= this.budget.at) this.unanswered = { hint, at }
@@ -489,9 +493,13 @@ export class Record implements Operation.Operation {
    * browser left unanswered at the deadline (`noteUnanswered`), which says what the operation was waiting on.
    */
   timeout(given: TimeoutHint, phase?: Phase): Deadline.Timeout {
-    const hint = "preset" in given || Option.isSome(given) || this.unanswered === undefined
+    // A hint noted from a step renders under this operation's own preset, which may be stricter than the step's
+    const noted = this.unanswered?.hint
+    const hint: TimeoutHint = "preset" in given || Option.isSome(given) || noted === undefined
       ? given
-      : this.unanswered.hint
+      : "preset" in noted
+      ? { preset: this.preset, values: noted.values }
+      : noted
     const last = Option.fromNullishOr(this.history.at(-1))
     const timeout = new Deadline.Timeout({
       operation: this.name,
@@ -659,10 +667,9 @@ export const start = (name: string, attributes?: Spans.Options["attributes"]): E
   Effect.gen(function*() {
     const clock = yield* Effect.service(BrowserClock.CurrentClock)
     const full = attributes?.["url.full"]
-    const url = typeof full === "string"
-      ? Option.some(Spans.redactUrl(full, yield* Diagnostics.CurrentPreset))
-      : Option.none()
-    return new Record(name, operationId(), yield* budget, clock, url)
+    const preset = yield* Diagnostics.CurrentPreset
+    const url = typeof full === "string" ? Option.some(Spans.redactUrl(full, preset)) : Option.none()
+    return new Record(name, operationId(), yield* budget, clock, url, preset)
   })
 
 /**

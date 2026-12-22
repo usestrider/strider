@@ -700,6 +700,12 @@ export interface ReportedNavigation {
   readonly sequence: number
 }
 
+/** A navigation command in flight in a page or a frame (`Model.navigationCommand`). */
+export interface NavigationCommand {
+  readonly overlapped: () => boolean
+  readonly end: () => void
+}
+
 export interface Model {
   /** Owns background cleanup until the connection ends. */
   readonly scope: Scope.Scope
@@ -761,19 +767,26 @@ export interface Model {
   /** How far a navigation got, until it is forgotten, or the oldest are dropped past the model's bound. */
   readonly progress: (id: PageNavigation.Id) => Option.Option<NavigationProgress>
   /**
-   * The navigation the browser most recently reported first in a page or a frame, by its start or a request or pause
-   * that names it, until the navigable goes. A later report of an earlier navigation, such as a redirect's next
-   * request, doesn't make it the latest.
+   * The navigation the browser most recently reported for the first time in a page or a frame, by its start or a
+   * request or pause that names it, until the navigable goes. A navigation counts only at its first report, so a
+   * later request of one the model has seen, such as a redirect's, doesn't make it the latest; one seen so long ago
+   * that the model has dropped it would count again.
    */
   readonly latestNavigation: (navigable: Target.NavigableId) => Option.Option<PageNavigation.Id>
   /**
-   * The last few navigations the browser reported in a page or a frame, in the order first reported, until the
-   * navigable goes. Nothing ties one to the command that started it; a caller that compares sequences only learns
-   * that it was reported after a given point.
+   * The last two navigations first reported in a page or a frame, oldest first, until the navigable goes: enough to
+   * tell whether exactly one was reported after a given sequence. Nothing in it ties a navigation to the command
+   * that started it.
    */
   readonly reportedNavigations: (navigable: Target.NavigableId) => ReadonlyArray<ReportedNavigation>
   /** The sequence of the navigation most recently reported in any navigable; 0 before any. */
   readonly reportedSequence: () => number
+  /**
+   * Notes a navigation command this connection sends in a page or a frame, until its `end`, at its reply or exit.
+   * `overlapped` says whether another of the connection's navigation commands in that navigable was in flight at any
+   * point since this one was sent.
+   */
+  readonly navigationCommand: (navigable: Target.NavigableId) => NavigationCommand
   /** Forgets a navigation, and its progress, once its caller has its outcome. */
   readonly forget: (id: PageNavigation.Id) => Effect.Effect<void>
   /** Where a pointer guard's verdict arrives, by the token the action armed it with (`Adapter.guardVerdicts`). */
@@ -918,6 +931,7 @@ export const make = Effect.fnUntraced(function*() {
         latestNavigation: fold.latestNavigation,
         reportedNavigations: fold.reportedNavigations,
         reportedSequence: fold.reportedSequence,
+        navigationCommand: fold.navigationCommand,
         forget: fold.forget,
         guardVerdict: fold.guardVerdict,
         forgetGuard: fold.forgetGuard,
