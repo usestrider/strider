@@ -137,6 +137,25 @@ describe("connecting to a Chromium that has a service worker", () => {
   }
 
   it.live(
+    "a service worker a page of the connection registers activates",
+    () =>
+      Effect.gen(function*() {
+        const origin = yield* serve
+        const { endpoint } = yield* startable.start
+        const attached = Chromium.layerConnect(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
+        const browser = Context.get(yield* Layer.build(attached).pipe(Effect.timeout("3 seconds")), Browser.Browser)
+        const context = yield* browser.defaultContext.control
+        const page = yield* context.newPage
+        yield* page.goto(origin, { waitUntil: "load" })
+        const ready = yield* page.evaluateInMainWorld(() =>
+          navigator.serviceWorker.register("/sw.js").then(() => navigator.serviceWorker.ready).then(() => "ready")
+        ).pipe(Effect.timeoutOption("5 seconds"))
+        assert.deepStrictEqual(ready, Option.some("ready"), "the service worker never activated")
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    60_000
+  )
+
+  it.live(
     "ends an already-running service worker attached at connect once unregistered",
     () =>
       Effect.gen(function*() {
