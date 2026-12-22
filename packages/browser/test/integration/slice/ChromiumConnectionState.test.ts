@@ -7,8 +7,10 @@ import { Debugger, Runtime, Target } from "@usestrider/browser/cdp"
 import { Chromium } from "@usestrider/browser/chromium"
 import { CdpConnection, Protocol, Transport } from "@usestrider/browser/protocol"
 import * as Context from "effect/Context"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
+import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
@@ -38,6 +40,11 @@ const serve = Effect.acquireRelease(
       if (request.url === "/declarations-sw.js") {
         response.writeHead(200, { "content-type": "text/javascript" })
         response.end("function declared() {}")
+        return
+      }
+      if (request.url === "/null-version.js") {
+        response.writeHead(200, { "content-type": "text/javascript" })
+        response.end("function serviceWorker() {}\nserviceWorker = null")
         return
       }
       if (request.url === "/named-entry.js") {
@@ -388,16 +395,19 @@ describe("connecting to a Chromium that has a service worker", () => {
     )
   }
 
-  for (const collectScript of [false, true]) {
+  for (
+    const [script, title] of [
+      ["/sw.js", "ends an already-running service worker attached at connect once unregistered"],
+      ["/empty-sw.js", "ends an unregistered worker when Chromium collected its script before connect"],
+      ["/null-version.js", "ends an existing worker or warns if its version is still null after its script loaded"]
+    ] as const
+  ) {
     it.live(
-      collectScript
-        ? "ends an unregistered worker when Chromium collected its script before connect"
-        : "ends an already-running service worker attached at connect once unregistered",
+      title,
       () =>
         Effect.gen(function*() {
           const origin = yield* serve
           const { endpoint } = yield* startable.start
-          const script = collectScript ? "/empty-sw.js" : "/sw.js"
           const created = yield* raw(endpoint, [{ method: "Target.createTarget", params: { url: "about:blank" } }])
           const registered = yield* raw(endpoint, [
             { method: "Target.attachToTarget", params: { targetId: created[0].targetId, flatten: true } },
@@ -414,7 +424,7 @@ describe("connecting to a Chromium that has a service worker", () => {
             }
           ])
           assert.strictEqual(registered[3].result.value, "ready", "the service worker is active")
-          if (collectScript) {
+          if (script === "/empty-sw.js") {
             // Nothing retains the empty script. Collect it before the connection enables Debugger on this worker.
             const [{ targetInfos }] = yield* raw(endpoint, [{ method: "Target.getTargets" }])
             const target = targetInfos.find((info: { url: string }) => info.url === `${origin}/empty-sw.js`)
@@ -426,7 +436,20 @@ describe("connecting to a Chromium that has a service worker", () => {
             assert.deepStrictEqual(collected, {})
           }
           const attached = Chromium.layerConnect(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
-          const browser = Context.get(yield* Layer.build(attached).pipe(Effect.timeout("3 seconds")), Browser.Browser)
+          const warning = yield* Deferred.make<void>()
+          const loggers = yield* Logger.CurrentLoggers
+          const logger = Logger.make((entry) => {
+            if (entry.logLevel === "Warn" && /service worker|redundan/i.test(String(entry.message))) {
+              Deferred.doneUnsafe(warning, Effect.void)
+            }
+          })
+          const browser = Context.get(
+            yield* Layer.build(attached).pipe(
+              Effect.provideService(Logger.CurrentLoggers, new Set([...loggers, logger])),
+              Effect.timeout("3 seconds")
+            ),
+            Browser.Browser
+          )
           const workers = yield* browser.defaultContext.workers
           assert.lengthOf(workers, 1, "the connection lists it")
           const unregistered = yield* raw(endpoint, [
@@ -441,9 +464,13 @@ describe("connecting to a Chromium that has a service worker", () => {
             }
           ])
           assert.strictEqual(unregistered[1].result.value, true, "the service worker was unregistered")
+          const closed = workers[0]!.closed
+          const outcome = script === "/null-version.js" ? Effect.raceFirst(closed, Deferred.await(warning)) : closed
           assert(
-            Option.isSome(yield* workers[0]!.closed.pipe(Effect.timeoutOption("5 seconds"))),
-            "the unregistered service worker attached at connect is still running"
+            Option.isSome(yield* outcome.pipe(Effect.timeoutOption("5 seconds"))),
+            script === "/null-version.js"
+              ? "the worker is still running and Strider never warned that its redundancy watch could not be installed"
+              : "the unregistered service worker attached at connect is still running"
           )
         }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
       60_000
