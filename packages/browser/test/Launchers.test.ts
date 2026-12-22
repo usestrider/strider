@@ -47,11 +47,37 @@ import * as Fake from "../src/internal/fake.ts"
 import * as FirefoxLauncher from "../src/internal/firefoxLauncher.ts"
 import * as GVariant from "../src/internal/gvariant.ts"
 import * as Launch from "../src/internal/launch.ts"
+import * as LaunchOptions from "../src/internal/launchOptions.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as WebKitAutomation from "../src/internal/webkitAutomation.ts"
 import * as SocketConnector from "../src/protocol/SocketConnector.ts"
 import * as Transport from "../src/protocol/Transport.ts"
 import type * as UserContext from "../src/UserContext.ts"
+
+it("classifies the launch settings that a host fetch cannot reproduce", () => {
+  const options = { executablePath: "/browser", env: {} }
+  assert.strictEqual(LaunchOptions.networkPolicy("Chromium", options), "direct")
+  assert.strictEqual(
+    LaunchOptions.networkPolicy("Chromium", { ...options, args: ["--host-resolver-rules=MAP example.test 127.0.0.1"] }),
+    "unverified"
+  )
+  assert.strictEqual(
+    LaunchOptions.networkPolicy("Chromium", { ...options, args: ["--ignore-certificate-errors"] }),
+    "tls"
+  )
+  assert.strictEqual(
+    LaunchOptions.networkPolicy("Firefox", options, { "network.proxy.type": 1, "network.proxy.http": "proxy.test" }),
+    "proxy"
+  )
+  assert.strictEqual(
+    LaunchOptions.networkPolicy("Firefox", options, { "network.trr.mode": 3 }),
+    "unverified"
+  )
+  assert.strictEqual(
+    LaunchOptions.networkPolicy("WebKit", { ...options, env: { HTTPS_PROXY: "http://proxy.test:8080" } }),
+    "proxy"
+  )
+})
 
 /** A child process's argument or environment value as the test wrote it. */
 const plain = (word: CommandLine.Word): string => Redacted.isRedacted(word) ? Redacted.value(word) : word

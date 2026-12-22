@@ -28,12 +28,17 @@
 import * as Effect from "effect/Effect"
 import type * as FileSystem from "effect/FileSystem"
 import * as Headers from "effect/http/Headers"
+import type * as HttpClient from "effect/http/HttpClient"
+import type * as HttpClientError from "effect/http/HttpClientError"
 import type * as HttpClientRequest from "effect/http/HttpClientRequest"
+import type * as HttpClientResponse from "effect/http/HttpClientResponse"
 import type * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Option from "effect/Option"
 import * as Predicate from "effect/Predicate"
 import type * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
+import type * as Scope from "effect/Scope"
+import type * as CookieJar from "./CookieJar.ts"
 import type * as Deadline from "./Deadline.ts"
 import type * as Declaration from "./Declaration.ts"
 import * as Diagnostics from "./Diagnostics.ts"
@@ -42,6 +47,7 @@ import type * as Har from "./Har.ts"
 import * as HarReplay from "./internal/harReplay.ts"
 import * as ReasonCause from "./internal/reasonCause.ts"
 import * as RouteDecision from "./internal/routeDecision.ts"
+import * as RouteFetch from "./internal/routeFetch.ts"
 import type * as NetworkRequest from "./NetworkRequest.ts"
 import type * as NetworkResponse from "./NetworkResponse.ts"
 import * as Reason from "./Reason.ts"
@@ -149,6 +155,100 @@ export interface Paused {
 export interface RequestPhase extends Paused {
   readonly phase: "request"
 }
+
+/**
+ * Settings for the separate host request made by {@link fetch}.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface FetchOptions {
+  /**
+   * Changes the host request after it has the paused request's method, headers and effective body. Use
+   * Effect's request combinators to change the URL, method, headers or body.
+   *
+   * @default use the effective paused request
+   */
+  readonly change?: ((request: HttpClientRequest.HttpClientRequest) => HttpClientRequest.HttpClientRequest) | undefined
+  /**
+   * How many redirects to follow. Zero returns the first redirect response. A positive limit fails
+   * with `RouteError` if the last allowed hop redirects again.
+   *
+   * @default 20
+   */
+  readonly maxRedirects?: number | undefined
+  /**
+   * Whether the supplied client's response body still uses the server's content coding. Use `"encoded"`
+   * for clients that return compressed bytes, which the response keeps with their `Content-Encoding`, and which
+   * `fulfill` gives the page decoded. For a decoded body with a content coding, the returned response drops the
+   * original `Content-Encoding` and `Content-Length` headers, which would otherwise have it decoded again.
+   *
+   * @default "decoded", as with a platform Fetch client that decodes compressed responses
+   */
+  readonly responseBodyEncoding?: "decoded" | "encoded" | undefined
+}
+
+/**
+ * Sends a separate HTTP request from the program while the browser request stays paused for your decision.
+ *
+ * **Details**
+ *
+ * The supplied Effect `HttpClient` shares cookies with the context on every hop. A `Cookie` header set by
+ * `change` applies before the first redirect, and redirect destinations get cookies from the jar. Authorization
+ * is removed on cross-origin redirects. Configured website credentials answer one Basic challenge within
+ * their origin scope. Redirects resolve `Location` against the previous URL and preserve its resolved query.
+ * Other challenges and HTTP error statuses are returned as responses.
+ *
+ * **Gotchas**
+ *
+ * Supply a client that exposes each HTTP exchange, without rewriting the URL, following redirects, or filtering statuses.
+ * This operation selects manual redirects for `FetchHttpClient`. Configure any transport retries on the
+ * supplied client, and use a replayable request body if a redirect or a challenge can re-send it.
+ * Set `responseBodyEncoding: "encoded"` when the client returns compressed bytes. A platform Fetch client
+ * that decompresses the body uses the default `"decoded"`, so fulfillment sends the decoded bytes with matching headers.
+ * `fulfill` reads the response's body whole before it answers the browser, so the browser receives nothing until
+ * the body has ended.
+ * The response body is available until the caller's scope or the handler ends, whichever comes first.
+ * The program's request runs outside browser routes, cache, service workers and recordings. Contexts with
+ * configured proxies, custom TLS or launch settings that change routing, name resolution or trust, or with
+ * inherited settings Strider cannot verify, fail with `Unsupported` before sending. The launch check includes
+ * arguments, preferences and the process environment. The route needs access to the context's cookie jar. On
+ * stock WebKit, cookie sharing uses the cookies that the jar can read from open pages.
+ *
+ * **Example** (Answering with a response fetched by the program)
+ *
+ * ```ts import.meta.vitest
+ * import { Page, Route } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ * import { FetchHttpClient, HttpServerResponse } from "effect/http"
+ *
+ * const proxyApi = Effect.fn("proxyApi")(function*(page: Page.Page) {
+ *   yield* page.route(
+ *     "https://app.example.com/api/**",
+ *     (paused) =>
+ *       Route.fetch(paused).pipe(
+ *         Effect.flatMap((response) =>
+ *           Route.fulfill(HttpServerResponse.fromClientResponse(response))
+ *         )
+ *       )
+ *   ).pipe(Effect.provide(FetchHttpClient.layer))
+ * })
+ * ```
+ *
+ * @see {@link fulfill} to answer the browser request with the fetched response
+ * @stability unstable
+ * @category operations
+ * @since 0.1.0
+ */
+export const fetch: (
+  paused: RequestPhase,
+  options?: FetchOptions
+) => Effect.Effect<
+  HttpClientResponse.HttpClientResponse,
+  RouteError | CookieJar.CookieJarError | Target.TargetGone | Deadline.Timeout | HttpClientError.HttpClientError,
+  HttpClient.HttpClient | Scope.Scope
+> = RouteFetch.fetch
 
 /**
  * A request paused when its response starts, before the page sees it.
@@ -440,6 +540,14 @@ export const continueWith: {
  * response has no body and no `Content-Length`. The response to a `HEAD` request keeps the `Content-Length` of
  * its body, given or measured, and is sent without the body. A fulfilled cross-origin response needs CORS
  * headers, as the server's would.
+ *
+ * A `Content-Encoding` header says the body is encoded: the page receives the decoded content, with the headers as
+ * given, on every backend. Chromium and stock WebKit deliver a fulfilled body as it is, so on those Strider decodes
+ * `gzip`, `x-gzip`, `deflate`, `br`, and `zstd` (where the program's Node.js has it) before answering, several in
+ * the reverse of the order they are listed; a body whose codings include any other goes to the page as given. A
+ * body that doesn't decode fails the page's request, as it does on Firefox, except at the `response` phase on stock
+ * WebKit, which can't fail a request there, so the page receives the body as given. A response without a body,
+ * an empty one or one whose status has none (1xx, 204, 304), has nothing to decode and goes as given.
  *
  * The page reads the response's status text as given. Without one, it reads the status's standard reason phrase
  * (`Unprocessable Content` for 422), or `Unknown` for a status with none, such as 430. Any status from 100 to
@@ -830,13 +938,13 @@ export type RouteErrorReason = typeof RouteErrorReason.Type
 const RouteErrorTypeId = "~@usestrider/browser/Route/RouteError"
 
 /**
- * Error for a route that couldn't be registered, or a body a handler couldn't read.
+ * Error from registering a route, reading an intercepted body, or preparing or redirecting a host fetch.
  *
  * **Details**
  *
  * `pattern`, pattern-validation `InvalidInput` hints, and the `browser.route.pattern` span and trace attribute follow
  * `Diagnostics.CurrentPreset`—read at registration time for registration failures and spans, at body-read time when
- * `requestBody` or `responseBody` fails, and at `exportTrace` time for exported traces. Under `"strict"`, credentials,
+ * `requestBody`, `responseBody` or `fetch` fails, and at `exportTrace` time for exported traces. Under `"strict"`, credentials,
  * query values, fragments, `data:` payloads, unparseable strings, non-hierarchical `URLPattern` objects, and `RegExp`
  * patterns are redacted or withheld.
  *

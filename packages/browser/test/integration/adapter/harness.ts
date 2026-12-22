@@ -16,6 +16,7 @@ import * as https from "node:https"
 import type * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
+import { gzipSync } from "node:zlib"
 import type * as Browser from "../../../src/Browser.ts"
 import type * as Deadline from "../../../src/Deadline.ts"
 import type * as Adapter from "../../../src/internal/adapter.ts"
@@ -265,16 +266,23 @@ const routes: Record<string, Route> = {
   },
   // The request as the site saw it: method, URL, headers and body
   "/echo": (request, response) => {
+    const compressed = new URL(request.url ?? "/", "http://site").searchParams.get("encoding") === "gzip"
     const chunks: Array<Buffer> = []
     request.on("data", (chunk: Buffer) => chunks.push(chunk))
     request.on("end", () => {
-      response.writeHead(200, { "content-type": "application/json", "access-control-allow-origin": "*" })
-      response.end(JSON.stringify({
+      const json = JSON.stringify({
         method: request.method,
         url: request.url,
         headers: request.headers,
         body: Buffer.concat(chunks).toString("utf8")
-      }))
+      })
+      const body = compressed ? gzipSync(json) : json
+      response.writeHead(200, {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        ...(compressed ? { "content-encoding": "gzip", "content-length": Buffer.byteLength(body) } : {})
+      })
+      response.end(body)
     })
   },
   // The request as the site saw it, as a page: `#echo` holds its method, path, host and `body=` its body

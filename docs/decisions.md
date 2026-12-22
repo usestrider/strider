@@ -2127,6 +2127,23 @@ the browser before the response returns. The browser stays out of these requests
 context and no request state is retained for cookie sharing, following [Pay for what you use](#pay-for-what-you-use).
 A separate request service would duplicate the client's configuration and ownership.
 
+<a id="request-routes-fetch-through-the-programs-client"></a>
+
+A request-phase route can explicitly use the same client and cookie sharing while the original request waits for
+its decision. A separate host request can apply the effective method, body and overrides on every backend and give
+each hop's cookies to the next one. Browser commands that continue the paused request can't leave it available for
+the handler's decision. Evaluating a fetch inside the page would re-enter interception and inherit the page's
+origin and lifetime. Proxy and TLS settings that a supplied client cannot reproduce, and inherited settings the
+connection cannot verify, cause a refusal before the host client sends anything. Launch arguments, preferences
+and the effective process environment can set these policies outside context options. The host fetch also needs
+the client's body encoding behavior, since headers retained by a decoding transport can describe the bytes on
+the wire. The handler declares that behavior at the fetch boundary, so the browser receives headers that match
+the body the handler fulfills. A fulfilled body with a `Content-Encoding` means what it means in HTTP, encoded
+content the page reads decoded, as Firefox applies it; on Chromium and stock WebKit, whose fulfill commands deliver
+the body as content, the adapter decodes the codings browsers decode before the command. Sending such a body
+unchanged would give it a different meaning per backend, and stripping the header in `Route.fetch` alone would leave
+a direct fulfill inconsistent.
+
 ## Console arguments on a scoped subscription
 
 A console message stays a value, kept in the event log, and its arguments come only through a subscription to

@@ -1,6 +1,8 @@
 import { type Deadline, type Page, Route, type Target, type UserContext } from "@usestrider/browser"
 import { Effect, type Scope } from "effect"
+import type * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
+import type * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as Redacted from "effect/Redacted"
 import { describe, expect, it } from "tstyche"
 
@@ -15,6 +17,21 @@ declare const optionalAuth: Route.Options<"auth">
 declare const optionalResponse: { readonly phase: "response" | undefined }
 declare const maybeOptions: { readonly phase: "auth" } | undefined
 declare const unionPhase: { readonly phase: "auth" | "response" }
+declare const pausedRequest: Route.RequestPhase
+declare const pausedResponse: Route.ResponsePhase
+declare const pausedAuth: Route.AuthPhase
+
+describe("Route.fetch", () => {
+  it("accepts only a request-phase handle and needs a scoped HTTP client", () => {
+    expect(Route.fetch(pausedResponse)).type.toRaiseError()
+    expect(Route.fetch(pausedAuth)).type.toRaiseError()
+    const response = Route.fetch(pausedRequest)
+    expect(response).type.toBeAssignableTo<
+      Effect.Effect<HttpClientResponse.HttpClientResponse, unknown, HttpClient.HttpClient | Scope.Scope>
+    >()
+    expect<Effect.Services<typeof response>>().type.toBe<HttpClient.HttpClient | Scope.Scope>()
+  })
+})
 
 const auth = () => Route.provideCredentials({ username: "u", password: Redacted.make("p") })
 const response = () => Route.continueWith({ status: 201 })
