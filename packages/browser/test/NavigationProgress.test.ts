@@ -601,10 +601,35 @@ describe("a navigation's timeout hint", () => {
     strict: PageImpl.navigationHint(progress, ms(1500), "strict")
   })
 
-  it("says the browser reported nothing", () => {
-    const nothing = "The browser reported nothing of the navigation before the deadline: no start, request or failure"
+  it("says none of its stages was kept, without claiming none happened", () => {
+    const nothing = "The navigation had no outcome before the deadline, and none of its stages was kept"
     assert.deepStrictEqual(hint(Option.none()), { local: nothing, strict: nothing })
     assert.deepStrictEqual(hint(at({})), { local: nothing, strict: nothing })
+  })
+
+  it("says it committed or ended while its command was unanswered", () => {
+    assert.deepStrictEqual(
+      hint(at({ ...sent, ended: { committed: true, outcome: "Committed" } })).local,
+      `The navigation to "${url}" committed a document, but the browser didn't answer the navigation before the deadline`
+    )
+    assert.deepStrictEqual(
+      hint(at({ ...sent, ended: { committed: false, outcome: "Failed" } })).strict,
+      `The navigation to "https://example.com/secret?token=REDACTED" ended (Failed) without a document, but the browser didn't answer the navigation before the deadline`
+    )
+  })
+
+  it("says a decision the browser hadn't applied, by a route or the default", () => {
+    const route = Option.some(UrlPattern.snapshot(/secret/))
+    assert.deepStrictEqual(hint(at({ ...sent, paused: Option.some({ route, decided: "route" }) })), {
+      local:
+        `The navigation's request to "${url}" was decided by the route for /secret/, but the browser hadn't applied the decision by the deadline`,
+      strict:
+        `The navigation's request to "https://example.com/secret?token=REDACTED" was decided by the route for REDACTED, but the browser hadn't applied the decision by the deadline`
+    })
+    assert.deepStrictEqual(
+      hint(at({ ...sent, paused: Option.some({ route: Option.none(), decided: "default" }) })).local,
+      `The navigation's request to "${url}" was paused, and no route decided it; the browser hadn't applied the default by the deadline`
+    )
   })
 
   it("says it started and sent no request", () => {
