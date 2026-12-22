@@ -805,6 +805,72 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(result.frames, 0)
           }), timeout)
 
+        // A button far larger than its scroller: the centre of its viewport-clipped box lies outside the scrollport
+        const largeInScroller =
+          `<div style="width:200px;height:200px;overflow:auto"><button id="go" style="width:6000px;height:6000px;border-width:8px">Go</button></div>`
+        // Counts every rendering update, not only the engine's frame callbacks: a clipping observation waits for an
+        // update through an intersection observer. The counter's callback is registered first in each update, so a
+        // round that ends in an update's frame callbacks has counted that update.
+        const countUpdates = `() => {
+          const frame = globalThis.requestAnimationFrame.bind(globalThis)
+          globalThis.engineTestUpdates = 0
+          const tick = () => { globalThis.engineTestUpdates++; frame(tick) }
+          frame(tick)
+        }`
+        const updatesDuring = Effect.fnUntraced(function*(
+          call: Effect.Success<ReturnType<typeof open>>["call"],
+          request: Extract<Engine.Request, { op: "act" }>,
+          revalidated: boolean
+        ) {
+          const result = yield* call(
+            `async (json) => {
+            const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+            const request = JSON.parse(json)
+            let before = globalThis.engineTestUpdates
+            const first = JSON.parse(await engine.run(JSON.stringify({ ...request, stability: "capture" })))
+            if (!${revalidated}) return JSON.stringify({ response: first, updates: globalThis.engineTestUpdates - before })
+            if (first._tag !== "Ready" || typeof first.stability !== "string") throw new Error("No stability evidence")
+            before = globalThis.engineTestUpdates
+            const response = JSON.parse(await engine.run(JSON.stringify({ ...request, stability: first.stability })))
+            return JSON.stringify({ response, updates: globalThis.engineTestUpdates - before })
+          }`,
+            [string(JSON.stringify(request))]
+          )
+          assert(result._tag === "Value", result._tag === "Exception" ? result.text : "")
+          assert(result.value.type === "string")
+          const measured = JSON.parse(result.value.value) as { response: unknown; updates: number }
+          return {
+            response: yield* Engine.decodeResponse(JSON.stringify(measured.response)).pipe(Effect.orDie),
+            updates: measured.updates
+          }
+        })
+
+        it.effect("reuses same-frame stability on an element larger than its scroller", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, largeInScroller, countUpdates)
+            // A point already in view: no round scrolls, so the rounds differ only in how they check clipping
+            const result = yield* updatesDuring(call, {
+              ...point(2),
+              action: { _tag: "Point", position: { x: 50, y: 50 }, guard: false }
+            }, true)
+            assert.strictEqual(result.response._tag, "Ready", JSON.stringify(result.response))
+            // The button is painted inside the scrollport, so no clipping observation waits for an update
+            assert.strictEqual(result.updates, 0)
+          }), timeout)
+
+        it.effect("scrolls an explicit position's point before sampling stability", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, largeInScroller, countUpdates)
+            const result = yield* updatesDuring(call, {
+              ...point(2),
+              action: { _tag: "Point", position: { x: 1900, y: 1910 }, guard: false }
+            }, false)
+            assert.strictEqual(result.response._tag, "Ready", JSON.stringify(result.response))
+            // The first sample scrolls the point without waiting; stability then takes one sample in each of the
+            // next `stable + 1` updates, with no observation between them: 3 updates for `stable: 2`
+            assert.strictEqual(result.updates, 3)
+          }), timeout)
+
         for (const mutation of ["disable", "replace"] as const) {
           it.effect(`rechecks readiness after clipping observation: ${mutation}`, () =>
             Effect.gen(function*() {
