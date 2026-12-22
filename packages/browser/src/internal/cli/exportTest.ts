@@ -500,16 +500,17 @@ export const render = (options: {
    * A command's popups that a statement names: each opener's first is waited for with `Popup.next` from just before
    * the command, or, for the page the command opens, from just after it's declared. `Popup.next` gives an opener's
    * first popup alone, so a second popup of one opener, or a popup of a popup, that the same command opened is a
-   * placeholder.
+   * placeholder, whether or not a statement names the popups before it.
    */
   const popupsOf = (popups: ReadonlyArray<Opened> | undefined, self: string | undefined) => {
-    const shown = (popups ?? []).filter((popup) => named.has(popup.id))
-    const ours = new Set(shown.map((popup) => popup.id))
+    // Which popup is an opener's first is decided over all of them, in the order they opened, named or not
+    const all = popups ?? []
+    const ours = new Set(all.map((popup) => popup.id))
     const firsts = new Set<string>()
-    const waits = shown.map((popup) => {
+    const waits = all.flatMap((popup) => {
       const first = !firsts.has(popup.openerId) && !ours.has(popup.openerId)
       firsts.add(popup.openerId)
-      return { ...popup, first, wait: undefined as string | undefined }
+      return named.has(popup.id) ? [{ ...popup, first, wait: undefined as string | undefined }] : []
     })
     const subscribe = (own: boolean) => {
       for (const each of waits) {
@@ -668,7 +669,6 @@ export const render = (options: {
       body.push(
         `// TODO strider release -p ${name}: the session gave the tab back here; close the scope it was taken in`
       )
-      if (step.pageId !== undefined) variables.delete(step.pageId)
       continue
     }
     const pageName = pageOf(step)
