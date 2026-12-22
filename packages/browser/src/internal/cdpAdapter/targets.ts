@@ -265,7 +265,12 @@ const attached = (
       // Received before the browser session's auto-attach reply, it was one of the targets that auto-attach found
       if (
         kind === "service_worker" && (state.autoAttachReplied === undefined || received < state.autoAttachReplied)
-      ) target.existing = true
+      ) {
+        target.existing = true
+        // Made before another client holding it can resume it, which Chromium may report before this worker's gate
+        // runs (`workerGate`)
+        if (!params.waitingForDebugger) target.entryLoaded = Deferred.makeUnsafe<void>()
+      }
       // Chromium reports a dedicated worker's context as soon as its script's headers arrive, before the script has
       // loaded. An evaluation sent in between can fail a check on the worker's thread and crash the renderer, or go
       // unanswered, so evaluations in the worker wait until `Inspector.workerScriptLoaded` (recorded on
@@ -1098,8 +1103,9 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     // A service worker reports its version turning redundant through a binding (`watchRedundant`). It pauses before
     // its script, where the watch is installed ahead of the script's own listeners. One held by a page's session
     // though attached without waiting pauses there too once resumed, and these setup commands answer without blocking
-    // even on a busy worker (recorded on Chromium 155).
-    ...(service ? armRedundancyWatch(state, target) : []),
+    // even on a busy worker (recorded on Chromium 155). One that existed before Strider connected and doesn't wait gets
+    // only the binding (`armRedundancyWatch`).
+    ...(service ? armRedundancyWatch(state, target, target.entryLoaded === undefined) : []),
     // Sent before the resume, so a worker this one starts at once is held for its own gate
     ...(target.kind === "worker" ? [autoAttach.pipe(on)] : []),
     ...(pageless(target)
@@ -1116,15 +1122,43 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
   // session), avoiding deadlocks with held `Debugger.paused` on an idle worker and blocking on a busy one. The
   // evaluation's own script pauses at the armed breakpoint; the `Debugger.paused` handler resumes it with no watch of
   // its own, and the watch goes in as the evaluation then runs. One whose global has no version yet hasn't started
-  // its script, and keeps the breakpoint until it does.
+  // its script, and keeps the breakpoint until it does. A worker that existed before Strider connected has no
+  // breakpoint and no `Debugger` (`armRedundancyWatch`), so the evaluation doesn't pause. Its first evaluation is
+  // unconditional and may install the watch at any point in the script, even while another client has its top level
+  // paused. One another client still holds answers `pending`, and the watch is evaluated again once Chromium reports
+  // its script loaded (`Inspector.workerScriptLoaded`), which it does after the script's top level has run, so only
+  // that evaluation comes after the script's own listeners. A `pending` answer there means the script left the global
+  // with no version, and is logged as the worker having no watch.
+  const entryLoaded = target.entryLoaded
+  const untilLoaded = entryLoaded === undefined ? Effect.void : Effect.raceFirst(
+    Deferred.await(entryLoaded),
+    target.session.ended
+  )
   return {
     through: 0,
     apply: Effect.void,
-    after: service && !waiting
-      ? Effect.suspend(() => target.watched === true ? Effect.succeed(true) : watch(state, target)).pipe(
+    after: !service || waiting
+      ? undefined
+      : entryLoaded !== undefined
+      ? watch(state, target).pipe(
+        Effect.flatMap((done) =>
+          done || target.ended
+            ? Effect.void
+            : untilLoaded.pipe(
+              Effect.andThen(watch(state, target)),
+              Effect.flatMap((done) =>
+                done || target.ended
+                  ? Effect.void
+                  : Effect.logWarning(
+                    `The service worker ${target.targetId} has no redundancy watch: its global has no version after its script loaded`
+                  )
+              )
+            )
+        )
+      )
+      : Effect.suspend(() => target.watched === true ? Effect.succeed(true) : watch(state, target)).pipe(
         Effect.flatMap((done) => done ? Debugger.disable().pipe(on, Effect.ignore) : Effect.void)
       )
-      : undefined
   } satisfies ProtocolClient.Synced
 })
 
@@ -1133,8 +1167,13 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
  * its own failure—quiet when the session has ended, logged as a warning on a live session—so an arming failure never
  * interrupts sibling gate commands (`Runtime.enable`, `configureWorker`) or `resume` in `workerGate` or
  * `Inspector.targetReloadedAfterCrash`.
+ *
+ * A worker that existed before Strider connected and doesn't wait for the debugger may be held by another client,
+ * which Strider leaves to resume it. It gets the binding alone (`paused` false): with `Debugger` enabled on Strider's
+ * session, any script that pauses inside that hold, Strider's evaluation at its breakpoint or the other client's
+ * `debugger;` statement, leaves the worker never starting once that client resumes it (recorded on Chromium 155).
  */
-const armRedundancyWatch = (state: State, target: TargetEntry) => {
+const armRedundancyWatch = (state: State, target: TargetEntry, paused: boolean) => {
   const on = Protocol.on(target.session)
   const arm = <M extends string, P, A>(command: Protocol.Command<M, P, A>): Effect.Effect<void> =>
     command.pipe(
@@ -1151,8 +1190,12 @@ const armRedundancyWatch = (state: State, target: TargetEntry) => {
     )
   return [
     arm(Runtime.addBinding({ name: state.redundantBinding })),
-    arm(Debugger.enable({})),
-    arm(Debugger.setInstrumentationBreakpoint({ instrumentation: "beforeScriptExecution" }))
+    ...(paused
+      ? [
+        arm(Debugger.enable({})),
+        arm(Debugger.setInstrumentationBreakpoint({ instrumentation: "beforeScriptExecution" }))
+      ]
+      : [])
   ]
 }
 
@@ -1398,9 +1441,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         ], { discard: true }).pipe(Effect.ensuring(Effect.sync(() => release(target))))
       )
     })
-    // A dedicated worker's script has loaded: evaluations held for it go out
+    // A dedicated worker's script has loaded: evaluations held for it go out. A service worker that existed before
+    // Strider connected ran its script's top level: a watch that found it not yet started goes in (`workerGate`).
+    // Chromium sends this on a held worker only once it is resumed, after its top level, and at once on attaching to
+    // a running one (recorded on Chromium 155).
     .on(Inspector.workerScriptLoaded, (_params, { target }) => {
-      if (target !== undefined) release(target)
+      if (target === undefined) return
+      release(target)
+      if (target.entryLoaded !== undefined) Deferred.doneUnsafe(target.entryLoaded, Effect.void)
     })
     // Both crash events end a page's session and drop a frame's renderer state without ending its session: a service
     // worker that merely stops sends `Inspector.targetCrashed` too, and needs its session to start again
@@ -1425,7 +1473,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         target.watched = undefined
         state.buffer.later(
           Effect.all([
-            ...armRedundancyWatch(state, target),
+            ...armRedundancyWatch(state, target, true),
             resume(target.session, true)
           ], { concurrency: "unbounded", discard: true })
         )

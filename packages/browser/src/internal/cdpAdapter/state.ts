@@ -178,6 +178,12 @@ export interface TargetEntry {
   /** For a service worker: set once its redundancy watch is installed (`watchRedundant`). */
   watched?: boolean | undefined
   /**
+   * For a service worker that existed before Strider connected and didn't wait, which another client may hold: done
+   * once Chromium reports its script loaded (`Inspector.workerScriptLoaded`), after its top level has run. Its
+   * redundancy watch is armed with no breakpoint and evaluated again then if it found the script not yet started.
+   */
+  entryLoaded?: Deferred.Deferred<void> | undefined
+  /**
    * For a service worker: set when its attach was received before the reply to the browser session's auto-attach
    * (`State.autoAttachReplied`), so it existed before any of Strider's page sessions could hold it, and Strider has
    * no start hold of its own to release.

@@ -3,12 +3,14 @@ import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
 import { Browser } from "@usestrider/browser"
-import { Runtime, Target } from "@usestrider/browser/cdp"
+import { Debugger, Runtime, Target } from "@usestrider/browser/cdp"
 import { Chromium } from "@usestrider/browser/chromium"
 import { CdpConnection, Protocol, Transport } from "@usestrider/browser/protocol"
 import * as Context from "effect/Context"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
+import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
@@ -32,6 +34,22 @@ const serve = Effect.acquireRelease(
       if (request.url === "/empty-sw.js") {
         response.writeHead(200, { "content-type": "text/javascript" })
         response.end()
+        return
+      }
+      // Only a declaration at its top level, so it has nowhere there to pause before
+      if (request.url === "/declarations-sw.js") {
+        response.writeHead(200, { "content-type": "text/javascript" })
+        response.end("function declared() {}")
+        return
+      }
+      if (request.url === "/null-version.js") {
+        response.writeHead(200, { "content-type": "text/javascript" })
+        response.end("function serviceWorker() {}\nserviceWorker = null")
+        return
+      }
+      if (request.url === "/named-entry.js") {
+        response.writeHead(200, { "content-type": "text/javascript" })
+        response.end("debugger;\n//# sourceURL=worker-bundle.js")
         return
       }
       if (request.url === "/shared.js") {
@@ -229,102 +247,174 @@ describe("connecting to a Chromium that has a service worker", () => {
   )
 
   // Strider's page sessions place no hold on a service worker that exists before Strider connects, so connecting
-  // leaves another client's hold on it alone
-  it.live(
-    "connecting leaves a service worker another debugging client holds waiting for that client",
-    () =>
-      Effect.gen(function*() {
-        const origin = yield* serve
-        const { endpoint } = yield* startable.start
-        const client = yield* CdpConnection.make(
-          yield* Transport.webSocket(yield* Effect.promise(() => browserSocket(endpoint)))
-        )
-        const attaches = yield* client.browser.subscribe(Target.attachedToTarget)
-        yield* Target.setAutoAttach({
-          autoAttach: true,
-          waitForDebuggerOnStart: true,
-          flatten: true,
-          filter: [{ type: "service_worker" }, { exclude: true }]
-        }).pipe(Protocol.on(client.browser))
-        const created = yield* raw(endpoint, [{ method: "Target.createTarget", params: { url: "about:blank" } }])
-        const inPage = (expression: string) =>
-          raw(endpoint, [
-            { method: "Target.attachToTarget", params: { targetId: created[0].targetId, flatten: true } },
-            { method: "Runtime.evaluate", params: { expression, awaitPromise: true }, session: true }
-          ]).pipe(Effect.map((results) => results[1].result.value))
-        yield* raw(endpoint, [
-          { method: "Target.attachToTarget", params: { targetId: created[0].targetId, flatten: true } },
-          { method: "Page.enable", session: true },
-          { method: "Page.navigate", params: { url: origin }, session: true, until: "Page.loadEventFired" },
-          {
-            method: "Runtime.evaluate",
-            params: { expression: "void navigator.serviceWorker.register('/sw.js')" },
-            session: true
-          }
-        ])
-        const event = Option.getOrThrow(yield* Stream.runHead(attaches).pipe(Effect.timeout("5 seconds")))
-        assert.isTrue(event.waitingForDebugger)
-        // DevTools clients can name their setup script for the Sources panel before allowing startup.
-        const workerSession = yield* client.session(event.sessionId)
-        const setup = yield* Runtime.evaluate({
-          expression: "self.setupComplete = () => true\n//# sourceURL=debugger-setup.js"
-        }).pipe(Protocol.on(workerSession), Effect.timeout("2 seconds"))
-        assert.isUndefined(setup.exceptionDetails)
-        // Strider's own traffic: the sessions it saw service workers attach on, and the sessions it resumed
-        const workerSessions = new Set<string>()
-        const resumed: Array<string> = []
-        const recording: Socket.WebSocketConstructor["Service"] = (url, options) => {
-          const socket = new globalThis.WebSocket(url, options as string | Array<string> | undefined)
-          socket.addEventListener("message", (message) => {
-            const incoming = JSON.parse(String(message.data))
-            if (incoming.method === "Target.attachedToTarget" && incoming.params.targetInfo.type === "service_worker") {
-              workerSessions.add(incoming.params.sessionId)
-            }
-          })
-          const send = socket.send.bind(socket)
-          socket.send = (data) => {
-            const outgoing = JSON.parse(String(data))
-            if (outgoing.method === "Runtime.runIfWaitingForDebugger") resumed.push(outgoing.sessionId)
-            send(data)
-          }
-          return socket
-        }
-        const browser = Context.get(
-          yield* Layer.build(Chromium.layerConnect(endpoint)).pipe(
-            Effect.provideService(Socket.WebSocketConstructor, recording),
-            Effect.timeout("5 seconds")
-          ),
-          Browser.Browser
-        )
-        assert.lengthOf(yield* browser.defaultContext.workers, 1, "the connection lists it")
-        assert.strictEqual(workerSessions.size, 1, "Strider attached the service worker")
-        assert.deepStrictEqual(
-          resumed.filter((session) => workerSessions.has(session)),
-          [],
-          "connecting resumed the worker its other client holds"
-        )
-        const ready = yield* inPage(
-          "Promise.race([navigator.serviceWorker.ready.then(() => 'ready'), new Promise(r => setTimeout(() => r('waiting'), 1000))])"
-        )
-        assert.strictEqual(ready, "waiting", "connecting ran the worker its other client holds")
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(NodeSocket.layerWebSocketConstructor),
-        Effect.provide(NodeServices.layer)
-      ),
-    60_000
-  )
-
-  for (const collectScript of [false, true]) {
+  // leaves another client's hold on it alone. Once the holder resumes it, the worker starts,
+  // and Strider still lets go of it once it's unregistered. The second client names a setup script with the worker's
+  // own URL during the hold, on a worker whose script is only a declaration.
+  for (
+    const [index, [workerScript, holderDebugger, setup, title]] of ([
+      [
+        "/sw.js",
+        true,
+        "unnamed",
+        "connecting leaves a service worker another debugging client holds waiting for that client"
+      ],
+      [
+        "/declarations-sw.js",
+        true,
+        "workerUrl",
+        "connecting leaves a held service worker waiting for a client that names its setup script with the worker URL"
+      ],
+      [
+        "/named-entry.js",
+        false,
+        "unnamed",
+        "a held worker whose entry script sets sourceURL runs past debugger when the holder has no debugger enabled"
+      ],
+      [
+        "/sw.js",
+        false,
+        "debuggerStatement",
+        "a held worker activates after its client evaluates a debugger statement with its debugger disabled"
+      ]
+    ] as const).entries()
+  ) {
+    // The timed check that the worker still waits before its resume runs once; the other cases share its rule
+    const first = index === 0
     it.live(
-      collectScript
-        ? "ends an unregistered worker when Chromium collected its script before connect"
-        : "ends an already-running service worker attached at connect once unregistered",
+      title,
       () =>
         Effect.gen(function*() {
           const origin = yield* serve
           const { endpoint } = yield* startable.start
-          const script = collectScript ? "/empty-sw.js" : "/sw.js"
+          const client = yield* CdpConnection.make(
+            yield* Transport.webSocket(yield* Effect.promise(() => browserSocket(endpoint)))
+          )
+          const attaches = yield* client.browser.subscribe(Target.attachedToTarget)
+          yield* Target.setAutoAttach({
+            autoAttach: true,
+            waitForDebuggerOnStart: true,
+            flatten: true,
+            filter: [{ type: "service_worker" }, { exclude: true }]
+          }).pipe(Protocol.on(client.browser))
+          const created = yield* raw(endpoint, [{ method: "Target.createTarget", params: { url: "about:blank" } }])
+          const inPage = (expression: string) =>
+            raw(endpoint, [
+              { method: "Target.attachToTarget", params: { targetId: created[0].targetId, flatten: true } },
+              { method: "Runtime.evaluate", params: { expression, awaitPromise: true }, session: true }
+            ]).pipe(Effect.map((results) => results[1].result.value))
+          yield* raw(endpoint, [
+            { method: "Target.attachToTarget", params: { targetId: created[0].targetId, flatten: true } },
+            { method: "Page.enable", session: true },
+            { method: "Page.navigate", params: { url: origin }, session: true, until: "Page.loadEventFired" },
+            {
+              method: "Runtime.evaluate",
+              params: {
+                expression: `void navigator.serviceWorker.register('${workerScript}')`
+              },
+              session: true
+            }
+          ])
+          const event = Option.getOrThrow(yield* Stream.runHead(attaches).pipe(Effect.timeout("5 seconds")))
+          assert.isTrue(event.waitingForDebugger)
+          const workerSession = yield* client.session(event.sessionId)
+          // Strider's own traffic: the sessions it saw service workers attach on, and the sessions it resumed
+          const workerSessions = new Set<string>()
+          const resumed: Array<string> = []
+          const recording: Socket.WebSocketConstructor["Service"] = (url, options) => {
+            const socket = new globalThis.WebSocket(url, options as string | Array<string> | undefined)
+            socket.addEventListener("message", (message) => {
+              const incoming = JSON.parse(String(message.data))
+              if (
+                incoming.method === "Target.attachedToTarget" && incoming.params.targetInfo.type === "service_worker"
+              ) {
+                workerSessions.add(incoming.params.sessionId)
+              }
+            })
+            const send = socket.send.bind(socket)
+            socket.send = (data) => {
+              const outgoing = JSON.parse(String(data))
+              if (outgoing.method === "Runtime.runIfWaitingForDebugger") resumed.push(outgoing.sessionId)
+              send(data)
+            }
+            return socket
+          }
+          const browser = Context.get(
+            yield* Layer.build(Chromium.layerConnect(endpoint)).pipe(
+              Effect.provideService(Socket.WebSocketConstructor, recording),
+              Effect.timeout("5 seconds")
+            ),
+            Browser.Browser
+          )
+          const workers = yield* browser.defaultContext.workers
+          assert.lengthOf(workers, 1, "the connection lists it")
+          assert.strictEqual(workerSessions.size, 1, "Strider attached the service worker")
+          assert.deepStrictEqual(
+            resumed.filter((session) => workerSessions.has(session)),
+            [],
+            "connecting resumed the worker its other client holds"
+          )
+          if (first) {
+            const ready = yield* inPage(
+              "Promise.race([navigator.serviceWorker.ready.then(() => 'ready'), new Promise(r => setTimeout(() => r('waiting'), 1000))])"
+            )
+            assert.strictEqual(ready, "waiting", "connecting ran the worker its other client holds")
+          }
+          if (holderDebugger) yield* Debugger.enable({}).pipe(Protocol.on(workerSession))
+          // DevTools clients can name their setup script for the Sources panel before allowing startup
+          const expressions = {
+            unnamed: "self.setupComplete = () => true",
+            debuggerStatement: "debugger; self.setupComplete = () => true",
+            workerUrl: `self.setupComplete = () => true\n//# sourceURL=${event.targetInfo.url}`
+          }
+          const prepared = yield* Runtime.evaluate({ expression: expressions[setup] }).pipe(
+            Protocol.on(workerSession),
+            Effect.timeout("2 seconds")
+          )
+          assert.isUndefined(prepared.exceptionDetails)
+          yield* Runtime.runIfWaitingForDebugger().pipe(Protocol.on(workerSession))
+          const afterResume = yield* inPage(
+            "Promise.race([navigator.serviceWorker.ready.then(() => 'ready'), new Promise(r => setTimeout(() => r('waiting'), 5000))])"
+          )
+          assert.strictEqual(
+            afterResume,
+            "ready",
+            "the service worker never activated once its other client resumed it"
+          )
+          // Chromium keeps a worker any session is attached to, so the other client lets go first
+          yield* Target.detachFromTarget({ sessionId: event.sessionId }).pipe(Protocol.on(client.browser))
+          assert.isTrue(
+            yield* inPage("navigator.serviceWorker.getRegistration().then(r => r.unregister())"),
+            "the service worker was unregistered"
+          )
+          assert(
+            Option.isSome(yield* workers[0]!.closed.pipe(Effect.timeoutOption("5 seconds"))),
+            "the unregistered service worker its other client held is still running"
+          )
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(NodeSocket.layerWebSocketConstructor),
+          Effect.provide(NodeServices.layer)
+        ),
+      60_000
+    )
+  }
+
+  for (
+    const [script, title] of [
+      ["/sw.js", "ends an already-running service worker attached at connect once unregistered"],
+      ["/empty-sw.js", "ends an unregistered worker when Chromium collected its script before connect"],
+      [
+        "/null-version.js",
+        "warns that an existing worker has no redundancy watch if its version is null after its script loaded"
+      ]
+    ] as const
+  ) {
+    it.live(
+      title,
+      () =>
+        Effect.gen(function*() {
+          const origin = yield* serve
+          const { endpoint } = yield* startable.start
           const created = yield* raw(endpoint, [{ method: "Target.createTarget", params: { url: "about:blank" } }])
           const registered = yield* raw(endpoint, [
             { method: "Target.attachToTarget", params: { targetId: created[0].targetId, flatten: true } },
@@ -341,8 +431,8 @@ describe("connecting to a Chromium that has a service worker", () => {
             }
           ])
           assert.strictEqual(registered[3].result.value, "ready", "the service worker is active")
-          if (collectScript) {
-            // Nothing retains the empty script. Collect it before the connection enables Debugger on this worker.
+          if (script === "/empty-sw.js") {
+            // Nothing retains the empty script. Collect it before the connection evaluates the watch in this worker.
             const [{ targetInfos }] = yield* raw(endpoint, [{ method: "Target.getTargets" }])
             const target = targetInfos.find((info: { url: string }) => info.url === `${origin}/empty-sw.js`)
             assert.isDefined(target)
@@ -353,7 +443,23 @@ describe("connecting to a Chromium that has a service worker", () => {
             assert.deepStrictEqual(collected, {})
           }
           const attached = Chromium.layerConnect(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
-          const browser = Context.get(yield* Layer.build(attached).pipe(Effect.timeout("3 seconds")), Browser.Browser)
+          const warning = yield* Deferred.make<void>()
+          const loggers = yield* Logger.CurrentLoggers
+          const logger = Logger.make((entry) => {
+            if (
+              entry.logLevel === "Warn" &&
+              /has no redundancy watch: its global has no version after its script loaded/.test(String(entry.message))
+            ) {
+              Deferred.doneUnsafe(warning, Effect.void)
+            }
+          })
+          const browser = Context.get(
+            yield* Layer.build(attached).pipe(
+              Effect.provideService(Logger.CurrentLoggers, new Set([...loggers, logger])),
+              Effect.timeout("3 seconds")
+            ),
+            Browser.Browser
+          )
           const workers = yield* browser.defaultContext.workers
           assert.lengthOf(workers, 1, "the connection lists it")
           const unregistered = yield* raw(endpoint, [
@@ -368,9 +474,13 @@ describe("connecting to a Chromium that has a service worker", () => {
             }
           ])
           assert.strictEqual(unregistered[1].result.value, true, "the service worker was unregistered")
+          // The fixture's version stays null, so nothing reports it redundant: the warning is the only outcome
+          const outcome = script === "/null-version.js" ? Deferred.await(warning) : workers[0]!.closed
           assert(
-            Option.isSome(yield* workers[0]!.closed.pipe(Effect.timeoutOption("5 seconds"))),
-            "the unregistered service worker attached at connect is still running"
+            Option.isSome(yield* outcome.pipe(Effect.timeoutOption("5 seconds"))),
+            script === "/null-version.js"
+              ? "Strider never warned that the worker's version was still null after its script loaded"
+              : "the unregistered service worker attached at connect is still running"
           )
         }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
       60_000
