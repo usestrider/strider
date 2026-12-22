@@ -294,7 +294,9 @@ const decideByRoutes = Effect.fnUntraced(function*(
     // A timeout of the navigation the request belongs to names the route it waits on
     fold.routeAsked(obligation, Option.some(route.pattern))
     const answer = yield* route.ask(obligation, paused, changed)
-    fold.routeAsked(obligation, Option.none())
+    // A decision the route made stays named while the browser applies it; one that fell through asked nothing yet
+    if (answer._tag === "Decided") fold.pauseDecided(obligation, Option.some(route.pattern))
+    else fold.routeAsked(obligation, Option.none())
     if (answer.settled !== undefined) settled.push(answer.settled)
     if (answer._tag === "Fallthrough") {
       if (answer.changed !== undefined) changed = answer.changed
@@ -320,6 +322,8 @@ const decideByRoutes = Effect.fnUntraced(function*(
     }
     break
   }
+  // Where no route decided, the default is the decision the browser applies
+  fold.pauseDecided(obligation, Option.none())
   if (!matched) return yield* resolve(adapter, obligation, fallback)
   yield* fold.autoResolved(owner, {
     _tag: "PausedRequest",

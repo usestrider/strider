@@ -135,6 +135,11 @@ export interface Fold {
   readonly routeAsked: (obligation: Adapter.ObligationId, route: Option.Option<Redaction.RoutePattern>) => void
   /** Marks a paused request decided, or ended undecided: its navigation is no longer paused. */
   readonly requestDecided: (obligation: Adapter.ObligationId) => void
+  /**
+   * Marks a paused request decided, by the route `by` names or else by the default, while the browser applies the
+   * decision: its navigation stays paused until the decision is sent or the browser ends the pause.
+   */
+  readonly pauseDecided: (obligation: Adapter.ObligationId, by: Option.Option<Redaction.RoutePattern>) => void
   readonly guardVerdict: (token: string) => Effect.Effect<Deferred.Deferred<string | null>>
   readonly forgetGuard: (token: string) => Effect.Effect<void>
   readonly register: <K extends "promptHandlers" | "chooserHandlers">(
@@ -203,6 +208,7 @@ interface Reports {
   /** The navigations it reported, the oldest dropped past the bound, so a later report doesn't count them again. */
   readonly seen: Set<PageNavigation.Id>
   /** This connection's navigation commands in it with no reply yet, and how many it has sent. */
+  readonly commands: Set<{ first: PageNavigation.Id | undefined }>
   inFlight: number
   sent: number
 }
@@ -315,10 +321,13 @@ export const make = Effect.fnUntraced(function*(options: {
     { readonly navigation: PageNavigation.Id; readonly navigable: Target.NavigableId }
   >(maxHops)
   // How far each navigation got, by id, until it is forgotten or its navigable goes: kept apart from `navigations`,
-  // whose entries a caller waits on. A navigation a caller waits on (`navigation` until `forget`) is kept apart from
-  // the bound, so other pages' navigations can't push out what it reached
+  // whose entries a caller waits on. A navigation something still reads is held apart from the bound, so other
+  // pages' navigations can't push out what it reached: one a caller waits on (`navigation` until `forget`), and the
+  // first reported in a navigable while a navigation command there is in flight, until the command ends. The holds
+  // are as many as the commands in flight and the navigations awaited
   const progress = NetworkIndex.bounded<PageNavigation.Id, Progress>(maxNavigations)
   const awaited = new Set<PageNavigation.Id>()
+  const holds = new Map<PageNavigation.Id, number>()
   const pinned = new Map<PageNavigation.Id, Progress>()
   const progressGet = (id: PageNavigation.Id): Option.Option<Progress> => {
     const kept = pinned.get(id)
@@ -336,16 +345,24 @@ export const make = Effect.fnUntraced(function*(options: {
       paused: Option.none(),
       status: Option.none()
     }
-    if (awaited.has(id)) pinned.set(id, made)
+    if (holds.has(id)) pinned.set(id, made)
     else progress.set(id, made)
     return made
   }
-  const pin = (id: PageNavigation.Id) => {
-    awaited.add(id)
+  const hold = (id: PageNavigation.Id) => {
+    holds.set(id, (holds.get(id) ?? 0) + 1)
     const found = progress.get(id)
     if (Option.isNone(found)) return
     progress.delete(id)
     pinned.set(id, found.value)
+  }
+  const release = (id: PageNavigation.Id) => {
+    const left = (holds.get(id) ?? 0) - 1
+    if (left > 0) return void holds.set(id, left)
+    holds.delete(id)
+    const kept = pinned.get(id)
+    pinned.delete(id)
+    if (kept !== undefined) progress.set(id, kept)
   }
   // What each navigable has reported of its navigations and sent of this connection's navigation commands, until it
   // goes: how a navigation whose id isn't known yet, as while its command is unanswered, can be found. A navigation
@@ -358,9 +375,23 @@ export const make = Effect.fnUntraced(function*(options: {
   const reportsOf = (navigable: Target.NavigableId): Reports => {
     const found = reportsIn.get(navigable)
     if (found !== undefined) return found
-    const made: Reports = { latest: undefined, previous: undefined, seen: new Set(), inFlight: 0, sent: 0 }
+    const made: Reports = {
+      latest: undefined,
+      previous: undefined,
+      seen: new Set(),
+      commands: new Set(),
+      inFlight: 0,
+      sent: 0
+    }
     reportsIn.set(navigable, made)
-    if (reportsIn.size > maxNavigables) reportsIn.delete(reportsIn.keys().next().value!)
+    // Past the bound, the oldest go first, but never a navigable with a command in flight, which still reads them
+    if (reportsIn.size > maxNavigables) {
+      for (const [key, each] of reportsIn) {
+        if (each.inFlight > 0) continue
+        reportsIn.delete(key)
+        break
+      }
+    }
     return made
   }
   const reported = (navigable: Target.NavigableId, id: PageNavigation.Id, url: string) => {
@@ -370,6 +401,12 @@ export const make = Effect.fnUntraced(function*(options: {
     if (reports.seen.size > maxNavigations) reports.seen.delete(reports.seen.values().next().value!)
     reports.previous = reports.latest
     reports.latest = { navigation: id, url, sequence: ++reportedSequence }
+    // The first reported since a command was sent is the only one the command could name, so it is held for it
+    for (const command of reports.commands) {
+      if (command.first !== undefined) continue
+      command.first = id
+      hold(id)
+    }
   }
   // The paused requests of navigations, by obligation, until they are decided, the browser ends them or their hop,
   // or their navigable goes
@@ -1191,6 +1228,12 @@ export const make = Effect.fnUntraced(function*(options: {
           const page = pages.get(fact.navigable)
           const owner = frames.get(fact.navigable)
           if (page === undefined && owner === undefined) return
+          // Read guarded: a fact built by hand can leave it out
+          const createdBy = fact.createdBy as Adapter.DocumentCreatedBy | undefined
+          if (createdBy?._tag === "Navigation") {
+            const entry = progressGet(createdBy.navigation)
+            if (Option.isSome(entry)) entry.value.ended = { committed: true, outcome: "Committed" }
+          }
           documents.set(fact.document, {
             id: fact.document,
             navigable: fact.navigable,
@@ -1347,6 +1390,13 @@ export const make = Effect.fnUntraced(function*(options: {
           return
         }
         case "NavigationEnded": {
+          const reached = progressGet(fact.navigation)
+          if (Option.isSome(reached)) {
+            reached.value.ended = {
+              committed: reached.value.ended?.committed === true || "document" in fact.outcome,
+              outcome: fact.outcome._tag
+            }
+          }
           // The event first, then the outcome: `goto` returns once the outcome is latched, and a `next` its caller
           // subscribes then must not see the navigation `goto` made
           const pending = navigatingPages.get(fact.navigation)
@@ -1491,6 +1541,10 @@ export const make = Effect.fnUntraced(function*(options: {
           return
         }
         case "ResponseReceived": {
+          // A held navigation's hop is found among the held, whatever the bounded index dropped
+          for (const entry of pinned.values()) {
+            if (entry.hop === fact.response.hop) entry.status = Option.some(fact.response.status)
+          }
           const navigating = navigationHops.get(fact.response.hop)
           if (Option.isSome(navigating)) {
             navigationHops.delete(fact.response.hop)
@@ -1646,6 +1700,10 @@ export const make = Effect.fnUntraced(function*(options: {
                 paused.request.url
               )
               if (entry !== undefined) {
+                // A response or a challenge paused carries the response it paused at
+                if (Option.isSome(paused.response)) {
+                  entry.status = Option.some(paused.response.value.status)
+                }
                 entry.paused = Option.some({ route: Option.none() })
                 entry.pausedBy = fact.obligation
                 pausedNavigations.set(fact.obligation, entry)
@@ -1847,15 +1905,18 @@ export const make = Effect.fnUntraced(function*(options: {
     configure: (context, settings) => apply(update(context.state, (state) => ({ ...state, settings }))),
     navigation: (id) =>
       apply(Effect.sync(() => {
-        pin(id)
+        if (!awaited.has(id)) {
+          awaited.add(id)
+          hold(id)
+        }
         return navigation(id)
       })),
     forget: (id) =>
       apply(Effect.sync(() => {
         navigations.delete(id)
+        if (awaited.delete(id)) release(id)
         progress.delete(id)
         pinned.delete(id)
-        awaited.delete(id)
       })),
     progress: progressGet,
     latestNavigation: (navigable) => Option.fromUndefinedOr(reportsIn.get(navigable)?.latest?.navigation),
@@ -1871,6 +1932,8 @@ export const make = Effect.fnUntraced(function*(options: {
       const sentBefore = reports.sent
       reports.inFlight++
       reports.sent++
+      const command: { first: PageNavigation.Id | undefined } = { first: undefined }
+      reports.commands.add(command)
       let ended = false
       return {
         overlapped: () => already || reports.sent - sentBefore > 1,
@@ -1878,12 +1941,20 @@ export const make = Effect.fnUntraced(function*(options: {
           if (ended) return
           ended = true
           reports.inFlight--
+          reports.commands.delete(command)
+          if (command.first !== undefined) release(command.first)
         }
       }
     },
     routeAsked: (obligation, route) => {
       const entry = pausedNavigations.get(obligation)
       if (Option.isSome(entry) && entry.value.pausedBy === obligation) entry.value.paused = Option.some({ route })
+    },
+    pauseDecided: (obligation, by) => {
+      const entry = pausedNavigations.get(obligation)
+      if (Option.isSome(entry) && entry.value.pausedBy === obligation) {
+        entry.value.paused = Option.some({ route: by, decided: Option.isSome(by) ? "route" : "default" })
+      }
     },
     requestDecided: unpause,
     guardVerdict: (token) =>

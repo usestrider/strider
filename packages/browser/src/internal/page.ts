@@ -278,18 +278,41 @@ export const navigationHint = (
   now: MonotonicInstant.MonotonicInstant,
   preset: Diagnostics.Preset
 ): string => {
-  const none = "The browser reported nothing of the navigation before the deadline: no start, request or failure"
-  if (Option.isNone(progress)) return none
-  const { paused, request, started, status } = progress.value
+  // Nothing kept of it isn't proof nothing happened: the record may have been dropped
+  if (Option.isNone(progress)) {
+    return "The navigation had no outcome before the deadline, and none of its stages was kept"
+  }
+  const { ended, paused, request, started, status } = progress.value
+  const where = Option.isSome(request)
+    ? Option.some(request.value.url)
+    : Option.map(started, (url): string => url)
+  const to = Option.match(where, {
+    onNone: () => "The navigation",
+    onSome: (url) => `The navigation to ${Redaction.describeUrl(url, preset)}`
+  })
+  // The browser reported its end, as it can before the command's reply
+  if (ended !== undefined) {
+    return ended.committed
+      ? `${to} committed a document, but the browser didn't answer the navigation before the deadline`
+      : `${to} ended (${ended.outcome}) without a document, but the browser didn't answer the navigation before the deadline`
+  }
   if (Option.isSome(request)) {
     const url = Redaction.describeUrl(request.value.url, preset)
     if (Option.isSome(paused)) {
-      return Option.match(paused.value.route, {
+      const { decided, route } = paused.value
+      if (decided === "default") {
+        return `The navigation's request to ${url} was paused, and no route decided it; the browser hadn't applied the default by the deadline`
+      }
+      return Option.match(route, {
         onNone: () => `The navigation's request to ${url} was paused, and no route was asked about it by the deadline`,
         onSome: (pattern) =>
-          `The navigation's request to ${url} was paused, and the route for ${
-            Redaction.routePattern(pattern, preset)
-          } hadn't decided it by the deadline`
+          decided === "route"
+            ? `The navigation's request to ${url} was decided by the route for ${
+              Redaction.routePattern(pattern, preset)
+            }, but the browser hadn't applied the decision by the deadline`
+            : `The navigation's request to ${url} was paused, and the route for ${
+              Redaction.routePattern(pattern, preset)
+            } hadn't decided it by the deadline`
       })
     }
     if (Option.isSome(status)) {
@@ -298,12 +321,8 @@ export const navigationHint = (
     const ago = Math.max(0, Math.round((now - request.value.sent) / 1e6))
     return `The navigation's request to ${url} was sent ${ago} ms before the deadline, and no response came`
   }
-  if (Option.isSome(started)) {
-    return `The navigation to ${
-      Redaction.describeUrl(started.value, preset)
-    } started, but sent no request before the deadline`
-  }
-  return none
+  if (Option.isSome(started)) return `${to} started, but sent no request before the deadline`
+  return "The navigation had no outcome before the deadline, and none of its stages was kept"
 }
 
 /**
@@ -375,7 +394,8 @@ export const navigateIn = <E>(
     const unanswered = (): Operation.TimeoutHint => {
       const since = model.reportedNavigations(target.navigable).filter((each) => each.sequence > before)
       const own = command.overlapped() ? Option.none() : commandsNavigation(since, expected)
-      return Option.isSome(own)
+      // Its stages, where they were kept: a navigation named with none would be named for nothing
+      return Option.isSome(own) && Option.isSome(model.progress(own.value))
         ? stageOf(own.value)
         : Option.some("The browser didn't answer the navigation before the deadline; it may have started")
     }

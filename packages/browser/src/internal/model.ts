@@ -683,12 +683,21 @@ export interface NavigationProgress {
   /** Its latest request: where it went, and when the model saw it sent, on the browser's clock. */
   readonly request: Option.Option<{ readonly url: string; readonly sent: MonotonicInstant.MonotonicInstant }>
   /**
-   * That request, paused and not yet decided: the pattern of the route being asked about it, or none while it waits
-   * for the first.
+   * That request, paused until the browser applies a decision or ends the pause: the pattern of the route being
+   * asked about it, or none while it waits for the first; once decided, `decided` says by a route, `route` naming it,
+   * or by the default, applied where no route decided.
    */
-  readonly paused: Option.Option<{ readonly route: Option.Option<Redaction.RoutePattern> }>
-  /** The status the response to that request came with. */
+  readonly paused: Option.Option<{
+    readonly route: Option.Option<Redaction.RoutePattern>
+    readonly decided?: "route" | "default" | undefined
+  }>
+  /** The status the response to that request came with, or a paused response carried. */
   readonly status: Option.Option<number>
+  /**
+   * How it ended, once the browser reported it, as when the end comes before its command's reply: whether a document
+   * committed for it, and the outcome's tag.
+   */
+  readonly ended?: { readonly committed: boolean; readonly outcome: string } | undefined
 }
 
 /** A navigation as the browser first reported it in a page or a frame. */
@@ -764,7 +773,11 @@ export interface Model {
   ) => Effect.Effect<void, never, Scope.Scope>
   /** The navigation's entry, created by whichever comes first: its first fact, or the caller waiting for it. */
   readonly navigation: (id: PageNavigation.Id) => Effect.Effect<NavigationEntry>
-  /** How far a navigation got, until it is forgotten, or the oldest are dropped past the model's bound. */
+  /**
+   * How far a navigation got, until it is forgotten or its page or frame goes. One a caller waits on, or the first
+   * reported in a frame while a navigation command is in flight there, is kept whatever the bound; any other may be
+   * dropped past it, so `None` doesn't mean the browser reported nothing.
+   */
   readonly progress: (id: PageNavigation.Id) => Option.Option<NavigationProgress>
   /**
    * The navigation the browser most recently reported for the first time in a page or a frame, by its start or a
@@ -784,7 +797,8 @@ export interface Model {
   /**
    * Notes a navigation command this connection sends in a page or a frame, until its `end`, at its reply or exit.
    * `overlapped` says whether another of the connection's navigation commands in that navigable was in flight at any
-   * point since this one was sent.
+   * point since this one was sent. Until it ends, the navigable keeps its reports, and the first navigation reported
+   * there since it was sent keeps its progress, however many other navigations arrive.
    */
   readonly navigationCommand: (navigable: Target.NavigableId) => NavigationCommand
   /** Forgets a navigation, and its progress, once its caller has its outcome. */
