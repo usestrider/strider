@@ -29,6 +29,11 @@ connectionState(
 const serve = Effect.acquireRelease(
   Effect.callback<http.Server>((resume) => {
     const server = http.createServer((request, response) => {
+      if (request.url === "/empty-sw.js") {
+        response.writeHead(200, { "content-type": "text/javascript" })
+        response.end()
+        return
+      }
       if (request.url === "/shared.js") {
         response.writeHead(200, { "content-type": "text/javascript" })
         response.end("onconnect = event => event.ports[0].postMessage('ready')")
@@ -283,49 +288,65 @@ describe("connecting to a Chromium that has a service worker", () => {
     60_000
   )
 
-  it.live(
-    "ends an already-running service worker attached at connect once unregistered",
-    () =>
-      Effect.gen(function*() {
-        const origin = yield* serve
-        const { endpoint } = yield* startable.start
-        const created = yield* raw(endpoint, [{ method: "Target.createTarget", params: { url: "about:blank" } }])
-        const registered = yield* raw(endpoint, [
-          { method: "Target.attachToTarget", params: { targetId: created[0].targetId, flatten: true } },
-          { method: "Page.enable", session: true },
-          { method: "Page.navigate", params: { url: origin }, session: true, until: "Page.loadEventFired" },
-          {
-            method: "Runtime.evaluate",
-            params: {
-              expression:
-                "navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then(() => 'ready')",
-              awaitPromise: true
-            },
-            session: true
+  for (const collectScript of [false, true]) {
+    it.live(
+      collectScript
+        ? "ends an unregistered worker when Chromium collected its script before connect"
+        : "ends an already-running service worker attached at connect once unregistered",
+      () =>
+        Effect.gen(function*() {
+          const origin = yield* serve
+          const { endpoint } = yield* startable.start
+          const script = collectScript ? "/empty-sw.js" : "/sw.js"
+          const created = yield* raw(endpoint, [{ method: "Target.createTarget", params: { url: "about:blank" } }])
+          const registered = yield* raw(endpoint, [
+            { method: "Target.attachToTarget", params: { targetId: created[0].targetId, flatten: true } },
+            { method: "Page.enable", session: true },
+            { method: "Page.navigate", params: { url: origin }, session: true, until: "Page.loadEventFired" },
+            {
+              method: "Runtime.evaluate",
+              params: {
+                expression:
+                  `navigator.serviceWorker.register('${script}').then(() => navigator.serviceWorker.ready).then(() => 'ready')`,
+                awaitPromise: true
+              },
+              session: true
+            }
+          ])
+          assert.strictEqual(registered[3].result.value, "ready", "the service worker is active")
+          if (collectScript) {
+            // Nothing retains the empty script. Collect it before the connection enables Debugger on this worker.
+            const [{ targetInfos }] = yield* raw(endpoint, [{ method: "Target.getTargets" }])
+            const target = targetInfos.find((info: { url: string }) => info.url === `${origin}/empty-sw.js`)
+            assert.isDefined(target)
+            const [, collected] = yield* raw(endpoint, [
+              { method: "Target.attachToTarget", params: { targetId: target.targetId, flatten: true } },
+              { method: "HeapProfiler.collectGarbage", session: true }
+            ])
+            assert.deepStrictEqual(collected, {})
           }
-        ])
-        assert.strictEqual(registered[3].result.value, "ready", "the service worker is active")
-        const attached = Chromium.layerConnect(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
-        const browser = Context.get(yield* Layer.build(attached).pipe(Effect.timeout("3 seconds")), Browser.Browser)
-        const workers = yield* browser.defaultContext.workers
-        assert.lengthOf(workers, 1, "the connection lists it")
-        const unregistered = yield* raw(endpoint, [
-          { method: "Target.attachToTarget", params: { targetId: created[0].targetId, flatten: true } },
-          {
-            method: "Runtime.evaluate",
-            params: {
-              expression: "navigator.serviceWorker.getRegistration().then(r => r.unregister())",
-              awaitPromise: true
-            },
-            session: true
-          }
-        ])
-        assert.strictEqual(unregistered[1].result.value, true, "the service worker was unregistered")
-        assert(
-          Option.isSome(yield* workers[0]!.closed.pipe(Effect.timeoutOption("5 seconds"))),
-          "the unregistered service worker attached at connect is still running"
-        )
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-    60_000
-  )
+          const attached = Chromium.layerConnect(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
+          const browser = Context.get(yield* Layer.build(attached).pipe(Effect.timeout("3 seconds")), Browser.Browser)
+          const workers = yield* browser.defaultContext.workers
+          assert.lengthOf(workers, 1, "the connection lists it")
+          const unregistered = yield* raw(endpoint, [
+            { method: "Target.attachToTarget", params: { targetId: created[0].targetId, flatten: true } },
+            {
+              method: "Runtime.evaluate",
+              params: {
+                expression: "navigator.serviceWorker.getRegistration().then(r => r.unregister())",
+                awaitPromise: true
+              },
+              session: true
+            }
+          ])
+          assert.strictEqual(unregistered[1].result.value, true, "the service worker was unregistered")
+          assert(
+            Option.isSome(yield* workers[0]!.closed.pipe(Effect.timeoutOption("5 seconds"))),
+            "the unregistered service worker attached at connect is still running"
+          )
+        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      60_000
+    )
+  }
 })
