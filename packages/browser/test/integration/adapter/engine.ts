@@ -2774,6 +2774,50 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(long, short)
           }), timeout)
 
+        it.effect("reaches an explicit point across adjacent scroll snap positions", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div style="position:fixed;left:-1px;top:10px;width:256px;height:40px;overflow:hidden;
+                transform-origin:0 0;transform:scaleX(0.0078125);scroll-snap-type:x mandatory">
+                <div id="go" style="position:relative;width:1024px;height:40px">
+                  <div style="position:absolute;left:64px;width:1px;height:1px;scroll-snap-align:start"></div>
+                  <div style="position:absolute;left:128px;width:1px;height:1px;scroll-snap-align:start"></div>
+                </div>
+              </div>`
+            )
+            const position = { x: 2 - 1 / 256, y: 10 }
+            const atSnap = Effect.fnUntraced(function*(left: number) {
+              const result = yield* call(
+                `() => {
+                const target = document.getElementById("go")
+                target.parentElement.scrollLeft = ${left}
+                return target.getBoundingClientRect().left + ${position.x}
+              }`,
+                []
+              )
+              assert(result._tag === "Value" && result.value.type === "number")
+              return Number(result.value.value)
+            })
+            const inside = yield* atSnap(64)
+            assert.isAtLeast(inside, 0)
+            assert.isBelow(inside, 1)
+            const request = point(0)
+            const action = () =>
+              send({
+                ...request,
+                checks: { ...request.checks, receivesPointer: false },
+                action: { _tag: "Point", position, guard: false }
+              })
+            const reachable = yield* action()
+            assert(reachable._tag === "Ready", JSON.stringify(reachable))
+            assert.isBelow(yield* atSnap(128), 0)
+            const response = yield* action()
+            assert(response._tag === "Ready" && response.point !== null, JSON.stringify(response))
+            assert.isAtLeast(response.point.x, 0)
+            assert.isBelow(response.point.x, 1)
+          }), timeout)
+
         it.effect("keeps a scaled scroll that moves an explicit point across the viewport edge", () =>
           Effect.gen(function*() {
             const { call, send } = yield* open(
