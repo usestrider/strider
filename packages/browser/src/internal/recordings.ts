@@ -45,20 +45,22 @@ export interface WriteFailure {
 }
 
 /**
- * An output path, absolute: one the host reads as relative, by its own rules, is resolved with Effect's `Path`,
- * which the layer needs for it. On POSIX, `C:\trace.zip` is a relative name.
+ * An output path, absolute. With Effect's `Path`, every path is resolved with it, an absolute one included, so a
+ * Windows path rooted at `\` gets the current drive as a relative one does, and two output paths compare alike.
+ * Without it, an absolute path by the host's rules is returned as given, and a relative one is refused. On POSIX,
+ * `C:\trace.zip` is a relative name.
  */
 export const resolve = (
   runtime: Runtime.Runtime,
   path: FilePath.Local | string
-): Effect.Effect<FilePath.Local, WriteFailure> => {
-  if (absoluteOn(path, hostRules(runtime.path))) return Effect.succeed(path as FilePath.Local)
-  return Option.match(runtime.path, {
+): Effect.Effect<FilePath.Local, WriteFailure> =>
+  Option.match(runtime.path, {
     onNone: () =>
-      Effect.fail({ path, hint: "The path is relative, and the browser's layer was built without Effect's Path" }),
+      absoluteOn(path, hostRules(runtime.path))
+        ? Effect.succeed(path as FilePath.Local)
+        : Effect.fail({ path, hint: "The path is relative, and the browser's layer was built without Effect's Path" }),
     onSome: (paths) => Effect.succeed(paths.resolve(path) as FilePath.Local)
   })
-}
 
 /**
  * A path as the file system has it, its symbolic links followed: the real path of the part of it that exists,

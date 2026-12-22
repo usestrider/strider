@@ -91,7 +91,8 @@ export const dirname = (path: string, rules: Rules): string => {
 
 /**
  * A path's last name by the given rules, as Node's `path.posix.basename` and `path.win32.basename` give it:
- * trailing separators are ignored, and a root's is `""`.
+ * trailing separators are ignored. A root such as `/` or `C:\` has `""`, while a UNC share root
+ * (`\\server\share`) has its share, `share`.
  */
 export const basename = (path: string, rules: Rules): string => {
   const start = rules === "win32" && hasDrive(path) ? 2 : 0
