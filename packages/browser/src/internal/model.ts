@@ -50,6 +50,7 @@ import type * as Input from "./input.ts"
 import * as Obligations from "./obligations.ts"
 import * as Ownership from "./ownership.ts"
 import type { Readable } from "./readable.ts"
+import type * as Redaction from "./redaction.ts"
 
 /** What happens to a dialog no handler claims (UserContext.Options.dialogs; CONCEPTS.md §5). */
 export type DialogPolicy = "dismiss" | "accept" | "leaveOpen"
@@ -188,6 +189,8 @@ export type RouteAnswer =
 export interface RouteEntry {
   readonly phase: "request" | "response" | "auth"
   readonly preset: Diagnostics.Preset
+  /** The pattern the route was registered for, as a navigation's timeout hint names it. */
+  readonly pattern: Redaction.RoutePattern
   readonly matches: (url: string) => boolean
   /** Asks the route, in its own scope, with its own budget, about the request as the routes before it changed it. */
   readonly ask: (
@@ -670,6 +673,24 @@ export interface NavigationEntry {
   readonly outcome: Deferred.Deferred<Adapter.NavigationOutcome>
 }
 
+/**
+ * How far a navigation got, as the model saw it: what a navigation's timeout names. Each stage is the latest the
+ * browser reported, so a redirect's next request replaces the one before and clears its pause and status.
+ */
+export interface NavigationProgress {
+  /** Where it was going, once the browser reported its start. */
+  readonly started: Option.Option<Url.Url>
+  /** Its latest request: where it went, and when the model saw it sent, on the browser's clock. */
+  readonly request: Option.Option<{ readonly url: string; readonly sent: MonotonicInstant.MonotonicInstant }>
+  /**
+   * That request, paused and not yet decided: the pattern of the route being asked about it, or none while it waits
+   * for the first.
+   */
+  readonly paused: Option.Option<{ readonly route: Option.Option<Redaction.RoutePattern> }>
+  /** The status the response to that request came with. */
+  readonly status: Option.Option<number>
+}
+
 export interface Model {
   /** Owns background cleanup until the connection ends. */
   readonly scope: Scope.Scope
@@ -728,7 +749,9 @@ export interface Model {
   ) => Effect.Effect<void, never, Scope.Scope>
   /** The navigation's entry, created by whichever comes first: its first fact, or the caller waiting for it. */
   readonly navigation: (id: PageNavigation.Id) => Effect.Effect<NavigationEntry>
-  /** Forgets a navigation once its caller has its outcome. */
+  /** How far a navigation got, until it is forgotten, or the oldest are dropped past the model's bound. */
+  readonly progress: (id: PageNavigation.Id) => Option.Option<NavigationProgress>
+  /** Forgets a navigation, and its progress, once its caller has its outcome. */
   readonly forget: (id: PageNavigation.Id) => Effect.Effect<void>
   /** Where a pointer guard's verdict arrives, by the token the action armed it with (`Adapter.guardVerdicts`). */
   readonly guardVerdict: (token: string) => Effect.Effect<Deferred.Deferred<string | null>>
@@ -868,6 +891,7 @@ export const make = Effect.fnUntraced(function*() {
         configure: fold.configure,
         observeStorageSources: fold.observeStorageSources,
         navigation: fold.navigation,
+        progress: fold.progress,
         forget: fold.forget,
         guardVerdict: fold.guardVerdict,
         forgetGuard: fold.forgetGuard,

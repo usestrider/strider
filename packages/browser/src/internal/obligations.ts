@@ -218,6 +218,7 @@ const decideRequest = (
   // What the routes asked do once the request is decided, such as removing one that has run out of uses
   const settled: Array<Effect.Effect<void>> = []
   return decideByRoutes(fold, adapter, request, settled).pipe(
+    Effect.ensuring(Effect.sync(() => fold.requestDecided(request.obligation))),
     Effect.ensuring(Effect.suspend(() => Effect.all(settled, { discard: true })))
   )
 }
@@ -290,7 +291,10 @@ const decideByRoutes = Effect.fnUntraced(function*(
   for (const route of routes) {
     if (!route.matches(changed?.seen.url ?? paused.request.url)) continue
     matched = true
+    // A timeout of the navigation the request belongs to names the route it waits on
+    fold.routeAsked(obligation, Option.some(route.pattern))
     const answer = yield* route.ask(obligation, paused, changed)
+    fold.routeAsked(obligation, Option.none())
     if (answer.settled !== undefined) settled.push(answer.settled)
     if (answer._tag === "Fallthrough") {
       if (answer.changed !== undefined) changed = answer.changed

@@ -10,7 +10,8 @@
  *
  * A navigation resolves at commit, with the outcome the adapter reports for the navigation it started, or with
  * the readiness `waitUntil` asks for of the document it committed, all under one deadline; a navigation with
- * no outcome by then is `Timeout{postcondition}` (CONCEPTS.md §4).
+ * no outcome by then is `Timeout{postcondition}` (CONCEPTS.md §4), whose hint names the furthest stage the model saw
+ * of it (`navigationHint`).
  */
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
@@ -268,6 +269,44 @@ export const invalidReferer = (referer: unknown, preset: Diagnostics.Preset): Re
   })
 
 /**
+ * Why a navigation had no outcome by the deadline: the furthest stage the browser reported of it, under `preset`.
+ * A paused request is the furthest, since nothing goes on until a decision; then its response, its request, and its
+ * start.
+ */
+export const navigationHint = (
+  progress: Option.Option<Model.NavigationProgress>,
+  now: MonotonicInstant.MonotonicInstant,
+  preset: Diagnostics.Preset
+): string => {
+  const none = "The browser reported nothing of the navigation before the deadline: no start, request or failure"
+  if (Option.isNone(progress)) return none
+  const { paused, request, started, status } = progress.value
+  if (Option.isSome(request)) {
+    const url = Redaction.describeUrl(request.value.url, preset)
+    if (Option.isSome(paused)) {
+      return Option.match(paused.value.route, {
+        onNone: () => `The navigation's request to ${url} was paused, and no route was asked about it by the deadline`,
+        onSome: (pattern) =>
+          `The navigation's request to ${url} was paused, and the route for ${
+            Redaction.routePattern(pattern, preset)
+          } hadn't decided it by the deadline`
+      })
+    }
+    if (Option.isSome(status)) {
+      return `The navigation's request to ${url} was answered with ${status.value}, but no document committed before the deadline`
+    }
+    const ago = Math.max(0, Math.round((now - request.value.sent) / 1e6))
+    return `The navigation's request to ${url} was sent ${ago} ms before the deadline, and no response came`
+  }
+  if (Option.isSome(started)) {
+    return `The navigation to ${
+      Redaction.describeUrl(started.value, preset)
+    } started, but sent no request before the deadline`
+  }
+  return none
+}
+
+/**
  * Waits for a navigation the adapter started, then for `waitUntil` on the document it committed. A frame's
  * navigation that its frame's removal ended, before or after it committed, fails with the frame's removal.
  */
@@ -297,9 +336,18 @@ export const navigateIn = <E>(
     if (Option.isNone(started)) return Option.none<PageNavigation.PageNavigation>()
     record.markConfirmed()
     const navigation = yield* model.navigation(started.value)
+    const preset = yield* Diagnostics.CurrentPreset
     const outcome = yield* record.bound(
       Deferred.await(navigation.outcome),
-      () => Option.some("The navigation had no outcome before the deadline")
+      () => {
+        // The furthest stage the browser reported, read at the deadline
+        const progress = model.progress(started.value)
+        const now = record.clock.now()
+        return {
+          preset,
+          values: { local: navigationHint(progress, now, "local"), strict: navigationHint(progress, now, "strict") }
+        }
+      }
     ).pipe(Effect.ensuring(model.forget(started.value)))
     // Where it ended: the document's URL, which a same-document navigation set, or where it was going
     const document = "document" in outcome ? model.document(outcome.document) : Option.none()

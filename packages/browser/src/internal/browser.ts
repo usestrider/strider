@@ -982,6 +982,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
         yield* model.route(entry, {
           phase: "auth",
           preset: yield* Diagnostics.CurrentPreset,
+          // The context's credentials answer every challenge
+          pattern: UrlPattern.snapshot("**"),
           matches: () => true,
           ask: (_obligation, paused) =>
             Effect.succeed({

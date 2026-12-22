@@ -551,6 +551,7 @@ export const register = <E, R, P extends Route.Phase>(
     const route: Model.RouteEntry = {
       phase,
       preset,
+      pattern: snapshot,
       matches,
       ask: (obligation, paused, changed) =>
         Effect.suspend((): Effect.Effect<Model.RouteAnswer> => {
