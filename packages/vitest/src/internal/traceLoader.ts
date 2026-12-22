@@ -47,24 +47,38 @@ type Loaded = { readonly _tag: "Loaded"; readonly tracer: Tracer } | {
 }
 
 interface Version {
-  readonly major: number
-  readonly minor: number
-  readonly patch: number
+  readonly major: string
+  readonly minor: string
+  readonly patch: string
   readonly prerelease: ReadonlyArray<string>
 }
 
+// Semantic Versioning 2.0.0's grammar: numeric identifiers without leading zeros, and no empty identifiers.
+const numericIdentifier = "0|[1-9]\\d*"
+const prereleaseIdentifier = `(?:${numericIdentifier}|\\d*[A-Za-z-][0-9A-Za-z-]*)`
+const buildIdentifier = "[0-9A-Za-z-]+"
+const grammar = new RegExp(
+  `^(${numericIdentifier})\\.(${numericIdentifier})\\.(${numericIdentifier})` +
+    `(?:-(${prereleaseIdentifier}(?:\\.${prereleaseIdentifier})*))?` +
+    `(?:\\+${buildIdentifier}(?:\\.${buildIdentifier})*)?$`
+)
+
 const parse = (version: string): Version | undefined => {
-  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(version)
+  const match = grammar.exec(version)
   if (match === null) return undefined
   return {
-    major: Number(match[1]),
-    minor: Number(match[2]),
-    patch: Number(match[3]),
+    major: match[1]!,
+    minor: match[2]!,
+    patch: match[3]!,
     prerelease: match[4] === undefined ? [] : match[4].split(".")
   }
 }
 
 const numeric = /^\d+$/
+
+/** Compares two numeric identifiers exactly, at any length: they have no leading zeros, so by length, then digits. */
+const compareNumeric = (a: string, b: string): number =>
+  a.length !== b.length ? a.length - b.length : a === b ? 0 : a < b ? -1 : 1
 
 /** Semver precedence of two prerelease lists: a release ranks above its prereleases. */
 const comparePrerelease = (a: ReadonlyArray<string>, b: ReadonlyArray<string>): number => {
@@ -75,7 +89,7 @@ const comparePrerelease = (a: ReadonlyArray<string>, b: ReadonlyArray<string>): 
     if (x === y) continue
     const xn = numeric.test(x)
     const yn = numeric.test(y)
-    if (xn && yn) return Number(x) - Number(y)
+    if (xn && yn) return compareNumeric(x, y)
     if (xn !== yn) return xn ? -1 : 1
     return x < y ? -1 : 1
   }
@@ -88,22 +102,36 @@ export const isTested = (installed: string, tested: string = testedBrowserVersio
   const b = parse(tested)
   if (a === undefined || b === undefined) return false
   if (a.major !== b.major || a.minor !== b.minor) return false
-  if (a.patch !== b.patch) return a.patch > b.patch
+  if (a.patch !== b.patch) return compareNumeric(a.patch, b.patch) > 0
   return comparePrerelease(a.prerelease, b.prerelease) >= 0
 }
 
 /** The tested range, as a reader would write it. */
 export const testedRange = (tested: string = testedBrowserVersion): string => {
   const version = parse(tested)
-  return version === undefined ? tested : `>=${tested} <${version.major}.${version.minor + 1}.0`
+  return version === undefined ? tested : `>=${tested} <${version.major}.${BigInt(version.minor) + BigInt("1")}.0`
 }
 
-const message = (error: unknown): string => error instanceof Error ? error.message : String(error)
+/**
+ * What a failure says, for any value a module can reject with, even one that can't be converted to text, such as an
+ * object without a prototype.
+ */
+const message = (error: unknown): string => {
+  try {
+    return error instanceof Error ? String(error.message) : String(error)
+  } catch {
+    try {
+      return Object.prototype.toString.call(error)
+    } catch {
+      return "a value that can't be described"
+    }
+  }
+}
 
 // A variable, so TypeScript doesn't resolve it: the package's own configuration doesn't read JSON modules.
 const manifest = "@usestrider/browser/package.json"
 
-const load = async (): Promise<Loaded> => {
+const loadUnsafe = async (): Promise<Loaded> => {
   let installed: unknown
   try {
     const json = await import(manifest, { with: { type: "json" } })
@@ -130,6 +158,10 @@ const load = async (): Promise<Loaded> => {
   const record: Tracer["record"] = module.record
   return { _tag: "Loaded", tracer: { record } }
 }
+
+/** Never rejects: whatever fails makes tracing unavailable, with a reason. */
+const load = (): Promise<Loaded> =>
+  loadUnsafe().catch((error: unknown) => ({ _tag: "Unavailable", reason: message(error) }))
 
 let loading: Promise<Loaded> | undefined
 let warned = false
