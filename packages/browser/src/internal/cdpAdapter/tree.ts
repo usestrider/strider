@@ -293,8 +293,9 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   state.endedPages.set(page.id, reason)
   if (reason._tag === "PageCrashed") {
     state.crashedTargets.set(page.targetId, page)
+    // Its out-of-process frames' targets too, which can open popups; its workers' can't
     for (const [targetId, target] of state.targetsById) {
-      if (target.page === page) state.crashedTargets.set(targetId, page)
+      if (target.page === page && target.kind === "iframe") state.crashedTargets.set(targetId, page)
     }
   }
   releaseHeld(state, (_, held) => held?.page === page)
