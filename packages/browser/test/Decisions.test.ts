@@ -873,6 +873,33 @@ describe("decision Effects", () => {
     })
   }
 
+  it.effect("sends a raw body's declared type when the request has no content-type header", () => {
+    const fixture = routed()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const body = HttpBody.raw("{\"ok\":true}", { contentType: "application/json" })
+      yield* page.route(
+        "https://example.com/**",
+        () =>
+          Route.continueWith((request) =>
+            HttpClientRequest.makeWith(
+              request.method,
+              request.url,
+              request.urlParams,
+              request.hash,
+              request.headers,
+              body
+            )
+          )
+      )
+      const [decision] = yield* fixture.pause(page)
+      assert(decision?._tag === "Continue")
+      const overrides = Option.getOrThrow(decision.overrides)
+      assert.strictEqual(new TextDecoder().decode(overrides.body), "{\"ok\":true}")
+      assert.strictEqual(overrides.headers?.["content-type"], "application/json")
+    })).pipe(Effect.provide(fixture.connection))
+  })
+
   it.effect("keeps the form boundary visible to the next route and on the continued request", () => {
     const fixture = routed()
     return Effect.scoped(Effect.gen(function*() {
