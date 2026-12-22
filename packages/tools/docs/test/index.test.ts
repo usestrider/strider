@@ -53,6 +53,8 @@ export const enabled = (options?: {
 export const render: (options: {
   /** @stability experimental */
   format?(value: number): string
+  /** @stability experimental */
+  visit?(url: "https://example.org"): void
 }) => string = (options) => options.format?.(1) ?? ""
 
 /**
@@ -128,6 +130,10 @@ describe("INDEX.md", () => {
 
   it("retains the parameters of a tagged method option", () => {
     expect(written).toContain("  - `options.format?(value: number): string` (experimental)\n")
+  })
+
+  it("preserves a URL literal in a tagged method parameter", () => {
+    expect(written).toContain('  - `options.visit?(url: "https://example.org"): void` (experimental)\n')
   })
 
   it("shows a deprecation with its version and replacement", () => {
