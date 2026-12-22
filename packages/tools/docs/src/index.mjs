@@ -20,14 +20,31 @@ export const index = (root) => {
     if (children.length > 0) return children.flatMap((child) => tokensOf(sf, child, skip))
     return node.getStart(sf) < node.end ? [node] : []
   }
+  const literalKinds = new Set([
+    ts.SyntaxKind.StringLiteral,
+    ts.SyntaxKind.NoSubstitutionTemplateLiteral,
+    ts.SyntaxKind.TemplateHead,
+    ts.SyntaxKind.TemplateMiddle,
+    ts.SyntaxKind.TemplateTail
+  ])
+  // A literal on one line with its value kept: a `\` line continuation goes with its break, which adds nothing to the
+  // value, and any other break, which a template keeps, is written as the `\n` escape it stands for
+  const oneLine = (literal) =>
+    literal.replace(/(?<!\\)((?:\\\\)*)\\(?:\r\n|\r|\n|\u2028|\u2029)/g, "$1").replace(/\r\n|\r|\n/g, "\\n")
   const squash = (sf, node, skip) => {
     const tokens = tokensOf(sf, node, skip)
+    const textOf = (token) => token === undefined ? "" : sf.text.slice(token.getStart(sf), token.end)
     let out = ""
     tokens.forEach((token, i) => {
-      const text = sf.text.slice(token.getStart(sf), token.end)
-      const next = tokens[i + 1]
-      const nextText = next === undefined ? "" : sf.text.slice(next.getStart(sf), next.end)
-      if (text === "," && (nextText === ")" || nextText === "]" || nextText === "}" || nextText === "")) return
+      const raw = textOf(token)
+      const text = literalKinds.has(token.kind) ? oneLine(raw) : raw
+      const previous = textOf(tokens[i - 1])
+      const nextText = textOf(tokens[i + 1])
+      // A trailing comma follows an element; after a `,` or `[` it ends an array hole, which counts toward its length
+      const trailing = previous !== "," && previous !== "[" && previous !== ""
+      if (text === "," && trailing && (nextText === ")" || nextText === "]" || nextText === "}" || nextText === "")) {
+        return
+      }
       const spaced = i > 0 && token.getFullStart() < token.getStart(sf) && !/[([]$/.test(out) && !/^[)\]]/.test(text)
       out += (spaced ? " " : "") + text
     })
