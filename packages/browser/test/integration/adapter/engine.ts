@@ -2796,7 +2796,9 @@ export const engine = (backend: Backend) =>
               // The reported range is one. The visible position is at the native endpoint beyond it.
               { box: 100.5, content: 102.125, zoom: 2, skew: 88, inside: 100, x: 3.25 },
               // The native endpoint crosses the interval. The last whole offset before it is inside.
-              { box: 100.375, content: 102.625, zoom: 4, skew: 89.6, inside: 2, x: 8.5 }
+              { box: 100.375, content: 102.625, zoom: 4, skew: 89.6, inside: 2, x: 8.5 },
+              // Only the fractional end is inside. Asking for its rounded scrollLeft again moves the point out.
+              { box: 100.375, content: 102.625, zoom: 4, skew: 89.6, inside: 100, x: 9.5 }
             ]
             for (const fixture of fixtures) {
               yield* call(
@@ -2822,7 +2824,29 @@ export const engine = (backend: Backend) =>
               const response = yield* action()
               outcomes.push(response._tag === "NotReady" ? response.reason._tag : response._tag)
             }
-            assert.deepStrictEqual(outcomes, ["Ready", "Ready", "Ready"])
+            assert.deepStrictEqual(outcomes, ["Ready", "Ready", "Ready", "Ready"])
+          }), timeout)
+
+        it.effect("scrolls an explicit point inside a body with layout containment", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<!doctype html><style>body{margin:0;width:100px;overflow:auto;contain:layout}</style>
+                <div id="go" style="width:4000px;height:30px"></div>`
+            )
+            const request = point(0)
+            const action = () =>
+              send({
+                ...request,
+                checks: { ...request.checks, receivesPointer: false },
+                action: { _tag: "Point", position: { x: 1900, y: 8 }, guard: false }
+              })
+            yield* call("() => { document.body.scrollLeft = 1890 }", [])
+            const reachable = yield* action()
+            assert(reachable._tag === "Ready", JSON.stringify(reachable))
+            yield* call("() => { document.body.scrollLeft = 0 }", [])
+            const response = yield* action()
+            assert(response._tag === "Ready", JSON.stringify(response))
           }), timeout)
 
         it.effect("reaches an explicit point in a box that scrolls less than a pixel on its only axis", () =>
@@ -7077,6 +7101,39 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
             const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
             assert(snapshot._tag === "Snapshot")
             assert.include(JSON.stringify(snapshot.root), "\"Go\"")
+          }), timeout)
+
+        it.effect("scrolls a body's explicit point on a page with a form named documentElement", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<!doctype html><style>html{overflow:hidden}body{margin:0;width:100px;overflow:auto}</style>
+                <form name="documentElement"></form><div id="go" style="width:4000px;height:30px"></div>`
+            )
+            const request = point(0)
+            const response = yield* send({
+              ...request,
+              checks: { ...request.checks, receivesPointer: false },
+              action: { _tag: "Point", position: { x: 1900, y: 8 }, guard: false }
+            })
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        it.effect("scrolls an explicit point inside a form named body", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<!doctype html><form name="body" style="width:100px;overflow:hidden">
+                <div id="go" style="width:4000px;height:30px"></div>
+              </form>`
+            )
+            const request = point(0)
+            const response = yield* send({
+              ...request,
+              checks: { ...request.checks, receivesPointer: false },
+              action: { _tag: "Point", position: { x: 1900, y: 8 }, guard: false }
+            })
+            assert(response._tag === "Ready", JSON.stringify(response))
           }), timeout)
 
         it.effect("sees focus on a page with an image named activeElement", () =>
