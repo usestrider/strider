@@ -14,8 +14,6 @@ import * as Runtime from "../../cdp/Runtime.ts"
 import * as NetworkRequest from "../../NetworkRequest.ts"
 import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
-import type * as L1Target from "../../Target.ts"
-import type * as UserContext from "../../UserContext.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as ContentCoding from "../contentCoding.ts"
@@ -50,7 +48,8 @@ import {
   requestOfPause,
   requestPausedAs,
   type State,
-  type TargetEntry
+  type TargetEntry,
+  unattributedIn
 } from "./state.ts"
 import { finishBeforeUnload } from "./tree.ts"
 
@@ -167,19 +166,9 @@ const pausedRequest = (
     at: Adapter.now()
   })
 
-/**
- * Where a paused request whose initiator names no frame paused, so its routes decide it: its page, as for a redirect
- * Chromium pauses after the frame that sent it was removed, or for a worker with no page, the worker's context.
- */
-const pausedIn = (
-  state: State,
-  request: NetworkRequest.NetworkRequest,
-  target: TargetEntry
-): { readonly page?: L1Target.NavigableId; readonly context?: UserContext.Id } => {
-  if (request.initiator._tag !== "Unattributed") return {}
-  const where = placementOf(state, target)
-  return where === undefined ? {} : where.page !== undefined ? { page: where.page } : { context: where.context }
-}
+/** Where a paused request whose initiator names no frame paused, so its routes decide it (`unattributedIn`). */
+const pausedIn = (state: State, request: NetworkRequest.NetworkRequest, target: TargetEntry) =>
+  unattributedIn(state, request.initiator, target)
 
 /** A hop's headers with the change it carries, as `Fetch.continueRequest` takes them. */
 const carriedHeaders = (change: Kit.HeaderChange, headers: Network.Headers) =>

@@ -171,7 +171,10 @@ const attached = (
       const id = reserved?.id ?? state.ids.navigable()
       const openerId = info.openerId === undefined
         ? Option.none<L1Target.NavigableId>()
-        : Option.some(state.targetsById.get(info.openerId)?.page?.id ?? reserveId(state, info.openerId, id))
+        : Option.some(
+          state.targetsById.get(info.openerId)?.page?.id ?? state.crashedTargets.get(info.openerId)?.id ??
+            reserveId(state, info.openerId, id)
+        )
       const page: PageEntry = {
         id,
         targetId: info.targetId,
@@ -236,6 +239,29 @@ const attached = (
     case "worker":
     case "service_worker":
     case "shared_worker": {
+      // A page's, frame's or worker's session auto-attaches service workers only because Chromium reports and holds
+      // a new service worker's script request, on any session, only when one does (recorded on Chromium 155). The
+      // browser session's attach is the worker's one entry, and this one is detached without one. The detach
+      // releases the worker's start hold, so it waits until the browser session's gate has the reply to its
+      // `Fetch.enable`: sooner, the script request would go out before the worker's network events and routes are in
+      // place. Chromium needs no `Runtime.runIfWaitingForDebugger` on this session first (recorded on Chromium 155).
+      if (kind === "service_worker" && parent !== undefined) {
+        const targetId = info.targetId
+        state.buffer.start(
+          state.buffer.waitFor(() => {
+            if (state.control.session(key) !== session) return Effect.void
+            const entry = state.targetsById.get(targetId)
+            return entry?.kind === "service_worker" && entry.interceptsWritten !== undefined
+              ? Deferred.await(entry.interceptsWritten).pipe(
+                Effect.andThen(
+                  Target.detachFromTarget({ sessionId: params.sessionId }).pipe(Protocol.on(parent.session))
+                )
+              )
+              : undefined
+          }).pipe(Effect.flatten)
+        )
+        return
+      }
       if (kind === "worker" && parent !== undefined && parentPage !== undefined) {
         const loaderId = state.navigables.get(parentPage.id)?.document?.loaderId
         const owner = state.workerOwners.get(info.targetId)
@@ -261,8 +287,9 @@ const attached = (
         attachedBy: kind === "worker" ? parent : undefined
       }
       target.event.target = target
-      // Made before the worker's main script can pause, which Chromium reports after the attach
-      if (kind === "shared_worker") target.interceptsWritten = Deferred.makeUnsafe<void>()
+      // Made before the worker's main script can pause, which Chromium reports after the attach, and for a service
+      // worker before a page's session attaches it too, whose detach waits on it
+      if (kind === "shared_worker" || kind === "service_worker") target.interceptsWritten = Deferred.makeUnsafe<void>()
       // Received before the browser session's auto-attach reply, it was one of the targets that auto-attach found
       if (
         kind === "service_worker" && (state.autoAttachReplied === undefined || received < state.autoAttachReplied)
@@ -355,7 +382,11 @@ const release = (target: TargetEntry): void => {
   target.scriptLoaded = undefined
 }
 
-/** Ends a shared worker's hold on its main script (`workerGate`). */
+/**
+ * Reports a shared or service worker's interception written: its gate's `Fetch.enable` has its reply, success or
+ * error, or there was none to send, or the worker ended. A shared worker's main script, paused on the frame that
+ * fetched it, waits on it (`Obligations`), and so does a page session's detach of a service worker (`attached`).
+ */
 const interceptsWritten = (target: TargetEntry): void => {
   if (target.interceptsWritten !== undefined) Deferred.doneUnsafe(target.interceptsWritten, Effect.void)
 }
@@ -761,13 +792,15 @@ interface InitialSnapshot {
 /**
  * What a page, frame or dedicated worker asks to be told of: the frames and dedicated workers it starts, each held
  * until its gate resumes it. Service and shared workers belong to the context, and are attached from the browser's
- * session. A dedicated worker reports the workers it starts only if asked on its own session.
+ * session. Service workers are asked for here too, only so that Chromium reports a new one's script request, and
+ * each is detached once the browser session's gate is in place (`attached`). A dedicated worker reports the workers
+ * it starts only if asked on its own session.
  */
 const autoAttach = Target.setAutoAttach({
   autoAttach: true,
   waitForDebuggerOnStart: true,
   flatten: true,
-  filter: [{ type: "service_worker", exclude: true }, { type: "shared_worker", exclude: true }, {}]
+  filter: [{ type: "shared_worker", exclude: true }, {}]
 })
 
 /** Reattach the restored document's workers without picking up workers of other cached documents in the same tab. */
@@ -1075,20 +1108,21 @@ const gate = Effect.fnUntraced(
   }
 )
 
-// A service worker waiting for the debugger hasn't started, and answers `Runtime.enable` only once it has
-// (recorded): the domains are enabled and the worker resumed in one go, in that order, before any reply. Strider
-// resumes the start holds it places, and no others. Chromium keeps one start hold per worker, which any attached
-// client's `Runtime.runIfWaitingForDebugger` releases, and it holds a service worker a page starts when the page's
-// session auto-attaches waiting for the debugger, as each of Strider's does, though that auto-attach's filter leaves
-// the worker to the browser session. On a connection the browser session's auto-attach doesn't wait, so that worker's
-// attach reports it not waiting (recorded on Chromium 155). So a service worker that starts once Strider's pages could
-// hold it is resumed whatever its attach says, which also releases another client's hold on it, as a launched
-// browser's waiting browser session does. One whose attach was received before the reply to the browser session's
-// auto-attach already existed then (`existing`): it, and a shared worker, which a page's session doesn't hold, are
-// resumed only when their attach waits. A service worker started again on its session is re-armed and resumed by `Inspector.targetReloadedAfterCrash` (`register`),
-// without this gate, whose other setup the session keeps. Connect-time service and shared workers run this gate inside
-// `control.sync` so `connect` can wait on `settled`; dedicated workers and post-connect service/shared workers run it
-// in `Synced.after` once the session is already unheld.
+// A service worker waiting for the debugger hasn't started, and answers `Runtime.enable` only once it has (recorded):
+// the domains are enabled and the worker resumed in one go, in that order, before any reply. Strider resumes the start
+// holds it places, and no others. Chromium keeps one start hold per worker, which any attached client's
+// `Runtime.runIfWaitingForDebugger` releases, and it holds a service worker a page starts when the page's session
+// auto-attaches waiting for the debugger, as each of Strider's does, though that session detaches it once the browser
+// session's gate has the reply to its `Fetch.enable` (`attached`). On a connection the browser session's auto-attach
+// doesn't wait, so that worker's attach reports it not waiting (recorded on Chromium 155). So a service worker that
+// starts once Strider's pages could hold it is resumed whatever its attach says, which also releases another client's
+// hold on it, as a launched browser's waiting browser session does. One whose attach was received before the reply to
+// the browser session's auto-attach already existed then (`existing`): it, and a shared worker, which a page's session
+// doesn't hold, are resumed only when their attach waits. A service worker started again on its session is re-armed and
+// resumed by `Inspector.targetReloadedAfterCrash` (`register`), without this gate, whose other setup the session keeps.
+// Connect-time service and shared workers run this gate inside `control.sync` so `connect` can wait on `settled`;
+// dedicated workers and post-connect service/shared workers run it in `Synced.after` once the session is already
+// unheld.
 const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry, waiting: boolean) {
   const on = Protocol.on(target.session)
   // A dedicated worker that gets init scripts pauses before its first script, where its global is whole: one
@@ -1103,10 +1137,13 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     ], { discard: true }).pipe(Effect.ignore)
   }
   // A shared worker's main script is held until its `Fetch.enable` has its reply, and no longer: the worker's other
-  // commands are answered only once it runs, which it can't before its script is fetched
+  // commands are answered only once it runs, which it can't before its script is fetched. A service worker's page
+  // sessions detach it only then (`attached`). Each command's protocol error is ignored on its own, so one failing
+  // doesn't interrupt the others: the interception write in particular, which `interceptsWritten` would then report
+  // before Chromium had answered it. A defect still ends the gate, and with it the worker's session.
   const written = Effect.sync(() => interceptsWritten(target))
   const service = target.kind === "service_worker"
-  yield* Effect.all([
+  const commands: ReadonlyArray<Effect.Effect<unknown, unknown>> = [
     Runtime.enable().pipe(on),
     Log.enable().pipe(on),
     Network.enable({}).pipe(on),
@@ -1122,10 +1159,11 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
       ? configureWorker(state, target, (command) => command.pipe(on, Effect.asVoid), written)
       : configureDedicatedWorker(state, target, (command) => command.pipe(on, Effect.asVoid))),
     resume(target.session, waiting || (service && target.existing !== true))
-  ], {
+  ]
+  yield* Effect.all(commands.map((command) => Effect.ignore(command)), {
     concurrency: "unbounded",
     discard: true
-  }).pipe(Effect.ensuring(written), Effect.ignore)
+  }).pipe(Effect.ensuring(written))
   // A service worker attached without waiting may have run its script already: the watch goes in from `Synced.after`
   // (for a connect-time worker, once `control.sync` finishes and unholds the session so `FoldControl.settled` never
   // waits on an evaluation; for a post-connect worker, chained directly after this gate finishes on the already-unheld

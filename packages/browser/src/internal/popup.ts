@@ -84,7 +84,7 @@ export const opener = (target: Page.ObservedPage): Effect.Effect<Option.Option<P
         })
       )
     }
-    const entry = behind.entry.opener
+    const entry = behind.entry.opener?.page
     if (entry === undefined) return Effect.succeed(Option.none())
     const status = entry.state.getUnsafe().status
     return Effect.succeed(

@@ -31,10 +31,12 @@ import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import { TestClock } from "effect/testing"
 import * as Tracer from "effect/Tracer"
+import { vi } from "vitest"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as CdpAdapter from "../src/internal/cdpAdapter.ts"
+import * as CdpState from "../src/internal/cdpAdapter/state.ts"
 import * as Cleanup from "../src/internal/declarationCleanup.ts"
 import * as Fold from "../src/internal/fold.ts"
 import * as Handles from "../src/internal/handles.ts"
@@ -418,6 +420,163 @@ describe("CDP undecided pause recovery", () => {
 })
 
 describe("CDP paused worker initialization", () => {
+  it.effect("waits for worker interception before detaching the page session when another gate command fails", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const pending = new Map<string, Sent>()
+        const detaches: Array<Sent> = []
+        const reply = (command: Sent, result: object = {}) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (
+              command.sessionId === "SW" && !pending.has(command.method) &&
+              (command.method === "Fetch.enable" || command.method === "Log.enable")
+            ) {
+              pending.set(command.method, command)
+              continue
+            }
+            if (command.method === "Target.detachFromTarget") detaches.push(command)
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155",
+                revision: "test",
+                userAgent: "Chrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [], defaultBrowserContextId: "default" }
+              : command.method === "Page.getFrameTree"
+              ? {
+                frameTree: {
+                  frame: { id: "P1", loaderId: "L1", url: "about:blank", securityOrigin: "://", mimeType: "text/html" }
+                }
+              }
+              : command.method === "Debugger.setInstrumentationBreakpoint"
+              ? { breakpointId: "before-script" }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        const adapter = yield* CdpAdapter.connect(browser.transport, { ownership: "attached", sink: () => Effect.void })
+        yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+          _tag: "Intercept",
+          patterns: ["*/sw.js"],
+          phases: ["request"]
+        })
+        const attach = (type: string, targetId: string, sessionId: string, parent?: string) =>
+          browser.receive({
+            method: "Target.attachedToTarget",
+            sessionId: parent,
+            params: {
+              targetInfo: {
+                type,
+                targetId,
+                title: "",
+                url: type === "page" ? "about:blank" : "https://worker.test/sw.js",
+                attached: true,
+                browserContextId: "default"
+              },
+              sessionId,
+              waitingForDebugger: parent !== undefined
+            }
+          })
+        yield* attach("page", "P1", "page")
+        yield* drain
+        yield* attach("service_worker", "W1", "SW")
+        yield* attach("service_worker", "W1", "page-worker", "page")
+        yield* drain
+        const log = pending.get("Log.enable")!
+        const fetch = pending.get("Fetch.enable")!
+        assert.isDefined(log)
+        assert.isDefined(fetch)
+        assert.isEmpty(detaches)
+        yield* browser.receive({ id: log.id, sessionId: "SW", error: { code: -32000, message: "Log.enable failed" } })
+        yield* drain
+        const beforeFetchReply = detaches.slice()
+        yield* reply(fetch)
+        yield* drain
+        assert.isEmpty(beforeFetchReply, "detached while Fetch.enable was still unanswered")
+        assert.deepStrictEqual(detaches.map((command) => [command.sessionId, command.params?.sessionId]), [[
+          "page",
+          "page-worker"
+        ]])
+      }).pipe(Effect.scoped)
+    ))
+
+  it.effect("ends a service worker session when its gate command dies", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const failLog = yield* Deferred.make<void>()
+        const facts: Array<Adapter.Fact> = []
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155",
+                revision: "test",
+                userAgent: "Chrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [], defaultBrowserContextId: "default" }
+              : command.method === "Debugger.setInstrumentationBreakpoint"
+              ? { breakpointId: "before-script" }
+              : {}
+            yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          }
+        }).pipe(Effect.forkScoped)
+        yield* CdpAdapter.connect({
+          ...browser.transport,
+          send: (message) => {
+            const command: Sent = JSON.parse(message)
+            return command.sessionId === "SW" && command.method === "Log.enable"
+              ? Deferred.await(failLog).pipe(Effect.andThen(Effect.die(new Error("worker transport defect"))))
+              : browser.transport.send(message)
+          }
+        }, {
+          ownership: "attached",
+          sink: (fact) =>
+            Effect.sync(() => {
+              facts.push(fact)
+            })
+        })
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "SW",
+            targetInfo: {
+              targetId: "W1",
+              type: "service_worker",
+              title: "",
+              url: "https://worker.test/sw.js",
+              attached: true,
+              browserContextId: "default"
+            },
+            waitingForDebugger: false
+          }
+        })
+        yield* browser.receive({
+          sessionId: "SW",
+          method: "Runtime.executionContextCreated",
+          params: { context: { id: 1, origin: "https://worker.test", name: "", uniqueId: "sw-1" } }
+        })
+        yield* drain
+        const added = facts.find((fact) => fact._tag === "RealmAdded")
+        assert.isDefined(added)
+        yield* Deferred.succeed(failLog, undefined)
+        yield* drain
+        const removed = facts.find((fact) => fact._tag === "RealmRemoved" && fact.realm === added!.realm)
+        assert.isDefined(removed, "the defective gate left the worker realm live")
+      }).pipe(Effect.scoped)
+    ))
+
   it.effect("writes both network overrides before resuming a service worker", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
@@ -7954,7 +8113,7 @@ describe("CDP navigation of a tab attached while it loads", () => {
     ))
 })
 
-describe("CDP popup window size confirmation", () => {
+describe("CDP popup attachment", () => {
   const popupHarness = Effect.fn("popupHarness")(function*(
     ownership: "launched" | "attached",
     windows: Readonly<Record<string, { readonly windowId: number; readonly width: number; readonly height: number }>>,
@@ -7963,6 +8122,7 @@ describe("CDP popup window size confirmation", () => {
   ) {
     const browser = yield* makeBrowser
     const commands: Array<Sent> = []
+    const added: Array<Extract<Adapter.Fact, { readonly _tag: "PageAdded" }>> = []
     const ready = yield* Queue.unbounded<string>()
     const frames = new Map<string, { readonly id: string; readonly parentId?: string | undefined }>()
     const resumed = new Map<string, Deferred.Deferred<void>>()
@@ -8027,7 +8187,10 @@ describe("CDP popup window size confirmation", () => {
     }).pipe(Effect.forkScoped)
     const adapter = yield* CdpAdapter.connect(browser.transport, {
       ownership,
-      sink: (fact) => fact._tag === "PageReady" ? Queue.offer(ready, fact.page).pipe(Effect.asVoid) : Effect.void
+      sink: (fact) => {
+        if (fact._tag === "PageAdded") added.push(fact)
+        return fact._tag === "PageReady" ? Queue.offer(ready, fact.page).pipe(Effect.asVoid) : Effect.void
+      }
     })
     const attach = (sessionId: string, targetId: string, waitingForDebugger: boolean, openerId?: string) => {
       frames.set(sessionId, { id: targetId })
@@ -8081,8 +8244,43 @@ describe("CDP popup window size confirmation", () => {
       commands.filter((command) =>
         command.sessionId === sessionId && command.method === "Emulation.setDeviceMetricsOverride"
       ).map((command) => command.params)
-    return { adapter, browser, commands, attach, attachIframe, viewports }
+    return { adapter, browser, commands, attach, attachIframe, viewports, added }
   })
+
+  it.effect("reports the crashed opener's page id when the popup attaches after its session ends", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { added, attach, browser } = yield* popupHarness("launched", {})
+        const opener = yield* attach("S1", "T1", true)
+        yield* browser.receive({ method: "Inspector.targetCrashed", sessionId: "S1", params: {} })
+        yield* drain
+        const popup = yield* attach("S2", "T2", true, "T1")
+        const fact = added.find((each) => each.page === popup)
+        assert(fact?.origin._tag === "Opened")
+        assert.deepStrictEqual(fact.origin.opener, Option.some(opener))
+      }).pipe(Effect.scoped)
+    ))
+
+  it.effect("forgets crashed opener targets when the default context ends on disconnect", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const make = vi.spyOn(CdpState, "make")
+        try {
+          const { adapter, attach, browser } = yield* popupHarness("attached", {})
+          const state = make.mock.results[0]!.value as CdpState.State
+          yield* attach("S1", "T1", false)
+          yield* browser.receive({ method: "Inspector.targetCrashed", sessionId: "S1", params: {} })
+          yield* drain
+          assert.isTrue(state.crashedTargets.has("T1"))
+          yield* browser.lose("test disconnect")
+          yield* adapter.closed
+          yield* drain
+          assert.strictEqual(state.crashedTargets.size, 0)
+        } finally {
+          make.mockRestore()
+        }
+      }).pipe(Effect.scoped)
+    ))
 
   it.effect("keeps the context's viewport for a tab in the opener's own window after a matching blocked open", () =>
     Effect.gen(function*() {
