@@ -2800,7 +2800,9 @@ export const engine = (backend: Backend) =>
               // Only the fractional end is inside. Asking for its rounded scrollLeft again moves the point out.
               { box: 100.375, content: 102.625, zoom: 4, skew: 89.6, inside: 100, x: 9.5 },
               // The same, started at offset 2, which the browser can report as the fractional end's offset too.
-              { box: 100.375, content: 102.625, zoom: 4, skew: 89.6, inside: 100, x: 9.5, start: 2 }
+              { box: 100.375, content: 102.625, zoom: 4, skew: 89.6, inside: 100, x: 9.5, start: 2 },
+              // Moving the point by 0.005 viewport pixels crosses the edge while both offsets can still read as 2.
+              { box: 100.375, content: 102.625, zoom: 4, skew: 0, scaleX: 0.005, inside: 100, x: 1.0425, start: 2 }
             ]
             for (const fixture of fixtures) {
               yield* call(
@@ -2808,7 +2810,7 @@ export const engine = (backend: Backend) =>
                   const box = document.getElementById("box")
                   box.style.width = "${fixture.box}px"
                   box.style.zoom = "${fixture.zoom}"
-                  box.style.transform = "skewX(${fixture.skew}deg)"
+                  box.style.transform = "skewX(${fixture.skew}deg) scaleX(${fixture.scaleX ?? 1})"
                   document.getElementById("go").style.width = "${fixture.content}px"
                 }`,
                 []
@@ -2826,7 +2828,7 @@ export const engine = (backend: Backend) =>
               const response = yield* action()
               outcomes.push(response._tag === "NotReady" ? response.reason._tag : response._tag)
             }
-            assert.deepStrictEqual(outcomes, ["Ready", "Ready", "Ready", "Ready", "Ready"])
+            assert.deepStrictEqual(outcomes, ["Ready", "Ready", "Ready", "Ready", "Ready", "Ready"])
           }), timeout)
 
         it.effect("scrolls an explicit point inside a body with layout containment", () =>
