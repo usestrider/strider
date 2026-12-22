@@ -177,6 +177,14 @@ export interface TargetEntry {
   released?: boolean | undefined
   /** For a service worker: set once its redundancy watch is installed (`watchRedundant`). */
   watched?: boolean | undefined
+  /** For a service worker: its redundancy watch's evaluation in flight (`watchOnce`), done with whether it finished. */
+  watching?: Deferred.Deferred<boolean> | undefined
+  /**
+   * For a service worker that existed before Strider connected and didn't wait: the breakpoint on its own script's
+   * first position that its redundancy watch is armed with, done with its id once set (`undefined` if setting it
+   * failed). Cleared once `Debugger.disable` removes it.
+   */
+  redundancyBreakpoint?: Deferred.Deferred<string | undefined> | undefined
   /**
    * For a service worker: set when its attach was received before the reply to the browser session's auto-attach
    * (`State.autoAttachReplied`), so it existed before any of Strider's page sessions could hold it, and Strider has
