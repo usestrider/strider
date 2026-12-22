@@ -775,6 +775,44 @@ describe("strider export test", () => {
     return { _tag: "Tool", ...call, target: undefined, result }
   }
 
+  it("does not declare a page when a navigation wait mentions a page named 'popup preview,'", () => {
+    const page = "popup preview,"
+    const { text } = ExportTest.render({
+      name: "navigation",
+      browser: launched,
+      secrets: {},
+      state: undefined,
+      steps: [
+        { _tag: "NewPage", page, id: "main", url: undefined },
+        {
+          _tag: "Tool",
+          ...Tools.call("next", { page, event: "navigation", within: "1 minute" }),
+          target: undefined,
+          pageId: "main",
+          result: "w1",
+          resultId: undefined
+        },
+        {
+          _tag: "Tool",
+          ...Tools.call("goto", { page, url: "data:text/html,preview" }),
+          target: undefined,
+          pageId: "main",
+          result: undefined,
+          resultId: undefined
+        },
+        {
+          _tag: "Tool",
+          ...Tools.call("await", { wait: "w1" }),
+          target: undefined,
+          pageId: undefined,
+          result: "popup preview, navigated to data:text/html,preview",
+          resultId: undefined
+        }
+      ]
+    })
+    assert.match(text, /^ +yield\* w1$/m)
+  })
+
   it("writes the waitUntil a navigation was given, and none for commit, which Page.goto does by default", () => {
     const { text } = render({
       name: "waits",
