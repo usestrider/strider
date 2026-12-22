@@ -310,7 +310,6 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
       it.effect("runs the service worker script its context's route fulfills", () =>
         Effect.gen(function*() {
           const { context, origin, page } = yield* open()
-          if (!(yield* reachesWorkers)) return
           yield* context.route(`${origin}/sw.js`, () =>
             Route.fulfill(
               HttpServerResponse.text(
@@ -321,8 +320,15 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
             ))
           yield* page.goto(`${origin}/`, { waitUntil: "load" })
           yield* register(page)
-          // The server's own script would answer with the outcome of a fetch of the path instead
-          assert.strictEqual(yield* fromServiceWorker(page, "/data"), "routed script")
+          // Where the backend doesn't reach workers, the route still decides a script load the context reports, as
+          // stock WebKit's download of it. The server's own script answers with the outcome of a fetch of the path
+          const reported = (yield* NetworkRequest.history(context)).entries.some((request) =>
+            request.url === `${origin}/sw.js`
+          )
+          assert.strictEqual(
+            yield* fromServiceWorker(page, "/data"),
+            (yield* reachesWorkers) || reported ? "routed script" : "ok:network"
+          )
         }), timeout)
 
       it.effect("fails a service worker's fetch while its context is offline", () =>
