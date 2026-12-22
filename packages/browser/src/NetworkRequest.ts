@@ -127,8 +127,9 @@ export type ResourceType = typeof ResourceType.Type
  * - `Unattributed`: nothing the browser could name, such as a service worker's fetch with no client, or a frame
  *   the browser doesn't name, as for a WebSocket's handshake on WebKit or in a page's own process on Chromium,
  *   whose events reach its page without naming the frame that opened the socket (on Chromium, an out-of-process
- *   iframe supplies its frame and a worker can supply a `Worker` initiator), or a frame already removed, as for
- *   a keepalive request's redirect that a route pauses after the frame that sent it is gone.
+ *   iframe supplies its frame and a worker can supply a `Worker` initiator), or a hop whose frame was removed
+ *   before the browser named it for that hop, as for a keepalive request's redirect paused after the frame that
+ *   sent it is gone. A hop attributed before its frame was removed keeps naming that frame.
  *
  * @stability unstable
  * @category schemas
@@ -549,8 +550,9 @@ export const history = (
  *   handshakes name no frame, while their events still reach the page that opened the socket; a full-detail HAR names
  *   that page's top-level document as the entry's `pageref` (and a trace's `trace.network` names the page itself),
  *   with no `_frameref` (on Chromium, an out-of-process iframe supplies its frame and a worker can supply a worker
- *   realm). A request a route pauses after its frame was removed, such as a keepalive request's redirect, names no
- *   frame either.
+ *   realm). A hop whose frame was already removed when the browser named it, such as a keepalive request's
+ *   redirect paused after the frame that sent it is gone, names no frame either; a route on the page it paused in
+ *   still sees it. A hop attributed before its frame was removed keeps naming that frame.
  * - The frame is the main frame for a page's own requests, so its id is the page's.
  *
  * **Example** (Telling a frame's requests from its page's)
