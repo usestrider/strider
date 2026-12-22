@@ -4847,11 +4847,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * page viewport grid (`local + origin`) whose frame-local coordinate stays inside `[low, high)` whenever one fits, so
    * browsers with sub-pixel scroll offsets and whole-pixel pointer delivery don't round a half-pixel scroll target onto
    * an adjacent CSS pixel, including inside fractionally positioned frames. Without an alignment, a point the browser
-   * already paints the element at is left where it is, and no ancestor is tried. A browser that keeps whole scroll
-   * offsets rounds the offset asked for, which can leave the point outside an interval narrower than a scroll step, or
-   * not move it at all: the whole offsets beside the landing are then tried, and the first that puts the point inside
-   * is kept. A scroller's landing is kept when it puts the point inside the interval or nearer it, and put back
-   * otherwise. Answers whether a scroller brought the point closer.
+   * already paints the element at is left where it is, and no ancestor is tried. Whole scroll offsets, a
+   * scale that moves the point less than a pixel a scroll step, or positions reported in coarse steps can leave the
+   * point outside the interval after the estimate and its correction. The point's position moves one way only as the
+   * offset grows, so whole offsets are then walked towards the interval with doubling steps until the point reaches or
+   * crosses it, or the scroller stops moving, and the last two offsets are bisected for one that puts it inside: about
+   * log₂ of the scroll range in scrolls. A scroller's landing is kept when it puts the point inside the interval,
+   * however little it moved, or nearer it by at least a hundredth of a pixel, and put back otherwise. Answers whether a scroller brought the point closer.
    */
   const scrollToPoint = (
     element: Element,
@@ -4930,29 +4932,70 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         const rest = (distance(interval) - moved) * by / moved
         if (Math.abs(rest) >= 1) scrollBy(rest)
       }
-      // A browser that keeps whole scroll offsets rounds the one asked for, which can leave the point just outside
-      // an interval narrower than a scroll step: the neighbouring whole offsets are tried, and one that puts the
-      // point inside is kept
-      if (gap(read(), interval) > 0) {
+      // Whole scroll offsets, a scale that moves the point less than a pixel a step, or positions a browser reports
+      // in coarse steps can leave the point outside the interval. Its position moves one way only as the offset
+      // grows, so whole offsets are walked towards the interval with doubling steps until the reading reaches or
+      // crosses it, or the scroller stops moving, and the last two offsets are then bisected for one inside
+      const sideOf = (at: number, of: Interval) => at < of.low ? -1 : at >= of.high ? 1 : 0
+      const probe = (to: number) => {
+        scrollTo(to)
+        const at = read()
+        const of = intervalOf(before - at, scrollOffset() - start)
+        return { offset: scrollOffset(), at, interval: of, side: sideOf(at, of), gap: gap(at, of) }
+      }
+      const landedAt = read()
+      const from = sideOf(landedAt, interval)
+      if (from !== 0) {
         const landed = scrollOffset()
-        const rounded = Math.round(landed)
-        let found = false
-        for (const to of [Math.floor(landed), Math.ceil(landed), rounded - 1, rounded + 1]) {
-          if (to === landed) continue
-          scrollTo(to)
-          const tried = intervalOf(before - read(), scrollOffset() - start)
-          if (gap(read(), tried) === 0) {
-            interval = tried
-            found = true
-            break
+        const base = Math.round(landed)
+        // Upright, a larger offset moves the point towards lower coordinates; a measured move says which way it goes
+        const first = by !== 0 && Math.abs(moved) >= 0.01 && moved / by < 0 ? -from : from
+        let found: ReturnType<typeof probe> | null = null
+        search: for (const direction of [first, -first]) {
+          let previous = { offset: landed, gap: gap(landedAt, interval) }
+          let near = base
+          for (let step = 1; step <= 2 ** 40; step *= 2) {
+            const tried = probe(base + direction * step)
+            if (tried.side === 0) {
+              found = tried
+              break search
+            }
+            // The scroller is at its end this way
+            if (tried.offset === previous.offset) break
+            if (tried.side !== from) {
+              // Crossed: bisect the whole offsets between the last two
+              let low = near
+              let high = base + direction * step
+              while (Math.abs(high - low) > 1) {
+                const middle = Math.round((low + high) / 2)
+                const at = probe(middle)
+                if (at.side === 0) {
+                  found = at
+                  break search
+                }
+                if (at.side === from) low = middle
+                else high = middle
+              }
+              break search
+            }
+            // Moving away: the point goes the other way on this axis
+            if (tried.gap > previous.gap + 0.01) break
+            previous = tried
+            near = base + direction * step
           }
         }
-        if (!found) scrollTo(landed)
+        if (found === null) scrollTo(landed)
+        else {
+          scrollTo(found.offset)
+          interval = found.interval
+        }
       }
-      // A landing is kept when it puts the point inside the interval, or nearer it than the point was
+      // A landing is kept when it puts the point inside the interval, however little it moved, or nearer it than
+      // the point was by a hundredth of a pixel, more than a transform's rounding
       const after = read()
-      const kept = Math.abs(before - after) >= 0.01 &&
-        (gap(after, interval) === 0 || gap(after, interval) <= gap(before, interval) - 0.01)
+      const kept = gap(after, interval) === 0
+        ? scrollOffset() !== start
+        : Math.abs(before - after) >= 0.01 && gap(after, interval) <= gap(before, interval) - 0.01
       if (kept) scrolled = true
       else scrollTo(start)
     }
