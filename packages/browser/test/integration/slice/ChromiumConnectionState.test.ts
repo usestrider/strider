@@ -8,9 +8,9 @@ import { Chromium } from "@usestrider/browser/chromium"
 import { CdpConnection, Protocol, Transport } from "@usestrider/browser/protocol"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
-import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
 import * as http from "node:http"
 import type * as net from "node:net"
@@ -270,16 +270,43 @@ describe("connecting to a Chromium that has a service worker", () => {
           expression: "self.setupComplete = () => true\n//# sourceURL=debugger-setup.js"
         }).pipe(Protocol.on(workerSession), Effect.timeout("2 seconds"))
         assert.isUndefined(setup.exceptionDetails)
-        const connecting = yield* Layer.build(Chromium.layerConnect(endpoint)).pipe(Effect.forkScoped)
-        const readyWithin = (ms: number) =>
-          inPage(
-            `Promise.race([navigator.serviceWorker.ready.then(() => 'ready'), new Promise(r => setTimeout(() => r('waiting'), ${ms}))])`
-          )
-        assert.strictEqual(yield* readyWithin(1000), "waiting", "connecting ran the worker its other client holds")
-        yield* Runtime.runIfWaitingForDebugger().pipe(Protocol.on(workerSession))
-        assert.strictEqual(yield* readyWithin(5000), "ready", "the service worker never activated")
-        const browser = Context.get(yield* Fiber.join(connecting).pipe(Effect.timeout("5 seconds")), Browser.Browser)
+        // Strider's own traffic: the sessions it saw service workers attach on, and the sessions it resumed
+        const workerSessions = new Set<string>()
+        const resumed: Array<string> = []
+        const recording: Socket.WebSocketConstructor["Service"] = (url, options) => {
+          const socket = new globalThis.WebSocket(url, options as string | Array<string> | undefined)
+          socket.addEventListener("message", (message) => {
+            const incoming = JSON.parse(String(message.data))
+            if (incoming.method === "Target.attachedToTarget" && incoming.params.targetInfo.type === "service_worker") {
+              workerSessions.add(incoming.params.sessionId)
+            }
+          })
+          const send = socket.send.bind(socket)
+          socket.send = (data) => {
+            const outgoing = JSON.parse(String(data))
+            if (outgoing.method === "Runtime.runIfWaitingForDebugger") resumed.push(outgoing.sessionId)
+            send(data)
+          }
+          return socket
+        }
+        const browser = Context.get(
+          yield* Layer.build(Chromium.layerConnect(endpoint)).pipe(
+            Effect.provideService(Socket.WebSocketConstructor, recording),
+            Effect.timeout("5 seconds")
+          ),
+          Browser.Browser
+        )
         assert.lengthOf(yield* browser.defaultContext.workers, 1, "the connection lists it")
+        assert.strictEqual(workerSessions.size, 1, "Strider attached the service worker")
+        assert.deepStrictEqual(
+          resumed.filter((session) => workerSessions.has(session)),
+          [],
+          "connecting resumed the worker its other client holds"
+        )
+        const ready = yield* inPage(
+          "Promise.race([navigator.serviceWorker.ready.then(() => 'ready'), new Promise(r => setTimeout(() => r('waiting'), 1000))])"
+        )
+        assert.strictEqual(ready, "waiting", "connecting ran the worker its other client holds")
       }).pipe(
         Effect.scoped,
         Effect.provide(NodeSocket.layerWebSocketConstructor),
