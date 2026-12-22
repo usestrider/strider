@@ -349,10 +349,12 @@ export const make = Effect.fnUntraced(function*(options: {
   // How far each navigation got, by id, until it is forgotten or its navigable goes: kept apart from `navigations`,
   // whose entries a caller waits on. A navigation something still reads is held apart from the bound, so other
   // pages' navigations can't push out what it reached: one a caller waits on (`navigation` until `forget`), and the
-  // first reported in a navigable while a navigation command there is in flight, until the command ends. The holds
-  // are as many as the commands in flight and the navigations awaited
+  // first reported in a navigable while a navigation command there is in flight, until the command ends. Each reader
+  // holds it once, so one leaving keeps it for the others: the holds are as many as the commands in flight and the
+  // callers waiting, and the last release returns it to the bounded indexes
   const progress = NetworkIndex.bounded<PageNavigation.Id, Progress>(maxNavigations)
-  const awaited = new Set<PageNavigation.Id>()
+  // How many callers wait on each navigation, each holding it once
+  const awaited = new Map<PageNavigation.Id, number>()
   const holds = new Map<PageNavigation.Id, number>()
   const pinned = new Map<PageNavigation.Id, Progress>()
   const progressGet = (id: PageNavigation.Id): Option.Option<Progress> => {
@@ -424,14 +426,15 @@ export const make = Effect.fnUntraced(function*(options: {
     reportsIn.set(navigable, made)
     return made
   }
-  // Past the bound, the oldest navigable goes first, but never one with a command in flight, which still reads its
-  // reports, nor `keeping`, which its caller is about to use: with every one in flight, the map holds them all
-  const trimReports = (keeping: Target.NavigableId) => {
+  // Past the bound, the oldest navigables go first, until it is within it again, but never one with a command in
+  // flight, which still reads its reports, nor `keeping`, which its caller is about to use: while those are more than
+  // the bound, the map holds them all, and the last command to end brings it back within it
+  const trimReports = (keeping?: Target.NavigableId) => {
     if (reportsIn.size <= maxNavigables) return
     for (const [key, each] of reportsIn) {
+      if (reportsIn.size <= maxNavigables) return
       if (each.inFlight > 0 || key === keeping) continue
       reportsIn.delete(key)
-      return
     }
   }
   const reported = (navigable: Target.NavigableId, id: PageNavigation.Id, url: string) => {
@@ -1445,8 +1448,13 @@ export const make = Effect.fnUntraced(function*(options: {
           return
         }
         case "ErrorDocumentAttributed": {
-          // Provenance only: the original observation already changed the document tree. In particular,
-          // late attribution of an ended document must not revive it or reset the current page's readiness.
+          // The document tree is left as it is: the original observation already changed it, and late attribution
+          // of an ended document must not revive it or reset the current page's readiness. The navigation's
+          // progress learns it committed an error page, before or after its end, as an `ErrorPage` commit tells it
+          const entry = progressGet(fact.navigation)
+          if (Option.isSome(entry)) {
+            entry.value.ended = { document: "error", outcome: entry.value.ended?.outcome ?? "Failed" }
+          }
           return
         }
         case "NavigationEnded": {
@@ -1962,19 +1970,23 @@ export const make = Effect.fnUntraced(function*(options: {
     configure: (context, settings) => apply(update(context.state, (state) => ({ ...state, settings }))),
     navigation: (id) =>
       apply(Effect.sync(() => {
-        if (!awaited.has(id)) {
-          awaited.add(id)
-          hold(id)
-        }
+        awaited.set(id, (awaited.get(id) ?? 0) + 1)
+        hold(id)
         return navigation(id)
       })),
+    // Releases one caller's hold, and drops the navigation once nothing holds it: another caller or a command in
+    // flight that still holds it keeps all of it
     forget: (id) =>
       apply(Effect.sync(() => {
+        const waiting = awaited.get(id) ?? 0
+        if (waiting > 0) {
+          if (waiting > 1) awaited.set(id, waiting - 1)
+          else awaited.delete(id)
+          release(id)
+        }
+        if (holds.has(id)) return
         navigations.delete(id)
-        if (awaited.delete(id)) release(id)
         progress.delete(id)
-        pinned.delete(id)
-        heldEntries.delete(id)
       })),
     progress: progressGet,
     latestNavigation: (navigable) => Option.fromUndefinedOr(reportsIn.get(navigable)?.latest?.navigation),
@@ -2003,6 +2015,7 @@ export const make = Effect.fnUntraced(function*(options: {
           reports.inFlight--
           reports.commands.delete(command)
           if (command.first !== undefined) release(command.first)
+          trimReports()
         }
       }
     },

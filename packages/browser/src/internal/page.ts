@@ -405,7 +405,12 @@ export const navigateIn = <E>(
     const reloaded = reloads ? yield* documentUrl(model, target.navigable) : Option.none<string>()
     const expected = Option.isSome(url) ? Option.some<string>(url.value) : reloaded
     const before = model.reportedSequence()
-    const command = model.navigationCommand(target.navigable)
+    // Registered with its end as the release, so an interruption as it starts can't leave it in flight; the reply
+    // ends it earlier, and ending it twice does nothing
+    const command = yield* Effect.acquireRelease(
+      Effect.sync(() => model.navigationCommand(target.navigable)),
+      (command) => Effect.sync(command.end)
+    )
     const unanswered = (): Operation.TimeoutHint => {
       const since = model.reportedNavigations(target.navigable).filter((each) => each.sequence > before)
       const own = command.overlapped() ? Option.none() : commandsNavigation(since, expected)
