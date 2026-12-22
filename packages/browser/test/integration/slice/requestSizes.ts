@@ -14,7 +14,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { gzipSync } from "node:zlib"
 import * as Handles from "../../../src/internal/handles.ts"
-import { fullySupports, supports } from "./capabilities.ts"
+import { countsResponseHeadersBeforeFailure, fullySupports, supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const text = "x".repeat(4096)
@@ -357,6 +357,12 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               if (failed) {
                 assert.deepStrictEqual(after.responseTransferSize, Option.none())
                 assert.deepStrictEqual(after.responseBodyDecodedSize, Option.none())
+                // The response's headers arrived before its body was cut off, over HTTP/1.1
+                assert.strictEqual(
+                  Option.isSome(after.responseHeadersSize),
+                  countsResponseHeadersBeforeFailure[name as keyof typeof countsResponseHeadersBeforeFailure],
+                  "failed hop keeps the response header bytes counted before the failure"
+                )
                 const out = path.join(directory, "failed.har")
                 yield* har.exportHar(out)
                 const entries: ReadonlyArray<{

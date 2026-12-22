@@ -14866,6 +14866,59 @@ for (const boundary of ["cache", "304", "late headers", "failure", "invalid chun
     }).pipe(Effect.scoped))
 }
 
+for (const held of [false, true]) {
+  for (const collected of [false, true]) {
+    it.effect(
+      `keeps a failed hop's HTTP/1.1 response header bytes (${held ? "held" : "unheld"}, sizes ${
+        collected ? "collected" : "not collected"
+      })`,
+      () =>
+        Effect.gen(function*() {
+          const { state, target, page, facts } = yield* withPage(session, false, collected)
+          Object.assign(target, { page })
+          const handlers = Network.register(Kit.handlers<State.Event>())
+          const event = { state, target, received: 0 }
+          handlers.apply("Network.requestWillBeSent", sent(`${origin}/landed`), event)
+          // Over HTTP/1.x, Chromium's `encodedDataLength` on the response counts its header bytes
+          handlers.apply("Network.responseReceived", {
+            ...landedAs({ hasExtraInfo: held, fromDiskCache: false }),
+            response: { ...landed.response, encodedDataLength: 120 }
+          }, event)
+          if (held) handlers.apply("Network.requestWillBeSentExtraInfo", sentAs({}), event)
+          handlers.apply("Network.dataReceived", {
+            requestId: "R1",
+            timestamp: 1,
+            dataLength: 10,
+            encodedDataLength: 0
+          }, event)
+          handlers.apply("Network.loadingFailed", {
+            requestId: "R1",
+            timestamp: 2,
+            type: "Fetch",
+            errorText: "net::ERR_INCOMPLETE_CHUNKED_ENCODING"
+          }, event)
+          // A held response's ExtraInfo comes after the failure, which waits behind it
+          if (held) handlers.apply("Network.responseReceivedExtraInfo", received(200, {}), event)
+          yield* state.buffer.flush
+          const failed = facts.flatMap((fact) => fact._tag === "RequestFailed" ? [fact] : [])
+          assert.strictEqual(failed.length, 1)
+          assert.deepStrictEqual(failed[0]!.responseHeadersBytes, Option.some(120))
+          assert.deepStrictEqual(failed[0]!.requestHeadersBytes, Option.none())
+          const observed = facts.flatMap((fact) => fact._tag === "HopSizes" ? [fact.sizes] : [])
+          if (collected) {
+            assert.strictEqual(observed.length, 1)
+            assert.deepStrictEqual(observed[0]!.responseHeadersSize, Option.some(120))
+            assert.deepStrictEqual(observed[0]!.responseTransferSize, Option.none())
+            assert.deepStrictEqual(observed[0]!.responseBodySize, Option.none())
+            assert.deepStrictEqual(observed[0]!.responseBodyDecodedSize, Option.none())
+            assert.deepStrictEqual(observed[0]!.requestHeadersSize, Option.none())
+            assert.strictEqual(page.context.requestSizes!.size, 0)
+          } else assert.deepStrictEqual(observed, [])
+        }).pipe(Effect.scoped)
+    )
+  }
+}
+
 for (const outcome of ["success", "failure"] as const) {
   it.effect(`ends size ingestion only after confirmed context disposal (${outcome})`, () =>
     Effect.gen(function*() {
