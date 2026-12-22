@@ -1248,7 +1248,9 @@ export interface ReadonlyLocator
  * Pointer actions, `scrollIntoView`, and the `inViewport` and `receivesPointer` checks require a layout box on
  * the target and on each ancestor iframe. They wait with `NotVisible` while a box is missing, even with
  * `checks: { visible: false }`. A `display: contents` target can use the boxes of its rendered content.
- * With `inViewport` on, a zero-size box still reports `OutsideViewport` when no nonempty fragment is in view.
+ * With `inViewport` on, a zero-size box still reports `OutsideViewport` when no nonempty fragment is in view, and
+ * an explicit `position` or `targetPosition` must itself lie in the viewport and every parent frame: a point no
+ * scroll brings there waits with `OutsideViewport`, even with `receivesPointer` off.
  *
  * **Gotchas**
  *
