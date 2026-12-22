@@ -40,6 +40,11 @@ const serve = Effect.acquireRelease(
         response.end("function declared() {}")
         return
       }
+      if (request.url === "/named-entry.js") {
+        response.writeHead(200, { "content-type": "text/javascript" })
+        response.end("debugger;\n//# sourceURL=worker-bundle.js")
+        return
+      }
       if (request.url === "/shared.js") {
         response.writeHead(200, { "content-type": "text/javascript" })
         response.end("onconnect = event => event.ports[0].postMessage('ready')")
@@ -235,15 +240,34 @@ describe("connecting to a Chromium that has a service worker", () => {
   )
 
   // Strider's page sessions place no hold on a service worker that exists before Strider connects, so connecting
-  // leaves another client's hold on it alone. Once that client, with Debugger enabled, resumes it, the worker starts,
+  // leaves another client's hold on it alone. Once the holder resumes it, the worker starts,
   // and Strider still lets go of it once it's unregistered. The second client names a setup script with the worker's
   // own URL during the hold, on a worker whose script is only a declaration.
   for (
-    const [workerUrl, title] of [
-      [false, "connecting leaves a service worker another debugging client holds waiting for that client"],
+    const [workerScript, holderDebugger, setup, title] of [
       [
+        "/sw.js",
         true,
+        "unnamed",
+        "connecting leaves a service worker another debugging client holds waiting for that client"
+      ],
+      [
+        "/declarations-sw.js",
+        true,
+        "workerUrl",
         "connecting leaves a held service worker waiting for a client that names its setup script with the worker URL"
+      ],
+      [
+        "/named-entry.js",
+        false,
+        "unnamed",
+        "a held worker whose entry script sets sourceURL runs past debugger when the holder has no debugger enabled"
+      ],
+      [
+        "/sw.js",
+        false,
+        "debuggerStatement",
+        "a held worker activates after its client evaluates a debugger statement with its debugger disabled"
       ]
     ] as const
   ) {
@@ -276,7 +300,7 @@ describe("connecting to a Chromium that has a service worker", () => {
             {
               method: "Runtime.evaluate",
               params: {
-                expression: `void navigator.serviceWorker.register('${workerUrl ? "/declarations-sw.js" : "/sw.js"}')`
+                expression: `void navigator.serviceWorker.register('${workerScript}')`
               },
               session: true
             }
@@ -324,13 +348,17 @@ describe("connecting to a Chromium that has a service worker", () => {
             "Promise.race([navigator.serviceWorker.ready.then(() => 'ready'), new Promise(r => setTimeout(() => r('waiting'), 1000))])"
           )
           assert.strictEqual(ready, "waiting", "connecting ran the worker its other client holds")
-          yield* Debugger.enable({}).pipe(Protocol.on(workerSession))
+          if (holderDebugger) yield* Debugger.enable({}).pipe(Protocol.on(workerSession))
           // DevTools clients can name their setup script for the Sources panel before allowing startup
-          const prepared = yield* Runtime.evaluate({
-            expression: workerUrl
-              ? `self.setupComplete = () => true\n//# sourceURL=${event.targetInfo.url}`
-              : "self.setupComplete = () => true"
-          }).pipe(Protocol.on(workerSession), Effect.timeout("2 seconds"))
+          const expressions = {
+            unnamed: "self.setupComplete = () => true",
+            debuggerStatement: "debugger; self.setupComplete = () => true",
+            workerUrl: `self.setupComplete = () => true\n//# sourceURL=${event.targetInfo.url}`
+          }
+          const prepared = yield* Runtime.evaluate({ expression: expressions[setup] }).pipe(
+            Protocol.on(workerSession),
+            Effect.timeout("2 seconds")
+          )
           assert.isUndefined(prepared.exceptionDetails)
           yield* Runtime.runIfWaitingForDebugger().pipe(Protocol.on(workerSession))
           const afterResume = yield* inPage(
