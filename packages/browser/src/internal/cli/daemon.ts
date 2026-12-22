@@ -223,42 +223,63 @@ const named = (daemon: Daemon, page: string | undefined): Effect.Effect<Readonly
 /**
  * Runs a tool call or command that may open pages, as the recorder's: an action acts on the page it names and on a
  * page it opens, from the moment the toolkit opens it, and the popups of those are its own; a segment's pages are
- * its placeholder's.
+ * its placeholder's. The page it names is taken by id as it starts, and given to `effect`, so its step names that
+ * page even if the name has passed to another by the time it's recorded; so is the page the call gives the session,
+ * by the id the toolkit reports as it takes it. A page an action opens holds the step's place in the recording from
+ * the moment it opens, so the step that declares it comes before every other step that names it.
  */
 const recording = <A, E, R>(
   daemon: Daemon,
   kind: Recorder.Running["kind"] | undefined,
-  effect: (running: Recorder.Running | undefined) => Effect.Effect<A, E, R>,
+  effect: (
+    running: Recorder.Running | undefined,
+    page: string | undefined,
+    taken: () => string | undefined
+  ) => Effect.Effect<A, E, R>,
   page?: string | undefined
 ) =>
-  kind === undefined ? effect(undefined) : Effect.acquireUseRelease(
-    Effect.map(named(daemon, page), (pages) => daemon.recorder.begin(kind, pages)),
-    (running) =>
-      effect(running).pipe(Effect.provideService(ToolkitImpl.Opened, (opened) => void running.pages.add(opened))),
-    (running) => Effect.sync(() => daemon.recorder.end(running))
+  Effect.flatMap(
+    named(daemon, page),
+    (pages) => {
+      let taken: string | undefined
+      const take = (id: string) => void (taken = id)
+      const run = (running: Recorder.Running | undefined) =>
+        effect(running, pages[0], () => taken).pipe(Effect.provideService(ToolkitImpl.Taken, take))
+      return kind === undefined ? run(undefined) : Effect.acquireUseRelease(
+        Effect.sync(() => daemon.recorder.begin(kind, pages)),
+        (running) =>
+          run(running).pipe(
+            Effect.provideService(ToolkitImpl.Opened, (opened) => {
+              running.pages.add(opened)
+              daemon.recorder.opening(running)
+            })
+          ),
+        (running) => Effect.sync(() => daemon.recorder.end(running))
+      )
+    }
   )
 
-/** Records a successful tool call for `export test`, with the pages it declares and the popup waits it starts. */
+/**
+ * Records a successful tool call for `export test`, with the page it declares, by the id the toolkit reported as the
+ * call took it, and the popup waits it starts.
+ */
 const record = (
   daemon: Daemon,
   call: Tools.Call,
   outcome: unknown,
   target: string | undefined,
-  running: Recorder.Running | undefined
+  running: Recorder.Running | undefined,
+  pageId: string | undefined,
+  taken: string | undefined
 ) => {
   const result = typeof outcome === "string" ? outcome : handleOf(outcome)
-  daemon.recorder.record({ _tag: "Tool", ...call, target, result }, running)
-  const id = (page: string | undefined) =>
-    page === undefined ? undefined : Option.getOrUndefined(daemon.session.named(page))?.id
-  // A page newPage opened or control took, and a popup await collected, is declared by its step
-  const declared = call.tool === "newPage" || call.tool === "control"
-    ? id(result)
-    : call.tool === "await" && result !== undefined
-    ? id(/^popup (\S+),/.exec(result)?.[1])
-    : undefined
+  // A page newPage opened or control took, and a popup await collected, is declared by its step: the toolkit reports
+  // the page as the call takes it, and an await that collected anything else reports none
+  const declared = call.tool === "newPage" || call.tool === "control" || call.tool === "await" ? taken : undefined
+  daemon.recorder.record({ _tag: "Tool", ...call, target, result, pageId, resultId: declared }, running)
   if (declared !== undefined) daemon.recorder.declared(declared)
   // A popup wait gives the next popup its page opens
-  const opener = id(pageOf(call))
+  const opener = pageId
   if (call.tool === "next" && call.params.event === "popup" && result !== undefined && opener !== undefined) {
     daemon.recorder.waiting(result, opener)
   }
@@ -331,14 +352,16 @@ export const commands = (getDaemon: () => Daemon) => {
     return recording(
       getDaemon(),
       actions.has(name) ? "action" : undefined,
-      (running) => toolIn(call, present, running),
+      (running, pageId, taken) => toolIn(call, present, running, pageId, taken),
       pageOf(call)
     )
   }
   const toolIn = Effect.fnUntraced(function*<K extends Tools.ToolName>(
     call: Tools.Call<K>,
     present: Present<K>,
-    running: Recorder.Running | undefined
+    running: Recorder.Running | undefined,
+    pageId: string | undefined,
+    taken: () => string | undefined
   ) {
     const config = yield* root
     const started = performance.now()
@@ -364,7 +387,7 @@ export const commands = (getDaemon: () => Daemon) => {
     }
     const value = result.success
     const shown = yield* present(value.outcome)
-    record(getDaemon(), call, value.outcome, target, running)
+    record(getDaemon(), call, value.outcome, target, running, pageId, taken())
     if (config.json) {
       yield* Console.log(JSON.stringify({
         page,
@@ -638,7 +661,7 @@ export const commands = (getDaemon: () => Daemon) => {
             Effect.mapError((failure) => new CommandFailed(failure))
           )
           yield* setViewport(daemon, page, viewport).pipe(Effect.mapError(failedWith))
-          daemon.recorder.record({ _tag: "Viewport", page: name, viewport })
+          daemon.recorder.record({ _tag: "Viewport", page: name, id: page.id, viewport })
           yield* Console.log(`${name} viewport ${viewport.width}x${viewport.height}`)
         })).pipe(Command.withDescription("Set the selected page's viewport in CSS pixels")),
       Command.make(
@@ -675,6 +698,7 @@ export const commands = (getDaemon: () => Daemon) => {
               getDaemon().recorder.record({
                 _tag: "NewPage",
                 page: named,
+                id: opened.id,
                 url: Option.getOrUndefined(url),
                 waitUntil: Option.getOrUndefined(waitUntil)
               }, running)
@@ -695,8 +719,10 @@ export const commands = (getDaemon: () => Daemon) => {
           const from = yield* pageFlag
           yield* getDaemon().session.rename(from, name).pipe(Effect.mapError((failure) => new CommandFailed(failure)))
           const renamed = Option.getOrUndefined(getDaemon().session.named(name))
-          if (renamed !== undefined) getDaemon().videos.renamed(renamed.id, name)
-          getDaemon().recorder.record({ _tag: "Rename", from, to: name })
+          if (renamed !== undefined) {
+            getDaemon().videos.renamed(renamed.id, name)
+            getDaemon().recorder.record({ _tag: "Rename", from, to: name, id: renamed.id })
+          }
           yield* Console.log(`${from} is now ${name}`)
         })).pipe(Command.withDescription("Give an existing page a new name"))
     ])
@@ -791,7 +817,12 @@ ${expressionSource}
               const before = new Set((yield* daemon.session.pages).map((each) => each.page.id))
               const ran = yield* Effect.exit(mainWorld ? page.evaluateInMainWorld(fn) : page.evaluate(fn))
               const pages = (yield* daemon.session.pages).filter((each) => !before.has(each.page.id))
-              daemon.recorder.record({ _tag: "Eval", page: name, pages: pages.map((each) => each.name) }, running)
+              daemon.recorder.record({
+                _tag: "Eval",
+                page: name,
+                id: page.id,
+                pages: pages.map((each) => ({ name: each.name, id: each.page.id }))
+              }, running)
               for (const each of pages) daemon.recorder.declared(each.page.id)
               return yield* ran
             }))
@@ -824,14 +855,18 @@ ${expressionSource}
               !before.has(each.page.id) && !getDaemon().recorder.declares(each.page.id)
             )
             if (Exit.isSuccess(ran)) {
-              getDaemon().recorder.record({ _tag: "Segment", file, pages: pages.map((each) => each.name) }, running)
+              getDaemon().recorder.record({
+                _tag: "Segment",
+                file,
+                pages: pages.map((each) => ({ name: each.name, id: each.page.id }))
+              }, running)
               for (const each of pages) getDaemon().recorder.declared(each.page.id)
             }
             // A page it renamed, as keeping one under a new name does, is renamed in the test too
             for (const each of after) {
               const from = before.get(each.page.id)
               if (from !== undefined && from !== each.name) {
-                getDaemon().recorder.record({ _tag: "Rename", from, to: each.name })
+                getDaemon().recorder.record({ _tag: "Rename", from, to: each.name, id: each.page.id })
               }
             }
             return yield* ran
@@ -1623,14 +1658,19 @@ const callAsModel = Effect.fnUntraced(function*<K extends Tools.ToolName>(
     Effect.mapError((error) => new Tools.ToolFailure({ error: "InvalidInput", message: error.message }))
   )
   const call = Tools.call(tool, params)
-  return yield* recording(daemon, actions.has(tool) ? "action" : undefined, (running) =>
-    Effect.gen(function*() {
-      touch()
-      const target = targetOf(daemon, call)
-      const success = yield* callTool(daemon, call)
-      record(daemon, call, success.outcome, target, running)
-      return yield* Schema.encodeEffect(Tools.schemas[tool].successSchema)(success).pipe(Effect.orDie)
-    }).pipe(Effect.ensuring(Effect.sync(touch))), pageOf(call))
+  return yield* recording(
+    daemon,
+    actions.has(tool) ? "action" : undefined,
+    (running, pageId, taken) =>
+      Effect.gen(function*() {
+        touch()
+        const target = targetOf(daemon, call)
+        const success = yield* callTool(daemon, call)
+        record(daemon, call, success.outcome, target, running, pageId, taken())
+        return yield* Schema.encodeEffect(Tools.schemas[tool].successSchema)(success).pipe(Effect.orDie)
+      }).pipe(Effect.ensuring(Effect.sync(touch))),
+    pageOf(call)
+  )
 })
 
 /** The session's calls: its commands, its tools as a model calls them, what it is, and its state. */

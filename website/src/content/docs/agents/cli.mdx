@@ -223,7 +223,11 @@ describe("shop", () => {
 A popup the session never waited for is waited for in the test with [`Popup.next`](/docs/events/kinds#popups),
 from just before the command that acted on its opener: the one acting on that page as the popup opened, or else the
 last one that did. One that opened while two commands acted on its opener at once is a `TODO`, since the session
-can't tell which of them opened it.
+can't tell which of them opened it. So is a second popup one command opened from the same page, since `Popup.next`
+gives a page's first popup alone.
+
+Each page keeps its variable for as long as it's open. When a page closes and a later page takes its name, the later
+page gets a variable of its own, such as `p2_2`, and every statement uses the variable of the page it ran on.
 
 ## Sessions and state
 
