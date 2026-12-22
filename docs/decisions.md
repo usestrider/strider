@@ -2512,7 +2512,8 @@ Playwright agree on giving an editor no name from `aria-placeholder`, but an ele
 (`contenteditable="false"` makes none), is named by its `aria-placeholder` before its content and its `title`, even
 under a role that otherwise has no name, because that is the name Chromium gives assistive technology, and a role
 query is how a test finds an editor by the hint it shows. The `title` stays its description, as in Chromium, and the
-hint is only the editor's own name: an element that contains or references the editor takes its content. Rejected for editors:
+hint is only the editor's own name: an element that contains or references the editor takes the text the editor
+renders, ahead of the editor's own label or range value, as Chromium gives it. Rejected for editors:
 accname and Playwright's omission, under which `getByRole("textbox", { name })` can't find an editor known only by
 its hint; and keeping `title` ahead of the hint, which matches no browser. Rejected: the HTML-AAM draft as written,
 which leaves out names the browser gives, such as a table's summary and an image input's value; and Playwright's
