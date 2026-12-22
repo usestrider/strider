@@ -485,7 +485,15 @@ export const connect: (
           { type: "shared_worker" },
           { exclude: true }
         ]
-      }).pipe(Protocol.on(root), Effect.catch(failConnect))
+      }).pipe(
+        Protocol.on(root),
+        // Recorded as the reader receives the reply, before it folds any attach received after it, which the fiber
+        // that sent the command can't see in order
+        Effect.provideService(ProtocolClient.ReplyReceived, (sequence) => {
+          state.autoAttachReplied = sequence
+        }),
+        Effect.catch(failConnect)
+      )
       // Targets that existed before are attached by now; from here on, new pages were created
       yield* root.drainObserved
       // A page whose renderer is gone, as one that crashed before, ends as soon as the browser says so, and isn't

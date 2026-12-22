@@ -177,6 +177,18 @@ export interface TargetEntry {
   released?: boolean | undefined
   /** For a service worker: set once its redundancy watch is installed (`watchRedundant`). */
   watched?: boolean | undefined
+  /**
+   * For a service worker that existed before Strider connected and didn't wait, which another client may hold: done
+   * once Chromium reports its script loaded (`Inspector.workerScriptLoaded`), after its top level has run. Its
+   * redundancy watch is armed with no breakpoint and evaluated again then if it found the script not yet started.
+   */
+  entryLoaded?: Deferred.Deferred<void> | undefined
+  /**
+   * For a service worker: set when its attach was received before the reply to the browser session's auto-attach
+   * (`State.autoAttachReplied`), so it existed before any of Strider's page sessions could hold it, and Strider has
+   * no start hold of its own to release.
+   */
+  existing?: boolean | undefined
   /** The intercept patterns last applied, so a change is applied once. */
   intercepts: string
   /**
@@ -998,6 +1010,12 @@ export interface State extends Kit.Ending {
   readonly redundantBinding: string
   /** Targets attached now existed before the connection: they are adopted. */
   attachedAtConnect: boolean
+  /**
+   * The receive sequence of the reply to the browser session's `setAutoAttach`, once it's received. Chromium sends
+   * the attach of every target that existed before that reply, and none of Strider's page sessions sets its own
+   * auto-attach until after it, so a worker whose attach was received earlier already existed.
+   */
+  autoAttachReplied: number | undefined
   /** The service and shared workers attached at connect, whose first syncs the connect waits for. */
   readonly connectWorkers: Array<ProtocolClient.Session>
   /** Whether a launch gave the whole browser a proxy, which a context created without one must not take. */
@@ -1095,6 +1113,7 @@ export const make = (options: {
     releasedWorkers: new Map(),
     redundantBinding: `__strider:service-worker-redundant:${crypto.randomUUID()}`,
     attachedAtConnect: true,
+    autoAttachReplied: undefined,
     connectWorkers: [],
     launchProxy: false,
     popupWindowFrame: undefined

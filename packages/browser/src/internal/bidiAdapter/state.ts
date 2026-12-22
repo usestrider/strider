@@ -333,7 +333,13 @@ export interface RequestEntry {
   /** When the browser started the current hop, by its wall clock, in milliseconds since the epoch. */
   wallTime: number
   readonly context: ContextEntry | undefined
+  /** The navigable the request started in, as its first hop named it. */
   readonly navigable: NavigableEntry | undefined
+  /**
+   * The navigable the current hop's `network.beforeRequestSent` named, if Strider knew it then: none for a redirect
+   * the browser announces after its frame was removed. The hop's later snapshots attribute it as its sent one does.
+   */
+  hopNavigable: NavigableEntry | undefined
   /** For a document request, its navigation; one that arrived before its navigation's start takes it at the start. */
   navigation: NavigationEntry | undefined
   /** How the current hop started, from its `network.beforeRequestSent`, which its later phases' snapshots read. */

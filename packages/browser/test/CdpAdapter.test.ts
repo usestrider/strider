@@ -25,6 +25,7 @@ import * as Layer from "effect/Layer"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
+import * as Scheduler from "effect/Scheduler"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
@@ -952,6 +953,99 @@ describe("CDP paused worker initialization", () => {
         }).pipe(Effect.scoped)
       )
   )
+
+  it.effect("resumes a service worker attached after the browser auto-attach reply while connect is still running", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const parent = yield* Scheduler.Scheduler
+        let connectingFiber: Fiber.Fiber<unknown, unknown> | undefined
+        let yieldConnect = false
+        const workerSetup = yield* Deferred.make<void>()
+        const resumes: Array<string | undefined> = []
+        const attach = (sessionId: string, type: "page" | "service_worker") =>
+          browser.receive({
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId,
+              targetInfo: { targetId: sessionId, type, title: "", url: "https://example.test/", attached: true },
+              waitingForDebugger: false
+            }
+          })
+        const transport = {
+          ...browser.transport,
+          send: (message: string) =>
+            Effect.withFiber((fiber) => {
+              const command: Sent = JSON.parse(message)
+              if (command.method === "Target.setAutoAttach" && command.sessionId === undefined) connectingFiber = fiber
+              return browser.transport.send(message)
+            })
+        }
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.method === "Target.setAutoAttach" && command.sessionId === undefined) {
+              yield* attach("page", "page")
+              yield* attach("existing", "service_worker")
+              // Give the reader and the page gate time to run after this reply, before connect continues.
+              yieldConnect = true
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts" ?
+              { browserContextIds: [] }
+              : command.method === "Page.getFrameTree"
+              ? {
+                frameTree: {
+                  frame: {
+                    id: "page",
+                    loaderId: "initial",
+                    url: "https://example.test/",
+                    securityOrigin: "https://example.test",
+                    mimeType: "text/html"
+                  }
+                }
+              }
+              : command.method === "Debugger.setInstrumentationBreakpoint" ?
+              { breakpointId: "before-script" }
+              : {}
+            yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+            if (command.method === "Target.setAutoAttach" && command.sessionId === "page") {
+              assert.strictEqual(command.params?.waitForDebuggerOnStart, true)
+              yield* attach("new", "service_worker")
+            }
+            if (command.method === "Runtime.enable" && command.sessionId === "new") {
+              yield* Deferred.succeed(workerSetup, undefined)
+            }
+            if (command.method === "Runtime.runIfWaitingForDebugger") {
+              resumes.push(command.sessionId)
+            }
+          }
+        }).pipe(Effect.forkScoped)
+        const connecting = yield* CdpAdapter.connect(transport, {
+          ownership: "attached",
+          sink: () => Effect.void
+        }).pipe(
+          Effect.provideService(Scheduler.Scheduler, {
+            executionMode: parent.executionMode,
+            makeDispatcher: () => parent.makeDispatcher(),
+            shouldYield: (fiber) => (fiber === connectingFiber && yieldConnect) || parent.shouldYield(fiber)
+          }),
+          Effect.forkScoped
+        )
+        yield* Deferred.await(workerSetup)
+        yieldConnect = false
+        yield* Fiber.join(connecting)
+        yield* drain
+        assert.deepStrictEqual(resumes, ["new"])
+      }).pipe(Effect.scoped)
+    ))
 
   it.effect(
     "waits for connect-time service and shared workers to settle before connect returns",
@@ -4008,6 +4102,101 @@ for (const mode of ["live", "absent", "ended", "effect-disabled", "browser-disab
 
 const replyCapture = (browser: Effect.Success<typeof makeBrowser>, command: Sent) =>
   browser.receive({ id: command.id, sessionId: command.sessionId, result: { data: "AA==" } })
+
+describe("Chromium pauses for removed frames", () => {
+  // A keepalive fetch outlives the iframe that sent it: the renderer fails its side, the iframe detaches, and the
+  // browser's loader carries on, so the redirect's hop pauses naming a frame already removed, with no
+  // `Network.requestWillBeSent` of its own (Chromium 155.0.8059.79, Linux, headless).
+  it.effect("names no frame on a redirect paused after the frame that sent it was removed", () =>
+    Effect.gen(function*() {
+      const { page, send, barrier, obligationsEnded } = yield* sentHeaders()
+      const origin = "http://127.0.0.1:33957"
+      const redirectUrl = `${origin}/redirect-to?to=%2Fjson%3Ffrom%3Dpagehide`
+      const finalUrl = `${origin}/json?from=pagehide`
+      const mainFrame = "76F3487A52CF4F79FE4AD28961E44D32"
+      const frameId = "19BEF6A1C2D3E4F5061728394A5B6C7D"
+      const networkId = "3327668.4"
+      const requestHeaders = { Accept: "*/*", Referer: `${origin}/leaving` }
+      const control = yield* page.control
+      yield* send({ method: "Page.frameAttached", params: { frameId, parentFrameId: mainFrame } } as never)
+      yield* barrier
+      const iframe = (yield* control.frames).children[0]
+      assert.isDefined(iframe)
+      const first = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+      const redirected = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+      yield* control.route(
+        redirectUrl,
+        ({ request }) => Deferred.succeed(first, request).pipe(Effect.andThen(Route.continue))
+      )
+      yield* control.route(
+        finalUrl,
+        ({ request }) => Deferred.succeed(redirected, request).pipe(Effect.andThen(Route.continue))
+      )
+      const request = (url: string) => ({
+        url,
+        method: "GET",
+        headers: requestHeaders,
+        initialPriority: "High",
+        referrerPolicy: "strict-origin-when-cross-origin"
+      })
+      yield* send({
+        method: "Fetch.requestPaused",
+        params: {
+          requestId: "interception-job-2.0",
+          request: request(redirectUrl),
+          frameId,
+          resourceType: "Fetch",
+          networkId
+        }
+      } as never)
+      yield* send({
+        method: "Network.requestWillBeSent",
+        params: {
+          requestId: networkId,
+          loaderId: `initial:${frameId}`,
+          documentURL: `${origin}/leaving`,
+          request: { ...request(redirectUrl), mixedContentType: "none", isSameSite: true },
+          timestamp: 206.995,
+          wallTime: 1795492805.07,
+          initiator: { type: "script" },
+          redirectHasExtraInfo: false,
+          type: "Fetch",
+          frameId,
+          hasUserGesture: false
+        }
+      } as never)
+      yield* send({
+        method: "Network.loadingFailed",
+        params: {
+          requestId: networkId,
+          timestamp: 206.996,
+          type: "Fetch",
+          errorText: "net::ERR_ABORTED",
+          canceled: true
+        }
+      } as never)
+      yield* send({ method: "Page.frameDetached", params: { frameId, reason: "remove" } } as never)
+      yield* barrier
+      assert.lengthOf((yield* control.frames).children, 0)
+      assert.deepStrictEqual(NetworkRequest.frame(yield* Deferred.await(first)), Option.some(iframe.id))
+      yield* Queue.take(obligationsEnded)
+      yield* send({
+        method: "Fetch.requestPaused",
+        params: {
+          requestId: "interception-job-2.1",
+          request: request(finalUrl),
+          frameId,
+          resourceType: "Fetch",
+          networkId,
+          redirectedRequestId: "interception-job-2.0"
+        }
+      } as never)
+      yield* barrier
+      const paused = yield* Deferred.await(redirected)
+      assert.deepStrictEqual(NetworkRequest.frame(paused), Option.none())
+      assert.deepStrictEqual(paused.initiator, { _tag: "Unattributed" })
+    }))
+})
 
 describe("Chromium capture document replacement", () => {
   it.effect("returns capture invalidation only after its background is reset", () =>
@@ -10807,6 +10996,22 @@ describe("CDP paused cross-site iframe initialization", () => {
               browserContextId: "default"
             },
             waitingForDebugger: false
+          }
+        })
+        // `Debugger.enable` reports the script the running worker already has
+        yield* browser.receive({
+          sessionId: "SW3",
+          method: "Debugger.scriptParsed",
+          params: {
+            scriptId: "1",
+            url: "https://worker.test/sw3.js",
+            startLine: 0,
+            startColumn: 0,
+            endLine: 0,
+            endColumn: 0,
+            executionContextId: 1,
+            hash: "",
+            buildId: ""
           }
         })
         const heldSw3Network = yield* Deferred.await(runningNetworkEnable)

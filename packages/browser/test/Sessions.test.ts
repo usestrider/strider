@@ -552,10 +552,79 @@ describe("strider start's launch flags", () => {
     }))
 })
 
+/**
+ * Steps written by page name alone, keyed as the recorder keys them: a name means one page, given an id where a step
+ * first names it, and a renamed page keeps its id under its new name. An id a step gives is kept.
+ */
+type Unkeyed = { readonly _tag: ExportTest.Step["_tag"]; readonly [key: string]: unknown }
+const keyed = (steps: ReadonlyArray<Unkeyed>): Array<ExportTest.Step> => {
+  const ids = new Map<string, string>()
+  const id = (name: string, given?: unknown): string => {
+    if (typeof given === "string") ids.set(name, given)
+    else if (!ids.has(name)) ids.set(name, `${name}@${ids.size}`)
+    return ids.get(name)!
+  }
+  const pages = (list: any) =>
+    list?.map((page: any) =>
+      typeof page === "string" ? { name: page, id: id(page) } : { ...page, id: id(page.name, page.id) }
+    )
+  const opened = (list: any) =>
+    list?.map((popup: any) => ({
+      ...popup,
+      openerId: id(popup.opener, popup.openerId),
+      id: id(popup.page, popup.id)
+    }))
+  return steps.map((step: any): ExportTest.Step => {
+    switch (step._tag) {
+      case "Rename": {
+        const page = id(step.from, step.id)
+        ids.delete(step.from)
+        ids.set(step.to, page)
+        return { ...step, id: page }
+      }
+      case "Segment":
+        return step.pages === undefined ? step : { ...step, pages: pages(step.pages) }
+      case "Eval":
+        return {
+          ...step,
+          id: id(step.page, step.id),
+          ...(step.pages === undefined ? {} : { pages: pages(step.pages) })
+        }
+      case "NewPage":
+        return {
+          ...step,
+          id: id(step.page, step.id),
+          ...(step.popups === undefined ? {} : { popups: opened(step.popups) })
+        }
+      case "Tool": {
+        const pageId = step.pageId ?? (step.params.page === undefined ? undefined : id(step.params.page))
+        const gives = step.tool === "newPage"
+          ? step.result ?? step.params.name ?? "page"
+          : step.tool === "control"
+          ? step.result
+          : undefined
+        return {
+          ...step,
+          pageId,
+          resultId: step.resultId ?? (gives === undefined ? undefined : id(gives)),
+          ...(step.popups === undefined ? {} : { popups: opened(step.popups) })
+        }
+      }
+      case "Remove":
+        return step
+      default:
+        return { ...step, id: id(step.page, step.id) }
+    }
+  })
+}
+const render = (
+  options: Omit<Parameters<typeof ExportTest.render>[0], "steps"> & { readonly steps: ReadonlyArray<Unkeyed> }
+) => ExportTest.render({ ...options, steps: keyed(options.steps) })
+
 describe("strider export test", () => {
   const launched = { _tag: "Launch", backend: "chromium", executablePath: "/usr/bin/chromium" } as const
   it("keeps startup sizing and replaces overrides across page renames", () => {
-    const { text, placeholders } = ExportTest.render({
+    const { text, placeholders } = render({
       name: "sized",
       browser: launched,
       secrets: {},
@@ -578,7 +647,7 @@ describe("strider export test", () => {
   })
   it("launches the exported test's browser with the session's arguments and window", () => {
     const layerOf = (browser: ExportTest.Browser) =>
-      ExportTest.render({ name: "shop", browser, secrets: {}, state: undefined, steps: [] }).text
+      render({ name: "shop", browser, secrets: {}, state: undefined, steps: [] }).text
     assert.include(layerOf(launched), `Chromium.layer({ executablePath: "/usr/bin/chromium" })`)
     assert.include(
       layerOf({ ...launched, args: ["--lang=fr", "--user-agent=\"a b\""], headless: false }),
@@ -590,7 +659,7 @@ describe("strider export test", () => {
     )
   })
   it("exports the detected WebKit attachment layer", () => {
-    const { text } = ExportTest.render({
+    const { text } = render({
       name: "remote",
       browser: { _tag: "Attach", backend: "webkit", endpoint: "http://localhost:9222/" },
       secrets: {},
@@ -603,7 +672,7 @@ describe("strider export test", () => {
   })
   // WebKit.layerAttach requires a WebSocketConstructor, which NodeServices.layer doesn't provide
   it("exports a WebKit attachment that provides its WebSocket constructor", () => {
-    const { text } = ExportTest.render({
+    const { text } = render({
       name: "remote",
       browser: { _tag: "Attach", backend: "webkit", endpoint: "http://localhost:9222/" },
       secrets: {},
@@ -617,7 +686,7 @@ describe("strider export test", () => {
     endpoint: string,
     secrets: Readonly<Record<string, string>> = {}
   ) =>
-    ExportTest.render({
+    render({
       name: "remote",
       browser: { _tag: "Attach", backend, endpoint },
       secrets,
@@ -699,13 +768,51 @@ describe("strider export test", () => {
     assert.include(text, `Config.Redacted("BROWSER_WS_ENDPOINT_3")`)
     assert.notInclude(text, `"BROWSER_WS_ENDPOINT"`)
   })
-  const tool = <K extends Tools.ToolName>(name: K, params: Tools.Params<K>, result?: string): ExportTest.Step => {
+  const tool = <K extends Tools.ToolName>(name: K, params: Tools.Params<K>, result?: string): Unkeyed => {
     const call: Tools.Call = Tools.call(name, params)
     return { _tag: "Tool", ...call, target: undefined, result }
   }
 
-  it("writes the waitUntil a navigation was given, and none for commit, which Page.goto does by default", () => {
+  it("does not declare a page when a navigation wait mentions a page named 'popup preview,'", () => {
+    const page = "popup preview,"
     const { text } = ExportTest.render({
+      name: "navigation",
+      browser: launched,
+      secrets: {},
+      state: undefined,
+      steps: [
+        { _tag: "NewPage", page, id: "main", url: undefined },
+        {
+          _tag: "Tool",
+          ...Tools.call("next", { page, event: "navigation", within: "1 minute" }),
+          target: undefined,
+          pageId: "main",
+          result: "w1",
+          resultId: undefined
+        },
+        {
+          _tag: "Tool",
+          ...Tools.call("goto", { page, url: "data:text/html,preview" }),
+          target: undefined,
+          pageId: "main",
+          result: undefined,
+          resultId: undefined
+        },
+        {
+          _tag: "Tool",
+          ...Tools.call("await", { wait: "w1" }),
+          target: undefined,
+          pageId: undefined,
+          result: "popup preview, navigated to data:text/html,preview",
+          resultId: undefined
+        }
+      ]
+    })
+    assert.match(text, /^ +yield\* w1$/m)
+  })
+
+  it("writes the waitUntil a navigation was given, and none for commit, which Page.goto does by default", () => {
+    const { text } = render({
       name: "waits",
       browser: { _tag: "Attach", backend: "chromium", endpoint: "http://127.0.0.1:9222" },
       secrets: {},
@@ -720,7 +827,7 @@ describe("strider export test", () => {
   })
 
   it("marks a tab the session took with control, until its release, which a test takes itself", () => {
-    const { placeholders, text } = ExportTest.render({
+    const { placeholders, text } = render({
       name: "attached",
       browser: { _tag: "Attach", backend: "chromium", endpoint: "http://127.0.0.1:9222" },
       secrets: {},
@@ -744,7 +851,7 @@ describe("strider export test", () => {
   })
 
   it("opens a page that newPage opened through strider mcp, under the name it printed", () => {
-    const { text } = ExportTest.render({
+    const { text } = render({
       name: "shop",
       browser: launched,
       secrets: {},
@@ -768,7 +875,7 @@ describe("strider export test", () => {
   })
 
   it("presses a chord as its key with the modifiers held, with and without a target", () => {
-    const { text } = ExportTest.render({
+    const { text } = render({
       name: "shop",
       browser: launched,
       secrets: {},
@@ -802,12 +909,12 @@ describe("strider export test", () => {
       decision: "accept",
       tab: "N1"
     }
-    const exported = (steps: ReadonlyArray<ExportTest.Step>) =>
-      ExportTest.render({ name: "shop", browser: launched, secrets: {}, state: undefined, steps }).text
-    const opened: ExportTest.Step = { _tag: "NewPage", page: "main", url: undefined }
+    const exported = (steps: ReadonlyArray<Unkeyed>) =>
+      render({ name: "shop", browser: launched, secrets: {}, state: undefined, steps }).text
+    const opened: Unkeyed = { _tag: "NewPage", page: "main", url: undefined }
     for (const name of Tools.ToolName.literals) {
       // One set of parameters that every tool's statement finds what it needs in
-      const step: ExportTest.Step = {
+      const step: Unkeyed = {
         _tag: "Tool",
         ...Tools.call(name, params as Tools.Params<typeof name> & typeof params),
         target: `locator("#field")`,
@@ -820,7 +927,7 @@ describe("strider export test", () => {
   })
 
   it("keeps a wait's deadline, as Deadline.within around its next", () => {
-    const { text } = ExportTest.render({
+    const { text } = render({
       name: "shop",
       browser: launched,
       secrets: {},
@@ -847,7 +954,7 @@ describe("strider export test", () => {
   })
 
   it("imports Deadline only for a wait that had a deadline", () => {
-    const { text } = ExportTest.render({
+    const { text } = render({
       name: "shop",
       browser: launched,
       secrets: {},
@@ -862,7 +969,7 @@ describe("strider export test", () => {
   })
 
   it("ends a route or dialog handler where the session removed it, with its handle's remove", () => {
-    const { text } = ExportTest.render({
+    const { text } = render({
       name: "shop",
       browser: launched,
       secrets: {},
@@ -887,7 +994,7 @@ describe("strider export test", () => {
   })
 
   it("gives a page the session renamed a variable of its new name, which later steps use", () => {
-    const { text } = ExportTest.render({
+    const { text } = render({
       name: "shop",
       browser: launched,
       secrets: {},
@@ -902,8 +1009,9 @@ describe("strider export test", () => {
           target: `getByRole("button", { name: "Open", exact: true })`,
           result: undefined
         },
-        tool("await", { wait: "w1" }, "popup p2, at about:blank so far"),
-        { _tag: "Rename", from: "p2", to: "consent-form" },
+        // The daemon records the id of the popup the toolkit reported collecting
+        { ...tool("await", { wait: "w1" }, "popup p2, at about:blank so far"), resultId: "popup" },
+        { _tag: "Rename", from: "p2", to: "consent-form", id: "popup" },
         {
           _tag: "Tool",
           tool: "click",
@@ -926,14 +1034,14 @@ describe("strider export test", () => {
   })
 
   it("builds a secret into a fill's value or a URL wherever the session put it in", () => {
-    const fill = (target: string, value: string): ExportTest.Step => ({
+    const fill = (target: string, value: string): Unkeyed => ({
       _tag: "Tool",
       tool: "fill",
       params: { page: "main", target: "label=…", value },
       target,
       result: undefined
     })
-    const { text } = ExportTest.render({
+    const { text } = render({
       name: "shop",
       browser: launched,
       secrets: { password: "APP_PASSWORD", token: "API_TOKEN" },
@@ -975,7 +1083,7 @@ describe("strider export test", () => {
   })
 
   it("builds a secret into the URL page new opened a page at, as into goto's", () => {
-    const { text } = ExportTest.render({
+    const { text } = render({
       name: "shop",
       browser: launched,
       secrets: { token: "API_TOKEN" },
@@ -999,7 +1107,7 @@ describe("strider export test", () => {
   })
 
   it("keeps a %…% that names no secret as the text the session sent, such as a URL's percent-escapes", () => {
-    const { text } = ExportTest.render({
+    const { text } = render({
       name: "shop",
       browser: launched,
       secrets: { token: "API_TOKEN" },
@@ -1038,7 +1146,7 @@ describe("strider export test", () => {
   })
 
   it("escapes configured names in diagnostic comments and deduplicates each step", () => {
-    const { text } = ExportTest.render({
+    const { text } = render({
       name: "shop",
       browser: launched,
       secrets: { "line\n// injected\u2028": "ENV_NAME" },
@@ -1054,14 +1162,14 @@ describe("strider export test", () => {
   })
 
   it("leaves out a check of a text with a secret in it, which a failure would print, and says so", () => {
-    const expect = (text: string): ExportTest.Step => ({
+    const expect = (text: string): Unkeyed => ({
       _tag: "Tool",
       tool: "expect",
       params: { page: "main", target: "css=#out", state: "visible", text },
       target: `locator("#out")`,
       result: undefined
     })
-    const { text } = ExportTest.render({
+    const { text } = render({
       name: "shop",
       browser: launched,
       secrets: { password: "APP_PASSWORD", user: "APP_USER" },
@@ -1090,7 +1198,7 @@ describe("strider export test", () => {
 
   it("says when the session started from a fork or a profile, which the test starts without", () => {
     const exported = (origin: { readonly fork?: string; readonly userDataDir?: string }) =>
-      ExportTest.render({
+      render({
         name: "twin",
         browser: launched,
         secrets: {},
@@ -1113,7 +1221,7 @@ describe("strider export test", () => {
   })
 
   it("answers a dialog of unknown kind with the text, as the session did", () => {
-    const { text } = ExportTest.render({
+    const { text } = render({
       name: "shop",
       browser: launched,
       secrets: {},
@@ -1129,7 +1237,7 @@ describe("strider export test", () => {
     )
   })
 
-  const open = (page: string, popups?: ReadonlyArray<ExportTest.Opened>): ExportTest.Step => ({
+  const open = (page: string, popups?: ReadonlyArray<object>): Unkeyed => ({
     _tag: "Tool",
     tool: "click",
     params: { page, target: `role=button[name="Open"]` },
@@ -1139,7 +1247,7 @@ describe("strider export test", () => {
   })
 
   it("waits for a popup the session never waited for from just before the command that opened it", () => {
-    const { placeholders, text } = ExportTest.render({
+    const { placeholders, text } = render({
       name: "shop",
       browser: launched,
       secrets: {},
@@ -1185,7 +1293,7 @@ describe("strider export test", () => {
   })
 
   it("declares a popup from the wait the session started where a step first names it, and a listed page by its place", () => {
-    const { text } = ExportTest.render({
+    const { text } = render({
       name: "shop",
       browser: launched,
       secrets: {},
@@ -1194,10 +1302,10 @@ describe("strider export test", () => {
         { _tag: "NewPage", page: "main", url: undefined },
         tool("next", { page: "main", event: "popup" }, "w1"),
         open("main"),
-        { _tag: "Popup", page: "p1", wait: "w1" },
+        { _tag: "Popup", page: "p1", id: "popup", wait: "w1" },
         tool("goto", { page: "p1", url: "https://shop.example.com/help" }),
         // Collected after a step named it, so declared already
-        tool("await", { wait: "w1" }, "popup p1, at https://shop.example.com/help so far"),
+        { ...tool("await", { wait: "w1" }, "popup p1, at https://shop.example.com/help so far"), resultId: "popup" },
         // Found among the context's pages with no event that said what opened it, as on stock WebKit
         { _tag: "Listed", page: "p2", index: 2 },
         tool("goto", { page: "p2", url: "https://shop.example.com/chat" }),
@@ -1220,7 +1328,7 @@ describe("strider export test", () => {
   })
 
   it("declares a segment's pages in its placeholder, and marks a page no command it repeats opened", () => {
-    const { placeholders, text } = ExportTest.render({
+    const { placeholders, text } = render({
       name: "shop",
       browser: launched,
       secrets: {},
@@ -1250,6 +1358,449 @@ describe("strider export test", () => {
       "page lost, which no command the test repeats opened"
     ])
   })
+
+  it("names the page an evaluation ran on in its placeholder, declaring it from the popup wait that gives it", () => {
+    const { placeholders, text } = render({
+      name: "shop",
+      browser: launched,
+      secrets: {},
+      state: undefined,
+      steps: [
+        { _tag: "NewPage", page: "main", url: undefined },
+        tool("next", { page: "main", event: "popup" }, "w1"),
+        open("main"),
+        { _tag: "Popup", page: "p1", wait: "w1" },
+        // The evaluation is the only step that names the popup
+        { _tag: "Eval", page: "p1", pages: ["p2"] }
+      ]
+    })
+    assert.include(
+      text,
+      [
+        `        yield* main.getByRole("button", { name: "Open", exact: true }).click()`,
+        `        const p1 = yield* w1`,
+        `        // TODO strider eval on p1: restore browser evaluation and its side effects; source omitted for capture`,
+        ``
+      ].join("\n")
+    )
+    assert.deepStrictEqual(placeholders, ["strider eval on p1: restore browser evaluation and its side effects"])
+  })
+  describe("a name a closed page freed, given to a later page", () => {
+    const render = (steps: ReadonlyArray<Unkeyed>) =>
+      ExportTest.render({ name: "shop", browser: launched, secrets: {}, state: undefined, steps: keyed(steps) })
+    const newPage = (page: string, id: string): ExportTest.Step => ({ _tag: "NewPage", page, id, url: undefined })
+    const clickOn = (page: string, pageId: string, popups?: ReadonlyArray<ExportTest.Opened>): ExportTest.Step => ({
+      _tag: "Tool",
+      tool: "click",
+      params: { page, target: `role=button[name="Open"]` },
+      target: `getByRole("button", { name: "Open", exact: true })`,
+      result: undefined,
+      pageId,
+      resultId: undefined,
+      ...(popups === undefined ? {} : { popups })
+    })
+    const gotoOn = (page: string, pageId: string): ExportTest.Step => {
+      const call: Tools.Call = Tools.call("goto", { page, url: "https://shop.example.com/help" })
+      return { _tag: "Tool", ...call, target: undefined, result: undefined, pageId, resultId: undefined }
+    }
+
+    it("keeps a page's variable apart from a page whose name spells its name and a number", () => {
+      const { text } = render([
+        newPage("p1", "A"),
+        newPage("p1#1", "B"),
+        { _tag: "Eval", page: "p1#1", id: "B", pages: [{ name: "p1", id: "A" }] }
+      ])
+      assert.notInclude(text, "source omitted for capture, declaring")
+    })
+
+    it("keeps a closing command on its original page when another command takes its name", () => {
+      const recorder = Recorder.make()
+      recorder.record(newPage("shop", "original"))
+      const closing = recorder.begin("action", ["original"])
+      // The page closes as the click runs, and another command gives its name to a new page
+      recorder.record(newPage("shop", "replacement"))
+      recorder.record(clickOn("shop", "original"), closing)
+      recorder.end(closing)
+      recorder.record(gotoOn("shop", "replacement"))
+      const { text } = render(recorder.steps)
+      assert.include(
+        text,
+        [
+          `        const shop = yield* context.newPage`,
+          `        const shop_2 = yield* context.newPage`,
+          `        yield* shop.getByRole("button", { name: "Open", exact: true }).click()`,
+          `        yield* shop_2.goto(`
+        ].join("\n")
+      )
+    })
+
+    it("replays overlapping page opens in the order the pages opened", () => {
+      const recorder = Recorder.make()
+      const slow = recorder.begin("action")
+      const fast = recorder.begin("action")
+      // Both pages open before either navigation finishes. The second request got its page first.
+      recorder.opening(fast)
+      recorder.opening(slow)
+      recorder.record(newPage("first", "A"), fast)
+      recorder.end(fast)
+      recorder.record(newPage("second", "B"), slow)
+      recorder.end(slow)
+      assert.deepStrictEqual(recorder.steps, [newPage("first", "A"), newPage("second", "B")])
+    })
+
+    it("declares a page where it opened, before a rename recorded while it navigated", () => {
+      const recorder = Recorder.make()
+      const opening = recorder.begin("action")
+      opening.pages.add("first")
+      recorder.opening(opening)
+      // A command that fails after opening its page leaves nothing in the place it held
+      const failing = recorder.begin("action")
+      failing.pages.add("failed")
+      recorder.opening(failing)
+      recorder.record({ _tag: "Rename", from: "shop", to: "original", id: "first" })
+      recorder.record(newPage("shop", "replacement"))
+      recorder.end(failing)
+      recorder.record(newPage("shop", "first"), opening)
+      recorder.end(opening)
+      recorder.record(gotoOn("original", "first"))
+      recorder.record(gotoOn("shop", "replacement"))
+      assert.deepStrictEqual(recorder.steps.map((step) => step._tag), [
+        "NewPage",
+        "Rename",
+        "NewPage",
+        "Tool",
+        "Tool"
+      ])
+      const { text } = render(recorder.steps)
+      assert.notInclude(text, "TODO page")
+      const receivers = [...text.matchAll(/yield\* (\w+)\.goto\(/g)].map((match) => match[1])
+      assert.strictEqual(receivers.length, 2, text)
+      assert.strictEqual(receivers[0], "original", text)
+      assert.notStrictEqual(receivers[1], receivers[0], text)
+    })
+
+    it("keeps an overlapping command on the tab that release gave back", () => {
+      const { text } = render([
+        { ...tool("control", { tab: "N7", name: "mail" }, "mail"), resultId: "old" },
+        { ...tool("release", { page: "mail" }), pageId: "old" },
+        newPage("mail", "replacement"),
+        gotoOn("mail", "old"),
+        gotoOn("mail", "replacement")
+      ])
+      assert.include(text, "yield* mail.goto(\"https://shop.example.com/help\"")
+      assert.include(text, "yield* mail_2.goto(\"https://shop.example.com/help\"")
+      assert.notInclude(text, "TODO page mail")
+    })
+
+    it("keeps a closing click on its page if its original name was reused before the close", () => {
+      const recorder = Recorder.make()
+      recorder.record(newPage("shop", "original"))
+      const clicking = recorder.begin("action", ["original"])
+      recorder.record({ _tag: "Rename", from: "shop", to: "store", id: "original" })
+      recorder.record(newPage("shop", "second"))
+      // The page closes, and its new name goes to another page before the click ends
+      recorder.record(newPage("store", "third"))
+      recorder.record(clickOn("shop", "original"), clicking)
+      recorder.end(clicking)
+      recorder.record(gotoOn("shop", "second"))
+      const { text } = render(recorder.steps)
+      assert.include(
+        text,
+        [
+          `        const shop = yield* context.newPage`,
+          `        const store = shop`,
+          `        const shop_2 = yield* context.newPage`,
+          `        const store_2 = yield* context.newPage`,
+          `        yield* store.getByRole("button", { name: "Open", exact: true }).click()`,
+          `        yield* shop_2.goto(`
+        ].join("\n")
+      )
+    })
+
+    it("declares a popup that took a closed opener's name during the click once, apart from the opener", () => {
+      const recorder = Recorder.make()
+      recorder.record(newPage("p2", "original"))
+      const clicking = recorder.begin("action", ["original"])
+      recorder.popup({ id: "child", name: "p1", opener: "original", openerName: "p2" })
+      // The opener closes, and a popup of its popup takes its name, while the click runs
+      recorder.popup({ id: "replacement", name: "p2", opener: "child", openerName: "p1" })
+      recorder.record(clickOn("p2", "original"), clicking)
+      recorder.end(clicking)
+      recorder.record(gotoOn("p2", "replacement"))
+      assert.deepStrictEqual(
+        recorder.steps[1],
+        clickOn("p2", "original", [
+          { page: "p1", id: "child", opener: "p2", openerId: "original" },
+          { page: "p2", id: "replacement", opener: "p1", openerId: "child" }
+        ])
+      )
+      const { text } = render(recorder.steps)
+      assert.include(
+        text,
+        [
+          `        const p2Popups = yield* Popup.next(p2)`,
+          `        yield* p2.getByRole("button", { name: "Open", exact: true }).click()`,
+          `        const p1 = yield* p2Popups`,
+          `        // TODO page p2: one of several popups the command above opened, which Popup.next can't single out; declare it here, as p2_2`,
+          `        yield* p2_2.goto(`
+        ].join("\n")
+      )
+      assert.notInclude(text, "p2_3")
+    })
+
+    it("does not collect the first popup for a later popup that reused its name", () => {
+      const recorder = Recorder.make()
+      recorder.record(newPage("shop", "opener"))
+      const clicking = recorder.begin("action", ["opener"])
+      recorder.popup({ id: "first", name: "p2", opener: "opener", openerName: "shop" })
+      // The first popup closes before a second popup from the same click takes its name.
+      recorder.popup({ id: "second", name: "p2", opener: "opener", openerName: "shop" })
+      recorder.record(clickOn("shop", "opener"), clicking)
+      recorder.end(clicking)
+      recorder.record(gotoOn("p2", "second"))
+      const { placeholders, text } = render(recorder.steps)
+      assert.deepStrictEqual(placeholders, ["page p2, a popup that Popup.next can't single out"])
+      assert.include(text, "yield* p2.goto(")
+    })
+
+    it("waits on the renamed opener of a popup seen before the click that opened it finished", () => {
+      const recorder = Recorder.make()
+      recorder.record(newPage("shop", "opener"))
+      const clicking = recorder.begin("action", ["opener"])
+      // The opener is renamed while the click runs; then its first popup
+      recorder.record({ _tag: "Rename", from: "shop", to: "store", id: "opener" })
+      recorder.popup({ id: "popup", name: "p2", opener: "opener", openerName: "store" })
+      recorder.record(clickOn("shop", "opener"), clicking)
+      recorder.end(clicking)
+      recorder.record(gotoOn("p2", "popup"))
+      const { text } = render(recorder.steps)
+      assert.notInclude(text, "TODO page")
+      assert.include(
+        text,
+        [
+          `        const storePopups = yield* Popup.next(store)`,
+          `        yield* store.getByRole("button", { name: "Open", exact: true }).click()`,
+          `        const p2 = yield* storePopups`,
+          `        yield* p2.goto(`
+        ].join("\n")
+      )
+    })
+
+    it("leaves a renamed opener's second popup to a placeholder when its first closed and its name was reused", () => {
+      const recorder = Recorder.make()
+      recorder.record(newPage("shop", "opener"))
+      const clicking = recorder.begin("action", ["opener"])
+      recorder.popup({ id: "first", name: "p1", opener: "opener", openerName: "shop" })
+      // The first popup closes and its name goes to a new page; the opener is renamed; then a second popup
+      recorder.record(newPage("p1", "other"))
+      recorder.record({ _tag: "Rename", from: "shop", to: "store", id: "opener" })
+      recorder.popup({ id: "second", name: "p2", opener: "opener", openerName: "store" })
+      recorder.record(clickOn("shop", "opener"), clicking)
+      recorder.end(clicking)
+      recorder.record(gotoOn("p2", "second"))
+      const { placeholders, text } = render(recorder.steps)
+      assert.deepStrictEqual(placeholders, ["page p2, a popup that Popup.next can't single out"])
+      assert.notInclude(text, "TODO page shop")
+      assert.notInclude(text, "TODO page store")
+      assert.notInclude(text, "yield* Popup.next(")
+      assert.include(text, "yield* p2.goto(")
+    })
+
+    it("keeps every command on a page that closed as it ran, whatever step gives its name to another page", () => {
+      const givers: ReadonlyArray<ExportTest.Step> = [
+        newPage("p2", "N"),
+        { _tag: "Rename", from: "shop", to: "p2", id: "N" },
+        {
+          _tag: "Tool",
+          tool: "newPage",
+          params: { name: "p2" },
+          target: undefined,
+          result: undefined,
+          pageId: undefined,
+          resultId: "N"
+        },
+        {
+          _tag: "Tool",
+          tool: "newPage",
+          params: {},
+          target: undefined,
+          result: "p2",
+          pageId: undefined,
+          resultId: "N"
+        },
+        {
+          _tag: "Tool",
+          tool: "control",
+          params: { tab: "0" },
+          target: undefined,
+          result: "p2",
+          pageId: undefined,
+          resultId: "N"
+        }
+      ]
+      for (const giver of givers) {
+        const recorder = Recorder.make()
+        if (giver._tag === "Rename") recorder.record(newPage("shop", "N"))
+        recorder.record(newPage("p2", "C"))
+        // Two commands on p2 at once; it closes, and another command gives its name to a page, before they end
+        const first = recorder.begin("action", ["C"])
+        const second = recorder.begin("action", ["C"])
+        recorder.record(giver)
+        recorder.record(clickOn("p2", "C"), first)
+        recorder.end(first)
+        recorder.record(clickOn("p2", "C"), second)
+        recorder.end(second)
+        recorder.record(gotoOn("p2", "N"))
+        const { text } = render(recorder.steps)
+        const click = `        yield* p2.getByRole("button", { name: "Open", exact: true }).click()`
+        assert.include(text, [click, click, `        yield* p2_2.goto(`].join("\n"), JSON.stringify(giver))
+      }
+    })
+
+    it("declares a page found under a closed page's name by its place, after the click that closed it", () => {
+      const recorder = Recorder.make()
+      recorder.record(newPage("shop", "A"))
+      recorder.declared("A")
+      const clicking = recorder.begin("action", ["A"])
+      recorder.listed({ id: "D", name: "shop", index: 1 })
+      recorder.record(clickOn("shop", "A"), clicking)
+      recorder.end(clicking)
+      recorder.record(gotoOn("shop", "D"))
+      const { text } = render(recorder.steps)
+      assert.include(
+        text,
+        [
+          `        const shop_2 = (yield* context.pages.waitFor((pages) => pages.length >= 2))[1]!`,
+          `        yield* shop.getByRole("button", { name: "Open", exact: true }).click()`,
+          `        yield* shop_2.goto(`
+        ].join("\n")
+      )
+    })
+
+    it("gives a popup seen late, under a name a page had that was renamed since, to the command that opened it", () => {
+      const recorder = Recorder.make()
+      recorder.record(newPage("shop", "A"))
+      recorder.record(newPage("p2", "C"))
+      const clicking = recorder.begin("action", ["A"])
+      recorder.record(clickOn("shop", "A"), clicking)
+      recorder.end(clicking)
+      recorder.record({ _tag: "Rename", from: "p2", to: "old", id: "C" })
+      recorder.record(gotoOn("old", "C"))
+      recorder.popup({ id: "D", name: "p2", opener: "A", openerName: "shop" })
+      recorder.record(gotoOn("p2", "D"))
+      const { text } = render(recorder.steps)
+      assert.include(
+        text,
+        [
+          `        const shopPopups = yield* Popup.next(shop)`,
+          `        yield* shop.getByRole("button", { name: "Open", exact: true }).click()`,
+          `        const p2_2 = yield* shopPopups`,
+          `        const old = p2`,
+          `        yield* old.goto("https://shop.example.com/help", { waitUntil: "domContentLoaded" })`,
+          `        yield* p2_2.goto(`
+        ].join("\n")
+      )
+    })
+
+    it("declares the page an evaluation opened under it in the evaluation's placeholder", () => {
+      const { text } = render([
+        newPage("main", "M"),
+        clickOn("main", "M", [{ page: "p1", id: "P", opener: "main", openerId: "M" }]),
+        { _tag: "Rename", from: "p1", to: "p2", id: "P" },
+        { _tag: "Eval", page: "p2", id: "P" },
+        { _tag: "Eval", page: "main", id: "M", pages: [{ name: "p2", id: "Q" }] },
+        { _tag: "Eval", page: "p2", id: "Q" }
+      ])
+      assert.include(
+        text,
+        [
+          `        // TODO strider eval on p2: restore browser evaluation and its side effects; source omitted for capture`,
+          `        // TODO strider eval on main: restore browser evaluation and its side effects; source omitted for capture, declaring p2_2`,
+          `        // TODO strider eval on p2_2: restore browser evaluation and its side effects; source omitted for capture`,
+          ``
+        ].join("\n")
+      )
+    })
+
+    it("declares a popup a wait gave from that wait, and a listed page by its place", () => {
+      const { text } = render([
+        newPage("main", "M"),
+        tool("next", { page: "main", event: "popup" }, "w1"),
+        open("main"),
+        { _tag: "Popup", page: "p1", id: "A", wait: "w1" },
+        gotoOn("p1", "A"),
+        tool("next", { page: "main", event: "popup" }, "w2"),
+        open("main"),
+        { _tag: "Popup", page: "p1", id: "B", wait: "w2" },
+        gotoOn("p1", "B"),
+        { _tag: "Listed", page: "p1", id: "C", index: 1 },
+        gotoOn("p1", "C")
+      ])
+      assert.include(
+        text,
+        [
+          `        const p1 = yield* w1`,
+          `        yield* p1.goto("https://shop.example.com/help", { waitUntil: "domContentLoaded" })`,
+          `        const w2 = yield* Popup.next(main)`,
+          `        yield* main.getByRole("button", { name: "Open", exact: true }).click()`,
+          `        const p1_2 = yield* w2`,
+          `        yield* p1_2.goto("https://shop.example.com/help", { waitUntil: "domContentLoaded" })`,
+          `        const p1_3 = (yield* context.pages.waitFor((pages) => pages.length >= 2))[1]!`,
+          `        yield* p1_3.goto("https://shop.example.com/help", { waitUntil: "domContentLoaded" })`,
+          ``
+        ].join("\n")
+      )
+    })
+
+    it("declares a popup an await collected from it", () => {
+      const { text } = render([
+        newPage("main", "M"),
+        clickOn("main", "M", [{ page: "p1", id: "A", opener: "main", openerId: "M" }]),
+        gotoOn("p1", "A"),
+        tool("next", { page: "main", event: "popup" }, "w1"),
+        open("main"),
+        { _tag: "Popup", page: "p1", id: "B", wait: "w1" },
+        { ...tool("await", { wait: "w1" }, "popup p1, at about:blank so far"), resultId: "B" },
+        gotoOn("p1", "B")
+      ])
+      assert.include(
+        text,
+        [
+          `        const p1_2 = yield* w1`,
+          `        yield* p1_2.goto("https://shop.example.com/help", { waitUntil: "domContentLoaded" })`,
+          ``
+        ].join("\n")
+      )
+    })
+
+    it("leaves a closed page's wait and popup to it alone", () => {
+      const { placeholders, text } = render([
+        newPage("main", "M"),
+        // Neither popup is named while it's open
+        tool("next", { page: "main", event: "popup" }, "w1"),
+        open("main"),
+        { _tag: "Popup", page: "p1", id: "A", wait: "w1" },
+        clickOn("main", "M", [{ page: "p2", id: "B", opener: "main", openerId: "M" }]),
+        // Pages no command the test repeats opened
+        gotoOn("p1", "C"),
+        { _tag: "Listed", page: "p2", id: "D", index: 1 },
+        gotoOn("p2", "D")
+      ])
+      assert.notInclude(text, "yield* w1\n")
+      assert.notInclude(text, "mainPopups")
+      assert.include(
+        text,
+        [
+          `        // TODO page p1: the session had it, but no command the test repeats opened it; declare it here, as p1`,
+          `        yield* p1.goto("https://shop.example.com/help", { waitUntil: "domContentLoaded" })`,
+          `        const p2 = (yield* context.pages.waitFor((pages) => pages.length >= 2))[1]!`,
+          `        yield* p2.goto("https://shop.example.com/help", { waitUntil: "domContentLoaded" })`,
+          ``
+        ].join("\n")
+      )
+      assert.deepStrictEqual(placeholders, ["page p1, which no command the test repeats opened"])
+    })
+  })
 })
 
 describe("strider export test's recorder", () => {
@@ -1258,15 +1809,17 @@ describe("strider export test's recorder", () => {
     tool: "click",
     params: { page: "shop", target: "css=#open" },
     target: `locator("#open")`,
-    result: undefined
+    result: undefined,
+    pageId: "A",
+    resultId: undefined
   }
 
-  it("gives a popup to the command that opened it, as it ran or after it, under its opener's name then", () => {
+  it("gives a popup to the command that opened it, as it ran or after it, by its opener's id", () => {
     const recorder = Recorder.make()
     const opening = recorder.begin("action")
     // The page it opens, as the toolkit opens it
     opening.pages.add("A")
-    recorder.record({ _tag: "NewPage", page: "shop", url: "https://shop.example.com" }, opening)
+    recorder.record({ _tag: "NewPage", page: "shop", id: "A", url: "https://shop.example.com" }, opening)
     recorder.declared("A")
     // Opened by its first document, as page new ran
     recorder.popup({ id: "B", name: "p1", opener: "A", openerName: "shop" })
@@ -1275,14 +1828,20 @@ describe("strider export test's recorder", () => {
     recorder.record(click, clicking)
     recorder.end(clicking)
     // Seen once the click was over, its opener renamed since
-    recorder.record({ _tag: "Rename", from: "shop", to: "store" })
+    recorder.record({ _tag: "Rename", from: "shop", to: "store", id: "A" })
     recorder.popup({ id: "C", name: "p2", opener: "A", openerName: "store" })
     // Known already: told again, it's nothing new
     recorder.popup({ id: "B", name: "p1", opener: "A", openerName: "store" })
     assert.deepStrictEqual(recorder.steps, [
-      { _tag: "NewPage", page: "shop", url: "https://shop.example.com", popups: [{ page: "p1", opener: "shop" }] },
-      { ...click, popups: [{ page: "p2", opener: "shop" }] },
-      { _tag: "Rename", from: "shop", to: "store" }
+      {
+        _tag: "NewPage",
+        page: "shop",
+        id: "A",
+        url: "https://shop.example.com",
+        popups: [{ page: "p1", id: "B", opener: "shop", openerId: "A" }]
+      },
+      { ...click, popups: [{ page: "p2", id: "C", opener: "store", openerId: "A" }] },
+      { _tag: "Rename", from: "shop", to: "store", id: "A" }
     ])
   })
 
@@ -1305,9 +1864,9 @@ describe("strider export test's recorder", () => {
     recorder.listed({ id: "F", name: "p5", index: 3 })
     recorder.listed({ id: "B", name: "p1", index: 1 })
     assert.deepStrictEqual(recorder.steps, [
-      { _tag: "Popup", page: "p1", wait: "w1" },
-      { ...click, popups: [{ page: "p2", opener: "shop" }] },
-      { _tag: "Listed", page: "p5", index: 3 }
+      { _tag: "Popup", page: "p1", id: "B", wait: "w1" },
+      { ...click, popups: [{ page: "p2", id: "C", opener: "shop", openerId: "A" }] },
+      { _tag: "Listed", page: "p5", id: "F", index: 3 }
     ])
     assert.isTrue(recorder.declares("D"))
   })
@@ -1316,7 +1875,7 @@ describe("strider export test's recorder", () => {
     const recorder = Recorder.make()
     recorder.declared("A")
     recorder.declared("B")
-    const toCart: ExportTest.Step = { ...click, params: { page: "cart", target: "css=#open" } }
+    const toCart: ExportTest.Step = { ...click, params: { page: "cart", target: "css=#open" }, pageId: "B" }
     const onShop = recorder.begin("action", ["A"])
     const onCart = recorder.begin("action", ["B"])
     // Shop's popup, as the click on cart, which started later, still runs
@@ -1337,8 +1896,14 @@ describe("strider export test's recorder", () => {
     recorder.record(click, second)
     recorder.end(second)
     assert.deepStrictEqual(recorder.steps, [
-      { ...toCart, popups: [{ page: "p3", opener: "cart" }] },
-      { ...click, popups: [{ page: "p1", opener: "shop" }, { page: "p2", opener: "p1" }] },
+      { ...toCart, popups: [{ page: "p3", id: "E", opener: "cart", openerId: "B" }] },
+      {
+        ...click,
+        popups: [
+          { page: "p1", id: "C", opener: "shop", openerId: "A" },
+          { page: "p2", id: "D", opener: "p1", openerId: "C" }
+        ]
+      },
       click,
       click
     ])
@@ -1351,10 +1916,13 @@ describe("strider export test's recorder", () => {
     recorder.listed({ id: "B", name: "p1", index: 1 })
     recorder.popup({ id: "C", name: "p2", opener: "A", openerName: "shop" })
     // The daemon finds what's new after it
-    recorder.record({ _tag: "Segment", file: "pay.ts", pages: ["p1", "p2"] }, running)
+    const pages = [{ name: "p1", id: "B" }, { name: "p2", id: "C" }]
+    recorder.record({ _tag: "Segment", file: "pay.ts", pages }, running)
     recorder.end(running)
     recorder.popup({ id: "D", name: "p3", opener: "A", openerName: "shop" })
-    assert.deepStrictEqual(recorder.steps, [{ _tag: "Segment", file: "pay.ts", pages: ["p1", "p2", "p3"] }])
+    assert.deepStrictEqual(recorder.steps, [
+      { _tag: "Segment", file: "pay.ts", pages: [...pages, { name: "p3", id: "D" }] }
+    ])
   })
 })
 
