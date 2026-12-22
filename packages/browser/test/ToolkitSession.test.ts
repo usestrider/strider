@@ -1,5 +1,5 @@
 /**
- * The pages a toolkit session names: `session.page` finds a page by a name it was given, not by a generated handle,
+ * The pages a toolkit session names: `session.keptPage` finds a page by a name it was given, not by a generated handle,
  * and the digest calls a page by the name it has as each line is noted.
  */
 import { assert, describe, it } from "@effect/vitest"
@@ -198,7 +198,7 @@ describe("Session closed-page cleanup", () => {
         else {yield* session.toolkit.handle("control", { tab: String(replacement.id), name: "renamed" }).pipe(
             Effect.flatMap(Stream.runDrain)
           )}
-        assert.strictEqual((yield* session.page("renamed")).id, replacement.id)
+        assert.strictEqual((yield* session.keptPage("renamed")).id, replacement.id)
         if (!discoverContextPages) {
           yield* session.toolkit.handle("release", { page: "renamed" }).pipe(Effect.flatMap(Stream.runDrain))
           assert.deepStrictEqual(yield* session.pages, [])
@@ -256,7 +256,7 @@ describe("Session closed-page cleanup", () => {
       )
       yield* Fiber.join(pending)
       assert.isTrue(Option.isNone(session.latest("remote")))
-      assert.strictEqual((yield* session.page("remote")).id, replacement.id)
+      assert.strictEqual((yield* session.keptPage("remote")).id, replacement.id)
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 
   it.effect("finishes cleanup when external close and release race", () =>
@@ -298,7 +298,7 @@ describe("Session closed-page cleanup", () => {
       yield* session.toolkit.handle("control", { tab: String(replacement.id), name: "remote" }).pipe(
         Effect.flatMap(Stream.runDrain)
       )
-      assert.strictEqual((yield* session.page("remote")).id, replacement.id)
+      assert.strictEqual((yield* session.keptPage("remote")).id, replacement.id)
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 })
 
@@ -392,7 +392,7 @@ describe("Session held-tab retirement", () => {
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 })
 
-describe("Session.page", () => {
+describe("Session.keptPage", () => {
   it.effect("fails PageNotFound for a generated handle no one kept", () =>
     Effect.gen(function*() {
       const context = yield* Browser.newContext()
@@ -400,14 +400,14 @@ describe("Session.page", () => {
       yield* context.newPage
       const session = yield* ToolkitImpl.makeSession({ context, secrets: {}, capture: CapturePolicy.local })
       // The pages are named p1 and p2 by the first lookup; neither was given a name with keep.
-      const result = yield* Effect.result(session.page("p2"))
-      if (result._tag === "Success") return assert.fail(`session.page("p2") returned page ${result.success.id}`)
+      const result = yield* Effect.result(session.keptPage("p2"))
+      if (result._tag === "Success") return assert.fail(`session.keptPage("p2") returned page ${result.success.id}`)
       assert.strictEqual(result.failure.error, "PageNotFound")
       assert.include(result.failure.message, "generated handle")
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 })
 
-describe("Session.page, a name that spells a handle", () => {
+describe("Session.keptPage, a name that spells a handle", () => {
   it.effect("finds a page that was kept under the name its own generated handle spells", () =>
     Effect.gen(function*() {
       const context = yield* Browser.newContext()
@@ -416,13 +416,13 @@ describe("Session.page, a name that spells a handle", () => {
       // The page is p1 by the first lookup; keeping it as "p1" is a name given, though it spells the handle.
       yield* session.pages
       yield* session.name(opened, "p1")
-      const result = yield* Effect.result(session.page("p1"))
-      if (result._tag === "Failure") return assert.fail(`session.page("p1") failed: ${result.failure.message}`)
+      const result = yield* Effect.result(session.keptPage("p1"))
+      if (result._tag === "Failure") return assert.fail(`session.keptPage("p1") failed: ${result.failure.message}`)
       assert.strictEqual(result.success.id, opened.id)
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 })
 
-describe("Session.page, an ordinary name", () => {
+describe("Session.keptPage, an ordinary name", () => {
   it.effect("finds a page kept under a name", () =>
     Effect.gen(function*() {
       const context = yield* Browser.newContext()
@@ -431,7 +431,7 @@ describe("Session.page, an ordinary name", () => {
       // Listed as p1 first, then kept as "checkout": the name finds it, and the handle no longer does.
       yield* session.pages
       yield* session.name(opened, "checkout")
-      const found = yield* session.page("checkout")
+      const found = yield* session.keptPage("checkout")
       assert.strictEqual(found.id, opened.id)
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 })
