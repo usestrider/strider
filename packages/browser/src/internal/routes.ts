@@ -21,6 +21,7 @@ import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Deadline from "../Deadline.ts"
 import * as Diagnostics from "../Diagnostics.ts"
@@ -108,6 +109,53 @@ const bytesOf = (body: { arrayBuffer(): Promise<ArrayBuffer> }) =>
 /** Why a route's decision can't be sent: a handler failure, so the default applies. */
 class Undecidable extends Data.TaggedError("Undecidable")<{ readonly message: string }> {}
 
+/**
+ * A body's bytes, read from its own variant rather than through a web `Request`, which drops the body of a GET or
+ * HEAD. A form's content type is the one its serialization produces, with the boundary it chose.
+ */
+const sentBody = (
+  body: Exclude<HttpBody.HttpBody, HttpBody.Empty>,
+  preset: Diagnostics.Preset
+): Effect.Effect<{ readonly bytes: Uint8Array; readonly contentType: string | undefined }, Undecidable> => {
+  const unsendable = (cause: unknown) => {
+    const message = cause instanceof Error ? cause.message : String(cause)
+    return new Undecidable({
+      message: preset === "local" && message !== "" ? `its body can't be sent: ${message}` : "its body can't be sent"
+    })
+  }
+  switch (body._tag) {
+    case "Uint8Array":
+      return Effect.succeed({ bytes: body.body, contentType: undefined })
+    case "Raw":
+    case "FormData":
+      return Effect.tryPromise({
+        try: async () => {
+          const response = new Response(body._tag === "Raw" ? body.body as BodyInit : body.formData)
+          const bytes = new Uint8Array(await response.arrayBuffer())
+          return {
+            bytes,
+            contentType: body._tag === "FormData" ? response.headers.get("content-type") ?? undefined : undefined
+          }
+        },
+        catch: unsendable
+      })
+    case "Stream":
+      return body.stream.pipe(
+        Stream.runCollect,
+        Effect.map((chunks) => {
+          const bytes = new Uint8Array(chunks.reduce((length, chunk) => length + chunk.length, 0))
+          let offset = 0
+          for (const chunk of chunks) {
+            bytes.set(chunk, offset)
+            offset += chunk.length
+          }
+          return { bytes, contentType: undefined }
+        }),
+        Effect.mapError(unsendable)
+      )
+  }
+}
+
 /** Two sets of headers alike, as the browser would be sent them. */
 const sameHeaders = (a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean => {
   const entries = (headers: Readonly<Record<string, unknown>>) =>
@@ -193,26 +241,20 @@ const changedTo = (
     const after = Urls.sent(yield* url(request))
     const headers = sameHeaders(request.headers, original.headers) ? undefined : plain(request.headers)
     let body: Uint8Array | undefined
+    let serializedType: string | undefined
     if (request.body !== base.body) {
       if (request.body._tag === "Empty") {
         body = new Uint8Array(0)
       } else {
-        const web = yield* HttpClientRequest.toWeb(request).pipe(
-          Effect.mapError((error) =>
-            new Undecidable({
-              message: preset === "local" && error.message !== ""
-                ? `its body can't be sent: ${error.message}`
-                : "its body can't be sent"
-            })
-          )
-        )
-        body = yield* bytesOf(web)
+        const read = yield* sentBody(request.body, preset)
+        body = read.bytes
+        serializedType = read.contentType
       }
     } else if (previous !== undefined && Option.isSome(previous.body)) {
       body = previous.body.value
     }
     // A new body says what it is, unless the change set the header itself
-    const contentType = "contentType" in request.body ? request.body.contentType : undefined
+    const contentType = serializedType ?? ("contentType" in request.body ? request.body.contentType : undefined)
     const typed = body !== undefined && contentType !== undefined &&
         !Object.keys(request.headers).some((name) => name.toLowerCase() === "content-type")
       ? { ...(headers ?? plain(original.headers)), "content-type": contentType }
