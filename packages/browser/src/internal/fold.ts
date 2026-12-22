@@ -825,18 +825,20 @@ export const make = Effect.fnUntraced(function*(options: {
 
   /**
    * Whose a request event or a paused request is: the page the backend names for a request whose initiator names
-   * no frame; else, for an unattributed request, the context it names; else its initiator's owner.
+   * no frame; else its initiator's owner; else, when that has neither a page nor a context, as for an unattributed
+   * request or one whose frame's page has closed, the context the backend names.
    */
   const ownerOfReported = (
     request: NetworkRequest.NetworkRequest,
     page: Target.NavigableId | undefined,
     context: UserContext.Id | undefined
-  ): Model.Owner =>
-    page !== undefined
-      ? ownerOfPage(pageOf(page))
-      : request.initiator._tag === "Unattributed" && context !== undefined
+  ): Model.Owner => {
+    if (page !== undefined) return ownerOfPage(pageOf(page))
+    const owner = ownerOfRequest(request)
+    return context !== undefined && Option.isNone(owner.page) && Option.isNone(owner.context)
       ? { page: Option.none(), context: Option.fromNullishOr(contexts.get(context)) }
-      : ownerOfRequest(request)
+      : owner
+  }
 
   /**
    * Where a kept hop's events belong now: its initiator's owner, or for an unattributed request, the context its
