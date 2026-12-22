@@ -10904,6 +10904,22 @@ describe("CDP paused cross-site iframe initialization", () => {
             waitingForDebugger: false
           }
         })
+        // `Debugger.enable` reports the script the running worker already has
+        yield* browser.receive({
+          sessionId: "SW3",
+          method: "Debugger.scriptParsed",
+          params: {
+            scriptId: "1",
+            url: "https://worker.test/sw3.js",
+            startLine: 0,
+            startColumn: 0,
+            endLine: 0,
+            endColumn: 0,
+            executionContextId: 1,
+            hash: "",
+            buildId: ""
+          }
+        })
         const heldSw3Network = yield* Deferred.await(runningNetworkEnable)
         yield* drain
         assert.strictEqual(warnings.length, 2)
