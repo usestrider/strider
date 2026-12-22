@@ -4378,6 +4378,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     bottom: Math.min(innerHeight, inherited?.bottom ?? innerHeight)
   })
 
+  /** Whether a point lies inside bounds, half-open: a point on the right or bottom edge is outside them. */
+  const insideBounds = (point: { readonly x: number; readonly y: number }, bounds: Clip): boolean =>
+    point.x >= bounds.left && point.x < bounds.right && point.y >= bounds.top && point.y < bounds.bottom
+
   /** Whether an element has no box of its own: with `display: contents`, its children take its place. */
   const boxless = (element: Element): boolean => getComputedStyle(element).display === "contents"
 
@@ -4864,10 +4868,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     // there, needs no scroll: nothing is tried, so no ancestor sees a scroll event
     if (alignment === undefined) {
       const point = positionPoint(element, position)
-      if (
-        point.x >= bounds.left && point.x < bounds.right && point.y >= bounds.top && point.y < bounds.bottom &&
-        paintedAt(element, point.x, point.y)
-      ) return false
+      if (insideBounds(point, bounds) && paintedAt(element, point.x, point.y)) return false
     }
     const offset = (point: number, low: number, high: number, origin: number): number => {
       if (point >= low && point < high && alignment === undefined) return 0
@@ -5617,7 +5618,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       ) {
         reason = { _tag: "OutsideViewport" }
         state.scrolled = true
-      } else if (checks.stable > 0) {
+      } else if (
+        // An explicit position's point must itself be in view: part of the element being in view doesn't put it
+        // there, and a point no scroller can move stays outside
+        position !== null && checks.inViewport &&
+        !insideBounds(positionPoint(element, position), viewportBounds(request.clip))
+      ) reason = { _tag: "OutsideViewport" }
+      else if (checks.stable > 0) {
         const rect = action._tag === "Measure" ? dom.getBoundingClientRect(element) : boundingRect(element)
         state.still = state.box !== null && sameRect(state.box, rect) ? state.still + 1 : 1
         state.taken = Math.min(state.taken + 1, checks.stable + 1)
