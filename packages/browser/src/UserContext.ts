@@ -380,7 +380,8 @@ export interface UserContext extends ObservedUserContext {
    *
    * On Chromium the route also sees the requests of the context's service and shared workers, a new worker's
    * script load included. Firefox and stock WebKit don't attach service or shared workers, so their requests pass
-   * every context route (`network.serviceWorkers`).
+   * every context route (`network.serviceWorkers`), except on stock WebKit a new service worker's script download,
+   * which the context reports and its routes see.
    *
    * On stock WebKit, a route doesn't see a synchronous XHR: the request goes to the network unrouted. A route
    * whose pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no
