@@ -5121,7 +5121,14 @@ i::before {
 <div contenteditable id="empty" aria-placeholder="Hint" title="Tip"></div>
 <button data-t aria-labelledby="empty">Fallback</button>
 <div data-t contenteditable id="self" aria-labelledby="self suffix" aria-placeholder="Hint">Value</div>
-<span id="suffix">Suffix</span>`
+<span id="suffix">Suffix</span>
+<div contenteditable id="no-hint" title="Tip"></div><button data-t aria-labelledby="no-hint">Fallback</button>
+<div role="textbox" id="textbox" title="Tip"></div><button data-t aria-labelledby="textbox">Fallback</button>
+<div id="plain" title="Tip"></div><button data-t aria-labelledby="plain">Fallback</button>
+<button data-t>A<span contenteditable aria-placeholder="Hint" title="Tip"></span>B</button>
+<div data-t role="textbox" id="labelled" aria-labelledby="labelled suffix" aria-label="Editor label"
+  aria-placeholder="Hint">Value</div>
+<button data-t aria-labelledby="labelled">Fallback</button><input aria-describedby="labelled">`
             )
             const names = namesOf(yield* send(marked))
             const descriptions = count(
@@ -5131,8 +5138,19 @@ i::before {
               })
             )
             assert.deepStrictEqual({ names, descriptions }, {
-              names: ["Hint", "Value", "Fallback", "Hint Suffix"],
-              descriptions: 1
+              names: [
+                "Hint",
+                "Value",
+                "Fallback",
+                "Hint Suffix",
+                "Fallback",
+                "Fallback",
+                "Tip",
+                "AB",
+                "Editor label Suffix",
+                "Value"
+              ],
+              descriptions: 2
             })
           }), timeout)
 
