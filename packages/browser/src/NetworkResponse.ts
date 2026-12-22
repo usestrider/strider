@@ -25,6 +25,7 @@ import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
 import type * as Deadline from "./Deadline.ts"
 import * as Diagnostics from "./Diagnostics.ts"
+import * as CallTime from "./internal/callTime.ts"
 import * as NetworkResponseImpl from "./internal/networkResponse.ts"
 import * as ReasonCause from "./internal/reasonCause.ts"
 import * as Redaction from "./internal/redaction.ts"
@@ -565,7 +566,7 @@ export const next: {
     Subscription.SubscriptionError,
     Scope.Scope | PR
   >
-} = NetworkResponseImpl.next as typeof next
+} = CallTime.atCallTime("next", 3, () => NetworkResponseImpl.next) as typeof next
 
 /**
  * Subscribes to responses and emits every match from now on, with bodies when `body` is given.
@@ -647,7 +648,7 @@ export const stream: {
     Subscription.SubscriptionError,
     Scope.Scope | PR
   >
-} = NetworkResponseImpl.stream as typeof stream
+} = CallTime.atCallTime("stream", 3, () => NetworkResponseImpl.stream) as typeof stream
 
 /**
  * Reads the responses the target's event log kept (`UserContext.Options.eventLog`), without their bodies; never

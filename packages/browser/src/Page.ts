@@ -1557,6 +1557,9 @@ export interface Page extends ReadonlyPage {
    * the base would. Without a base, or when `url` or `options.referer` doesn't parse, it fails with `InvalidInput`,
    * with rejected URLs and the context's `baseURL` formatted under `Diagnostics.CurrentPreset`.
    *
+   * On Chromium, dismissing a `beforeunload` prompt that holds the navigation fails with
+   * `NavigationCanceled` and `why: "beforeunload"`. The original document stays available for evaluation.
+   *
    * **Gotchas**
    *
    * On Chromium, a page in any context but the browser's default one can't open the browser's own pages
@@ -1644,6 +1647,9 @@ export interface Page extends ReadonlyPage {
    *
    * **Gotchas**
    *
+   * On Chromium, dismissing a `beforeunload` prompt that interrupts the reload fails with
+   * `NavigationCanceled` and `why: "beforeunload"`. The original document stays available for evaluation.
+   *
    * On stock WebKit, a plain `reload()` refetches the main document without `If-Modified-Since` or `If-None-Match`.
    * WebKit can reuse eligible subresources from its memory cache or revalidate them with those conditional headers.
    * A MiniBrowser launched by `WebKit.layer` has no HTTP disk cache, so neither documents nor `fetch()` responses
@@ -1666,6 +1672,11 @@ export interface Page extends ReadonlyPage {
   /**
    * Goes back one history entry; `None` when there is none.
    *
+   * **Details**
+   *
+   * On Chromium, dismissing a `beforeunload` prompt that holds the traversal fails with
+   * `NavigationCanceled` and `why: "beforeunload"`. The current history entry and document stay active.
+   *
    * **Example** (Going back to the cart)
    *
    * ```ts import.meta.vitest
@@ -1685,6 +1696,11 @@ export interface Page extends ReadonlyPage {
   ): Effect.Effect<Option.Option<PageNavigation.PageNavigation>, PageError | Target.TargetGone | Deadline.Timeout>
   /**
    * Goes forward one history entry; `None` when there is none.
+   *
+   * **Details**
+   *
+   * On Chromium, dismissing a `beforeunload` prompt that holds the traversal fails with
+   * `NavigationCanceled` and `why: "beforeunload"`. The current history entry and document stay active.
    *
    * **Example** (Returning after going back)
    *
@@ -2326,6 +2342,8 @@ export interface Page extends ReadonlyPage {
    *   out.
    * - A handler that decides `stay` fails the close with `CloseCanceled` once the browser has ended the close, and
    *   the page stays usable: another close or a navigation can follow at once.
+   * - On Chromium, a prompt can be shared with a navigation. If the prompt is accepted and the navigation
+   *   ends with the page still open, a refused close fails with `CloseCanceled`.
    * - Browsers prompt only once the user has interacted with the page, so a page nobody has touched closes at once.
    * - `Unsupported` on WebKit (`close.runBeforeUnload`).
    *

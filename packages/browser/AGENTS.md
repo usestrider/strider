@@ -56,7 +56,8 @@ emulation; attached, input, dialogs, file choosers and new pages too (`WebKit.la
 - **Actions are calls; reads are values.** `button.click()`, `field.fill(value)`; `locator.count`, `page.title`.
   `Expect.to*` retries until the deadline; reads never retry.
 - **No sleeps.** Wait for something specific: `Expect.toBeVisible`, `page.status.waitFor(…)`, or an event's `next`.
-- **Deadlines are cross-cutting.** `effect.pipe(Deadline.within("5 seconds"))` sets one budget for everything inside.
+- **Deadlines are cross-cutting.** `effect.pipe(Deadline.within("5 seconds"))` sets one budget for the Strider calls
+  and event waits inside; other effects, such as `Deferred.await`, need `Effect.timeout`.
 - **Access is typed, and held by a scope.** A `Page.ReadonlyPage` can read but not act. A page you didn't open
   (`browser.pages`, an attached browser's tabs, a launched browser's first tab) is observed: `yield* page.inspect` or
   `yield* page.control` inside `Effect.scoped` gains access for the scope, after which the handle fails with

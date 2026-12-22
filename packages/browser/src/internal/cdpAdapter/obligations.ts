@@ -19,6 +19,7 @@ import * as Kit from "../adapterKit.ts"
 import * as ContentCoding from "../contentCoding.ts"
 import * as Declarations from "../declarations.ts"
 import * as HeaderFields from "../headerFields.ts"
+import * as ProtocolClient from "../protocolClient.ts"
 import * as Proxy from "../proxy.ts"
 import * as StatusPhrases from "../statusPhrases.ts"
 import * as Urls from "../urls.ts"
@@ -28,17 +29,19 @@ import { failReasons, fetchHeaders, postData, resourceTypes } from "./mapping.ts
 import {
   type Answer,
   type Attribution,
-  clearCloseRequests,
+  type BeforeUnloadAttempt,
+  beforeUnloadRendererGone,
   credentialsScope,
   dropPendingEntry,
   endObligations,
   type Event,
+  type FrameEntry,
   frameOf,
   hasDedicatedWorkers,
+  type NavigationEntry,
   type ObligationEntry,
   pendingHop,
   placementOf,
-  rendererGone,
   type RequestEntry,
   requestInitiator,
   requestKey,
@@ -47,6 +50,91 @@ import {
   type State,
   type TargetEntry
 } from "./state.ts"
+import { finishBeforeUnload } from "./tree.ts"
+
+/** The prompt names the renderer's frame. Its beforeunload can hold a navigation of that frame or an ancestor. */
+const navigationAtPrompt = (frame: FrameEntry | undefined): NavigationEntry | undefined => {
+  for (let ancestor = frame; ancestor !== undefined; ancestor = ancestor.parent) {
+    for (const navigation of ancestor.navigations.values()) {
+      if (
+        navigation.started && !navigation.sameDocument && !navigation.announced &&
+        navigation.failed === undefined && navigation.replacement === undefined &&
+        navigation.beforeUnload !== "stopped"
+      ) return navigation
+    }
+  }
+}
+
+/** Chromium opens only one prompt per attempt. The next one can arrive ahead of the renderer's reply. */
+const finishBeforeNextPrompt = (
+  state: State,
+  attempt: BeforeUnloadAttempt,
+  received: number,
+  next: BeforeUnloadAttempt
+) => {
+  const dismissedAt = attempt.dismissedAt
+  if (dismissedAt !== undefined) {
+    attempt.confirmedAt = Math.min(attempt.confirmedAt ?? received, received)
+    if (next.initiator !== undefined && next.initiator.parent === undefined) {
+      // A close acknowledged after dismissal may have opened the new prompt, even if a navigation has started.
+      // Keep it pending until the new answer and its outcome distinguish the two attempts.
+      const earlier = []
+      const pending = []
+      for (const request of attempt.closes) {
+        if (request.acknowledged !== undefined && request.acknowledged <= dismissedAt) earlier.push(request)
+        else pending.push(request)
+      }
+      attempt.closes = earlier
+      next.closes = [...next.closes, ...pending]
+    }
+  }
+  finishBeforeUnload(state, attempt, received)
+}
+
+/**
+ * The dialog closes before the renderer's beforeunload answer reaches Chromium. A command on that renderer's
+ * ordered channel answers after the refusal. The page's session answers the dialog even when a child opened it.
+ */
+const confirmBeforeUnload = Effect.fnUntraced(function*(
+  state: State,
+  attempt: BeforeUnloadAttempt,
+  prompt: string
+) {
+  if (!attempt.confirming && !attempt.settled) {
+    attempt.confirming = true
+    state.buffer.start(
+      Effect.gen(function*() {
+        const { source, renderer } = attempt
+        if (source === undefined || renderer === undefined) return yield* Effect.fail(Kit.foreign(prompt))
+        const lost = () => beforeUnloadRendererGone(source, renderer)
+        const gone = Kit.ended({ _tag: "Frame", id: source.id })
+        if (lost()) return yield* Effect.fail(gone)
+        let received: number | undefined
+        const reply = yield* renderer.session.sendSequenced(Runtime.getIsolateId()).pipe(
+          Effect.provideService(ProtocolClient.ReplyReceived, (sequence) => {
+            received = sequence
+          }),
+          Effect.provideService(ProtocolClient.ReplyOutcome, (outcome) => {
+            if (outcome === "success") attempt.confirmedAt = received
+          }),
+          Effect.mapError((error) => lost() || error.reason._tag === "SessionEnded" ? gone : Kit.protocolError(error))
+        )
+        if (lost()) return yield* Effect.fail(gone)
+        const confirmedAt = attempt.confirmedAt ??= reply.received
+        yield* state.buffer.run(() => finishBeforeUnload(state, attempt, confirmedAt))
+      }).pipe(Effect.onExit((exit) => {
+        if (attempt.settled) return Effect.void
+        const initiator = attempt.initiator
+        if (Exit.isFailure(exit) && initiator !== undefined && initiator.beforeUnload === attempt) {
+          initiator.beforeUnload = undefined
+          if (attempt.navigation !== undefined) attempt.navigation.beforeUnload = undefined
+        }
+        return Deferred.done(attempt.confirmation, exit)
+      }))
+    )
+  }
+  yield* Deferred.await(attempt.confirmation)
+})
 
 const pausedRequest = (
   state: State,
@@ -493,20 +581,51 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         }
       })
     })
-    .on(Page.javascriptDialogOpening, (params, { state, target }) => {
+    .on(Page.javascriptDialogOpening, (params, { state, target, received }) => {
       const page = target?.page
       if (target === undefined || page === undefined) return
       const prompt = state.ids.prompt()
       const obligation = state.ids.obligation()
-      const frame = frameOf(state, params.frameId)
+      const observed = frameOf(state, params.frameId)
+      const frame = observed?.page === page ? observed : undefined
+      let beforeUnload: BeforeUnloadAttempt | undefined
+      if (params.type === "beforeunload") {
+        const navigation = navigationAtPrompt(frame)
+        const initiator = navigation?.frame ??
+          (page.closeRequested === undefined ? undefined : state.navigables.get(page.id))
+        beforeUnload = {
+          initiator,
+          source: frame,
+          renderer: frame?.owner,
+          closes: [],
+          navigation,
+          dismissedAt: undefined,
+          confirming: false,
+          settled: false,
+          confirmation: Deferred.makeUnsafe()
+        }
+        for (let ancestor = frame; ancestor !== undefined; ancestor = ancestor.parent) {
+          const prior = ancestor.beforeUnload
+          if (prior !== undefined && prior.source === frame && ancestor !== initiator) {
+            finishBeforeNextPrompt(state, prior, received, beforeUnload)
+          }
+        }
+        if (initiator !== undefined) {
+          if (initiator.beforeUnload !== undefined) {
+            finishBeforeNextPrompt(state, initiator.beforeUnload, received, beforeUnload)
+          }
+          initiator.beforeUnload = beforeUnload
+        }
+        // A pending start tentatively assigned to an earlier refusal can own the new prompt if it has not stopped.
+        if (navigation !== undefined) navigation.beforeUnload = "open"
+      }
       state.obligations.set(obligation, {
         _tag: "Prompt",
         id: obligation,
         prompt,
         target,
-        beforeUnload: params.type === "beforeunload",
-        frame,
-        renderer: frame?.owner
+        beforeUnload,
+        frame
       })
       state.buffer.emit({
         _tag: "ObligationOpened",
@@ -527,14 +646,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         }
       })
     })
-    .on(Page.javascriptDialogClosed, (params, { state, target }) => {
+    .on(Page.javascriptDialogClosed, (params, { state, target, received }) => {
       for (const [id, obligation] of state.obligations) {
         if (obligation._tag !== "Prompt" || obligation.target !== target) continue
+        if (
+          obligation.frame !== undefined && params.frameId !== undefined && obligation.frame.frameId !== params.frameId
+        ) continue
         state.obligations.delete(id)
-        // A refused beforeunload prompt keeps the page open, so a later end isn't the close's
-        if (obligation.beforeUnload && !params.result && target.page !== undefined) {
-          clearCloseRequests(target.page)
-        }
         state.buffer.emit({
           _tag: "PromptClosed",
           prompt: obligation.prompt,
@@ -548,6 +666,24 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           reason: "resolved",
           evidence: "cdp:Page.javascriptDialogClosed"
         })
+        const attempt = obligation.beforeUnload
+        if (attempt !== undefined) {
+          if (params.result) {
+            if (attempt.initiator?.beforeUnload === attempt) attempt.initiator.beforeUnload = undefined
+            if (attempt.navigation !== undefined) {
+              attempt.navigation.beforeUnload = undefined
+              if (attempt.closes.length > 0) attempt.navigation.pendingCloses = attempt.closes
+            }
+          } else {
+            attempt.dismissedAt = received
+            if (attempt.initiator !== undefined) {
+              if (attempt.initiator.parent === undefined) {
+                attempt.closes = attempt.initiator.page.closeRequests?.slice() ?? []
+              }
+              state.buffer.later(confirmBeforeUnload(state, attempt, obligation.prompt))
+            }
+          }
+        }
         return
       }
     })
@@ -851,33 +987,9 @@ export const resolve = Effect.fnUntraced(
               : {})
           }).pipe(on)
         )
-        // Chromium closes a refused beforeunload prompt before its close or navigation attempt has ended: that ends
-        // when the beforeunload answer of the frame that opened the prompt reaches the browser, and until then the
-        // browser folds a new close or navigation into the attempt, so it never prompts and never happens. The
-        // frame's renderer sends that answer before it can run a command of the session that owned the frame as the
-        // prompt opened, on the same ordered channel, so this command's reply comes back only once the refusal has
-        // ended the attempt. The prompt is answered on the page's session, which for a frame out of process is
-        // another renderer's.
-        if (obligation.beforeUnload && decision._tag === "Dismiss") {
-          const frame = obligation.frame
-          const renderer = obligation.renderer
-          // A frame the adapter never saw has no session to order against
-          if (frame === undefined || renderer === undefined) return yield* Effect.fail(Kit.foreign(obligation.prompt))
-          // Chromium treats a frame removed before its answer as letting the close go on, which doesn't end the
-          // attempt the refusal was for, so a removed frame confirms nothing. Neither does a renderer whose session
-          // has ended or whose renderer has crashed: the frame's owner now is another renderer, whose reply says
-          // nothing of this one's answer, and a crashed iframe's open session cannot answer renderer commands.
-          // Either can happen with the command in flight, so both are checked again once it returns: a frame in its
-          // page's process can be removed while the page's session lives on and replies, and a session that ends
-          // fails the command before the adapter has marked the renderer ended.
-          const gone = Kit.ended({ _tag: "Frame", id: frame.id })
-          const lost = () => frame.removed || renderer.ended || rendererGone(renderer)
-          if (lost()) return yield* Effect.fail(gone)
-          yield* Runtime.getIsolateId().pipe(
-            Protocol.on(renderer.session),
-            Effect.mapError((error) => lost() || error.reason._tag === "SessionEnded" ? gone : Kit.protocolError(error))
-          )
-          if (lost()) return yield* Effect.fail(gone)
+        if (obligation.beforeUnload !== undefined && decision._tag === "Dismiss") {
+          yield* confirmBeforeUnload(state, obligation.beforeUnload, obligation.prompt)
+          return "CloseRequestsResolved" as const
         }
         return
       }

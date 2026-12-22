@@ -4,6 +4,7 @@
  * forgives the second, so the entry points are loaded by Node itself, which strips types as `tsc` emits them.
  */
 import { assert, describe, it } from "@effect/vitest"
+import { NetworkRequest, NetworkResponse } from "@usestrider/browser"
 import { execFileSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 
@@ -28,6 +29,22 @@ console.log(JSON.stringify(failed))
 `
 
 describe("Modules", () => {
+  it("preserves the names of request and response subscription functions", () => {
+    for (const module of [NetworkRequest, NetworkResponse]) {
+      assert.deepStrictEqual([module.next.name, module.stream.name], ["next", "stream"])
+    }
+  })
+
+  it("loads the network response implementation before its public module", () => {
+    const entry = new URL("src/internal/networkResponse.ts", root).href
+    const output = execFileSync(
+      process.execPath,
+      ["--input-type=module", "--no-warnings", "--eval", loader, JSON.stringify([entry])],
+      { encoding: "utf8" }
+    )
+    assert.deepStrictEqual(JSON.parse(output), [])
+  })
+
   it("loads every entry point in Node", () => {
     assert.include(entryPoints, new URL("src/index.ts", root).href)
     assert.include(entryPoints, new URL("src/chromium/index.ts", root).href)

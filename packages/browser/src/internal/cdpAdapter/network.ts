@@ -292,7 +292,14 @@ const endCommitWait = (state: State, request: RequestEntry) => {
 export const emptyErrorStatus = (navigation: NavigationEntry) =>
   navigation.failed === "net::ERR_HTTP_RESPONSE_CODE_FAILURE" && navigation.responded && navigation.status !== 407
 /** Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. */
-const fail = (state: State, target: TargetEntry, requestId: string, errorText: string, canceled: boolean) => {
+const fail = (
+  state: State,
+  target: TargetEntry,
+  requestId: string,
+  errorText: string,
+  canceled: boolean,
+  received: number
+) => {
   const key = requestKey(target, requestId)
   // A pause still waiting for this request's event won't get it
   resumeUndecided(state, target, requestId)
@@ -314,7 +321,7 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
     // session of the navigation's frame. A request that was announced and has since been retired isn't one of these.
     const navigation = state.navigations.get(requestId)
     if (navigation !== undefined && !navigation.announced && navigation.frame.owner === target) {
-      failNavigation(state, navigation, errorText, routed)
+      failNavigation(state, navigation, errorText, routed, received)
     }
     return
   }
@@ -346,25 +353,38 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
   state.retire(requestKey(request.target, requestId))
   const navigation = request.navigation
   if (navigation === undefined || request.requestId !== navigation.loaderId) return
-  failNavigation(state, navigation, errorText, routed)
+  failNavigation(state, navigation, errorText, routed, received)
 }
 
 /** Ends a navigation whose document request failed, unless it has already ended. */
-const failNavigation = (state: State, navigation: NavigationEntry, errorText: string, routed: boolean) => {
+const failNavigation = (
+  state: State,
+  navigation: NavigationEntry,
+  errorText: string,
+  routed: boolean,
+  received: number
+) => {
   if (navigation.ended) return
   navigation.failed = errorText
   if (navigation.status === 204 || navigation.status === 205) {
-    endNavigation(state, navigation, {
-      _tag: "NoContent",
-      status: navigation.status,
-      response: Option.fromUndefinedOr(navigation.documentHop)
-    }, "cdp:Network.loadingFailed")
+    endNavigation(
+      state,
+      navigation,
+      {
+        _tag: "NoContent",
+        status: navigation.status,
+        response: Option.fromUndefinedOr(navigation.documentHop)
+      },
+      "cdp:Network.loadingFailed",
+      received
+    )
   } else if (errorText === "net::ERR_ABORTED" && !routed && navigation.replacement !== undefined) {
     endNavigation(
       state,
       navigation,
       { _tag: "Superseded", by: navigation.replacement.first },
-      "cdp:Network.loadingFailed"
+      "cdp:Network.loadingFailed",
+      received
     )
   } else if (
     (errorText !== "net::ERR_ABORTED" || routed) && !emptyErrorStatus(navigation)
@@ -375,7 +395,8 @@ const failNavigation = (state: State, navigation: NavigationEntry, errorText: st
       state,
       navigation,
       { _tag: "Failed", error: errorText, errorDocument: Option.none() },
-      "cdp:Network.loadingFailed"
+      "cdp:Network.loadingFailed",
+      received
     )
   }
   // An abort stays pending until a download, a new navigation, an error page or the frame's
@@ -388,12 +409,12 @@ const failNavigation = (state: State, navigation: NavigationEntry, errorText: st
  * Ends the unfinished document request of a frame that is removed, as aborted. Chromium may report the aborted
  * load only on a session the request moved from, or not at all once the frame's target has detached.
  */
-export const endRemovedDocument = (state: State, frame: FrameEntry) => {
+export const endRemovedDocument = (state: State, frame: FrameEntry, received: number) => {
   for (const request of Array.from(state.requests.values())) {
     if (request.frame !== frame || request.resourceType !== "document" || Deferred.isDoneUnsafe(request.finished)) {
       continue
     }
-    fail(state, request.target, request.requestId, "net::ERR_ABORTED", true)
+    fail(state, request.target, request.requestId, "net::ERR_ABORTED", true, received)
   }
 }
 
@@ -404,18 +425,18 @@ export const endRemovedDocument = (state: State, frame: FrameEntry) => {
  * The document's other requests, such as a keepalive fetch or a beacon, can outlive it and are left to end on their
  * own.
  */
-export const endLeftDocument = (state: State, frame: FrameEntry, loaderId: string) => {
+export const endLeftDocument = (state: State, frame: FrameEntry, loaderId: string, received: number) => {
   for (const request of state.requests.values()) {
     if (request.frame !== frame || request.requestId !== loaderId || request.navigation?.loaderId !== loaderId) continue
-    fail(state, request.target, request.requestId, "net::ERR_ABORTED", true)
+    fail(state, request.target, request.requestId, "net::ERR_ABORTED", true, received)
     return
   }
 }
 
 /** Ends a WebSocket's handshake that got no response as failed; one that got its response has ended already. */
-const handshakeFailed = (state: State, target: TargetEntry, requestId: string, error: string) => {
+const handshakeFailed = (state: State, target: TargetEntry, requestId: string, error: string, received: number) => {
   const request = state.requests.get(requestKey(target, requestId))
-  if (request?.resourceType === "webSocket") fail(state, target, requestId, error, false)
+  if (request?.resourceType === "webSocket") fail(state, target, requestId, error, false, received)
 }
 
 /**
@@ -902,13 +923,13 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       state.retire(requestKey(request.target, params.requestId))
     })
     .on(Network.loadingFailed, (params, event) => {
-      const { state, target } = event
+      const { received, state, target } = event
       if (target === undefined) return
       if (awaited(Network.loadingFailed.method, params.requestId, params, event)) return
       // A request the browser blocks itself, as by a content security policy or as mixed content, has an empty
       // `errorText` and its cause in `blockedReason` (`csp`, `mixed-content`, …)
       const errorText = params.errorText === "" ? params.blockedReason ?? "" : params.errorText
-      fail(state, target, params.requestId, errorText, params.canceled ?? false)
+      fail(state, target, params.requestId, errorText, params.canceled ?? false, received)
     })
     .on(Network.webSocketCreated, (params, { state, target }) => {
       if (target === undefined) return
@@ -1025,17 +1046,17 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       Network.webSocketFrameReceived,
       (params, event) => webSocketFrame(event, params.requestId, "received", params.response)
     )
-    .on(Network.webSocketFrameError, (params, { state, target }) => {
+    .on(Network.webSocketFrameError, (params, { received, state, target }) => {
       if (target === undefined) return
-      handshakeFailed(state, target, params.requestId, params.errorMessage)
+      handshakeFailed(state, target, params.requestId, params.errorMessage, received)
       state.webSocketUrls.delete(requestKey(target, params.requestId))
       const id = state.connections.get(requestKey(target, params.requestId))
       if (id !== undefined) state.buffer.emit({ _tag: "ConnectionFailed", connection: id, error: params.errorMessage })
     })
-    .on(Network.webSocketClosed, (params, { state, target }) => {
+    .on(Network.webSocketClosed, (params, { received, state, target }) => {
       if (target === undefined) return
       const key = requestKey(target, params.requestId)
-      handshakeFailed(state, target, params.requestId, "WebSocket closed before its handshake's response")
+      handshakeFailed(state, target, params.requestId, "WebSocket closed before its handshake's response", received)
       state.webSocketUrls.delete(key)
       const id = state.connections.get(key)
       if (id === undefined) return

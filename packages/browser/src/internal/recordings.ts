@@ -6,7 +6,6 @@
  * still has a timeline; wall time is the anchor read once as the recording starts, plus the monotonic time since.
  */
 import * as Effect from "effect/Effect"
-import * as Zip from "effect/encoding/Zip"
 import * as Exit from "effect/Exit"
 import type * as FileSystem from "effect/FileSystem"
 import * as Mime from "effect/http/Mime"
@@ -170,15 +169,19 @@ const writeWith = (
 export const zip = (
   files: ReadonlyArray<{ readonly path: string; readonly content: string | Uint8Array }>
 ): Effect.Effect<Uint8Array, WriteFailure> =>
-  Stream.fromIterable(files.map((file) =>
-    Zip.file(file.path, file.content, {
-      method: /\.(png|jpe?g|gif|webp|zip|gz|woff2?)$/i.test(file.path) ? "Store" : "Deflate"
-    })
-  )).pipe(
-    Stream.pipeThroughChannel(Zip.encode()),
-    Stream.mkUint8Array,
-    Effect.mapError((error): WriteFailure => ({ path: "", hint: `The zip couldn't be encoded: ${error.message}` }))
-  )
+  // Effect marks Zip experimental: it loads here, when an archive is written, so programs that never write one don't
+  // load it
+  Effect.promise(() => import("effect/encoding/Zip")).pipe(Effect.flatMap((Zip) =>
+    Stream.fromIterable(files.map((file) =>
+      Zip.file(file.path, file.content, {
+        method: /\.(png|jpe?g|gif|webp|zip|gz|woff2?)$/i.test(file.path) ? "Store" : "Deflate"
+      })
+    )).pipe(
+      Stream.pipeThroughChannel(Zip.encode()),
+      Stream.mkUint8Array,
+      Effect.mapError((error): WriteFailure => ({ path: "", hint: `The zip couldn't be encoded: ${error.message}` }))
+    )
+  ))
 
 /** A file extension for a MIME type, as Effect's `Mime` gives it; `bin` for one it doesn't know. */
 export const extension = (mimeType: string): string => Option.getOrElse(Mime.getExtension(mimeType), () => "bin")

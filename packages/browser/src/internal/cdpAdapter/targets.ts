@@ -76,7 +76,16 @@ import {
   type WindowSize,
   type WorkerGate
 } from "./state.ts"
-import { addFrame, commit, contextFor, endNavigation, endPage, newFrame, removeRealm } from "./tree.ts"
+import {
+  addFrame,
+  beforeUnloadRendererEnding,
+  commit,
+  contextFor,
+  endNavigation,
+  endPage,
+  newFrame,
+  removeRealm
+} from "./tree.ts"
 
 // ── Attaching and ending ──────────────────────────────────────────────────────────────────────────────────
 
@@ -501,6 +510,8 @@ const dropTargetState = (
 const crashed = (state: State, target: TargetEntry, evidence: string, received: number) => {
   if (target.kind !== "page" && target.kind !== "iframe") return
   if (rendererGone(target)) return
+  const frame = target.frame ?? (target.page === undefined ? undefined : state.navigables.get(target.page.id))
+  if (frame !== undefined) beforeUnloadRendererEnding(state, frame, target, received)
   Deferred.doneUnsafe(target.gone ??= Deferred.makeUnsafe<number>(), Effect.succeed(received))
   if (target.kind === "page") {
     const session = target.session
@@ -573,6 +584,10 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
 const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEnded) => {
   const session = target.session
   if (target.ended) return
+  const frame = target.frame ??
+    (target.kind === "page" && target.page !== undefined ? state.navigables.get(target.page.id) : undefined)
+  // The protocol client fails pending commands at session end. A successful reply on that session arrived earlier.
+  if (frame !== undefined) beforeUnloadRendererEnding(state, frame, target, Infinity)
   target.ended = true
   if (target.workerReady !== undefined) Deferred.doneUnsafe(target.workerReady, Effect.void)
   Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
@@ -667,7 +682,13 @@ const resume = (session: ProtocolClient.Session, waiting: boolean) =>
   waiting ? Runtime.runIfWaitingForDebugger().pipe(Protocol.on(session), Effect.ignore) : Effect.void
 
 /** Installs a frame tree snapshot: the documents it shows, which the events after it build on. */
-const installTree = (state: State, target: TargetEntry, tree: Page.FrameTree, adopted: boolean): void => {
+const installTree = (
+  state: State,
+  target: TargetEntry,
+  tree: Page.FrameTree,
+  adopted: boolean,
+  received: number
+): void => {
   const visit = (node: Page.FrameTree, parent: FrameEntry | undefined) => {
     let frame = state.frames.get(node.frame.id)
     if (frame === undefined) {
@@ -696,7 +717,8 @@ const installTree = (state: State, target: TargetEntry, tree: Page.FrameTree, ad
           state,
           navigation,
           { _tag: "Committed", document: document.id, response: Option.fromUndefinedOr(navigation.documentHop) },
-          "cdp:Page.getFrameTree"
+          "cdp:Page.getFrameTree",
+          received
         )
       }
     }
@@ -976,7 +998,7 @@ const snapshot = Effect.fnUntraced(function*(
         result === undefined || target.ended || (gone !== undefined && Deferred.isDoneUnsafe(gone)) ||
         (target.kind === "page" && page?.ended)
       ) return state.buffer.flush
-      installTree(state, target, result.frameTree, adopted)
+      installTree(state, target, result.frameTree, adopted, received)
       if (page !== undefined && target.kind === "page") {
         if (failure._tag === "Some") {
           state.buffer.emit({ _tag: "PageInitializationFailed", page: page.id, description: failure.value.message })

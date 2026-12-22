@@ -46,7 +46,7 @@
     }
   },
   "scripts": {
-    "codegen": "strider-utils barrel",
+    "codegen": "strider-utils barrel tested-browser",
     "build": "node ../tools/docs/src/bin.mjs index --package vitest && tsc -b tsconfig.json && pnpm babel",
     "babel": "babel dist --plugins annotate-pure-calls --out-dir dist --source-maps",
     "check": "tsc -b tsconfig.json",
@@ -54,14 +54,14 @@
   },
   "peerDependencies": {
     "@usestrider/browser": "workspace:^",
-    "effect": "^4.2.1",
+    "effect": "~4.2.1",
     "vitest": "^5.0.5"
   },
   "devDependencies": {
     "@types/node": "^26.6.5",
     "@usestrider/browser": "workspace:^",
     "@usestrider/utils": "workspace:^",
-    "effect": "^4.2.1",
+    "effect": "~4.2.1",
     "vitest": "^5.0.5"
   }
 }
