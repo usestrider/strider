@@ -166,8 +166,10 @@ export interface TargetEntry {
    */
   scriptLoaded?: Deferred.Deferred<void> | undefined
   /**
-   * For a shared worker: done once its gate has had the reply to its `Fetch.enable`, or it has ended. The request
-   * for its main script, paused on the session of the frame that made it, waits on it (`Obligations`).
+   * For a shared or service worker: done once its gate has had the reply to its `Fetch.enable`, success or error, or
+   * had none to send, or the worker has ended. A shared worker's main script request, paused on the session of the
+   * frame that made it, waits on it (`Obligations`), and so does a page session's detach of a service worker, which
+   * releases the worker's start hold (`attached`).
    */
   interceptsWritten?: Deferred.Deferred<void> | undefined
   /**
