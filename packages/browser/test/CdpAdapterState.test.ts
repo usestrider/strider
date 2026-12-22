@@ -9912,6 +9912,32 @@ describe("CDP CORS preflight attribution", () => {
       assert.strictEqual(response.response.headers["access-control-allow-origin"], origin)
     }).pipe(Effect.scoped))
 
+  it.effect("forgets a session's event loss for a pending request that ends unregistered", () =>
+    Effect.gen(function*() {
+      const { state, target } = yield* withPage()
+      state.targets.set(target.session, target)
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target, received: 0 }
+      const key = State.requestKey(target, "R1")
+      // A Fetch pause that came before its request event, which then fails before it is announced
+      state.pendingAttribution.set(key, [{ target, fulfilled: false, url: fetch.request.url }])
+      Targets.lost(state, target.session)
+      assert.isTrue(state.lostWhilePending.has(key))
+      handlers.apply("Network.loadingFailed", {
+        requestId: "R1",
+        timestamp: 1,
+        type: "Fetch",
+        errorText: "net::ERR_ABORTED",
+        canceled: true
+      }, event)
+      assert.isFalse(state.lostWhilePending.has(key))
+      // A later request under the same key came after the loss: nothing it reports may have been lost
+      handlers.apply("Network.requestWillBeSent", fetch, event)
+      const request = state.requests.get(key)
+      assert.isDefined(request)
+      assert.notStrictEqual(request.extraInfoUnsure, true)
+    }).pipe(Effect.scoped))
+
   it.effect("publishes a held preflight before its buffered response and finish", () =>
     Effect.gen(function*() {
       const { state, target, page, facts } = yield* withPage()
