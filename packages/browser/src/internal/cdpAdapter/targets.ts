@@ -673,14 +673,11 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
       request.target.session === session || request.responder?.session === session ||
       requestScope(request.target).session === session
   )
-  // A response still to come may be promised an `ExtraInfo` that was discarded before it
+  // A response still to come may be promised an `ExtraInfo` that was discarded before it. Chromium sends a request's
+  // `ExtraInfo` on its scope's session (`requestScope`), the page's or the frame's for a dedicated worker's fetch,
+  // whose own session reports the rest, so only a loss there can have discarded it
   for (const request of state.requests.values()) {
-    if (
-      request.target.session === session || request.responder?.session === session ||
-      requestScope(request.target).session === session
-    ) {
-      mayMissExtraInfo(state, request)
-    }
+    if (requestScope(request.target).session === session) mayMissExtraInfo(state, request)
   }
   target?.prefetchRedirects?.clear()
   if (target?.kind === "page" && target.page !== undefined) {

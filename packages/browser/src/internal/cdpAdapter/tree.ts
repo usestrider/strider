@@ -94,8 +94,7 @@ export const endNavigation = (
         refuseCloseRequests(state, frame.page, navigation.pendingCloses, received)
         navigation.pendingCloses = undefined
       }
-      // A download's response leaves the frame, which can't wait for its headers
-      holdForDocument(state, navigation, outcome._tag === "Download")
+      holdForDocument(state, navigation)
       forgetNavigation(state, navigation)
     },
     beforeReport === undefined
