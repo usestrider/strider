@@ -137,6 +137,45 @@ describe("Chromium reload with beforeunload", () => {
   })
 })
 
+describe("Chromium reload with a cross-site frame's beforeunload", () => {
+  layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
+    it.effect("stays connected when the parent removes the frame while its prompt is open", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin, crossSite } = yield* site
+        const page = yield* Browser.newPage()
+        const child = `<button onclick="window.addEventListener('beforeunload', (event) => event.preventDefault())">
+          Arm</button>`
+        // The parent removes its frame on its own, a moment after its own beforeunload, while the frame's prompt is
+        // still open
+        const parent = `<iframe src="${crossSite}/fixture?html=${encodeURIComponent(child)}"></iframe>
+          <script>window.addEventListener("beforeunload", () =>
+            setTimeout(() => document.querySelector("iframe")?.remove(), 300))</script>`
+        yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(parent)}`, { waitUntil: "load" })
+        yield* page.frame(page.locator("iframe")).getByRole("button", { name: "Arm" }).click()
+
+        const opened = yield* Deferred.make<void>()
+        const answer = yield* Deferred.make<void>()
+        yield* Dialog.handle(page, (dialog) =>
+          Effect.gen(function*() {
+            yield* Deferred.succeed(opened, undefined)
+            yield* Deferred.await(answer)
+            return yield* Dialog.dismissAll(dialog)
+          }))
+        const reload = yield* page.reload().pipe(Deadline.within("5 seconds"), Effect.exit, Effect.forkChild)
+        yield* Deferred.await(opened).pipe(Effect.timeout("2 seconds"))
+        // Give the parent's timer time to remove the frame before the prompt is answered
+        yield* Effect.sleep("1 second")
+        yield* Deferred.succeed(answer, undefined)
+        yield* Fiber.join(reload)
+
+        const browser = yield* Browser.Browser
+        assert.isTrue(yield* browser.isConnected, "the browser disconnected")
+        const sum = yield* page.evaluateInMainWorld(() => 1 + 1).pipe(Deadline.within("2 seconds"))
+        assert.strictEqual(sum, 2)
+      })))
+  })
+})
+
 describe("Chromium history traversal with beforeunload", () => {
   layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
     it.effect("cancels back and forward when beforeunload is dismissed", () =>
