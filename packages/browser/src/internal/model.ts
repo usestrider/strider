@@ -696,7 +696,8 @@ export interface NavigationProgress {
   /**
    * How it ended, once the browser reported it, as when the end comes before its command's reply: what it left in its
    * frame (a new document, its own document for a same-document navigation, an error page, or none), and the
-   * outcome's tag. A commit seen before the end sets it too.
+   * outcome's tag. A commit seen before the end sets it too, and an error page attributed to it, before or after
+   * its end, makes it an error page.
    */
   readonly ended?: {
     readonly document: "new" | "same" | "error" | "none"
@@ -775,7 +776,10 @@ export interface Model {
     context: ContextEntry,
     observe: StorageSourceObserver["observe"]
   ) => Effect.Effect<void, never, Scope.Scope>
-  /** The navigation's entry, created by whichever comes first: its first fact, or the caller waiting for it. */
+  /**
+   * The navigation's entry, created by whichever comes first: its first fact, or the caller waiting for it. Each call
+   * holds it for that caller until its `forget`.
+   */
   readonly navigation: (id: PageNavigation.Id) => Effect.Effect<NavigationEntry>
   /**
    * How far a navigation got, until it is forgotten or its page or frame goes. One a caller waits on, or the first
@@ -802,10 +806,15 @@ export interface Model {
    * Notes a navigation command this connection sends in a page or a frame, until its `end`, at its reply or exit.
    * `overlapped` says whether another of the connection's navigation commands in that navigable was in flight at any
    * point since this one was sent. Until it ends, the navigable keeps its reports, and the first navigation reported
-   * there since it was sent keeps its progress, however many other navigations arrive.
+   * there since it was sent keeps its progress, however many other navigations arrive. Its caller registers it with
+   * `end` as the release, so an interruption can't leave it in flight; once it ends, the navigable's reports are
+   * trimmed back within their bound.
    */
   readonly navigationCommand: (navigable: Target.NavigableId) => NavigationCommand
-  /** Forgets a navigation, and its progress, once its caller has its outcome. */
+  /**
+   * Releases one caller's hold on a navigation (`navigation`), once it has its outcome or leaves: each caller holds it
+   * once, and the navigation and its progress are forgotten once nothing holds them, another caller or a command.
+   */
   readonly forget: (id: PageNavigation.Id) => Effect.Effect<void>
   /** Where a pointer guard's verdict arrives, by the token the action armed it with (`Adapter.guardVerdicts`). */
   readonly guardVerdict: (token: string) => Effect.Effect<Deferred.Deferred<string | null>>

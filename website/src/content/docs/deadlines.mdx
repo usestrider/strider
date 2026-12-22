@@ -135,7 +135,8 @@ In both cases, URLs are shown as the
 [diagnostics preset](/docs/errors#diagnostics) in force shows them: under the default,
 `"strict"`, without credentials or fragment and with each query value `REDACTED`; under `"local"`, whole.
 
-When `goto`, `reload`, `back`, or `forward` itself times out, its `hint` names the furthest stage of the navigation
+When `goto`, [`reload`](/docs/api/browser/Page#Page.reload), [`back`](/docs/api/browser/Page#Page.back), or
+[`forward`](/docs/api/browser/Page#Page.forward) itself times out, its `hint` names the furthest stage of the navigation
 that Strider saw: its request sent with no response, held by a route, answered with a status but no document
 committed, or committed but short of `waitUntil` (`The navigation's request to "https://shop.example.com/cart?session=REDACTED"
 was sent 1250 ms before the deadline, and no response came`). When the browser hasn't answered the navigation command
