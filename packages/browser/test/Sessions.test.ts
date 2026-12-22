@@ -1306,6 +1306,39 @@ describe("strider export test", () => {
       assert.include(text, "yield* shop_2.goto(")
     })
 
+    it("keeps a popup opened during a click out of the lifetime of the page whose name it took", () => {
+      const recorder = Recorder.make()
+      recorder.record({ _tag: "NewPage", page: "p2", url: undefined })
+      const clicking = recorder.begin("action", ["original"])
+      recorder.popup({ id: "child", name: "p1", opener: "original", openerName: "p2" })
+      recorder.closed({ id: "original", name: "p2" })
+      recorder.popup({ id: "replacement", name: "p2", opener: "child", openerName: "p1" })
+      recorder.record(open("p2"), clicking)
+      recorder.end(clicking)
+      recorder.record(goto("p2"))
+
+      const { text } = render(recorder.steps)
+      assert.include(text, "yield* p2.getByRole(")
+      assert.include(text, "yield* p2_2.goto(")
+    })
+
+    it("uses the opener's name at the spliced click for a popup seen before that click finished", () => {
+      const recorder = Recorder.make()
+      recorder.record({ _tag: "NewPage", page: "shop", url: undefined })
+      const clicking = recorder.begin("action", ["opener"])
+      recorder.popup({ id: "first", name: "p1", opener: "opener", openerName: "shop" })
+      recorder.closed({ id: "first", name: "p1" })
+      recorder.record({ _tag: "NewPage", page: "p1", url: undefined })
+      recorder.record({ _tag: "Rename", from: "shop", to: "store" })
+      recorder.popup({ id: "second", name: "p2", opener: "opener", openerName: "store" })
+      recorder.record(open("shop"), clicking)
+      recorder.end(clicking)
+      recorder.record(goto("p2"))
+
+      const { text } = render(recorder.steps)
+      assert.notInclude(text, "TODO page store:")
+    })
+
     it("declares the page an evaluation opened under it in the evaluation's placeholder", () => {
       const { text } = render([
         { _tag: "NewPage", page: "main", url: undefined },
