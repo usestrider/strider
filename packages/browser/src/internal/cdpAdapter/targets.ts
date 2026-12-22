@@ -1142,8 +1142,8 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
  * (`ownScript`) may be held by another client, which Strider leaves alone: an evaluation paused and resumed inside
  * that hold leaves the worker never starting once its holder resumes it (recorded on Chromium 155). So it gets a
  * breakpoint on its script's URL at its first position, where only its own script pauses. That breakpoint resolves to
- * no top-level position in a script with no executable top-level statement, which then never pauses, so the watch
- * also goes in when the script is parsed (`Debugger.scriptParsed`).
+ * no top-level position in a script whose top level is only declarations, which then never pauses, so the watch also
+ * goes in when the script is parsed (`Debugger.scriptParsed`).
  */
 const armRedundancyWatch = (state: State, target: TargetEntry, ownScript: boolean) => {
   const on = Protocol.on(target.session)
@@ -1227,9 +1227,10 @@ const watchOnce = (state: State, target: TargetEntry): Effect.Effect<boolean> =>
 //
 // Installed before the worker's script where it can be, so the script's own listeners, which may stop the event's
 // propagation, come after it. The expression is a non-strict IIFE passed top-level `this` with zero free identifiers:
-// V8's `beforeScriptExecution` pause runs after `GlobalDeclarationInstantiation`, when top-level `const`/`let`/`class`
-// bindings already exist uninitialized in the global lexical environment and top-level hoisted `function` declarations
-// have already overwritten configurable own properties on the global object. Capturing `Object` from `{}.__proto__`,
+// V8's pause before the script (`beforeScriptExecution`, or a breakpoint at its first position) runs after
+// `GlobalDeclarationInstantiation`, when top-level `const`/`let`/`class` bindings already exist uninitialized in the
+// global lexical environment and top-level hoisted `function` declarations have already overwritten configurable own
+// properties on the global object. Capturing `Object` from `{}.__proto__`,
 // the `ServiceWorker` and `EventTarget` methods from `g.serviceWorker`'s prototype chain, and a bound
 // `Function.prototype.call` avoids unqualified global lookups and stays immune to both pre-pause shadowing and
 // post-pause poisoning of `Function.prototype.{call,apply,bind}`, `Reflect.apply`, `ServiceWorker.prototype.state`,
@@ -1414,8 +1415,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const target = state.targetsById.get(params.targetId)
       if (target?.released === true) target.released = false
     })
-    // A service worker that existed before Strider connected parsed its own script. One with no executable top-level
-    // statement never pauses at the breakpoint on it, so its watch goes in as the script's top level has run: an
+    // A service worker that existed before Strider connected parsed its own script. One whose top level is only
+    // declarations never pauses at the breakpoint on it, so its watch goes in as the script's top level has run: an
     // evaluation is answered only once the worker's thread is free. Such a script adds no listener, so the watch
     // comes no later than it could matter. A script a holder evaluates has another URL, or none, even when it names
     // itself with `//# sourceURL=` after the worker's script. One whose top level does pause there shares this
