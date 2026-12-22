@@ -121,8 +121,8 @@ page opened a popup, so there `Popup.next` fails with `Unsupported`:
 | `expect`'s 5-second timeout    | 30 seconds, as for every other call                                             |
 | `waitForEvent(event, { timeout })` | `Popup.next(page).pipe(Deadline.within(duration))`: a wait keeps the deadline in force where it subscribes |
 
-Strider has no `timeout` option. `Deadline.within` sets a deadline for an effect, whether one call or a whole
-step, and every call inside shares it:
+Strider has no `timeout` option. `Deadline.within` sets a deadline around one call or a whole step, and
+every Strider call inside shares it:
 
 ```ts
 import { Deadline, Expect, Page } from "@usestrider/browser"

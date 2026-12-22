@@ -2904,7 +2904,7 @@ export const declarations = (
             const response = yield* next
             assert.strictEqual(response.status, 401)
             if (mode === "routed 401") {
-              assert.strictEqual(yield* Deferred.await(routed).pipe(Deadline.within("5 seconds")), 401)
+              assert.strictEqual(yield* Deferred.await(routed).pipe(Effect.timeout("5 seconds")), 401)
             }
             yield* Effect.sync(() =>
               pending!.end()
@@ -2990,7 +2990,7 @@ export const declarations = (
                 document.title = "done"
               })
           })
-          yield* Deferred.await(headersSent).pipe(Deadline.within("5 seconds"))
+          yield* Deferred.await(headersSent).pipe(Effect.timeout("5 seconds"))
           yield* Expect.that(
             page.title,
             Condition.make("received the fetch headers", (title: string) =>

@@ -198,7 +198,7 @@ describe("Chromium beforeunload shared by a reload and a later request", () => {
         return yield* Dialog.dismissAll(dialog)
       }))
     const reload = yield* page.reload().pipe(Deadline.within("2 seconds"), Effect.flip, Effect.forkChild)
-    yield* Deferred.await(opened).pipe(Deadline.within("2 seconds"))
+    yield* Deferred.await(opened).pipe(Effect.timeout("2 seconds"))
     return { page, dismiss, nextOpened, dismissNext, prompts, reload, next: `${origin}/fixture?html=next` }
   })
 
@@ -241,10 +241,15 @@ describe("Chromium beforeunload shared by a reload and a later request", () => {
     it.effect("closes by command when a second beforeunload is accepted after DialogClose", () =>
       Effect.scoped(Effect.gen(function*() {
         const { page, dismiss, prompts, reload } = yield* heldReload("accept")
-        const closedPrompt = yield* DialogClose.next(page)
+        const closedPrompt = yield* DialogClose.next(page).pipe(Deadline.within("2 seconds"))
         yield* Deferred.succeed(dismiss, undefined)
-        const refused = yield* closedPrompt.pipe(Deadline.within("2 seconds"))
+        const refused = yield* closedPrompt
         assert.strictEqual(refused.outcome._tag, "Dismissed")
+        // Chromium keeps the reload's attempt open until the renderer's refusal arrives, after the prompt closes, and
+        // a close sent before then joins the refused attempt. The reload ends once the refusal is in.
+        const canceled = yield* Fiber.join(reload)
+        assert(Page.isPageError(canceled) && canceled.reason._tag === "NavigationCanceled", String(canceled))
+        assert.strictEqual(canceled.reason.why, "beforeunload")
 
         yield* page.close({ runBeforeUnload: true, reason: "close after refused reload" }).pipe(
           Deadline.within("2 seconds")
@@ -254,20 +259,22 @@ describe("Chromium beforeunload shared by a reload and a later request", () => {
         assert.strictEqual(ended.by, "command")
         assert.strictEqual(ended.reason, "close after refused reload")
         assert.deepStrictEqual(prompts, ["BeforeUnload", "BeforeUnload"])
-        const canceled = yield* Fiber.join(reload)
-        assert(Page.isPageError(canceled) && canceled.reason._tag === "NavigationCanceled", String(canceled))
-        assert.strictEqual(canceled.reason.why, "beforeunload")
       })))
 
     it.effect("refuses a replacement navigation at a second prompt and leaves the document usable", () =>
       Effect.scoped(Effect.gen(function*() {
-        const { page, dismiss, next, nextOpened, dismissNext, prompts } = yield* heldReload("hold")
-        const closedPrompt = yield* DialogClose.next(page)
+        const { page, dismiss, next, nextOpened, dismissNext, prompts, reload } = yield* heldReload("hold")
+        const closedPrompt = yield* DialogClose.next(page).pipe(Deadline.within("2 seconds"))
         yield* Deferred.succeed(dismiss, undefined)
-        yield* closedPrompt.pipe(Deadline.within("2 seconds"))
+        yield* closedPrompt
+        // A navigation sent before the renderer's refusal arrives joins the refused reload and opens no prompt of its
+        // own, so the next one waits for the reload to end.
+        const canceled = yield* Fiber.join(reload)
+        assert(Page.isPageError(canceled) && canceled.reason._tag === "NavigationCanceled", String(canceled))
+        assert.strictEqual(canceled.reason.why, "beforeunload")
 
         const goto = yield* page.goto(next).pipe(Deadline.within("2 seconds"), Effect.flip, Effect.forkChild)
-        yield* Deferred.await(nextOpened).pipe(Deadline.within("2 seconds"))
+        yield* Deferred.await(nextOpened).pipe(Effect.timeout("2 seconds"))
         const replacement = yield* page.goto(`${next}-replacement`).pipe(
           Deadline.within("2 seconds"),
           Effect.flip,

@@ -2795,7 +2795,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             yield* page.evaluateInMainWorld(() => {
               void fetch("/cart", { method: "POST" })
             })
-            yield* Deferred.await(decoding).pipe(Deadline.within("5 seconds"))
+            yield* Deferred.await(decoding).pipe(Effect.timeout("5 seconds"))
             yield* Fiber.interrupt(fiber)
             assert.isTrue(Exit.hasInterrupts(yield* Fiber.await(fiber)))
             assert.isFalse(yield* Deferred.isDone(interrupted))
@@ -2873,7 +2873,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             const request = yield* sent
             const hop = Option.getOrThrow(Handles.page(page).runtime.model.hop(request.hop))
             // The model's completion signal avoids depending on response-body collection to test links.
-            yield* Deferred.await(hop.end).pipe(Deadline.within("5 seconds"))
+            yield* Deferred.await(hop.end).pipe(Effect.timeout("5 seconds"))
             assert.strictEqual(
               yield* page.evaluateInMainWorld(() => document.head.innerHTML),
               "<title>unfollowed</title>"
@@ -2958,7 +2958,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             yield* page.evaluateInMainWorld(() => undefined)
             const request = yield* manual
             const hop = Option.getOrThrow(Handles.page(page).runtime.model.hop(request.hop))
-            yield* Deferred.await(hop.end).pipe(Deadline.within("5 seconds"))
+            yield* Deferred.await(hop.end).pipe(Effect.timeout("5 seconds"))
             const outcome = yield* links.to(request).pipe(Effect.result)
             // Nothing proves a manual fetch's chain ended: it reads as the observed attempt or as unknown, never `None`
             if (outcome._tag === "Failure") {
@@ -2973,7 +2973,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             if (Option.isSome(next)) {
               // Chromium reports a successor attempt, also exposed by Playwright, then cancels it.
               const attempt = Option.getOrThrow(Handles.page(page).runtime.model.hop(next.value.hop))
-              const end = yield* Deferred.await(attempt.end).pipe(Deadline.within("5 seconds"))
+              const end = yield* Deferred.await(attempt.end).pipe(Effect.timeout("5 seconds"))
               assert.strictEqual(end._tag, "Failed")
               if (end._tag === "Failed") assert.isTrue(end.canceled)
               assert.isTrue(Option.isNone(yield* links.to(next.value)))
@@ -3060,7 +3060,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             const response = yield* script
             const worker = yield* started
             const hop = Option.getOrThrow(Handles.page(page).runtime.model.hop(response.hop))
-            yield* Deferred.await(hop.end).pipe(Deadline.within("5 seconds"))
+            yield* Deferred.await(hop.end).pipe(Effect.timeout("5 seconds"))
             yield* page.getByText("Stop").click()
             yield* worker.closed
             const read = yield* response.body.pipe(Stream.runCollect, Deadline.within("5 seconds"), Effect.exit)
@@ -3190,7 +3190,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               yield* page.pipe(Expect.toHaveTitle("blocked"))
               const request = yield* initial
               const hop = Option.getOrThrow(Handles.page(page).runtime.model.hop(request.hop))
-              yield* Deferred.await(hop.end).pipe(Deadline.within("5 seconds"))
+              yield* Deferred.await(hop.end).pipe(Effect.timeout("5 seconds"))
               assert.strictEqual((yield* redirect).status, 302)
             })),
           timeout
