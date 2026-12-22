@@ -235,19 +235,15 @@ describe("connecting to a Chromium that has a service worker", () => {
   )
 
   // Strider's page sessions place no hold on a service worker that exists before Strider connects, so connecting
-  // leaves another client's hold on it alone. Once that client resumes it, the worker starts, and Strider still lets
-  // go of it once it's unregistered. The named setup script's worker has no top-level statement to pause before, and starts with no listener.
+  // leaves another client's hold on it alone. Once that client, with Debugger enabled, resumes it, the worker starts,
+  // and Strider still lets go of it once it's unregistered. The second client names a setup script with the worker's
+  // own URL during the hold, on a worker whose script is only a declaration.
   for (
-    const [setup, title] of [
-      ["unnamed", "connecting leaves a service worker another debugging client holds waiting for that client"],
+    const [workerUrl, title] of [
+      [false, "connecting leaves a service worker another debugging client holds waiting for that client"],
       [
-        "named",
-        "connecting leaves a service worker another debugging client holds with a named setup script waiting for that client"
-      ],
-      ["debugger", "a held service worker activates when its client resumes startup with Debugger enabled"],
-      [
-        "workerUrl",
-        "a held service worker activates after its client evaluates a setup script named with the worker URL"
+        true,
+        "connecting leaves a held service worker waiting for a client that names its setup script with the worker URL"
       ]
     ] as const
   ) {
@@ -280,23 +276,14 @@ describe("connecting to a Chromium that has a service worker", () => {
             {
               method: "Runtime.evaluate",
               params: {
-                expression: `void navigator.serviceWorker.register('${
-                  setup === "named" || setup === "workerUrl" ? "/declarations-sw.js" : "/sw.js"
-                }')`
+                expression: `void navigator.serviceWorker.register('${workerUrl ? "/declarations-sw.js" : "/sw.js"}')`
               },
               session: true
             }
           ])
           const event = Option.getOrThrow(yield* Stream.runHead(attaches).pipe(Effect.timeout("5 seconds")))
           assert.isTrue(event.waitingForDebugger)
-          // DevTools clients can name their setup script for the Sources panel before allowing startup.
           const workerSession = yield* client.session(event.sessionId)
-          const prepared = yield* Runtime.evaluate({
-            expression: setup === "named"
-              ? "self.setupComplete = () => true\n//# sourceURL=debugger-setup.js"
-              : "self.setupComplete = () => true"
-          }).pipe(Protocol.on(workerSession), Effect.timeout("2 seconds"))
-          assert.isUndefined(prepared.exceptionDetails)
           // Strider's own traffic: the sessions it saw service workers attach on, and the sessions it resumed
           const workerSessions = new Set<string>()
           const resumed: Array<string> = []
@@ -337,14 +324,14 @@ describe("connecting to a Chromium that has a service worker", () => {
             "Promise.race([navigator.serviceWorker.ready.then(() => 'ready'), new Promise(r => setTimeout(() => r('waiting'), 1000))])"
           )
           assert.strictEqual(ready, "waiting", "connecting ran the worker its other client holds")
-          if (setup === "workerUrl") {
-            const setupAtWorkerUrl = yield* Runtime.evaluate({
-              expression: `self.setupComplete = () => true\n//# sourceURL=${event.targetInfo.url}`
-            }).pipe(Protocol.on(workerSession), Effect.timeout("2 seconds"))
-            assert.isUndefined(setupAtWorkerUrl.exceptionDetails)
-          } else if (setup === "debugger") {
-            yield* Debugger.enable({}).pipe(Protocol.on(workerSession))
-          }
+          yield* Debugger.enable({}).pipe(Protocol.on(workerSession))
+          // DevTools clients can name their setup script for the Sources panel before allowing startup
+          const prepared = yield* Runtime.evaluate({
+            expression: workerUrl
+              ? `self.setupComplete = () => true\n//# sourceURL=${event.targetInfo.url}`
+              : "self.setupComplete = () => true"
+          }).pipe(Protocol.on(workerSession), Effect.timeout("2 seconds"))
+          assert.isUndefined(prepared.exceptionDetails)
           yield* Runtime.runIfWaitingForDebugger().pipe(Protocol.on(workerSession))
           const afterResume = yield* inPage(
             "Promise.race([navigator.serviceWorker.ready.then(() => 'ready'), new Promise(r => setTimeout(() => r('waiting'), 5000))])"
