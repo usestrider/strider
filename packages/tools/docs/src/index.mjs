@@ -71,19 +71,32 @@ export const index = (root) => {
       : []
     return `${base}${tag ? ` "${tag.text}"` : ""} { ${names.join(", ")} }`
   }
-  // A parameter's inline options that carry a tag of their own, such as `options.trace` marked experimental, listed
-  // as members; untagged options are read in the signature
-  const optionLines = (sf, parameters, moduleStability) =>
-    parameters.flatMap((p) => {
-      const types = p.type === undefined ? [] : ts.isUnionTypeNode(p.type) ? p.type.types : [p.type]
-      return types.filter((t) => ts.isTypeLiteralNode(t)).flatMap((t) =>
-        t.members.flatMap((m) => {
-          const tagged = notes(m, moduleStability, true)
-          const text = cut(squash(m.getText(sf)).replace(/;$/, ""), 160)
-          return tagged === "" ? [] : [`${p.name.getText(sf)}.${text}\`${tagged}`]
-        })
-      )
-    })
+  // The inline options of a function's parameters, `options?: { … } | undefined`, that carry a tag of their own,
+  // such as `options.trace` marked experimental, listed as members; untagged options are read in the signature. The
+  // function is an arrow, or a declared type: a function type, or a type literal's call signatures.
+  const signaturesOf = (node) =>
+    node === undefined
+      ? []
+      : ts.isTypeLiteralNode(node)
+      ? node.members.filter((m) => ts.isCallSignatureDeclaration(m))
+      : ts.isFunctionTypeNode(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node)
+      ? [node]
+      : []
+  const optionLines = (sf, node, moduleStability) =>
+    signaturesOf(node).flatMap((signature) =>
+      signature.parameters.flatMap((p) => {
+        const types = p.type === undefined ? [] : ts.isUnionTypeNode(p.type) ? p.type.types : [p.type]
+        return types.filter((t) => ts.isTypeLiteralNode(t)).flatMap((t) =>
+          t.members.flatMap((m) => {
+            const tagged = notes(m, moduleStability, true)
+            if (tagged === "" || m.name === undefined) return []
+            const type = m.type === undefined ? "" : `: ${cut(squash(m.type.getText(sf)), 140)}`
+            const optional = m.questionToken === undefined ? "" : "?"
+            return [`${p.name.getText(sf)}.${m.name.getText(sf)}${optional}${type}\`${tagged}`]
+          })
+        )
+      })
+    )
   const memberLines = (sf, members, moduleStability) =>
     members.map((m) => cut(squash(m.getText(sf)).replace(/;$/, ""), 160) + "`" + notes(m, moduleStability, true))
 
@@ -139,9 +152,20 @@ export const index = (root) => {
         for (const d of st.declarationList.declarations) {
           const name = d.name.getText(sf)
           if (d.type && ts.isTypeLiteralNode(d.type)) {
-            out.push({ ...meta, line: `const ${name}`, members: memberLines(sf, d.type.members, moduleStability) })
+            out.push({
+              ...meta,
+              line: `const ${name}`,
+              members: [
+                ...memberLines(sf, d.type.members, moduleStability),
+                ...optionLines(sf, d.type, moduleStability)
+              ]
+            })
           } else if (d.type) {
-            out.push({ ...meta, line: `const ${name}: ${cut(squash(d.type.getText(sf)), 200)}`, members: [] })
+            out.push({
+              ...meta,
+              line: `const ${name}: ${cut(squash(d.type.getText(sf)), 200)}`,
+              members: optionLines(sf, d.type, moduleStability)
+            })
           } else if (d.initializer && ts.isArrowFunction(d.initializer) && d.initializer.type) {
             const fn = d.initializer
             const params = fn.parameters.map((p) => squash(p.getText(sf))).join(", ")
@@ -151,7 +175,7 @@ export const index = (root) => {
             out.push({
               ...meta,
               line: `const ${name}: ${generics}(${params}) => ${squash(fn.type.getText(sf))}`,
-              members: optionLines(sf, fn.parameters, moduleStability)
+              members: optionLines(sf, fn, moduleStability)
             })
           } else if (d.initializer) {
             out.push({ ...meta, line: `const ${name} = ${cut(squash(d.initializer.getText(sf)), 200)}`, members: [] })
