@@ -1,0 +1,11 @@
+---
+import { getCollection } from "astro:content"
+import Declaration from "site/components/Declaration.astro"
+import ReferenceNav from "site/components/ReferenceNav.astro"
+import { moduleView } from "site/features/reference/view.ts"
+
+const entries = await getCollection("reference")
+const view = await moduleView(entries[0], entries)
+---
+<nav><ReferenceNav /></nav>
+<main>{view.categories.flatMap((category) => category.declarations.map((declaration) => <Declaration declaration={declaration} />))}</main>

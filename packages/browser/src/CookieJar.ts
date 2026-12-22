@@ -437,6 +437,7 @@ export interface CookieJar {
  * })
  * ```
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/http/Cookies`
  * @stability unstable
  * @category converting
  * @since 0.1.0
@@ -470,6 +471,7 @@ export const CookieJarErrorReason = Schema.Union([
 /**
  * The reasons a cookie operation can fail.
  *
+ * @see [Open output](https://usestrider.dev/docs/versioning#open-outputs)
  * @stability unstable
  * @category models
  * @since 0.1.0

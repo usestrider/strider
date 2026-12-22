@@ -47,6 +47,7 @@ import type * as Url from "../Url.ts"
  * })
  * ```
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/socket/Socket`
  * @stability unstable
  * @category layers
  * @since 0.1.0

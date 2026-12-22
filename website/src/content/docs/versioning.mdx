@@ -1,0 +1,70 @@
+---
+title: Versioning
+description: What a release may change in each API, and how the reference labels it.
+order: 6
+---
+
+Every module and declaration in the reference carries a stability label, which says what kind of release may change
+it. Two more labels mark an output a minor release may add a case to, and a declaration whose types come from
+Effect modules that may change in an Effect minor. A deprecation says what replaces an API before it goes.
+
+## Stability
+
+A declaration states its stability, or has its module's; a member, such as an option, states one only where it
+carries a tag of its own. The reference shows it beside the name, and `INDEX.md` after each line.
+
+| Stability      | Until 1.0                                                     | From 1.0                                                  |
+| -------------- | ------------------------------------------------------------- | --------------------------------------------------------- |
+| `stable`       | Not used                                                      | Breaking changes wait for a major release and a notice    |
+| `unstable`     | Fixes and additions in patch releases, breaking changes in minor releases | Retired                                   |
+| `experimental` | Every change, breaking ones included, in patch releases      | Breaking changes may ship in minor releases               |
+
+An experimental API rests on something still settling, such as an upstream proposal:
+[`Browser.layerTest`](/docs/api/browser/Browser#layerTest), [`Har`](/docs/api/browser/Har), and
+[`Trace`](/docs/api/browser/Trace) are experimental. From 1.0, a declaration without a label is `stable`. The
+[release policy](https://github.com/usestrider/strider/blob/main/.changeset/README.md#release-policy) gives each
+kind of change its release.
+
+## Deprecation
+
+From 1.0, a deprecated stable API keeps working until a later major release removes it, at least 180 days after the
+first generally available release that carries both its deprecation notice and a way to migrate. Only an urgent
+security exposure, or an upstream change that breaks what the API's contract needs, may shorten that, and then only
+in an expedited major release. The reference marks a deprecated API, with the version that deprecated it and what to
+use instead.
+
+## Open outputs
+
+An open output is a union or literal field that a minor release may add a case to, such as a module's error-reason
+union. The reference labels each one. Match it with a fallback branch, so a case added later still fails with its own
+message rather than being mistaken for one you handle:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const openReport = Effect.fn("openReport")(function*(page: Page.Page, url: string) {
+  return yield* page.goto(url).pipe(
+    Effect.catchTag("PageError", (error) => {
+      switch (error.reason._tag) {
+        case "NavigationFailed":
+          return Effect.logWarning(`No report at ${url}: ${error.reason.message}`)
+        default:
+          return Effect.fail(error)
+      }
+    })
+  )
+})
+```
+
+In a stable output, a union or literal field without the label is closed: adding a case to it is a breaking change,
+for a major release. An input that accepts a new case is a minor change, as long as no output changes and existing
+callers keep working.
+
+## Unstable Effect types
+
+Some declarations use types from modules Effect marks unstable, such as `effect/FileSystem`, `effect/socket/Socket`,
+or the `effect/http` modules, like `effect/http/HttpClient`. Effect may change those types in a minor release, so the
+reference labels each declaration that uses one, with the types it names. Strider's packages accept only the Effect
+minors it is tested on, currently `~4.2.1`, and a Strider minor release admits a newer Effect minor or drops an older
+one, naming it in its release note.

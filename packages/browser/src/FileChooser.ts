@@ -397,6 +397,7 @@ export const FileChooserErrorReason = Schema.Union([
 /**
  * The reasons choosing files can fail.
  *
+ * @see [Open output](https://usestrider.dev/docs/versioning#open-outputs)
  * @stability unstable
  * @category models
  * @since 0.1.0
