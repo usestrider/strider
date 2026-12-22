@@ -327,28 +327,34 @@ export const navigateIn = <E>(
     const record = yield* Operation.record
     const id = record.id
     const budget = record.budget
-    // The command that starts it is bounded too: a browser that never answers it can't keep the caller waiting
+    const preset = yield* Diagnostics.CurrentPreset
+    // The furthest stage the browser reported of a navigation, read at the deadline
+    const stageOf = (navigation: PageNavigation.Id): Operation.TimeoutHint => {
+      const progress = model.progress(navigation)
+      const now = record.clock.now()
+      return {
+        preset,
+        values: { local: navigationHint(progress, now, "local"), strict: navigationHint(progress, now, "strict") }
+      }
+    }
+    // The command that starts it is bounded too: a browser that never answers it can't keep the caller waiting. Some
+    // answer only once the response comes, so a navigation reported in the frame since the command was sent, whose
+    // id the reply would have given, is the one it started
+    const before = model.latestNavigation(target.navigable)
+    const unanswered = (): Operation.TimeoutHint => {
+      const latest = model.latestNavigation(target.navigable)
+      return Option.isSome(latest) && !Option.contains(before, latest.value)
+        ? stageOf(latest.value)
+        : Option.some("The browser didn't answer the navigation before the deadline; it may have started")
+    }
     record.markSent()
-    const started = yield* record.bound(
-      start(id, yield* Effect.scope),
-      () => Option.some("The browser didn't answer the navigation before the deadline; it may have started")
-    )
+    const started = yield* record.bound(record.waitingOn(unanswered, start(id, yield* Effect.scope)), unanswered)
     if (Option.isNone(started)) return Option.none<PageNavigation.PageNavigation>()
     record.markConfirmed()
     const navigation = yield* model.navigation(started.value)
-    const preset = yield* Diagnostics.CurrentPreset
-    const outcome = yield* record.bound(
-      Deferred.await(navigation.outcome),
-      () => {
-        // The furthest stage the browser reported, read at the deadline
-        const progress = model.progress(started.value)
-        const now = record.clock.now()
-        return {
-          preset,
-          values: { local: navigationHint(progress, now, "local"), strict: navigationHint(progress, now, "strict") }
-        }
-      }
-    ).pipe(Effect.ensuring(model.forget(started.value)))
+    const outcome = yield* record.bound(Deferred.await(navigation.outcome), () => stageOf(started.value)).pipe(
+      Effect.ensuring(model.forget(started.value))
+    )
     // Where it ended: the document's URL, which a same-document navigation set, or where it was going
     const document = "document" in outcome ? model.document(outcome.document) : Option.none()
     const at = Option.isSome(document)

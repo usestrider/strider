@@ -12,6 +12,10 @@
  *   creation);
  * - a release is cleanup, never bounded by an operation, so a page or context still closes after a deadline passed.
  *
+ * A call's `Timeout` says which command the browser didn't answer, unless the operation said what it waits on while
+ * the call runs (`Record.waitingOn`), as a navigation does while its command is unanswered: then its hint is what
+ * the operation says at the deadline.
+ *
  * A call the browser leaves unanswered at the deadline, whether it timed out or was interrupted once the deadline had
  * passed, is noted on the operation's record with its `Timeout`'s hint. A `Timeout` the operation builds later, as an
  * action does from what it observed, keeps that hint where it has none of its own.
@@ -139,8 +143,8 @@ const noReply = (error: unknown): boolean =>
   error instanceof Adapter.AdapterError && error.reason._tag === "Protocol" &&
   error.reason.error.reason._tag === "NoReply"
 
-/** The hint of a call's `Timeout`. */
-const hint = (kind: Kind) => (): Option.Option<string> =>
+/** The hint of a call's own `Timeout`, which says which command went unanswered. */
+const own = (kind: Kind): Option.Option<string> =>
   Option.some(
     kind._tag === "Read"
       ? `The browser didn't answer ${kind.what} before the deadline`
@@ -148,6 +152,13 @@ const hint = (kind: Kind) => (): Option.Option<string> =>
       ? `The browser didn't answer ${kind.what} before the deadline; it may have taken effect`
       : `The browser didn't finish ${kind.what} before the deadline; what it makes is closed once it exists`
   )
+
+/** The hint of a call's `Timeout`: what the operation says it waits on (`Record.waitingOn`), or else the call's own. */
+const hint = (record: Operation.Record, kind: Kind) => (): Operation.TimeoutHint => record.described(own(kind))
+
+/** A hint's text under the preset in force. */
+const text = (hint: Operation.TimeoutHint): string =>
+  "preset" in hint ? hint.values[hint.preset] : Option.getOrElse(hint, () => "")
 
 /**
  * `call`, noting on the record when the browser leaves it unanswered at the deadline: when it gets no reply by then,
@@ -162,7 +173,7 @@ const noting = <A, E, R>(record: Operation.Record, kind: Kind, call: Effect.Effe
         const unanswered = Cause.hasInterrupts(exit.cause)
           ? record.left() <= 0
           : exit.cause.reasons.some((reason) => Cause.isFailReason(reason) && Deadline.isTimeout(reason.error))
-        if (unanswered) record.noteUnanswered(Option.getOrThrow(hint(kind)()))
+        if (unanswered) record.noteUnanswered(text(hint(record, kind)()))
       })
     )
   )
@@ -188,7 +199,7 @@ const creating = <A, E, R>(
       kind,
       record.bound(Operation.answered(record, Fiber.join(fiber)), () => {
         record.noteCleanup({ _tag: "Pending" })
-        return hint(kind)()
+        return hint(record, kind)()
       })
     ).pipe(
       Effect.onExit((exit) =>
@@ -230,17 +241,19 @@ export const make = (adapter: Connection): Bounded => {
           Effect.mapError((error) => {
             if (!noReply(error)) return error
             if (kind._tag === "Create") record.noteCleanup({ _tag: "Pending" })
-            return record.timeout(hint(kind)())
+            return record.timeout(hint(record, kind)())
           })
         )
         switch (kind._tag) {
           case "Read":
-            return noting(record, kind, record.bound(unbounded, hint(kind)))
+            return noting(record, kind, record.bound(unbounded, hint(record, kind)))
           case "Write":
             return (appliesInput.has(name) ?
               Effect.andThen(Operation.applyingInput, Operation.sending(record)) :
               Operation.sending(record)).pipe(
-                Effect.andThen(noting(record, kind, record.bound(Operation.answered(record, unbounded), hint(kind))))
+                Effect.andThen(
+                  noting(record, kind, record.bound(Operation.answered(record, unbounded), hint(record, kind)))
+                )
               )
           case "Create":
             return creating(record, kind, unbounded, (made) => close!(adapter, made as never))
@@ -261,9 +274,9 @@ export const make = (adapter: Connection): Bounded => {
           record.bound(
             (kind._tag === "Write" ? Operation.answered(record, call) : call).pipe(
               Effect.provideService(ProtocolClient.CommandDeadline, Option.some(record.budget.at)),
-              Effect.mapError((error) => noReply(error) ? record.timeout(hint(kind)()) : error)
+              Effect.mapError((error) => noReply(error) ? record.timeout(hint(record, kind)()) : error)
             ),
-            hint(kind)
+            hint(record, kind)
           )
         )
       })

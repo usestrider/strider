@@ -249,6 +249,7 @@ export class Record implements Operation.Operation {
   private beforeOverlap: Diagnostics.DispatchState = { _tag: "NotSent" }
   private replyUncertain = false
   private unanswered: { readonly hint: string; readonly at: MonotonicInstant.MonotonicInstant } | undefined
+  private waiting: (() => TimeoutHint) | undefined
 
   cleanup: Diagnostics.CleanupState = { _tag: "NotNeeded" }
   /** The locator handler trigger whose wait to be hidden the operation's deadline ended, if one's did. */
@@ -392,6 +393,25 @@ export class Record implements Operation.Operation {
   noteUnanswered(hint: string, at: MonotonicInstant.MonotonicInstant = this.budget.at): void {
     if (at >= this.budget.at) this.unanswered = { hint, at }
     for (const parent of this.parents) parent.noteUnanswered(hint, at)
+  }
+
+  /**
+   * Runs `self` with `describe` saying what the operation waits on meanwhile: a bounded adapter call that times out
+   * in it takes the hint `describe` returns at the deadline, where it returns one, in place of the call's own, which
+   * can say only which command went unanswered.
+   */
+  waitingOn<A, E, R>(describe: () => TimeoutHint, self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
+    return Effect.suspend(() => {
+      const before = this.waiting
+      this.waiting = describe
+      return Effect.ensuring(self, Effect.sync(() => void (this.waiting = before)))
+    })
+  }
+
+  /** The hint of a call that timed out: what the operation said it waits on (`waitingOn`), or else `own`. */
+  described(own: TimeoutHint): TimeoutHint {
+    const said = this.waiting?.()
+    return said === undefined || (Option.isOption(said) && Option.isNone(said)) ? own : said
   }
 
   /** Records or clears a pending-navigation timeout hint on this operation alone. */

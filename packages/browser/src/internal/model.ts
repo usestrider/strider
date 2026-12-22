@@ -751,6 +751,12 @@ export interface Model {
   readonly navigation: (id: PageNavigation.Id) => Effect.Effect<NavigationEntry>
   /** How far a navigation got, until it is forgotten, or the oldest are dropped past the model's bound. */
   readonly progress: (id: PageNavigation.Id) => Option.Option<NavigationProgress>
+  /**
+   * The latest navigation the browser reported in a page or a frame, by its start or a request or pause that names
+   * it, until the navigable goes: the one a navigation command that hasn't been answered yet started, if it's newer
+   * than the one before the command.
+   */
+  readonly latestNavigation: (navigable: Target.NavigableId) => Option.Option<PageNavigation.Id>
   /** Forgets a navigation, and its progress, once its caller has its outcome. */
   readonly forget: (id: PageNavigation.Id) => Effect.Effect<void>
   /** Where a pointer guard's verdict arrives, by the token the action armed it with (`Adapter.guardVerdicts`). */
@@ -892,6 +898,7 @@ export const make = Effect.fnUntraced(function*() {
         observeStorageSources: fold.observeStorageSources,
         navigation: fold.navigation,
         progress: fold.progress,
+        latestNavigation: fold.latestNavigation,
         forget: fold.forget,
         guardVerdict: fold.guardVerdict,
         forgetGuard: fold.forgetGuard,
