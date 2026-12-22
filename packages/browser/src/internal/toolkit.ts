@@ -80,13 +80,17 @@ export interface Options {
    * @default true
    */
   readonly discoverContextPages?: boolean | undefined
-  /** Told of each page the toolkit comes to know that no tool opened, as the CLI's exported test declares it. */
+  /**
+   * Told of each page the toolkit comes to know that no tool opened, as the CLI's exported test declares it, and of
+   * each named page it lets go of, whose name a later page may take.
+   */
   readonly seen?: ((seen: Seen) => void) | undefined
 }
 
 /**
  * A page the toolkit came to know that no tool opened: one it found among the context's pages and named, at its
- * place there, or a popup a page it watches opened, told each time one opens, named before or not.
+ * place there, or a popup a page it watches opened, told each time one opens, named before or not. Or a named page
+ * it let go of, closed or released, told as it frees the name, before any page can take it.
  */
 export type Seen =
   | { readonly _tag: "Listed"; readonly page: Page.Page; readonly name: string; readonly index: number }
@@ -98,6 +102,7 @@ export type Seen =
     /** The opener's name as the popup opened. */
     readonly openerName: string
   }
+  | { readonly _tag: "Closed"; readonly page: Page.Page; readonly name: string }
 
 /**
  * Told of each page a call opens, by its id, as soon as it opens and before it navigates, in the fiber of the call
@@ -347,6 +352,7 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
         byName.delete(name)
         kept.delete(name)
         snapshots.delete(name)
+        options.seen?.({ _tag: "Closed", page, name })
       }
       nameById.delete(page.id)
       const watcher = watching.get(page.id)

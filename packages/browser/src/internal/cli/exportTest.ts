@@ -14,6 +14,8 @@
  * as a reader would declare it: a popup with `Popup.next` from just before the command that opened it, or with the
  * wait the session had started on its opener; a page first found among the context's pages by its place there; and
  * a segment's in its placeholder. One the export can't declare so is a marked placeholder too (Q251).
+ * A page's variable lasts as long as the page: a later page that takes the name a closed page freed is declared
+ * again, under a variable of its own (`p2_2`).
  */
 import * as Schema from "effect/Schema"
 import type * as PageNavigation from "../../PageNavigation.ts"
@@ -90,6 +92,8 @@ export type Step =
   | { readonly _tag: "Popup"; readonly page: string; readonly wait: string }
   /** A page the session first found among its context's pages, at `index`, with no event saying what opened it. */
   | { readonly _tag: "Listed"; readonly page: string; readonly index: number }
+  /** A page the session let go of, closed or released, whose name a later page may take. */
+  | { readonly _tag: "Closed"; readonly page: string }
 
 /** The page a tool call names, if its tool takes one. */
 const pageOf = (step: ToolStep): string | undefined => "page" in step.params ? step.params.page : undefined
@@ -117,20 +121,46 @@ const modules: { readonly [Event in typeof Tools.Event.Type]: string } = {
 const reads = new Set(["pages", "tabs", "snapshot", "find", "screenshot", "history"])
 
 /**
- * The pages the test's statements name, and so must declare: a step's page (an evaluation's placeholder names its
- * page too), a renamed page, and the opener of a popup that is one of them, which the test waits on.
+ * Which page a name means as the steps go: the same page from when it's given until it closes, or is renamed away
+ * with the page taking its new name. A page is told by where its name began to mean it, so two passes over the steps
+ * tell pages apart alike.
+ */
+const lifetimes = () => {
+  const current = new Map<string, string>()
+  const of = (name: string) => current.get(name) ?? name
+  return {
+    of,
+    /** Moves past a step that ends a name's page, the `index`th. */
+    after: (step: Step, index: number) => {
+      if (step._tag === "Closed") current.set(step.page, `${step.page}#${index}`)
+      if (step._tag === "Rename") {
+        current.set(step.to, of(step.from))
+        current.set(step.from, `${step.from}#${index}`)
+      }
+    }
+  }
+}
+
+/**
+ * The pages the test's statements name, and so must declare, by their lifetimes: a step's page (an evaluation's
+ * placeholder names its page too), a renamed page, and the opener of a popup that is one of them, which the test
+ * waits on. A page counts only for what names it while it's open, not for a later page that takes its name.
  */
 const namedPages = (steps: ReadonlyArray<Step>): ReadonlySet<string> => {
-  const named = new Set(
-    steps.flatMap((step) =>
-      step._tag === "Viewport" || step._tag === "Eval" ? [step.page] : step._tag === "Rename"
-        ? [step.from]
-        : step._tag === "Tool" && !reads.has(step.tool) && step.tool !== "release"
-        ? [pageOf(step)].filter((page) => page !== undefined)
-        : []
-    )
-  )
-  const opened = steps.flatMap((step) => step._tag === "Tool" || step._tag === "NewPage" ? step.popups ?? [] : [])
+  const lives = lifetimes()
+  const named = new Set<string>()
+  const opened: Array<Opened> = []
+  for (const [index, step] of steps.entries()) {
+    const names = step._tag === "Viewport" || step._tag === "Eval" ? [step.page] : step._tag === "Rename"
+      ? [step.from]
+      : step._tag === "Tool" && !reads.has(step.tool) && step.tool !== "release"
+      ? [pageOf(step)].filter((page) => page !== undefined)
+      : []
+    for (const name of names) named.add(lives.of(name))
+    const popups = step._tag === "Tool" || step._tag === "NewPage" ? step.popups ?? [] : []
+    for (const popup of popups) opened.push({ page: lives.of(popup.page), opener: lives.of(popup.opener) })
+    lives.after(step, index)
+  }
   for (let size = -1; size !== named.size;) {
     size = named.size
     for (const popup of opened) if (named.has(popup.page)) named.add(popup.opener)
@@ -456,8 +486,10 @@ export const render = (options: {
     variables.set(page, name)
     return name
   }
-  // A page no command opened is declared only where a statement names it
-  const named = namedPages(options.steps)
+  // A page no command opened is declared only where a statement names it, in its own lifetime
+  const namedLives = namedPages(options.steps)
+  const lives = lifetimes()
+  const named = { has: (page: string) => namedLives.has(lives.of(page)) }
   /** The popups a wait the session started gives, declared from it when a statement first names them. */
   const pending = new Map<string, string>()
   /** A page's variable, declared first if it's a page the session only saw, or a placeholder if no step opened it. */
@@ -543,7 +575,7 @@ export const render = (options: {
     return parts.length > 1 ? `Redacted.make(${revealed(text)})` : quote(text)
   }
   const viewports = new Map<string, string>()
-  for (const step of options.steps) {
+  for (const [index, step] of options.steps.entries()) {
     const input = step._tag === "Tool" ? step.params : step._tag === "NewPage" ? step.url : undefined
     for (const diagnostic of Secrets.diagnostics(input, Object.keys(options.secrets))) {
       body.push(
@@ -584,6 +616,13 @@ export const render = (options: {
       body.push(`// TODO strider run ${step.file}: a segment runs only in a session; put its steps here${declaring}`)
       continue
     }
+    if (step._tag === "Closed") {
+      // The name means no page from here: a later page that takes it is declared again, under a variable of its own
+      variables.delete(step.page)
+      pending.delete(step.page)
+      lives.after(step, index)
+      continue
+    }
     if (step._tag === "Popup") {
       if (!variables.has(step.page)) pending.set(step.page, step.wait)
       continue
@@ -617,6 +656,7 @@ export const render = (options: {
       // `page name`: later steps name the page by its new name, which is a variable of its own from here
       const from = use(step.from)
       variables.delete(step.from)
+      lives.after(step, index)
       const to = declare(step.to)
       body.push(`const ${to} = ${from}`)
       const viewport = viewports.get(from)

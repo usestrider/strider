@@ -913,7 +913,9 @@ ${expressionSource}
           })
           yield* writeUserFile(resolved, text)
           // The commands it repeats, not what the session saw of its pages
-          const commands = getDaemon().recorder.steps.filter((step) => step._tag !== "Popup" && step._tag !== "Listed")
+          const commands = getDaemon().recorder.steps.filter((step) =>
+            step._tag !== "Popup" && step._tag !== "Listed" && step._tag !== "Closed"
+          )
           yield* Console.log(`wrote ${commands.length} steps to ${resolved}`)
           for (const placeholder of placeholders) yield* Console.log(`  a placeholder for ${placeholder}`)
           if (endpointVariable !== undefined) {
@@ -2202,6 +2204,8 @@ const serve = Effect.fnUntraced(
       seen: (seen) =>
         seen._tag === "Listed"
           ? recorder.listed({ id: seen.page.id, name: seen.name, index: seen.index })
+          : seen._tag === "Closed"
+          ? recorder.closed({ id: seen.page.id, name: seen.name })
           : recorder.popup({ id: seen.page.id, name: seen.name, opener: seen.opener.id, openerName: seen.openerName })
     }).pipe(Scope.provide(scope))
     const stopped = yield* Deferred.make<boolean>()

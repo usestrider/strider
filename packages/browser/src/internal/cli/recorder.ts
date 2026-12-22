@@ -13,7 +13,10 @@
  *   is, is declared by its place there.
  * - **A segment's pages** are its own, which its placeholder declares: what the daemon finds new after it.
  *
- * Pages are told apart by their ids, since a name can change.
+ * Pages are told apart by their ids, since a name can change. Steps name pages by name, and the session frees a
+ * page's name as the page closes, so a later page can take it: a `Closed` step says where a name stopped meaning its
+ * page. A page that closes while a command acting on it runs, such as a click on a button that closes it, closes
+ * after that command's step, which names it; unless its name is given to another page first.
  */
 import type * as ExportTest from "./exportTest.ts"
 
@@ -26,6 +29,8 @@ export interface Running {
   step: ExportTest.Step | undefined
   /** The popups given to it as it ran. */
   readonly popups: Array<ExportTest.Opened>
+  /** The pages it acts on that closed as it ran, by name, recorded after its step. */
+  readonly closed: Array<string>
 }
 
 export interface Recorder {
@@ -49,6 +54,8 @@ export interface Recorder {
   readonly popup: (
     popup: { readonly id: string; readonly name: string; readonly opener: string; readonly openerName: string }
   ) => void
+  /** A named page the session let go of, closed or released, which frees its name. */
+  readonly closed: (page: { readonly id: string; readonly name: string }) => void
 }
 
 export const make = (): Recorder => {
@@ -67,6 +74,15 @@ export const make = (): Recorder => {
   /** The last segment to end, which may have acted on any page. */
   let segment: Ended | undefined
   const inSegment = () => running.some((each) => each.kind === "segment")
+  /** A name given to a page: one a command holds back as closed closes first, since it means the new page now. */
+  const given = (name: string) => {
+    for (const each of running) {
+      const at = each.closed.indexOf(name)
+      if (at === -1) continue
+      each.closed.splice(at, 1)
+      steps.push({ _tag: "Closed", page: name })
+    }
+  }
 
   /** Adds a popup to the step that opened it, or to a segment's pages, and returns the step as it is now. */
   const attach = (step: ExportTest.Step, popup: ExportTest.Opened): ExportTest.Step => {
@@ -82,7 +98,7 @@ export const make = (): Recorder => {
   return {
     steps,
     begin: (kind, pages = []) => {
-      const each: Running = { kind, pages: new Set(pages), step: undefined, popups: [] }
+      const each: Running = { kind, pages: new Set(pages), step: undefined, popups: [], closed: [] }
       running.push(each)
       return each
     },
@@ -98,12 +114,15 @@ export const make = (): Recorder => {
       const last: Ended = { order: ended++, step }
       if (each.kind === "segment") segment = last
       else for (const page of each.pages) acted.set(page, last)
+      for (const name of each.closed) steps.push({ _tag: "Closed", page: name })
     },
     declared: (page) => void known.add(page),
     declares: (page) => known.has(page),
     waiting: (wait, opener) => void waits.push({ wait, opener, settled: false }),
     listed: ({ id, index, name }) => {
-      if (known.has(id) || inSegment()) return
+      if (known.has(id)) return
+      given(name)
+      if (inSegment()) return
       known.add(id)
       steps.push({ _tag: "Listed", page: name, index })
     },
@@ -111,7 +130,9 @@ export const make = (): Recorder => {
       // Every wait pending on the opener gives this popup, the first one after it started
       const wait = waits.find((each) => !each.settled && each.opener === opener)
       for (const each of waits) if (each.opener === opener) each.settled = true
-      if (known.has(id) || inSegment()) return
+      if (known.has(id)) return
+      given(name)
+      if (inSegment()) return
       known.add(id)
       if (wait !== undefined) {
         steps.push({ _tag: "Popup", page: name, wait: wait.wait })
@@ -138,6 +159,11 @@ export const make = (): Recorder => {
         if (step._tag === "Rename" && step.to === as) as = step.from
       }
       last.step = attach(last.step, { page: name, opener: as })
+    },
+    closed: ({ id, name }) => {
+      const acting = running.find((each) => each.pages.has(id))
+      if (acting !== undefined) acting.closed.push(name)
+      else steps.push({ _tag: "Closed", page: name })
     }
   }
 }
