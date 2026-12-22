@@ -3030,9 +3030,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     // Marked only now, so an element whose aria-labelledby names itself still reaches its own aria-label
     context.visited.add(element)
     const role = roleOf(element)
-    // 2E: an embedded control inside another element's name contributes its value, unless it names itself
-    const namesItself = referencedElements(element, "aria-labelledby").includes(element)
-    if (context.embedded !== "self" && !namesItself && embeddedControlRole(role)) {
+    // 2E: an embedded control inside another element's name, reached as a descendant or through a reference,
+    // contributes its value: one whose role is a control's, or a text box editable by its own contenteditable,
+    // whatever its role. Only the element whose name is being computed is exempt, even when its aria-labelledby
+    // names itself.
+    if (element !== nameRoot && (embeddedControlRole(role) || ownlyEditable(element))) {
       const value = embeddedValue(element, role, context)
       if (value.trim() !== "") context.contribution.fieldContent = true
       return value
@@ -3052,9 +3054,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       }
     }
     // A text box that isn't a native field, such as a rich text editor, is named by its aria-placeholder, even one of
-    // whitespace, before its content and title, as Chromium names it. Only its own name: in another element's content,
-    // or reached through another element's aria-labelledby or aria-describedby, it gives its content. It records no
-    // source, so the title stays the description.
+    // whitespace, before its content and title, as Chromium names it. Only its own name: inside another element's
+    // name, 2E has given its value. It records no source, so the title stays the description.
     const hint = dom.getAttribute(element, "aria-placeholder") ?? ""
     if (hint !== "" && element === nameRoot && hintNamesFirst(element)) return hint
     // 2F: name from content. In the target's own content, only a descendant whose role allows it.
@@ -3074,9 +3075,6 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         return content
       }
     }
-    // Such a text box reached through another element's reference gives only its content, so an empty one gives
-    // nothing and the referencing element falls back to its own sources
-    if (hint !== "" && context.embedded === "reference" && hintNamesFirst(element)) return ""
     // 2I: the tooltip, except on a presentational element, then an image input's default, then a placeholder
     const title = role === "none" || role === "presentation" ? "" : dom.getAttribute(element, "title") ?? ""
     if (title.trim() !== "") {
