@@ -73,7 +73,9 @@ describe("Popup.opener", () => {
 
 // The fold driven with facts directly, for orders the fake's script can't play
 const folded = Effect.fnUntraced(function*() {
-  const fold = yield* Fold.make({ release: () => Effect.void })
+  // The pages a closed owner released, in order
+  const released: Array<Target.NavigableId> = []
+  const fold = yield* Fold.make({ release: (page) => Effect.sync(() => released.push(page.id)) })
   const capabilities = yield* SubscriptionRef.make({ entries: [] })
   const runtime = {
     model: { ...fold, adapter: { capabilities } },
@@ -122,7 +124,8 @@ const folded = Effect.fnUntraced(function*() {
     addPopupFrom,
     end,
     removeContext,
-    entry
+    entry,
+    released
   }
 })
 
@@ -174,6 +177,23 @@ describe("Popup.opener, folded from facts", () => {
       // newPage receives the created page's id before it can record its acquiring scope.
       yield* fold.own(opener, scope)
       assert.strictEqual(Option.getOrUndefined(popup.state.getUnsafe().owner), scope)
+    }))
+
+  it.effect("owns a popup opened before newPage records its opener's scope, and releases it once", () =>
+    Effect.gen(function*() {
+      const { addOpener, addPopup, entry, fold, openerId, popupId, released } = yield* folded()
+      const scope = yield* Scope.make()
+      yield* addOpener
+      yield* addPopup
+      const popup = entry(popupId)
+      assert.strictEqual(popup.opener?.page, entry(openerId))
+      assert(Option.isNone(popup.state.getUnsafe().owner))
+      yield* fold.own(entry(openerId), scope)
+      assert.strictEqual(Option.getOrUndefined(popup.state.getUnsafe().owner), scope)
+      // The release is added to the scope by a fiber the fold forks
+      yield* Effect.yieldNow
+      yield* Scope.close(scope, Exit.void)
+      assert.deepStrictEqual(released, [popupId])
     }))
 
   it.effect("inherits its opener's owner when the opening frame is reported after the popup", () =>
