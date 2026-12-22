@@ -12,6 +12,7 @@ deadline.
 `dragTo` now checks its target in a `trial` and in a drag with `html: "synthetic"` too, before any event, where it
 checked it only before a native drag's input. A synthetic drag's events carry the points those checks found, where
 they carried the centre of each whole box, outside the viewport for a target partly out of view. A drag whose target
-isn't ready records why in its timeout's history, where it recorded `NoMatch`. On Chromium and stock WebKit, an
-explicit point in a scroller with less than a scroll step of it in view is scrolled into that part, where it could
-land just outside it, or not move, and wait until the deadline.
+isn't ready records why in its timeout's history, where it recorded `NoMatch`. An explicit point in a scroller
+with less than a scroll step of it in view, or scaled so that a scroll step moves the point less than a pixel, is
+scrolled into that part on every browser, where it could land just outside it, or not move, and wait until the
+deadline.
