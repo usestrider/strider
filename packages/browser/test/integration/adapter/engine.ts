@@ -2825,6 +2825,66 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(outcomes, ["Ready", "Ready", "Ready"])
           }), timeout)
 
+        it.effect("reaches an explicit point in a box that scrolls less than a pixel on its only axis", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div style="position:fixed;left:calc(100vw - 1px);top:10px;width:402px;height:60px;overflow:clip">
+                <div id="box" style="width:100.5px;height:30px;overflow:hidden;zoom:2">
+                  <div id="go" style="width:101.125px;height:30px"></div>
+                </div>
+              </div>`
+            )
+            // Both widths round to 101 and nothing overflows vertically, though the box can scroll horizontally
+            const setOffset = (offset: number) =>
+              call(`() => { document.getElementById("box").scrollLeft = ${offset} }`, [])
+            const request = point(0)
+            const action = () =>
+              send({
+                ...request,
+                checks: { ...request.checks, receivesPointer: false },
+                action: { _tag: "Point", position: { x: 1.5, y: 0.01 }, guard: false }
+              })
+            yield* setOffset(100)
+            const reachable = yield* action()
+            assert(reachable._tag === "Ready", JSON.stringify({ at: "native end", reachable }))
+            yield* setOffset(0)
+            const response = yield* action()
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        it.effect("doesn't scroll an overflowing ancestor that isn't a scroll container", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div id="box" style="width:100px;height:60px">
+                <div style="width:1024px;height:20px"></div>
+                <button id="go" style="position:fixed;left:-60px;top:10px;width:100px;height:40px;border:0">Go</button>
+              </div>`,
+              `() => {
+                globalThis.scrollCalls = 0
+                for (const name of ["scrollTo", "scrollBy"]) {
+                  const native = Element.prototype[name]
+                  Element.prototype[name] = function(...args) {
+                    if (this.id === "box") globalThis.scrollCalls++
+                    return native.apply(this, args)
+                  }
+                }
+              }`
+            )
+            const request = point(0)
+            const response = yield* send({
+              ...request,
+              sample: true,
+              checks: { ...request.checks, receivesPointer: false },
+              action: { _tag: "Point", position: { x: 10, y: 10 }, guard: false }
+            })
+            assert(response._tag === "NotReady" && response.reason._tag === "OutsideViewport", JSON.stringify(response))
+            const calls = yield* call("() => globalThis.scrollCalls", [])
+            assert(calls._tag === "Value" && calls.value.type === "number")
+            assert.strictEqual(calls.value.value, 0)
+          }), timeout)
+
         it.effect("reaches an explicit point across adjacent scroll snap positions", () =>
           Effect.gen(function*() {
             const { call, send } = yield* open(
