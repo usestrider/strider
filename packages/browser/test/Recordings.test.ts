@@ -11,6 +11,7 @@ import * as Fiber from "effect/Fiber"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Path from "effect/Path"
 import * as Stream from "effect/Stream"
 import { TestClock } from "effect/testing"
 import type * as FilePath from "../src/FilePath.ts"
@@ -553,6 +554,20 @@ describe("Recordings.writeStream", () => {
       assert.isDefined(result.cause)
       assert.strictEqual(yield* fs.readFileString(path), "old recording")
     }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer)))
+})
+
+describe("Recordings.resolve", () => {
+  it.effect.skipIf(process.platform === "win32")(
+    "resolves a drive-looking POSIX filename against the host directory",
+    () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const path = yield* Path.Path
+        const name = "C:\\trace.zip"
+        const resolved = yield* Recordings.resolve({ ...runtime(fs), path: Option.some(path) }, name)
+        assert.strictEqual(resolved, path.resolve(name))
+      }).pipe(Effect.provide(NodeServices.layer))
+  )
 })
 
 describe("Recordings.write", () => {

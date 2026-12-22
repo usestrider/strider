@@ -18,6 +18,14 @@ describe("Paths.hostRules", () => {
 })
 
 describe("Paths.dirname", () => {
+  it("keeps the root of a Windows share", () => {
+    assert.strictEqual(Paths.dirname("\\\\server\\share", "win32"), "\\\\server\\share")
+  })
+
+  it("ignores a directory's trailing separator when taking its parent", () => {
+    assert.strictEqual(Paths.dirname("/tmp/bodies/", "posix"), "/tmp")
+  })
+
   it("splits at the last slash alone on POSIX", () => {
     assert.strictEqual(Paths.dirname("/tmp/out\\trace.zip", "posix"), "/tmp")
     assert.strictEqual(Paths.dirname("/tmp/out/trace.zip", "posix"), "/tmp/out")
@@ -37,11 +45,21 @@ describe("Paths.dirname", () => {
 })
 
 describe("Paths.basename", () => {
+  it("keeps a filename with no directory component", () => {
+    assert.strictEqual(Paths.basename("logo.png", "posix"), "logo.png")
+  })
+
   it("takes what follows the directory by each platform's rules", () => {
     assert.strictEqual(Paths.basename("/tmp/out\\trace.zip", "posix"), "out\\trace.zip")
     assert.strictEqual(Paths.basename("/tmp/out\\trace.zip", "win32"), "trace.zip")
     assert.strictEqual(Paths.basename("C:\\trace.zip", "win32"), "trace.zip")
     assert.strictEqual(Paths.basename("/", "posix"), "")
+  })
+})
+
+describe("Paths.absoluteOn", () => {
+  it("recognizes a path rooted on the current Windows drive", () => {
+    assert.isTrue(Paths.absoluteOn("\\recordings", "win32"))
   })
 })
 
