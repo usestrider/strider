@@ -907,10 +907,10 @@ export const toolkit = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             const page = yield* SharedContext.newPage
             // The button's frame is the second iframe of the page's second iframe; the first iframe holds an iframe
             // of its own, which the snapshot walks before them but which isn't in either document they're counted in
-            const iframe = (html: string) =>
-              `<iframe srcdoc="${html.replaceAll("&", "&amp;").replaceAll("\"", "&quot;")}"></iframe>`
+            const iframe = (html: string, title = "") =>
+              `<iframe title="${title}" srcdoc="${html.replaceAll("&", "&amp;").replaceAll("\"", "&quot;")}"></iframe>`
             const button = `<button onclick="this.textContent = 'Pressed'">Press</button>`
-            const html = iframe(iframe("<p>Nested</p>")) + iframe(iframe("<p>Other</p>") + iframe(button))
+            const html = iframe(iframe("<p>Nested</p>")) + iframe(iframe("<p>Other</p>") + iframe(button, "Checkout"))
             yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(html)}`)
             const outer = page.frame(page.locator("iframe").nth(1))
             const frame = outer.frame(outer.locator("iframe").nth(1))
@@ -925,9 +925,52 @@ export const toolkit = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             const locator = yield* exportedLocator(query, page)
             yield* locator.click()
             yield* Expect.toHaveText(frame.getByRole("button"), "Pressed")
+            const inner = [...snapshot.refs.values()].find((each) =>
+              each.role._tag === "Aria" && each.role.role === "iframe" &&
+              each.name._tag === "Accessible" && each.name.value === "Checkout"
+            )!
+            const frameQuery = ExportTest.locatorOf("page", Option.getOrThrow(inner.ref), snapshot)
+            assert.strictEqual(yield* (yield* exportedLocator(frameQuery, page)).count, 1, frameQuery)
           })),
         timeout
       )
+
+      const targetFrame = `<iframe id="target" srcdoc="<button>Press</button>"></iframe>`
+      for (
+        const [layout, html] of [
+          ["an earlier hidden iframe", `<iframe hidden></iframe>${targetFrame}`],
+          [
+            "a slot before a shadow iframe",
+            `<div><template shadowrootmode="open"><slot></slot>${targetFrame}</template><iframe></iframe></div>`
+          ],
+          [
+            "a frameset",
+            `<frameset><frame id="target" src="/fixture?html=%3Cbutton%3EPress%3C/button%3E"></frameset>`
+          ]
+        ] as const
+      ) {
+        it.effect(
+          `replays a framed ref on an unchanged page with ${layout}`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const served = yield* site
+              const page = yield* SharedContext.newPage
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(html)}`)
+              const button = page.frame(page.locator("#target")).getByRole("button", { name: "Press" })
+              yield* Expect.toHaveCount(button, 1)
+              const snapshot = yield* page.snapshot()
+              const node = [...snapshot.refs.values()].find((each) =>
+                each.role._tag === "Aria" && each.role.role === "button"
+              )!
+              const ref = Option.getOrThrow(node.ref)
+              assert.match(ref, /^f\d+e\d+$/)
+              const query = ExportTest.locatorOf("page", ref, snapshot)
+              const locator = yield* exportedLocator(query, page)
+              assert.strictEqual(yield* locator.count, 1, query)
+            })),
+          timeout
+        )
+      }
 
       it.effect(
         "finds refs by text, filters history, and takes the browser's own tab with control",
