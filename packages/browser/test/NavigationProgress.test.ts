@@ -489,20 +489,16 @@ describe("the navigation an unanswered command started", () => {
   const a = reported("a", "https://example.test/a#top", 1)
   const b = reported("b", "https://example.test/b", 2)
 
-  it("is, for a goto, the one going to its URL, without the fragment", () => {
-    const url = Option.some("https://example.test/a" as Url.Url)
-    assert.deepStrictEqual(PageImpl.commandsNavigation([a, b], url), Option.some(a.navigation))
+  it("is the only one reported since the command, going where the command went, without the fragment", () => {
+    const url = Option.some("https://example.test/a")
+    assert.deepStrictEqual(PageImpl.commandsNavigation([a], url), Option.some(a.navigation))
     assert.deepStrictEqual(PageImpl.commandsNavigation([b], url), Option.none())
-    // Two going to its URL leave it unknown
-    assert.deepStrictEqual(
-      PageImpl.commandsNavigation([a, reported("c", "https://example.test/a", 3)], url),
-      Option.none()
-    )
+    // Two reported leave it unknown, even where one went there
+    assert.deepStrictEqual(PageImpl.commandsNavigation([a, b], url), Option.none())
+    assert.deepStrictEqual(PageImpl.commandsNavigation([], url), Option.none())
   })
 
-  it("is, for a reload or a traversal, the only one reported", () => {
-    assert.deepStrictEqual(PageImpl.commandsNavigation([b], Option.none()), Option.some(b.navigation))
-    assert.deepStrictEqual(PageImpl.commandsNavigation([a, b], Option.none()), Option.none())
-    assert.deepStrictEqual(PageImpl.commandsNavigation([], Option.none()), Option.none())
+  it("is none for a command with nowhere to compare, as a traversal's", () => {
+    assert.deepStrictEqual(PageImpl.commandsNavigation([b], Option.none()), Option.none())
   })
 })
