@@ -1101,6 +1101,53 @@ describe("strider", () => {
     )
   }
 
+  it.live(
+    "exports the page MCP opened when its name changes during navigation",
+    () =>
+      Effect.scoped(Effect.gen(function*() {
+        const served = yield* site
+        const env = environment()
+        const run = (...args: ReadonlyArray<string>) => strider(env, "-s", "renamed", ...args)
+        const started = yield* strider(env, "start", "--name", "renamed", "--chromium", chromium.executable)
+        assert.strictEqual(started.code, 0, started.err)
+        try {
+          const route = "/opening"
+          const finish = yield* served.hold(route)
+          const url = served.origin + route
+          const opened = yield* mcpTools(env, ["-s", "renamed", "mcp"], [
+            { name: "newPage", arguments: { name: "shop", url } }
+          ]).pipe(Effect.forkChild)
+          yield* served.requested(route)
+          const renamed = yield* run("-p", "shop", "page", "name", "original")
+          assert.strictEqual(renamed.code, 0, renamed.err)
+          const replacement = yield* run("page", "new", "--name", "shop")
+          assert.strictEqual(replacement.code, 0, replacement.err)
+          yield* finish
+          const [answer] = yield* Fiber.join(opened)
+          assert.isNotTrue(answer.result.isError, JSON.stringify(answer))
+          const visited = yield* run("-p", "shop", "goto", "about:blank")
+          assert.strictEqual(visited.code, 0, visited.err)
+          const file = path.join(env.XDG_RUNTIME_DIR, "export.ts")
+          const exported = yield* run("export", "test", file)
+          assert.strictEqual(exported.code, 0, exported.err)
+          const text = fs.readFileSync(file, "utf8")
+          const receiver = (destination: string) => {
+            const goto = text.split("\n").find((line) => line.includes(`.goto(${JSON.stringify(destination)}`))
+            return goto?.match(/(\w+)\.goto/)?.[1]
+          }
+          const openingPage = receiver(url)
+          const replacementPage = receiver("about:blank")
+          assert.isString(openingPage, text)
+          assert.isString(replacementPage, text)
+          assert.notStrictEqual(replacementPage, openingPage, text)
+          assert.notInclude(text, "TODO page")
+        } finally {
+          yield* run("stop")
+        }
+      })),
+    timeout
+  )
+
   // The document's head arrives at once and its body three seconds later, so the document commits well before
   // it is parsed: page new waits for domContentLoaded unless told to return at commit
   for (const waitUntil of [undefined, "commit"] as const) {
