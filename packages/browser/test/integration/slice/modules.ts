@@ -2496,6 +2496,55 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      // Chromium pauses a keepalive request's redirect even after the frame that sent it has detached
+      if (name === "Chromium") {
+        it.effect(
+          "names no frame but the removed one on a routed redirect paused after its frame is removed",
+          () =>
+            Effect.gen(function*() {
+              const { origin, url } = yield* fixture((origin) => {
+                const leaving = fixtureUrl(
+                  origin,
+                  `<script>addEventListener("pagehide", () => { fetch("/redirect-to?to=${
+                    encodeURIComponent("/json?from=pagehide")
+                  }", { keepalive: true }) })</script>`
+                )
+                return `<iframe src="${leaving}"></iframe>`
+              })
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.goto(url)
+                yield* Expect.toBeAttached(page.frame(page.locator("iframe")).locator("script"))
+                const top = yield* page.frames
+                const iframe = top.children[0]
+                assert.isDefined(iframe)
+                const removed = yield* Deferred.make<void>()
+                const routed = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+                // The keepalive request's first hop is held until the iframe is gone, so its redirect pauses after it
+                yield* page.route(
+                  `${origin}/redirect-to*`,
+                  () => Deferred.await(removed).pipe(Effect.andThen(Route.continue))
+                )
+                yield* page.route(
+                  `${origin}/json?from=pagehide`,
+                  ({ request }) => Deferred.succeed(routed, request).pipe(Effect.andThen(Route.continue))
+                )
+                yield* page.evaluate(() => document.querySelector("iframe")?.remove())
+                assert.lengthOf((yield* page.frames).children, 0)
+                yield* Deferred.succeed(removed, undefined)
+                const paused = yield* Deferred.await(routed)
+                assert.notStrictEqual(
+                  Option.getOrUndefined(NetworkRequest.frame(paused)),
+                  top.id,
+                  "the redirect, sent by the removed iframe, doesn't name the page's main frame"
+                )
+                assert.oneOf(Option.getOrUndefined(NetworkRequest.frame(paused)), [undefined, iframe.id])
+              }))
+            }),
+          timeout
+        )
+      }
+
       if (attributesDedicatedWorkerRequests[name]) {
         it.effect(
           "attributes a dedicated worker's requests to its worker realm on page, context and routes",
