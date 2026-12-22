@@ -307,6 +307,24 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
           )
         }), timeout)
 
+      it.effect("runs the service worker script its context's route fulfills", () =>
+        Effect.gen(function*() {
+          const { context, origin, page } = yield* open()
+          if (!(yield* reachesWorkers)) return
+          yield* context.route(`${origin}/sw.js`, () =>
+            Route.fulfill(
+              HttpServerResponse.text(
+                "self.addEventListener('install', () => self.skipWaiting());" +
+                  "self.addEventListener('message', (event) => event.ports[0].postMessage('routed script'));",
+                { contentType: "text/javascript" }
+              )
+            ))
+          yield* page.goto(`${origin}/`, { waitUntil: "load" })
+          yield* register(page)
+          // The server's own script would answer with the outcome of a fetch of the path instead
+          assert.strictEqual(yield* fromServiceWorker(page, "/data"), "routed script")
+        }), timeout)
+
       it.effect("fails a service worker's fetch while its context is offline", () =>
         Effect.gen(function*() {
           const { context, origin, page } = yield* open()
@@ -449,13 +467,11 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
             const { context, origin, page } = yield* open()
             yield* page.goto(`${origin}/`, { waitUntil: "load" })
             if (!(yield* reachesWorkers)) return yield* register(page)
-            // Chromium's support is partial for the script load alone, which it fetches before the worker starts
-            const scriptReported = yield* fullySupports("network.serviceWorkers")
             const script = yield* NetworkRequest.next(context, { url: `${origin}/sw.js` })
             const imported = yield* NetworkRequest.next(context, { url: `${origin}/imported.js` })
             yield* register(page)
+            assert.strictEqual((yield* script).url, `${origin}/sw.js`)
             assert.strictEqual((yield* imported).url, `${origin}/imported.js`)
-            if (scriptReported) assert.strictEqual((yield* script).url, `${origin}/sw.js`)
           }),
         timeout
       )
