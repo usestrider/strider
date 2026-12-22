@@ -32,6 +32,7 @@ import {
   type RealmEntry,
   removeCloseRequest,
   retireFrame,
+  settlePendingLoss,
   type State,
   type TargetEntry
 } from "./state.ts"
@@ -295,12 +296,15 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   if (main !== undefined) removeFrame(state, main, reason, evidence)
   dropPendingWhere(state, (pending) => pending.target.page === page || pending.target === page.target, true)
   for (const [key, undecided] of state.undecidedPauses) {
-    if (undecided.target.page === page || undecided.target === page.target) state.undecidedPauses.delete(key)
+    if (undecided.target.page !== page && undecided.target !== page.target) continue
+    state.undecidedPauses.delete(key)
+    settlePendingLoss(state, key)
   }
   for (const [key, waiting] of state.awaitingInitiator) {
     if (waiting.target.page !== page && waiting.target !== page.target) continue
     state.awaitingInitiator.delete(key)
     state.earlyHeaders.delete(key)
+    settlePendingLoss(state, key)
   }
   // A chain on a page that's gone carries nothing, whether or not its request reported an end
   for (const [key, carried] of state.carried) {

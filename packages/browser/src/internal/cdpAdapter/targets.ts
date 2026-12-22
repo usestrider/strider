@@ -70,6 +70,7 @@ import {
   placement,
   rendererGone,
   requestScope,
+  settlePendingLoss,
   settleWithoutWorkers,
   type State,
   type TargetEntry,
@@ -418,13 +419,16 @@ const dropTargetState = (
   }
   dropPendingWhere(state, (pending) => pending.target === target, true)
   for (const [key, undecided] of state.undecidedPauses) {
-    if (undecided.target === target) state.undecidedPauses.delete(key)
+    if (undecided.target !== target) continue
+    state.undecidedPauses.delete(key)
+    settlePendingLoss(state, key)
   }
   // A preflight still waiting for the request it precedes is never reported, nor are its events
   for (const [key, waiting] of state.awaitingInitiator) {
     if (waiting.target !== target) continue
     state.awaitingInitiator.delete(key)
     state.earlyHeaders.delete(key)
+    settlePendingLoss(state, key)
   }
   let droppedAttemptHold = false
   const surviving = new Set<TargetEntry>()
@@ -682,16 +686,12 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
   }
   // and for those it knows by id before registering them: a CORS preflight waiting for the fetch it names, and a
   // request whose Fetch pause came before its request event. Each starts marked when it is registered, as one with an
-  // early `ExtraInfo` does
+  // early `ExtraInfo` does, and the mark goes with its wait if it is never registered
   for (const table of [state.awaitingInitiator, state.pendingAttribution, state.undecidedPauses]) {
     for (const key of table.keys()) {
-      if (!key.startsWith(scoped) || state.requests.has(key)) continue
-      const early = state.earlyHeaders.get(key)
-      if (early !== undefined) early.unsure = true
-      else state.earlyHeaders.set(key, { extras: [], unsure: true })
+      if (key.startsWith(scoped) && !state.requests.has(key)) state.lostWhilePending.add(key)
     }
   }
-  while (state.earlyHeaders.size > 500) state.earlyHeaders.delete(state.earlyHeaders.keys().next().value!)
   target?.prefetchRedirects?.clear()
   if (target?.kind === "page" && target.page !== undefined) {
     state.control.sync(session, snapshot(state, target, target.page, false, false).pipe(Effect.scoped), crash)

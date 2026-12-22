@@ -40,6 +40,7 @@ import {
   requestKey,
   requestOfPause,
   resumeUndecided,
+  settlePendingLoss,
   type State,
   streamOwner,
   takePendingAttribution,
@@ -651,6 +652,7 @@ const precededBy = (state: State, target: TargetEntry, networkId: string) => {
     if (!named) continue
     state.awaitingInitiator.delete(key)
     for (const apply of waiting.events) apply()
+    settlePendingLoss(state, key)
   }
 }
 
@@ -683,6 +685,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         // the events that follow for its id find none
         dropPending(state, key)
         state.earlyHeaders.delete(key)
+        state.lostWhilePending.delete(key)
         if (!state.unreported.has(key)) state.unreported.set(key, new Set())
         if (state.unreported.size > 500) state.unreported.delete(state.unreported.keys().next().value!)
         // A pause that waited for this event goes on as it says
@@ -802,9 +805,11 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       if (early !== undefined) {
         state.earlyHeaders.delete(key)
         for (const extra of early.extras) assign(state, request, extra)
-        // Its scope's session lost events after the first: the rest may have been among them
+        // Its scope's session lost events after the first came: the rest may have been among them
         if (early.unsure) mayMissExtraInfo(state, request)
       }
+      // Its scope's session lost events while it waited to be registered: its `ExtraInfo` may have been among them
+      if (state.lostWhilePending.delete(key)) mayMissExtraInfo(state, request)
       precededBy(state, target, params.requestId)
       // A pause that waited for this event goes on as it says
       resumeUndecided(state, target, params.requestId)

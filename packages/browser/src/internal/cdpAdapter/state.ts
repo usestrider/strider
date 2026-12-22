@@ -564,11 +564,21 @@ export const withdrawHop = (state: State, attribution: Attribution | undefined, 
   attribution.request = undefined
 }
 
+/**
+ * Forgets that `key`'s scope lost events while it waited (`State.lostWhilePending`) once nothing waits under it:
+ * no CORS preflight, pause attribution or undecided pause.
+ */
+export const settlePendingLoss = (state: State, key: string) => {
+  if (state.awaitingInitiator.has(key) || state.pendingAttribution.has(key) || state.undecidedPauses.has(key)) return
+  state.lostWhilePending.delete(key)
+}
+
 /** Forgets every pending pause attribution under `key`, withdrawing each hop it named. */
 export const dropPending = (state: State, key: string, targetClosed = false) => {
   const queue = state.pendingAttribution.get(key)
   if (queue === undefined) return
   state.pendingAttribution.delete(key)
+  settlePendingLoss(state, key)
   for (const attribution of queue) withdrawHop(state, attribution, targetClosed)
 }
 
@@ -585,7 +595,10 @@ export const dropPendingEntry = (
   const index = queue.indexOf(attribution)
   if (index === -1) return
   queue.splice(index, 1)
-  if (queue.length === 0) state.pendingAttribution.delete(key)
+  if (queue.length === 0) {
+    state.pendingAttribution.delete(key)
+    settlePendingLoss(state, key)
+  }
   withdrawHop(state, attribution, targetClosed)
 }
 
@@ -602,8 +615,10 @@ export const dropPendingWhere = (
       if (predicate(attribution)) withdrawHop(state, attribution, targetClosed)
       else queue[write++] = attribution
     }
-    if (write === 0) state.pendingAttribution.delete(key)
-    else queue.length = write
+    if (write === 0) {
+      state.pendingAttribution.delete(key)
+      settlePendingLoss(state, key)
+    } else queue.length = write
   }
 }
 
@@ -906,9 +921,17 @@ export interface State extends Kit.Ending {
   readonly credentialsAttempted: Map<string, Map<string, TargetEntry | undefined>>
   /**
    * ExtraInfo that came before its request, by request key; a few hundred at most. `unsure` says the session that
-   * sent it has lost events since, so the request starts marked as possibly missing the rest (`mayMissExtraInfo`).
+   * sent it has lost events since it came, so the request starts marked as possibly missing the rest
+   * (`mayMissExtraInfo`).
    */
   readonly earlyHeaders: Map<string, { readonly extras: Array<ExtraInfo>; unsure: boolean }>
+  /**
+   * The keys of requests known only by id, waiting in `awaitingInitiator`, `pendingAttribution` or `undecidedPauses`,
+   * whose scope's session lost events while they waited: each starts marked as possibly missing its `ExtraInfo`
+   * when it is registered (`mayMissExtraInfo`). A key goes when its request registers or it leaves all three
+   * (`settlePendingLoss`), so it never marks a later request with the same key.
+   */
+  readonly lostWhilePending: Set<string>
   /**
    * The URLs of WebSockets created whose handshake hasn't been sent, by request key: `webSocketCreated` names it,
    * the handshake's request event doesn't. With each, the request id its handshake will have, which the socket's
@@ -1089,6 +1112,7 @@ export const make = (options: {
     bodyStreams: new Set(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
+    lostWhilePending: new Set(),
     webSocketUrls: new Map(),
     unreported: new Map(),
     undecidedPauses: new Map(),
@@ -1360,6 +1384,7 @@ export const resumeUndecided = (state: State, target: TargetEntry, networkId: st
   if (undecided === undefined) return
   state.undecidedPauses.delete(key)
   undecided.resume()
+  settlePendingLoss(state, key)
 }
 
 /**
@@ -1375,6 +1400,7 @@ export const markRequestEventGap = (state: State, target: TargetEntry) => {
     if (undecided.target !== target && undecided.target !== scope) continue
     state.undecidedPauses.delete(key)
     undecided.resume()
+    settlePendingLoss(state, key)
   }
 }
 
@@ -1390,6 +1416,7 @@ export const settleWithoutWorkers = (state: State, worker: TargetEntry) => {
     if (undecided.target !== scope || undecided.reason !== "worker") continue
     state.undecidedPauses.delete(key)
     undecided.resume()
+    settlePendingLoss(state, key)
   }
 }
 

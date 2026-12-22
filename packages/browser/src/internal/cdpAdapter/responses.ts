@@ -184,8 +184,9 @@ export const releaseIfExtraInfoMayBeMissing = (state: State, request: RequestEnt
  *   reported on the worker's session, but its `ExtraInfo` comes on its page's or frame's, so a loss on the worker's
  *   alone doesn't count. A request the worker announces after such a loss, whose request-phase `ExtraInfo` came
  *   before it (`State.earlyHeaders`), is marked as it is announced, as is a CORS preflight waiting for the fetch it
- *   names (`State.awaitingInitiator`) or a request whose Fetch pause came before its request event. A loss that discarded both before the worker
- *   announced it leaves nothing to tell, so that response waits for its eviction or the end of its frame or page.
+ *   names (`State.awaitingInitiator`) or a request whose Fetch pause came before its request event
+ *   (`State.lostWhilePending`). A loss that discarded both before the worker announced it leaves nothing to tell, so
+ *   that response waits for its eviction or the end of its frame or page.
  * - One whose redirect reserved `ExtraInfo`. A reused prefetch redirect can promise it and get none on the
  *   navigation's request ID. With a matching prior prefetch redirect, the adapter reserves neither phase for it.
  *   Otherwise the redirect can take the last hop's events, so the document is released at its load's end.
