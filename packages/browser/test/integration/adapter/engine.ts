@@ -5032,6 +5032,46 @@ i::before {
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Go"])
           }), timeout)
 
+        it.effect("aria-placeholder names a text field", () =>
+          Effect.gen(function*() {
+            const fields = ["text", "password", "number", "search", "tel", "email", "url"]
+              .map((type) =>
+                `<input data-t type="${type}" aria-placeholder="H">`
+              ).join("")
+            const { send } = yield* open(backend, `${fields}<textarea data-t aria-placeholder="H"></textarea>`)
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["H", "H", "H", "H", "H", "H", "H", "H"])
+          }), timeout)
+
+        it.effect("aria-placeholder comes after title and a non-empty placeholder", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<input data-t title="T" aria-placeholder="H"><input data-t placeholder="P" aria-placeholder="H">
+<input data-t aria-label="L" aria-placeholder="H"><input data-t placeholder="" aria-placeholder="H">
+<input data-t placeholder=" " aria-placeholder="H"><input data-t title=" " aria-placeholder="H">`
+            )
+            assert.deepStrictEqual(
+              namesOf(yield* send(marked)).map((name) =>
+                name.trim()
+              ),
+              ["T", "P", "L", "H", "", "H"]
+            )
+          }), timeout)
+
+        it.effect("neither placeholder names a control that isn't a text field", () =>
+          Effect.gen(function*() {
+            const hints = `placeholder="P" aria-placeholder="H"`
+            const inputs = ["checkbox", "radio", "date", "range", "color", "button"]
+              .map((type) =>
+                `<input data-t type="${type}" ${hints}>`
+              ).join("")
+            const { send } = yield* open(
+              backend,
+              `${inputs}<select data-t ${hints}><option>One</option></select><input data-t type="image" ${hints}>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", "", "", "", "", "", "", "Submit"])
+          }), timeout)
+
         it.effect("an implicit generic role takes an author's name, and an explicit one doesn't", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
