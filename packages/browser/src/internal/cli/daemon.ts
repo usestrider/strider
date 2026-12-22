@@ -224,44 +224,59 @@ const named = (daemon: Daemon, page: string | undefined): Effect.Effect<Readonly
  * Runs a tool call or command that may open pages, as the recorder's: an action acts on the page it names and on a
  * page it opens, from the moment the toolkit opens it, and the popups of those are its own; a segment's pages are
  * its placeholder's. The page it names is taken by id as it starts, and given to `effect`, so its step names that
- * page even if the name has passed to another by the time it's recorded.
+ * page even if the name has passed to another by the time it's recorded; so is the page the call gives the session,
+ * by the id the toolkit reports as it takes it. A page an action opens holds the step's place in the recording from
+ * the moment it opens, so the step that declares it comes before every other step that names it.
  */
 const recording = <A, E, R>(
   daemon: Daemon,
   kind: Recorder.Running["kind"] | undefined,
-  effect: (running: Recorder.Running | undefined, page: string | undefined) => Effect.Effect<A, E, R>,
+  effect: (
+    running: Recorder.Running | undefined,
+    page: string | undefined,
+    taken: () => string | undefined
+  ) => Effect.Effect<A, E, R>,
   page?: string | undefined
 ) =>
   Effect.flatMap(
     named(daemon, page),
-    (pages) =>
-      kind === undefined ? effect(undefined, pages[0]) : Effect.acquireUseRelease(
+    (pages) => {
+      let taken: string | undefined
+      const take = (id: string) => void (taken = id)
+      const run = (running: Recorder.Running | undefined) =>
+        effect(running, pages[0], () => taken).pipe(Effect.provideService(ToolkitImpl.Taken, take))
+      return kind === undefined ? run(undefined) : Effect.acquireUseRelease(
         Effect.sync(() => daemon.recorder.begin(kind, pages)),
         (running) =>
-          effect(running, pages[0]).pipe(
-            Effect.provideService(ToolkitImpl.Opened, (opened) => void running.pages.add(opened))
+          run(running).pipe(
+            Effect.provideService(ToolkitImpl.Opened, (opened) => {
+              running.pages.add(opened)
+              daemon.recorder.opening(running)
+            })
           ),
         (running) => Effect.sync(() => daemon.recorder.end(running))
       )
+    }
   )
 
-/** Records a successful tool call for `export test`, with the pages it declares and the popup waits it starts. */
+/**
+ * Records a successful tool call for `export test`, with the page it declares, by the id the toolkit reported as the
+ * call took it, and the popup waits it starts.
+ */
 const record = (
   daemon: Daemon,
   call: Tools.Call,
   outcome: unknown,
   target: string | undefined,
   running: Recorder.Running | undefined,
-  pageId: string | undefined
+  pageId: string | undefined,
+  taken: string | undefined
 ) => {
   const result = typeof outcome === "string" ? outcome : handleOf(outcome)
-  const id = (page: string | undefined) =>
-    page === undefined ? undefined : Option.getOrUndefined(daemon.session.named(page))?.id
   // A page newPage opened or control took, and a popup await collected, is declared by its step
-  const declared = call.tool === "newPage" || call.tool === "control"
-    ? id(result)
-    : call.tool === "await" && result !== undefined
-    ? id(/^popup (\S+),/.exec(result)?.[1])
+  const declared = call.tool === "newPage" || call.tool === "control" ||
+      (call.tool === "await" && result !== undefined && /^popup \S+,/.test(result))
+    ? taken
     : undefined
   daemon.recorder.record({ _tag: "Tool", ...call, target, result, pageId, resultId: declared }, running)
   if (declared !== undefined) daemon.recorder.declared(declared)
@@ -339,7 +354,7 @@ export const commands = (getDaemon: () => Daemon) => {
     return recording(
       getDaemon(),
       actions.has(name) ? "action" : undefined,
-      (running, pageId) => toolIn(call, present, running, pageId),
+      (running, pageId, taken) => toolIn(call, present, running, pageId, taken),
       pageOf(call)
     )
   }
@@ -347,7 +362,8 @@ export const commands = (getDaemon: () => Daemon) => {
     call: Tools.Call<K>,
     present: Present<K>,
     running: Recorder.Running | undefined,
-    pageId: string | undefined
+    pageId: string | undefined,
+    taken: () => string | undefined
   ) {
     const config = yield* root
     const started = performance.now()
@@ -373,7 +389,7 @@ export const commands = (getDaemon: () => Daemon) => {
     }
     const value = result.success
     const shown = yield* present(value.outcome)
-    record(getDaemon(), call, value.outcome, target, running, pageId)
+    record(getDaemon(), call, value.outcome, target, running, pageId, taken())
     if (config.json) {
       yield* Console.log(JSON.stringify({
         page,
@@ -1647,12 +1663,12 @@ const callAsModel = Effect.fnUntraced(function*<K extends Tools.ToolName>(
   return yield* recording(
     daemon,
     actions.has(tool) ? "action" : undefined,
-    (running, pageId) =>
+    (running, pageId, taken) =>
       Effect.gen(function*() {
         touch()
         const target = targetOf(daemon, call)
         const success = yield* callTool(daemon, call)
-        record(daemon, call, success.outcome, target, running, pageId)
+        record(daemon, call, success.outcome, target, running, pageId, taken())
         return yield* Schema.encodeEffect(Tools.schemas[tool].successSchema)(success).pipe(Effect.orDie)
       }).pipe(Effect.ensuring(Effect.sync(touch))),
     pageOf(call)

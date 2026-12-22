@@ -27,6 +27,10 @@ export interface Running {
   step: ExportTest.Step | undefined
   /** The popups given to it as it ran. */
   readonly popups: Array<ExportTest.Opened>
+  /** Where its step goes, held from the moment it opened the page its step declares. */
+  slot: number | undefined
+  /** In what order it started, which orders two steps holding the same place. */
+  readonly order: number
 }
 
 export interface Recorder {
@@ -34,7 +38,12 @@ export interface Recorder {
   readonly steps: ReadonlyArray<ExportTest.Step>
   /** A command starts that may open pages, acting on `pages`, by id. */
   readonly begin: (kind: Running["kind"], pages?: Iterable<string>) => Running
-  /** Records a step: `running`'s own, when it's given. */
+  /**
+   * A command `begin` started opened the page its step declares: its step goes here, before any step recorded later
+   * that names the page, and nowhere if it fails.
+   */
+  readonly opening: (running: Running) => void
+  /** Records a step: `running`'s own, when it's given, in the place it holds. */
   readonly record: (step: ExportTest.Step, running?: Running) => void
   /** A command `begin` started ends, with the step it recorded, if it succeeded. */
   readonly end: (running: Running) => void
@@ -63,6 +72,7 @@ export const make = (): Recorder => {
     step: ExportTest.Step | undefined
   }
   let ended = 0
+  let started = 0
   /** By page id, the last action that acted on the page. */
   const acted = new Map<string, Ended>()
   /** The last segment to end, which may have acted on any page. */
@@ -82,12 +92,31 @@ export const make = (): Recorder => {
   return {
     steps,
     begin: (kind, pages = []) => {
-      const each: Running = { kind, pages: new Set(pages), step: undefined, popups: [] }
+      const each: Running = {
+        kind,
+        pages: new Set(pages),
+        step: undefined,
+        popups: [],
+        slot: undefined,
+        order: started++
+      }
       running.push(each)
       return each
     },
+    opening: (each) => {
+      if (each.slot === undefined) each.slot = steps.length
+    },
     record: (step, by) => {
-      steps.push(step)
+      const slot = by?.slot
+      if (slot === undefined) steps.push(step)
+      else {
+        steps.splice(slot, 0, step)
+        // The places after it move down one; of two holding the same place, the one that started first goes first
+        for (const each of running) {
+          if (each === by || each.slot === undefined) continue
+          if (each.slot > slot || (each.slot === slot && each.order > by!.order)) each.slot++
+        }
+      }
       if (by !== undefined) by.step = step
     },
     end: (each) => {
