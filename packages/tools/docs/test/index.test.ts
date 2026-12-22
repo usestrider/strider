@@ -83,6 +83,26 @@ export const read = (): number => 2
  * @since 0.1.0
  */
 export type Unreadable = { readonly why: "gone" | "late" }
+
+/**
+ * A host's URL.
+ *
+ * @category constructors
+ * @since 0.1.0
+ */
+export const host = (value: string) => URL.parse(\`https://\${value}\`) // the URL, or null
+
+/**
+ * Settings.
+ *
+ * @category models
+ * @since 0.1.0
+ */
+export type Settings = {
+  // the timeout, in milliseconds
+  readonly timeout: number /* never negative */
+  readonly base: "https://example.org/*"
+}
 `,
   "src/proto/index.ts": `export * as Alpha from "./Alpha.ts"\nexport * as Beta from "./Beta.ts"\n`,
   "src/proto/Alpha.ts":
@@ -133,7 +153,20 @@ describe("INDEX.md", () => {
   })
 
   it("preserves a URL literal in a tagged method parameter", () => {
-    expect(written).toContain('  - `options.visit?(url: "https://example.org"): void` (experimental)\n')
+    expect(written).toContain("  - `options.visit?(url: \"https://example.org\"): void` (experimental)\n")
+  })
+
+  it("keeps a // inside a template literal and a quoted type", () => {
+    expect(written).toContain("- `const host = (value: string) => URL.parse(`https://${value}`)` (unstable)\n")
+    expect(written).toContain(
+      "- `const render: (options: { format?(value: number): string visit?(url: \"https://example.org\"): void }) => string` (unstable)\n"
+    )
+  })
+
+  it("removes real comments but not a comment-like string", () => {
+    expect(written).toContain(
+      "- `type Settings = { readonly timeout: number readonly base: \"https://example.org/*\" }` (unstable)\n"
+    )
   })
 
   it("shows a deprecation with its version and replacement", () => {
