@@ -8735,6 +8735,7 @@ describe("CdpAdapter headers of a document response", () => {
   for (const outcome of ["failed", "finished"] as const) {
     for (
       const [gap, when] of [
+        ["page", "before the request"],
         ["page", "before the response"],
         ["worker", "before the response"],
         ["worker", "after the load ended"]
@@ -8755,6 +8756,15 @@ describe("CdpAdapter headers of a document response", () => {
           state.targets.set(worker.session, worker)
           const handlers = Network.register(Kit.handlers<State.Event>())
           const event = { state, target: worker, received: 0 }
+          if (when === "before the request") {
+            // Both ExtraInfo events can precede the worker's request. Only the first survived this gap.
+            handlers.apply("Network.requestWillBeSentExtraInfo", sentAs({ Accept: "*/*" }), {
+              state,
+              target,
+              received: 0
+            })
+            Targets.lost(state, target.session)
+          }
           handlers.apply("Network.requestWillBeSent", {
             ...sent(landed.response.url),
             loaderId: "",
