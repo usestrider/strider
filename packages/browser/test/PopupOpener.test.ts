@@ -94,19 +94,35 @@ const folded = Effect.fnUntraced(function*() {
     origin: { _tag: "Created" },
     url: "about:blank" as Url.Url
   })
-  const addPopup = fold.sink({
-    _tag: "PageAdded",
-    page: popupId,
-    context: contextId,
-    kind: "popup",
-    origin: { _tag: "Opened", opener: Option.some(openerId) },
-    url: "about:blank" as Url.Url
-  })
+  const addPopupFrom = (id: Target.NavigableId) =>
+    fold.sink({
+      _tag: "PageAdded",
+      page: popupId,
+      context: contextId,
+      kind: "popup",
+      origin: { _tag: "Opened", opener: Option.some(id) },
+      url: "about:blank" as Url.Url
+    })
   const end = (id: Target.NavigableId, reason: Target.CloseReason) =>
     fold.sink({ _tag: "NavigableRemoved", navigable: id, reason, evidence: "test" })
   const removeContext = fold.sink({ _tag: "UserContextRemoved", context: contextId })
   const entry = (id: Target.NavigableId) => Option.getOrThrow(fold.page(id))
-  return { fold, runtime, openerId, popupId, addOpener, addPopup, end, removeContext, entry }
+  const frameId = "opener-frame" as Target.NavigableId
+  const addFrame = fold.sink({ _tag: "FrameAdded", frame: frameId, parent: openerId, page: openerId })
+  return {
+    fold,
+    runtime,
+    openerId,
+    popupId,
+    frameId,
+    addFrame,
+    addOpener,
+    addPopup: addPopupFrom(openerId),
+    addPopupFrom,
+    end,
+    removeContext,
+    entry
+  }
 })
 
 // Whether the popup's entry still reaches the opener's: through `opener` itself, or one object it holds
@@ -129,6 +145,33 @@ describe("Popup.opener, folded from facts", () => {
       const given = Handles.page(opener.value).entry
       assert.strictEqual(given.id, openerId)
       assert.strictEqual((yield* Deferred.await(given.closed))._tag, "PageCrashed")
+    }))
+
+  it.effect("names the frame's page after its crash removed its frames deepest first", () =>
+    Effect.gen(function*() {
+      const { addFrame, addOpener, addPopupFrom, end, entry, frameId, openerId, popupId, runtime } = yield* folded()
+      yield* addOpener
+      yield* addFrame
+      const crashed = new Target.PageCrashed({})
+      yield* end(frameId, crashed)
+      yield* end(openerId, crashed)
+      yield* addPopupFrom(frameId)
+      const opener = yield* Popup.opener(runtime.observed(entry(popupId)))
+      assert(Option.isSome(opener), "the popup lost the page of its crashed opener frame")
+      assert.strictEqual(Handles.page(opener.value).entry.id, openerId)
+    }))
+
+  it.effect("inherits its opener's owner when the opening frame is reported after the popup", () =>
+    Effect.gen(function*() {
+      const { addFrame, addOpener, addPopupFrom, entry, fold, frameId, openerId, popupId } = yield* folded()
+      yield* addOpener
+      const owner = yield* Effect.scope
+      yield* fold.own(entry(openerId), owner)
+      yield* addPopupFrom(frameId)
+      yield* addFrame
+      const popup = entry(popupId)
+      assert.strictEqual(popup.opener?.page, entry(openerId))
+      assert.strictEqual(Option.getOrUndefined(popup.state.getUnsafe().owner), owner)
     }))
 
   it.effect("keeps no reference to an opener that closed normally", () =>
