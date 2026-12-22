@@ -11829,7 +11829,7 @@ describe("BiDi adopted popup openers", () => {
       assert.strictEqual(state.reservedIds.size, 0)
       const opener = Option.getOrThrow(fold.page(page.id))
       assert.strictEqual(entries[0]!.opener, undefined)
-      for (const entry of entries.slice(1)) assert.strictEqual(entry.opener, opener)
+      for (const entry of entries.slice(1)) assert.strictEqual(entry.opener?.page, opener)
     })))
 
   it.effect("resolves an iframe opener to its page when the popup is listed first", () =>

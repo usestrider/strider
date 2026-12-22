@@ -315,8 +315,14 @@ export const make = Effect.fnUntraced(function*(options: {
     const waiting = awaitingOpener.get(id)
     if (waiting === undefined) return
     awaitingOpener.delete(id)
-    for (const popup of waiting) popup.opener = opener
+    for (const popup of waiting) popup.opener = opener.asOpener
   }
+  // Crashed pages, by their id and their frames' ids, until their context ends: a popup the backend adds after its
+  // opener crashed still names it, and a crashed opener is given until its context ends
+  const crashed = new Map<Target.NavigableId, Model.PageEntry>()
+  // The page that opened a popup, by the opener id the backend gave: a live page, the page of a live frame, or a
+  // crashed page whose context lives
+  const openerOf = (id: Target.NavigableId) => pages.get(id) ?? frames.get(id) ?? crashed.get(id)
   const documents = new Map<Target.DocumentId, Model.DocumentEntry>()
   const navigations = NetworkIndex.bounded<PageNavigation.Id, Model.NavigationEntry>(maxNavigations)
   // A page's navigations and its frames', from their start to their end: where they went, for the event
@@ -909,6 +915,10 @@ export const make = Effect.fnUntraced(function*(options: {
       }
     }
     pages.delete(page.id)
+    const crash = reason._tag === "PageCrashed"
+    if (crash) crashed.set(page.id, page)
+    // A page that ends other than by crashing is never given as an opener again
+    else page.asOpener.page = undefined
     page.contextEntry.storageSources?.origins.delete(page.id)
     if (page.opener === undefined && Option.isSome(page.openerId)) {
       const waiting = awaitingOpener.get(page.openerId.value)
@@ -928,6 +938,7 @@ export const make = Effect.fnUntraced(function*(options: {
       if (owner !== page) continue
       closing.add(frame)
       frames.delete(frame)
+      if (crash) crashed.set(frame, page)
       page.contextEntry.storageSources?.origins.delete(frame)
     }
     forgetProgress((navigable) => closing.has(navigable))
@@ -1009,6 +1020,12 @@ export const make = Effect.fnUntraced(function*(options: {
     entry.timings?.clear()
     entry.sizes?.clear()
     contexts.delete(entry.id)
+    // Its crashed pages are no longer given as openers
+    for (const [id, page] of crashed) {
+      if (page.contextEntry !== entry) continue
+      crashed.delete(id)
+      page.asOpener.page = undefined
+    }
     yield* update(contextList, (list) => list.filter((each) => each !== entry))
     for (const hop of hops.values()) {
       if (Option.isSome(hop.context) && hop.context.value === entry) Deferred.doneUnsafe(hop.sentKnown, Effect.void)
@@ -1132,8 +1149,12 @@ export const make = Effect.fnUntraced(function*(options: {
             ? Option.flatMap(fact.origin.opener, (id) => Option.fromNullishOr(pages.get(id)))
             : Option.none()
           const openerId = fact.origin._tag === "Created" ? Option.none<Target.NavigableId>() : fact.origin.opener
-          // Owned with its opener, released by the scope that acquired it (CONCEPTS.md §3)
-          const owner = Option.flatMap(opener, (page) => page.state.getUnsafe().owner)
+          // A popup a frame opened names that frame's page; one added after its opener crashed names the crashed
+          // page, though it isn't reported on that page's popups, which ended with it
+          const openerPage = Option.isSome(openerId) ? openerOf(openerId.value) : undefined
+          // Owned with its opener, released by the scope that acquired it (CONCEPTS.md §3), whichever of the
+          // opener's crash and the popup's addition the backend reported first
+          const owner = openerPage === undefined ? Option.none<Scope.Scope>() : openerPage.state.getUnsafe().owner
           const entry: Model.PageEntry = {
             execution: Execution.ordinary,
             id: fact.page,
@@ -1176,9 +1197,10 @@ export const make = Effect.fnUntraced(function*(options: {
               connection: Events.make(target, cap)
             },
             openerId,
-            // A popup a frame opened names that frame's page
-            opener: Option.isSome(openerId) ? pages.get(openerId.value) ?? frames.get(openerId.value) : undefined
+            opener: openerPage?.asOpener,
+            asOpener: { page: undefined }
           }
+          entry.asOpener.page = entry
           pages.set(fact.page, entry)
           if (entry.opener === undefined && Option.isSome(openerId)) {
             const waiting = awaitingOpener.get(openerId.value)
