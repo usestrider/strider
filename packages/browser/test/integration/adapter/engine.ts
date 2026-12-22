@@ -2774,6 +2774,57 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(long, short)
           }), timeout)
 
+        it.effect("reaches explicit points at the last offsets of a fractional scroll range", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div style="position:fixed;left:calc(100vw - 1px);top:10px;width:402px;height:60px;overflow:clip">
+                <div id="box" style="height:30px;overflow:hidden;transform-origin:0 0">
+                  <div id="go" style="height:60px"></div>
+                </div>
+              </div>`
+            )
+            // Only the first viewport pixel of the box is visible. With skew, the box's bounding width
+            // overestimates how much a scroll step moves the point, so the initial estimate can round to zero.
+            const setOffset = (offset: number) =>
+              call(`() => { document.getElementById("box").scrollLeft = ${offset} }`, [])
+            const request = point(0)
+            const outcomes: Array<string> = []
+            const fixtures = [
+              // Both widths round to 101, though the box can scroll horizontally.
+              { box: 100.5, content: 101.125, zoom: 2, skew: 0, inside: 100, x: 1.5 },
+              // The reported range is one. The visible position is at the native endpoint beyond it.
+              { box: 100.5, content: 102.125, zoom: 2, skew: 88, inside: 100, x: 3.25 },
+              // The native endpoint crosses the interval. The last whole offset before it is inside.
+              { box: 100.375, content: 102.625, zoom: 4, skew: 89.6, inside: 2, x: 8.5 }
+            ]
+            for (const fixture of fixtures) {
+              yield* call(
+                `() => {
+                  const box = document.getElementById("box")
+                  box.style.width = "${fixture.box}px"
+                  box.style.zoom = "${fixture.zoom}"
+                  box.style.transform = "skewX(${fixture.skew}deg)"
+                  document.getElementById("go").style.width = "${fixture.content}px"
+                }`,
+                []
+              )
+              const action = () =>
+                send({
+                  ...request,
+                  checks: { ...request.checks, receivesPointer: false },
+                  action: { _tag: "Point", position: { x: fixture.x, y: 0.01 }, guard: false }
+                })
+              yield* setOffset(fixture.inside)
+              const reachable = yield* action()
+              assert(reachable._tag === "Ready", JSON.stringify({ fixture, reachable }))
+              yield* setOffset(0)
+              const response = yield* action()
+              outcomes.push(response._tag === "NotReady" ? response.reason._tag : response._tag)
+            }
+            assert.deepStrictEqual(outcomes, ["Ready", "Ready", "Ready"])
+          }), timeout)
+
         it.effect("reaches an explicit point across adjacent scroll snap positions", () =>
           Effect.gen(function*() {
             const { call, send } = yield* open(
