@@ -4,6 +4,7 @@
  */
 import { assert, describe, it } from "@effect/vitest"
 import * as Option from "effect/Option"
+import * as NodePath from "node:path"
 import * as Paths from "../src/internal/paths.ts"
 
 describe("Paths.hostRules", () => {
@@ -84,6 +85,64 @@ describe("Paths.within", () => {
       assert.strictEqual(Paths.within("/tmp/a", "/tmp/a/./b/../c", rules), "c")
       assert.strictEqual(Paths.within("/tmp/a", "../b", rules), undefined)
       assert.strictEqual(Paths.within("/tmp/a", "/tmp/ab", rules), undefined)
+    }
+  })
+})
+
+describe("Paths, against Node's path", () => {
+  const samples = [
+    "",
+    ".",
+    "/",
+    "//",
+    "///",
+    "\\",
+    "\\\\",
+    "logo.png",
+    "a/",
+    "a//",
+    "a/b",
+    "a\\b",
+    "/tmp",
+    "/tmp/",
+    "/tmp/bodies/",
+    "/tmp/bodies//",
+    "/tmp/out\\trace.zip",
+    "//server/share",
+    "//server/share/",
+    "//server/share/x",
+    "\\\\server\\share",
+    "\\\\server\\share\\",
+    "\\\\server\\share\\x\\y",
+    "\\\\server",
+    "\\\\server\\",
+    "\\recordings",
+    "\\recordings\\trace.zip",
+    "C:",
+    "C:x",
+    "C:x\\y",
+    "C:\\",
+    "C:/",
+    "C:\\trace.zip",
+    "C:\\out\\trace.zip\\"
+  ]
+  const platforms = [["posix", NodePath.posix], ["win32", NodePath.win32]] as const
+
+  it("gives each sample the directory, name, and absoluteness Node does", () => {
+    for (const [rules, node] of platforms) {
+      for (const path of samples) {
+        assert.strictEqual(Paths.dirname(path, rules), node.dirname(path), `${rules} dirname ${JSON.stringify(path)}`)
+        assert.strictEqual(
+          Paths.basename(path, rules),
+          node.basename(path),
+          `${rules} basename ${JSON.stringify(path)}`
+        )
+        assert.strictEqual(
+          Paths.absoluteOn(path, rules),
+          node.isAbsolute(path),
+          `${rules} isAbsolute ${JSON.stringify(path)}`
+        )
+      }
     }
   })
 })
