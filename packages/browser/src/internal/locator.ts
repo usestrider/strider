@@ -3627,6 +3627,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 }
                 return "armed" as const
               })
+            // The frame of a guard the round armed, from the round until `perform`, whose own error handling takes
+            // it over: a failure in between awaits its removal, as `perform`'s does
+            let armedFrame: Target.NavigableId | undefined
             return yield* Effect.gen({ self: this }, function*() {
               const answer = yield* round(
                 Runtime.roundCap(record.left()),
@@ -3653,6 +3656,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 if (answer._tag === "Navigating") navigatingFrame = answer.frame
                 return "again" as const
               }
+              armedFrame = sourceFrameOf(answer.routed)
               const again = yield* settle(answer).pipe(
                 // A guard the round armed comes off when the point outside its frame wasn't ready
                 Effect.tap((ready) =>
@@ -3697,6 +3701,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               }
               unconfirmed = sentInput
               const sourceFrame = sourceFrameOf(again.value.routed)
+              armedFrame = undefined
               const done = yield* perform(again.value.response, {
                 send: send(again.value),
                 sourceFrame,
@@ -3750,6 +3755,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               record.observe(done.retry)
               return "again" as const
             }).pipe(
+              Effect.onError((cause) =>
+                armedFrame !== undefined && armedDoc !== undefined && !Cause.hasInterruptsOnly(cause)
+                  ? disarmBeforeRetry(armedFrame)
+                  : Effect.void
+              ),
               Effect.ensuring(Effect.gen({ self: this }, function*() {
                 const doc = armedDoc
                 armedDoc = undefined
