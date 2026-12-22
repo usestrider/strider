@@ -1518,6 +1518,38 @@ describe("strider export test's recorder", () => {
       click
     ])
   })
+  it("leaves unattached a popup seen late under a name a page closed after the command it'd go to", () => {
+    const recorder = Recorder.make()
+    recorder.declared("A")
+    const clicking = recorder.begin("action", ["A"])
+    recorder.record(click, clicking)
+    recorder.end(clicking)
+    recorder.closed({ id: "C", name: "p2" })
+    // Given to the click, it would be declared before the closed page's last statements, in its place
+    recorder.popup({ id: "D", name: "p2", opener: "A", openerName: "shop" })
+    assert.deepStrictEqual(recorder.steps, [click, { _tag: "Closed", page: "p2" }])
+  })
+
+  it("records a closed page held back by a command before a step that gives its name to another page", () => {
+    const opened: ReadonlyArray<ExportTest.Step> = [
+      { _tag: "NewPage", page: "p2", url: undefined },
+      { _tag: "Rename", from: "shop", to: "p2" },
+      { _tag: "Tool", tool: "newPage", params: { name: "p2" }, target: undefined, result: undefined },
+      { _tag: "Tool", tool: "newPage", params: {}, target: undefined, result: "p2" },
+      { _tag: "Tool", tool: "control", params: { tab: "0" }, target: undefined, result: "p2" }
+    ] as ReadonlyArray<ExportTest.Step>
+    for (const step of opened) {
+      const recorder = Recorder.make()
+      const closing = recorder.begin("action", ["C"])
+      recorder.closed({ id: "C", name: "p2" })
+      // Another command, at once, gives the name to a page
+      recorder.record(step)
+      recorder.record(click, closing)
+      recorder.end(closing)
+      assert.deepStrictEqual(recorder.steps, [{ _tag: "Closed", page: "p2" }, step, click], step._tag)
+    }
+  })
+
 })
 
 describe("CLI artifact names", () => {
