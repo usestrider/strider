@@ -3359,9 +3359,11 @@ export const declarations = (
               const outcome = yield* Effect.flip(page.goto(`${origin}/auth`).pipe(Deadline.within("2 seconds")))
               if (Deadline.isTimeout(outcome)) {
                 assert.include(outcome.message, `navigating to "${origin}/auth"`)
-                assert.strictEqual(
-                  Option.getOrUndefined(outcome.hint),
-                  "The navigation had no outcome before the deadline"
+                // The browser holds the challenged request and reports no response for it
+                assert.match(
+                  Option.getOrElse(outcome.hint, () =>
+                    ""),
+                  /^The navigation's request to "[^"]*\/auth" was sent \d+ ms before the deadline, and no response came$/
                 )
               } else {
                 assert(Page.isPageError(outcome) && outcome.reason._tag === "NavigationFailed", String(outcome))
