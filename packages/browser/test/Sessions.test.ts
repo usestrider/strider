@@ -1250,6 +1250,33 @@ describe("strider export test", () => {
       "page lost, which no command the test repeats opened"
     ])
   })
+
+  it("names the page an evaluation ran on in its placeholder, declaring it from the popup wait that gives it", () => {
+    const { placeholders, text } = ExportTest.render({
+      name: "shop",
+      browser: launched,
+      secrets: {},
+      state: undefined,
+      steps: [
+        { _tag: "NewPage", page: "main", url: undefined },
+        tool("next", { page: "main", event: "popup" }, "w1"),
+        open("main"),
+        { _tag: "Popup", page: "p1", wait: "w1" },
+        // The evaluation is the only step that names the popup
+        { _tag: "Eval", page: "p1", pages: ["p2"] }
+      ]
+    })
+    assert.include(
+      text,
+      [
+        `        yield* main.getByRole("button", { name: "Open", exact: true }).click()`,
+        `        const p1 = yield* w1`,
+        `        // TODO strider eval on p1: restore browser evaluation and its side effects; source omitted for capture`,
+        ``
+      ].join("\n")
+    )
+    assert.deepStrictEqual(placeholders, ["strider eval on p1: restore browser evaluation and its side effects"])
+  })
 })
 
 describe("strider export test's recorder", () => {

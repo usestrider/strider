@@ -791,7 +791,7 @@ ${expressionSource}
               const before = new Set((yield* daemon.session.pages).map((each) => each.page.id))
               const ran = yield* Effect.exit(mainWorld ? page.evaluateInMainWorld(fn) : page.evaluate(fn))
               const pages = (yield* daemon.session.pages).filter((each) => !before.has(each.page.id))
-              daemon.recorder.record({ _tag: "Eval", pages: pages.map((each) => each.name) }, running)
+              daemon.recorder.record({ _tag: "Eval", page: name, pages: pages.map((each) => each.name) }, running)
               for (const each of pages) daemon.recorder.declared(each.page.id)
               return yield* ran
             }))

@@ -417,6 +417,6 @@ with reason `NotSerializable`. Only refusals by the later shared result encoder 
 
 Evaluation can change the page, start requests, or open popups. A later failure does not undo those effects.
 Named secrets are concealed with local capture; strict capture masks arbitrary results and failure details.
-Strict capture masks output, not execution. Export records a marked placeholder for evaluation, including
-evaluation that throws after side effects; restore its code by hand. Source text and file paths are omitted
+Strict capture masks output, not execution. Export records a marked placeholder for evaluation, naming the page it ran on,
+including evaluation that throws after side effects; restore its code by hand. Source text and file paths are omitted
 from result and export metadata.
