@@ -12,7 +12,7 @@ const { declaration: d } = Astro.props
 
 {
   d.deprecated !== undefined && (
-    <p class="mt-2 font-sans text-[0.9rem]">
+    <p class="release-notice mt-2 font-sans text-[0.9rem]">
       <span class="label mr-2">Deprecated{d.deprecated.since !== undefined && ` since ${d.deprecated.since}`}</span>
       <Fragment set:html={d.deprecated.html} />
     </p>
@@ -20,7 +20,7 @@ const { declaration: d } = Astro.props
 }
 {
   d.openOutput !== undefined && d.openOutput !== "" && (
-    <p class="mt-2 font-sans text-[0.9rem]">
+    <p class="release-notice mt-2 font-sans text-[0.9rem]">
       <a class="label mr-2" href={`${versioningPage}#open-outputs`}>Open output</a>
       <Fragment set:html={d.openOutput} />
     </p>
@@ -28,7 +28,7 @@ const { declaration: d } = Astro.props
 }
 {
   d.effectTypes !== undefined && d.effectTypes !== "" && (
-    <p class="mt-2 font-sans text-[0.9rem]">
+    <p class="release-notice mt-2 font-sans text-[0.9rem]">
       <a class="label mr-2" href={`${versioningPage}#unstable-effect-types`}>Unstable Effect types</a>
       <Fragment set:html={d.effectTypes} />
     </p>
