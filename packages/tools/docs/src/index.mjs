@@ -90,9 +90,9 @@ export const index = (root) => {
           t.members.flatMap((m) => {
             const tagged = notes(m, moduleStability, true)
             if (tagged === "" || m.name === undefined) return []
-            const type = m.type === undefined ? "" : `: ${cut(squash(m.type.getText(sf)), 140)}`
-            const optional = m.questionToken === undefined ? "" : "?"
-            return [`${p.name.getText(sf)}.${m.name.getText(sf)}${optional}${type}\`${tagged}`]
+            // The option as declared, a property's type or a method's whole signature, without its modifiers
+            const text = cut(squash(m.getText(sf)).replace(/;$/, "").replace(/^readonly\s+/, ""), 160)
+            return [`${p.name.getText(sf)}.${text}\`${tagged}`]
           })
         )
       })
@@ -178,7 +178,11 @@ export const index = (root) => {
               members: optionLines(sf, fn, moduleStability)
             })
           } else if (d.initializer) {
-            out.push({ ...meta, line: `const ${name} = ${cut(squash(d.initializer.getText(sf)), 200)}`, members: [] })
+            out.push({
+              ...meta,
+              line: `const ${name} = ${cut(squash(d.initializer.getText(sf)), 200)}`,
+              members: optionLines(sf, d.initializer, moduleStability)
+            })
           }
         }
       }
