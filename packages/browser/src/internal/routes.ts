@@ -254,7 +254,7 @@ const changedTo = (
         const read = yield* sentBody(changed.body, preset)
         body = read.bytes
         const stated = Object.keys(changed.headers).some((name) => name.toLowerCase() === "content-type")
-        const contentType = read.contentType ?? changed.body.contentType
+        const contentType = changed.body.contentType ?? read.contentType
         request = HttpClientRequest.makeWith(
           changed.method,
           changed.url,
