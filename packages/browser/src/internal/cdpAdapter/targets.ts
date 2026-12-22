@@ -1211,11 +1211,11 @@ const watchOnce = (state: State, target: TargetEntry): Effect.Effect<boolean> =>
 // redundant, so it stays attached.
 //
 // Installed before the worker's script where it can be, so the script's own listeners, which may stop the event's
-// propagation, come after it. The expression is a non-strict IIFE passed top-level `this` with zero free identifiers:
-// V8's pause before the script (`beforeScriptExecution`, or a breakpoint at its first position) runs after
-// `GlobalDeclarationInstantiation`, when top-level `const`/`let`/`class` bindings already exist uninitialized in the
-// global lexical environment and top-level hoisted `function` declarations have already overwritten configurable own
-// properties on the global object. Capturing `Object` from `{}.__proto__`,
+// propagation, come after it; on a worker another client may hold, which gets no breakpoint, only after its script's
+// top level. The expression is a non-strict IIFE passed top-level `this` with zero free identifiers:
+// V8's `beforeScriptExecution` pause runs after `GlobalDeclarationInstantiation`, when top-level `const`/`let`/`class`
+// bindings already exist uninitialized in the global lexical environment and top-level hoisted `function` declarations
+// have already overwritten configurable own properties on the global object. Capturing `Object` from `{}.__proto__`,
 // the `ServiceWorker` and `EventTarget` methods from `g.serviceWorker`'s prototype chain, and a bound
 // `Function.prototype.call` avoids unqualified global lookups and stays immune to both pre-pause shadowing and
 // post-pause poisoning of `Function.prototype.{call,apply,bind}`, `Reflect.apply`, `ServiceWorker.prototype.state`,
