@@ -75,8 +75,12 @@ Failures export one ZIP per context under `directory/context-N/traceFileName(inf
 binding returns. Successful callbacks retain no archives. A failing scope stages its trace before cleanup;
 a callback that recovers deletes the staged archive. Keep the binding inside the scope owning the targets for
 export before cleanup; targets whose scopes already succeeded and closed are exported from retained recordings
-if the callback later fails. Tracing failures warn and preserve the test result. Existing/default/reclaimed
-contexts, failures outside the bound effect, and hard process termination are outside automatic capture.
+if the callback later fails. Tracing failures warn and preserve the test result. The adapter loads Browser's
+`Trace` module only when it first records a context, and only on the Browser versions it was tested with (the same
+major and minor as the version it was built with, and not lower); otherwise it logs one warning per test file (per
+worker when Vitest's `isolate` is off), `VitestBrowser: failure tracing is unavailable`, with the reason, and tests
+run untraced. Existing/default/reclaimed contexts, failures outside the bound effect, and hard process termination
+are outside automatic capture.
 
 `TestRun.TestInfo.repeat` is the zero-based repetition, separate from the retry attempt. Constructors and
 decoding default it to zero when omitted. Bind every retry and repeat with `withTest(context)` to capture
