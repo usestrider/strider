@@ -824,6 +824,21 @@ export const make = Effect.fnUntraced(function*(options: {
   }
 
   /**
+   * Whose a request event or a paused request is: the page the backend names for a request whose initiator names
+   * no frame; else, for an unattributed request, the context it names; else its initiator's owner.
+   */
+  const ownerOfReported = (
+    request: NetworkRequest.NetworkRequest,
+    page: Target.NavigableId | undefined,
+    context: UserContext.Id | undefined
+  ): Model.Owner =>
+    page !== undefined
+      ? ownerOfPage(pageOf(page))
+      : request.initiator._tag === "Unattributed" && context !== undefined
+      ? { page: Option.none(), context: Option.fromNullishOr(contexts.get(context)) }
+      : ownerOfRequest(request)
+
+  /**
    * Where a kept hop's events belong now: its initiator's owner, or for an unattributed request, the context its
    * request event named, which nothing later changes.
    */
@@ -1216,11 +1231,7 @@ export const make = Effect.fnUntraced(function*(options: {
           if (initiator._tag === "Document" && Option.isSome(initiator.navigation)) {
             navigationHops.add(fact.request.hop)
           }
-          const owner = fact.page !== undefined
-            ? ownerOfPage(pageOf(fact.page))
-            : fact.request.initiator._tag === "Unattributed" && fact.context !== undefined
-            ? { page: Option.none(), context: Option.fromNullishOr(contexts.get(fact.context)) }
-            : ownerOfRequest(fact.request)
+          const owner = ownerOfReported(fact.request, fact.page, fact.context)
           if (Option.isSome(owner.context)) {
             const listener = owner.context.value.storageSources
             if (listener !== undefined) {
@@ -1460,7 +1471,7 @@ export const make = Effect.fnUntraced(function*(options: {
           // Who decides is chosen now, in order with the registrations folded before it
           if (fact.subject._tag === "PausedRequest") {
             const paused = fact.subject
-            const owner = ownerOfRequest(paused.request)
+            const owner = ownerOfReported(paused.request, paused.page, paused.context)
             const routes = [
               ...(Option.isSome(owner.page) ? [...owner.page.value.state.getUnsafe().routes].reverse() : []),
               ...(Option.isSome(owner.context) ? [...owner.context.value.state.getUnsafe().routes].reverse() : [])

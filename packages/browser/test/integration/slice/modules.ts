@@ -2496,10 +2496,11 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
-      // Chromium pauses a keepalive request's redirect even after the frame that sent it has detached
+      // Chromium pauses a keepalive request's redirect even after the frame that sent it has detached; Firefox 158
+      // sends no request for a keepalive fetch started by a removed iframe's pagehide handler
       if (name === "Chromium") {
         it.effect(
-          "names no frame but the removed one on a routed redirect paused after its frame is removed",
+          "names no frame on a routed redirect paused after its frame is removed",
           () =>
             Effect.gen(function*() {
               const { origin, url } = yield* fixture((origin) => {
@@ -2515,9 +2516,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 const page = yield* SharedContext.newPage
                 yield* page.goto(url)
                 yield* Expect.toBeAttached(page.frame(page.locator("iframe")).locator("script"))
-                const top = yield* page.frames
-                const iframe = top.children[0]
-                assert.isDefined(iframe)
+                assert.lengthOf((yield* page.frames).children, 1)
                 const removed = yield* Deferred.make<void>()
                 const routed = yield* Deferred.make<NetworkRequest.NetworkRequest>()
                 // The keepalive request's first hop is held until the iframe is gone, so its redirect pauses after it
@@ -2533,12 +2532,11 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 assert.lengthOf((yield* page.frames).children, 0)
                 yield* Deferred.succeed(removed, undefined)
                 const paused = yield* Deferred.await(routed)
-                assert.notStrictEqual(
-                  Option.getOrUndefined(NetworkRequest.frame(paused)),
-                  top.id,
-                  "the redirect, sent by the removed iframe, doesn't name the page's main frame"
+                assert.deepStrictEqual(
+                  NetworkRequest.frame(paused),
+                  Option.none(),
+                  "the redirect, sent by the removed iframe, names no frame"
                 )
-                assert.oneOf(Option.getOrUndefined(NetworkRequest.frame(paused)), [undefined, iframe.id])
               }))
             }),
           timeout

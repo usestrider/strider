@@ -193,6 +193,16 @@ export type ObligationSubject =
     readonly response: Option.Option<NetworkResponse.NetworkResponse>
     readonly authSource?: "server" | "proxy" | undefined
     readonly challenge: Option.Option<{ readonly origin: string; readonly scheme: string; readonly realm: string }>
+    /**
+     * The page a request paused in when its initiator names no frame, as when Chromium pauses a keepalive
+     * request's redirect after the frame that sent it was removed: the page's routes decide it.
+     */
+    readonly page?: Target.NavigableId | undefined
+    /**
+     * The context of a paused request whose initiator names no frame or realm but that the backend knows to be the
+     * context's: the context's routes decide it.
+     */
+    readonly context?: UserContext.Id | undefined
   }
   | {
     readonly _tag: "Prompt"

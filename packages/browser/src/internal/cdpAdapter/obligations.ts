@@ -154,14 +154,23 @@ const pausedRequest = (
       carried === undefined ? request.headers : Kit.applyHeaderChange(carried, Kit.headersOf(request.headers))
     )),
     resourceType: entry?.resourceType ?? resourceTypes[resourceType] ?? "other",
-    // A pause can come before the Network event that names the frame: the frame the pause names, else its page's
-    initiator: requestInitiator(state, target, entry, frameOf(state, frameId) ?? target.page),
+    // A pause can come before the Network event that names the frame, so the frame the pause names stands in for
+    // it. One Strider doesn't know, such as a frame already removed whose keepalive request's redirect pauses after
+    // its `Page.frameDetached`, names no frame, as the request's own event would; `pausedIn` names its page instead
+    initiator: requestInitiator(state, target, entry, frameOf(state, frameId)),
     // `Fetch.requestPaused` carries no initiator: a hop paused before its `Network.requestWillBeSent` has none yet
     cause: entry?.cause ?? Option.none(),
     // A hop paused before its `Network.requestWillBeSent` has no browser time yet
     wallTime: entry !== undefined && entry.hop === hop ? entry.wallTime : Date.now(),
     at: Adapter.now()
   })
+
+/**
+ * The page a paused request whose initiator names no frame paused in, so that page's routes decide it, as for a
+ * redirect Chromium pauses after the frame that sent it was removed.
+ */
+const pausedIn = (request: NetworkRequest.NetworkRequest, target: TargetEntry) =>
+  request.initiator._tag === "Unattributed" && target.page !== undefined ? { page: target.page.id } : {}
 
 /** A hop's headers with the change it carries, as `Fetch.continueRequest` takes them. */
 const carriedHeaders = (change: Kit.HeaderChange, headers: Network.Headers) =>
@@ -439,21 +448,23 @@ const paused = (
     (attribution === undefined
       ? state.ids.hop(state.ids.request(), 0)
       : pendingHop(state, attribution, known !== undefined || attribution.redirectedFrom !== undefined))
+  const snapshot = pausedRequest(
+    state,
+    hop,
+    params.request,
+    params.resourceType,
+    params.frameId,
+    request,
+    target,
+    carried
+  )
   state.buffer.emit({
     _tag: "ObligationOpened",
     obligation,
     subject: {
       _tag: "PausedRequest",
-      request: pausedRequest(
-        state,
-        hop,
-        params.request,
-        params.resourceType,
-        params.frameId,
-        request,
-        target,
-        carried
-      ),
+      request: snapshot,
+      ...pausedIn(snapshot, target),
       phase,
       response: params.responseStatusCode === undefined
         ? Option.none()
@@ -564,12 +575,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         response: undefined
       })
       const hop = request?.hop ?? state.ids.hop(state.ids.request(), 0)
+      const snapshot = pausedRequest(state, hop, params.request, params.resourceType, params.frameId, request, target)
       state.buffer.emit({
         _tag: "ObligationOpened",
         obligation,
         subject: {
           _tag: "PausedRequest",
-          request: pausedRequest(state, hop, params.request, params.resourceType, params.frameId, request, target),
+          request: snapshot,
+          ...pausedIn(snapshot, target),
           phase: "auth",
           response: Option.none(),
           authSource: params.authChallenge.source === "Server" ? "server" : "proxy",

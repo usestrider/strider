@@ -13,6 +13,8 @@ import * as Network from "../../bidi-protocol/Network.ts"
 import * as NetworkRequest from "../../NetworkRequest.ts"
 import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
+import type * as L1Target from "../../Target.ts"
+import type * as UserContext from "../../UserContext.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
@@ -24,6 +26,7 @@ import { setFilesError } from "./input.ts"
 import { bidiHeaders, bytesOf, bytesText, fieldsOf, headersOf, originOf, resourceType } from "./mapping.ts"
 import {
   clearCloseRequests,
+  type ContextEntry,
   type Event,
   type HeldChallenge,
   isChallengeResponse,
@@ -62,6 +65,23 @@ export const requestSnapshot = (
     wallTime: request.wallTime,
     at: Adapter.now()
   })
+
+/**
+ * Where a paused request whose initiator names no frame paused, so its routes decide it: the page of the frame it
+ * started in, while that page is open, as for a keepalive request's redirect after its iframe was removed; else its
+ * context.
+ */
+const pausedIn = (
+  state: State,
+  request: NetworkRequest.NetworkRequest,
+  entry: RequestEntry | undefined,
+  context: ContextEntry | undefined
+): { readonly page?: L1Target.NavigableId; readonly context?: UserContext.Id } => {
+  if (request.initiator._tag !== "Unattributed") return {}
+  const page = entry?.navigable?.page
+  if (page !== undefined && navigableOf(state, page.bidi) === page) return { page: page.id }
+  return context === undefined ? {} : { context: context.id }
+}
 
 /** Continues a paused request as if nothing had paused it. */
 export const continued = (state: State, phase: Phase, request: Network.Request, authSource?: "server" | "proxy") =>
@@ -150,6 +170,7 @@ export const pause = (
         ...request,
         ...HeaderFields.of(HeaderFields.fieldsOf(Kit.applyHeaderChange(carried, headersOf(params.request.headers))))
       }),
+      ...pausedIn(state, request, entry, context),
       phase,
       response,
       authSource,
