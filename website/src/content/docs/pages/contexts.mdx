@@ -578,7 +578,7 @@ before they change anything:
   that otherwise follows the rules.
 
 A [cookie-sharing HTTP client](/docs/pages/http-cookies) skips a response cookie that breaks a rule and returns the
-response, as a browser would. A `__Host-` cookie scoped by a domain without a dot, or by the site's root URL, is
+response, as a browser would. A `__Host-` cookie scoped by a domain without a leading dot, or by the site's root URL, is
 accepted:
 
 ```ts
