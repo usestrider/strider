@@ -81,6 +81,11 @@ export interface ObservedBrowserWorker extends Pipeable.Pipeable, Inspectable.In
   /**
    * Waits as long as the worker lives, then gives the reason it ended.
    *
+   * **Details**
+   *
+   * A dedicated worker whose page closes ends with the page's reason: `PageClosed`, with what closed the page and the
+   * reason `page.close` was given.
+   *
    * **Gotchas**
    *
    * On Chromium, a dedicated worker's handle closes when the page leaves its document. If the browser restores

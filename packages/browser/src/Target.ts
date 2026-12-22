@@ -499,7 +499,8 @@ export class Vanished extends Schema.Error<Vanished>("@usestrider/browser/Target
  *   or paused request), `DownloadEnded`, `HopEnded`.
  * - No cause seen: `Vanished`, for a target Strider knows is gone but not why.
  * - Documents and realms: `DocumentReplaced`, `DocumentEvicted`, `DocumentDestroyed`, `DocumentUnloaded`,
- *   `RealmDestroyed`. A realm that ends with its page carries the page's reason instead, such as `PageClosed`.
+ *   `RealmDestroyed`. A realm that ends with its page carries the page's reason instead, such as `PageClosed`:
+ *   a dedicated worker whose page is closed ends with the page's `PageClosed` and the reason `page.close` was given.
  *   A dedicated worker can take the reason its frame ended: on Firefox, a removed frame's worker ends with
  *   `FrameDetached` when the frame's removal arrives before the worker's own destruction (or Firefox omits the
  *   worker's), and with `RealmDestroyed` when the worker's destruction arrives first; on Chromium and WebKit it ends
