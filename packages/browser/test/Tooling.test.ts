@@ -1419,7 +1419,8 @@ describe("strider", () => {
       ]
     })
     assert.include(text, `import { Browser, Condition, Expect } from "@usestrider/browser"`)
-    // A query that takes no snapshot imports neither
+    // Class names in a CSS selector are data, even when they look like module references.
+    const selector = "css=button.Expect.Condition.primary"
     const unframed = ExportTest.render({
       name: "click",
       browser: { _tag: "Launch", backend: "chromium", executablePath: "/usr/bin/chromium" },
@@ -1430,9 +1431,9 @@ describe("strider", () => {
         {
           _tag: "Tool",
           tool: "click",
-          params: { page: "shop", target: `role=button[name="Pay"]` },
+          params: { page: "shop", target: selector },
           pageId: "shop",
-          target: ExportTest.queryOf(`role=button[name="Pay"]`, snapshot),
+          target: ExportTest.queryOf(selector, snapshot),
           result: undefined,
           resultId: undefined
         }
