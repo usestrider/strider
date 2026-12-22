@@ -331,6 +331,7 @@ const fail = (
     return
   }
   if (Deferred.isDoneUnsafe(request.finished)) return
+  const collected = request.frame?.page.context.requestSizes?.has(request.hop) === true
   request.frame?.page.context.requestTiming?.delete(request.hop)
   request.frame?.page.context.requestSizes?.delete(request.hop)
   // Keep the failed hop eligible for late sent headers. Earlier redirect obligations
@@ -344,16 +345,23 @@ const fail = (
     )
   )
   const at = Adapter.now()
-  const failed = () =>
+  const failed = () => {
+    // A response's header bytes are counted as it arrives (over HTTP/1.x), so a load that fails after it keeps
+    // them, for a response the network sent, which a held response's `ExtraInfo` has said by now. Chromium never
+    // counts a request's, and a failure leaves the transfer and body unknown
+    const headers = Sizes.cdpFailed(request.network ? request.framing : undefined)
+    if (collected && Option.isSome(headers.responseHeadersSize)) {
+      state.buffer.emit({ _tag: "HopSizes", hop: request.hop, sizes: headers })
+    }
     state.buffer.emit({
       _tag: "RequestFailed",
       hop: request.hop,
       error: errorText,
-      // Chromium's sizes count a response's headers only as its load finishes, and never a request's
-      ...Sizes.noHeaders,
+      ...Sizes.headerBytes(headers),
       canceled,
       at
     })
+  }
   // Chromium can send a response's ExtraInfo after its load fails, as it does for a 204, a download or an empty error
   // page, so a held response still waits for it, and the failure is reported after it
   if (request.held !== undefined) request.held.after.push(failed)
