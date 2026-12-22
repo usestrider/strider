@@ -11,6 +11,7 @@ import * as Automation from "../../webkit-automation-protocol/Automation.ts"
 import * as Network from "../../webkit-stock-protocol/Network.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as ContentCoding from "../contentCoding.ts"
 import * as HeaderFields from "../headerFields.ts"
 import * as StatusPhrases from "../statusPhrases.ts"
 import * as Urls from "../urls.ts"
@@ -197,13 +198,17 @@ const obligationOf = (state: State, id: Adapter.ObligationId) =>
 export const resolve = Effect.fnUntraced(function*(
   state: State,
   id: Adapter.ObligationId,
-  decision: Adapter.Decision
+  given: Adapter.Decision
 ) {
   const obligation = yield* obligationOf(state, id)
+  let decision = given
   switch (obligation._tag) {
     case "PausedRequest": {
       const on = Protocol.on(obligation.target.session)
       const requestId = obligation.requestId as Network.RequestId
+      // WebKit delivers a fulfilled body to the page as content, whatever its headers' Content-Encoding says; it
+      // can fail only a request it paused before sending, so an undecodable body paused at its response goes as given
+      decision = ContentCoding.forPage(given, obligation.phase === "request")
       const send = (() => {
         switch (decision._tag) {
           case "Continue": {

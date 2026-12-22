@@ -189,7 +189,7 @@ export const layer = (
 > =>
   BrowserImpl.layerLaunched(
     "Firefox",
-    LaunchOptionsImpl.launchedDefaultContext(options),
+    options.defaultContext,
     BidiContexts.refuseProxy,
     (sink, proxy) =>
       Effect.flatMap(FileSystem.FileSystem, (fileSystem) =>
@@ -209,7 +209,14 @@ export const layer = (
               allowSystemAccess: options.allowSystemAccess,
               fileSystem
             })
-        ))
+        )),
+    undefined,
+    () =>
+      LaunchOptionsImpl.networkPolicy(
+        "Firefox",
+        options,
+        FirefoxLauncher.prefsFor({ ...LaunchOptionsImpl.settings(options), prefs: options.prefs })
+      )
   )
 
 /**

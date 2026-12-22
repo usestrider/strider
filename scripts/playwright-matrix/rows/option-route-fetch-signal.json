@@ -1,12 +1,41 @@
 {
-  "status": "missing",
-  "api": [],
-  "notes": "The parent capability is missing; Effect interruption does not provide that operation. This is a parent-capability gap, not a separate cancellation feature request.",
-  "capabilities": [],
+  "status": "has",
+  "api": [
+    {
+      "module": "Route",
+      "symbol": "fetch",
+      "url": "/docs/api/browser/Route#fetch"
+    },
+    {
+      "package": "effect",
+      "module": "Fiber",
+      "symbol": "interrupt",
+      "url": "https://unpkg.com/effect@4.2.1/src/Fiber.ts",
+      "source": {
+        "file": "node_modules/effect/src/Fiber.ts",
+        "quote": "Interruption is cooperative. A fiber can continue running while it is inside\n * uninterruptible work or finalizers."
+      }
+    }
+  ],
+  "notes": "Cancel a running host request by interrupting its Effect fiber. Closing the response scope releases the body. Interruption does not undo an HTTP request already received by a server.",
+  "capabilities": [
+    "interception.request",
+    "cookies"
+  ],
   "id": "option-route-fetch-signal",
   "upstream": [
     "method:Route.fetch"
   ],
   "option": "signal",
-  "requirements": []
+  "requirements": [
+    {
+      "unavailable": [
+        "chromium.attached",
+        "firefox.attached",
+        "webkit.attached"
+      ],
+      "file": "packages/browser/src/internal/routeFetch.ts",
+      "quote": "This connection cannot verify the context's inherited network settings"
+    }
+  ]
 }

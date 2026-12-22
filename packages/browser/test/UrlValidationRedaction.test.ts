@@ -1060,6 +1060,7 @@ describe("Additional wired APIs, traces, and edge cases", () => {
         }
         let registered: Model.RouteEntry | undefined
         const owner: Routes.Owner = {
+          context: {} as Routes.Owner["context"],
           runtime: {
             backend: "test",
             model: {
@@ -1794,6 +1795,7 @@ describe("Additional wired APIs, traces, and edge cases", () => {
           })
         )
       const owner: Routes.Owner = {
+        context: {} as Routes.Owner["context"],
         runtime: {
           backend: "test",
           model: {

@@ -3,6 +3,7 @@
  * phase, init scripts and their order, emulation, permission grants and the page clock, with call sites 6, 7,
  * 10 and 11, and `Unsupported` wherever a backend can't do something.
  */
+import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient"
 import { assert, describe, layer } from "@effect/vitest"
 import {
   AutoResolution,
@@ -30,6 +31,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Headers from "effect/http/Headers"
 import * as HttpBody from "effect/http/HttpBody"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
@@ -44,6 +46,7 @@ import * as http from "node:http"
 import type * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
+import * as zlib from "node:zlib"
 import { site, tlsSite } from "../adapter/harness.ts"
 import {
   cachesFetches,
@@ -733,6 +736,76 @@ export const declarations = (
 
       // ── Routes ──
 
+      it.effect("fetches a paused POST on the host and fulfills the browser request from its response", () =>
+        Effect.gen(function*() {
+          const { origin, served } = yield* site
+          const page = yield* SharedContext.newPage
+          const path = "/echo?source=route-fetch&encoding=gzip"
+          const route = yield* page.route(`${origin}${path}`, (paused) =>
+            Route.fetch(paused, { change: HttpClientRequest.setHeader("x-route-fetch", "host") }).pipe(
+              Effect.flatMap((response) => {
+                assert.isUndefined(response.headers["content-encoding"])
+                assert.isUndefined(response.headers["content-length"])
+                return Route.fulfill(HttpServerResponse.fromClientResponse(response))
+              })
+            )).pipe(Effect.provide(FetchHttpClient.layer))
+          const received = yield* run(
+            page,
+            origin,
+            `return fetch('${path}', { method: 'POST', body: 'from the page' }).then(r => r.json())`
+          )
+          assert.include(received as object, { method: "POST", url: path, body: "from the page" })
+          const requests = served.filter((request) =>
+            request.path === path
+          )
+          assert.lengthOf(requests, 1)
+          assert.strictEqual(requests[0]?.headers["x-route-fetch"], "host")
+          assert.strictEqual(yield* route.hits, 1)
+        }), timeout)
+
+      it.effect("fulfills an encoded body, from a host client or given, decoded to the page", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const path = "/echo?encoding=gzip"
+          yield* page.route(`${origin}${path}`, (paused) =>
+            Route.fetch(paused, { responseBodyEncoding: "encoded" }).pipe(
+              Effect.flatMap((response) =>
+                Route.fulfill(HttpServerResponse.fromClientResponse(response))
+              )
+            )).pipe(Effect.provide(NodeHttpClient.layerNodeHttp))
+          const received = yield* run(
+            page,
+            origin,
+            `return fetch('${path}').then(r => r.json()).then(body => body.url)`
+          )
+          assert.strictEqual(received, path)
+          // A body fulfilled with a content coding is the encoded content, and the page reads it decoded with the
+          // headers as given, all of it though it is longer than the encoded Content-Length; one that doesn't
+          // decode fails the page's load
+          const long = "gzip ".repeat(1000)
+          const encoded = (body: Uint8Array) =>
+            HttpServerResponse.uint8Array(body, {
+              contentType: "application/json",
+              headers: { "content-encoding": "gzip" }
+            })
+          yield* page.route(`${origin}/gzipped`, () =>
+            Route.fulfill(encoded(zlib.gzipSync(JSON.stringify({ from: long })))))
+          yield* page.route(`${origin}/undecodable`, () =>
+            Route.fulfill(encoded(new TextEncoder().encode("not gzip"))))
+          assert.deepStrictEqual(
+            yield* run(
+              page,
+              origin,
+              `return Promise.all([
+                fetch('/gzipped').then(async (r) => [r.headers.get('content-encoding'), (await r.json()).from.length]),
+                fetch('/undecodable').then((r) => r.text()).then(() => 'read', () => 'failed')
+              ])`
+            ),
+            [["gzip", long.length], "failed"]
+          )
+        }), timeout)
+
       it.effect("applies and releases a route immediately before navigation on a live page", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -1047,6 +1120,33 @@ export const declarations = (
               ["3", ""]
             )
           }))
+        }), timeout)
+
+      it.effect("preserves encoding metadata when a fulfilled response has no message body", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const body = zlib.gzipSync("representation")
+          const headers = { "content-encoding": "gzip", "content-length": String(body.length) }
+          yield* page.route(`${origin}/head`, () =>
+            Route.fulfill(HttpServerResponse.uint8Array(body, { headers })))
+          yield* page.route(`${origin}/unmodified`, () =>
+            Route.fulfill(HttpServerResponse.empty({ status: 304, headers })))
+          assert.deepStrictEqual(
+            yield* run(
+              page,
+              origin,
+              `return Promise.all([fetch('/head', { method: 'HEAD' }), fetch('/unmodified')].map(async (pending) => {
+                try {
+                  const response = await pending
+                  return [response.status, response.headers.get('content-encoding'), response.headers.get('content-length'), await response.text()]
+                } catch (error) {
+                  return String(error)
+                }
+              }))`
+            ),
+            [[200, "gzip", String(body.length), ""], [304, "gzip", String(body.length), ""]]
+          )
         }), timeout)
 
       it.effect("fulfills HEAD at the response phase with the caller's length and no body", () =>

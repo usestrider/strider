@@ -99,8 +99,9 @@ emulation; attached, input, dialogs, file choosers and new pages too (`WebKit.la
   at once. Firefox opens every page, popups too, as a window, which keeps rendering; WebKit renders them all.
 - **A route has one phase.** `page.route(pattern, handler)` sees requests before they are sent; pass
   `{ phase: "response" }` or `{ phase: "auth" }` for the others. Return a `Route` decision valid for it
-  (`Route.fulfill`, `Route.continueWith`, `Route.abort()`, `Route.fallthrough`, `Route.continue`); there is no
-  `fetch` on the request. A failing handler lets the request continue, logged. At the response phase,
+  (`Route.fulfill`, `Route.continueWith`, `Route.abort()`, `Route.fallthrough`, `Route.continue`). At the request
+  phase, `Route.fetch(paused)` uses a supplied Effect HTTP client to get a response while the browser request stays
+  paused. A failing handler lets the request continue, logged. At the response phase,
   `Route.continueWith({ status, headers })` changes a response but not its body (not on WebKit).
 - **Replay a HAR with a route.** `page.route("**/api/**", yield* Route.fromHar("api.har"))` answers from the
   recording, matching method, URL and body; export it with `include: ["requestBodies"]` to match bodies.

@@ -195,6 +195,47 @@ authentication route leaves the cache alone.
 - On Firefox, while a context's route is in force, a popup that another context opens may send its first requests
   past the cache, before it gets its own context's setting.
 
+## Fetching a response before deciding
+
+At the request phase, `Route.fetch(paused)` sends a separate HTTP request from your program. Use its response
+to decide what to send back to the browser, which is still waiting for the route.
+
+```ts
+import { Page, Route } from "@usestrider/browser"
+import { Effect } from "effect"
+import { FetchHttpClient, HttpClientRequest, HttpServerResponse } from "effect/http"
+
+const markOrders = Effect.fn("markOrders")(function*(page: Page.Page) {
+  yield* page.route(
+    "https://shop.example.com/api/orders",
+    (paused) =>
+      Effect.gen(function*() {
+        const response = yield* Route.fetch(paused, {
+          change: HttpClientRequest.setHeader("x-test-run", "checkout"),
+          maxRedirects: 5
+        })
+        return yield* Route.fulfill(HttpServerResponse.fromClientResponse(response))
+      })
+  ).pipe(Effect.provide(FetchHttpClient.layer))
+})
+```
+
+The host request starts with the paused request's effective method, headers and body, including edits from earlier
+routes. It reads and writes the [context's cookies](/docs/pages/contexts#cookies-and-storage) on every hop and
+answers a matching Basic authentication challenge if the context has website credentials. The context's cookie jar
+needs to be accessible to the route. Fetch refuses proxy or custom TLS settings, including settings from the
+browser launch's arguments, preferences and environment, and inherited settings Strider can't verify.
+
+`Route.fulfill` reads the fetched body whole, then answers the browser with it, as in the example. Fetch normally
+receives decoded bytes from the HTTP client and removes the original coding and length headers. A client that keeps
+the server's encoding uses `Route.fetch(paused, { responseBodyEncoding: "encoded" })` to retain those headers and
+bytes. Either way the page reads the decoded content: a fulfilled body with a `Content-Encoding` is encoded, and
+the page reads it decoded in every browser. On Chromium and stock WebKit, Strider decodes `gzip`, `x-gzip`,
+`deflate`, `br`, and `zstd` where the program's Node.js has it. A body that doesn't decode fails the page's
+request, except at stock WebKit's response phase, where the page gets it as given. A response without a body, such
+as a `HEAD` response or a `304`, goes as given. Use the
+[fetch reference](/docs/api/browser/Route#fetch) for redirect behavior and requirements for a supplied client.
+
 ## The response phase
 
 Use the response phase to change part of what the real server sent, such as a header or one field of the body, and
