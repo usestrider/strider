@@ -109,6 +109,9 @@ export const slots = [1,,]
 export const message = \`first
 
 second\`
+
+export const joined = "one \\
+two"
 `,
   "src/proto/index.ts": `export * as Alpha from "./Alpha.ts"\nexport * as Beta from "./Beta.ts"\n`,
   "src/proto/Alpha.ts":
@@ -180,10 +183,11 @@ describe("INDEX.md", () => {
   })
 
   it("keeps a multiline template initializer on one index line", () => {
-    const line = written.split("\n").find((line) => line.startsWith("- `const message = "))
-    expect(line).toContain("first")
-    expect(line).toContain("second")
-    expect(line).toContain("(unstable)")
+    expect(written).toContain("- `const message = `first\\n\\nsecond`` (unstable)\n")
+  })
+
+  it("drops a line continuation in a string together with its break", () => {
+    expect(written).toContain("- `const joined = \"one two\"` (unstable)\n")
   })
 
   it("shows a deprecation with its version and replacement", () => {
