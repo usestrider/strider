@@ -1306,6 +1306,23 @@ describe("strider export test", () => {
       assert.include(text, "yield* shop_2.goto(")
     })
 
+    it("keeps a closing click on its page if its original name was reused before the close", () => {
+      const recorder = Recorder.make()
+      recorder.record({ _tag: "NewPage", page: "shop", url: undefined })
+      const clicking = recorder.begin("action", ["original"])
+      recorder.record({ _tag: "Rename", from: "shop", to: "store" })
+      recorder.record({ _tag: "NewPage", page: "shop", url: undefined })
+      recorder.closed({ id: "original", name: "store" })
+      recorder.record({ _tag: "NewPage", page: "store", url: undefined })
+      recorder.record(open("shop"), clicking)
+      recorder.end(clicking)
+      recorder.record(goto("shop"))
+
+      const { text } = render(recorder.steps)
+      assert.match(text, /yield\* (?:shop|store)\.getByRole\(/)
+      assert.include(text, "yield* shop_2.goto(")
+    })
+
     it("keeps a popup opened during a click out of the lifetime of the page whose name it took", () => {
       const recorder = Recorder.make()
       recorder.record({ _tag: "NewPage", page: "p2", url: undefined })
