@@ -25,6 +25,7 @@ import * as Layer from "effect/Layer"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
+import * as Scheduler from "effect/Scheduler"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
@@ -952,6 +953,99 @@ describe("CDP paused worker initialization", () => {
         }).pipe(Effect.scoped)
       )
   )
+
+  it.effect("resumes a service worker attached after the browser auto-attach reply while connect is still running", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const parent = yield* Scheduler.Scheduler
+        let connectingFiber: Fiber.Fiber<unknown, unknown> | undefined
+        let yieldConnect = false
+        const workerSetup = yield* Deferred.make<void>()
+        const resumes: Array<string | undefined> = []
+        const attach = (sessionId: string, type: "page" | "service_worker") =>
+          browser.receive({
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId,
+              targetInfo: { targetId: sessionId, type, title: "", url: "https://example.test/", attached: true },
+              waitingForDebugger: false
+            }
+          })
+        const transport = {
+          ...browser.transport,
+          send: (message: string) =>
+            Effect.withFiber((fiber) => {
+              const command: Sent = JSON.parse(message)
+              if (command.method === "Target.setAutoAttach" && command.sessionId === undefined) connectingFiber = fiber
+              return browser.transport.send(message)
+            })
+        }
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.method === "Target.setAutoAttach" && command.sessionId === undefined) {
+              yield* attach("page", "page")
+              yield* attach("existing", "service_worker")
+              // Give the reader and the page gate time to run after this reply, before connect continues.
+              yieldConnect = true
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts" ?
+              { browserContextIds: [] }
+              : command.method === "Page.getFrameTree"
+              ? {
+                frameTree: {
+                  frame: {
+                    id: "page",
+                    loaderId: "initial",
+                    url: "https://example.test/",
+                    securityOrigin: "https://example.test",
+                    mimeType: "text/html"
+                  }
+                }
+              }
+              : command.method === "Debugger.setInstrumentationBreakpoint" ?
+              { breakpointId: "before-script" }
+              : {}
+            yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+            if (command.method === "Target.setAutoAttach" && command.sessionId === "page") {
+              assert.strictEqual(command.params?.waitForDebuggerOnStart, true)
+              yield* attach("new", "service_worker")
+            }
+            if (command.method === "Runtime.enable" && command.sessionId === "new") {
+              yield* Deferred.succeed(workerSetup, undefined)
+            }
+            if (command.method === "Runtime.runIfWaitingForDebugger") {
+              resumes.push(command.sessionId)
+            }
+          }
+        }).pipe(Effect.forkScoped)
+        const connecting = yield* CdpAdapter.connect(transport, {
+          ownership: "attached",
+          sink: () => Effect.void
+        }).pipe(
+          Effect.provideService(Scheduler.Scheduler, {
+            executionMode: parent.executionMode,
+            makeDispatcher: () => parent.makeDispatcher(),
+            shouldYield: (fiber) => (fiber === connectingFiber && yieldConnect) || parent.shouldYield(fiber)
+          }),
+          Effect.forkScoped
+        )
+        yield* Deferred.await(workerSetup)
+        yieldConnect = false
+        yield* Fiber.join(connecting)
+        yield* drain
+        assert.deepStrictEqual(resumes, ["new"])
+      }).pipe(Effect.scoped)
+    ))
 
   it.effect(
     "waits for connect-time service and shared workers to settle before connect returns",
@@ -10902,6 +10996,22 @@ describe("CDP paused cross-site iframe initialization", () => {
               browserContextId: "default"
             },
             waitingForDebugger: false
+          }
+        })
+        // `Debugger.enable` reports the script the running worker already has
+        yield* browser.receive({
+          sessionId: "SW3",
+          method: "Debugger.scriptParsed",
+          params: {
+            scriptId: "1",
+            url: "https://worker.test/sw3.js",
+            startLine: 0,
+            startColumn: 0,
+            endLine: 0,
+            endColumn: 0,
+            executionContextId: 1,
+            hash: "",
+            buildId: ""
           }
         })
         const heldSw3Network = yield* Deferred.await(runningNetworkEnable)
