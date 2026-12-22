@@ -1418,6 +1418,15 @@ describe("strider", () => {
         assert.notInclude(exported, "%C3% names no secret")
         // The page's own script holds the password it checks, so the statement is what is checked
         assert.notInclude(exported, `.fill("hunter2")`)
+        // A page opened without a name is found by the name the session gave it, by eval and page viewport too
+        const unnamed = yield* run("-s", "shop", "page", "new")
+        assert.strictEqual(unnamed.code, 0, unnamed.err)
+        const generated = unnamed.out.trim()
+        assert.match(generated, /^p\d+$/)
+        const evaluated = yield* run("-s", "shop", "-p", generated, "eval", "1")
+        assert.strictEqual(evaluated.code, 0, evaluated.err)
+        const sized = yield* run("-s", "shop", "-p", generated, "page", "viewport", "800x600")
+        assert.strictEqual(sized.code, 0, sized.err)
         assert.match((yield* run("sessions")).out, /^shop  chromium · pages shop, child, help, p\d+/)
       } finally {
         yield* run("-s", "shop", "stop")
