@@ -3,12 +3,17 @@
  * opener closed, and the opener still after it crashed.
  */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Popup } from "@usestrider/browser"
+import { Browser, type Page, Popup, Target, type Url, type UserContext } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
+import * as SubscriptionRef from "effect/SubscriptionRef"
 import { TestClock } from "effect/testing"
+import * as Fold from "../src/internal/fold.ts"
+import * as Handles from "../src/internal/handles.ts"
+import type * as Model from "../src/internal/model.ts"
+import type * as Runtime from "../src/internal/runtime.ts"
 
 const openPopup = Effect.fnUntraced(function*() {
   const page = yield* Browser.newPage()
@@ -61,4 +66,100 @@ describe("Popup.opener", () => {
       assert.strictEqual(opener.value.id, page.id)
       assert.strictEqual((yield* opener.value.closed)._tag, "PageCrashed")
     })).pipe(Effect.provide(Browser.layerTest("-popup-crash"))))
+})
+
+// The fold driven with facts directly, for orders the fake's script can't play
+const folded = Effect.fnUntraced(function*() {
+  const fold = yield* Fold.make({ release: () => Effect.void })
+  const capabilities = yield* SubscriptionRef.make({ entries: [] })
+  const runtime = {
+    model: { ...fold, adapter: { capabilities } },
+    observed: (entry: Model.PageEntry) => {
+      const page = {} as Page.Page
+      Handles.registerPage(page, { runtime, entry, grant: Option.none() })
+      return page
+    }
+  } as unknown as Runtime.Runtime
+  const contextId = "context" as UserContext.Id
+  const openerId = "opener" as Target.NavigableId
+  const popupId = "popup" as Target.NavigableId
+  const addOpener = fold.sink({
+    _tag: "PageAdded",
+    page: openerId,
+    context: contextId,
+    kind: "tab",
+    origin: { _tag: "Created" },
+    url: "about:blank" as Url.Url
+  })
+  const addPopup = fold.sink({
+    _tag: "PageAdded",
+    page: popupId,
+    context: contextId,
+    kind: "popup",
+    origin: { _tag: "Opened", opener: Option.some(openerId) },
+    url: "about:blank" as Url.Url
+  })
+  const end = (id: Target.NavigableId, reason: Target.CloseReason) =>
+    fold.sink({ _tag: "NavigableRemoved", navigable: id, reason, evidence: "test" })
+  const removeContext = fold.sink({ _tag: "UserContextRemoved", context: contextId })
+  const entry = (id: Target.NavigableId) => Option.getOrThrow(fold.page(id))
+  return { fold, runtime, openerId, popupId, addOpener, addPopup, end, removeContext, entry }
+})
+
+// Whether the popup's entry still reaches the opener's: through `opener` itself, or one object it holds
+const references = (popup: Model.PageEntry, opener: Model.PageEntry): boolean => {
+  const held: unknown = popup.opener
+  if (held === opener) return true
+  return typeof held === "object" && held !== null && Object.values(held).some((value) => value === opener)
+}
+
+describe("Popup.opener, folded from facts", () => {
+  it.effect("gives an opener that crashed before the popup was added", () =>
+    Effect.gen(function*() {
+      const { addOpener, addPopup, end, entry, openerId, popupId, runtime } = yield* folded()
+      yield* addOpener
+      yield* end(openerId, new Target.PageCrashed({}))
+      yield* addPopup
+      const opener = yield* Popup.opener(runtime.observed(entry(popupId)))
+      assert(Option.isSome(opener), "a crashed opener is still given while its context lives")
+      assert.strictEqual(opener.value.id, openerId)
+      assert.strictEqual((yield* opener.value.closed)._tag, "PageCrashed")
+    }))
+
+  it.effect("keeps no reference to an opener that closed normally", () =>
+    Effect.gen(function*() {
+      const { addOpener, addPopup, end, entry, openerId, popupId, runtime } = yield* folded()
+      yield* addOpener
+      yield* addPopup
+      const opener = entry(openerId)
+      const popup = Handles.page(runtime.observed(entry(popupId))).entry
+      assert(references(popup, opener))
+      yield* end(openerId, new Target.PageClosed({ by: "command" }))
+      assert.isFalse(references(popup, opener), "the popup still holds its closed opener's entry")
+    }))
+
+  it.effect("keeps no reference in an ended popup to an opener that closed normally after it", () =>
+    Effect.gen(function*() {
+      const { addOpener, addPopup, end, entry, openerId, popupId, runtime } = yield* folded()
+      yield* addOpener
+      yield* addPopup
+      const opener = entry(openerId)
+      const popup = Handles.page(runtime.observed(entry(popupId))).entry
+      yield* end(popupId, new Target.PageClosed({ by: "command" }))
+      yield* end(openerId, new Target.PageClosed({ by: "command" }))
+      assert.isFalse(references(popup, opener), "the ended popup still holds its closed opener's entry")
+    }))
+
+  it.effect("keeps no reference to a crashed opener once its context is removed", () =>
+    Effect.gen(function*() {
+      const { addOpener, addPopup, end, entry, openerId, popupId, removeContext, runtime } = yield* folded()
+      yield* addOpener
+      yield* addPopup
+      const opener = entry(openerId)
+      const popup = Handles.page(runtime.observed(entry(popupId))).entry
+      yield* end(openerId, new Target.PageCrashed({}))
+      assert(references(popup, opener), "a crashed opener stays readable while its context lives")
+      yield* removeContext
+      assert.isFalse(references(popup, opener), "the popup still holds its crashed opener's entry")
+    }))
 })
