@@ -2,8 +2,14 @@
 "@usestrider/browser": minor
 ---
 
-A pointer action at an explicit `position`, and `dragTo`'s `targetPosition`, now waits with `OutsideViewport` while
-that point lies outside the viewport or a parent frame, as on a fixed element partly off the screen, even with
-`receivesPointer` disabled. Before, the action took part of the element being in view as enough and dispatched its
-input at the offscreen point, where Firefox and stock WebKit refuse it. A call that dispatched there now fails with
-`Timeout` at its deadline.
+A pointer action at an explicit `position` now waits with `OutsideViewport` while that point lies outside the
+viewport or a parent frame, as on a fixed element partly off the screen, when `inViewport` is on (its default), even
+with `receivesPointer` disabled. Before, the action took part of the element being in view as enough and dispatched
+its input at the offscreen point, where Firefox and stock WebKit refuse it. `dragTo`'s drop point, whose checks always
+include `inViewport`, waits the same way. A call that dispatched at such a point now fails with `Timeout` at its
+deadline.
+
+`dragTo` now checks its target in a `trial` and in a drag with `html: "synthetic"` too, before any event, where it
+checked it only before a native drag's input. A drag whose target isn't ready records why in its timeout's history,
+where it recorded `NoMatch`. On Chromium, an explicit point in a scroller with less than a scroll step of it in view
+is scrolled into that part, where it could land just outside it and wait until the deadline.
