@@ -332,7 +332,7 @@ const fail = (
   request.frame?.page.context.requestTiming?.delete(request.hop)
   request.frame?.page.context.requestSizes?.delete(request.hop)
   // Keep the failed hop eligible for late sent headers. Earlier redirect obligations
-  // still consume their own ExtraInfo first; failure itself settles public waits.
+  // still consume their own ExtraInfo first. A held response goes before the failure, which waits behind it.
   const phases = new Set<ExtraInfo["phase"]>(["request", ...request.ahead.map((extra) => extra.phase)])
   expectExtraInfo(
     state,

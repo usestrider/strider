@@ -698,8 +698,8 @@ export interface RequestEntry {
    */
   readonly owed: Array<{ readonly hop: NetworkRequest.HopId; readonly phase: ExtraInfo["phase"] }>
   /**
-   * The `ExtraInfo` its response says will follow may never come, so a document's response waits for it no longer
-   * than its load (`mayMissExtraInfo`).
+   * The `ExtraInfo` its response says will follow may never come, so its held response waits for it no longer than
+   * its load (`mayMissExtraInfo`).
    */
   extraInfoUnsure?: boolean | undefined
   /**
