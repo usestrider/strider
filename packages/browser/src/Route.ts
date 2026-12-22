@@ -319,6 +319,7 @@ export {
 /**
  * A change to a response paused at the `response` phase: what the page sees instead of what the server sent.
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/http/Headers`
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -408,6 +409,7 @@ export interface ResponseChange {
  * })
  * ```
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/http/HttpClientRequest`
  * @stability unstable
  * @category constructors
  * @since 0.1.0
@@ -477,6 +479,7 @@ export const continueWith: {
  * })
  * ```
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/http/HttpServerResponse`
  * @stability unstable
  * @category constructors
  * @since 0.1.0
@@ -614,6 +617,7 @@ export const fallthrough: Effect.Effect<Decision<Phase>> = Effect.succeed(RouteD
  * })
  * ```
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/http/HttpClientRequest`
  * @stability unstable
  * @category constructors
  * @since 0.1.0
@@ -821,6 +825,7 @@ export const RouteErrorReason = Schema.Union([
 /**
  * The reasons a route can fail.
  *
+ * @see [Open output](https://usestrider.dev/docs/versioning#open-outputs)
  * @stability unstable
  * @category models
  * @since 0.1.0

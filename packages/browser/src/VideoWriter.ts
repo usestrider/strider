@@ -242,6 +242,7 @@ const failure = (hint: string) =>
  * )
  * ```
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/process/ChildProcessSpawner`
  * @stability unstable
  * @category layers
  * @since 0.1.0

@@ -3081,3 +3081,12 @@ refuses images wider or taller than 65,535 pixels on `browsingContext.captureScr
 `InvalidInput` naming `area` and includes Firefox's message. Rejected: adding Playwright's 32,767-pixel client-side
 guard for non-macOS WebKit (a carryover from Cairo-based builds that Playwright skips on macOS), which would reject
 captures stock WebKitGTK renders cleanly and split WebKit from Chromium without cause.
+
+## Release labels are `@see` links to their explanation
+
+The open-output and unstable-Effect-types labels are written as
+`@see [Open output](https://usestrider.dev/docs/versioning#open-outputs)` and its counterpart, and the reference and
+`INDEX.md` render those two links as labels. The JSDoc checker is vendored from Effect and accepts only its own tags,
+so a custom tag such as `@open` would fail it, and editing it would leave Effect's contract. It refuses a `{@link}` to
+a URL but accepts a Markdown link, and a label that is its own link can't lose its explanation. Rejected: custom tags
+with a patched checker, and a list of labelled declarations kept beside the source, which drifts from it.

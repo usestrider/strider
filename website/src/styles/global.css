@@ -205,7 +205,7 @@ body {
     }
   }
 
-  /* UNSTABLE, DEPRECATED: ink filled */
+  /* UNSTABLE, DEPRECATED, OPEN OUTPUT: ink filled; a link to what it means */
   .tag {
     font-family: var(--sans);
     font-size: 0.65rem;
@@ -287,6 +287,25 @@ body {
   border-left: 2px solid transparent;
   color: var(--ink);
   line-height: 1.35;
+}
+
+/* A module's stability after its name, as a filter's results show it */
+.side-link:has(.side-note) {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.side-note {
+  flex-shrink: 0;
+  font-family: var(--sans);
+  font-size: 0.62rem;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--labels);
+  line-height: 1.9;
 }
 
 .side-link:hover {
