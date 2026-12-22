@@ -257,6 +257,7 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       target.event.target = target
       // Made before the worker's main script can pause, which Chromium reports after the attach
       if (kind === "shared_worker") target.interceptsWritten = Deferred.makeUnsafe<void>()
+      if (kind === "service_worker" && state.attachingExisting) target.existing = true
       // Chromium reports a dedicated worker's context as soon as its script's headers arrive, before the script has
       // loaded. An evaluation sent in between can fail a check on the worker's thread and crash the renderer, or go
       // unanswered, so evaluations in the worker wait until `Inspector.workerScriptLoaded` (recorded on
@@ -1052,11 +1053,15 @@ const gate = Effect.fnUntraced(
 )
 
 // A service worker waiting for the debugger hasn't started, and answers `Runtime.enable` only once it has
-// (recorded): the domains are enabled and the worker resumed in one go, in that order, before any reply. A service or
-// shared worker is resumed whatever its attach's `waitingForDebugger` says, which does nothing to one that's running:
-// Chromium holds a service worker a page starts, since the page's session auto-attaches waiting for the debugger,
-// even though that auto-attach's filter leaves the worker to the browser session. On a connection the browser
-// session's auto-attach doesn't wait, so the worker's attach reports it not waiting (recorded on Chromium 155). A service
+// (recorded): the domains are enabled and the worker resumed in one go, in that order, before any reply. Strider
+// resumes the start holds it places, and no others. Chromium keeps one start hold per worker, which any attached
+// client's `Runtime.runIfWaitingForDebugger` releases, and it holds a service worker a page starts when the page's
+// session auto-attaches waiting for the debugger, as each of Strider's does, though that auto-attach's filter leaves
+// the worker to the browser session. On a connection the browser session's auto-attach doesn't wait, so that worker's
+// attach reports it not waiting (recorded on Chromium 155). So a service worker that starts once Strider's pages could
+// hold it is resumed whatever its attach says, which also releases another client's hold on it, as a launched
+// browser's waiting browser session does; one that already existed as the browser session's auto-attach was set up
+// (`existing`), and a shared worker, which a page's session doesn't hold, are resumed only when their attach waits. A service
 // worker started again on its session is re-armed and resumed by `Inspector.targetReloadedAfterCrash` (`register`),
 // without this gate, whose other setup the session keeps. Connect-time service and shared workers run this gate inside
 // `control.sync` so `connect` can wait on `settled`; dedicated workers and post-connect service/shared workers run it
@@ -1092,23 +1097,29 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     ...(pageless(target)
       ? configureWorker(state, target, (command) => command.pipe(on, Effect.asVoid), written)
       : configureDedicatedWorker(state, target, (command) => command.pipe(on, Effect.asVoid))),
-    resume(target.session, waiting || pageless(target))
+    resume(target.session, waiting || (service && target.existing !== true))
   ], {
     concurrency: "unbounded",
     discard: true
   }).pipe(Effect.ensuring(written), Effect.ignore)
-  // A worker attached without waiting may have run its script already: the watch goes in from `Synced.after` (for a
-  // connect-time worker, once `control.sync` finishes and unholds the session so `FoldControl.settled` never waits on
-  // an evaluation; for a post-connect worker, chained directly after this gate finishes on the already-unheld session),
-  // avoiding deadlocks with held `Debugger.paused` on an idle worker and blocking on a busy one. The evaluation pauses
-  // at the breakpoint, where the watch goes in, unless the worker's script paused first, as a worker held by a
-  // page's session does once resumed. One whose global has no version yet hasn't started its script, and keeps the
-  // breakpoint until it does.
+  // A service worker attached without waiting may have run its script already: the watch goes in from `Synced.after`
+  // (for a connect-time worker, once `control.sync` finishes and unholds the session so `FoldControl.settled` never
+  // waits on an evaluation; for a post-connect worker, chained directly after this gate finishes on the already-unheld
+  // session), avoiding deadlocks with held `Debugger.paused` on an idle worker and blocking on a busy one. It's
+  // evaluated only once `Debugger.enable` has reported a script of the worker's own (`scriptStarted`): one held before
+  // its script, as by another client, gets the watch at the breakpoint once it starts, since an evaluation that pauses
+  // and resumes there while it's held leaves the worker held after its holder resumes it (recorded on Chromium 155).
   return {
     through: 0,
     apply: Effect.void,
     after: service && !waiting
-      ? Effect.suspend(() => target.watched === true ? Effect.succeed(true) : watch(state, target)).pipe(
+      ? Effect.suspend(() =>
+        target.watched === true
+          ? Effect.succeed(true)
+          : target.scriptStarted === true
+          ? watch(state, target)
+          : Effect.succeed(false)
+      ).pipe(
         Effect.flatMap((done) => done ? Debugger.disable().pipe(on, Effect.ignore) : Effect.void)
       )
       : undefined
@@ -1345,6 +1356,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     // A dedicated worker paused before its first script by its gate's breakpoint: its init scripts run, and it
     // goes on. A service worker paused there gets its redundancy watch.
+    // A service worker's own scripts have URLs; an evaluation's has none. `Debugger.enable` reports the scripts a
+    // worker already has before its reply.
+    .on(Debugger.scriptParsed, (params, { target }) => {
+      if (target?.kind === "service_worker" && params.url !== "") target.scriptStarted = true
+    })
     .on(Debugger.paused, (params, { state, target }) => {
       if (target === undefined || params.reason !== "instrumentation") return
       const on = Protocol.on(target.session)
@@ -1353,6 +1369,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // Chromium 155 SIGILL crash when `Debugger.resume` is followed by `Debugger.disable` on worker scripts with no
       // executable top-level statements.
       if (target.kind === "service_worker") {
+        // An evaluation's own script, which has no URL, pauses there too while the breakpoint is armed, as the
+        // watch's own evaluation does on a worker held before its script. It goes on with no watch of its own: one
+        // sent from its pause would pause in turn, and on a worker still held before its script that never ends
+        // (recorded on Chromium 155). The watch goes in at the worker's script or as the evaluation runs.
+        if (params.data?.url === "") {
+          state.buffer.later(Debugger.resume({}).pipe(on))
+          return
+        }
         state.buffer.later(
           Effect.suspend(() => target.watched === true ? Effect.succeed(true) : watch(state, target)).pipe(
             Effect.flatMap((done) => done ? Debugger.disable().pipe(on) : Debugger.resume({}).pipe(on))

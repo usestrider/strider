@@ -486,6 +486,8 @@ export const connect: (
           { exclude: true }
         ]
       }).pipe(Protocol.on(root), Effect.catch(failConnect))
+      // The reply follows the attaches of the targets that existed, and the caller resumes once they are handled
+      state.attachingExisting = false
       // Targets that existed before are attached by now; from here on, new pages were created
       yield* root.drainObserved
       // A page whose renderer is gone, as one that crashed before, ends as soon as the browser says so, and isn't

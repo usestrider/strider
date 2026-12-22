@@ -177,6 +177,16 @@ export interface TargetEntry {
   released?: boolean | undefined
   /** For a service worker: set once its redundancy watch is installed (`watchRedundant`). */
   watched?: boolean | undefined
+  /**
+   * For a service worker: set when it already existed as the browser session's auto-attach was set up, before any
+   * of Strider's page sessions could hold it, so Strider has no start hold of its own to release.
+   */
+  existing?: boolean | undefined
+  /**
+   * For a service worker: set once the `Debugger` domain reports a script of its own, one with a URL, so it has
+   * started its script and isn't held before it.
+   */
+  scriptStarted?: boolean | undefined
   /** The intercept patterns last applied, so a change is applied once. */
   intercepts: string
   /**
@@ -998,6 +1008,12 @@ export interface State extends Kit.Ending {
   readonly redundantBinding: string
   /** Targets attached now existed before the connection: they are adopted. */
   attachedAtConnect: boolean
+  /**
+   * Workers attached now are the ones the browser session's auto-attach found: true until its `setAutoAttach`
+   * replies, which comes after every attach it sends for an existing target and before any of Strider's page sessions
+   * sets its own auto-attach.
+   */
+  attachingExisting: boolean
   /** The service and shared workers attached at connect, whose first syncs the connect waits for. */
   readonly connectWorkers: Array<ProtocolClient.Session>
   /** Whether a launch gave the whole browser a proxy, which a context created without one must not take. */
@@ -1095,6 +1111,7 @@ export const make = (options: {
     releasedWorkers: new Map(),
     redundantBinding: `__strider:service-worker-redundant:${crypto.randomUUID()}`,
     attachedAtConnect: true,
+    attachingExisting: true,
     connectWorkers: [],
     launchProxy: false,
     popupWindowFrame: undefined
