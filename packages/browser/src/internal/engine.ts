@@ -4914,11 +4914,37 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       let wanted = estimate
       // Less than a hundredth of a pixel is the rounding of a transform, not a move
       if (Math.abs(moved) >= 0.01) {
-        wanted = distance(mirrored !== null && moved / by < 0 ? mirrored : upright)
+        const interval = mirrored !== null && moved / by < 0 ? mirrored : upright
+        wanted = distance(interval)
         // The measured scale and direction correct what the estimate left
         const rest = (wanted - moved) * by / moved
         if (Math.abs(rest) >= 1) {
           scrollBy(rest)
+          moved = before - read()
+        }
+        // A browser that keeps whole scroll offsets rounds the one asked for, which can leave the point just outside
+        // an interval narrower than a scroll step: the neighbouring whole offsets are tried, and one that puts the
+        // point inside is kept
+        const inside = () => {
+          const at = read()
+          return at >= interval.low && at < interval.high
+        }
+        if (!inside()) {
+          const landed = scrollOffset()
+          const scrollTo = (to: number) =>
+            dom.scrollTo(scroller, { [axis === "x" ? "left" : "top"]: to, behavior: "instant" })
+          const rounded = Math.round(landed)
+          const neighbours = [Math.floor(landed), Math.ceil(landed), rounded - 1, rounded + 1]
+          let kept = false
+          for (const to of neighbours) {
+            if (to === landed) continue
+            scrollTo(to)
+            if (inside()) {
+              kept = true
+              break
+            }
+          }
+          if (!kept) scrollTo(landed)
           moved = before - read()
         }
       }
