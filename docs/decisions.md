@@ -514,7 +514,8 @@ phase, so a late report satisfies the earliest expectation for its phase without
 The redirect flag determines whether the preceding hop expects both phases; for a final network response,
 `hasExtraInfo: true` registers both expectations and holds the response for its headers. A final response from
 a cache, service worker, or route does not wait even if that flag is true, and uses the request event's headers
-when sent headers have not already been reported. A failure assigns only already-queued headers to the last hop.
+when sent headers have not already been reported. A failure assigns already-queued headers to the last hop, which stays eligible for late request headers, with
+earlier redirect expectations taking precedence.
 Correct attribution takes precedence over prompt publication for slow or outstanding Chromium requests.
 
 The wait uses the operation's deadline. A hop's end, including failure or cancellation, or its page's removal

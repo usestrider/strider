@@ -70,6 +70,7 @@ import {
   placement,
   rendererGone,
   requestScope,
+  settlePendingLoss,
   settleWithoutWorkers,
   type State,
   type TargetEntry,
@@ -449,13 +450,16 @@ const dropTargetState = (
   }
   dropPendingWhere(state, (pending) => pending.target === target, true)
   for (const [key, undecided] of state.undecidedPauses) {
-    if (undecided.target === target) state.undecidedPauses.delete(key)
+    if (undecided.target !== target) continue
+    state.undecidedPauses.delete(key)
+    settlePendingLoss(state, key)
   }
   // A preflight still waiting for the request it precedes is never reported, nor are its events
   for (const [key, waiting] of state.awaitingInitiator) {
     if (waiting.target !== target) continue
     state.awaitingInitiator.delete(key)
     state.earlyHeaders.delete(key)
+    settlePendingLoss(state, key)
   }
   let droppedAttemptHold = false
   const surviving = new Set<TargetEntry>()
@@ -697,20 +701,26 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
   const target = state.targets.get(session)
   // Overflow does not identify the discarded requests, and a frame-tree resync cannot replay their events.
   if (target !== undefined) markRequestEventGap(state, target)
-  // Nor can it say whether a held response's `ExtraInfo` or end was among what it discarded, so they go now
-  releaseHeld(
-    state,
-    (request) =>
-      request.target.session === session || request.responder?.session === session ||
-      requestScope(request.target).session === session
-  )
-  // A response still to come may be promised an `ExtraInfo` that was discarded before it
+  // Nor can it say whether a held response's `ExtraInfo` was among what it discarded, so they go now. Chromium sends
+  // a request's `ExtraInfo` on its scope's session (`requestScope`), the page's or the frame's for a dedicated worker's
+  // fetch, whose own session reports the rest, so only a loss there bears on the wait: a lost end on the reporting
+  // session is the request-event gap's (`markRequestEventGap`)
+  releaseHeld(state, (request) => requestScope(request.target).session === session)
+  // A response still to come may be promised an `ExtraInfo` that was discarded before it, for the requests it knows
+  // and for those it knows only by an `ExtraInfo` that came first, which a dedicated worker announces later
   for (const request of state.requests.values()) {
-    if (
-      request.target.session === session || request.responder?.session === session ||
-      requestScope(request.target).session === session
-    ) {
-      mayMissExtraInfo(state, request)
+    if (requestScope(request.target).session === session) mayMissExtraInfo(state, request)
+  }
+  const scoped = `${session.key ?? ""}|`
+  for (const [key, early] of state.earlyHeaders) {
+    if (key.startsWith(scoped)) early.unsure = true
+  }
+  // and for those it knows by id before registering them: a CORS preflight waiting for the fetch it names, and a
+  // request whose Fetch pause came before its request event. Each starts marked when it is registered, as one with an
+  // early `ExtraInfo` does, and the mark goes with its wait if it is never registered
+  for (const table of [state.awaitingInitiator, state.pendingAttribution, state.undecidedPauses]) {
+    for (const key of table.keys()) {
+      if (key.startsWith(scoped) && !state.requests.has(key)) state.lostWhilePending.add(key)
     }
   }
   target?.prefetchRedirects?.clear()

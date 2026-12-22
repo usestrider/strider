@@ -40,6 +40,7 @@ import {
   requestKey,
   requestOfPause,
   resumeUndecided,
+  settlePendingLoss,
   type State,
   streamOwner,
   takePendingAttribution,
@@ -136,8 +137,8 @@ const rawHeaders = (state: State, key: string, extra: ExtraInfo) => {
   if (state.unreported.has(key)) return
   const request = state.requests.get(key)
   if (request !== undefined) return assign(state, request, extra)
-  const early = state.earlyHeaders.get(key) ?? []
-  early.push(extra)
+  const early = state.earlyHeaders.get(key) ?? { extras: [], unsure: false }
+  early.extras.push(extra)
   state.earlyHeaders.set(key, early)
   if (state.earlyHeaders.size > 500) state.earlyHeaders.delete(state.earlyHeaders.keys().next().value!)
 }
@@ -292,7 +293,10 @@ const endCommitWait = (state: State, request: RequestEntry) => {
  */
 export const emptyErrorStatus = (navigation: NavigationEntry) =>
   navigation.failed === "net::ERR_HTTP_RESPONSE_CODE_FAILURE" && navigation.responded && navigation.status !== 407
-/** Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. */
+/**
+ * Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. A
+ * response still waiting for its headers keeps waiting, and the failure is reported after it.
+ */
 const fail = (
   state: State,
   target: TargetEntry,
@@ -330,7 +334,7 @@ const fail = (
   request.frame?.page.context.requestTiming?.delete(request.hop)
   request.frame?.page.context.requestSizes?.delete(request.hop)
   // Keep the failed hop eligible for late sent headers. Earlier redirect obligations
-  // still consume their own ExtraInfo first; failure itself settles public waits.
+  // still consume their own ExtraInfo first. A held response goes before the failure, which waits behind it.
   const phases = new Set<ExtraInfo["phase"]>(["request", ...request.ahead.map((extra) => extra.phase)])
   expectExtraInfo(
     state,
@@ -339,7 +343,8 @@ const fail = (
       !request.owed.some((entry) => entry.hop === request.hop && entry.phase === phase)
     )
   )
-  release(state, request, () =>
+  const at = Adapter.now()
+  const failed = () =>
     state.buffer.emit({
       _tag: "RequestFailed",
       hop: request.hop,
@@ -347,9 +352,14 @@ const fail = (
       // Chromium's sizes count a response's headers only as its load finishes, and never a request's
       ...Sizes.noHeaders,
       canceled,
-      at: Adapter.now()
-    }))
+      at
+    })
+  // Chromium can send a response's ExtraInfo after its load fails, as it does for a 204, a download or an empty error
+  // page, so a held response still waits for it, and the failure is reported after it
+  if (request.held !== undefined) request.held.after.push(failed)
+  else failed()
   Deferred.doneUnsafe(request.finished, Effect.fail(errorText))
+  releaseIfExtraInfoMayBeMissing(state, request)
   endCommitWait(state, request)
   state.retire(requestKey(request.target, requestId))
   const navigation = request.navigation
@@ -648,6 +658,7 @@ const precededBy = (state: State, target: TargetEntry, networkId: string) => {
     if (!named) continue
     state.awaitingInitiator.delete(key)
     for (const apply of waiting.events) apply()
+    settlePendingLoss(state, key)
   }
 }
 
@@ -680,6 +691,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         // the events that follow for its id find none
         dropPending(state, key)
         state.earlyHeaders.delete(key)
+        state.lostWhilePending.delete(key)
         if (!state.unreported.has(key)) state.unreported.set(key, new Set())
         if (state.unreported.size > 500) state.unreported.delete(state.unreported.keys().next().value!)
         // A pause that waited for this event goes on as it says
@@ -798,8 +810,12 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       const early = state.earlyHeaders.get(key)
       if (early !== undefined) {
         state.earlyHeaders.delete(key)
-        for (const extra of early) assign(state, request, extra)
+        for (const extra of early.extras) assign(state, request, extra)
+        // Its scope's session lost events after the first came: the rest may have been among them
+        if (early.unsure) mayMissExtraInfo(state, request)
       }
+      // Its scope's session lost events while it waited to be registered: its `ExtraInfo` may have been among them
+      if (state.lostWhilePending.delete(key)) mayMissExtraInfo(state, request)
       precededBy(state, target, params.requestId)
       // A pause that waited for this event goes on as it says
       resumeUndecided(state, target, params.requestId)
@@ -840,6 +856,8 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       request.framing = Sizes.cdpFraming(params.response)
       if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
         request.navigation.responded = true
+        // A held response is reported later, and its load can fail first: a 204's failure ends its navigation by it
+        request.navigation.status = params.response.status
       }
       request.frame?.page.context.requestTiming?.get(request.hop)?.response(
         servedBy(request, params.response) === "network" ? params.response.timing : undefined
