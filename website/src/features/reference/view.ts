@@ -366,7 +366,11 @@ export const moduleView = async (entry: Entry, entries: ReadonlyArray<Entry>): P
     const primary = reflections.find((r) => isType(r.kind)) ?? reflections[0]!
     const companion = reflections.find((r) => r !== primary)
     const declared = await view(primary, undefined)
-    const entryView = companion === undefined ? declared : { ...declared, companion: await view(companion, undefined) }
+    const folded = companion === undefined ? undefined : await view(companion, undefined)
+    // The entry lists the tagged options of both, so a function folded beneath a type keeps its options' anchors
+    const entryView = folded === undefined
+      ? declared
+      : { ...declared, companion: folded, options: [...declared.options, ...folded.options] }
     const api = jsdocs.apis.get(`${data.module}.${primary.name}#${isType(primary.kind) ? "type" : "value"}`)
     const category = api?.tags.category ?? tagOf(commentOf(primary), "@category") ?? "other"
     groups.set(category, [...(groups.get(category) ?? []), entryView])

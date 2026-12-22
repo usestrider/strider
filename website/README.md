@@ -157,7 +157,8 @@ Prose comes from the JSDoc model (`jsdocs.json`), which has each declaration's s
 line; structure, signatures, and sources come from TypeDoc. A member the model doesn't list, such as one an
 interface inherits from a generic, falls back on TypeDoc's comment, split into the same sections. A type and the
 value that shares its name, a model and its Schema or a service and its tag, are one entry, and the value shows its
-own stability, deprecation, and labels beside the type's. Every module and declaration shows its stability, and a
+own deprecation and labels beside the type's, and a second stability badge only where its stability differs from the
+type's; the entry lists the tagged inline options of both. Every module and declaration shows its stability, and a
 member or inline option one only where it carries its own tag; `@since` is shown on a declaration only where it
 differs from its module's. A deprecation and the open-output and unstable-Effect-types labels show as tags linked to
 the Versioning guide, with what they say beneath the signature (`packages/tools/docs/src/labels.ts` reads them, for
