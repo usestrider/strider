@@ -3108,3 +3108,17 @@ refuses images wider or taller than 65,535 pixels on `browsingContext.captureScr
 `InvalidInput` naming `area` and includes Firefox's message. Rejected: adding Playwright's 32,767-pixel client-side
 guard for non-macOS WebKit (a carryover from Cairo-based builds that Playwright skips on macOS), which would reject
 captures stock WebKitGTK renders cleanly and split WebKit from Chromium without cause.
+
+## The cookie jar refuses the cookies browsers refuse
+
+`CookieJar.set`, and a storage state given to `newContext` or `setStorageState`, refuse with `InvalidInput` a cookie
+that browsers refuse for its attributes: `SameSite=None`, partitioned, or a `__Secure-` name without `Secure`, and a
+`__Host-` name without `Secure`, with a leading-dot domain, or with a path other than `/`, with prefixes matched in
+any case. The check runs before anything is sent or changed, and before any capability check. Browsers' automation
+commands disagree on these cookies. Chromium refused the prefixed and partitioned ones as an opaque failure. Firefox's
+WebDriver BiDi stored the prefixed and partitioned ones, though no page there could set them, and refused
+`SameSite=None` without `Secure`. Stock WebKit reported success and stored nothing for the prefixed ones, and refused
+the partitioned one as `Unsupported`. Chromium and stock WebKit reported `SameSite=None` without `Secure` set and
+stored nothing. So refusing them is
+the one outcome every backend can share, and a test can't pass against a state real users never reach. Rejected:
+handing them to the browser as they are and documenting each browser's outcome, as Playwright does.

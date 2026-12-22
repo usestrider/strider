@@ -905,25 +905,33 @@ export const refuseNamelessCookies = (
   })
 
 /**
- * Fails with `InvalidInput` where the state has a `SameSite=None` cookie that isn't `Secure`, which every browser
- * refuses. Checked before anything is created or changed, so nothing is applied partly.
+ * Fails with `InvalidInput` where the state has a cookie a browser refuses: a `SameSite=None`, `__Secure-` or
+ * partitioned cookie that isn't `Secure`, or a `__Host-` cookie that isn't `Secure`, has a leading-dot domain, or has a
+ * path other than `/`. Checked before anything is created or changed, and before any capability check, so every
+ * backend refuses the same state the same way and nothing is applied partly.
  */
-export const refuseInsecureSameSiteNone = (
+export const refuseBrokenCookies = (
   state: StorageState.StorageState,
   id: Diagnostics.OperationId,
   operation: string
 ) => {
-  const insecure = state.cookies.filter((cookie) =>
-    !cookie.secure && Option.isSome(cookie.sameSite) && cookie.sameSite.value === "none"
-  )
-  if (insecure.length === 0) return Effect.void
+  const broken = state.cookies.flatMap((cookie) => {
+    const rule = Storage.brokenRule({
+      name: cookie.name,
+      domain: cookie.domain,
+      path: cookie.path,
+      secure: cookie.secure,
+      sameSite: Option.getOrUndefined(cookie.sameSite),
+      partitioned: cookie.partitionKey._tag === "Partitioned"
+    })
+    return rule === undefined ? [] : [`${cookie.name} at ${cookie.domain}${cookie.path} (${rule.rule})`]
+  })
+  if (broken.length === 0) return Effect.void
   return Effect.fail(contextError(
     new Reason.InvalidInput({
       input: "storageState",
-      expected: "Secure on each SameSite=None cookie",
-      hint: `Browsers refuse a SameSite=None cookie that isn't Secure: ${
-        [...new Set(insecure.map((cookie) => `${cookie.name} at ${cookie.domain}${cookie.path}`))].join(", ")
-      }`
+      expected: "cookies a browser stores",
+      hint: `Browsers refuse these cookies: ${[...new Set(broken)].join(", ")}`
     }),
     id,
     operation
@@ -1446,6 +1454,7 @@ export const replaceState = (
               refuse("Release acquired virtual authenticators before replacing storage")
             )
           }
+          yield* refuseBrokenCookies(state, id, operation)
           if (history.unsupportedHistory) {
             return yield* Effect.fail(contextError(
               new Reason.Unsupported({
@@ -1459,7 +1468,6 @@ export const replaceState = (
           }
           yield* refuseUnsupportedOpfs(runtime, state, id, operation)
           yield* refuseNamelessCookies(runtime, state, id, operation)
-          yield* refuseInsecureSameSiteNone(state, id, operation)
           const partitions = yield* unsupportedPartitions(runtime, state)
           if (partitions.length > 0) {
             return yield* Effect.fail(
