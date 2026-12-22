@@ -14,5 +14,5 @@ checked it only before a native drag's input. A synthetic drag's events carry th
 they carried the centre of each whole box, outside the viewport for a target partly out of view. A drag whose target
 isn't ready records why in its timeout's history, where it recorded `NoMatch`. An explicit point in a scroller
 with less than a scroll step of it in view, or scaled so that a scroll step moves the point less than a pixel, is
-scrolled into that part on every browser, where it could land just outside it, or not move, and wait until the
-deadline.
+scrolled into that part on every browser, including where the scroller snaps to set positions, where it could land
+just outside it, or not move, and wait until the deadline.
