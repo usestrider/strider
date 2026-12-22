@@ -8715,6 +8715,33 @@ describe("CdpAdapter headers of a document response", () => {
       }).pipe(Effect.scoped))
   }
 
+  it.effect("reports a failed worker fetch when its session lost events before the response", () =>
+    Effect.gen(function*() {
+      const { facts, page, state, target } = yield* withPage()
+      const worker: State.TargetEntry = {
+        ...target,
+        kind: "worker",
+        targetId: "W1",
+        attachedBy: target,
+        page,
+        session: { ...session, key: "S2" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target: worker, received: 0 }
+      handlers.apply("Network.requestWillBeSent", {
+        ...sent(landed.response.url),
+        loaderId: "",
+        frameId: undefined
+      }, event)
+      Targets.lost(state, worker.session)
+      handlers.apply("Network.responseReceived", { ...landed, loaderId: "", frameId: undefined }, event)
+      handlers.apply("Network.loadingFailed", failed("net::ERR_CONNECTION_RESET", false, "R1", "Fetch"), event)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "RequestFailed"])
+      assert.strictEqual(state.held.size, 0)
+    }).pipe(Effect.scoped))
+
   it.effect("gives a subresource its Set-Cookie when the ExtraInfo comes after its load fails", () =>
     Effect.gen(function*() {
       const { apply, commit, facts, state } = yield* pendingDocument()
