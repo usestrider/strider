@@ -47,8 +47,10 @@ Prefer `getByRole`: roles and names are what assistive technology sees, and they
 classes. An accessible name is what a screen reader announces for an element: a button's text, a field's label, or
 its `aria-label`. They're computed by [HTML-AAM](https://www.w3.org/TR/html-aam-1.0/) and
 [accname 1.2](https://www.w3.org/TR/accname-1.2/). Where those and Playwright disagree on a native element's name,
-such as a submit input's with a blank `value`, Strider gives the name Chromium computes. So a text field, or a
-rich text editor with a `textbox` role, with no label is named by its `aria-placeholder`. Strider also gives roles to
+such as a submit input's with a blank `value`, Strider gives the name Chromium computes. A text field with no label or `aria-label` is named by its `title`, then
+its `placeholder`, then its `aria-placeholder`. A rich text editor, an element with a `textbox` or `searchbox` role or
+its own `contenteditable` attribute, is named by its `aria-placeholder` before its text and its `title`, as Chromium
+names it. Strider also gives roles to
 a few elements HTML-AAM leaves without one: an `svg` is an `img`, a `file` input is a `button`, and date and time
 inputs are a `textbox`.
 
