@@ -16,9 +16,9 @@
  * running until that page leaves it, as the Service Workers specification has it. Strider learns this from the
  * worker's own `statechange` event, through a listener added before the worker's script runs. A classic worker with a
  * top-level `function serviceWorker()` declaration overwrites `self.serviceWorker` before Strider's pre-script pause,
- * and a worker whose script had already run when Strider attached—such as one already running on a browser Strider
- * connected to—gets the listener after the script's own; in those cases, overwriting `self.serviceWorker`, replacing
- * the event methods, or stopping `statechange` propagation keeps the worker running.
+ * and a worker that already existed when Strider connected to its browser—running, or held before its script by
+ * another debugging client—gets the listener after its script's top level has run; in those cases, overwriting
+ * `self.serviceWorker`, replacing the event methods, or stopping `statechange` propagation keeps the worker running.
  *
  * @stability unstable
  * @since 0.1.0
