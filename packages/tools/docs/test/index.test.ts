@@ -103,6 +103,12 @@ export type Settings = {
   readonly timeout: number /* never negative */
   readonly base: "https://example.org/*"
 }
+
+export const slots = [1,,]
+
+export const message = \`first
+
+second\`
 `,
   "src/proto/index.ts": `export * as Alpha from "./Alpha.ts"\nexport * as Beta from "./Beta.ts"\n`,
   "src/proto/Alpha.ts":
@@ -167,6 +173,17 @@ describe("INDEX.md", () => {
     expect(written).toContain(
       "- `type Settings = { readonly timeout: number readonly base: \"https://example.org/*\" }` (unstable)\n"
     )
+  })
+
+  it("keeps an empty final array slot in an initializer", () => {
+    expect(written).toContain("- `const slots = [1,,]` (unstable)\n")
+  })
+
+  it("keeps a multiline template initializer on one index line", () => {
+    const line = written.split("\n").find((line) => line.startsWith("- `const message = "))
+    expect(line).toContain("first")
+    expect(line).toContain("second")
+    expect(line).toContain("(unstable)")
   })
 
   it("shows a deprecation with its version and replacement", () => {
