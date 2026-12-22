@@ -330,7 +330,8 @@ export interface Queries<L> {
    * options. Soft hyphens and zero-width spaces are dropped from a name, and non-breaking spaces are kept.
    *
    * Roles that prohibit naming, such as paragraph, code, and an explicit `role="generic"`, have an empty name even
-   * with an author label. Their descendants and referenced labels can still contribute to another element's name;
+   * with an author label, except an element made editable by its own `contenteditable` attribute, which is named
+   * by its `aria-placeholder` and nothing else. Their descendants and referenced labels can still contribute to another element's name;
    * an explicit nameable role overrides the implicit role. A plain element whose `generic` role is implicit, such
    * as a `div`, a `span`, or an `a` without `href`, takes its `aria-label`, `aria-labelledby`, or `title`.
    *
