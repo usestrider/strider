@@ -309,9 +309,11 @@ export const make = Effect.fnUntraced(function*(options: {
   // Frames, by the page they belong to
   const frames = new Map<Target.NavigableId, Model.PageEntry>()
   // The popups whose opener the backend named before the model had it, by the opener's id: an attached browser can
-  // list a popup before the page or frame that opened it. Each says whether it is owned with its opener: a popup
-  // the opener opened is, a page an attached browser already had isn't
-  const awaitingOpener = new Map<Target.NavigableId, Map<Model.PageEntry, boolean>>()
+  // list a popup before the page or frame that opened it
+  const awaitingOpener = new Map<Target.NavigableId, Set<Model.PageEntry>>()
+  // The pages a page opened as popups, which are owned with their opener and reported on its popups; not the pages
+  // an attached browser already had, which name an opener too
+  const opened = new WeakSet<Model.PageEntry>()
   // Crashed pages, by their id and their frames' ids, until their context ends: a popup the backend adds after its
   // opener crashed still names it, and a crashed opener is given until its context ends
   const crashed = new Map<Target.NavigableId, Model.PageEntry>()
@@ -867,7 +869,6 @@ export const make = Effect.fnUntraced(function*(options: {
     Target.NavigableId,
     {
       readonly entry: Model.PageEntry
-      readonly opener: Option.Option<Model.PageEntry>
       url: Url.Url
       failed: boolean
       readonly withheld: Array<() => void>
@@ -907,16 +908,40 @@ export const make = Effect.fnUntraced(function*(options: {
     const waiting = awaitingOpener.get(id)
     if (waiting === undefined) return
     awaitingOpener.delete(id)
-    for (const [popup, ownable] of waiting) {
+    for (const popup of waiting) {
       popup.opener = opener.asOpener
-      const owner = opener.state.getUnsafe().owner
-      if (!ownable || Option.isNone(owner) || Option.isSome(popup.state.getUnsafe().owner)) continue
-      yield* update(popup.state, (state) => ({ ...state, owner }))
-      if (heldPages.has(popup.id)) continue
-      // Forked, as in `publishPage`
-      yield* Scope.addFinalizer(owner.value, options.release(popup, owner.value)).pipe(Effect.forkIn(modelScope))
+      yield* inheritOwner(popup, opener)
     }
   })
+
+  /**
+   * Gives a popup its opener's owner, when the popup was opened by it and has none yet, and passes it on to the live
+   * popups the popup opened meanwhile, and theirs. A published popup's release is added to that scope now; a held
+   * one's is added when it is published.
+   */
+  const inheritOwner = Effect.fnUntraced(function*(first: Model.PageEntry, opener: Model.PageEntry) {
+    const owner = opener.state.getUnsafe().owner
+    if (Option.isNone(owner)) return
+    const next = [first]
+    for (let popup = next.pop(); popup !== undefined; popup = next.pop()) {
+      if (!opened.has(popup) || Option.isSome(popup.state.getUnsafe().owner)) continue
+      yield* update(popup.state, (state) => ({ ...state, owner }))
+      if (!heldPages.has(popup.id)) {
+        // Forked, as in `publishPage`
+        yield* Scope.addFinalizer(owner.value, options.release(popup, owner.value)).pipe(Effect.forkIn(modelScope))
+      }
+      for (const each of pages.values()) if (each.opener?.page === popup) next.push(each)
+    }
+  })
+
+  /**
+   * The live page a held popup is reported on when it is published or fails: the page it is linked to by then, which
+   * can have been reported after the popup.
+   */
+  const heldOpener = (entry: Model.PageEntry): Option.Option<Model.PageEntry> => {
+    const page = entry.opener?.page
+    return opened.has(entry) && page !== undefined && pages.get(page.id) === page ? Option.some(page) : Option.none()
+  }
 
   const endPage = Effect.fnUntraced(function*(page: Model.PageEntry, reason: Target.CloseReason) {
     if (page.contextEntry.timings !== undefined) {
@@ -1219,16 +1244,17 @@ export const make = Effect.fnUntraced(function*(options: {
             asOpener: { page: undefined }
           }
           entry.asOpener.page = entry
+          if (ownable) opened.add(entry)
           pages.set(fact.page, entry)
           if (entry.opener === undefined && Option.isSome(openerId)) {
             const waiting = awaitingOpener.get(openerId.value)
-            if (waiting === undefined) awaitingOpener.set(openerId.value, new Map([[entry, ownable]]))
-            else waiting.set(entry, ownable)
+            if (waiting === undefined) awaitingOpener.set(openerId.value, new Set([entry]))
+            else waiting.add(entry)
           }
           yield* resolveOpener(fact.page, entry)
           // Known at once, so the facts about it fold, but published only once it is ready when the backend says so
           if (fact.held === true) {
-            heldPages.set(fact.page, { entry, opener, url: fact.url, failed: false, withheld: [] })
+            heldPages.set(fact.page, { entry, url: fact.url, failed: false, withheld: [] })
           } else yield* publishPage(entry, opener, fact.url)
           return
         }
@@ -1237,7 +1263,7 @@ export const make = Effect.fnUntraced(function*(options: {
           if (held === undefined || held.failed) return
           heldPages.delete(fact.page)
           // Published before its events, so a caller woken by one finds the page in its context
-          yield* publishPage(held.entry, held.opener, held.url)
+          yield* publishPage(held.entry, heldOpener(held.entry), held.url)
           for (const release of held.withheld) release()
           return
         }
@@ -1249,8 +1275,9 @@ export const make = Effect.fnUntraced(function*(options: {
           if (held === undefined || held.failed) return
           held.failed = true
           held.withheld.length = 0
-          if (Option.isSome(held.opener)) {
-            Events.publish(held.opener.value.events.popup, {
+          const opener = heldOpener(held.entry)
+          if (Option.isSome(opener)) {
+            Events.publish(opener.value.events.popup, {
               page: held.entry,
               url: yield* cell(Option.none<Url.Url>()),
               failure: fact.description
