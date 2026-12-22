@@ -1387,7 +1387,6 @@ describe("strider export test", () => {
       assert.deepStrictEqual(placeholders, ["page p1, which no command the test repeats opened"])
     })
   })
-
 })
 
 describe("strider export test's recorder", () => {
@@ -1505,21 +1504,20 @@ describe("strider export test's recorder", () => {
     // Closed with no command acting on it
     recorder.closed({ id: "B", name: "p1" })
     // Closed as a command acting on it runs, and its name given to a page found in the context before it ends
-    const running = recorder.begin("segment", ["C"])
+    const closing = recorder.begin("action", ["C"])
     recorder.closed({ id: "C", name: "p2" })
     recorder.listed({ id: "D", name: "p2", index: 1 })
-    recorder.record({ _tag: "Segment", file: "pay.ts" }, running)
-    recorder.end(running)
+    recorder.record(click, closing)
+    recorder.end(closing)
     assert.deepStrictEqual(recorder.steps, [
       click,
       { _tag: "Closed", page: "shop" },
       { _tag: "Closed", page: "p1" },
       { _tag: "Closed", page: "p2" },
       { _tag: "Listed", page: "p2", index: 1 },
-      { _tag: "Segment", file: "pay.ts" }
+      click
     ])
   })
-
 })
 
 describe("CLI artifact names", () => {
