@@ -1443,6 +1443,21 @@ export const placementOf = (state: State, target: TargetEntry): Declarations.Pla
 }
 
 /**
+ * Where a request whose initiator names no frame was sent, so its routes and events are decided there: its page, as
+ * for a redirect Chromium pauses after the frame that sent it was removed, or for a worker with no page, the worker's
+ * context, as for a new service worker's script, requested before the worker has a realm.
+ */
+export const unattributedIn = (
+  state: State,
+  initiator: NetworkRequest.Initiator,
+  target: TargetEntry
+): { readonly page?: L1Target.NavigableId; readonly context?: UserContext.Id } => {
+  if (initiator._tag !== "Unattributed") return {}
+  const where = placementOf(state, target)
+  return where === undefined ? {} : where.page !== undefined ? { page: where.page } : { context: where.context }
+}
+
+/**
  * Whose body-stream setting a target's responses follow: its page's, or for a service or shared worker, its
  * context's (`bodyStreams`).
  */

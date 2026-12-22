@@ -43,7 +43,8 @@ import {
   type State,
   streamOwner,
   takePendingAttribution,
-  type TargetEntry
+  type TargetEntry,
+  unattributedIn
 } from "./state.ts"
 import { endNavigation } from "./tree.ts"
 
@@ -557,16 +558,21 @@ const sent = (
       )
     )
   }
+  const initiator = requestInitiator(state, target, request, undefined)
+  // A worker with no page names its context for a request no realm sent, as a new service worker's script, which
+  // its session reports before the worker has one, so the context's events report it
+  const { context } = unattributedIn(state, initiator, target)
   state.buffer.emit({
     _tag: "RequestSent",
     ...(hop.adopted === undefined ? {} : { adopted: hop.adopted }),
+    ...(context === undefined ? {} : { context }),
     request: new NetworkRequest.NetworkRequest({
       hop: request.hop,
       method: Kit.methodOf(hop.method),
       url: Urls.reported(hop.url),
       ...HeaderFields.of(HeaderFields.fieldsOf(hop.headers)),
       resourceType: request.resourceType,
-      initiator: requestInitiator(state, target, request, undefined),
+      initiator,
       cause: request.cause ?? Option.none(),
       wallTime: request.wallTime,
       at: Adapter.now()

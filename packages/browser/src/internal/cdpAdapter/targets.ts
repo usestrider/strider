@@ -235,6 +235,29 @@ const attached = (
     case "worker":
     case "service_worker":
     case "shared_worker": {
+      // A page's, frame's or worker's session auto-attaches service workers only because Chromium reports and holds
+      // a new service worker's script request, on any session, only when one does (recorded on Chromium 155). The
+      // browser session's attach is the worker's one entry, and this one is detached without one. The detach
+      // releases the worker's start hold, so it waits until the browser session's gate has the reply to its
+      // `Fetch.enable`: sooner, the script request would go out before the worker's network events and routes are in
+      // place. Chromium needs no `Runtime.runIfWaitingForDebugger` on this session first (recorded on Chromium 155).
+      if (kind === "service_worker" && parent !== undefined) {
+        const targetId = info.targetId
+        state.buffer.start(
+          state.buffer.waitFor(() => {
+            if (state.control.session(key) !== session) return Effect.void
+            const entry = state.targetsById.get(targetId)
+            return entry?.kind === "service_worker" && entry.interceptsWritten !== undefined
+              ? Deferred.await(entry.interceptsWritten).pipe(
+                Effect.andThen(
+                  Target.detachFromTarget({ sessionId: params.sessionId }).pipe(Protocol.on(parent.session))
+                )
+              )
+              : undefined
+          }).pipe(Effect.flatten)
+        )
+        return
+      }
       if (kind === "worker" && parent !== undefined && parentPage !== undefined) {
         const loaderId = state.navigables.get(parentPage.id)?.document?.loaderId
         const owner = state.workerOwners.get(info.targetId)
@@ -260,8 +283,9 @@ const attached = (
         attachedBy: kind === "worker" ? parent : undefined
       }
       target.event.target = target
-      // Made before the worker's main script can pause, which Chromium reports after the attach
-      if (kind === "shared_worker") target.interceptsWritten = Deferred.makeUnsafe<void>()
+      // Made before the worker's main script can pause, which Chromium reports after the attach, and for a service
+      // worker before a page's session attaches it too, whose detach waits on it
+      if (kind === "shared_worker" || kind === "service_worker") target.interceptsWritten = Deferred.makeUnsafe<void>()
       // Received before the browser session's auto-attach reply, it was one of the targets that auto-attach found
       if (
         kind === "service_worker" && (state.autoAttachReplied === undefined || received < state.autoAttachReplied)
@@ -751,13 +775,15 @@ interface InitialSnapshot {
 /**
  * What a page, frame or dedicated worker asks to be told of: the frames and dedicated workers it starts, each held
  * until its gate resumes it. Service and shared workers belong to the context, and are attached from the browser's
- * session. A dedicated worker reports the workers it starts only if asked on its own session.
+ * session. Service workers are asked for here too, only so that Chromium reports a new one's script request, and
+ * each is detached once the browser session's gate is in place (`attached`). A dedicated worker reports the workers
+ * it starts only if asked on its own session.
  */
 const autoAttach = Target.setAutoAttach({
   autoAttach: true,
   waitForDebuggerOnStart: true,
   flatten: true,
-  filter: [{ type: "service_worker", exclude: true }, { type: "shared_worker", exclude: true }, {}]
+  filter: [{ type: "shared_worker", exclude: true }, {}]
 })
 
 /** Reattach the restored document's workers without picking up workers of other cached documents in the same tab. */
@@ -1069,8 +1095,8 @@ const gate = Effect.fnUntraced(
 // (recorded): the domains are enabled and the worker resumed in one go, in that order, before any reply. Strider
 // resumes the start holds it places, and no others. Chromium keeps one start hold per worker, which any attached
 // client's `Runtime.runIfWaitingForDebugger` releases, and it holds a service worker a page starts when the page's
-// session auto-attaches waiting for the debugger, as each of Strider's does, though that auto-attach's filter leaves
-// the worker to the browser session. On a connection the browser session's auto-attach doesn't wait, so that worker's
+// session auto-attaches waiting for the debugger, as each of Strider's does, though that session detaches it at once
+// (`attached`). On a connection the browser session's auto-attach doesn't wait, so that worker's
 // attach reports it not waiting (recorded on Chromium 155). So a service worker that starts once Strider's pages could
 // hold it is resumed whatever its attach says, which also releases another client's hold on it, as a launched
 // browser's waiting browser session does. One whose attach was received before the reply to the browser session's
