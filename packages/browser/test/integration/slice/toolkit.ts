@@ -873,6 +873,33 @@ export const toolkit = (name: string, backend: Layer.Layer<Browser.Browser, unkn
       )
 
       it.effect(
+        "clicks a framed element by the ref its snapshot gives it",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const framed = `<button data-next="Pressed" onclick="this.textContent = this.dataset.next">Press</button>`
+            const url = `${served.origin}/fixture?html=${encodeURIComponent(`<iframe srcdoc='${framed}'></iframe>`)}`
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const tools = yield* BrowserToolkit.make({
+                context: page.context,
+                secrets: {},
+                capture: CapturePolicy.local
+              })
+              yield* call(tools, "newPage", { name: "framed", url })
+              const snapshot = yield* call(tools, "snapshot", { page: "framed" })
+              const ref = /button "Press" \[ref=(f\d+e\d+)\]/.exec(snapshot.value.outcome)?.[1]
+              assert.isDefined(ref, snapshot.value.outcome)
+              const clicked = yield* call(tools, "click", { page: "framed", target: ref })
+              assert.isFalse(clicked.failed, JSON.stringify(clicked.value))
+              const after = yield* call(tools, "snapshot", { page: "framed" })
+              assert.match(after.value.outcome, /button "Pressed" \[ref=f\d+e\d+\]/)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
         "finds refs by text, filters history, and takes the browser's own tab with control",
         () =>
           Effect.gen(function*() {
