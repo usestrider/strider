@@ -5008,31 +5008,30 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           }
           break
         }
+        // A found offset was the search's last probe, so the scroller is already there: the offset the browser reports
+        // for it can be rounded, and scrolling to that would leave it
         if (found === null) scrollTo(landed)
-        else {
-          scrollTo(found.offset)
-          interval = found.interval
-        }
+        else interval = found.interval
       }
       // A landing is kept when it puts the point inside the interval, however little it moved, or nearer it than
-      // the point was by a hundredth of a pixel, more than a transform's rounding
+      // the point was by a hundredth of a pixel, more than a transform's rounding. A browser can report two offsets
+      // rounded to the same one, so a landing whose point reads a hundredth of a pixel apart has moved too
       const after = read()
       const kept = gap(after, interval) === 0
-        ? scrollOffset() !== start
+        ? scrollOffset() !== start || Math.abs(before - after) >= 0.01
         : Math.abs(before - after) >= 0.01 && gap(after, interval) <= gap(before, interval) - 0.01
       if (kept) scrolled = true
       else scrollTo(start)
     }
     const viewport = dom.scrollingElement(document)
-    const root = document.documentElement
-    // The root's overflow, and the body's when the root's is visible, goes to the viewport, so neither scrolls itself
-    const rootStyle = root === null ? null : getComputedStyle(root)
-    const bodyPropagates = rootStyle !== null && rootStyle.overflowX === "visible" && rootStyle.overflowY === "visible"
+    // The root's overflow goes to the viewport, so it never scrolls itself. A body whose overflow went there too is
+    // tried like any other ancestor: scrolling it moves nothing, so the search skips it at the cost of its end probes
+    const root = dom.documentElement(document)
     // An axis scrolls when its overflow isn't `visible` or `clip`, decided from the style: the scroll and client
     // sizes are rounded to whole pixels, so equal ones can hide a scroll range under a pixel
     const scrollsOn = (overflow: string) => overflow !== "visible" && overflow !== "clip"
     for (let ancestor = flatParent(element); ancestor !== null; ancestor = flatParent(ancestor)) {
-      if (ancestor === viewport || ancestor === root || (ancestor === document.body && bodyPropagates)) continue
+      if (ancestor === viewport || ancestor === root) continue
       const style = getComputedStyle(ancestor)
       const scrollsX = scrollsOn(style.overflowX)
       const scrollsY = scrollsOn(style.overflowY)
