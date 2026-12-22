@@ -1397,6 +1397,19 @@ describe("strider export test", () => {
       )
     })
 
+    it("keeps an overlapping command on the tab that release gave back", () => {
+      const { text } = render([
+        { ...tool("control", { tab: "N7", name: "mail" }, "mail"), resultId: "old" },
+        { ...tool("release", { page: "mail" }), pageId: "old" },
+        newPage("mail", "replacement"),
+        gotoOn("mail", "old"),
+        gotoOn("mail", "replacement")
+      ])
+      assert.include(text, "yield* mail.goto(\"https://shop.example.com/help\"")
+      assert.include(text, "yield* mail_2.goto(\"https://shop.example.com/help\"")
+      assert.notInclude(text, "TODO page mail")
+    })
+
     it("keeps a closing click on its page if its original name was reused before the close", () => {
       const recorder = Recorder.make()
       recorder.record(newPage("shop", "original"))
