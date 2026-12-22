@@ -660,9 +660,9 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
     : reason.why === "crashed"
     ? new L1Target.PageCrashed({})
     : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
-  // A page's realms end with it, for its reason. A worker's or a frame's end with their page's reason when the page
-  // is closing, as the browser ends a dedicated worker's session before its page's, or has ended first, as a crashed
-  // page's children do; otherwise they are destroyed
+  // A page's realms end with it, for its reason. A worker's or a frame's end with their page's reason where the page
+  // ended first, as a crashed page's children do, or is closing, as the browser ends a dedicated worker's session
+  // before its page's; otherwise they are destroyed
   const owner = page === undefined ? target.page : undefined
   for (const realm of Array.from(state.realms.values())) {
     if (realm.target === target) {
@@ -672,9 +672,8 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
         why ??
           (owner === undefined
             ? undefined
-            : reason.why === "connectionLost"
-            ? state.endedPages.get(owner.id)
-            : closingOf(state, realm)()) ??
+            : state.endedPages.get(owner.id) ??
+              (reason.why === "connectionLost" ? undefined : closingOf(state, realm)())) ??
           (reason.why === "connectionLost" ? Kit.closed(state) : state.browserEnd ?? new L1Target.RealmDestroyed({}))
       )
     }
