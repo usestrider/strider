@@ -1,9 +1,12 @@
 /**
- * `Popup.opener` on `Browser.layerTest`: the page that opened a popup, `None` for a page no page opened or once its
- * opener closed, and the opener still after it crashed.
+ * `Popup.opener`: the page that opened a popup, `None` for a page no page opened or once its opener closed, and the
+ * opener still after it crashed. First on `Browser.layerTest`, then on the fold driven with facts directly, for the
+ * orders the fake can't play: a popup added after its opener crashed still gives it, and a popup's model entry,
+ * live or ended, keeps no reference to its opener once the opener closed or its context ended.
  */
 import { assert, describe, it } from "@effect/vitest"
 import { Browser, type Page, Popup, Target, type Url, type UserContext } from "@usestrider/browser"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
@@ -122,8 +125,10 @@ describe("Popup.opener, folded from facts", () => {
       yield* addPopup
       const opener = yield* Popup.opener(runtime.observed(entry(popupId)))
       assert(Option.isSome(opener), "a crashed opener is still given while its context lives")
-      assert.strictEqual(opener.value.id, openerId)
-      assert.strictEqual((yield* opener.value.closed)._tag, "PageCrashed")
+      // The handles `folded` makes carry only their model entry
+      const given = Handles.page(opener.value).entry
+      assert.strictEqual(given.id, openerId)
+      assert.strictEqual((yield* Deferred.await(given.closed))._tag, "PageCrashed")
     }))
 
   it.effect("keeps no reference to an opener that closed normally", () =>
