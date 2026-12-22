@@ -168,5 +168,5 @@ library knows it without reading a file. `@usestrider/vitest` keeps the Browser 
 in `src/internal/testedBrowser.ts`, generated from Browser's `package.json`, and records failure traces only on a
 Browser with that version's major and minor and not lower. After `pnpm changeset version` bumps Browser's version,
 run `pnpm codegen` and commit both regenerated files, `packages/browser/src/internal/version.ts` and
-`packages/vitest/src/internal/testedBrowser.ts`; `pnpm check` and `packages/browser/test/Network.test.ts` fail until
-they match.
+`packages/vitest/src/internal/testedBrowser.ts`. `pnpm check` verifies both generated files, and
+`packages/browser/test/Network.test.ts` also checks Browser's version.
