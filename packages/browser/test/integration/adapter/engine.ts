@@ -2729,6 +2729,51 @@ export const engine = (backend: Backend) =>
             }
           }), timeout)
 
+        it.effect("keeps the cost of checking a fixed point independent of an unrelated scroll range", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div id="box" style="width:100px;height:60px;overflow:hidden">
+                <div id="content" style="height:20px"></div>
+                <button id="go" style="position:fixed;left:-60px;top:10px;width:100px;height:40px;border:0">Go</button>
+              </div>`,
+              `() => {
+                globalThis.scrollCalls = 0
+                const scrollTo = Element.prototype.scrollTo
+                Element.prototype.scrollTo = function(...args) {
+                  if (this.id === "box") globalThis.scrollCalls++
+                  return scrollTo.apply(this, args)
+                }
+              }`
+            )
+            const request = point(0)
+            const probes = Effect.fnUntraced(function*(width: number) {
+              yield* call(
+                `() => {
+                    document.getElementById("content").style.width = "${width}px"
+                    globalThis.scrollCalls = 0
+                  }`,
+                []
+              )
+              const response = yield* send({
+                ...request,
+                sample: true,
+                checks: { ...request.checks, receivesPointer: false },
+                action: { _tag: "Point", position: { x: 10, y: 10 }, guard: false }
+              })
+              assert(
+                response._tag === "NotReady" && response.reason._tag === "OutsideViewport",
+                JSON.stringify(response)
+              )
+              const calls = yield* call("() => globalThis.scrollCalls", [])
+              assert(calls._tag === "Value" && calls.value.type === "number")
+              return calls.value.value
+            })
+            const short = yield* probes(1024)
+            const long = yield* probes(1_048_576)
+            assert.strictEqual(long, short)
+          }), timeout)
+
         it.effect("keeps a scaled scroll that moves an explicit point across the viewport edge", () =>
           Effect.gen(function*() {
             const { call, send } = yield* open(
