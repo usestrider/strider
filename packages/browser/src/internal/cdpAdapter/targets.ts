@@ -1052,7 +1052,11 @@ const gate = Effect.fnUntraced(
 )
 
 // A service worker waiting for the debugger hasn't started, and answers `Runtime.enable` only once it has
-// (recorded): the domains are enabled and the worker resumed in one go, in that order, before any reply. A service
+// (recorded): the domains are enabled and the worker resumed in one go, in that order, before any reply. A service or
+// shared worker is resumed whatever its attach's `waitingForDebugger` says, which does nothing to one that's running:
+// Chromium holds a service worker a page starts, since the page's session auto-attaches waiting for the debugger,
+// even though that auto-attach's filter leaves the worker to the browser session. On a connection the browser
+// session's auto-attach doesn't wait, so the worker's attach reports it not waiting (recorded on Chromium 155). A service
 // worker started again on its session is re-armed and resumed by `Inspector.targetReloadedAfterCrash` (`register`),
 // without this gate, whose other setup the session keeps. Connect-time service and shared workers run this gate inside
 // `control.sync` so `connect` can wait on `settled`; dedicated workers and post-connect service/shared workers run it
@@ -1079,8 +1083,8 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     Log.enable().pipe(on),
     Network.enable({}).pipe(on),
     // A service worker reports its version turning redundant through a binding (`watchRedundant`). It pauses before
-    // its script, where the watch is installed ahead of the script's own listeners. One attached without waiting for
-    // the debugger pauses there too when its script hasn't run yet, and these setup commands answer without blocking
+    // its script, where the watch is installed ahead of the script's own listeners. One held by a page's session
+    // though attached without waiting pauses there too once resumed, and these setup commands answer without blocking
     // even on a busy worker (recorded on Chromium 155).
     ...(service ? armRedundancyWatch(state, target) : []),
     // Sent before the resume, so a worker this one starts at once is held for its own gate
@@ -1093,12 +1097,13 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     concurrency: "unbounded",
     discard: true
   }).pipe(Effect.ensuring(written), Effect.ignore)
-  // A worker already running when attached has run its script: the watch goes in from `Synced.after` (for a
+  // A worker attached without waiting may have run its script already: the watch goes in from `Synced.after` (for a
   // connect-time worker, once `control.sync` finishes and unholds the session so `FoldControl.settled` never waits on
   // an evaluation; for a post-connect worker, chained directly after this gate finishes on the already-unheld session),
   // avoiding deadlocks with held `Debugger.paused` on an idle worker and blocking on a busy one. The evaluation pauses
-  // at the breakpoint, where the watch goes in, unless the worker's script paused first. One whose global has no
-  // version yet hasn't started its script, and keeps the breakpoint until it does.
+  // at the breakpoint, where the watch goes in, unless the worker's script paused first, as a worker held by a
+  // page's session does once resumed. One whose global has no version yet hasn't started its script, and keeps the
+  // breakpoint until it does.
   return {
     through: 0,
     apply: Effect.void,
