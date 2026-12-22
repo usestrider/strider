@@ -2729,6 +2729,45 @@ export const engine = (backend: Backend) =>
             }
           }), timeout)
 
+        it.effect("keeps a scaled scroll that moves an explicit point across the viewport edge", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div style="position:fixed;left:-1px;top:10px;width:256px;height:40px;overflow:hidden;
+                transform-origin:0 0;transform:scaleX(0.0078125)">
+                <div id="go" style="width:1024px;height:40px"></div>
+              </div>`
+            )
+            // Each scroll pixel moves the point 1/128 viewport pixel. Both sides of zero are reachable.
+            const offset = 2 - 1 / 256
+            const atScroll = (left: number) =>
+              call(
+                `() => {
+                  const target = document.getElementById("go")
+                  target.parentElement.scrollLeft = ${left}
+                  return target.getBoundingClientRect().left + ${offset}
+                }`,
+                []
+              )
+            const inside = yield* atScroll(126)
+            assert(inside._tag === "Value" && inside.value.type === "number")
+            assert(typeof inside.value.value === "number")
+            assert.isAtLeast(inside.value.value, 0)
+            assert.isBelow(inside.value.value, 1)
+            const outside = yield* atScroll(128)
+            assert(outside._tag === "Value" && outside.value.type === "number")
+            assert.strictEqual(outside.value.value, -1 / 256)
+            const request = point(0)
+            const response = yield* send({
+              ...request,
+              checks: { ...request.checks, receivesPointer: false },
+              action: { _tag: "Point", position: { x: offset, y: 10 }, guard: false }
+            })
+            assert(response._tag === "Ready" && response.point !== null, JSON.stringify(response))
+            assert.isAtLeast(response.point.x, 0)
+            assert.isBelow(response.point.x, 1)
+          }), timeout)
+
         it.effect("scrolls explicit positions to whole viewport pixels inside the visible interval", () =>
           Effect.gen(function*() {
             // Six cases on one page:
