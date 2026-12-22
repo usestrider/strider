@@ -104,7 +104,11 @@ const routed = (
   const connection = typeof launch === "string"
     ? BrowserImpl.layer(connect, launch === "launched" ? true : undefined)
     : BrowserImpl.layerLaunched(Fake.info.product, launch, () => undefined, connect)
-  const pause = Effect.fnUntraced(function*(page: Page.Page, url = "https://example.com/original") {
+  const pause = Effect.fnUntraced(function*(
+    page: Page.Page,
+    url = "https://example.com/original",
+    method: NetworkRequest.NetworkRequest["method"] = requestBody === undefined ? "GET" : "POST"
+  ) {
     yield* send({
       _tag: "ObligationOpened",
       obligation: "request-contract" as Adapter.ObligationId,
@@ -115,7 +119,7 @@ const routed = (
         challenge: Option.none(),
         request: new NetworkRequest.NetworkRequest({
           hop: "Q1.0" as NetworkRequest.HopId,
-          method: requestBody === undefined ? "GET" : "POST",
+          method,
           url: url as NetworkRequest.NetworkRequest["url"],
           headerFields: [],
           headers: Headers.fromInput(headers),
@@ -800,6 +804,45 @@ describe("decision Effects", () => {
         const decision = calls[0]!
         assert(decision._tag === "Continue")
         assert.strictEqual(Option.getOrThrow(decision.overrides).body?.length, expected)
+      })).pipe(Effect.provide(fixture.connection))
+    })
+  }
+
+  for (const method of ["GET", "HEAD"] as const) {
+    it.effect(`sends a body continueWith sets on a ${method}`, () => {
+      const fixture = routed()
+      return Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* page.route(
+          "https://example.com/**",
+          () => Route.continueWith(HttpClientRequest.setBody(HttpBody.text("x")))
+        )
+        const calls = yield* fixture.pause(page, undefined, method)
+        const decision = calls[0]!
+        assert(decision._tag === "Continue")
+        assert.strictEqual(new TextDecoder().decode(Option.getOrThrow(decision.overrides).body), "x")
+      })).pipe(Effect.provide(fixture.connection))
+    })
+
+    it.effect(`shows a route below the body fallthroughWith sets on a ${method}`, () => {
+      const fixture = routed()
+      return Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        let seen: Option.Option<Uint8Array> | undefined
+        yield* page.route("https://example.com/**", ({ requestBody }) =>
+          Effect.gen(function*() {
+            seen = yield* requestBody
+            return yield* Route.continue
+          }))
+        yield* page.route(
+          "https://example.com/**",
+          () => Route.fallthroughWith(HttpClientRequest.setBody(HttpBody.text("x")))
+        )
+        const calls = yield* fixture.pause(page, undefined, method)
+        const decision = calls[0]!
+        assert(decision._tag === "Continue")
+        assert.strictEqual(new TextDecoder().decode(Option.getOrThrow(seen!)), "x")
+        assert.strictEqual(new TextDecoder().decode(Option.getOrThrow(decision.overrides).body), "x")
       })).pipe(Effect.provide(fixture.connection))
     })
   }
