@@ -1211,6 +1211,16 @@ describe("strider", () => {
           if (unwaited === undefined) yield* Effect.sleep("100 millis")
         }
         assert.isDefined(unwaited, "the popup is listed")
+        // Export while eval is the only command that has used the popup, before the rename needs its variable.
+        const onPopup = yield* run("-s", "shop", "-p", unwaited!, "eval", "document.title")
+        assert.strictEqual(onPopup.code, 0, onPopup.err)
+        const popupTest = path.join(env.XDG_RUNTIME_DIR, "popup.test.ts")
+        const popupExport = yield* run("-s", "shop", "export", "test", popupTest)
+        assert.strictEqual(popupExport.code, 0, popupExport.err)
+        const popupSource = fs.readFileSync(popupTest, "utf8")
+        const todo = popupSource.indexOf("// TODO strider eval")
+        assert.isAtLeast(todo, 0)
+        assert.include(popupSource.slice(0, todo), `const ${unwaited} = yield* shopPopups`)
         assert.strictEqual((yield* run("-s", "shop", "-p", unwaited!, "page", "name", "help")).code, 0)
         assert.strictEqual((yield* run("-s", "shop", "-p", "help", "expect", "css=p", "visible")).code, 0)
         // A route and a dialog decision, each a registration
@@ -1369,10 +1379,12 @@ describe("strider", () => {
             `        const shopPopups = yield* Popup.next(shop)`,
             `        yield* shop.getByRole("button", { name: "Open", exact: true }).click()`,
             `        const ${unwaited} = yield* shopPopups`,
-            `        const help = ${unwaited}`,
-            `        yield* help.locator("p").pipe(Expect.toBeVisible)`,
             ``
           ].join("\n")
+        )
+        assert.include(
+          exported,
+          `const help = ${unwaited}\n        yield* help.locator("p").pipe(Expect.toBeVisible)\n`
         )
         // The route the session removed ends where it did, through its handle; the dialog handler it kept doesn't
         assert.include(exported, `const r1 = yield* shop.route("**/api/status", () => Route.fulfill(`)
