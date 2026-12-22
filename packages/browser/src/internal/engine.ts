@@ -3011,6 +3011,16 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       context.visited.add(element)
       return ""
     }
+    // An editor inside another element's name, reached as a descendant or through a reference, gives the text it
+    // renders, as Chromium gives it: ahead of its own aria-labelledby, aria-label and any range value, whatever its
+    // role, and without its hidden descendants or the names of its children. Only the element whose name is being
+    // computed is exempt, even when its aria-labelledby names itself.
+    if (element !== nameRoot && hintNamesFirst(element)) {
+      context.visited.add(element)
+      const value = element instanceof HTMLElement ? dom.innerText(element) : dom.textContent(element) ?? ""
+      if (value.trim() !== "") context.contribution.fieldContent = true
+      return value
+    }
     // 2B: aria-labelledby, not followed twice
     if (!context.labelledBy) {
       const parts = referencedElements(element, "aria-labelledby").map((target) =>
@@ -3031,10 +3041,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     context.visited.add(element)
     const role = roleOf(element)
     // 2E: an embedded control inside another element's name, reached as a descendant or through a reference,
-    // contributes its value: one whose role is a control's, or a text box editable by its own contenteditable,
-    // whatever its role. Only the element whose name is being computed is exempt, even when its aria-labelledby
-    // names itself.
-    if (element !== nameRoot && (embeddedControlRole(role) || ownlyEditable(element))) {
+    // contributes its value. Only the element whose name is being computed is exempt, even when its
+    // aria-labelledby names itself.
+    if (element !== nameRoot && embeddedControlRole(role)) {
       const value = embeddedValue(element, role, context)
       if (value.trim() !== "") context.contribution.fieldContent = true
       return value
@@ -3055,7 +3064,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     // A text box that isn't a native field, such as a rich text editor, is named by its aria-placeholder, even one of
     // whitespace, before its content and title, as Chromium names it. Only its own name: inside another element's
-    // name, 2E has given its value. It records no source, so the title stays the description.
+    // name, it has given the text it renders. It records no source, so the title stays the description.
     const hint = dom.getAttribute(element, "aria-placeholder") ?? ""
     if (hint !== "" && element === nameRoot && hintNamesFirst(element)) return hint
     // 2F: name from content. In the target's own content, only a descendant whose role allows it.
