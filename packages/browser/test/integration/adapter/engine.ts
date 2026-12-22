@@ -5048,13 +5048,14 @@ i::before {
               backend,
               `<input data-t title="T" aria-placeholder="H"><input data-t placeholder="P" aria-placeholder="H">
 <input data-t aria-label="L" aria-placeholder="H"><input data-t placeholder="" aria-placeholder="H">
-<input data-t placeholder=" " aria-placeholder="H"><input data-t title=" " aria-placeholder="H">`
+<input data-t placeholder=" " aria-placeholder="H"><input data-t title=" " aria-placeholder="H">
+<input data-t placeholder="&#10;" aria-placeholder="H">`
             )
             assert.deepStrictEqual(
               namesOf(yield* send(marked)).map((name) =>
                 name.trim()
               ),
-              ["T", "P", "L", "H", "", "H"]
+              ["T", "P", "L", "H", "", "H", "H"]
             )
           }), timeout)
 
@@ -5081,6 +5082,32 @@ i::before {
 <div data-t contenteditable role="textbox" title="T" aria-placeholder="H"></div>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["H", "H", "H", "", "H"])
+          }), timeout)
+
+        it.effect("an explicitly editable element takes its hint even inside an editor or with another role", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div data-t contenteditable role="button" aria-placeholder="H" title="T">value</div>
+<div data-t contenteditable role="generic" aria-placeholder="H" title="T"></div>
+<div contenteditable><div data-t contenteditable aria-placeholder="H" title="T"></div>
+<div data-t aria-placeholder="H"></div></div>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["H", "H", "H", ""])
+          }), timeout)
+
+        it.effect("a whitespace-only aria-placeholder leaves a text box's title for its description", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<div data-t role="textbox" aria-placeholder=" " title="T"></div>`)
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [{ ...role("textbox", text("", true)), description: text("T", true) }]
+                })
+              ),
+              1
+            )
           }), timeout)
 
         it.effect("an implicit generic role takes an author's name, and an explicit one doesn't", () =>
