@@ -8047,7 +8047,8 @@ describe("CdpAdapter headers of a document response", () => {
   const pendingDocument = Effect.fnUntraced(function*(
     child = false,
     headers: Record<string, string> = { "content-type": "text/html" },
-    beforeResponse?: (state: State.State, target: State.TargetEntry) => void
+    beforeResponse?: (state: State.State, target: State.TargetEntry) => void,
+    status = 200
   ) {
     const { facts, page, state, target: parentTarget } = yield* withPage()
     const frameId = child ? "C1" : "T1"
@@ -8085,7 +8086,7 @@ describe("CdpAdapter headers of a document response", () => {
       frameId,
       requestId: "L1",
       type: "Document",
-      response: { ...landed.response, url, headers, mimeType: "text/html" }
+      response: { ...landed.response, url, headers, mimeType: "text/html", status }
     })
     const commit = () =>
       apply("Page.frameNavigated", {
@@ -8603,6 +8604,102 @@ describe("CdpAdapter headers of a document response", () => {
       yield* state.buffer.flush
       assert.deepStrictEqual(tags(facts), ["ResponseReceived", "NavigationEnded"])
       assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+    }).pipe(Effect.scoped))
+
+  // Chromium ends these loads with `loadingFailed` though the server answered, and can send the response's ExtraInfo
+  // after it: as the pinned Linux Chromium 155 sent each, with the `errorText` and `canceled` it gave
+  const cookie = "flavor=oat; Path=/"
+  const lateExtraInfo = (apply: (method: string, params: unknown) => void, status: number, requestId = "L1") => {
+    apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId })
+    apply("Network.responseReceivedExtraInfo", {
+      ...received(status, { "content-type": "text/html", "set-cookie": cookie }),
+      requestId
+    })
+  }
+  const failed = (errorText: string, canceled: boolean, requestId = "L1", type = "Document") => ({
+    requestId,
+    timestamp: 0,
+    type,
+    errorText,
+    canceled
+  })
+  // The response comes first; the failure and the navigation's end may follow in either order
+  const reportedFirst = (facts: ReadonlyArray<Adapter.Fact>, after: ReadonlyArray<string>) => {
+    assert.strictEqual(tags(facts)[0], "ResponseReceived")
+    assert.sameMembers(tags(facts).slice(1), [...after])
+  }
+
+  it.effect("gives a 204's navigation end its Set-Cookie when the ExtraInfo comes after the load fails", () =>
+    Effect.gen(function*() {
+      const { apply, facts, state } = yield* pendingDocument(false, undefined, undefined, 204)
+      apply("Network.loadingFailed", failed("net::ERR_ABORTED", true))
+      lateExtraInfo(apply, 204)
+      yield* state.buffer.flush
+      reportedFirst(facts, ["NavigationEnded", "RequestFailed"])
+      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], cookie)
+      const ended = facts.find((fact) => fact._tag === "NavigationEnded")
+      assert.strictEqual(ended?._tag === "NavigationEnded" ? ended.outcome._tag : undefined, "NoContent")
+    }).pipe(Effect.scoped))
+
+  it.effect("gives an empty 404's error page its Set-Cookie when the ExtraInfo comes after the load fails", () =>
+    Effect.gen(function*() {
+      const { apply, commit, facts, state } = yield* pendingDocument(false, undefined, undefined, 404)
+      apply("Network.loadingFailed", failed("net::ERR_HTTP_RESPONSE_CODE_FAILURE", false))
+      lateExtraInfo(apply, 404)
+      commit()
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "RequestFailed", "DocumentCommitted", "NavigationEnded"])
+      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], cookie)
+    }).pipe(Effect.scoped))
+
+  // The pinned Chromium sent `downloadWillBegin` after the failure and the ExtraInfo; both orders are covered
+  for (const download of ["before", "after"] as const) {
+    it.effect(`gives a download's response its Set-Cookie when the ExtraInfo comes after the load fails, the download ${download}`, () =>
+      Effect.gen(function*() {
+        const { apply, facts, state, target } = yield* pendingDocument()
+        const begin = () =>
+          Contexts.register(Kit.handlers<State.Event>()).apply("Browser.downloadWillBegin", {
+            frameId: "T1",
+            guid: "G1",
+            url,
+            suggestedFilename: "cookie"
+          }, { state, target, received: 0 })
+        if (download === "before") begin()
+        apply("Network.loadingFailed", failed("net::ERR_ABORTED", true))
+        lateExtraInfo(apply, 200)
+        if (download === "after") begin()
+        yield* state.buffer.flush
+        reportedFirst(facts, ["NavigationEnded", "RequestFailed"])
+        assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], cookie)
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("gives a subresource its Set-Cookie when the ExtraInfo comes after its load fails", () =>
+    Effect.gen(function*() {
+      const { apply, commit, facts, state } = yield* pendingDocument()
+      lateExtraInfo(apply, 200)
+      apply("Network.loadingFinished", finished)
+      commit()
+      yield* state.buffer.flush
+      const before = facts.length
+      apply("Network.requestWillBeSent", {
+        ...sent(`${origin}/image`),
+        requestId: "R2",
+        documentURL: url,
+        type: "Image"
+      })
+      apply("Network.responseReceived", {
+        ...landed,
+        requestId: "R2",
+        type: "Image",
+        response: { ...landed.response, url: `${origin}/image`, mimeType: "image/png" }
+      })
+      apply("Network.loadingFailed", failed("net::ERR_INCOMPLETE_CHUNKED_ENCODING", false, "R2", "Image"))
+      lateExtraInfo(apply, 200, "R2")
+      yield* state.buffer.flush
+      const later = facts.slice(before)
+      assert.deepStrictEqual(tags(later), ["ResponseReceived", "RequestFailed"])
+      assert.strictEqual(responses(later)[0]!.headers["set-cookie"], cookie)
     }).pipe(Effect.scoped))
 
   it.effect("releases a held document response when its session loses events", () =>
