@@ -118,8 +118,9 @@ const testRun = makeTestRun(() => TestRunner.getCurrentTest())
  *
  * Recording loads `@usestrider/browser/Trace` when the first context is enrolled, and only on the Browser versions
  * this package was tested with: the same major and minor as the version it was built with, and not lower. On
- * another version, or where the module is missing or fails to load, one warning per process,
- * `VitestBrowser: failure tracing is unavailable`, gives the reason, and tests run untraced.
+ * another version, or where the module is missing or fails to load, one warning per test file
+ * (per worker when Vitest's `isolate` is off), `VitestBrowser: failure tracing is unavailable`, gives the reason,
+ * and tests run untraced.
  *
  * **Example** (Tracing failures with a polled screencast and no DOM snapshots)
  *
@@ -203,9 +204,9 @@ const warn = (effect: Effect.Effect<unknown, unknown>): Effect.Effect<void> =>
  * Vitest does not guarantee that artifacts attached later reach reporters.
  *
  * Where the layer's `trace` option can't record, because the installed Browser is outside the versions this package
- * was tested with or its Trace module can't be loaded, one warning per process,
- * `VitestBrowser: failure tracing is unavailable`, says why, and the callback keeps its result, identity, and
- * attachments; an interruption still interrupts.
+ * was tested with or its Trace module can't be loaded, one warning per test file (per worker when Vitest's
+ * `isolate` is off), `VitestBrowser: failure tracing is unavailable`, says why, and the callback keeps its result,
+ * identity, and attachments; an interruption still interrupts.
  *
  * **Example** (Binding a callback over a shared browser)
  *
@@ -330,8 +331,9 @@ export const withTest = (
  * Automatic tracing is off unless `trace` is supplied. With it, the first enrolled context loads
  * `@usestrider/browser/Trace`, only on the Browser versions this package was tested with: the same major and minor as
  * the version it was built with, and not lower. On another version, or where the module is missing or fails to load,
- * one warning per process, `VitestBrowser: failure tracing is unavailable`, gives the reason, and tests run untraced
- * with their usual result, identity, and attachments.
+ * one warning per test file (per worker when Vitest's `isolate` is off),
+ * `VitestBrowser: failure tracing is unavailable`, gives the reason, and tests run untraced with their usual result,
+ * identity, and attachments.
  *
  * Without `withTest(context)`, identity and attachments use Vitest’s global current-test lookup. This supports
  * sequential tests only: concurrent callbacks can read another test or attach to it. Bind each callback with

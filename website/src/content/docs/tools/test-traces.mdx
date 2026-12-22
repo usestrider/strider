@@ -100,9 +100,9 @@ result. Hard process termination cannot complete export. Vitest timeouts must le
 
 The adapter loads Browser's `Trace` module when it first records a context, and only on the `@usestrider/browser`
 versions it was tested with: the same major and minor as the version it was built with, and not lower. On another
-version, or where the module is missing or fails to load, it logs one warning per process,
-`VitestBrowser: failure tracing is unavailable`, with the reason, and the tests run untraced with their usual
-result, identity, and attachments. Tests that don't trace never load the module.
+version, or where the module is missing or fails to load, it logs one warning per test file (per worker when
+Vitest's `isolate` is off), `VitestBrowser: failure tracing is unavailable`, with the reason, and the tests run
+untraced with their usual result, identity, and attachments. Tests that don't trace never load the module.
 
 Automatic tracing is off when `trace` is omitted, and creates no recordings without `withTest(context)`.
 It covers contexts created through the configured layer's ordinary `Browser.newContext` and `Browser.newPage`.

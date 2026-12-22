@@ -1,11 +1,12 @@
 /**
- * Loads `@usestrider/browser/Trace` for failure tracing, once per process, only when a context is enrolled with the
- * `trace` option. The adapter imports nothing of Trace otherwise, so the rest of the package loads and type-checks
- * whatever happens to that experimental module.
+ * Loads `@usestrider/browser/Trace` for failure tracing, only when a context is enrolled with the `trace` option.
+ * The adapter imports nothing of Trace otherwise, so the rest of the package loads and type-checks whatever happens
+ * to that experimental module.
  *
  * It loads Trace only on a Browser version it was tested with: the same major and minor as the version this package
- * was built with, and not lower. Where that, the import or the member it needs fails, it logs one warning per process
- * and tracing is skipped.
+ * was built with, and not lower. Where that, the import or the member it needs fails, it logs one warning and tracing
+ * is skipped. Both the load and the warning happen once per instance of this module: once per test file under
+ * Vitest's default isolation, which loads each file's modules afresh, and once per worker when `isolate` is off.
  */
 import type * as FilePath from "@usestrider/browser/FilePath"
 import type * as Trace from "@usestrider/browser/Trace"
@@ -167,8 +168,8 @@ let loading: Promise<Loaded> | undefined
 let warned = false
 
 /**
- * The Trace module, loaded once per process, or `undefined` where it's unavailable, after one warning per process
- * that says why.
+ * The Trace module, loaded once per instance of this module, or `undefined` where it's unavailable, after one warning
+ * per instance that says why.
  */
 export const tracer: Effect.Effect<Tracer | undefined> = Effect.gen(function*() {
   loading ??= load()
