@@ -20,6 +20,7 @@ import {
   PageNavigation,
   Popup,
   Reason,
+  type Snapshot,
   Target,
   Trace
 } from "@usestrider/browser"
@@ -1351,5 +1352,52 @@ describe("strider", () => {
     assert.strictEqual(ExportTest.locatorOf("shop", "label=Email", undefined), `shop.getByLabel("Email")`)
     assert.strictEqual(ExportTest.locatorOf("shop", "testid=cart", undefined), `shop.getByTestId("cart")`)
     assert.strictEqual(ExportTest.locatorOf("shop", "css=#out", undefined), `shop.locator("#out")`)
+  })
+
+  it("exports a framed ref scoped to its iframes, each by its place among its document's iframes", () => {
+    const node = (
+      role: string,
+      ref: string | undefined,
+      name: string | undefined,
+      children: ReadonlyArray<Snapshot.Node> = []
+    ): Snapshot.Node => ({
+      ref: ref === undefined ? Option.none() : Option.some(ref as Snapshot.RefId),
+      role: { _tag: "Aria", role },
+      name: name === undefined ? { _tag: "None" } : { _tag: "Accessible", value: name },
+      states: new Set(),
+      validationMessage: Option.none(),
+      children
+    })
+    // The page holds two iframes; the second holds a button and two iframes of its own, the second of them a button
+    // too. The first iframe's own iframe comes before them in the walk but isn't in the second iframe's document.
+    const root = node("document", undefined, "Shop", [
+      node("iframe", "e1", undefined, [node("document", undefined, undefined, [node("iframe", "f1e1", undefined)])]),
+      node("iframe", "e2", undefined, [
+        node("document", undefined, undefined, [
+          node("button", "f3e1", "Pay"),
+          node("iframe", "f3e2", undefined),
+          node("iframe", "f3e3", undefined, [node("button", "f4e1", "Confirm")])
+        ])
+      ])
+    ])
+    const refs = new Map<string, Snapshot.Node>()
+    const collect = (at: Snapshot.Node) => {
+      if (at.ref._tag === "Some") refs.set(at.ref.value, at)
+      at.children.forEach(collect)
+    }
+    collect(root)
+    const snapshot = { root, refs } as unknown as Snapshot.Snapshot
+    assert.strictEqual(
+      ExportTest.locatorOf("shop", "f3e1", snapshot),
+      `shop.pipe((page) => page.frame(page.locator("iframe").nth(1)).getByRole("button", { name: "Pay", exact: true }))`
+    )
+    assert.strictEqual(
+      ExportTest.locatorOf("shop", "f4e1", snapshot),
+      `shop.pipe((page) => { const frame1 = page.frame(page.locator("iframe").nth(1)); ` +
+        `const frame2 = frame1.frame(frame1.locator("iframe").nth(1)); ` +
+        `return frame2.getByRole("button", { name: "Confirm", exact: true }) })`
+    )
+    // An iframe's own ref is its parent document's, so the page's iframe is on the page
+    assert.strictEqual(ExportTest.locatorOf("shop", "e2", snapshot), `shop.getByRole("iframe")`)
   })
 })
