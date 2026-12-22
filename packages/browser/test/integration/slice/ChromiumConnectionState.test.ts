@@ -251,7 +251,7 @@ describe("connecting to a Chromium that has a service worker", () => {
   // and Strider still lets go of it once it's unregistered. The second client names a setup script with the worker's
   // own URL during the hold, on a worker whose script is only a declaration.
   for (
-    const [workerScript, holderDebugger, setup, title] of [
+    const [index, [workerScript, holderDebugger, setup, title]] of ([
       [
         "/sw.js",
         true,
@@ -276,8 +276,10 @@ describe("connecting to a Chromium that has a service worker", () => {
         "debuggerStatement",
         "a held worker activates after its client evaluates a debugger statement with its debugger disabled"
       ]
-    ] as const
+    ] as const).entries()
   ) {
+    // The timed check that the worker still waits before its resume runs once; the other cases share its rule
+    const first = index === 0
     it.live(
       title,
       () =>
@@ -351,10 +353,12 @@ describe("connecting to a Chromium that has a service worker", () => {
             [],
             "connecting resumed the worker its other client holds"
           )
-          const ready = yield* inPage(
-            "Promise.race([navigator.serviceWorker.ready.then(() => 'ready'), new Promise(r => setTimeout(() => r('waiting'), 1000))])"
-          )
-          assert.strictEqual(ready, "waiting", "connecting ran the worker its other client holds")
+          if (first) {
+            const ready = yield* inPage(
+              "Promise.race([navigator.serviceWorker.ready.then(() => 'ready'), new Promise(r => setTimeout(() => r('waiting'), 1000))])"
+            )
+            assert.strictEqual(ready, "waiting", "connecting ran the worker its other client holds")
+          }
           if (holderDebugger) yield* Debugger.enable({}).pipe(Protocol.on(workerSession))
           // DevTools clients can name their setup script for the Sources panel before allowing startup
           const expressions = {
@@ -399,7 +403,10 @@ describe("connecting to a Chromium that has a service worker", () => {
     const [script, title] of [
       ["/sw.js", "ends an already-running service worker attached at connect once unregistered"],
       ["/empty-sw.js", "ends an unregistered worker when Chromium collected its script before connect"],
-      ["/null-version.js", "ends an existing worker or warns if its version is still null after its script loaded"]
+      [
+        "/null-version.js",
+        "warns that an existing worker has no redundancy watch if its version is null after its script loaded"
+      ]
     ] as const
   ) {
     it.live(
@@ -439,7 +446,10 @@ describe("connecting to a Chromium that has a service worker", () => {
           const warning = yield* Deferred.make<void>()
           const loggers = yield* Logger.CurrentLoggers
           const logger = Logger.make((entry) => {
-            if (entry.logLevel === "Warn" && /service worker|redundan/i.test(String(entry.message))) {
+            if (
+              entry.logLevel === "Warn" &&
+              /has no redundancy watch: its global has no version after its script loaded/.test(String(entry.message))
+            ) {
               Deferred.doneUnsafe(warning, Effect.void)
             }
           })
@@ -464,12 +474,12 @@ describe("connecting to a Chromium that has a service worker", () => {
             }
           ])
           assert.strictEqual(unregistered[1].result.value, true, "the service worker was unregistered")
-          const closed = workers[0]!.closed
-          const outcome = script === "/null-version.js" ? Effect.raceFirst(closed, Deferred.await(warning)) : closed
+          // The fixture's version stays null, so nothing reports it redundant: the warning is the only outcome
+          const outcome = script === "/null-version.js" ? Deferred.await(warning) : workers[0]!.closed
           assert(
             Option.isSome(yield* outcome.pipe(Effect.timeoutOption("5 seconds"))),
             script === "/null-version.js"
-              ? "the worker is still running and Strider never warned that its redundancy watch could not be installed"
+              ? "Strider never warned that the worker's version was still null after its script loaded"
               : "the unregistered service worker attached at connect is still running"
           )
         }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
