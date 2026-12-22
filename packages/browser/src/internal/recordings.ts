@@ -15,7 +15,7 @@ import * as Stream from "effect/Stream"
 import type * as FilePath from "../FilePath.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import { now } from "./adapter.ts"
-import { absoluteOn, basename, dirname, hostRules, isAbsolute, trimEnd } from "./paths.ts"
+import { absoluteOn, basename, dirname, hostRules, trimEnd } from "./paths.ts"
 import type * as Runtime from "./runtime.ts"
 
 /** The monotonic clock, anchored to wall time when a recording starts. */
@@ -44,12 +44,15 @@ export interface WriteFailure {
   readonly cause?: unknown
 }
 
-/** An output path, absolute: a relative one is resolved with Effect's `Path`, which the layer needs for it. */
+/**
+ * An output path, absolute: one the host reads as relative, by its own rules, is resolved with Effect's `Path`,
+ * which the layer needs for it. On POSIX, `C:\trace.zip` is a relative name.
+ */
 export const resolve = (
   runtime: Runtime.Runtime,
   path: FilePath.Local | string
 ): Effect.Effect<FilePath.Local, WriteFailure> => {
-  if (isAbsolute(path)) return Effect.succeed(path as FilePath.Local)
+  if (absoluteOn(path, hostRules(runtime.path))) return Effect.succeed(path as FilePath.Local)
   return Option.match(runtime.path, {
     onNone: () =>
       Effect.fail({ path, hint: "The path is relative, and the browser's layer was built without Effect's Path" }),

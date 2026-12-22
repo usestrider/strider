@@ -3,7 +3,7 @@ import * as Option from "effect/Option"
 
 /**
  * How the host splits a path: POSIX at `/` alone, where `\` is an ordinary character of a name, and Windows at
- * `/` and `\`, with a drive letter's root (`C:\`) and a UNC share (`\\server`).
+ * `/` and `\`, with a drive letter's root (`C:\`) and a UNC share (`\\server\share`).
  */
 export type Rules = "posix" | "win32"
 
@@ -21,36 +21,87 @@ export const hostRules = (path: Option.Option<{ readonly sep: string }>): Rules 
   })
 
 /**
- * Whether a path is absolute, on POSIX or Windows. It checks a path a caller passes, which is absolute when either
- * platform would read it so; `absoluteOn` reads one by the host's rules.
+ * Whether a path is absolute, on POSIX or Windows: a spelling check of a path handed to a browser or its launcher,
+ * such as a browser's executable or a file for an input, which is absolute when either platform would read it so.
+ * A path the library itself reads or writes on the host, such as a recording's, is read by `absoluteOn` with the
+ * host's rules.
  */
 export const isAbsolute = (path: string): boolean =>
   path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\")
 
-/** Whether a path is absolute by the given rules: on POSIX, one that starts at `/`. */
+/** Whether a character is a separator by the given rules. */
+const isSeparator = (char: string | undefined, rules: Rules): boolean =>
+  char === "/" || (rules === "win32" && char === "\\")
+
+/** Whether a path starts with a drive letter and its colon, as `C:`. */
+const hasDrive = (path: string): boolean => /^[A-Za-z]:/.test(path)
+
+/**
+ * Whether a path is absolute by the given rules, as Node's `path.posix` and `path.win32` read it: on POSIX, one
+ * that starts at `/`; on Windows, one that starts at a separator (rooted on the current drive, or a UNC share) or
+ * at a drive's root (`C:\`).
+ */
 export const absoluteOn = (path: string, rules: Rules): boolean =>
-  rules === "win32" ? isAbsolute(path) : path.startsWith("/")
+  isSeparator(path[0], rules) || (rules === "win32" && hasDrive(path) && isSeparator(path[2], rules))
 
-/** The index of a path's last separator by the given rules, or -1. */
-const lastSeparator = (path: string, rules: Rules): number =>
-  rules === "win32" ? Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) : path.lastIndexOf("/")
-
-/** The directory holding a path, split by the given rules; a root is its own. */
-export const dirname = (path: string, rules: Rules): string => {
-  const at = lastSeparator(path, rules)
-  if (at < 0) return "."
-  const head = path.slice(0, at)
-  return head === "" || (rules === "win32" && /^[A-Za-z]:$/.test(head)) ? path.slice(0, at + 1) : head
+/**
+ * Where a path's root ends by the given rules, as Node's `path.win32` reads it, or -1 with none; `undefined` for a
+ * path that is all root, a UNC share (`\\server\share`) whose parent is itself.
+ */
+const rootEnd = (path: string, rules: Rules): number | undefined => {
+  if (rules === "posix") return isSeparator(path[0], rules) ? 1 : -1
+  if (isSeparator(path[0], rules)) {
+    if (!isSeparator(path[1], rules)) return 1
+    // A UNC path: two separators, a server, separators, and a share
+    let at = 2
+    while (at < path.length && !isSeparator(path[at], rules)) at++
+    if (at === 2 || at === path.length) return 1
+    while (at < path.length && isSeparator(path[at], rules)) at++
+    if (at === path.length) return 1
+    while (at < path.length && !isSeparator(path[at], rules)) at++
+    return at === path.length ? undefined : at + 1
+  }
+  return hasDrive(path) ? (isSeparator(path[2], rules) ? 3 : 2) : -1
 }
 
 /**
- * A path's name after its directory, by the given rules: what follows `dirname`, its separators dropped. A root's
- * is `""`.
+ * The directory holding a path by the given rules, as Node's `path.posix.dirname` and `path.win32.dirname` give it:
+ * trailing separators are ignored, a bare name's is `.`, and a root, such as `/`, `C:\` or a UNC share, is its own.
+ */
+export const dirname = (path: string, rules: Rules): string => {
+  if (path === "") return "."
+  const root = rootEnd(path, rules)
+  if (root === undefined) return path
+  if (path.length === 1) return isSeparator(path, rules) ? path : "."
+  // POSIX keeps a leading `//`, which Node reads as its own root
+  const offset = rules === "posix" ? 1 : Math.max(root, 0)
+  let end = -1
+  let trailing = true
+  for (let at = path.length - 1; at >= offset; at--) {
+    if (!isSeparator(path[at], rules)) trailing = false
+    else if (!trailing) {
+      end = at
+      break
+    }
+  }
+  if (end === -1) return root === -1 ? "." : path.slice(0, root)
+  if (rules === "posix" && root === 1 && end === 1) return "//"
+  return path.slice(0, end)
+}
+
+/**
+ * A path's last name by the given rules, as Node's `path.posix.basename` and `path.win32.basename` give it:
+ * trailing separators are ignored, and a root's is `""`.
  */
 export const basename = (path: string, rules: Rules): string => {
-  const parent = dirname(path, rules)
-  if (parent === path) return ""
-  return path.slice(parent.length).replace(rules === "win32" ? /^[\\/]+/ : /^\/+/, "")
+  const start = rules === "win32" && hasDrive(path) ? 2 : 0
+  let end = -1
+  for (let at = path.length - 1; at >= start; at--) {
+    if (!isSeparator(path[at], rules)) {
+      if (end === -1) end = at + 1
+    } else if (end !== -1) return path.slice(at + 1, end)
+  }
+  return end === -1 ? "" : path.slice(start, end)
 }
 
 /** A path with its trailing separators by the given rules removed. */
