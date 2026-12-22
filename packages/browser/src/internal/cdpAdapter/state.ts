@@ -904,8 +904,11 @@ export interface State extends Kit.Ending {
    * its chain before Network reports it, so the one attempt is counted from the first pause.
    */
   readonly credentialsAttempted: Map<string, Map<string, TargetEntry | undefined>>
-  /** ExtraInfo that came before its request, by request key; a few hundred at most. */
-  readonly earlyHeaders: Map<string, Array<ExtraInfo>>
+  /**
+   * ExtraInfo that came before its request, by request key; a few hundred at most. `unsure` says the session that
+   * sent it has lost events since, so the request starts marked as possibly missing the rest (`mayMissExtraInfo`).
+   */
+  readonly earlyHeaders: Map<string, { readonly extras: Array<ExtraInfo>; unsure: boolean }>
   /**
    * The URLs of WebSockets created whose handshake hasn't been sent, by request key: `webSocketCreated` names it,
    * the handshake's request event doesn't. With each, the request id its handshake will have, which the socket's
@@ -1152,7 +1155,8 @@ export const contextKey = (target: TargetEntry, contextId: number) => `${target.
  * turn. A page or frame and its dedicated workers share one space of `Network` ids, and Chromium splits a request's
  * events between their sessions: a dedicated worker's script is sent, with its `ExtraInfo`, on the session it was
  * attached through, and its response, data and end come on the worker's; a request the worker sends itself has its
- * `ExtraInfo` on that other session; and Chromium pauses the worker's requests there too (recorded, Chromium 155).
+ * `ExtraInfo` on the scope's session, the page's or out-of-process frame's this walk reaches, a nested worker's too;
+ * and Chromium pauses the worker's requests there too (recorded, Chromium 155).
  */
 export const requestScope = (target: TargetEntry): TargetEntry => {
   let scope = target

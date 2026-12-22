@@ -135,8 +135,8 @@ const rawHeaders = (state: State, key: string, extra: ExtraInfo) => {
   if (state.unreported.has(key)) return
   const request = state.requests.get(key)
   if (request !== undefined) return assign(state, request, extra)
-  const early = state.earlyHeaders.get(key) ?? []
-  early.push(extra)
+  const early = state.earlyHeaders.get(key) ?? { extras: [], unsure: false }
+  early.extras.push(extra)
   state.earlyHeaders.set(key, early)
   if (state.earlyHeaders.size > 500) state.earlyHeaders.delete(state.earlyHeaders.keys().next().value!)
 }
@@ -801,7 +801,9 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       const early = state.earlyHeaders.get(key)
       if (early !== undefined) {
         state.earlyHeaders.delete(key)
-        for (const extra of early) assign(state, request, extra)
+        for (const extra of early.extras) assign(state, request, extra)
+        // Its scope's session lost events after the first: the rest may have been among them
+        if (early.unsure) mayMissExtraInfo(state, request)
       }
       precededBy(state, target, params.requestId)
       // A pause that waited for this event goes on as it says

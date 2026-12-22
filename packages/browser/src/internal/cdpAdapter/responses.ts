@@ -180,8 +180,11 @@ export const releaseIfExtraInfoMayBeMissing = (state: State, request: RequestEnt
  * - One that moved to another session (`handOver`): Chromium sends `ExtraInfo` to the session the frame has then, and
  *   drops it where that session hasn't enabled `Network` yet.
  * - One whose `ExtraInfo` session lost events before its response came (`lost`): its `ExtraInfo` may have been among
- *   them. That is the session of its scope (`requestScope`): a dedicated worker's fetch is reported on the worker's
- *   session, but its `ExtraInfo` comes on its page's or frame's, so a loss on the worker's alone doesn't count.
+ *   them. That is the session of its scope (`requestScope`): a dedicated worker's fetch, a nested worker's too, is
+ *   reported on the worker's session, but its `ExtraInfo` comes on its page's or frame's, so a loss on the worker's
+ *   alone doesn't count. A request the worker announces after such a loss, whose request-phase `ExtraInfo` came
+ *   before it (`State.earlyHeaders`), is marked as it is announced. A loss that discarded both before the worker
+ *   announced it leaves nothing to tell, so that response waits for its eviction or the end of its frame or page.
  * - One whose redirect reserved `ExtraInfo`. A reused prefetch redirect can promise it and get none on the
  *   navigation's request ID. With a matching prior prefetch redirect, the adapter reserves neither phase for it.
  *   Otherwise the redirect can take the last hop's events, so the document is released at its load's end.

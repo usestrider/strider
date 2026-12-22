@@ -666,18 +666,19 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
   const target = state.targets.get(session)
   // Overflow does not identify the discarded requests, and a frame-tree resync cannot replay their events.
   if (target !== undefined) markRequestEventGap(state, target)
-  // Nor can it say whether a held response's `ExtraInfo` or end was among what it discarded, so they go now
-  releaseHeld(
-    state,
-    (request) =>
-      request.target.session === session || request.responder?.session === session ||
-      requestScope(request.target).session === session
-  )
-  // A response still to come may be promised an `ExtraInfo` that was discarded before it. Chromium sends a request's
-  // `ExtraInfo` on its scope's session (`requestScope`), the page's or the frame's for a dedicated worker's fetch,
-  // whose own session reports the rest, so only a loss there can have discarded it
+  // Nor can it say whether a held response's `ExtraInfo` was among what it discarded, so they go now. Chromium sends
+  // a request's `ExtraInfo` on its scope's session (`requestScope`), the page's or the frame's for a dedicated worker's
+  // fetch, whose own session reports the rest, so only a loss there bears on the wait: a lost end on the reporting
+  // session is the request-event gap's (`markRequestEventGap`)
+  releaseHeld(state, (request) => requestScope(request.target).session === session)
+  // A response still to come may be promised an `ExtraInfo` that was discarded before it, for the requests it knows
+  // and for those it knows only by an `ExtraInfo` that came first, which a dedicated worker announces later
   for (const request of state.requests.values()) {
     if (requestScope(request.target).session === session) mayMissExtraInfo(state, request)
+  }
+  const scoped = `${session.key ?? ""}|`
+  for (const [key, early] of state.earlyHeaders) {
+    if (key.startsWith(scoped)) early.unsure = true
   }
   target?.prefetchRedirects?.clear()
   if (target?.kind === "page" && target.page !== undefined) {
