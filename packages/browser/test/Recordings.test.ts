@@ -553,3 +553,24 @@ describe("Recordings.writeStream", () => {
       assert.strictEqual(yield* fs.readFileString(path), "old recording")
     }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer)))
 })
+
+describe("Recordings.write", () => {
+  // On POSIX a backslash is an ordinary filename character, not a separator
+  it.effect.skipIf(process.platform === "win32")(
+    "writes a POSIX path with a literal backslash into the directory before its last slash",
+    () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped()
+        // An ordinary file whose name is the part before the backslash, so it can't be made a directory
+        yield* fs.writeFileString(`${directory}/existing-file`, "")
+        const path = `${directory}/existing-file\\trace.zip` as FilePath.Local
+        assert.strictEqual(yield* Recordings.write(runtime(fs), path, new Uint8Array([120])), path)
+        assert.deepStrictEqual((yield* fs.readDirectory(directory)).sort(), [
+          "existing-file",
+          "existing-file\\trace.zip"
+        ])
+        assert.strictEqual(yield* fs.readFileString(path), "x")
+      }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer))
+  )
+})
