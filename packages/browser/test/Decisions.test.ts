@@ -29,6 +29,7 @@ import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import { TestClock } from "effect/testing"
 import * as http from "node:http"
 import { gzipSync } from "node:zlib"
@@ -846,6 +847,50 @@ describe("decision Effects", () => {
       })).pipe(Effect.provide(fixture.connection))
     })
   }
+
+  it.effect("sends a form continueWith sets with the content type its serialization chose", () => {
+    const fixture = routed()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const form = new FormData()
+      form.set("field", "value")
+      yield* page.route(
+        "https://example.com/**",
+        () => Route.continueWith(HttpClientRequest.setBody(HttpBody.formData(form)))
+      )
+      const calls = yield* fixture.pause(page)
+      const decision = calls[0]!
+      assert(decision._tag === "Continue")
+      const overrides = Option.getOrThrow(decision.overrides)
+      const contentType = overrides.headers?.["content-type"] ?? ""
+      const boundary = /^multipart\/form-data; boundary=(.+)$/.exec(contentType)?.[1]
+      assert(boundary !== undefined, contentType)
+      const text = new TextDecoder().decode(overrides.body)
+      assert(text.startsWith(`--${boundary}\r\n`), text)
+      assert(text.includes(`name="field"\r\n\r\nvalue\r\n`), text)
+    })).pipe(Effect.provide(fixture.connection))
+  })
+
+  it.effect("sends a stream continueWith sets as its collected bytes", () => {
+    const fixture = routed()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const encoder = new TextEncoder()
+      yield* page.route(
+        "https://example.com/**",
+        () =>
+          Route.continueWith(HttpClientRequest.setBody(
+            HttpBody.stream(Stream.make(encoder.encode("ab"), encoder.encode("c")), "text/plain")
+          ))
+      )
+      const calls = yield* fixture.pause(page)
+      const decision = calls[0]!
+      assert(decision._tag === "Continue")
+      const overrides = Option.getOrThrow(decision.overrides)
+      assert.strictEqual(new TextDecoder().decode(overrides.body), "abc")
+      assert.strictEqual(overrides.headers?.["content-type"], "text/plain")
+    })).pipe(Effect.provide(fixture.connection))
+  })
 
   const toFile = HttpClientRequest.setUrl("file:///tmp/foo")
   for (
