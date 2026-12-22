@@ -164,5 +164,9 @@ no ordinary peer range.
 ## Versioning
 
 `@usestrider/browser` keeps its version in `src/internal/version.ts` too, generated from its `package.json`, so the
-library knows it without reading a file. After `pnpm changeset version` bumps the version, run `pnpm codegen` and
-commit the regenerated file; `pnpm check` and `packages/browser/test/Network.test.ts` fail until it matches.
+library knows it without reading a file. `@usestrider/vitest` keeps the Browser version it was built and tested with
+in `src/internal/testedBrowser.ts`, generated from Browser's `package.json`, and records failure traces only on a
+Browser with that version's major and minor and not lower. After `pnpm changeset version` bumps Browser's version,
+run `pnpm codegen` and commit both regenerated files, `packages/browser/src/internal/version.ts` and
+`packages/vitest/src/internal/testedBrowser.ts`; `pnpm check` and `packages/browser/test/Network.test.ts` fail until
+they match.

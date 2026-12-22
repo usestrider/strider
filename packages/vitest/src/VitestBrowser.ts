@@ -121,6 +121,29 @@ const testRun = makeTestRun(() => TestRunner.getCurrentTest())
  * another version, or where the module is missing or fails to load, one warning per process,
  * `VitestBrowser: failure tracing is unavailable`, gives the reason, and tests run untraced.
  *
+ * **Example** (Tracing failures with a polled screencast and no DOM snapshots)
+ *
+ * ```ts import.meta.vitest
+ * import { NodeServices } from "@effect/platform-node"
+ * import { Chromium } from "@usestrider/browser/chromium"
+ * import { VitestBrowser } from "@usestrider/vitest"
+ * import { Layer } from "effect"
+ *
+ * const trace: VitestBrowser.TraceOptions = {
+ *   directory: ".data/test-traces",
+ *   screencast: { polled: "500 millis" },
+ *   domSnapshots: false,
+ *   network: false
+ * }
+ *
+ * const BrowserLive = VitestBrowser.layer(
+ *   Chromium.layer({ executablePath: "/usr/bin/chromium" }).pipe(
+ *     Layer.provide(NodeServices.layer)
+ *   ),
+ *   { trace }
+ * )
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
