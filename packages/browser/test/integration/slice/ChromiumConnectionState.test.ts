@@ -425,7 +425,7 @@ describe("connecting to a Chromium that has a service worker", () => {
           ])
           assert.strictEqual(registered[3].result.value, "ready", "the service worker is active")
           if (script === "/empty-sw.js") {
-            // Nothing retains the empty script. Collect it before the connection enables Debugger on this worker.
+            // Nothing retains the empty script. Collect it before the connection evaluates the watch in this worker.
             const [{ targetInfos }] = yield* raw(endpoint, [{ method: "Target.getTargets" }])
             const target = targetInfos.find((info: { url: string }) => info.url === `${origin}/empty-sw.js`)
             assert.isDefined(target)

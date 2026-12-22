@@ -176,7 +176,8 @@ Chromium then ends it, and `closed` follows its `Target.targetDestroyed`. Chromi
 change, and its `ServiceWorker` domain exists only on page sessions, so the worker reports it through a binding, from
 a listener installed before its script wherever Strider starts the worker itself. On a worker that already existed
 when Strider connected, which another debugging client may hold, Strider enables no debugger, since any pause inside
-that hold keeps the worker from starting, and installs the listener after the script's top level. Rejected: detaching from every service worker
+that hold keeps the worker from starting, and installs the listener as soon as it connects, wherever the script is,
+or, if the worker has no version yet, once its top level has run. Rejected: detaching from every service worker
 on discovery, as Puppeteer does, which gives up routing and events for them; watching from page sessions, which
 costs every page and misses a context with none left; a pending evaluation, which a command timeout ends.
 

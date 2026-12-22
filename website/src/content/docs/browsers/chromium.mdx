@@ -288,10 +288,13 @@ after resizing, on Chromium earlier than 160.
 so Strider lets go of a service worker once it is unregistered or replaced by a newer version, and its [`closed`](/docs/api/browser/BrowserWorker#ObservedBrowserWorker.closed) completes when Chromium ends it. A
 worker that still controls a page runs until that page leaves it. A classic worker with a top-level
 `function serviceWorker()` declaration overwrites `self.serviceWorker` before Strider's pre-script pause, and a
-worker that already existed when Strider connected to its browser—running, or held before its script by another
-debugging client—gets Strider's `statechange` listener after its script's top level has run; in those cases,
-overwriting `self.serviceWorker`, replacing the event methods, or stopping `statechange` propagation keeps the worker
-running.
+worker that already existed when Strider connected to its browser—running, or held by another debugging client—gets
+Strider's `statechange` listener without a pause. Strider adds it as soon as it connects, at whatever point the
+worker's script has reached, even while that client has its top level paused; if the worker has no version yet,
+Strider adds it once the script's top level has run, after any `statechange` listener of the script's own. In those
+cases, overwriting `self.serviceWorker`, replacing the event methods, or stopping `statechange` propagation keeps the
+worker running. One whose `self.serviceWorker` is still `null` once its script has run gets no listener, and Strider
+logs a warning.
 
 **`console.timeLog` reads as `log`.** Chromium sends it as a plain message, so its
 [`method`](/docs/events/console) is `log`. `countReset`, `timeLog`, and `timeEnd` of a counter or timer that doesn't
