@@ -88,6 +88,8 @@ interface Ready {
   readonly response: Extract<Engine.Response, { _tag: "Ready" }>
   readonly routed: Runtime.Routed
   readonly path: Adapter.InputFrame["path"]
+  /** The point in the viewport of the element's own document. */
+  readonly local: { readonly x: number; readonly y: number } | null
 }
 
 /** The checks each action documents (API.md, Locators, actions, and actionability). */
@@ -198,72 +200,19 @@ const LocatorTypeId = "~@usestrider/browser/Locator"
 /**
  * An HTML drag the page dispatches, run in the isolated world with the element and the
  * target: untrusted events sharing one `DataTransfer`, in the order HTML's drag-and-drop model fires them, with a
- * drop only where the `dragover` was canceled. Its points are the positions given, from each padding box (or for
- * `display: contents`, from the top left of the bounds of what it renders), or the centres; the target's events go
- * to the element at its point when that is in the target in the flat tree. Returns what came of it:
+ * drop only where the `dragover` was canceled. Its points are the ones the action's checks found for the element and
+ * the target, in the document's viewport, so a target partly out of view is dropped on in its visible part; the
+ * target's events go to the element at its point when that is in the target in the flat tree. Returns what came of it:
  * `"unsupported"`, before anything is dispatched, when the document has no native `DataTransfer` or `DragEvent`.
  */
 const syntheticDrag = (
   source: Element,
   target: Element,
-  from: { readonly x: number; readonly y: number } | null,
-  to: { readonly x: number; readonly y: number } | null,
+  start: { readonly x: number; readonly y: number },
+  end: { readonly x: number; readonly y: number },
   keys: { readonly altKey: boolean; readonly ctrlKey: boolean; readonly metaKey: boolean; readonly shiftKey: boolean }
 ): "dropped" | "refused" | "canceled" | "unsupported" => {
   if (typeof DataTransfer !== "function" || typeof DragEvent !== "function") return "unsupported"
-  const boxOf = (element: Element, contents: boolean) => {
-    if (!contents) return element.getBoundingClientRect()
-    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
-    const visit = (current: Node) => {
-      const shadow = current instanceof Element ? current.shadowRoot : null
-      const assigned = current instanceof HTMLSlotElement ? current.assignedNodes({ flatten: true }) : []
-      const children = shadow !== null
-        ? Array.from(shadow.childNodes)
-        : assigned.length > 0
-        ? assigned
-        : Array.from(current.childNodes)
-      for (const child of children) {
-        if (child instanceof Element && getComputedStyle(child).display === "contents") visit(child)
-        else if (child instanceof Element) {
-          for (const rect of child.getClientRects()) {
-            if (rect.width > 0 && rect.height > 0) {
-              if (rect.left < left) left = rect.left
-              if (rect.top < top) top = rect.top
-              if (rect.right > right) right = rect.right
-              if (rect.bottom > bottom) bottom = rect.bottom
-            }
-          }
-        } else if (child instanceof Text) {
-          const range = element.ownerDocument.createRange()
-          range.selectNodeContents(child)
-          for (const rect of range.getClientRects()) {
-            if (rect.width > 0 && rect.height > 0) {
-              if (rect.left < left) left = rect.left
-              if (rect.top < top) top = rect.top
-              if (rect.right > right) right = rect.right
-              if (rect.bottom > bottom) bottom = rect.bottom
-            }
-          }
-        }
-      }
-    }
-    visit(element)
-    return left === Infinity
-      ? element.getBoundingClientRect()
-      : { left, top, width: right - left, height: bottom - top }
-  }
-  const pointIn = (element: Element, position: { readonly x: number; readonly y: number } | null) => {
-    const contents = getComputedStyle(element).display === "contents"
-    const box = boxOf(element, contents)
-    return position === null
-      ? { x: box.left + box.width / 2, y: box.top + box.height / 2 }
-      : {
-        x: box.left + (contents ? 0 : element.clientLeft) + position.x,
-        y: box.top + (contents ? 0 : element.clientTop) + position.y
-      }
-  }
-  const start = pointIn(source, from)
-  const end = pointIn(target, to)
   const root = target.getRootNode()
   let hit = root instanceof ShadowRoot
     ? root.elementFromPoint(end.x, end.y)
@@ -1512,7 +1461,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               ),
               "gesture" as const
             )
-            : Effect.andThen(io.disarm, this.syntheticDrag(to, options, record, io.unconfirmed, io.sourceFrame)),
+            : Effect.andThen(
+              io.disarm,
+              this.syntheticDrag(to, options, record, io.unconfirmed, io.sourceFrame, io.from, io.to)
+            ),
         position: options?.position,
         attributes: {
           "browser.locator.target": to.diagnosticDescription,
@@ -1643,7 +1595,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     options: Locator.DragOptions | undefined,
     record: Operation.Record,
     unconfirmed: (hint: string) => () => Deadline.Timeout,
-    sourceFrame: Target.NavigableId
+    sourceFrame: Target.NavigableId,
+    start: { readonly x: number; readonly y: number },
+    end: { readonly x: number; readonly y: number }
   ) {
     const operation = "Locator.dragTo"
     const owner = this.owner
@@ -1705,8 +1659,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             )
             const rest = yield* Evaluation.toLocal(
               [
-                options?.position ?? null,
-                options?.targetPosition ?? null,
+                { x: start.x, y: start.y },
+                { x: end.x, y: end.y },
                 {
                   altKey: keys.includes("Alt"),
                   ctrlKey: keys.includes("Control"),
@@ -2020,6 +1974,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     | {
       readonly _tag: "Point"
       readonly point: { readonly x: number; readonly y: number; readonly frame?: Target.NavigableId }
+      /** The point in the viewport of the target's own document. */
+      readonly local: { readonly x: number; readonly y: number }
     }
     | { readonly _tag: "NotReady"; readonly reasons: ReadonlyArray<Engine.NotReady> }
     | Runtime.Navigating,
@@ -2065,7 +2021,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       if (response._tag !== "Ready" || response.point === null) {
         return { _tag: "NotReady", reasons: [{ _tag: "NoMatch" }] } as const
       }
-      if (answer.routed.hops.length === 0) return { _tag: "Point", point: response.point } as const
+      if (answer.routed.hops.length === 0) {
+        return { _tag: "Point", point: response.point, local: response.point } as const
+      }
       const translated = yield* this.translate(
         answer.routed,
         response.point,
@@ -2076,7 +2034,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       // The frame the point is in, which decides where the gesture's input is sent
       const frame = answer.routed.hops.at(-1)!.frame
       return translated._tag === "Point"
-        ? { _tag: "Point", point: { ...translated.point, frame } } as const
+        ? { _tag: "Point", point: { ...translated.point, frame }, local: response.point } as const
         : { _tag: "NotReady", reasons: [translated.reason] } as const
     })
   }
@@ -2182,6 +2140,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         | {
           readonly _tag: "Point"
           readonly point: { readonly x: number; readonly y: number; readonly frame?: Target.NavigableId }
+          readonly local: { readonly x: number; readonly y: number }
         }
         | { readonly _tag: "NotReady"; readonly reasons: ReadonlyArray<Engine.NotReady> }
         | Runtime.Navigating,
@@ -2194,6 +2153,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           readonly sourceFrame: Target.NavigableId
           readonly disarm: Effect.Effect<void>
           readonly unconfirmed: (hint: string) => () => Deadline.Timeout
+          /** The element's checked point and the target's, each in the viewport of its own document. */
+          readonly from: { readonly x: number; readonly y: number }
+          readonly to: { readonly x: number; readonly y: number }
         }
       ) => Effect.Effect<
         "gesture" | "done" | { readonly navigating: Target.NavigableId },
@@ -2214,6 +2176,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     // A drag's destination, checked in each attempt after the source's last check, so a trial and a drag the page
     // dispatches check it too, and kept for the gesture the attempt sends
     let target: { readonly x: number; readonly y: number; readonly frame?: Target.NavigableId } | undefined
+    let targetLocal: { readonly x: number; readonly y: number } | undefined
     const checkTarget = extra.target
     const checkAlso = checkTarget === undefined ? undefined : (io: {
       readonly attempt: object
@@ -2221,6 +2184,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     }) =>
       Effect.gen(function*() {
         target = undefined
+        targetLocal = undefined
         if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, io.sourceFrame) !== undefined) {
           return { navigating: io.sourceFrame } as const
         }
@@ -2254,6 +2218,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           return { navigating } as const
         }
         target = resolved.point
+        targetLocal = resolved.local
         return "ready" as const
       })
     return this.act(
@@ -2266,7 +2231,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           const state = owner.page.inputState
           // A drag the page dispatches carries its modifiers in its events, which every backend can
           if (ready.draggable && extra.draggable !== undefined) {
-            const dragged = yield* extra.draggable(record, io)
+            const dragged = yield* extra.draggable(record, { ...io, from: io.local!, to: targetLocal! })
             if (dragged === "done") return "done" as const
             if (dragged !== "gesture") return dragged
           }
@@ -3062,6 +3027,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         ) => Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
         /** The frame holding the routed source element for this attempt. */
         readonly sourceFrame: Target.NavigableId
+        /** The element's action point in the viewport of its own document. */
+        readonly local: { readonly x: number; readonly y: number } | null
         /**
          * Arms lightweight stray-document guards in every other live, non-navigating document on the page right before
          * sending a guarded pointer gesture, aborting and retrying if the source frame or `destinationFrame` (for
@@ -3264,7 +3231,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               return response.checked ? notReady(response.reason) : Option.none<Ready>()
             case "Ready": {
               if (answer.routed.hops.length === 0 || response.point === null) {
-                return Option.some<Ready>({ response, routed: answer.routed, path: [] })
+                return Option.some<Ready>({ response, routed: answer.routed, path: [], local: response.point })
               }
               const points = checks.receivesPointer && action._tag === "Point" && action.position === null &&
                   response.candidates !== undefined && response.candidates.length > 0
@@ -3289,7 +3256,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 return Option.some<Ready>({
                   response: { ...response, point: translated.point },
                   routed: answer.routed,
-                  path: translated.path
+                  path: translated.path,
+                  local: point
                 })
               }
               return notReady(covered!)
@@ -3705,6 +3673,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               const done = yield* perform(again.value.response, {
                 send: send(again.value),
                 sourceFrame,
+                local: again.value.local,
                 armOthers: (destinationFrame) => armOthers(again.value.routed.document, sourceFrame, destinationFrame),
                 disarm: disarmBeforeRetry(sourceFrame),
                 disarmSent: this.disarmSent(
