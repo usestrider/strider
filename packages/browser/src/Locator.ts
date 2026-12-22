@@ -331,9 +331,10 @@ export interface Queries<L> {
    *
    * Roles that prohibit naming, such as paragraph, code, and an explicit `role="generic"`, have an empty name even
    * with an author label, except an element made editable by its own `contenteditable` attribute, which is named
-   * by its `aria-placeholder` and nothing else. Their descendants and referenced labels can still contribute to another element's name;
-   * an explicit nameable role overrides the implicit role. A plain element whose `generic` role is implicit, such
-   * as a `div`, a `span`, or an `a` without `href`, takes its `aria-label`, `aria-labelledby`, or `title`.
+   * by its `aria-placeholder` and nothing else. Their descendants and referenced labels can still contribute to
+   * another element's name; an explicit nameable role overrides the implicit role. A plain element whose `generic`
+   * role is implicit, such as a `div`, a `span`, or an `a` without `href`, takes its `aria-label`,
+   * `aria-labelledby`, or `title`.
    *
    * **Example** (Clicking Save, not Save draft)
    *
