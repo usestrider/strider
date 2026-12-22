@@ -12265,6 +12265,48 @@ it.effect("keeps each BiDi hop's wall time in request and later pause snapshots"
     assert.deepStrictEqual(paused, [1_000_500, 1_001_250])
   }).pipe(Effect.scoped))
 
+it.effect("keeps a frameless redirect's sent and response-pause snapshots in agreement", () =>
+  Effect.gen(function*() {
+    const { state, page, facts } = yield* withPage()
+    const frame = Tree.addNavigable(state, {
+      context: "child" as BrowsingContext.BrowsingContext,
+      parent: page.bidi,
+      userContext: "default",
+      originalOpener: null,
+      url: "about:blank"
+    }, false)!
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const first = {
+      context: frame.bidi,
+      navigation: null,
+      timestamp: 1,
+      redirectCount: 0,
+      isBlocked: false,
+      request: { request: "fetch", url: "https://example.test/start", method: "GET", headers: [], destination: "" }
+    }
+    handlers.apply("network.beforeRequestSent", first, { state })
+    Tree.removeNavigable(state, frame, new Target.Vanished({}), "test")
+    const redirected = {
+      ...first,
+      timestamp: 2,
+      redirectCount: 1,
+      request: { ...first.request, url: "https://example.test/end" }
+    }
+    handlers.apply("network.beforeRequestSent", redirected, { state })
+    yield* state.buffer.flush
+    const sent = facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request] : [])
+    assert.lengthOf(sent, 2)
+    assert.deepStrictEqual(Request.frame(sent[0]!), Option.some(frame.id))
+    assert.deepStrictEqual(Request.frame(sent[1]!), Option.none())
+    const entry = [...state.requests.values()][0]!
+    const snapshot = Obligations.requestSnapshot(
+      redirected as unknown as Parameters<typeof Obligations.requestSnapshot>[0],
+      entry
+    )
+    assert.strictEqual(snapshot.hop, sent[1]!.hop)
+    assert.deepStrictEqual(snapshot.initiator, sent[1]!.initiator)
+  }))
+
 describe("Firefox held challenge handling", () => {
   const requestParams = (
     request: string,
