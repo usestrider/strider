@@ -2685,6 +2685,46 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(response.reason._tag, "OutsideViewport")
           }), timeout)
 
+        it.effect("scrolls a fractional explicit point into the last visible pixel of a scroller", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div style="position:fixed;left:-199px;top:10px;width:200px;height:40px;overflow:hidden">
+                <div id="go" style="width:6000px;height:40px"></div>
+              </div>`
+            )
+            // Only [0, 1) of the scroller is on screen. Confirm the requested offset can be brought there.
+            const reachable = yield* call(
+              `() => {
+              const target = document.getElementById("go")
+              target.parentElement.scrollLeft = 1701
+              const x = target.getBoundingClientRect().left + 1900.75
+              target.parentElement.scrollLeft = 0
+              return x
+            }`,
+              []
+            )
+            assert(reachable._tag === "Value" && reachable.value.type === "number")
+            assert.strictEqual(reachable.value.value, 0.75)
+            const request = point(0)
+            const response = yield* send({
+              ...request,
+              checks: { ...request.checks, receivesPointer: false },
+              action: { _tag: "Point", position: { x: 1900.75, y: 10 }, guard: false }
+            })
+            const landed = yield* call(
+              "() => document.getElementById(\"go\").getBoundingClientRect().left + 1900.75",
+              []
+            )
+            assert(landed._tag === "Value" && landed.value.type === "number")
+            assert(
+              response._tag === "Ready" && response.point !== null,
+              JSON.stringify({ response, x: landed.value.value })
+            )
+            assert.isAtLeast(response.point.x, 0)
+            assert.isBelow(response.point.x, 1)
+          }), timeout)
+
         it.effect("scrolls explicit positions to whole viewport pixels inside the visible interval", () =>
           Effect.gen(function*() {
             // Six cases on one page:
