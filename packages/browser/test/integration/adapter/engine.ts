@@ -5049,13 +5049,13 @@ i::before {
               `<input data-t title="T" aria-placeholder="H"><input data-t placeholder="P" aria-placeholder="H">
 <input data-t aria-label="L" aria-placeholder="H"><input data-t placeholder="" aria-placeholder="H">
 <input data-t placeholder=" " aria-placeholder="H"><input data-t title=" " aria-placeholder="H">
-<input data-t placeholder="&#10;" aria-placeholder="H">`
+<input data-t placeholder="&#10;" aria-placeholder="H"><input data-t placeholder="a&#10;b" aria-placeholder="H">`
             )
             assert.deepStrictEqual(
               namesOf(yield* send(marked)).map((name) =>
                 name.trim()
               ),
-              ["T", "P", "L", "H", "", "H", "H"]
+              ["T", "P", "L", "H", "", "H", "H", "ab"]
             )
           }), timeout)
 
@@ -5079,9 +5079,11 @@ i::before {
               backend,
               `<div data-t role="textbox" aria-placeholder="H"></div><div data-t role="searchbox" aria-placeholder="H"></div>
 <div data-t contenteditable aria-placeholder="H"></div><div data-t role="combobox" aria-placeholder="H"></div>
-<div data-t contenteditable role="textbox" title="T" aria-placeholder="H"></div>`
+<div data-t contenteditable role="textbox" title="T" aria-placeholder="H"></div>
+<div data-t contenteditable role="paragraph" title="T" aria-placeholder="H"></div><div data-t contenteditable role="paragraph" title="T"></div>
+<button data-t>a <span contenteditable aria-placeholder="H">x</span> b</button>`
             )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), ["H", "H", "H", "", "H"])
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["H", "H", "H", "", "H", "H", "T", "a x b"])
           }), timeout)
 
         it.effect("an explicitly editable element takes its hint even inside an editor or with another role", () =>
