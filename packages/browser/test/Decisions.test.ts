@@ -898,6 +898,28 @@ describe("decision Effects", () => {
     })).pipe(Effect.provide(fixture.connection))
   })
 
+  it.effect("sends the content type a later route sets over a kept form's", () => {
+    const fixture = routed()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const form = new FormData()
+      form.set("field", "value")
+      yield* page.route(
+        "https://example.com/**",
+        () => Route.continueWith(HttpClientRequest.setHeader("content-type", "text/plain"))
+      )
+      yield* page.route(
+        "https://example.com/**",
+        () => Route.fallthroughWith(HttpClientRequest.setBody(HttpBody.formData(form)))
+      )
+      const [decision] = yield* fixture.pause(page)
+      assert(decision?._tag === "Continue")
+      const overrides = Option.getOrThrow(decision.overrides)
+      assert.include(new TextDecoder().decode(overrides.body), `name="field"`)
+      assert.strictEqual(overrides.headers?.["content-type"], "text/plain")
+    })).pipe(Effect.provide(fixture.connection))
+  })
+
   it.effect("reads a POST stream body only once when continuing it", () => {
     const fixture = routed()
     return Effect.scoped(Effect.gen(function*() {
