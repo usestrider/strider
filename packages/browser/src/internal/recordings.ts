@@ -15,7 +15,7 @@ import * as Stream from "effect/Stream"
 import type * as FilePath from "../FilePath.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import { now } from "./adapter.ts"
-import { dirname, isAbsolute } from "./paths.ts"
+import { absoluteOn, basename, dirname, hostRules, isAbsolute, trimEnd } from "./paths.ts"
 import type * as Runtime from "./runtime.ts"
 
 /** The monotonic clock, anchored to wall time when a recording starts. */
@@ -67,6 +67,7 @@ export const canonical = (runtime: Runtime.Runtime, path: string): Effect.Effect
   Option.match(runtime.fileSystem, {
     onNone: () => Effect.succeed(path),
     onSome: (fs) => {
+      const rules = hostRules(runtime.path)
       const missing = (error: PlatformError.PlatformError) =>
         error.reason._tag === "NotFound" ? Effect.void : Effect.fail(error)
       const unknown = (at: string) => (error: PlatformError.PlatformError): WriteFailure => ({
@@ -81,15 +82,15 @@ export const canonical = (runtime: Runtime.Runtime, path: string): Effect.Effect
             missing(error).pipe(
               Effect.andThen(fs.readLink(at)),
               Effect.matchEffect({
-                onSuccess: (target) => real(isAbsolute(target) ? target : `${dirname(at)}/${target}`),
+                onSuccess: (target) => real(absoluteOn(target, rules) ? target : `${dirname(at, rules)}/${target}`),
                 onFailure: (error) =>
                   missing(error).pipe(
                     Effect.mapError(unknown(at)),
                     Effect.andThen(() => {
-                      const parent = dirname(at)
+                      const parent = dirname(at, rules)
                       if (parent === at) return Effect.succeed(at)
-                      const name = at.slice(parent.length).replace(/^[\\/]+/, "")
-                      return Effect.map(real(parent), (head) => `${head.replace(/[\\/]+$/, "")}/${name}`)
+                      const name = basename(at, rules)
+                      return Effect.map(real(parent), (head) => `${trimEnd(head, rules)}/${name}`)
                     })
                   )
               })
@@ -142,7 +143,7 @@ const writeWith = (
   Option.match(runtime.fileSystem, {
     onNone: () => Effect.fail({ path, hint: "The browser's layer was built without Effect's FileSystem" }),
     onSome: (fs) => {
-      const directory = dirname(path)
+      const directory = dirname(path, hostRules(runtime.path))
       return fs.makeDirectory(directory, { recursive: true }).pipe(
         Effect.mapError((error): WriteFailure => ({
           path,

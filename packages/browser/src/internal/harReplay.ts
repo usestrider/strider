@@ -26,6 +26,7 @@ import * as FileSystem from "effect/FileSystem"
 import * as Cookies from "effect/http/Cookies"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Option from "effect/Option"
+import * as Path from "effect/Path"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import * as Har from "../Har.ts"
@@ -95,7 +96,9 @@ const read = Effect.fnUntraced(function*(path: string) {
     // between the check and the read is followed
     const readFailed = (name: string) => (error: { readonly message: string }) =>
       new Har.ReadFailed({ path, hint: `${name}: ${error.message}`, cause: error })
-    const directory = yield* fs.realPath(Paths.dirname(path)).pipe(Effect.mapError(readFailed(Paths.dirname(path))))
+    const rules = Paths.hostRules(yield* Effect.serviceOption(Path.Path))
+    const parent = Paths.dirname(path, rules)
+    const directory = yield* fs.realPath(parent).pipe(Effect.mapError(readFailed(parent)))
     const named = new Set(log.log.entries.flatMap((entry) => [
       ...(entry.request.postData?._file === undefined ? [] : [entry.request.postData._file]),
       ...(entry.response.content._file === undefined ? [] : [entry.response.content._file])
@@ -107,10 +110,10 @@ const read = Effect.fnUntraced(function*(path: string) {
         hint: `${path} names ${name}, outside ${directory}`
       })
     for (const name of named) {
-      const inside = Paths.within(directory, name)
+      const inside = Paths.within(directory, name, rules)
       if (inside === undefined || inside === "") return yield* Effect.fail(outside(name))
       const real = yield* fs.realPath(`${directory}/${inside}`).pipe(Effect.mapError(readFailed(name)))
-      const really = Paths.within(directory, real)
+      const really = Paths.within(directory, real, rules)
       if (really === undefined || really === "") return yield* Effect.fail(outside(name))
       files.set(name, yield* fs.readFile(real).pipe(Effect.mapError(readFailed(name))))
     }

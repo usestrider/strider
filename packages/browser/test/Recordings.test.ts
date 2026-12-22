@@ -20,7 +20,8 @@ import * as Handles from "../src/internal/handles.ts"
 import * as Recordings from "../src/internal/recordings.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
 
-const runtime = (fs: FileSystem.FileSystem): Runtime.Runtime => ({ fileSystem: Option.some(fs) }) as Runtime.Runtime
+const runtime = (fs: FileSystem.FileSystem): Runtime.Runtime =>
+  ({ fileSystem: Option.some(fs), path: Option.none() }) as Runtime.Runtime
 
 const readTraceEvents = Effect.fnUntraced(function*(fs: FileSystem.FileSystem, archive: FilePath.Local) {
   const entries = yield* fs.stream(archive).pipe(
