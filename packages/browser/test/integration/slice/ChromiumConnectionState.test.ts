@@ -151,6 +151,16 @@ describe("connecting to a Chromium that has a service worker", () => {
           navigator.serviceWorker.register("/sw.js").then(() => navigator.serviceWorker.ready).then(() => "ready")
         ).pipe(Effect.timeoutOption("5 seconds"))
         assert.deepStrictEqual(ready, Option.some("ready"), "the service worker never activated")
+        const workers = yield* context.workers
+        assert.lengthOf(workers, 1, "the connection lists it")
+        const unregistered = yield* page.evaluateInMainWorld(() =>
+          navigator.serviceWorker.getRegistration().then((registration) => registration!.unregister())
+        )
+        assert.isTrue(unregistered, "the service worker was unregistered")
+        assert(
+          Option.isSome(yield* workers[0]!.closed.pipe(Effect.timeoutOption("5 seconds"))),
+          "the unregistered service worker registered by a page of the connection is still running"
+        )
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     60_000
   )
