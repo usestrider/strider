@@ -3004,6 +3004,57 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return content + (renders ? cssContent(element, "::after", hidden) ?? "" : "")
   }
 
+  /**
+   * The text an element renders, by the rules an HTML element's `innerText` follows, for an element that has no
+   * `innerText`, such as an SVG or MathML text box: its text content when it isn't rendered itself, else the text of
+   * its descendants that are displayed and visible, each run in its computed `text-transform`, in the element's
+   * language. `aria-hidden` descendants stay in, as they do in `innerText`.
+   */
+  const editorText = (element: Element): string => {
+    const rendered = dom.getClientRects(element).length > 0 || getComputedStyle(element).display === "contents"
+    if (!rendered) return dom.textContent(element) ?? ""
+    const langOwner = dom.closest(element, "[lang]")
+    const lang = (langOwner === null ? "" : dom.getAttribute(langOwner, "lang") ?? "").trim()
+    const upper = (text: string): string => {
+      try {
+        return text.toLocaleUpperCase(lang === "" ? undefined : lang)
+      } catch {
+        return text.toUpperCase()
+      }
+    }
+    const lower = (text: string): string => {
+      try {
+        return text.toLocaleLowerCase(lang === "" ? undefined : lang)
+      } catch {
+        return text.toLowerCase()
+      }
+    }
+    let text = ""
+    const walk = (parent: Element, style: CSSStyleDeclaration): void => {
+      for (const node of Array.from(dom.childNodes(parent))) {
+        if (node instanceof Element) {
+          const own = getComputedStyle(node)
+          if (own.display === "none") continue
+          walk(node, own)
+        } else if (node instanceof Text && style.visibility === "visible") {
+          const run = dom.textContent(node) ?? ""
+          const transform = style.textTransform
+          if (transform === "uppercase") text += upper(run)
+          else if (transform === "lowercase") text += lower(run)
+          else if (transform === "capitalize") {
+            // A word continues across runs, so only a letter after a non-word character starts one
+            for (const character of run) {
+              const starts = !/[\p{L}\p{N}\p{M}'\u2019]/u.test(text.slice(-1))
+              text += starts && /\p{L}/u.test(character) ? upper(character) : character
+            }
+          } else text += run
+        }
+      }
+    }
+    walk(element, getComputedStyle(element))
+    return text
+  }
+
   const nameOfElementValue = (element: Element, context: NameContext): string => {
     if (context.visited.has(element)) return ""
     // 2A: hidden, unless asked for or in a traversal from a hidden reference
@@ -3013,11 +3064,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     // An editor inside another element's name, reached as a descendant or through a reference, gives the text it
     // renders, as Chromium gives it: ahead of its own aria-labelledby, aria-label and any range value, whatever its
-    // role, and without its hidden descendants or the names of its children. Only the element whose name is being
+    // role, and without the names of its children or its hidden descendants, unless it isn't rendered itself, when
+    // it gives all its text, as innerText does. Only the element whose name is being
     // computed is exempt, even when its aria-labelledby names itself.
     if (element !== nameRoot && hintNamesFirst(element)) {
       context.visited.add(element)
-      const value = element instanceof HTMLElement ? dom.innerText(element) : dom.textContent(element) ?? ""
+      const value = element instanceof HTMLElement ? dom.innerText(element) : editorText(element)
       if (value.trim() !== "") context.contribution.fieldContent = true
       return value
     }
