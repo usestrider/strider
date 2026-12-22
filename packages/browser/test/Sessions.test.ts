@@ -1282,6 +1282,30 @@ describe("strider export test", () => {
       ExportTest.render({ name: "shop", browser: launched, secrets: {}, state: undefined, steps })
     const goto = (page: string) => tool("goto", { page, url: "https://shop.example.com/help" })
 
+    it("keeps a literal page name separate from a reused name's lifetime", () => {
+      const { text } = render([
+        { _tag: "NewPage", page: "p1", url: undefined },
+        { _tag: "Closed", page: "p1" },
+        { _tag: "NewPage", page: "p1#1", url: undefined },
+        { _tag: "Eval", page: "p1#1", pages: ["p1"] }
+      ])
+      assert.notInclude(text, "source omitted for capture, declaring")
+    })
+
+    it("keeps a closing command on its original page when another command takes its name", () => {
+      const recorder = Recorder.make()
+      recorder.record({ _tag: "NewPage", page: "shop", url: undefined })
+      const closing = recorder.begin("action", ["original"])
+      recorder.closed({ id: "original", name: "shop" })
+      recorder.record({ _tag: "NewPage", page: "shop", url: undefined })
+      recorder.record(open("shop"), closing)
+      recorder.end(closing)
+      recorder.record(goto("shop"))
+      const { text } = render(recorder.steps)
+      assert.include(text, "yield* shop.getByRole(")
+      assert.include(text, "yield* shop_2.goto(")
+    })
+
     it("declares the page an evaluation opened under it in the evaluation's placeholder", () => {
       const { text } = render([
         { _tag: "NewPage", page: "main", url: undefined },
@@ -1528,6 +1552,45 @@ describe("strider export test's recorder", () => {
     // Given to the click, it would be declared before the closed page's last statements, in its place
     recorder.popup({ id: "D", name: "p2", opener: "A", openerName: "shop" })
     assert.deepStrictEqual(recorder.steps, [click, { _tag: "Closed", page: "p2" }])
+  })
+
+  it("leaves a late popup unattached when its name belonged to a page renamed before it closed", () => {
+    const recorder = Recorder.make()
+    const opener: ExportTest.Step = { _tag: "NewPage", page: "shop", url: undefined }
+    recorder.record(opener)
+    const original: ExportTest.Step = { _tag: "NewPage", page: "p1", url: undefined }
+    recorder.record(original)
+    const clicking = recorder.begin("action", ["A"])
+    recorder.record(click, clicking)
+    recorder.end(clicking)
+    const rename: ExportTest.Step = { _tag: "Rename", from: "p1", to: "old" }
+    recorder.record(rename)
+    recorder.closed({ id: "B", name: "old" })
+    recorder.popup({ id: "C", name: "p1", opener: "A", openerName: "shop" })
+    assert.deepStrictEqual(recorder.steps, [opener, original, click, rename, { _tag: "Closed", page: "old" }])
+  })
+
+  it("records a page that closed during its opening command after the step that opened it", () => {
+    const recorder = Recorder.make()
+    const opening = recorder.begin("action")
+    opening.pages.add("A")
+    recorder.closed({ id: "A", name: "shop" })
+    const step: ExportTest.Step = { _tag: "NewPage", page: "shop", url: "https://shop.example.com" }
+    recorder.record(step, opening)
+    recorder.end(opening)
+    assert.deepStrictEqual(recorder.steps, [step, { _tag: "Closed", page: "shop" }])
+  })
+
+  it("records the close after both commands that acted on the same page", () => {
+    const recorder = Recorder.make()
+    const first = recorder.begin("action", ["A"])
+    const second = recorder.begin("action", ["A"])
+    recorder.closed({ id: "A", name: "shop" })
+    recorder.record(click, first)
+    recorder.end(first)
+    recorder.record(click, second)
+    recorder.end(second)
+    assert.deepStrictEqual(recorder.steps, [click, click, { _tag: "Closed", page: "shop" }])
   })
 
   it("records a closed page held back by a command before a step that gives its name to another page", () => {
