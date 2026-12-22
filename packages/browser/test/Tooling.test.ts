@@ -1397,6 +1397,25 @@ describe("strider", () => {
         `const frame2 = frame1.frame(frame1.locator("iframe").nth(1)); ` +
         `return frame2.getByRole("button", { name: "Confirm", exact: true }) })`
     )
+    const { text } = ExportTest.render({
+      name: "framed click",
+      browser: { _tag: "Launch", backend: "chromium", executablePath: "/usr/bin/chromium" },
+      secrets: {},
+      state: undefined,
+      steps: [
+        { _tag: "NewPage", page: "shop", id: "shop", url: undefined },
+        {
+          _tag: "Tool",
+          tool: "click",
+          params: { page: "shop", target: "f4e1" },
+          pageId: "shop",
+          target: ExportTest.queryOf("f4e1", snapshot),
+          result: undefined,
+          resultId: undefined
+        }
+      ]
+    })
+    assert.include(text, `import { Browser } from "@usestrider/browser"`)
     // An iframe's own ref is its parent document's, so the page's iframe is on the page
     assert.strictEqual(ExportTest.locatorOf("shop", "e2", snapshot), `shop.getByRole("iframe")`)
   })
