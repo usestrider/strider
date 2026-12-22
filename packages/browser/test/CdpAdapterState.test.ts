@@ -14947,6 +14947,43 @@ it.effect("leaves a failed revalidation's header size unknown when its session l
     }, { failed: [Option.none()], sizes: [] })
   }).pipe(Effect.scoped))
 
+it.effect("leaves a finished revalidation's sizes unknown when its session loses the 304", () =>
+  Effect.gen(function*() {
+    const { state, target, page, facts } = yield* withPage(session, false, true)
+    Object.assign(target, { page })
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const event = { state, target, received: 0 }
+    handlers.apply("Network.requestWillBeSent", sent(landed.response.url), event)
+    // A conditional fetch whose 304 only ExtraInfo would have identified, lost with its session's events
+    Targets.lost(state, target.session)
+    handlers.apply("Network.responseReceived", {
+      ...landed,
+      response: { ...landed.response, fromDiskCache: false, encodedDataLength: 175 }
+    }, event)
+    handlers.apply(
+      "Network.dataReceived",
+      { requestId: "R1", timestamp: 1, dataLength: 10, encodedDataLength: 0 },
+      event
+    )
+    handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 2, encodedDataLength: 175 }, event)
+    yield* state.buffer.flush
+    const finished = facts.flatMap((fact) => fact._tag === "RequestFinished" ? [fact] : [])
+    assert.strictEqual(finished.length, 1)
+    assert.deepStrictEqual({
+      requestHeadersBytes: finished[0]!.requestHeadersBytes,
+      responseHeadersBytes: finished[0]!.responseHeadersBytes,
+      transferBytes: finished[0]!.transferBytes,
+      bodyBytes: finished[0]!.bodyBytes
+    }, {
+      requestHeadersBytes: Option.none(),
+      responseHeadersBytes: Option.none(),
+      transferBytes: Option.none(),
+      bodyBytes: Option.none()
+    })
+    assert.deepStrictEqual(facts.filter((fact) => fact._tag === "HopSizes"), [])
+    assert.strictEqual(page.context.requestSizes!.size, 0)
+  }).pipe(Effect.scoped))
+
 for (const outcome of ["success", "failure"] as const) {
   it.effect(`ends size ingestion only after confirmed context disposal (${outcome})`, () =>
     Effect.gen(function*() {
