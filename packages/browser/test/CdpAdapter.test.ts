@@ -4009,6 +4009,101 @@ for (const mode of ["live", "absent", "ended", "effect-disabled", "browser-disab
 const replyCapture = (browser: Effect.Success<typeof makeBrowser>, command: Sent) =>
   browser.receive({ id: command.id, sessionId: command.sessionId, result: { data: "AA==" } })
 
+describe("Chromium pauses for removed frames", () => {
+  // A keepalive fetch outlives the iframe that sent it: the renderer fails its side, the iframe detaches, and the
+  // browser's loader carries on, so the redirect's hop pauses naming a frame already removed, with no
+  // `Network.requestWillBeSent` of its own (Chromium 155.0.8059.79, Linux, headless).
+  it.effect("names no frame on a redirect paused after the frame that sent it was removed", () =>
+    Effect.gen(function*() {
+      const { page, send, barrier, obligationsEnded } = yield* sentHeaders()
+      const origin = "http://127.0.0.1:33957"
+      const redirectUrl = `${origin}/redirect-to?to=%2Fjson%3Ffrom%3Dpagehide`
+      const finalUrl = `${origin}/json?from=pagehide`
+      const mainFrame = "76F3487A52CF4F79FE4AD28961E44D32"
+      const frameId = "19BEF6A1C2D3E4F5061728394A5B6C7D"
+      const networkId = "3327668.4"
+      const requestHeaders = { Accept: "*/*", Referer: `${origin}/leaving` }
+      const control = yield* page.control
+      yield* send({ method: "Page.frameAttached", params: { frameId, parentFrameId: mainFrame } } as never)
+      yield* barrier
+      const iframe = (yield* control.frames).children[0]
+      assert.isDefined(iframe)
+      const first = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+      const redirected = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+      yield* control.route(
+        redirectUrl,
+        ({ request }) => Deferred.succeed(first, request).pipe(Effect.andThen(Route.continue))
+      )
+      yield* control.route(
+        finalUrl,
+        ({ request }) => Deferred.succeed(redirected, request).pipe(Effect.andThen(Route.continue))
+      )
+      const request = (url: string) => ({
+        url,
+        method: "GET",
+        headers: requestHeaders,
+        initialPriority: "High",
+        referrerPolicy: "strict-origin-when-cross-origin"
+      })
+      yield* send({
+        method: "Fetch.requestPaused",
+        params: {
+          requestId: "interception-job-2.0",
+          request: request(redirectUrl),
+          frameId,
+          resourceType: "Fetch",
+          networkId
+        }
+      } as never)
+      yield* send({
+        method: "Network.requestWillBeSent",
+        params: {
+          requestId: networkId,
+          loaderId: `initial:${frameId}`,
+          documentURL: `${origin}/leaving`,
+          request: { ...request(redirectUrl), mixedContentType: "none", isSameSite: true },
+          timestamp: 206.995,
+          wallTime: 1795492805.07,
+          initiator: { type: "script" },
+          redirectHasExtraInfo: false,
+          type: "Fetch",
+          frameId,
+          hasUserGesture: false
+        }
+      } as never)
+      yield* send({
+        method: "Network.loadingFailed",
+        params: {
+          requestId: networkId,
+          timestamp: 206.996,
+          type: "Fetch",
+          errorText: "net::ERR_ABORTED",
+          canceled: true
+        }
+      } as never)
+      yield* send({ method: "Page.frameDetached", params: { frameId, reason: "remove" } } as never)
+      yield* barrier
+      assert.lengthOf((yield* control.frames).children, 0)
+      assert.deepStrictEqual(NetworkRequest.frame(yield* Deferred.await(first)), Option.some(iframe.id))
+      yield* Queue.take(obligationsEnded)
+      yield* send({
+        method: "Fetch.requestPaused",
+        params: {
+          requestId: "interception-job-2.1",
+          request: request(finalUrl),
+          frameId,
+          resourceType: "Fetch",
+          networkId,
+          redirectedRequestId: "interception-job-2.0"
+        }
+      } as never)
+      yield* barrier
+      const paused = yield* Deferred.await(redirected)
+      assert.deepStrictEqual(NetworkRequest.frame(paused), Option.none())
+      assert.deepStrictEqual(paused.initiator, { _tag: "Unattributed" })
+    }))
+})
+
 describe("Chromium capture document replacement", () => {
   it.effect("returns capture invalidation only after its background is reset", () =>
     withProtocolScheduler((drain) =>
