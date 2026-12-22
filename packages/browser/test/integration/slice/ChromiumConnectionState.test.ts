@@ -320,6 +320,10 @@ describe("connecting to a Chromium that has a service worker", () => {
           // Strider's own traffic: the sessions it saw service workers attach on, and the sessions it resumed
           const workerSessions = new Set<string>()
           const resumed: Array<string> = []
+          // Chromium also attaches the worker under the page whose URL its scope covers, once Strider's page session
+          // asks to auto-attach; that attach can arrive after connecting returns, so the case waits for it
+          let attachedUnderPage!: () => void
+          const underPage = new Promise<void>((resolve) => (attachedUnderPage = resolve))
           const recording: Socket.WebSocketConstructor["Service"] = (url, options) => {
             const socket = new globalThis.WebSocket(url, options as string | Array<string> | undefined)
             socket.addEventListener("message", (message) => {
@@ -328,6 +332,7 @@ describe("connecting to a Chromium that has a service worker", () => {
                 incoming.method === "Target.attachedToTarget" && incoming.params.targetInfo.type === "service_worker"
               ) {
                 workerSessions.add(incoming.params.sessionId)
+                if (incoming.sessionId !== undefined) attachedUnderPage()
               }
             })
             const send = socket.send.bind(socket)
@@ -347,6 +352,7 @@ describe("connecting to a Chromium that has a service worker", () => {
           )
           const workers = yield* browser.defaultContext.workers
           assert.lengthOf(workers, 1, "the connection lists it")
+          yield* Effect.promise(() => underPage).pipe(Effect.timeout("5 seconds"))
           assert.strictEqual(workerSessions.size, 1, "Strider attached the service worker")
           assert.deepStrictEqual(
             resumed.filter((session) => workerSessions.has(session)),
