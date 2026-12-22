@@ -680,6 +680,18 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
   for (const [key, early] of state.earlyHeaders) {
     if (key.startsWith(scoped)) early.unsure = true
   }
+  // and for those it knows by id before registering them: a CORS preflight waiting for the fetch it names, and a
+  // request whose Fetch pause came before its request event. Each starts marked when it is registered, as one with an
+  // early `ExtraInfo` does
+  for (const table of [state.awaitingInitiator, state.pendingAttribution, state.undecidedPauses]) {
+    for (const key of table.keys()) {
+      if (!key.startsWith(scoped) || state.requests.has(key)) continue
+      const early = state.earlyHeaders.get(key)
+      if (early !== undefined) early.unsure = true
+      else state.earlyHeaders.set(key, { extras: [], unsure: true })
+    }
+  }
+  while (state.earlyHeaders.size > 500) state.earlyHeaders.delete(state.earlyHeaders.keys().next().value!)
   target?.prefetchRedirects?.clear()
   if (target?.kind === "page" && target.page !== undefined) {
     state.control.sync(session, snapshot(state, target, target.page, false, false).pipe(Effect.scoped), crash)
