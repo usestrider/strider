@@ -657,6 +657,11 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
     const awaiting: { entry?: Model.ContextEntry } = {}
     return Effect.gen(function*() {
       const { id } = yield* Operation.record
+      // A saved cookie browsers refuse fails the same way on every backend, so it's checked before any option the
+      // backend may not support
+      if (options?.storageState !== undefined) {
+        yield* StorageStates.refuseBrokenCookies(options.storageState, id, operation)
+      }
       const proxy = options?.proxy === undefined ? Option.none<Adapter.ProxyOptions>() : Option.some(
         yield* Proxy.normalize(options.proxy, adapter.info.product).pipe(
           Effect.mapError((reason) => contextError(operation, reason, id))
@@ -775,7 +780,6 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
       let previous: UserContext.UserContext | undefined
       // A partition the backend can't set fails the context before it exists: nothing is applied partly
       if (options?.storageState !== undefined) {
-        yield* StorageStates.refuseBrokenCookies(options.storageState, id, operation)
         yield* StorageStates.refuseUnsupportedOpfs(runtime, options.storageState, id, operation)
         yield* StorageStates.refuseNamelessCookies(runtime, options.storageState, id, operation)
         const partitions = yield* StorageStates.unsupportedPartitions(runtime, options.storageState)
