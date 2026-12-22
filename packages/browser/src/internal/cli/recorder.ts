@@ -29,8 +29,8 @@ export interface Running {
   readonly popups: Array<ExportTest.Opened>
   /** Where its step goes, held from the moment it opened the page its step declares. */
   slot: number | undefined
-  /** In what order it started, which orders two steps holding the same place. */
-  readonly order: number
+  /** In what order its page opened, which orders two steps holding the same place. */
+  opened: number | undefined
 }
 
 export interface Recorder {
@@ -72,7 +72,7 @@ export const make = (): Recorder => {
     step: ExportTest.Step | undefined
   }
   let ended = 0
-  let started = 0
+  let opens = 0
   /** By page id, the last action that acted on the page. */
   const acted = new Map<string, Ended>()
   /** The last segment to end, which may have acted on any page. */
@@ -98,23 +98,25 @@ export const make = (): Recorder => {
         step: undefined,
         popups: [],
         slot: undefined,
-        order: started++
+        opened: undefined
       }
       running.push(each)
       return each
     },
     opening: (each) => {
-      if (each.slot === undefined) each.slot = steps.length
+      if (each.slot !== undefined) return
+      each.slot = steps.length
+      each.opened = opens++
     },
     record: (step, by) => {
       const slot = by?.slot
       if (slot === undefined) steps.push(step)
       else {
         steps.splice(slot, 0, step)
-        // The places after it move down one; of two holding the same place, the one that started first goes first
+        // The places after it move down one; of two holding the same place, the one whose page opened first goes first
         for (const each of running) {
           if (each === by || each.slot === undefined) continue
-          if (each.slot > slot || (each.slot === slot && each.order > by!.order)) each.slot++
+          if (each.slot > slot || (each.slot === slot && each.opened! > by!.opened!)) each.slot++
         }
       }
       if (by !== undefined) by.step = step
