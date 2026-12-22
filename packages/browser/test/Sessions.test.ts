@@ -1549,7 +1549,6 @@ describe("strider export test's recorder", () => {
       assert.deepStrictEqual(recorder.steps, [{ _tag: "Closed", page: "p2" }, step, click], step._tag)
     }
   })
-
 })
 
 describe("CLI artifact names", () => {

@@ -16,7 +16,9 @@
  * Pages are told apart by their ids, since a name can change. Steps name pages by name, and the session frees a
  * page's name as the page closes, so a later page can take it: a `Closed` step says where a name stopped meaning its
  * page. A page that closes while a command acting on it runs, such as a click on a button that closes it, closes
- * after that command's step, which names it; unless its name is given to another page first.
+ * after that command's step, which names it; unless its name is given to another page first, by a step or a page
+ * the session saw. A popup seen after the command it would go to, under a name a page closed with since, is left to
+ * a placeholder: given to that command, it would take the closed page's place in the statements between.
  */
 import type * as ExportTest from "./exportTest.ts"
 
@@ -103,6 +105,16 @@ export const make = (): Recorder => {
       return each
     },
     record: (step, by) => {
+      const gives = step._tag === "NewPage"
+        ? step.page
+        : step._tag === "Rename"
+        ? step.to
+        : step._tag === "Tool" && step.tool === "newPage"
+        ? step.result ?? step.params.name
+        : step._tag === "Tool" && step.tool === "control"
+        ? step.result
+        : undefined
+      if (gives !== undefined) given(gives)
       steps.push(step)
       if (by !== undefined) by.step = step
     },
@@ -153,6 +165,10 @@ export const make = (): Recorder => {
       const byPage = acted.get(opener)
       const last = segment !== undefined && (byPage === undefined || segment.order > byPage.order) ? segment : byPage
       if (last?.step === undefined) return
+      // A page that closed under its name since that command would still have the name there: given to the
+      // command, the popup would take the closed page's place in the statements between
+      const after = steps.slice(steps.indexOf(last.step) + 1)
+      if (after.some((step) => step._tag === "Closed" && step.page === name)) return
       acted.set(id, last)
       let as = openerName
       for (const step of steps.slice(steps.indexOf(last.step) + 1).reverse()) {
