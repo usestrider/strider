@@ -5,8 +5,8 @@
  * can include navigation or a busy page responding, without adding a wait for later page events. Each result has
  * the call's outcome, then a digest of what happened since the previous call. Tools are `effect/ai` tools whose failures are
  * returned to the model, so a `LocatorError`, a `Timeout`, or a stale ref reaches the model as data, hint included.
- * Parameters are Schemas: a model's `"e12"` is decoded to a `Snapshot.RefId` and checked against that page's latest
- * snapshot.
+ * Parameters are Schemas: a model's `"e12"`, or `"f2e12"` for an element inside a frame, is decoded to a
+ * `Snapshot.RefId` and checked against that page's latest snapshot.
  *
  * @stability experimental
  * @since 0.1.0
@@ -122,7 +122,7 @@ export interface MakeOptions {
  * **Details**
  *
  * - Pages are named when they're created (`newPage`'s `name`, or `p1`, `p2`…) or first seen, as a popup is.
- * - A target is a ref from the page's latest snapshot (`e12`), or `role=button[name="Save"]`, `text="Add to cart"`,
+ * - A target is a ref from the page's latest snapshot (`e12`, or `f2e12` inside a frame), or `role=button[name="Save"]`, `text="Add to cart"`,
  *   `label=Email`, `testid=cart`, or `css=…`; a bad one fails at once.
  * - `newPage` and `goto` return once the new document's HTML is parsed (`waitUntil`, `"domContentLoaded"` by
  *   default); their `waitUntil` chooses `"commit"`, which may return before the page has any content, or `"load"`. `Page.goto` itself returns at commit by default.

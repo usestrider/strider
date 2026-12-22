@@ -221,10 +221,55 @@ const ownRefs = (iframe: Snapshot.Node): ReadonlyArray<string> => {
   return refs
 }
 
+/** Whether a ref names an element of the page's own document, with no frame prefix (`e12`, not `f2e12`). */
+const isTopLevel = (ref: string): boolean => /^e\d+$/.test(ref)
+
+/**
+ * The iframes between a snapshot's page and the node with a ref, outermost first, each as its place among the iframes
+ * the snapshot walked in that iframe's own document, not counting the iframes in the frames inside them. Empty for a
+ * node of the page's document, and `undefined` when no node has the ref.
+ */
+const frameChainOf = (root: Snapshot.Node, ref: string): ReadonlyArray<number> | undefined => {
+  const document = (nodes: ReadonlyArray<Snapshot.Node>, chain: ReadonlyArray<number>) => {
+    let iframes = 0
+    const visit = (node: Snapshot.Node): ReadonlyArray<number> | undefined => {
+      if (node.ref._tag === "Some" && node.ref.value === ref) return chain
+      if (isFrame(node)) return document(node.children, [...chain, iframes++])
+      for (const child of node.children) {
+        const found = visit(child)
+        if (found !== undefined) return found
+      }
+      return undefined
+    }
+    for (const node of nodes) {
+      const found = visit(node)
+      if (found !== undefined) return found
+    }
+    return undefined
+  }
+  return document([root], [])
+}
+
+/**
+ * A query scoped to the frames of a chain: each iframe found by its place among its document's iframes. The test puts
+ * the page's variable before it, as for any query, and `pipe` hands the page in.
+ */
+const inFrames = (chain: ReadonlyArray<number>, query: string): string => {
+  if (chain.length === 0) return query
+  if (chain.length === 1) return `pipe((page) => page.frame(page.locator("iframe").nth(${chain[0]})).${query})`
+  const frames = chain.map((place, i) => {
+    const parent = i === 0 ? "page" : `frame${i}`
+    return `const frame${i + 1} = ${parent}.frame(${parent}.locator("iframe").nth(${place}))`
+  })
+  return `pipe((page) => { ${frames.join("; ")}; return frame${chain.length}.${query} })`
+}
+
 /**
  * A target as a query on its page, such as `getByRole("button")`; a ref as its snapshot named it. The test puts the
- * page's variable before it, which a page renamed later changes. A framed unnamed or named password query waits for a matching
- * snapshot, so its pipe expression returns an effect of the locator.
+ * page's variable before it, which a page renamed later changes. A ref inside a frame is scoped to the iframes between
+ * the page and its element, found by their places among their documents' iframes, since the ref's frame prefix is the
+ * recording page's. A framed unnamed or named password query waits for a matching snapshot, so its pipe expression
+ * returns an effect of the locator.
  */
 export const queryOf = (
   target: string,
@@ -239,13 +284,17 @@ export const queryOf = (
   ) {
     if (node === undefined) return `locator("*") /* ${target}: no snapshot named it */`
     const name = node.name._tag === "None" ? undefined : node.name.value
+    const chain = snapshot === undefined ? [] : frameChainOf(snapshot.root, target) ?? []
     if (node.role._tag === "Aria") {
-      return name === undefined
-        ? `getByRole(${quote(node.role.role)})`
-        : `getByRole(${quote(node.role.role)}, { name: ${quote(name)}, exact: true })`
+      return inFrames(
+        chain,
+        name === undefined
+          ? `getByRole(${quote(node.role.role)})`
+          : `getByRole(${quote(node.role.role)}, { name: ${quote(name)}, exact: true })`
+      )
     }
     if (node.role.evidence.includes("password")) {
-      if (name === undefined && isRef(target)) return "locator(\"input[type=password]\")"
+      if (name === undefined && isTopLevel(target)) return "locator(\"input[type=password]\")"
       // A frame's ref prefix is the recording page's, which a replay page doesn't give again: the frame is found by
       // its iframe's place among the snapshot's iframes, in the order the snapshot walks them
       const frame = snapshot === undefined
@@ -305,9 +354,12 @@ export const queryOf = (
           return matches
         }))`
     }
-    return name === undefined
-      ? `locator("*") /* ${target}: a ${node.role.role} element with no name */`
-      : `getByText(${quote(name)}, { exact: true })`
+    return inFrames(
+      chain,
+      name === undefined
+        ? `locator("*") /* ${target}: a ${node.role.role} element with no name */`
+        : `getByText(${quote(name)}, { exact: true })`
+    )
   }
   const [kind, ...rest] = target.split("=")
   const value = rest.join("=")
@@ -334,9 +386,12 @@ export const queryOf = (
   }
 }
 
-/** Snapshot-based password queries wait for matching controls before returning their ref locators. */
+/**
+ * A query on a page's variable. Snapshot-based password queries wait for matching controls before returning their ref
+ * locators, so they're yielded; a framed query's pipe returns its locator.
+ */
 const queryOn = (page: string, query: string): string =>
-  query.startsWith("pipe(") ? `(yield* ${page}.${query})` : `${page}.${query}`
+  query.startsWith("pipe((page) => Effect.gen(") ? `(yield* ${page}.${query})` : `${page}.${query}`
 
 /** A locator expression for a target, on the page variable `page`. */
 export const locatorOf = (page: string, target: string, snapshot: Snapshot.Snapshot | undefined): string =>
