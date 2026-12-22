@@ -3,8 +3,9 @@ import * as Effect from "effect/Effect"
 import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
+import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
-import { Browser, CookieJar, Reason, UserContext } from "../src/index.ts"
+import { Browser, CookieJar, Reason, StorageState, Url, UserContext } from "../src/index.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 
 const origin = "https://app.example.com"
@@ -234,5 +235,132 @@ describe("UserContext.withCookies", () => {
       assert.strictEqual(created.status, 201)
       const names = (yield* context.cookies.listFor(origin)).map((cookie) => cookie.name).sort()
       assert.deepStrictEqual(names, ["after", "before"])
+    })))
+})
+
+const partitioned = {
+  _tag: "Partitioned",
+  topLevelSite: Url.Site.make("https://example.com"),
+  crossSiteAncestor: Option.none()
+} as const
+
+/** Cookies a browser refuses for their name prefix or partition, each with the rule its hint names. */
+const refusedInputs: ReadonlyArray<readonly [CookieJar.Input, string]> = [
+  [{ name: "__Secure-plain", value: "1", scope: { url: origin }, secure: false }, "__Secure- cookie needs Secure"],
+  [{ name: "__secure-lower", value: "1", scope: { url: origin }, secure: false }, "__Secure- cookie needs Secure"],
+  [{ name: "__Host-plain", value: "1", scope: { url: origin }, secure: false }, "__Host- cookie needs Secure"],
+  [{ name: "__HOST-upper", value: "1", scope: { url: origin }, secure: false }, "__Host- cookie needs Secure"],
+  [
+    { name: "__Host-wide", value: "1", scope: { domain: ".app.example.com", path: "/" }, secure: true },
+    "no leading-dot domain"
+  ],
+  [{ name: "__Host-deep", value: "1", scope: { domain: "app.example.com", path: "/sub" }, secure: true }, "path /"],
+  // A URL scope's default path is the URL's directory, here /sub
+  [{ name: "__Host-dir", value: "1", scope: { url: `${origin}/sub/page` } }, "path /"],
+  [
+    { name: "chip", value: "1", scope: { url: origin }, secure: false, sameSite: "lax", partitionKey: partitioned },
+    "partitioned cookie needs Secure"
+  ]
+]
+
+describe("CookieJar.set and a browser's cookie rules", () => {
+  it.effect("refuses a cookie that breaks a name prefix or partition rule as InvalidInput naming the rule", () =>
+    run(Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      for (const [input, rule] of refusedInputs) {
+        const error = yield* context.cookies.set(input).pipe(Effect.flip)
+        assert(CookieJar.isCookieJarError(error) && error.reason._tag === "InvalidInput", `${input.name}: ${error}`)
+        assert.include(String(error.reason.hint), rule, input.name)
+      }
+      assert.deepStrictEqual(yield* context.cookies.list, [])
+    })))
+
+  it.effect("keeps a cookie that follows the rules, a __Host- one with a host-only domain without a dot among them", () =>
+    run(Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      yield* context.cookies.set({ name: "__Secure-ok", value: "1", scope: { url: origin } })
+      yield* context.cookies.set({ name: "__Host-url", value: "1", scope: { url: `${origin}/page` } })
+      yield* context.cookies.set({
+        name: "__Host-domain",
+        value: "1",
+        scope: { domain: "app.example.com", path: "/" },
+        secure: true
+      })
+      // A name that only contains a prefix, or a prefix without its dash, isn't held to the prefix's rule
+      yield* context.cookies.set({ name: "x__Host-", value: "1", scope: { url: origin }, secure: false })
+      yield* context.cookies.set({ name: "__Hostname", value: "1", scope: { url: origin }, secure: false })
+      const names = (yield* context.cookies.list).map((cookie) => cookie.name).sort()
+      assert.deepStrictEqual(names, ["__Host-domain", "__Host-url", "__Hostname", "__Secure-ok", "x__Host-"])
+    })))
+
+  it.effect("skips a response's prefixed cookie that breaks its rule in withCookies, as a browser does", () =>
+    run(Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      const client = HttpClient.make((request) =>
+        Effect.succeed(
+          response(request, [
+            "__Secure-plain=1; Path=/",
+            "__Host-wide=1; Path=/; Secure; Domain=app.example.com",
+            "kept=yes; Path=/"
+          ])
+        )
+      ).pipe(UserContext.withCookies(context))
+      yield* client.get(`${origin}/api`)
+      const names = (yield* context.cookies.listFor(origin)).map((cookie) => cookie.name).sort()
+      assert.deepStrictEqual(names, ["kept"])
+    })))
+})
+
+const savedCookie = (name: string, fields: Partial<ConstructorParameters<typeof CookieJar.Cookie>[0]> = {}) =>
+  new CookieJar.Cookie({
+    name: CookieJar.Name.make(name),
+    value: Redacted.make("1"),
+    domain: CookieJar.Domain.make("app.example.com"),
+    path: "/",
+    expires: Option.none(),
+    httpOnly: false,
+    secure: false,
+    sameSite: Option.none(),
+    partitionKey: { _tag: "Unpartitioned" },
+    priority: Option.none(),
+    ...fields
+  })
+
+/** Saved cookies a browser refuses, one per rule. */
+const refusedSaved = [
+  savedCookie("__secure-lower"),
+  savedCookie("__Host-plain"),
+  savedCookie("__Host-wide", { secure: true, domain: CookieJar.Domain.make(".app.example.com") }),
+  savedCookie("__Host-deep", { secure: true, path: "/sub" }),
+  savedCookie("chip", { partitionKey: partitioned })
+]
+
+describe("A storage state with a cookie that breaks a browser's cookie rule", () => {
+  it.effect("fails newContext and setStorageState as InvalidInput naming the cookie and its rule", () =>
+    run(Effect.gen(function*() {
+      for (const cookie of refusedSaved) {
+        const state = new StorageState.StorageState({ cookies: [savedCookie("fine"), cookie], origins: [] })
+        const created = yield* Browser.newContext({ storageState: state }).pipe(Effect.flip)
+        assert(
+          UserContext.isUserContextError(created) && created.reason._tag === "InvalidInput",
+          `${cookie.name}: ${created}`
+        )
+        assert.include(String(created.reason.hint), `${cookie.name} at ${cookie.domain}${cookie.path} (`)
+        const context = yield* Browser.newContext({ storageStateTracking: true })
+        yield* context.cookies.set({ name: "kept", value: "1", scope: { url: origin } })
+        const replaced = yield* context.setStorageState(state).pipe(Effect.flip)
+        assert.isTrue(UserContext.isUserContextError(replaced) && replaced.reason._tag === "InvalidInput", cookie.name)
+        assert.deepStrictEqual((yield* context.cookies.list).map((each) => each.name), ["kept"])
+      }
+    })))
+
+  it.effect("restores a secure __Host- cookie with a host-only domain and path /", () =>
+    run(Effect.gen(function*() {
+      const state = new StorageState.StorageState({
+        cookies: [savedCookie("__Host-ok", { secure: true })],
+        origins: []
+      })
+      const context = yield* Browser.newContext({ storageState: state })
+      assert.deepStrictEqual((yield* context.cookies.list).map((each) => each.name), ["__Host-ok"])
     })))
 })
