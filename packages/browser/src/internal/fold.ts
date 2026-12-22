@@ -125,6 +125,8 @@ export interface Fold {
   readonly forget: (id: PageNavigation.Id) => Effect.Effect<void>
   readonly progress: (id: PageNavigation.Id) => Option.Option<Model.NavigationProgress>
   readonly latestNavigation: (navigable: Target.NavigableId) => Option.Option<PageNavigation.Id>
+  readonly reportedNavigations: (navigable: Target.NavigableId) => ReadonlyArray<Model.ReportedNavigation>
+  readonly reportedSequence: () => number
   /**
    * Marks the route being asked about a paused request, or none between routes: what a timeout of the navigation it
    * belongs to names.
@@ -182,8 +184,15 @@ interface Input {
 
 /** A navigation's progress as the fold keeps it: the request hop its stages are of, and the stages, updated in place. */
 type Progress = { -readonly [K in keyof Model.NavigationProgress]: Model.NavigationProgress[K] } & {
+  /** The navigable it runs in, with which it is dropped. */
+  readonly navigable: Target.NavigableId
   hop: NetworkRequest.HopId | undefined
+  /** The obligation its request is paused by, which alone can end the pause. */
+  pausedBy: Adapter.ObligationId | undefined
 }
+
+/** How many navigations a navigable keeps of those reported in it. */
+const maxReportedPerNavigable = 8
 
 export const make = Effect.fnUntraced(function*(options: {
   /** Releases a popup its opener's owner releases (`ownership.ts`). */
@@ -287,15 +296,21 @@ export const make = Effect.fnUntraced(function*(options: {
       if (gone(each.frame)) navigatingPages.delete(each.navigation)
     }
   }
-  // The navigation of each navigation request still awaiting its response
-  const navigationHops = new Map<NetworkRequest.HopId, PageNavigation.Id>()
-  // How far each navigation got, by id: kept apart from `navigations`, whose entries a caller waits on
+  // The navigation of each navigation request, and the navigable it runs in, until its response or its end
+  const navigationHops = NetworkIndex.bounded<
+    NetworkRequest.HopId,
+    { readonly navigation: PageNavigation.Id; readonly navigable: Target.NavigableId }
+  >(maxHops)
+  // How far each navigation got, by id, until it is forgotten or its navigable goes: kept apart from `navigations`,
+  // whose entries a caller waits on
   const progress = NetworkIndex.bounded<PageNavigation.Id, Progress>(maxNavigations)
-  const progressOf = (id: PageNavigation.Id): Progress => {
+  const progressOf = (id: PageNavigation.Id, navigable: Target.NavigableId): Progress => {
     const found = progress.get(id)
     if (Option.isSome(found)) return found.value
     const made: Progress = {
+      navigable,
       hop: undefined,
+      pausedBy: undefined,
       started: Option.none(),
       request: Option.none(),
       paused: Option.none(),
@@ -304,15 +319,28 @@ export const make = Effect.fnUntraced(function*(options: {
     progress.set(id, made)
     return made
   }
-  // The latest navigation the browser reported in each navigable, by its start or a request or pause that names it,
-  // until the navigable goes: what a navigation whose id isn't known yet, as while its command is unanswered, can be
-  // found by
-  const latestNavigations = new Map<Target.NavigableId, PageNavigation.Id>()
-  const reported = (navigable: Target.NavigableId, id: PageNavigation.Id) => {
-    // Kept in the order they were reported, so the oldest go first past the bound
-    latestNavigations.delete(navigable)
-    latestNavigations.set(navigable, id)
-    if (latestNavigations.size > maxNavigations) latestNavigations.delete(latestNavigations.keys().next().value!)
+  // The navigations the browser reported in each navigable, by their start or a request or pause that names them,
+  // in the order first reported, with where each was first seen going, until the navigable goes: how a navigation
+  // whose id isn't known yet, as while its command is unanswered, can be found
+  let reportedSequence = 0
+  const reportedIn = new Map<Target.NavigableId, Array<Model.ReportedNavigation>>()
+  const reported = (navigable: Target.NavigableId, id: PageNavigation.Id, url: string) => {
+    const list = reportedIn.get(navigable) ?? []
+    if (list.some((each) => each.navigation === id)) return
+    list.push({ navigation: id, url, sequence: ++reportedSequence })
+    if (list.length > maxReportedPerNavigable) list.shift()
+    reportedIn.set(navigable, list)
+  }
+  // The paused requests of navigations, by obligation, until they are decided or their navigable goes
+  const pausedNavigations = NetworkIndex.bounded<Adapter.ObligationId, Progress>(maxHops)
+  // Drops what the fold keeps of the navigations in navigables that went
+  const forgetProgress = (gone: (navigable: Target.NavigableId) => boolean) => {
+    for (const navigable of reportedIn.keys()) if (gone(navigable)) reportedIn.delete(navigable)
+    for (const [id, entry] of progress.entries()) if (gone(entry.navigable)) progress.delete(id)
+    for (const [hop, entry] of navigationHops.entries()) if (gone(entry.navigable)) navigationHops.delete(hop)
+    for (const [obligation, entry] of pausedNavigations.entries()) {
+      if (gone(entry.navigable)) pausedNavigations.delete(obligation)
+    }
   }
   // A navigation's latest request hop, which a new hop replaces, with what was seen of the hop before it
   const requested = (
@@ -321,18 +349,17 @@ export const make = Effect.fnUntraced(function*(options: {
     hop: NetworkRequest.HopId,
     url: string
   ): Progress => {
-    if (latestNavigations.get(navigable) !== id) reported(navigable, id)
-    const entry = progressOf(id)
+    reported(navigable, id, url)
+    const entry = progressOf(id, navigable)
     if (entry.hop !== hop) {
       entry.hop = hop
       entry.request = Option.some({ url, sent: clock.now() })
       entry.paused = Option.none()
+      entry.pausedBy = undefined
       entry.status = Option.none()
     }
     return entry
   }
-  // The paused requests of navigations, by obligation, until they are decided
-  const pausedNavigations = new Map<Adapter.ObligationId, Progress>()
   const responses = NetworkIndex.bounded<NetworkRequest.HopId, NetworkResponse.NetworkResponse>(maxResponses)
   const hops = NetworkIndex.hops<Model.HopEntry, Model.HopEnd>(maxHops, { _tag: "Forgotten" }, (hop) => {
     if (Option.isSome(hop.context)) hop.context.value.timings?.delete(hop.request.hop)
@@ -527,9 +554,9 @@ export const make = Effect.fnUntraced(function*(options: {
     }
     for (const frame of gone) {
       frames.delete(frame)
-      latestNavigations.delete(frame)
       page.contextEntry.storageSources?.origins.delete(frame)
     }
+    forgetProgress((navigable) => gone.has(navigable))
     for (const frame of list) {
       if (gone.has(frame.id)) publishLifecycle(page, { _tag: "FrameRemoved", page: page.id, frame: frame.id })
     }
@@ -748,14 +775,13 @@ export const make = Effect.fnUntraced(function*(options: {
       deciders.delete(id)
     }
     const closing = new Set<Target.NavigableId>([page.id])
-    latestNavigations.delete(page.id)
     for (const [frame, owner] of frames) {
       if (owner !== page) continue
       closing.add(frame)
       frames.delete(frame)
-      latestNavigations.delete(frame)
       page.contextEntry.storageSources?.origins.delete(frame)
     }
+    forgetProgress((navigable) => closing.has(navigable))
     // Its close is an event before its channels end, so a page's stream and its context's both see it
     publishLifecycle(page, { _tag: "Closed", page: page.id, frame: page.id, reason })
     heldPages.delete(page.id)
@@ -855,6 +881,7 @@ export const make = Effect.fnUntraced(function*(options: {
 
   /** Ends a hop the browser reported ending, and publishes the end once, to the hop's owner. */
   const endHop = (id: NetworkRequest.HopId, end: Model.RequestEndEvent["end"]) => {
+    navigationHops.delete(id)
     const hop = hops.get(id)
     if (Option.isNone(hop)) return
     Deferred.doneUnsafe(hop.value.sentKnown, Effect.void)
@@ -1075,8 +1102,8 @@ export const make = Effect.fnUntraced(function*(options: {
           }
           // A page's navigations are its events, and its frames' too, each naming its navigable
           const page = pageOf(fact.navigable)
-          progressOf(fact.navigation).started = Option.some(fact.url)
-          if (latestNavigations.get(fact.navigable) !== fact.navigation) reported(fact.navigable, fact.navigation)
+          progressOf(fact.navigation, fact.navigable).started = Option.some(fact.url)
+          reported(fact.navigable, fact.navigation, fact.url)
           if (Option.isSome(page)) {
             started.set(fact.navigation, {
               navigation: fact.navigation,
@@ -1298,7 +1325,10 @@ export const make = Effect.fnUntraced(function*(options: {
         case "RequestSent": {
           const initiator = fact.request.initiator
           if (initiator._tag === "Document" && Option.isSome(initiator.navigation)) {
-            navigationHops.set(fact.request.hop, initiator.navigation.value)
+            navigationHops.set(fact.request.hop, {
+              navigation: initiator.navigation.value,
+              navigable: initiator.navigable
+            })
             requested(initiator.navigable, initiator.navigation.value, fact.request.hop, fact.request.url)
           }
           const owner = ownerOfReported(fact.request, fact.page, fact.context)
@@ -1405,10 +1435,10 @@ export const make = Effect.fnUntraced(function*(options: {
         }
         case "ResponseReceived": {
           const navigating = navigationHops.get(fact.response.hop)
-          if (navigating !== undefined) {
+          if (Option.isSome(navigating)) {
             navigationHops.delete(fact.response.hop)
             responses.set(fact.response.hop, fact.response)
-            const entry = progress.get(navigating)
+            const entry = progress.get(navigating.value.navigation)
             if (Option.isSome(entry) && entry.value.hop === fact.response.hop) {
               entry.value.status = Option.some(fact.response.status)
             }
@@ -1559,6 +1589,7 @@ export const make = Effect.fnUntraced(function*(options: {
                 paused.request.url
               )
               entry.paused = Option.some({ route: Option.none() })
+              entry.pausedBy = fact.obligation
               pausedNavigations.set(fact.obligation, entry)
             }
             const routes = [
@@ -1757,16 +1788,21 @@ export const make = Effect.fnUntraced(function*(options: {
         progress.delete(id)
       })),
     progress: (id) => progress.get(id),
-    latestNavigation: (navigable) => Option.fromUndefinedOr(latestNavigations.get(navigable)),
+    latestNavigation: (navigable) => Option.fromUndefinedOr(reportedIn.get(navigable)?.at(-1)?.navigation),
+    reportedNavigations: (navigable) => reportedIn.get(navigable) ?? [],
+    reportedSequence: () => reportedSequence,
     routeAsked: (obligation, route) => {
       const entry = pausedNavigations.get(obligation)
-      if (entry !== undefined && Option.isSome(entry.paused)) entry.paused = Option.some({ route })
+      if (Option.isSome(entry) && entry.value.pausedBy === obligation) entry.value.paused = Option.some({ route })
     },
     requestDecided: (obligation) => {
       const entry = pausedNavigations.get(obligation)
-      if (entry === undefined) return
+      if (Option.isNone(entry)) return
       pausedNavigations.delete(obligation)
-      entry.paused = Option.none()
+      // An earlier hop's decision leaves the pause a later hop opened
+      if (entry.value.pausedBy !== obligation) return
+      entry.value.pausedBy = undefined
+      entry.value.paused = Option.none()
     },
     guardVerdict: (token) =>
       apply(Effect.sync(() => {

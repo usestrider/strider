@@ -13,11 +13,11 @@
  * - a release is cleanup, never bounded by an operation, so a page or context still closes after a deadline passed.
  *
  * A call's `Timeout` says which command the browser didn't answer, unless the operation said what it waits on while
- * the call runs (`Record.waitingOn`), as a navigation does while its command is unanswered: then its hint is what
- * the operation says at the deadline.
+ * the call runs, in the call's own fiber (`Record.waitingOn`), as a navigation does while its command is unanswered:
+ * then its hint is what the operation says at the deadline. A sibling call in another fiber keeps its own.
  *
  * A call the browser leaves unanswered at the deadline, whether it timed out or was interrupted once the deadline had
- * passed, is noted on the operation's record with its `Timeout`'s hint. A `Timeout` the operation builds later, as an
+ * passed, is noted on the operation's record with its `Timeout`'s hint, in both presets' renderings where it has them. A `Timeout` the operation builds later, as an
  * action does from what it observed, keeps that hint where it has none of its own.
  *
  * Outside an operation, as in the model's own fibers and finalizers, a call is the adapter's, under
@@ -156,10 +156,6 @@ const own = (kind: Kind): Option.Option<string> =>
 /** The hint of a call's `Timeout`: what the operation says it waits on (`Record.waitingOn`), or else the call's own. */
 const hint = (record: Operation.Record, kind: Kind) => (): Operation.TimeoutHint => record.described(own(kind))
 
-/** A hint's text under the preset in force. */
-const text = (hint: Operation.TimeoutHint): string =>
-  "preset" in hint ? hint.values[hint.preset] : Option.getOrElse(hint, () => "")
-
 /**
  * `call`, noting on the record when the browser leaves it unanswered at the deadline: when it gets no reply by then,
  * or is interrupted once the deadline has passed, as when the operation's own wait for the deadline ends first. An
@@ -173,7 +169,7 @@ const noting = <A, E, R>(record: Operation.Record, kind: Kind, call: Effect.Effe
         const unanswered = Cause.hasInterrupts(exit.cause)
           ? record.left() <= 0
           : exit.cause.reasons.some((reason) => Cause.isFailReason(reason) && Deadline.isTimeout(reason.error))
-        if (unanswered) record.noteUnanswered(text(hint(record, kind)()))
+        if (unanswered) record.noteUnanswered(hint(record, kind)())
       })
     )
   )

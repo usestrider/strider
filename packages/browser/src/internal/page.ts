@@ -307,6 +307,23 @@ export const navigationHint = (
 }
 
 /**
+ * Which of the navigations reported in a frame since its command was sent the command started: for a command to a
+ * URL, the one first seen going to it, compared without the fragment a request never carries; for a reload or a
+ * traversal, which name no URL, the only one, if only one was. None where that isn't plain, as when another
+ * navigation of the frame started meanwhile.
+ */
+export const commandsNavigation = (
+  since: ReadonlyArray<Model.ReportedNavigation>,
+  url: Option.Option<Url.Url>
+): Option.Option<PageNavigation.Id> => {
+  if (Option.isNone(url)) return since.length === 1 ? Option.some(since[0]!.navigation) : Option.none()
+  const comparable = (raw: string) => Urls.sent(URL.parse(raw)?.href ?? raw)
+  const target = comparable(url.value)
+  const matching = since.filter((each) => comparable(each.url) === target)
+  return matching.length === 1 ? Option.some(matching[0]!.navigation) : Option.none()
+}
+
+/**
  * Waits for a navigation the adapter started, then for `waitUntil` on the document it committed. A frame's
  * navigation that its frame's removal ended, before or after it committed, fails with the frame's removal.
  */
@@ -337,14 +354,15 @@ export const navigateIn = <E>(
         values: { local: navigationHint(progress, now, "local"), strict: navigationHint(progress, now, "strict") }
       }
     }
-    // The command that starts it is bounded too: a browser that never answers it can't keep the caller waiting. Some
-    // answer only once the response comes, so a navigation reported in the frame since the command was sent, whose
-    // id the reply would have given, is the one it started
-    const before = model.latestNavigation(target.navigable)
+    // The command that starts it is bounded too: a browser that never answers it can't keep the caller waiting.
+    // Chromium and Firefox answer only once the response comes, so the reply's navigation id may never arrive; a
+    // navigation reported in the frame since the command was sent is named only where it is plainly the command's
+    const before = model.reportedSequence()
     const unanswered = (): Operation.TimeoutHint => {
-      const latest = model.latestNavigation(target.navigable)
-      return Option.isSome(latest) && !Option.contains(before, latest.value)
-        ? stageOf(latest.value)
+      const since = model.reportedNavigations(target.navigable).filter((each) => each.sequence > before)
+      const own = commandsNavigation(since, url)
+      return Option.isSome(own)
+        ? stageOf(own.value)
         : Option.some("The browser didn't answer the navigation before the deadline; it may have started")
     }
     record.markSent()

@@ -691,6 +691,15 @@ export interface NavigationProgress {
   readonly status: Option.Option<number>
 }
 
+/** A navigation as the browser first reported it in a page or a frame. */
+export interface ReportedNavigation {
+  readonly navigation: PageNavigation.Id
+  /** Where it was first seen going: its start's URL, or its first request's. */
+  readonly url: string
+  /** Its place among every navigation the model has seen reported, counting from 1. */
+  readonly sequence: number
+}
+
 export interface Model {
   /** Owns background cleanup until the connection ends. */
   readonly scope: Scope.Scope
@@ -752,11 +761,19 @@ export interface Model {
   /** How far a navigation got, until it is forgotten, or the oldest are dropped past the model's bound. */
   readonly progress: (id: PageNavigation.Id) => Option.Option<NavigationProgress>
   /**
-   * The latest navigation the browser reported in a page or a frame, by its start or a request or pause that names
-   * it, until the navigable goes: the one a navigation command that hasn't been answered yet started, if it's newer
-   * than the one before the command.
+   * The navigation the browser most recently reported first in a page or a frame, by its start or a request or pause
+   * that names it, until the navigable goes. A later report of an earlier navigation, such as a redirect's next
+   * request, doesn't make it the latest.
    */
   readonly latestNavigation: (navigable: Target.NavigableId) => Option.Option<PageNavigation.Id>
+  /**
+   * The last few navigations the browser reported in a page or a frame, in the order first reported, until the
+   * navigable goes. Nothing ties one to the command that started it; a caller that compares sequences only learns
+   * that it was reported after a given point.
+   */
+  readonly reportedNavigations: (navigable: Target.NavigableId) => ReadonlyArray<ReportedNavigation>
+  /** The sequence of the navigation most recently reported in any navigable; 0 before any. */
+  readonly reportedSequence: () => number
   /** Forgets a navigation, and its progress, once its caller has its outcome. */
   readonly forget: (id: PageNavigation.Id) => Effect.Effect<void>
   /** Where a pointer guard's verdict arrives, by the token the action armed it with (`Adapter.guardVerdicts`). */
@@ -899,6 +916,8 @@ export const make = Effect.fnUntraced(function*() {
         navigation: fold.navigation,
         progress: fold.progress,
         latestNavigation: fold.latestNavigation,
+        reportedNavigations: fold.reportedNavigations,
+        reportedSequence: fold.reportedSequence,
         forget: fold.forget,
         guardVerdict: fold.guardVerdict,
         forgetGuard: fold.forgetGuard,

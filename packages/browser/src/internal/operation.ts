@@ -248,8 +248,7 @@ export class Record implements Operation.Operation {
   private overlap: Diagnostics.DispatchState = { _tag: "NotSent" }
   private beforeOverlap: Diagnostics.DispatchState = { _tag: "NotSent" }
   private replyUncertain = false
-  private unanswered: { readonly hint: string; readonly at: MonotonicInstant.MonotonicInstant } | undefined
-  private waiting: (() => TimeoutHint) | undefined
+  private unanswered: { readonly hint: TimeoutHint; readonly at: MonotonicInstant.MonotonicInstant } | undefined
 
   cleanup: Diagnostics.CleanupState = { _tag: "NotNeeded" }
   /** The locator handler trigger whose wait to be hidden the operation's deadline ended, if one's did. */
@@ -388,9 +387,10 @@ export class Record implements Operation.Operation {
   /**
    * A call the browser left unanswered at the deadline `at`: its `Timeout`'s hint, which this operation's and its
    * enclosing operations' `Timeout`s take where their callers give none. An enclosing operation with a later deadline
-   * didn't end with the call, so it takes the hint only at its own deadline.
+   * didn't end with the call, so it takes the hint only at its own deadline. A hint in both presets keeps both, so
+   * an enclosing operation's `Timeout` renders it under whichever preset reads it.
    */
-  noteUnanswered(hint: string, at: MonotonicInstant.MonotonicInstant = this.budget.at): void {
+  noteUnanswered(hint: TimeoutHint, at: MonotonicInstant.MonotonicInstant = this.budget.at): void {
     if (at >= this.budget.at) this.unanswered = { hint, at }
     for (const parent of this.parents) parent.noteUnanswered(hint, at)
   }
@@ -401,16 +401,20 @@ export class Record implements Operation.Operation {
    * can say only which command went unanswered.
    */
   waitingOn<A, E, R>(describe: () => TimeoutHint, self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
-    return Effect.suspend(() => {
-      const before = this.waiting
-      this.waiting = describe
-      return Effect.ensuring(self, Effect.sync(() => void (this.waiting = before)))
-    })
+    // In the fiber's context, so only `self` and the fibers it forks see it, and nothing has to restore it
+    return Effect.flatMap(
+      Effect.service(WaitingOn),
+      (waiting) => Effect.provideService(self, WaitingOn, new Map(waiting).set(this, describe))
+    )
   }
 
-  /** The hint of a call that timed out: what the operation said it waits on (`waitingOn`), or else `own`. */
+  /**
+   * The hint of a call that timed out in the current fiber: what this operation said it waits on there
+   * (`waitingOn`), or else `own`.
+   */
   described(own: TimeoutHint): TimeoutHint {
-    const said = this.waiting?.()
+    const fiber = Fiber.getCurrent()
+    const said = fiber === undefined ? undefined : fiber.getRef(WaitingOn).get(this)?.()
     return said === undefined || (Option.isOption(said) && Option.isNone(said)) ? own : said
   }
 
@@ -484,7 +488,10 @@ export class Record implements Operation.Operation {
    * doing: an event wait's `waitingForEvent`. Its hint is `hint`, or, where that is `None`, the hint of a call the
    * browser left unanswered at the deadline (`noteUnanswered`), which says what the operation was waiting on.
    */
-  timeout(hint: TimeoutHint, phase?: Phase): Deadline.Timeout {
+  timeout(given: TimeoutHint, phase?: Phase): Deadline.Timeout {
+    const hint = "preset" in given || Option.isSome(given) || this.unanswered === undefined
+      ? given
+      : this.unanswered.hint
     const last = Option.fromNullishOr(this.history.at(-1))
     const timeout = new Deadline.Timeout({
       operation: this.name,
@@ -492,9 +499,7 @@ export class Record implements Operation.Operation {
       budget: this.budget.budget,
       last,
       history: [...this.history],
-      hint: "preset" in hint
-        ? Option.some(hint.values[hint.preset])
-        : Option.orElse(hint, () => Option.fromUndefinedOr(this.unanswered?.hint)),
+      hint: "preset" in hint ? Option.some(hint.values[hint.preset]) : hint,
       url: this.url,
       diagnostics: this.diagnostics()
     })
@@ -626,6 +631,12 @@ export const diagnosticsNow = (): Diagnostics.Diagnostics => {
 
 /** The id of the operation running in the current fiber, or, outside any operation, one of its own. */
 export const idNow = (): Diagnostics.OperationId => running()?.id ?? operationId()
+
+/** What each operation said the current fiber waits on, by its record (`Record.waitingOn`). */
+const WaitingOn = Context.Reference<ReadonlyMap<Record, () => TimeoutHint>>(
+  "@usestrider/browser/internal/Operation/WaitingOn",
+  { defaultValue: () => new Map() }
+)
 
 /** The record `Operation.Current` holds in the current fiber, read where no effect runs. */
 const running = (): Record | undefined => {
