@@ -5137,7 +5137,9 @@ i::before {
 <button data-t aria-labelledby="editable-slider">Fallback</button>
 <button data-t><span contenteditable aria-label="Own">A</span></button>
 <button data-t><span contenteditable role="img" id="editable-img">A<span hidden>X</span></span></button>
-<button data-t aria-labelledby="editable-img">Fallback</button>`
+<button data-t aria-labelledby="editable-img">Fallback</button>
+<svg><text id="svg-editor" role="textbox" style="text-transform: uppercase">aBc<tspan display="none">X</tspan></text></svg>
+<button data-t aria-labelledby="svg-editor">Fallback</button>`
             )
             const names = namesOf(yield* send(marked))
             const descriptions = count(
@@ -5165,7 +5167,8 @@ i::before {
                 "A",
                 "A",
                 "A",
-                "A"
+                "A",
+                "ABC"
               ],
               descriptions: 2
             })
