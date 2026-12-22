@@ -10,9 +10,29 @@ import { readDeprecated, readLabels, stabilityOf } from "./labels.ts"
 export const index = (root) => {
   const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"))
 
-  const squash = (s) =>
-    s.replace(/\/\/[^\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, " ").replace(/\( /g, "(")
-      .replace(/ \)/g, ")").replace(/\[ /g, "[").replace(/ \]/g, "]").replace(/,\)/g, ")").replace(/, \}/g, " }").trim()
+  // A node's source on one line: its tokens as written, literals whole, with the comments TypeScript finds between
+  // them left out, whitespace collapsed to a space, none inside brackets, and no trailing comma. `skip` leaves out a
+  // part, such as a method's body.
+  const tokensOf = (sf, node, skip) => {
+    if (node === skip) return []
+    if (node.kind >= ts.SyntaxKind.FirstJSDocNode && node.kind <= ts.SyntaxKind.LastJSDocNode) return []
+    const children = node.getChildren(sf)
+    if (children.length > 0) return children.flatMap((child) => tokensOf(sf, child, skip))
+    return node.getStart(sf) < node.end ? [node] : []
+  }
+  const squash = (sf, node, skip) => {
+    const tokens = tokensOf(sf, node, skip)
+    let out = ""
+    tokens.forEach((token, i) => {
+      const text = sf.text.slice(token.getStart(sf), token.end)
+      const next = tokens[i + 1]
+      const nextText = next === undefined ? "" : sf.text.slice(next.getStart(sf), next.end)
+      if (text === "," && (nextText === ")" || nextText === "]" || nextText === "}" || nextText === "")) return
+      const spaced = i > 0 && token.getFullStart() < token.getStart(sf) && !/[([]$/.test(out) && !/^[)\]]/.test(text)
+      out += (spaced ? " " : "") + text
+    })
+    return out.trim()
+  }
   const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s)
   const tagOf = (node, name) => {
     const tag = ts.getJSDocTags(node).find((t) => t.tagName.text === name)
@@ -60,9 +80,9 @@ export const index = (root) => {
   const schemaClass = (sf, heritage) => {
     const call = heritage.types[0].expression
     if (!ts.isCallExpression(call) || !ts.isCallExpression(call.expression)) {
-      return cut(squash(heritage.getText(sf)), 160)
+      return cut(squash(sf, heritage), 160)
     }
-    const base = squash(call.expression.expression.getText(sf)).replace(/<.*$/, "")
+    const base = squash(sf, call.expression.expression).replace(/<.*$/, "")
     const args = call.arguments
     const fields = args.find((a) => ts.isObjectLiteralExpression(a))
     const tag = args.find((a) => ts.isStringLiteral(a))
@@ -91,14 +111,14 @@ export const index = (root) => {
             const tagged = notes(m, moduleStability, true)
             if (tagged === "" || m.name === undefined) return []
             // The option as declared, a property's type or a method's whole signature, without its modifiers
-            const text = cut(squash(m.getText(sf)).replace(/;$/, "").replace(/^readonly\s+/, ""), 160)
+            const text = cut(squash(sf, m).replace(/;$/, "").replace(/^readonly\s+/, ""), 160)
             return [`${p.name.getText(sf)}.${text}\`${tagged}`]
           })
         )
       })
     )
   const memberLines = (sf, members, moduleStability) =>
-    members.map((m) => cut(squash(m.getText(sf)).replace(/;$/, ""), 160) + "`" + notes(m, moduleStability, true))
+    members.map((m) => cut(squash(sf, m).replace(/;$/, ""), 160) + "`" + notes(m, moduleStability, true))
 
   const declarations = (file) => {
     const sf = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true)
@@ -115,7 +135,7 @@ export const index = (root) => {
             ...meta,
             category: tagOf(spec, "category") ?? meta.category,
             notes: notes(spec, moduleStability, false),
-            line: `const ${spec.name.getText(sf)}: ${local?.type ? cut(squash(local.type.getText(sf)), 160) : "…"}`,
+            line: `const ${spec.name.getText(sf)}: ${local?.type ? cut(squash(sf, local.type), 160) : "…"}`,
             members: []
           })
         }
@@ -123,18 +143,18 @@ export const index = (root) => {
       }
       if (!exported) continue
       if (ts.isInterfaceDeclaration(st)) {
-        const params = st.typeParameters ? `<${st.typeParameters.map((p) => squash(p.getText(sf))).join(", ")}>` : ""
-        const heritage = st.heritageClauses ? " " + squash(st.heritageClauses.map((h) => h.getText(sf)).join(" ")) : ""
+        const params = st.typeParameters ? `<${st.typeParameters.map((p) => squash(sf, p)).join(", ")}>` : ""
+        const heritage = st.heritageClauses ? " " + st.heritageClauses.map((h) => squash(sf, h)).join(" ") : ""
         out.push({
           ...meta,
           line: `interface ${st.name.text}${params}${cut(heritage, 120)}`,
           members: memberLines(sf, st.members, moduleStability)
         })
       } else if (ts.isTypeAliasDeclaration(st)) {
-        const params = st.typeParameters ? `<${st.typeParameters.map((p) => squash(p.getText(sf))).join(", ")}>` : ""
+        const params = st.typeParameters ? `<${st.typeParameters.map((p) => squash(sf, p)).join(", ")}>` : ""
         out.push({
           ...meta,
-          line: `type ${st.name.text}${params} = ${cut(squash(st.type.getText(sf)), 200)}`,
+          line: `type ${st.name.text}${params} = ${cut(squash(sf, st.type), 200)}`,
           members: []
         })
       } else if (ts.isClassDeclaration(st)) {
@@ -145,7 +165,7 @@ export const index = (root) => {
           ...meta,
           line: `class ${st.name.text}: ${schemaClass(sf, st.heritageClauses[0])}`,
           members: own.filter((m) => !ts.isPropertyDeclaration(m)).map((m) =>
-            cut(squash(m.getText(sf).replace(/\{[\s\S]*$/, "")), 160) + "`" + notes(m, moduleStability, true)
+            cut(squash(sf, m, m.body), 160) + "`" + notes(m, moduleStability, true)
           )
         })
       } else if (ts.isVariableStatement(st)) {
@@ -163,24 +183,24 @@ export const index = (root) => {
           } else if (d.type) {
             out.push({
               ...meta,
-              line: `const ${name}: ${cut(squash(d.type.getText(sf)), 200)}`,
+              line: `const ${name}: ${cut(squash(sf, d.type), 200)}`,
               members: optionLines(sf, d.type, moduleStability)
             })
           } else if (d.initializer && ts.isArrowFunction(d.initializer) && d.initializer.type) {
             const fn = d.initializer
-            const params = fn.parameters.map((p) => squash(p.getText(sf))).join(", ")
+            const params = fn.parameters.map((p) => squash(sf, p)).join(", ")
             const generics = fn.typeParameters
-              ? `<${fn.typeParameters.map((p) => squash(p.getText(sf))).join(", ")}>`
+              ? `<${fn.typeParameters.map((p) => squash(sf, p)).join(", ")}>`
               : ""
             out.push({
               ...meta,
-              line: `const ${name}: ${generics}(${params}) => ${squash(fn.type.getText(sf))}`,
+              line: `const ${name}: ${generics}(${params}) => ${squash(sf, fn.type)}`,
               members: optionLines(sf, fn, moduleStability)
             })
           } else if (d.initializer) {
             out.push({
               ...meta,
-              line: `const ${name} = ${cut(squash(d.initializer.getText(sf)), 200)}`,
+              line: `const ${name} = ${cut(squash(sf, d.initializer), 200)}`,
               members: optionLines(sf, d.initializer, moduleStability)
             })
           }
