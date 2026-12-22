@@ -166,8 +166,10 @@ export interface TargetEntry {
    */
   scriptLoaded?: Deferred.Deferred<void> | undefined
   /**
-   * For a shared worker: done once its gate has had the reply to its `Fetch.enable`, or it has ended. The request
-   * for its main script, paused on the session of the frame that made it, waits on it (`Obligations`).
+   * For a shared or service worker: done once its gate has had the reply to its `Fetch.enable`, success or error, or
+   * had none to send, or the worker has ended. A shared worker's main script request, paused on the session of the
+   * frame that made it, waits on it (`Obligations`), and so does a page session's detach of a service worker, which
+   * releases the worker's start hold (`attached`).
    */
   interceptsWritten?: Deferred.Deferred<void> | undefined
   /**
@@ -1440,6 +1442,21 @@ export const placementOf = (state: State, target: TargetEntry): Declarations.Pla
   if (target.page !== undefined) return placement(target.page)
   const context = state.workerContexts.get(target)
   return context === undefined ? undefined : { context: context.id }
+}
+
+/**
+ * Where a request whose initiator names no frame was sent, so its routes and events are decided there: its page, as
+ * for a redirect Chromium pauses after the frame that sent it was removed, or for a worker with no page, the worker's
+ * context, as for a new service worker's script, requested before the worker has a realm.
+ */
+export const unattributedIn = (
+  state: State,
+  initiator: NetworkRequest.Initiator,
+  target: TargetEntry
+): { readonly page?: L1Target.NavigableId; readonly context?: UserContext.Id } => {
+  if (initiator._tag !== "Unattributed") return {}
+  const where = placementOf(state, target)
+  return where === undefined ? {} : where.page !== undefined ? { page: where.page } : { context: where.context }
 }
 
 /**
