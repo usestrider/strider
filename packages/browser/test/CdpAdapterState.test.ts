@@ -8309,13 +8309,19 @@ describe("CdpAdapter headers of a document response", () => {
       assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], "flavor=oat; Path=/")
     }).pipe(Effect.scoped))
 
-  it.effect("reports a held document response before its commit when its request fails", () =>
+  it.effect("keeps a held document response and its commit waiting when its request fails", () =>
     Effect.gen(function*() {
       const { apply, facts, state } = yield* committedAhead()
       apply("Network.loadingFailed", { requestId: "L1", timestamp: 0, type: "Document", errorText: "net::ERR_ABORTED" })
       yield* state.buffer.flush
-      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded", "RequestFailed"])
-      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], undefined)
+      assert.deepStrictEqual(tags(facts), [])
+      apply("Network.responseReceivedExtraInfo", {
+        ...received(200, { "content-type": "text/html", "set-cookie": "flavor=oat; Path=/" }),
+        requestId: "L1"
+      })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "RequestFailed", "DocumentCommitted", "NavigationEnded"])
+      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], "flavor=oat; Path=/")
     }).pipe(Effect.scoped))
 
   it.effect("reports a held document response at once when its document commits in another session", () =>
@@ -8590,20 +8596,25 @@ describe("CdpAdapter headers of a document response", () => {
       assert.strictEqual(facts.at(-1)?._tag, "NavigableRemoved")
     }).pipe(Effect.scoped))
 
-  it.effect("reports a held document response at once when its navigation becomes a download", () =>
+  it.effect("holds a document response whose navigation becomes a download until its ExtraInfo", () =>
     Effect.gen(function*() {
-      const { facts, state, target } = yield* pendingDocument()
-      // The download's request leaves the frame, which may never see its ExtraInfo or its end
+      const { apply, facts, state, target } = yield* pendingDocument()
+      // Chromium still sends the download's ExtraInfo to the frame's session
       Contexts.register(Kit.handlers<State.Event>()).apply("Browser.downloadWillBegin", {
         frameId: "T1",
         guid: "G1",
         url,
         suggestedFilename: "cookie"
       }, { state, target, received: 0 })
-      state.buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), [])
+      apply("Network.responseReceivedExtraInfo", {
+        ...received(200, { "content-type": "text/html", "set-cookie": "flavor=oat; Path=/" }),
+        requestId: "L1"
+      })
       yield* state.buffer.flush
       assert.deepStrictEqual(tags(facts), ["ResponseReceived", "NavigationEnded"])
-      assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], "flavor=oat; Path=/")
     }).pipe(Effect.scoped))
 
   // Chromium ends these loads with `loadingFailed` though the server answered, and can send the response's ExtraInfo

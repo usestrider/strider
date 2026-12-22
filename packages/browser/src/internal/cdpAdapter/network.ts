@@ -291,7 +291,10 @@ const endCommitWait = (state: State, request: RequestEntry) => {
  */
 export const emptyErrorStatus = (navigation: NavigationEntry) =>
   navigation.failed === "net::ERR_HTTP_RESPONSE_CODE_FAILURE" && navigation.responded && navigation.status !== 407
-/** Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. */
+/**
+ * Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. A
+ * response still waiting for its headers keeps waiting, and the failure is reported after it.
+ */
 const fail = (
   state: State,
   target: TargetEntry,
@@ -338,7 +341,8 @@ const fail = (
       !request.owed.some((entry) => entry.hop === request.hop && entry.phase === phase)
     )
   )
-  release(state, request, () =>
+  const at = Adapter.now()
+  const failed = () =>
     state.buffer.emit({
       _tag: "RequestFailed",
       hop: request.hop,
@@ -346,9 +350,14 @@ const fail = (
       // Chromium's sizes count a response's headers only as its load finishes, and never a request's
       ...Sizes.noHeaders,
       canceled,
-      at: Adapter.now()
-    }))
+      at
+    })
+  // Chromium can send a response's ExtraInfo after its load fails, as it does for a 204, a download or an empty error
+  // page, so a held response still waits for it, and the failure is reported after it
+  if (request.held !== undefined) request.held.after.push(failed)
+  else failed()
   Deferred.doneUnsafe(request.finished, Effect.fail(errorText))
+  releaseIfExtraInfoMayBeMissing(state, request)
   endCommitWait(state, request)
   state.retire(requestKey(request.target, requestId))
   const navigation = request.navigation
@@ -834,6 +843,8 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       request.framing = Sizes.cdpFraming(params.response)
       if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
         request.navigation.responded = true
+        // A held response is reported later, and its load can fail first: a 204's failure ends its navigation by it
+        request.navigation.status = params.response.status
       }
       request.frame?.page.context.requestTiming?.get(request.hop)?.response(
         servedBy(request, params.response) === "network" ? params.response.timing : undefined

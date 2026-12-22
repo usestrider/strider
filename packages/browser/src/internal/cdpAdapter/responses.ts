@@ -119,10 +119,10 @@ export const reportReadiness = (
   }
 }
 
-/** Reports a held response and its end before any readiness waiting on them. */
-export const release = (state: State, request: RequestEntry, afterResponse?: () => void) => {
+/** Reports a held response, and its load's end if that came first, before any readiness waiting on them. */
+export const release = (state: State, request: RequestEntry) => {
   const held = request.held
-  if (held === undefined) return afterResponse?.()
+  if (held === undefined) return
   request.held = undefined
   state.held.delete(request)
   const report = () => {
@@ -131,7 +131,6 @@ export const release = (state: State, request: RequestEntry, afterResponse?: () 
   }
   if (held.place !== undefined) held.place.fill(report)
   else report()
-  afterResponse?.()
   if (request.document === undefined) return
   const page = request.frame?.page
   if (page === undefined || page.ended || page.target.ended) return
@@ -159,7 +158,7 @@ export const releaseHeld = (state: State, ends: (request: RequestEntry, frame: F
   }
 }
 
-/** Once a request ends, releases its response if its promised headers may have been lost. */
+/** Once a request's load finishes or fails, releases its response if its promised headers may have been lost. */
 export const releaseIfExtraInfoMayBeMissing = (state: State, request: RequestEntry) => {
   if (
     request.held !== undefined && request.extraInfoUnsure === true &&
@@ -170,8 +169,8 @@ export const releaseIfExtraInfoMayBeMissing = (state: State, request: RequestEnt
 /**
  * Marks a request whose promised `ExtraInfo` may never come. A document's response can block its commit, and a
  * subresource's can block its document's readiness, so either goes with the headers it has when the request ends.
- * Chromium can send other requests' headers after `Network.loadingFinished`, as the two come from different
- * processes. There are three cases where the headers can be lost:
+ * Chromium can send other requests' headers after `Network.loadingFinished` or `Network.loadingFailed`, as they come
+ * from different processes. There are three cases where the headers can be lost:
  *
  * - One that moved to another session (`handOver`): Chromium sends `ExtraInfo` to the session the frame has then, and
  *   drops it where that session hasn't enabled `Network` yet.
@@ -188,20 +187,19 @@ export const mayMissExtraInfo = (state: State, request: RequestEntry) => {
 /**
  * A navigation's response comes before its end and its document's commit, as the model expects: a response still
  * waiting for its headers takes its place here, and the facts after it, the commit's first, wait until it is
- * reported, by its `ExtraInfo`, its request's failure or its eviction from the kept requests (`State.retire`), or the
- * end of its frame, its session or its page (`releaseHeld`) (QUIRKS.md, Q158). Its load finishing doesn't end the wait, unless its `ExtraInfo` may never
- * come (`mayMissExtraInfo`): then one that already finished goes now with the headers it has. So does one whose
- * navigation became a download (`now`), which the frame no longer loads. A document that commits in a session other
- * than its request's, as a frame moving out of process does, has its `ExtraInfo` and its end reported in that session,
+ * reported, by its `ExtraInfo`, its eviction from the kept requests (`State.retire`), or the end of its frame, its
+ * session or its page (`releaseHeld`) (QUIRKS.md, Q158). Its load's end, finished or failed, doesn't end the wait, as a
+ * download's navigation end doesn't, unless its `ExtraInfo` may never come (`mayMissExtraInfo`): then one whose load
+ * already ended goes now with the headers it has. A document that commits in a session other than its request's, as a frame moving out of process does, has its `ExtraInfo` and its end reported in that session,
  * which doesn't hold the request: nothing would report the response, so it goes now too.
  */
-export const holdForDocument = (state: State, navigation: NavigationEntry | undefined, now = false) => {
+export const holdForDocument = (state: State, navigation: NavigationEntry | undefined) => {
   if (navigation?.documentHop === undefined) return
   const request = state.hops.get(navigation.documentHop)
   const held = request?.held
   if (request === undefined || held === undefined || held.place !== undefined) return
   const gaveUp = request.extraInfoUnsure === true && Deferred.isDoneUnsafe(request.finished)
-  if (now || gaveUp || request.target !== navigation.frame.owner) {
+  if (gaveUp || request.target !== navigation.frame.owner) {
     release(state, request)
   } else held.place = { frame: navigation.frame, fill: state.buffer.hold() }
 }
