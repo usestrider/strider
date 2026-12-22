@@ -7033,6 +7033,15 @@ register(function (self, n) {
               )!.headers.cookie,
               "kept=yes"
             )
+            // A browser ignores a __Secure- cookie without Secure, so the context neither stores nor sends it
+            const refusedSent = served.findLast((r) =>
+              r.path === "/echo?refused-cookies"
+            )!.headers.cookie ?? ""
+            assert.notInclude(refusedSent, "__Secure-plain")
+            const refusedListed = (yield* page.context.cookies.list).some((cookie) =>
+              cookie.name === "__Secure-plain"
+            )
+            assert.isFalse(refusedListed)
 
             const closing = HttpClient.make((request) =>
               Scope.close(owner, Exit.void).pipe(Effect.as(HttpClientResponse.fromWeb(
