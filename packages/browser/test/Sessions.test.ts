@@ -1453,6 +1453,21 @@ describe("strider export test", () => {
       assert.notInclude(text, "p2_3")
     })
 
+    it("does not collect the first popup for a later popup that reused its name", () => {
+      const recorder = Recorder.make()
+      recorder.record(newPage("shop", "opener"))
+      const clicking = recorder.begin("action", ["opener"])
+      recorder.popup({ id: "first", name: "p2", opener: "opener", openerName: "shop" })
+      // The first popup closes before a second popup from the same click takes its name.
+      recorder.popup({ id: "second", name: "p2", opener: "opener", openerName: "shop" })
+      recorder.record(clickOn("shop", "opener"), clicking)
+      recorder.end(clicking)
+      recorder.record(gotoOn("p2", "second"))
+      const { placeholders, text } = render(recorder.steps)
+      assert.deepStrictEqual(placeholders, ["page p2, a popup that Popup.next can't single out"])
+      assert.include(text, "yield* p2.goto(")
+    })
+
     it("waits on the renamed opener of a popup seen before the click that opened it finished", () => {
       const recorder = Recorder.make()
       recorder.record(newPage("shop", "opener"))
