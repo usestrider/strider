@@ -5072,6 +5072,17 @@ i::before {
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["", "", "", "", "", "", "", "Submit"])
           }), timeout)
 
+        it.effect("aria-placeholder names a text box that isn't a native field, before its title", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div data-t role="textbox" aria-placeholder="H"></div><div data-t role="searchbox" aria-placeholder="H"></div>
+<div data-t contenteditable aria-placeholder="H"></div><div data-t role="combobox" aria-placeholder="H"></div>
+<div data-t contenteditable role="textbox" title="T" aria-placeholder="H"></div>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["H", "H", "H", "", "H"])
+          }), timeout)
+
         it.effect("an implicit generic role takes an author's name, and an explicit one doesn't", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
