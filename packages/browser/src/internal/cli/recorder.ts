@@ -15,10 +15,12 @@
  *
  * Pages are told apart by their ids, since a name can change. Steps name pages by name, and the session frees a
  * page's name as the page closes, so a later page can take it: a `Closed` step says where a name stopped meaning its
- * page. A page that closes while a command acting on it runs, such as a click on a button that closes it, closes
- * after that command's step, which names it; unless its name is given to another page first, by a step or a page
- * the session saw. A popup seen after the command it would go to, under a name a page closed with since, is left to
- * a placeholder: given to that command, it would take the closed page's place in the statements between.
+ * page. A page that closes while commands acting on it run, such as a click on a button that closes it, closes
+ * after the last of their steps, which name it. When another page takes its name first, by a step or a page the
+ * session saw, it closes there instead, and a step those commands record later goes just before its close, in the
+ * page's lifetime; a command's own step that gives the name, as the page it opens, still comes first. A popup seen
+ * after the command it would go to, under a name that stopped meaning its page since, by a close or a rename, is
+ * left to a placeholder: given to that command, it would take the other page's place in the statements between.
  */
 import type * as ExportTest from "./exportTest.ts"
 
@@ -31,8 +33,17 @@ export interface Running {
   step: ExportTest.Step | undefined
   /** The popups given to it as it ran. */
   readonly popups: Array<ExportTest.Opened>
-  /** The pages it acts on that closed as it ran, by name, recorded after its step. */
-  readonly closed: Array<string>
+  /** The pages it acts on that closed as it ran, recorded after its step. */
+  readonly closed: Array<Held>
+}
+
+/** A page that closed while commands acting on it ran, whose close waits for the last of them to end. */
+export interface Held {
+  readonly name: string
+  /** The commands still running that acted on it. */
+  readonly holders: Set<Running>
+  /** Its close, once recorded: when the last holder ended, or early, when another page took its name. */
+  step: ExportTest.Step | undefined
 }
 
 export interface Recorder {
@@ -76,13 +87,20 @@ export const make = (): Recorder => {
   /** The last segment to end, which may have acted on any page. */
   let segment: Ended | undefined
   const inSegment = () => running.some((each) => each.kind === "segment")
-  /** A name given to a page: one a command holds back as closed closes first, since it means the new page now. */
-  const given = (name: string) => {
-    for (const each of running) {
-      const at = each.closed.indexOf(name)
-      if (at === -1) continue
-      each.closed.splice(at, 1)
-      steps.push({ _tag: "Closed", page: name })
+  /** The closes commands hold back, not yet recorded. */
+  const held: Array<Held> = []
+  const release = (each: Held) => {
+    held.splice(held.indexOf(each), 1)
+    each.step = { _tag: "Closed", page: each.name }
+    steps.push(each.step)
+  }
+  /**
+   * A name given to a page: a page closed under it that commands hold back closes first, since the name means the
+   * new page now; but not one `by` holds, whose own step gives the name.
+   */
+  const given = (name: string, by?: Running) => {
+    for (const each of held.filter((each) => each.name === name && (by === undefined || !each.holders.has(by)))) {
+      release(each)
     }
   }
 
@@ -114,8 +132,11 @@ export const make = (): Recorder => {
         : step._tag === "Tool" && step.tool === "control"
         ? step.result
         : undefined
-      if (gives !== undefined) given(gives)
-      steps.push(step)
+      if (gives !== undefined) given(gives, by)
+      // A command whose page closed early, as another took its name, ran in that page's lifetime
+      const closes = (by?.closed ?? []).flatMap((each) => each.step === undefined ? [] : [steps.indexOf(each.step)])
+      if (closes.length === 0) steps.push(step)
+      else steps.splice(Math.min(...closes), 0, step)
       if (by !== undefined) by.step = step
     },
     end: (each) => {
@@ -126,7 +147,10 @@ export const make = (): Recorder => {
       const last: Ended = { order: ended++, step }
       if (each.kind === "segment") segment = last
       else for (const page of each.pages) acted.set(page, last)
-      for (const name of each.closed) steps.push({ _tag: "Closed", page: name })
+      for (const close of each.closed) {
+        close.holders.delete(each)
+        if (close.step === undefined && close.holders.size === 0) release(close)
+      }
     },
     declared: (page) => void known.add(page),
     declares: (page) => known.has(page),
@@ -168,7 +192,9 @@ export const make = (): Recorder => {
       // A page that closed under its name since that command would still have the name there: given to the
       // command, the popup would take the closed page's place in the statements between
       const after = steps.slice(steps.indexOf(last.step) + 1)
-      if (after.some((step) => step._tag === "Closed" && step.page === name)) return
+      const ended = (step: ExportTest.Step) =>
+        (step._tag === "Closed" && step.page === name) || (step._tag === "Rename" && step.from === name)
+      if (after.some(ended)) return
       acted.set(id, last)
       let as = openerName
       for (const step of steps.slice(steps.indexOf(last.step) + 1).reverse()) {
@@ -177,9 +203,11 @@ export const make = (): Recorder => {
       last.step = attach(last.step, { page: name, opener: as })
     },
     closed: ({ id, name }) => {
-      const acting = running.find((each) => each.pages.has(id))
-      if (acting !== undefined) acting.closed.push(name)
-      else steps.push({ _tag: "Closed", page: name })
+      const acting = running.filter((each) => each.pages.has(id))
+      if (acting.length === 0) return void steps.push({ _tag: "Closed", page: name })
+      const close: Held = { name, holders: new Set(acting), step: undefined }
+      held.push(close)
+      for (const each of acting) each.closed.push(close)
     }
   }
 }

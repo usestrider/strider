@@ -1517,7 +1517,7 @@ describe("strider export test's recorder", () => {
     recorder.popup({ id: "D", name: "p3", opener: "A", openerName: "shop" })
     assert.deepStrictEqual(recorder.steps, [{ _tag: "Segment", file: "pay.ts", pages: ["p1", "p2", "p3"] }])
   })
-  it("records where a page closed: after the command acting on it, or where its name is given again", () => {
+  it("records where a page closed: after the command acting on it, and before a page given its name", () => {
     const recorder = Recorder.make()
     recorder.declared("A")
     const clicking = recorder.begin("action", ["A"])
@@ -1537,9 +1537,10 @@ describe("strider export test's recorder", () => {
       click,
       { _tag: "Closed", page: "shop" },
       { _tag: "Closed", page: "p1" },
+      // The click ran on the page that closed, so it goes before the close
+      click,
       { _tag: "Closed", page: "p2" },
-      { _tag: "Listed", page: "p2", index: 1 },
-      click
+      { _tag: "Listed", page: "p2", index: 1 }
     ])
   })
   it("leaves unattached a popup seen late under a name a page closed after the command it'd go to", () => {
@@ -1609,7 +1610,7 @@ describe("strider export test's recorder", () => {
       recorder.record(step)
       recorder.record(click, closing)
       recorder.end(closing)
-      assert.deepStrictEqual(recorder.steps, [{ _tag: "Closed", page: "p2" }, step, click], step._tag)
+      assert.deepStrictEqual(recorder.steps, [click, { _tag: "Closed", page: "p2" }, step], step._tag)
     }
   })
 })

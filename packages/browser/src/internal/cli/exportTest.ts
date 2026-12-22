@@ -122,20 +122,20 @@ const reads = new Set(["pages", "tabs", "snapshot", "find", "screenshot", "histo
 
 /**
  * Which page a name means as the steps go: the same page from when it's given until it closes, or is renamed away
- * with the page taking its new name. A page is told by where its name began to mean it, so two passes over the steps
- * tell pages apart alike.
+ * with the page taking its new name. A page is told by its first name and the step after which that name began to
+ * mean it, encoded so no page's name can spell another's, and two passes over the steps tell pages apart alike.
  */
 const lifetimes = () => {
   const current = new Map<string, string>()
-  const of = (name: string) => current.get(name) ?? name
+  const of = (name: string) => current.get(name) ?? JSON.stringify([name])
   return {
     of,
     /** Moves past a step that ends a name's page, the `index`th. */
     after: (step: Step, index: number) => {
-      if (step._tag === "Closed") current.set(step.page, `${step.page}#${index}`)
+      if (step._tag === "Closed") current.set(step.page, JSON.stringify([step.page, index]))
       if (step._tag === "Rename") {
         current.set(step.to, of(step.from))
-        current.set(step.from, `${step.from}#${index}`)
+        current.set(step.from, JSON.stringify([step.from, index]))
       }
     }
   }
