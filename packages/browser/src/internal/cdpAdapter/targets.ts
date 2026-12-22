@@ -1099,7 +1099,7 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     // its script, where the watch is installed ahead of the script's own listeners. One held by a page's session
     // though attached without waiting pauses there too once resumed, and these setup commands answer without blocking
     // even on a busy worker (recorded on Chromium 155). One that existed before Strider connected and doesn't wait is
-    // left held by whichever client holds it, so it pauses only at its own script (`armRedundancyWatch`).
+    // left held by whichever client holds it, so nothing of Strider's pauses it (`armRedundancyWatch`).
     ...(service ? armRedundancyWatch(state, target, target.existing === true && !waiting) : []),
     // Sent before the resume, so a worker this one starts at once is held for its own gate
     ...(target.kind === "worker" ? [autoAttach.pipe(on)] : []),
@@ -1116,16 +1116,16 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
   // waits on an evaluation; for a post-connect worker, chained directly after this gate finishes on the already-unheld
   // session), avoiding deadlocks with held `Debugger.paused` on an idle worker and blocking on a busy one. On a worker
   // Strider resumed, the evaluation's own script pauses at the armed instrumentation breakpoint; the `Debugger.paused`
-  // handler resumes it with no watch of its own, and the watch goes in as the evaluation then runs. On a worker that
-  // existed before Strider connected, the breakpoint is on the worker's own script, so the evaluation never pauses,
-  // and nothing of Strider's pauses inside a hold another client keeps on it. One whose global has no version yet
-  // hasn't started its script, and keeps the breakpoint until it does.
+  // handler resumes it with no watch of its own, and the watch goes in as the evaluation then runs. One whose global
+  // has no version yet hasn't started its script, and keeps the breakpoint until it does. On a worker that existed
+  // before Strider connected there is no breakpoint, so the evaluation doesn't pause; one another client still holds
+  // answers `pending`, and the watch goes in once the worker parses its script (`Debugger.scriptParsed`).
   return {
     through: 0,
     apply: Effect.void,
     after: service && !waiting
       ? watchOnce(state, target).pipe(
-        Effect.flatMap((done) => done ? disableRedundancyWatch(target).pipe(Effect.ignore) : Effect.void)
+        Effect.flatMap((done) => done ? Debugger.disable().pipe(on, Effect.ignore) : Effect.void)
       )
       : undefined
   } satisfies ProtocolClient.Synced
@@ -1139,13 +1139,15 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
  *
  * A worker Strider resumes itself gets a `beforeScriptExecution` instrumentation breakpoint, which pauses every
  * script, its own or an evaluation, before it runs. A worker that existed before Strider connected and doesn't wait
- * (`ownScript`) may be held by another client, which Strider leaves alone: an evaluation paused and resumed inside
- * that hold leaves the worker never starting once its holder resumes it (recorded on Chromium 155). So it gets a
- * breakpoint on its script's URL at its first position, where only its own script pauses. That breakpoint resolves to
- * no top-level position in a script whose top level is only declarations, which then never pauses, so the watch also
- * goes in when the script is parsed (`Debugger.scriptParsed`).
+ * (`parsed`) may be held by another client, which Strider leaves to resume it, and gets no breakpoint at all. Any
+ * pause Strider set up there would meet that client's debugger: an evaluation of Strider's paused and resumed inside
+ * the hold, or a holder's setup script that names itself with the worker's URL paused at a breakpoint on that URL,
+ * leaves the worker never starting once its holder resumes it, and so does Strider's pause at the worker's script
+ * while the holder has `Debugger` enabled, which Strider's `Debugger.disable` then doesn't end (recorded on
+ * Chromium 155). `Debugger` is enabled there only so Strider hears the worker's script parsed
+ * (`Debugger.scriptParsed`).
  */
-const armRedundancyWatch = (state: State, target: TargetEntry, ownScript: boolean) => {
+const armRedundancyWatch = (state: State, target: TargetEntry, parsed: boolean) => {
   const on = Protocol.on(target.session)
   const arm = <M extends string, P, A>(command: Protocol.Command<M, P, A>): Effect.Effect<A | undefined> =>
     command.pipe(
@@ -1159,44 +1161,27 @@ const armRedundancyWatch = (state: State, target: TargetEntry, ownScript: boolea
           )).pipe(Effect.as(undefined))
       )
     )
-  if (!ownScript) {
-    return [
-      arm(Runtime.addBinding({ name: state.redundantBinding })),
-      arm(Debugger.enable({})),
-      arm(Debugger.setInstrumentationBreakpoint({ instrumentation: "beforeScriptExecution" }))
-    ]
-  }
-  const breakpoint = Deferred.makeUnsafe<string | undefined>()
-  target.redundancyBreakpoint = breakpoint
+  target.parsedWatch = parsed
   return [
     arm(Runtime.addBinding({ name: state.redundantBinding })),
     arm(Debugger.enable({})),
-    arm(Debugger.setBreakpointByUrl({ url: target.url, lineNumber: 0, columnNumber: 0 })).pipe(
-      Effect.flatMap((reply) => Deferred.succeed(breakpoint, reply?.breakpointId)),
-      Effect.onExit(() => Deferred.succeed(breakpoint, undefined))
-    )
+    ...(parsed ? [] : [arm(Debugger.setInstrumentationBreakpoint({ instrumentation: "beforeScriptExecution" }))])
   ]
 }
 
 /**
- * Ends a service worker's pre-script pause: with `Debugger.disable` alone once its watch is done, which removes the
- * breakpoint and resumes execution in one command, avoiding a Chromium 155 SIGILL crash when `Debugger.resume` is
- * followed by `Debugger.disable` on worker scripts with no executable top-level statements; with `Debugger.resume`
- * while its global has no version yet, so the breakpoint stays.
+ * Ends a service worker's pause before its script: with `Debugger.disable` alone once its watch is done, which
+ * removes the breakpoint and resumes execution in one command, avoiding a Chromium 155 SIGILL crash when
+ * `Debugger.resume` is followed by `Debugger.disable` on worker scripts with no executable top-level statements; with
+ * `Debugger.resume` while its global has no version yet, so the breakpoint stays.
  */
 const endRedundancyPause = (target: TargetEntry, done: boolean) =>
-  done ? disableRedundancyWatch(target) : Debugger.resume({}).pipe(Protocol.on(target.session))
-
-const disableRedundancyWatch = (target: TargetEntry) =>
-  Debugger.disable().pipe(
-    Protocol.on(target.session),
-    Effect.tap(() => Effect.sync(() => target.redundancyBreakpoint = undefined))
-  )
+  done ? Debugger.disable().pipe(Protocol.on(target.session)) : Debugger.resume({}).pipe(Protocol.on(target.session))
 
 /**
  * Installs a service worker's redundancy watch unless it is already installed, sharing an evaluation already in
- * flight, so the triggers that can coincide on one worker (`Synced.after`, its script's parse, its pause) evaluate
- * it once.
+ * flight, so the triggers that can coincide on one worker (`Synced.after` and its script's parse, or its pause)
+ * evaluate it once.
  */
 const watchOnce = (state: State, target: TargetEntry): Effect.Effect<boolean> =>
   Effect.suspend(() => {
@@ -1415,20 +1400,19 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const target = state.targetsById.get(params.targetId)
       if (target?.released === true) target.released = false
     })
-    // A service worker that existed before Strider connected parsed its own script. One whose top level is only
-    // declarations never pauses at the breakpoint on it, so its watch goes in as the script's top level has run: an
-    // evaluation is answered only once the worker's thread is free. Such a script adds no listener, so the watch
-    // comes no later than it could matter. A script a holder evaluates has another URL, or none, even when it names
-    // itself with `//# sourceURL=` after the worker's script. One whose top level does pause there shares this
-    // evaluation (`watchOnce`), which then runs at the pause.
+    // A service worker that existed before Strider connected, which has no breakpoint, parsed a script under its own
+    // URL: its watch goes in once that script's top level has run, since the worker answers an evaluation only once
+    // its thread is free. The script's own listeners, a `statechange` one included, come first, as on a worker
+    // already running on connecting. A holder's setup script may name itself with the worker's URL while it holds the
+    // worker: the evaluation then answers `pending`, and the worker's own script's parse tries again.
     .on(Debugger.scriptParsed, (params, { state, target }) => {
       if (
-        target === undefined || target.kind !== "service_worker" || target.redundancyBreakpoint === undefined ||
+        target === undefined || target.kind !== "service_worker" || target.parsedWatch !== true ||
         target.watched === true || params.url !== target.url
       ) return
       state.buffer.later(
         watchOnce(state, target).pipe(
-          Effect.flatMap((done) => done ? disableRedundancyWatch(target) : Effect.void)
+          Effect.flatMap((done) => done ? Debugger.disable().pipe(Protocol.on(target.session)) : Effect.void)
         )
       )
     })
@@ -1437,25 +1421,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Debugger.paused, (params, { state, target }) => {
       if (target === undefined) return
       const on = Protocol.on(target.session)
-      // The worker always goes on, and the breakpoint stays only while its global has no version yet
+      // The worker always goes on, and the breakpoint stays only while its global has no version yet. A worker
+      // that existed before Strider connected has no breakpoint (`armRedundancyWatch`), and any pause on it is
+      // another client's.
       if (target.kind === "service_worker") {
-        // A worker that existed before Strider connected paused at the breakpoint on its own script, whose id the
-        // arming reply gives: a pause at a breakpoint comes only after that reply
-        const breakpoint = target.redundancyBreakpoint
-        const hit = params.hitBreakpoints ?? []
-        if (breakpoint !== undefined && hit.length > 0) {
-          state.buffer.later(
-            Deferred.await(breakpoint).pipe(
-              Effect.flatMap((id) =>
-                id === undefined || !hit.includes(id)
-                  ? Effect.void
-                  : watchOnce(state, target).pipe(Effect.flatMap((done) => endRedundancyPause(target, done)))
-              )
-            )
-          )
-          return
-        }
-        if (params.reason !== "instrumentation") return
+        if (params.reason !== "instrumentation" || target.parsedWatch === true) return
         // An evaluation's own script, which has no URL, pauses at the instrumentation breakpoint too, as the fallback
         // watch from `workerGate`'s `Synced.after` does on a running worker. It's resumed with no watch of its own:
         // one sent from its pause would pause in turn, and on a worker still held before its script that never ends
