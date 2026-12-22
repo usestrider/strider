@@ -127,14 +127,19 @@ export class Cookie extends Schema.Class<Cookie>("@usestrider/browser/CookieJar/
 export interface Input {
   /**
    * The cookie's name, without whitespace, `;`, `=`, or `,`. It may be empty: a browser sends a cookie with an empty
-   * name as its value alone (`value`, not `=value`), and `remove({ name: "" })` removes it.
+   * name as its value alone (`value`, not `=value`), and `remove({ name: "" })` removes it. A name starting with
+   * `__Secure-` needs the cookie to be `Secure`, and one starting with `__Host-` needs it `Secure`, without a domain
+   * starting with a dot, and with path `/`; browsers match both prefixes in any case, so `__host-` counts too, and
+   * `set` fails with `InvalidInput` for a cookie that breaks its prefix's rule.
    */
   readonly name: Name | string
   readonly value: string | Redacted.Redacted<string>
   /**
    * Where the cookie applies: `{ url }`, or `{ domain, path }`. A `{ url }` scope accepts only `http:` and `https:`
    * URLs (taking the URL's host and RFC 6265's default path), and fails with `InvalidInput` for any other scheme or
-   * an unparseable URL.
+   * an unparseable URL. A domain with no leading dot is host-only: `{ domain: "example.com", path: "/" }` suits a
+   * `__Host-` cookie, `{ domain: ".example.com", path: "/" }` doesn't. A `{ url }` scope's default path is the
+   * URL's directory, so a `__Host-` cookie scoped by `https://example.com/app/page` has path `/app` and is refused.
    */
   readonly scope:
     | {
@@ -160,7 +165,8 @@ export interface Input {
    */
   readonly httpOnly?: boolean | undefined
   /**
-   * Send the cookie over HTTPS only. A cookie with `sameSite: "none"` must be `Secure`.
+   * Send the cookie over HTTPS only. A cookie with `sameSite: "none"`, a partitioned cookie, and a cookie whose name
+   * starts with `__Secure-` or `__Host-` must be `Secure`.
    *
    * @default true for a cookie scoped by an `https:` URL, false otherwise
    */
@@ -176,7 +182,8 @@ export interface Input {
    */
   readonly sameSite?: "strict" | "lax" | "none" | undefined
   /**
-   * The storage partition the cookie belongs to.
+   * The storage partition the cookie belongs to. A `Partitioned` cookie must be `Secure`: browsers refuse one that
+   * isn't, so `set` fails with `InvalidInput` for one, before the backend's own support for partitions is checked.
    *
    * @default Unpartitioned
    */
@@ -326,7 +333,10 @@ export interface CookieJar {
    *
    * A cookie with an empty name is set on Chromium and sent as its value alone. Firefox and stock WebKit refuse it
    * with `Unsupported` (`cookies.nameless`). A cookie whose name and value are both empty is `InvalidInput`, since a
-   * browser ignores one, and so is a `sameSite: "none"` cookie that isn't `secure`, which browsers refuse.
+   * browser ignores one, and so is a cookie a browser refuses for its other attributes: a `sameSite: "none"`,
+   * partitioned, or `__Secure-` cookie that isn't `secure`, and a `__Host-` cookie that isn't `secure`, has a domain
+   * starting with a dot, or has a path other than `/` (prefixes in any case). The hint names the rule. Browsers differ
+   * in what they'd do with these, refusing, storing, or dropping them, so `set` refuses them on every browser.
    *
    * A partitioned cookie is `Unsupported` on WebKit (`cookies.partitioned`). Firefox sets one in its top-level site's
    * partition, but lists it as `Unpartitioned`, and refuses a `crossSiteAncestor` of `true`

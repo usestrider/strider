@@ -285,8 +285,10 @@ export interface UserContext extends ObservedUserContext {
    * persistent attach where the page exposes them), and for an origin that can't be a secure context: one that isn't
    * HTTPS or HTTP on a loopback host such as `localhost` or `127.0.0.1`, or, for a partitioned origin, whose top-level
    * origin isn't. A cookie with an empty name refuses before mutation, with
-   * `Unsupported` (`cookies.nameless`), on Firefox and stock WebKit. A `SameSite=None` cookie that
-   * isn't `Secure`, which browsers refuse, refuses before mutation with `InvalidInput`, on every browser.
+   * `Unsupported` (`cookies.nameless`), on Firefox and stock WebKit. A cookie browsers refuse, one that `CookieJar`'s
+   * `set` would refuse (a `SameSite=None`, partitioned, or `__Secure-` cookie that isn't `Secure`, or a `__Host-`
+   * cookie that isn't `Secure`, has a leading-dot domain, or has a path other than `/`), refuses before mutation and
+   * before any capability check with `InvalidInput`, naming each cookie and its rule, on every browser.
    * Existing-page sessionStorage, HTTP cache, and service-worker registrations are unchanged.
    *
    * **Gotchas**
@@ -1052,8 +1054,10 @@ export interface Options {
    * **Gotchas**
    *
    * A cookie with an empty name fails the context with `Unsupported` (`cookies.nameless`) before it is created,
-   * on Firefox and stock WebKit. A `SameSite=None` cookie that isn't `Secure`, which browsers refuse,
-   * fails it with `InvalidInput` before it is created, on every browser.
+   * on Firefox and stock WebKit. A cookie browsers refuse, one that `CookieJar`'s `set` would refuse (a
+   * `SameSite=None`, partitioned, or `__Secure-` cookie that isn't `Secure`, or a `__Host-` cookie that isn't
+   * `Secure`, has a leading-dot domain, or has a path other than `/`), fails it with `InvalidInput` before it is
+   * created and before any capability check, naming each cookie and its rule, on every browser.
    *
    * @default empty storage
    */

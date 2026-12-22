@@ -1,0 +1,5 @@
+---
+"@usestrider/browser": minor
+---
+
+`CookieJar.set`, `UserContext.withCookies`, `Browser.newContext({ storageState })`, and `setStorageState` refuse a cookie that breaks the rules browsers apply to cookie name prefixes and partitioned cookies, with `InvalidInput` naming the rule, on every browser: a `__Secure-` cookie that isn't `Secure`, a `__Host-` cookie that isn't `Secure`, has a leading-dot domain, or has a path other than `/` (both prefixes matched in any case), and a partitioned cookie that isn't `Secure`. Chromium refused these as an unexplained backend failure, Firefox stored them, and stock WebKit reported them set and stored nothing. A saved state with one is refused before anything changes and before any capability check, so on Chromium the context is no longer partly replaced, and stock WebKit gives `InvalidInput` rather than `Unsupported` for a partitioned cookie that isn't `Secure`. Breaking: on Firefox, calls that stored such a cookie now fail, and `withCookies` skips such a response cookie, as the browser itself does.
