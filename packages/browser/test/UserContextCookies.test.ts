@@ -336,6 +336,17 @@ const refusedSaved = [
 ]
 
 describe("A storage state with a cookie that breaks a browser's cookie rule", () => {
+  it.effect("refuses the saved cookie before checking proxy capabilities", () =>
+    run(Effect.gen(function*() {
+      const error = yield* Browser.newContext({
+        storageState: new StorageState.StorageState({ cookies: [savedCookie("__Secure-plain")], origins: [] }),
+        proxy: { server: "ftp://proxy.test" }
+      }).pipe(Effect.flip)
+      assert(UserContext.isUserContextError(error))
+      assert.strictEqual(error.reason._tag, "InvalidInput")
+      assert.include(String(error.reason.hint), "__Secure- cookie needs Secure")
+    })))
+
   it.effect("fails newContext and setStorageState as InvalidInput naming the cookie and its rule", () =>
     run(Effect.gen(function*() {
       for (const cookie of refusedSaved) {
