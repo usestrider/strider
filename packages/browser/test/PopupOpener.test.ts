@@ -94,10 +94,11 @@ const folded = Effect.fnUntraced(function*() {
     origin: { _tag: "Created" },
     url: "about:blank" as Url.Url
   })
-  const addPopupFrom = (id: Target.NavigableId) =>
+  const addPopupFrom = (id: Target.NavigableId, page = popupId, held = false) =>
     fold.sink({
       _tag: "PageAdded",
-      page: popupId,
+      page,
+      held,
       context: contextId,
       kind: "popup",
       origin: { _tag: "Opened", opener: Option.some(id) },
@@ -172,6 +173,33 @@ describe("Popup.opener, folded from facts", () => {
       const popup = entry(popupId)
       assert.strictEqual(popup.opener?.page, entry(openerId))
       assert.strictEqual(Option.getOrUndefined(popup.state.getUnsafe().owner), owner)
+    }))
+
+  it.effect("publishes a held popup on the live opener resolved before PageReady", () =>
+    Effect.gen(function*() {
+      const { addFrame, addOpener, addPopupFrom, entry, fold, frameId, openerId, popupId } = yield* folded()
+      yield* addOpener
+      yield* addPopupFrom(frameId, popupId, true)
+      yield* addFrame
+      const opener = entry(openerId)
+      assert.strictEqual(entry(popupId).opener?.page, opener)
+      assert.isEmpty(opener.events.popup.entries)
+      yield* fold.sink({ _tag: "PageReady", page: popupId })
+      assert.deepStrictEqual(opener.events.popup.entries.map((event) => event.value.page.id), [popupId])
+    }))
+
+  it.effect("owns a popup opened by a popup while the first popup's opener was unresolved", () =>
+    Effect.gen(function*() {
+      const { addFrame, addOpener, addPopupFrom, entry, fold, frameId, openerId, popupId } = yield* folded()
+      const child = "child-popup" as Target.NavigableId
+      const scope = yield* Effect.scope
+      yield* addOpener
+      yield* fold.own(entry(openerId), scope)
+      yield* addPopupFrom(frameId)
+      yield* addPopupFrom(popupId, child)
+      yield* addFrame
+      assert.strictEqual(Option.getOrUndefined(entry(popupId).state.getUnsafe().owner), scope)
+      assert.strictEqual(Option.getOrUndefined(entry(child).state.getUnsafe().owner), scope)
     }))
 
   it.effect("keeps no reference to an opener that closed normally", () =>
