@@ -9850,6 +9850,38 @@ describe("CDP CORS preflight attribution", () => {
       assert.strictEqual(response.response.status, 204)
     }).pipe(Effect.scoped))
 
+  it.effect("reports a failed preflight whose session lost headers while it waited for its fetch", () =>
+    Effect.gen(function*() {
+      const { state, target, facts } = yield* withPage()
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target, received: 0 }
+      handlers.apply("Network.requestWillBeSent", preflight, event)
+      Targets.lost(state, target.session)
+      handlers.apply("Network.requestWillBeSent", fetch, event)
+      handlers.apply("Network.responseReceived", {
+        ...answered,
+        response: { ...answered.response, status: 200, statusText: "OK" }
+      }, event)
+      handlers.apply("Network.loadingFailed", {
+        requestId: "P1",
+        timestamp: 1,
+        type: "Preflight",
+        errorText: "net::ERR_CONNECTION_RESET",
+        canceled: false
+      }, event)
+      yield* state.buffer.flush
+      const [request] = preflightSent(facts)
+      assert.isDefined(request)
+      assert.deepStrictEqual(
+        facts.flatMap((fact) => {
+          if (fact._tag === "ResponseReceived" && fact.response.hop === request.hop) return [fact._tag]
+          if (fact._tag === "RequestFailed" && fact.hop === request.hop) return [fact._tag]
+          return []
+        }),
+        ["ResponseReceived", "RequestFailed"]
+      )
+    }).pipe(Effect.scoped))
+
   it.effect("publishes a held preflight before its buffered response and finish", () =>
     Effect.gen(function*() {
       const { state, target, page, facts } = yield* withPage()
