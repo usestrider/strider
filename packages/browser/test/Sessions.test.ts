@@ -1485,14 +1485,12 @@ describe("strider export test", () => {
       const recorder = Recorder.make()
       recorder.record(newPage("shop", "opener"))
       const clicking = recorder.begin("action", ["opener"])
-      recorder.popup({ id: "first", name: "p1", opener: "opener", openerName: "shop" })
-      // The first popup closes and its name goes to a new page; the opener is renamed; then a second popup
-      recorder.record(newPage("p1", "other"))
+      // The opener is renamed while the click runs; then its first popup
       recorder.record({ _tag: "Rename", from: "shop", to: "store", id: "opener" })
-      recorder.popup({ id: "second", name: "p2", opener: "opener", openerName: "store" })
+      recorder.popup({ id: "popup", name: "p2", opener: "opener", openerName: "store" })
       recorder.record(clickOn("shop", "opener"), clicking)
       recorder.end(clicking)
-      recorder.record(gotoOn("p2", "second"))
+      recorder.record(gotoOn("p2", "popup"))
       const { text } = render(recorder.steps)
       assert.notInclude(text, "TODO page")
       assert.include(
@@ -1504,6 +1502,26 @@ describe("strider export test", () => {
           `        yield* p2.goto(`
         ].join("\n")
       )
+    })
+
+    it("leaves a renamed opener's second popup to a placeholder when its first closed and its name was reused", () => {
+      const recorder = Recorder.make()
+      recorder.record(newPage("shop", "opener"))
+      const clicking = recorder.begin("action", ["opener"])
+      recorder.popup({ id: "first", name: "p1", opener: "opener", openerName: "shop" })
+      // The first popup closes and its name goes to a new page; the opener is renamed; then a second popup
+      recorder.record(newPage("p1", "other"))
+      recorder.record({ _tag: "Rename", from: "shop", to: "store", id: "opener" })
+      recorder.popup({ id: "second", name: "p2", opener: "opener", openerName: "store" })
+      recorder.record(clickOn("shop", "opener"), clicking)
+      recorder.end(clicking)
+      recorder.record(gotoOn("p2", "second"))
+      const { placeholders, text } = render(recorder.steps)
+      assert.deepStrictEqual(placeholders, ["page p2, a popup that Popup.next can't single out"])
+      assert.notInclude(text, "TODO page shop")
+      assert.notInclude(text, "TODO page store")
+      assert.notInclude(text, "yield* Popup.next(")
+      assert.include(text, "yield* p2.goto(")
     })
 
     it("keeps every command on a page that closed as it ran, whatever step gives its name to another page", () => {
