@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
 import * as Logger from "effect/Logger"
+import { execFileSync } from "node:child_process"
 import { afterEach, assert, beforeEach, describe, it, type TestContext, vi } from "vitest"
 import { testedBrowserVersion } from "../src/internal/testedBrowser.ts"
 import { isTested, testedRange } from "../src/internal/traceLoader.ts"
@@ -167,6 +168,31 @@ describe("VitestBrowser failure tracing", () => {
     })
   }
 
+  it("keeps running when a native Trace import rejects with a value that cannot be converted to text", () => {
+    // Vitest wraps a thrown mock-factory value in an Error. Use Node to retain the actual import rejection.
+    const script = `
+      import { registerHooks } from "node:module"
+      import * as Effect from "effect/Effect"
+      import { tracer } from "./src/internal/traceLoader.ts"
+      registerHooks({
+        resolve(specifier, context, next) {
+          if (specifier === "@usestrider/browser/Trace") {
+            return { shortCircuit: true, url: "data:text/javascript,throw Object.create(null)" }
+          }
+          return next(specifier, context)
+        }
+      })
+      const value = await Effect.runPromise(tracer)
+      console.log("continued without tracer", value === undefined)
+    `
+    const output = execFileSync(process.execPath, ["--input-type=module", "--eval", script], {
+      cwd: new URL("../", import.meta.url),
+      encoding: "utf8"
+    })
+    assert.include(output, "VitestBrowser: failure tracing is unavailable")
+    assert.include(output, "continued without tracer true")
+  })
+
   it("still interrupts when tracing is unavailable", async (context) => {
     mockVersion("0.0.1")
     const { exit, warnings } = await run(context, Effect.interrupt)
@@ -185,6 +211,18 @@ describe("the tested Browser range", () => {
     assert.isFalse(isTested("0.19.0", "0.19.1"))
     assert.isFalse(isTested("not a version", "0.19.0"))
     assert.strictEqual(testedRange("0.19.0"), ">=0.19.0 <0.20.0")
+  })
+
+  it.each([
+    "1.0.1-rc.01",
+    "1.0.1-rc..2",
+    "1.0.1+build."
+  ])("does not enable tracing on invalid version %s", (installed) => {
+    assert.isFalse(isTested(installed, "1.0.0"))
+  })
+
+  it("compares large numeric prerelease identifiers exactly", () => {
+    assert.isFalse(isTested("1.0.0-rc.9007199254740992", "1.0.0-rc.9007199254740993"))
   })
 
   it("orders prereleases as semver does", () => {

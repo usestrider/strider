@@ -467,8 +467,17 @@ export const packCheck = (root) => {
       return found
     }
     const vitestDist = path.join(modules, traceFreeDeclarations.name, "dist")
+    const helper = path.join(vitestDist, "trace-fixture-helper.d.ts")
+    fs.writeFileSync(helper, "export type { Options } from \"@usestrider/browser/Trace\"\n")
     for (
       const [name, source] of [
+        ["self-reference", "export type { Options } from \"@usestrider/vitest/trace-fixture-helper\"\n"],
+        [
+          "import-equals",
+          "import type Trace = require(\"@usestrider/browser/Trace\")\nexport type T = Trace.Options\n"
+        ],
+        ["template", "export type T = `capture-${keyof import(\"@usestrider/browser/Trace\").CaptureOptions}`\n"],
+        ["type-reference", "/// <reference types=\"@usestrider/browser/Trace\" preserve=\"true\" />\nexport {}\n"],
         ["subpath", "import type * as Trace from \"@usestrider/browser/Trace\"\nexport type T = Trace.Options\n"],
         ["root", "import type { Trace } from \"@usestrider/browser\"\nexport type T = Trace.Options\n"],
         ["inline", "export type T = import(\"@usestrider/browser/Trace\").Options\n"],
@@ -480,6 +489,7 @@ export const packCheck = (root) => {
       if (tracePaths([fixture]).length === 0) fail(`declaration walk missed Trace reached by ${name}`)
       fs.rmSync(fixture)
     }
+    fs.rmSync(helper)
     const reachedTrace = tracePaths(traceFreeDeclarations.entries.map((entry) => path.join(vitestDist, entry.slice(5))))
     if (reachedTrace.length > 0) {
       fail(`Vitest declarations that reach ${experimentalTrace.specifier}:\n  ${reachedTrace.join("\n  ")}`)
