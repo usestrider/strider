@@ -8732,59 +8732,49 @@ describe("CdpAdapter headers of a document response", () => {
       }).pipe(Effect.scoped))
   }
 
-  it.effect("reports a failed worker fetch when its session lost events before the response", () =>
-    Effect.gen(function*() {
-      const { facts, page, state, target } = yield* withPage()
-      const worker: State.TargetEntry = {
-        ...target,
-        kind: "worker",
-        targetId: "W1",
-        attachedBy: target,
-        page,
-        session: { ...session, key: "S2" as Protocol.SessionKey }
-      }
-      state.targets.set(worker.session, worker)
-      const handlers = Network.register(Kit.handlers<State.Event>())
-      const event = { state, target: worker, received: 0 }
-      handlers.apply("Network.requestWillBeSent", {
-        ...sent(landed.response.url),
-        loaderId: "",
-        frameId: undefined
-      }, event)
-      Targets.lost(state, worker.session)
-      handlers.apply("Network.responseReceived", { ...landed, loaderId: "", frameId: undefined }, event)
-      handlers.apply("Network.loadingFailed", failed("net::ERR_CONNECTION_RESET", false, "R1", "Fetch"), event)
-      yield* state.buffer.flush
-      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "RequestFailed"])
-      assert.strictEqual(state.held.size, 0)
-    }).pipe(Effect.scoped))
-
-  it.effect("reports a finished worker fetch when its session lost events before the response", () =>
-    Effect.gen(function*() {
-      const { facts, page, state, target } = yield* withPage()
-      const worker: State.TargetEntry = {
-        ...target,
-        kind: "worker",
-        targetId: "W1",
-        attachedBy: target,
-        page,
-        session: { ...session, key: "S2" as Protocol.SessionKey }
-      }
-      state.targets.set(worker.session, worker)
-      const handlers = Network.register(Kit.handlers<State.Event>())
-      const event = { state, target: worker, received: 0 }
-      handlers.apply("Network.requestWillBeSent", {
-        ...sent(landed.response.url),
-        loaderId: "",
-        frameId: undefined
-      }, event)
-      Targets.lost(state, worker.session)
-      handlers.apply("Network.responseReceived", { ...landed, loaderId: "", frameId: undefined }, event)
-      handlers.apply("Network.loadingFinished", { ...finished, requestId: "R1" }, event)
-      yield* state.buffer.flush
-      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "RequestFinished"])
-      assert.strictEqual(state.held.size, 0)
-    }).pipe(Effect.scoped))
+  for (const outcome of ["failed", "finished"] as const) {
+    for (const gap of ["page", "worker"] as const) {
+      const headers = gap === "worker" ? "late" : "available"
+      it.effect(`reports a ${outcome} worker fetch with its ${headers} headers after ${gap} session loss`, () =>
+        Effect.gen(function*() {
+          const { facts, page, state, target } = yield* withPage()
+          const worker: State.TargetEntry = {
+            ...target,
+            kind: "worker",
+            targetId: "W1",
+            attachedBy: target,
+            page,
+            session: { ...session, key: "S2" as Protocol.SessionKey }
+          }
+          state.targets.set(worker.session, worker)
+          const handlers = Network.register(Kit.handlers<State.Event>())
+          const event = { state, target: worker, received: 0 }
+          handlers.apply("Network.requestWillBeSent", {
+            ...sent(landed.response.url),
+            loaderId: "",
+            frameId: undefined
+          }, event)
+          Targets.lost(state, gap === "worker" ? worker.session : target.session)
+          handlers.apply("Network.responseReceived", { ...landed, loaderId: "", frameId: undefined }, event)
+          if (outcome === "failed") {
+            handlers.apply("Network.loadingFailed", failed("net::ERR_CONNECTION_RESET", false, "R1", "Fetch"), event)
+          } else {
+            handlers.apply("Network.loadingFinished", { ...finished, requestId: "R1" }, event)
+          }
+          if (gap === "worker") {
+            // The parent session delivers this dedicated worker's ExtraInfo even when the worker session lost events.
+            lateExtraInfo((method, params) => handlers.apply(method, params, { state, target, received: 0 }), 200, "R1")
+          }
+          yield* state.buffer.flush
+          assert.deepStrictEqual(tags(facts), [
+            "ResponseReceived",
+            outcome === "failed" ? "RequestFailed" : "RequestFinished"
+          ])
+          assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], gap === "worker" ? cookie : undefined)
+          assert.strictEqual(state.held.size, 0)
+        }).pipe(Effect.scoped))
+    }
+  }
 
   it.effect("gives a subresource its Set-Cookie when the ExtraInfo comes after its load fails", () =>
     Effect.gen(function*() {
