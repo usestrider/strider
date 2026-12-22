@@ -3068,6 +3068,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         return content
       }
     }
+    // A text box that isn't a native field, such as a rich text editor, is named by its aria-placeholder before its
+    // title, as Chromium names it
+    const hint = dom.getAttribute(element, "aria-placeholder") ?? ""
+    if (hint.trim() !== "" && placeholderNamesFirst(element)) return hint
     // 2I: the tooltip, except on a presentational element, then an image input's default, then a placeholder
     const title = role === "none" || role === "presentation" ? "" : dom.getAttribute(element, "title") ?? ""
     if (title.trim() !== "") {
@@ -3080,11 +3084,24 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (inField(element)) context.contribution.fieldContent = true
       return "Submit"
     }
+    // Only a text field takes a placeholder: a non-empty placeholder attribute, even one of whitespace, then
+    // aria-placeholder
+    if (!typed(element)) return ""
     const placeholder = dom.getAttribute(element, "placeholder") ?? ""
-    if ((element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) && placeholder.trim() !== "") {
-      return placeholder
-    }
-    return ""
+    if (placeholder !== "") return placeholder
+    return hint.trim() !== "" ? hint : ""
+  }
+
+  /**
+   * Whether an element is a text box other than a native field, named by its aria-placeholder before its title: one
+   * whose explicit role is textbox or searchbox, or the root of an editable region with no role of its own.
+   */
+  const placeholderNamesFirst = (element: Element): boolean => {
+    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) return false
+    const explicit = explicitRole(element)
+    if (explicit !== null) return explicit === "textbox" || explicit === "searchbox"
+    const parent = composedParent(element)
+    return contentEditable(element) && !(parent instanceof HTMLElement && dom.isContentEditable(parent))
   }
 
   /** The context for a native label, legend or caption: a reference, hidden if it or an enclosing one is. */
