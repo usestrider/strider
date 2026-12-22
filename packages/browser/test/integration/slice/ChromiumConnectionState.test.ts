@@ -317,13 +317,24 @@ describe("connecting to a Chromium that has a service worker", () => {
           const event = Option.getOrThrow(yield* Stream.runHead(attaches).pipe(Effect.timeout("5 seconds")))
           assert.isTrue(event.waitingForDebugger)
           const workerSession = yield* client.session(event.sessionId)
-          // Strider's own traffic: the sessions it saw service workers attach on, and the sessions it resumed
-          const workerSessions = new Set<string>()
+          // Strider's own traffic: the sessions service workers attached on at the browser level and under a page,
+          // the sessions it detached, and the sessions it resumed
+          const browserLevel = new Set<string>()
+          const pageLevel = new Set<string>()
+          const detached = new Set<string>()
           const resumed: Array<string> = []
-          // Chromium also attaches the worker under the page whose URL its scope covers, once Strider's page session
-          // asks to auto-attach; that attach can arrive after connecting returns, so the case waits for it
+          // Strider's page sessions auto-attach service workers so Chromium reports a new worker's script request,
+          // so Chromium also attaches this existing worker under the page whose URL its scope covers. Strider detaches
+          // that attach and keeps the browser-level one as the worker's entry. It can arrive after connecting
+          // returns, so the case waits for it and for its detach.
           let attachedUnderPage!: () => void
           const underPage = new Promise<void>((resolve) => (attachedUnderPage = resolve))
+          let checkDetached!: () => void
+          const pageAttachesDetached = new Promise<void>((resolve) => {
+            checkDetached = () => {
+              if (pageLevel.size > 0 && [...pageLevel].every((session) => detached.has(session))) resolve()
+            }
+          })
           const recording: Socket.WebSocketConstructor["Service"] = (url, options) => {
             const socket = new globalThis.WebSocket(url, options as string | Array<string> | undefined)
             socket.addEventListener("message", (message) => {
@@ -331,14 +342,23 @@ describe("connecting to a Chromium that has a service worker", () => {
               if (
                 incoming.method === "Target.attachedToTarget" && incoming.params.targetInfo.type === "service_worker"
               ) {
-                workerSessions.add(incoming.params.sessionId)
-                if (incoming.sessionId !== undefined) attachedUnderPage()
+                if (incoming.sessionId === undefined) {
+                  browserLevel.add(incoming.params.sessionId)
+                } else {
+                  pageLevel.add(incoming.params.sessionId)
+                  attachedUnderPage()
+                  checkDetached()
+                }
               }
             })
             const send = socket.send.bind(socket)
             socket.send = (data) => {
               const outgoing = JSON.parse(String(data))
               if (outgoing.method === "Runtime.runIfWaitingForDebugger") resumed.push(outgoing.sessionId)
+              if (outgoing.method === "Target.detachFromTarget" && outgoing.params?.sessionId !== undefined) {
+                detached.add(outgoing.params.sessionId)
+                checkDetached()
+              }
               send(data)
             }
             return socket
@@ -353,9 +373,10 @@ describe("connecting to a Chromium that has a service worker", () => {
           const workers = yield* browser.defaultContext.workers
           assert.lengthOf(workers, 1, "the connection lists it")
           yield* Effect.promise(() => underPage).pipe(Effect.timeout("5 seconds"))
-          assert.strictEqual(workerSessions.size, 1, "Strider attached the service worker")
+          assert.strictEqual(browserLevel.size, 1, "Strider attached the service worker at the browser level")
+          yield* Effect.promise(() => pageAttachesDetached).pipe(Effect.timeout("5 seconds"))
           assert.deepStrictEqual(
-            resumed.filter((session) => workerSessions.has(session)),
+            resumed.filter((session) => browserLevel.has(session) || pageLevel.has(session)),
             [],
             "connecting resumed the worker its other client holds"
           )
