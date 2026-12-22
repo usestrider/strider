@@ -4487,7 +4487,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 () =>
                   Effect.gen(function*() {
                     const fill = yield* target.fill("new").pipe(Effect.forkScoped)
-                    yield* Deferred.await(armed).pipe(Deadline.within("2 seconds"))
+                    yield* Deferred.await(armed).pipe(Effect.timeout("2 seconds"))
                     yield* page.evaluateInMainWorld(() => {
                       const other = document.getElementById("other") as HTMLInputElement
                       other.focus()
@@ -4502,15 +4502,15 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                     const ordinary = yield* page.keyboard.insertText("x").pipe(Effect.forkScoped)
                     yield* Deferred.await(queued)
                     yield* Effect.yieldNow
-                    yield* Fiber.interrupt(fill).pipe(Deadline.within("2 seconds"))
-                    yield* Deferred.await(cleaning).pipe(Deadline.within("2 seconds"))
+                    yield* Fiber.interrupt(fill).pipe(Effect.timeout("2 seconds"))
+                    yield* Deferred.await(cleaning).pipe(Effect.timeout("2 seconds"))
                     assert.strictEqual(
                       ordinary.pollUnsafe(),
                       undefined,
                       "queued input must remain blocked during cleanup"
                     )
                     yield* Deferred.succeed(release, undefined)
-                    yield* Fiber.join(ordinary).pipe(Deadline.within("2 seconds"))
+                    yield* Fiber.join(ordinary).pipe(Effect.timeout("2 seconds"))
                     assert.strictEqual(yield* page.locator("#other").readValue, "otherx")
                     assert.strictEqual(yield* target.readText, "old")
                   }),
@@ -4569,9 +4569,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 () =>
                   Effect.gen(function*() {
                     const fill = yield* target.fill("new").pipe(Effect.forkScoped)
-                    yield* Deferred.await(armed).pipe(Deadline.within("2 seconds"))
-                    yield* Fiber.interrupt(fill).pipe(Deadline.within("2 seconds"))
-                    yield* Deferred.await(failed).pipe(Deadline.within("2 seconds"))
+                    yield* Deferred.await(armed).pipe(Effect.timeout("2 seconds"))
+                    yield* Fiber.interrupt(fill).pipe(Effect.timeout("2 seconds"))
+                    yield* Deferred.await(failed).pipe(Effect.timeout("2 seconds"))
                     yield* page.evaluateInMainWorld(() => {
                       const other = document.getElementById("other") as HTMLInputElement
                       other.focus()
@@ -4640,13 +4640,13 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   () =>
                     Effect.gen(function*() {
                       const fiber = yield* target.fill("new").pipe(Deadline.within("2 seconds"), Effect.forkScoped)
-                      yield* Deferred.await(armed).pipe(Deadline.within("2 seconds"))
+                      yield* Deferred.await(armed).pipe(Effect.timeout("2 seconds"))
                       let opening: Fiber.Fiber<unknown, unknown> | undefined
                       if (phase === "dialog") {
                         opening = yield* page.evaluateInMainWorld(() => alert("hold insertion cleanup")).pipe(
                           Effect.forkScoped
                         )
-                        yield* Deferred.await(shown).pipe(Deadline.within("2 seconds"))
+                        yield* Deferred.await(shown).pipe(Effect.timeout("2 seconds"))
                       }
                       if (phase !== "failure") yield* Fiber.interrupt(fiber)
                       const exit = yield* Fiber.await(fiber)
@@ -9790,7 +9790,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 () =>
                   Effect.gen(function*() {
                     const fiber = yield* click.pipe(Effect.forkScoped)
-                    yield* Deferred.await(pressed).pipe(Deadline.within("5 seconds"))
+                    yield* Deferred.await(pressed).pipe(Effect.timeout("5 seconds"))
                     yield* Fiber.interrupt(fiber)
                     const state = target.owner.page.inputState
                     assert.isTrue(

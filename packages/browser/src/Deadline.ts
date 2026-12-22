@@ -41,12 +41,12 @@ const readBudget = (input: Duration.Input) =>
   )
 
 /**
- * Sets one deadline for everything inside an effect.
+ * Sets one deadline for the operations and event waits inside an effect.
  *
  * **Details**
  *
  * The deadline is the earlier of the enclosing one and `now + duration`, captured when the effect starts.
- * Every operation inside shares it: three clicks under `within("5 seconds")` have five seconds between them,
+ * Every Strider operation inside shares it: three clicks under `within("5 seconds")` have five seconds between them,
  * not five each.
  * Zero sets an immediate deadline. `Infinity`, `"Infinity"`, and `Duration.infinity` leave the enclosing deadline
  * in force and allow unlimited time when there is none. An invalid budget fails with `InvalidInput` before the
@@ -56,6 +56,10 @@ const readBudget = (input: Duration.Input) =>
  *
  * An event wait takes the deadline in force where it subscribes, at `next`, not where it is awaited. Put
  * `within` around `next` to give a wait its own budget.
+ *
+ * Only Strider's operations and the event waits subscribed inside enforce the deadline. Other effects inside, such
+ * as `Deferred.await`, `Fiber.join` or `Effect.sleep`, run as long as they take, even after it passes; bound them with
+ * `Effect.timeout`. Code inside can still read the time left with `remaining`.
  *
  * **Example** (A shared budget for a checkout)
  *

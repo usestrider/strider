@@ -199,7 +199,7 @@ export const layer = (
 > =>
   BrowserImpl.layerLaunched(
     "Chromium",
-    LaunchOptionsImpl.launchedDefaultContext(options),
+    options.defaultContext,
     ChromiumLauncher.refuseProxy,
     (sink, proxy) =>
       Effect.flatMap(
@@ -216,7 +216,9 @@ export const layer = (
             acceptInsecureCerts: options.defaultContext?.acceptInsecureCerts,
             proxy
           })
-      )
+      ),
+    undefined,
+    () => LaunchOptionsImpl.networkPolicy("Chromium", options)
   )
 
 /**

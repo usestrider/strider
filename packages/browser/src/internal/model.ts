@@ -17,6 +17,7 @@ import * as Effect from "effect/Effect"
 import type * as Fiber from "effect/Fiber"
 import type * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Option from "effect/Option"
+import type * as Redacted from "effect/Redacted"
 import type * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
 import type * as Semaphore from "effect/Semaphore"
@@ -607,7 +608,15 @@ export interface CreatedEmulation {
   readonly userAgent?: string | undefined
 }
 
+export type LaunchNetworkPolicy = "direct" | "proxy" | "tls" | "unverified"
+
 export interface ContextEntry {
+  /** Host request policy known for a context this connection configured. */
+  routeFetchPolicy?: LaunchNetworkPolicy | {
+    readonly origin: string | undefined
+    readonly username: string
+    readonly password: Redacted.Redacted<string>
+  } | undefined
   /** Created by this connection and not yet handed out: `browser.contexts` leaves it out until it has its handle. */
   awaitingHandle?: boolean | undefined
   storageReplacing?: boolean | undefined

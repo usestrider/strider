@@ -111,7 +111,7 @@ describe("Chromium sent-header waiting", () => {
         yield* Effect.yieldNow
         assert.isUndefined(waiting.pollUnsafe())
         yield* page.close()
-        const sent = yield* Fiber.join(waiting).pipe(Deadline.within("1 second"))
+        const sent = yield* Fiber.join(waiting).pipe(Effect.timeout("1 second"))
         assert.deepStrictEqual(sent, request.headers)
       })))
 

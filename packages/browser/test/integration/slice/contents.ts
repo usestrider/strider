@@ -448,7 +448,7 @@ export const contents = (
                 yield* Deferred.await(ready).pipe(Effect.timeout("2 seconds"))
                 const replaced = yield* page.setContent(replacement).pipe(Deadline.within("250 millis"), Effect.exit)
                 yield* Deferred.succeed(release, undefined)
-                const filled = yield* Fiber.await(fill).pipe(Deadline.within("2 seconds"))
+                const filled = yield* Fiber.await(fill).pipe(Effect.timeout("2 seconds"))
                 const value = yield* page.locator("#other").readValue
                 assert(
                   Exit.isFailure(replaced),
@@ -464,7 +464,7 @@ export const contents = (
                 )
                 yield* page.locator("#while-loading").fill("still usable").pipe(Deadline.within("2 seconds"))
                 assert.strictEqual(pending.pollUnsafe(), undefined, "resource readiness must still be pending")
-                yield* Fiber.interrupt(pending).pipe(Deadline.within("2 seconds"))
+                yield* Fiber.interrupt(pending).pipe(Effect.timeout("2 seconds"))
                 assert.strictEqual(yield* page.locator("#while-loading").readValue, "still usable")
               }),
             () =>

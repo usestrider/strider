@@ -15,7 +15,7 @@ another is a step of it. An operation has one deadline for everything it does, f
 input to confirming the result. Without one around it, it gets the default budget, 30 seconds. Launching a browser
 is an operation too, `Browser.launch`, so a launch layer built under a deadline has that deadline.
 
-`Deadline.within` sets one deadline for everything inside, shared rather than per step:
+`Deadline.within` sets one deadline for the operations and event waits inside it, shared rather than per step:
 
 ```ts
 import { Deadline, Expect, Page } from "@usestrider/browser"
@@ -32,6 +32,30 @@ const pay = Effect.fn("pay")(function*(page: Page.Page) {
 - A nested deadline can only be shorter.
 - A real browser's deadlines run on the real clock, even under `TestClock`;
   [`Browser.layerTest`](/docs/tools/testing)'s on Effect's.
+
+Other effects, such as `Deferred.await` or `Effect.sleep`, don't stop at a deadline, even inside `Deadline.within`.
+Bound those with `Effect.timeout`, which fails with a `TimeoutError` when the time runs out. Here the click has a
+deadline, and the wait for the dialog handler to pass on the confirm's message has a timeout:
+
+```ts
+import { Deadline, Dialog, Page } from "@usestrider/browser"
+import { Deferred, Effect } from "effect"
+
+const deleteProject = Effect.fn("deleteProject")(function*(page: Page.Page) {
+  const asked = yield* Deferred.make<string>()
+  yield* Dialog.handle(
+    page,
+    (dialog) =>
+      Deferred.succeed(asked, dialog.message).pipe(
+        Effect.andThen(Dialog.acceptAll(dialog))
+      )
+  )
+  yield* page.getByRole("button", { name: "Delete project" }).click().pipe(
+    Deadline.within("5 seconds")
+  )
+  return yield* Deferred.await(asked).pipe(Effect.timeout("5 seconds"))
+})
+```
 
 When several steps can each take longer than 30 seconds, `Deadline.withDefaultBudget` raises the default rather
 than sharing one total: each operation inside gets the whole budget from when it starts. A deadline from `within`

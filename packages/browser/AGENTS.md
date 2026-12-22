@@ -56,7 +56,8 @@ emulation; attached, input, dialogs, file choosers and new pages too (`WebKit.la
 - **Actions are calls; reads are values.** `button.click()`, `field.fill(value)`; `locator.count`, `page.title`.
   `Expect.to*` retries until the deadline; reads never retry.
 - **No sleeps.** Wait for something specific: `Expect.toBeVisible`, `page.status.waitFor(…)`, or an event's `next`.
-- **Deadlines are cross-cutting.** `effect.pipe(Deadline.within("5 seconds"))` sets one budget for everything inside.
+- **Deadlines are cross-cutting.** `effect.pipe(Deadline.within("5 seconds"))` sets one budget for the Strider calls
+  and event waits inside; other effects, such as `Deferred.await`, need `Effect.timeout`.
 - **Access is typed, and held by a scope.** A `Page.ReadonlyPage` can read but not act. A page you didn't open
   (`browser.pages`, an attached browser's tabs, a launched browser's first tab) is observed: `yield* page.inspect` or
   `yield* page.control` inside `Effect.scoped` gains access for the scope, after which the handle fails with
@@ -98,8 +99,9 @@ emulation; attached, input, dialogs, file choosers and new pages too (`WebKit.la
   at once. Firefox opens every page, popups too, as a window, which keeps rendering; WebKit renders them all.
 - **A route has one phase.** `page.route(pattern, handler)` sees requests before they are sent; pass
   `{ phase: "response" }` or `{ phase: "auth" }` for the others. Return a `Route` decision valid for it
-  (`Route.fulfill`, `Route.continueWith`, `Route.abort()`, `Route.fallthrough`, `Route.continue`); there is no
-  `fetch` on the request. A failing handler lets the request continue, logged. At the response phase,
+  (`Route.fulfill`, `Route.continueWith`, `Route.abort()`, `Route.fallthrough`, `Route.continue`). At the request
+  phase, `Route.fetch(paused)` uses a supplied Effect HTTP client to get a response while the browser request stays
+  paused. A failing handler lets the request continue, logged. At the response phase,
   `Route.continueWith({ status, headers })` changes a response but not its body (not on WebKit).
 - **Replay a HAR with a route.** `page.route("**/api/**", yield* Route.fromHar("api.har"))` answers from the
   recording, matching method, URL and body; export it with `include: ["requestBodies"]` to match bodies.

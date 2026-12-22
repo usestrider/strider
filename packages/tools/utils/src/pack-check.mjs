@@ -10,7 +10,9 @@
 //   import of each with `moduleResolution: "nodenext"`, and runs `strider --help`, which, without its optional
 //   peer `@effect/platform-node`, says to install it.
 // - the entry points 1.0 keeps stable import with Effect's experimental `effect/encoding/Zip` unresolvable, without
-//   trying to resolve it, so a change to that module reaches only the operations that read or write an archive.
+//   trying to resolve it, so a change to that module reaches only the operations that read or write an archive;
+//   the Vitest adapter's import with Browser's experimental `@usestrider/browser/Trace` refused as well, and their
+//   declarations reach no Trace, so a change to Trace reaches only tests that trace.
 // - `packages/cli`, the command to install globally, packs its bin and `LICENSE`, and is the one package with
 //   `dependencies`, the library and what the command runs on, so it runs under pnpm's isolated layout, as a global
 //   install lays it out, where the library's optional peer would otherwise never be linked. It also runs with Bun
@@ -150,18 +152,27 @@ export const stableEntryPoints = {
     "./cli/Segment",
     "./protocol/SocketConnector",
     "./test/TestRun"
-  ]
+  ],
+  "@usestrider/vitest": [".", "./VitestBrowser", "./ScreenshotBaseline", "./SnapshotBaseline"]
 }
 
-/** The experimental module the stable entry points must not load. */
-const experimentalZip = { specifier: "effect/encoding/Zip", file: /\/effect\/dist\/encoding\/Zip\.js$/ }
+/** The experimental modules the stable entry points must not load: Zip for all of them, Trace for these packages. */
+const experimentalZip = { specifier: "effect/encoding/Zip", file: "/effect/dist/encoding/Zip\\.js$" }
+const experimentalTrace = { specifier: "@usestrider/browser/Trace", file: "/@usestrider/browser/dist/Trace\\.js$" }
+const refusedFor = (name) => name === "@usestrider/vitest" ? [experimentalZip, experimentalTrace] : [experimentalZip]
 
-// A module hook that refuses Zip, by its specifier or by the file another specifier resolves to, such as a barrel's
-// `./Zip.js` or a URL of the file with a query or hash, and records each attempt, one line each, in the file
-// `STRIDER_ZIP_ATTEMPTS` names. Node's synchronous hooks see `require` as well as `import`
-const zipRefusingHook = `import * as fs from "node:fs"
+/** The Vitest entry points whose declarations must reach no Trace, and the declaration file Trace's are. */
+const traceFreeDeclarations = ["@usestrider/vitest", "@usestrider/vitest/VitestBrowser"]
+const traceDeclarations = /\/node_modules\/@usestrider\/browser\/dist\/Trace\.d\.ts$/
+
+// A module hook that refuses the modules `STRIDER_REFUSED` lists, each by its specifier or by the file another
+// specifier resolves to, such as a barrel's `./Zip.js` or a URL of the file with a query or hash, and records each
+// attempt, one line each, in the file `STRIDER_REFUSED_ATTEMPTS` names. Node's synchronous hooks see `require` as well
+// as `import`
+const refusingHook = `import * as fs from "node:fs"
 import { registerHooks } from "node:module"
-const record = (attempt) => fs.appendFileSync(process.env.STRIDER_ZIP_ATTEMPTS, attempt + "\\n")
+const record = (attempt) => fs.appendFileSync(process.env.STRIDER_REFUSED_ATTEMPTS, attempt + "\\n")
+const refused = JSON.parse(process.env.STRIDER_REFUSED).map(({ specifier, file }) => ({ specifier, file: new RegExp(file) }))
 const file = (url) => {
   const parsed = new URL(url)
   parsed.search = ""
@@ -170,12 +181,12 @@ const file = (url) => {
 }
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier === ${JSON.stringify(experimentalZip.specifier)}) {
+    if (refused.some((module) => module.specifier === specifier)) {
       record(specifier + " from " + context.parentURL)
       throw new Error("pack-check refuses " + specifier)
     }
     const resolved = nextResolve(specifier, context)
-    if (${experimentalZip.file}.test(file(resolved.url))) {
+    if (refused.some((module) => module.file.test(file(resolved.url)))) {
       record(specifier + " (" + resolved.url + ") from " + context.parentURL)
       throw new Error("pack-check refuses " + resolved.url)
     }
@@ -291,22 +302,23 @@ export const packCheck = (root) => {
       const lines = String(error.stderr || error.message).trim().split("\n")
       fail(`importing the subpaths under Node:\n${lines.slice(0, 12).join("\n")}`)
     }
-    // The stable entry points import, each in a Node of its own, with Zip refused and no attempt to resolve it
-    fs.writeFileSync(path.join(consumer, "zip-refusing-register.mjs"), zipRefusingHook)
-    const checkImport = (specifier) => {
-      const attempts = path.join(work, "zip-attempts")
+    // The stable entry points import, each in a Node of its own, with Zip (and for some Trace) refused and no attempt
+    // to resolve it
+    fs.writeFileSync(path.join(consumer, "refusing-register.mjs"), refusingHook)
+    const checkImport = (specifier, refused = [experimentalZip]) => {
+      const attempts = path.join(work, "refused-attempts")
       fs.rmSync(attempts, { force: true })
       let failed
       try {
         run("node", [
           "--import",
-          "./zip-refusing-register.mjs",
+          "./refusing-register.mjs",
           "--input-type=module",
           "-e",
           `await import(${JSON.stringify(specifier)})`
         ], {
           cwd: consumer,
-          env: { ...process.env, STRIDER_ZIP_ATTEMPTS: attempts }
+          env: { ...process.env, STRIDER_REFUSED_ATTEMPTS: attempts, STRIDER_REFUSED: JSON.stringify(refused) }
         })
       } catch (error) {
         // The exit status decides; the output only describes it, as a thrown string has no "Error" in it
@@ -319,15 +331,28 @@ export const packCheck = (root) => {
     }
 
     // Exercise the guard in the installed consumer, including module loads initiated by a dependency.
+    const requireOf = (specifier) =>
+      `import { createRequire } from "node:module"; createRequire(import.meta.url)(${JSON.stringify(specifier)})`
     for (
-      const [name, source] of [
-        ["import-zip", "await import(\"effect/encoding/Zip\")"],
-        ["encoding-barrel", "await import(\"effect/encoding\")"],
+      const [label, refused, name, source] of [
+        ["Zip", experimentalZip, "import-zip", "await import(\"effect/encoding/Zip\")"],
+        ["Zip", experimentalZip, "encoding-barrel", "await import(\"effect/encoding\")"],
+        ["Zip", experimentalZip, "require-zip", requireOf("effect/encoding/Zip")],
         [
-          "require-zip",
-          "import { createRequire } from \"node:module\"; createRequire(import.meta.url)(\"effect/encoding/Zip\")"
+          "Zip",
+          experimentalZip,
+          "zip-url",
+          "await import(new URL(\"./Zip.js?copy#instance\", import.meta.resolve(\"effect/encoding\")))"
         ],
-        ["zip-url", "await import(new URL(\"./Zip.js?copy#instance\", import.meta.resolve(\"effect/encoding\")))"]
+        ["Trace", experimentalTrace, "import-trace", "await import(\"@usestrider/browser/Trace\")"],
+        ["Trace", experimentalTrace, "browser-root", "await import(\"@usestrider/browser\")"],
+        ["Trace", experimentalTrace, "require-trace", requireOf("@usestrider/browser/Trace")],
+        [
+          "Trace",
+          experimentalTrace,
+          "trace-url",
+          "await import(new URL(\"./Trace.js?copy#instance\", import.meta.resolve(\"@usestrider/browser/Browser\")))"
+        ]
       ]
     ) {
       const fixture = `./${name}.mjs`
@@ -336,13 +361,13 @@ export const packCheck = (root) => {
         path.join(consumer, fixture),
         `import { writeFileSync } from "node:fs"\n${source}\nwriteFileSync(${JSON.stringify(completed)}, "")\n`
       )
-      if (!checkImport(fixture)?.includes("attempt(s)")) fail(`Zip guard missed ${name}`)
-      if (fs.existsSync(path.join(consumer, completed))) fail(`Zip guard allowed ${name} to load Zip`)
+      if (!checkImport(fixture, [refused])?.includes("attempt(s)")) fail(`${label} guard missed ${name}`)
+      if (fs.existsSync(path.join(consumer, completed))) fail(`${label} guard allowed ${name} to load ${label}`)
     }
     fs.writeFileSync(path.join(consumer, "rejected.mjs"), "throw \"module unavailable\"")
     if (checkImport("./rejected.mjs") === undefined) fail("Zip guard accepted an import that threw a string")
 
-    const loadedZip = []
+    const loadedRefused = []
     for (const [name, entries] of Object.entries(stableEntryPoints)) {
       if (!packed.some((each) => each.name === name)) {
         fail(`${name}: has stable entry points listed but isn't packed`)
@@ -350,15 +375,92 @@ export const packCheck = (root) => {
       }
       for (const entry of entries) {
         const specifier = entry === "." ? name : `${name}/${entry.slice(2)}`
-        const failure = checkImport(specifier)
-        if (failure !== undefined) loadedZip.push(failure)
+        const failure = checkImport(specifier, refusedFor(name))
+        if (failure !== undefined) loadedRefused.push(failure)
       }
     }
-    if (loadedZip.length > 0) {
+    if (loadedRefused.length > 0) {
       fail(
-        `stable entry points that load ${experimentalZip.specifier}, or fail without it:\n  ${loadedZip.join("\n  ")}`
+        `stable entry points that load ${experimentalZip.specifier} (or, for Vitest's, ${experimentalTrace.specifier}), ` +
+          `or fail without it:\n  ${loadedRefused.join("\n  ")}`
       )
     }
+
+    // Vitest's root and VitestBrowser type-check without Trace: the declarations the compiler reads for an import of
+    // each, under `nodenext` and with no ambient types, don't include Browser's Trace. The check is first run on
+    // declarations that do reach it, each imported as a subpath of the Vitest package.
+    const tsc = path.join(root, "node_modules", ".bin", "tsc")
+    const readsTrace = (specifiers) => {
+      fs.writeFileSync(
+        path.join(consumer, "trace-free.ts"),
+        specifiers.map((specifier, index) => `import type * as m${index} from ${JSON.stringify(specifier)}\n`).join(
+          ""
+        ) +
+          "export {}\n"
+      )
+      fs.writeFileSync(
+        path.join(consumer, "tsconfig.trace-free.json"),
+        JSON.stringify({
+          compilerOptions: {
+            module: "nodenext",
+            moduleResolution: "nodenext",
+            target: "es2022",
+            noEmit: true,
+            types: []
+          },
+          files: ["trace-free.ts"]
+        })
+      )
+      const listed = run(tsc, ["-p", path.join(consumer, "tsconfig.trace-free.json"), "--listFilesOnly"], {
+        cwd: consumer
+      })
+      return listed.split("\n").map((line) => line.trim()).filter((line) => traceDeclarations.test(line))
+    }
+    const vitestDist = path.join(consumer, "node_modules", "@usestrider", "vitest", "dist")
+    const helper = path.join(vitestDist, "trace-fixture-helper.d.ts")
+    fs.writeFileSync(helper, "export type { Options } from \"@usestrider/browser/Trace\"\n")
+    for (
+      const [name, source] of [
+        ["self-reference", "export type { Options } from \"@usestrider/vitest/trace-fixture-helper\"\n"],
+        [
+          "import-equals",
+          "import type Trace = require(\"@usestrider/browser/Trace\")\nexport type T = Trace.Options\n"
+        ],
+        ["template", "export type T = `capture-${keyof import(\"@usestrider/browser/Trace\").CaptureOptions}`\n"],
+        ["type-reference", "/// <reference types=\"@usestrider/browser/Trace\" preserve=\"true\" />\nexport {}\n"],
+        ["subpath", "import type * as Trace from \"@usestrider/browser/Trace\"\nexport type T = Trace.Options\n"],
+        ["root", "import type { Trace } from \"@usestrider/browser\"\nexport type T = Trace.Options\n"],
+        ["inline", "export type T = import(\"@usestrider/browser/Trace\").Options\n"],
+        ["re-export", "/** a \"/*\" type */\nexport type P = \"image/*\"\nexport * from \"@usestrider/browser\"\n"]
+      ]
+    ) {
+      const fixture = path.join(vitestDist, `trace-fixture-${name}.d.ts`)
+      fs.writeFileSync(fixture, source)
+      try {
+        if (readsTrace([`@usestrider/vitest/trace-fixture-${name}`]).length === 0) {
+          fail(`declaration check missed Trace reached by ${name}`)
+        }
+      } catch (error) {
+        fail(`declaration check on ${name}: ${String(error.stdout || error.stderr || error.message).trim()}`)
+      } finally {
+        fs.rmSync(fixture)
+      }
+    }
+    fs.rmSync(helper)
+    try {
+      const reachedTrace = readsTrace(traceFreeDeclarations)
+      if (reachedTrace.length > 0) {
+        fail(`${traceFreeDeclarations.join(" and ")} declarations read ${reachedTrace.join(", ")}`)
+      }
+    } catch (error) {
+      fail(
+        `listing the declarations of ${traceFreeDeclarations.join(" and ")}: ${
+          String(error.stdout || error.stderr || error.message).trim()
+        }`
+      )
+    }
+    fs.rmSync(path.join(consumer, "trace-free.ts"))
+    fs.rmSync(path.join(consumer, "tsconfig.trace-free.json"))
     fs.writeFileSync(path.join(consumer, "imports.ts"), fs.readFileSync(path.join(consumer, "imports.mjs"), "utf8"))
     fs.writeFileSync(
       path.join(consumer, "tsconfig.json"),
