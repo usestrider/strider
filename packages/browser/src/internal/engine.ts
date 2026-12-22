@@ -4847,8 +4847,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * page viewport grid (`local + origin`) whose frame-local coordinate stays inside `[low, high)` whenever one fits, so
    * browsers with sub-pixel scroll offsets and whole-pixel pointer delivery don't round a half-pixel scroll target onto
    * an adjacent CSS pixel, including inside fractionally positioned frames. Without an alignment, a point the browser
-   * already paints the element at is left where it is, and no ancestor is tried. Answers whether a scroller brought the
-   * point closer.
+   * already paints the element at is left where it is, and no ancestor is tried. A browser that keeps whole scroll
+   * offsets rounds the offset asked for, which can leave the point outside an interval narrower than a scroll step, or
+   * not move it at all: the whole offsets beside the landing are then tried, and the first that puts the point inside
+   * is kept. A scroller's landing is kept when it puts the point inside the interval or nearer it, and put back
+   * otherwise. Answers whether a scroller brought the point closer.
    */
   const scrollToPoint = (
     element: Element,
@@ -4905,51 +4908,53 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const start = scrollOffset()
       const estimate = distance(upright) || (mirrored === null ? 0 : distance(mirrored))
       if (estimate === 0) return
+      const scrollTo = (to: number) =>
+        dom.scrollTo(scroller, { [axis === "x" ? "left" : "top"]: to, behavior: "instant" })
+      // The interval the point is placed in: a mirrored axis's when the point moved against the scroll
+      const intervalOf = (moved: number, by: number) =>
+        mirrored !== null && by !== 0 && moved / by < 0 ? mirrored : upright
+      // How far a coordinate is from an interval, 0 inside it; its high end is outside it
+      const gap = (at: number, interval: Interval) =>
+        at < interval.low ? interval.low - at : at >= interval.high ? at - interval.high + 0.01 : 0
       // A scroller at its end has room only the other way, and a mirrored one moves the point the other way
       scrollBy(estimate / scale)
       if (mirrored !== null && scrollOffset() === start) scrollBy(-estimate / scale)
       const by = scrollOffset() - start
-      if (by === 0) return
-      let moved = before - read()
-      let wanted = estimate
+      // A move of less than a scroll step can round to none, which only the whole offsets beside this one can make
+      if (by === 0 && Math.abs(estimate / scale) >= 1) return
+      let interval = intervalOf(before - read(), by)
+      const moved = before - read()
       // Less than a hundredth of a pixel is the rounding of a transform, not a move
-      if (Math.abs(moved) >= 0.01) {
-        const interval = mirrored !== null && moved / by < 0 ? mirrored : upright
-        wanted = distance(interval)
+      if (by !== 0 && Math.abs(moved) >= 0.01) {
         // The measured scale and direction correct what the estimate left
-        const rest = (wanted - moved) * by / moved
-        if (Math.abs(rest) >= 1) {
-          scrollBy(rest)
-          moved = before - read()
-        }
-        // A browser that keeps whole scroll offsets rounds the one asked for, which can leave the point just outside
-        // an interval narrower than a scroll step: the neighbouring whole offsets are tried, and one that puts the
-        // point inside is kept
-        const inside = () => {
-          const at = read()
-          return at >= interval.low && at < interval.high
-        }
-        if (!inside()) {
-          const landed = scrollOffset()
-          const scrollTo = (to: number) =>
-            dom.scrollTo(scroller, { [axis === "x" ? "left" : "top"]: to, behavior: "instant" })
-          const rounded = Math.round(landed)
-          const neighbours = [Math.floor(landed), Math.ceil(landed), rounded - 1, rounded + 1]
-          let kept = false
-          for (const to of neighbours) {
-            if (to === landed) continue
-            scrollTo(to)
-            if (inside()) {
-              kept = true
-              break
-            }
-          }
-          if (!kept) scrollTo(landed)
-          moved = before - read()
-        }
+        const rest = (distance(interval) - moved) * by / moved
+        if (Math.abs(rest) >= 1) scrollBy(rest)
       }
-      if (Math.abs(wanted) - Math.abs(wanted - moved) >= 0.01) scrolled = true
-      else dom.scrollTo(scroller, { [axis === "x" ? "left" : "top"]: start, behavior: "instant" })
+      // A browser that keeps whole scroll offsets rounds the one asked for, which can leave the point just outside
+      // an interval narrower than a scroll step: the neighbouring whole offsets are tried, and one that puts the
+      // point inside is kept
+      if (gap(read(), interval) > 0) {
+        const landed = scrollOffset()
+        const rounded = Math.round(landed)
+        let found = false
+        for (const to of [Math.floor(landed), Math.ceil(landed), rounded - 1, rounded + 1]) {
+          if (to === landed) continue
+          scrollTo(to)
+          const tried = intervalOf(before - read(), scrollOffset() - start)
+          if (gap(read(), tried) === 0) {
+            interval = tried
+            found = true
+            break
+          }
+        }
+        if (!found) scrollTo(landed)
+      }
+      // A landing is kept when it puts the point inside the interval, or nearer it than the point was
+      const after = read()
+      const kept = Math.abs(before - after) >= 0.01 &&
+        (gap(after, interval) === 0 || gap(after, interval) <= gap(before, interval) - 0.01)
+      if (kept) scrolled = true
+      else scrollTo(start)
     }
     const viewport = dom.scrollingElement(document)
     for (let ancestor = flatParent(element); ancestor !== null; ancestor = flatParent(ancestor)) {
