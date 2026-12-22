@@ -2699,30 +2699,34 @@ export const engine = (backend: Backend) =>
               const target = document.getElementById("go")
               target.parentElement.scrollLeft = 1701
               const x = target.getBoundingClientRect().left + 1900.75
-              target.parentElement.scrollLeft = 0
               return x
             }`,
               []
             )
             assert(reachable._tag === "Value" && reachable.value.type === "number")
             assert.strictEqual(reachable.value.value, 0.75)
-            const request = point(0)
-            const response = yield* send({
-              ...request,
-              checks: { ...request.checks, receivesPointer: false },
-              action: { _tag: "Point", position: { x: 1900.75, y: 10 }, guard: false }
-            })
-            const landed = yield* call(
-              "() => document.getElementById(\"go\").getBoundingClientRect().left + 1900.75",
-              []
-            )
-            assert(landed._tag === "Value" && landed.value.type === "number")
-            assert(
-              response._tag === "Ready" && response.point !== null,
-              JSON.stringify({ response, x: landed.value.value })
-            )
-            assert.isAtLeast(response.point.x, 0)
-            assert.isBelow(response.point.x, 1)
+            // Try both a distant point and one just outside, where a fractional scroll can round to no movement.
+            for (const start of [0, 1702]) {
+              yield* call(`() => { document.getElementById("go").parentElement.scrollLeft = ${start} }`, [])
+              const request = point(0)
+              const response = yield* send({
+                ...request,
+                checks: { ...request.checks, receivesPointer: false },
+                action: { _tag: "Point", position: { x: 1900.75, y: 10 }, guard: false }
+              })
+              const landed = yield* call(
+                "() => document.getElementById(\"go\").getBoundingClientRect().left + 1900.75",
+                []
+              )
+              assert(landed._tag === "Value" && landed.value.type === "number")
+              assert(
+                response._tag === "Ready" && response.point !== null,
+                JSON.stringify({ start, response, x: landed.value.value })
+              )
+              assert.isTrue(response.scrolled)
+              assert.isAtLeast(response.point.x, 0)
+              assert.isBelow(response.point.x, 1)
+            }
           }), timeout)
 
         it.effect("scrolls explicit positions to whole viewport pixels inside the visible interval", () =>
