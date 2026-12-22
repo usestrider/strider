@@ -338,7 +338,7 @@ export interface CookieJar {
    * starting with a dot, or has a path other than `/` (prefixes in any case). The hint names the rule. Browsers differ
    * in what they'd do with these, refusing, storing, or dropping them, so `set` refuses them on every browser.
    *
-   * A partitioned cookie is `Unsupported` on WebKit (`cookies.partitioned`). Firefox sets one in its top-level site's
+   * A partitioned cookie that breaks none of these rules is `Unsupported` on WebKit (`cookies.partitioned`). Firefox sets one in its top-level site's
    * partition, but lists it as `Unpartitioned`, and refuses a `crossSiteAncestor` of `true`
    * (`cookies.partitioned.crossSiteAncestor`), since its partitions are named by the top-level site alone.
    *
