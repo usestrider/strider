@@ -18,13 +18,14 @@ import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
+import * as Scheduler from "effect/Scheduler"
 import { TestClock } from "effect/testing"
-import type * as Adapter from "../src/internal/adapter.ts"
+import * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Fake from "../src/internal/fake.ts"
 import * as Fold from "../src/internal/fold.ts"
-import type * as Model from "../src/internal/model.ts"
+import * as Model from "../src/internal/model.ts"
 import * as PageImpl from "../src/internal/page.ts"
 import * as UrlPattern from "../src/internal/urlPattern.ts"
 
@@ -86,6 +87,118 @@ const setup = Effect.gen(function*() {
 const progress = (fold: Fold.Fold) => Option.getOrThrow(fold.progress(navigation))
 
 describe("a navigation's progress", () => {
+  it.effect("releases a goto interrupted while the fold is registering its outcome wait", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const acquiring = yield* Deferred.make<void>()
+      // Let a fact yield inside the fold so the goto can queue behind it.
+      const { attach, sink } = yield* Model.make().pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 10))
+      const fake = yield* Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink)
+      const model = yield* attach({ ...fake, navigate: () => Effect.succeed(navigation) })
+      const url = "https://example.test/awaited"
+      let tabId: Target.NavigableId
+      const browser = yield* BrowserImpl.make({
+        ...model,
+        navigation: Effect.fnUntraced(function*(id: PageNavigation.Id) {
+          yield* sink({ _tag: "RequestSent", request: request("awaited.0", url, Option.some(id), tabId) }).pipe(
+            Effect.forkIn(model.scope, { startImmediately: true })
+          )
+          yield* Deferred.succeed(acquiring, undefined)
+          return yield* model.navigation(id)
+        })
+      })
+      const tab = yield* browser.newPage()
+      tabId = tab.id
+      const waiting = yield* tab.goto(url).pipe(Effect.forkChild)
+      yield* Deferred.await(acquiring)
+      yield* Fiber.interrupt(waiting)
+      for (let index = 0; index < 260; index++) {
+        const id = `later-${index}`
+        yield* sink({ _tag: "RequestSent", request: request(id, url, Option.some(id as PageNavigation.Id), tab.id) })
+      }
+      assert.deepStrictEqual(model.progress(navigation), Option.none())
+    })))
+
+  for (const kind of ["fragment", "error page"] as const) {
+    it.effect(`describes the document for a navigation (${kind}) that ended before the reply`, () =>
+      Effect.gen(function*() {
+        const fold = yield* setup
+        const document = "document" as Target.DocumentId
+        const url = "https://example.test/#section" as Url.Url
+        const command = fold.navigationCommand(page)
+        yield* fold.sink({
+          _tag: "NavigationStarted",
+          navigation,
+          navigable: page,
+          url,
+          initiatedAs: kind === "fragment" ? "fragment" : "crossDocument",
+          sameDocument: kind === "fragment"
+        })
+        if (kind === "error page") {
+          yield* fold.sink({
+            _tag: "DocumentCommitted",
+            document,
+            navigable: page,
+            url,
+            origin: "null",
+            name: Option.none(),
+            createdBy: { _tag: "ErrorPage", navigation },
+            replaced: Option.none(),
+            evidence: "bidi:browsingContext.navigationCommitted"
+          })
+        }
+        yield* fold.sink({
+          _tag: "NavigationEnded",
+          navigation,
+          outcome: kind === "fragment"
+            ? { _tag: "SameDocument", document, via: "fragment" }
+            : { _tag: "Failed", error: "network error", errorDocument: Option.some(document) },
+          evidence: kind === "fragment"
+            ? "cdp:Page.navigatedWithinDocument"
+            : "bidi:browsingContext.navigationCommitted"
+        })
+        const hint = PageImpl.navigationHint(fold.progress(navigation), ms(10), "strict")
+        command.end()
+        assert.notInclude(hint, kind === "fragment" ? "committed a document" : "without a document")
+      }))
+  }
+
+  it.effect("clears an awaited navigation's ended pause after other pauses fill the obligation index", () =>
+    Effect.gen(function*() {
+      const fold = yield* setup
+      const url = "https://example.test/document"
+      const pause = (id: string, nav: PageNavigation.Id, frame: Target.NavigableId) =>
+        fold.sink({
+          _tag: "ObligationOpened",
+          obligation: id as Adapter.ObligationId,
+          subject: {
+            _tag: "PausedRequest",
+            phase: "request",
+            request: request(id, url, Option.some(nav), frame),
+            response: Option.none(),
+            challenge: Option.none()
+          }
+        })
+      yield* fold.navigation(navigation)
+      yield* pause("waiting", navigation, page)
+      for (let index = 0; index < Fold.maxHops; index++) {
+        const frame = `child-${index}` as Target.NavigableId
+        yield* fold.sink({ _tag: "FrameAdded", frame, page, parent: page })
+        yield* pause(frame, `nav-${index}` as PageNavigation.Id, frame)
+      }
+      yield* fold.sink({
+        _tag: "ObligationEnded",
+        obligation: "waiting" as Adapter.ObligationId,
+        reason: "targetGone",
+        evidence: "request canceled"
+      })
+      const hint = PageImpl.navigationHint(fold.progress(navigation), ms(10), "strict")
+      yield* fold.forget(navigation)
+      assert.notInclude(hint, "paused")
+    }))
+
   it.effect("does not report an unanswered request after seeing a response-phase pause and its decision", () =>
     Effect.gen(function*() {
       const fold = yield* setup
@@ -241,6 +354,29 @@ describe("a navigation's progress", () => {
 })
 
 describe("a navigable's latest navigation", () => {
+  it.effect("does not attribute a second command's request to the first when every report slot has a live command", () =>
+    Effect.gen(function*() {
+      const fold = yield* setup
+      const occupied: Array<Model.NavigationCommand> = []
+      for (let index = 0; index < 1024; index++) {
+        const frame = `child-${index}` as Target.NavigableId
+        yield* fold.sink({ _tag: "FrameAdded", frame, page, parent: page })
+        occupied.push(fold.navigationCommand(frame))
+      }
+      const url = "https://example.test/waiting"
+      const before = fold.reportedSequence()
+      const first = fold.navigationCommand(page)
+      occupied.pop()!.end()
+      const second = fold.navigationCommand(page)
+      yield* fold.sink({ _tag: "RequestSent", request: request("second.0", url) })
+      const reports = fold.reportedNavigations(page).filter((each) => each.sequence > before)
+      const attributed = first.overlapped() ? Option.none() : PageImpl.commandsNavigation(reports, Option.some(url))
+      first.end()
+      second.end()
+      for (const command of occupied) command.end()
+      assert.deepStrictEqual(attributed, Option.none())
+    }))
+
   it.effect("remembers overlapping commands when other frames fill the report index", () =>
     Effect.gen(function*() {
       const fold = yield* setup
@@ -386,6 +522,39 @@ describe("a navigable's latest navigation", () => {
 })
 
 describe("a navigation's timeout hint", () => {
+  it.effect("returns a committed goto when other navigations fill the outcome history before its command replies", () => {
+    const replied = Deferred.makeUnsafe<void>()
+    const url = "https://example.test/committed"
+    let other: Target.NavigableId
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter) => ({
+        ...adapter,
+        navigate: Effect.fnUntraced(function*(...args: Parameters<typeof adapter.navigate>) {
+          const [target, destination, options] = args
+          const id = yield* adapter.navigate(target, destination, options)
+          for (let index = 0; index < 260; index++) yield* adapter.navigate(other, destination, options)
+          yield* Deferred.succeed(replied, undefined)
+          return id
+        })
+      })))
+    )
+    return Effect.scoped(Effect.gen(function*() {
+      const tab = yield* Browser.newPage()
+      other = (yield* Browser.newPage()).id
+      const pending = yield* tab.goto(url).pipe(Deadline.within("1 second"), Effect.result, Effect.forkChild)
+      yield* Deferred.await(replied)
+      yield* TestClock.adjust("1 second")
+      const result = yield* Fiber.join(pending)
+      if (result._tag === "Failure") assert.fail(String(result.failure))
+    })).pipe(
+      Effect.provide(layer),
+      Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))
+    )
+  })
+
   it.effect("does not deny a document commit received before a navigation command replies", () => {
     const committed = Deferred.makeUnsafe<void>()
     const url = "https://example.test/committed" as Url.Url
@@ -426,56 +595,67 @@ describe("a navigation's timeout hint", () => {
     )
   })
 
-  it.effect("does not say no route was asked while the browser is applying its decision", () => {
-    const deciding = Deferred.makeUnsafe<void>()
-    const url = "https://example.test/held"
-    const layer = BrowserImpl.layer((sink) =>
-      Fake.connect([], {
-        info: new Browser.Info(Fake.info),
-        capabilities: new Browser.CapabilitySet({
-          entries: Fake.capabilities.map((entry) =>
-            entry.name === "interception.request" ? { ...entry, status: "supported", limitations: [] } : entry
-          )
+  for (const refused of [false, true]) {
+    it.effect(`remembers the route decision while the browser applies ${refused ? "the fallback" : "its decision"}`, () => {
+      const deciding = Deferred.makeUnsafe<void>()
+      const url = "https://example.test/held"
+      const layer = BrowserImpl.layer((sink) =>
+        Fake.connect([], {
+          info: new Browser.Info(Fake.info),
+          capabilities: new Browser.CapabilitySet({
+            entries: Fake.capabilities.map((entry) =>
+              entry.name === "interception.request" ? { ...entry, status: "supported", limitations: [] } : entry
+            )
+          })
+        })(sink).pipe(Effect.map((adapter) => ({
+          ...adapter,
+          navigate: (navigable: Target.NavigableId) =>
+            Effect.as(
+              sink({
+                _tag: "ObligationOpened",
+                obligation: "held" as Adapter.ObligationId,
+                subject: {
+                  _tag: "PausedRequest",
+                  phase: "request",
+                  response: Option.none(),
+                  challenge: Option.none(),
+                  request: request("held.0", url, Option.some(navigation), navigable)
+                }
+              }),
+              navigation
+            ),
+          resolve: (_obligation, decision) =>
+            refused && decision._tag === "Fail"
+              ? Effect.fail(
+                new Adapter.AdapterError({
+                  reason: { _tag: "Unsupported", capability: "interception.request", hint: "decision refused" }
+                })
+              )
+              : Effect.andThen(Deferred.succeed(deciding, undefined), Effect.never)
+        })))
+      )
+      return Effect.scoped(Effect.gen(function*() {
+        const tab = yield* Browser.newPage()
+        let asked = false
+        yield* tab.route(url, () => {
+          asked = true
+          return refused ? Route.abort() : Route.continue
         })
-      })(sink).pipe(Effect.map((adapter) => ({
-        ...adapter,
-        navigate: (navigable: Target.NavigableId) =>
-          Effect.as(
-            sink({
-              _tag: "ObligationOpened",
-              obligation: "held" as Adapter.ObligationId,
-              subject: {
-                _tag: "PausedRequest",
-                phase: "request",
-                response: Option.none(),
-                challenge: Option.none(),
-                request: request("held.0", url, Option.some(navigation), navigable)
-              }
-            }),
-            navigation
-          ),
-        resolve: () => Effect.andThen(Deferred.succeed(deciding, undefined), Effect.never)
-      })))
-    )
-    return Effect.scoped(Effect.gen(function*() {
-      const tab = yield* Browser.newPage()
-      let asked = false
-      yield* tab.route(url, () => {
-        asked = true
-        return Route.continue
-      })
-      const pending = yield* tab.goto(url).pipe(Deadline.within("1 second"), Effect.flip, Effect.forkChild)
-      yield* Deferred.await(deciding)
-      assert.isTrue(asked)
-      yield* TestClock.adjust("1 second")
-      const error = yield* Fiber.join(pending)
-      assert(Deadline.isTimeout(error), String(error))
-      assert.notInclude(Option.getOrThrow(error.hint), "no route was asked")
-    })).pipe(
-      Effect.provide(layer),
-      Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))
-    )
-  })
+        const pending = yield* tab.goto(url).pipe(Deadline.within("1 second"), Effect.flip, Effect.forkChild)
+        yield* Deferred.await(deciding)
+        assert.isTrue(asked)
+        yield* TestClock.adjust("1 second")
+        const error = yield* Fiber.join(pending)
+        assert(Deadline.isTimeout(error), String(error))
+        const hint = Option.getOrThrow(error.hint)
+        assert.notInclude(hint, "no route was asked")
+        if (refused) assert.notInclude(hint, "no route decided it")
+      })).pipe(
+        Effect.provide(layer),
+        Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))
+      )
+    })
+  }
 
   for (const reply of ["acknowledged", "unanswered"] as const) {
     it.effect(`keeps the progress of an ${reply} goto while another tab navigates`, () => {
