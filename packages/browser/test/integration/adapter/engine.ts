@@ -2798,7 +2798,9 @@ export const engine = (backend: Backend) =>
               // The native endpoint crosses the interval. The last whole offset before it is inside.
               { box: 100.375, content: 102.625, zoom: 4, skew: 89.6, inside: 2, x: 8.5 },
               // Only the fractional end is inside. Asking for its rounded scrollLeft again moves the point out.
-              { box: 100.375, content: 102.625, zoom: 4, skew: 89.6, inside: 100, x: 9.5 }
+              { box: 100.375, content: 102.625, zoom: 4, skew: 89.6, inside: 100, x: 9.5 },
+              // The same, started at offset 2, which the browser can report as the fractional end's offset too.
+              { box: 100.375, content: 102.625, zoom: 4, skew: 89.6, inside: 100, x: 9.5, start: 2 }
             ]
             for (const fixture of fixtures) {
               yield* call(
@@ -2820,11 +2822,11 @@ export const engine = (backend: Backend) =>
               yield* setOffset(fixture.inside)
               const reachable = yield* action()
               assert(reachable._tag === "Ready", JSON.stringify({ fixture, reachable }))
-              yield* setOffset(0)
+              yield* setOffset("start" in fixture ? fixture.start : 0)
               const response = yield* action()
               outcomes.push(response._tag === "NotReady" ? response.reason._tag : response._tag)
             }
-            assert.deepStrictEqual(outcomes, ["Ready", "Ready", "Ready", "Ready"])
+            assert.deepStrictEqual(outcomes, ["Ready", "Ready", "Ready", "Ready", "Ready"])
           }), timeout)
 
         it.effect("scrolls an explicit point inside a body with layout containment", () =>
