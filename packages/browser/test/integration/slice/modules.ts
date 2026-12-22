@@ -3356,6 +3356,22 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
       )
 
       it.effect(
+        "ends a running dedicated worker with its page's reason when the page is closed",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => "<script>window.worker = new Worker('/worker.js')</script>")
+            const page = yield* SharedContext.newPage
+            const started = yield* BrowserWorker.next(page)
+            yield* page.goto(url)
+            const worker = yield* started
+            yield* page.close({ reason: "The checkout finished" })
+            const closed = yield* worker.closed
+            assert.deepInclude(closed, { _tag: "PageClosed", by: "command", reason: "The checkout finished" })
+          })),
+        timeout
+      )
+
+      it.effect(
         "hands out a worker that a page's worker starts, and evaluates and hears it",
         () =>
           Effect.gen(function*() {
