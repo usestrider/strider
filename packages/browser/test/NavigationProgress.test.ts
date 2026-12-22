@@ -121,6 +121,39 @@ describe("a navigation's progress", () => {
       assert.deepStrictEqual(model.progress(navigation), Option.none())
     })))
 
+  it.effect("releases a navigation command interrupted as it starts", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const registered = yield* Deferred.make<void>()
+      const { attach, sink } = yield* Model.make()
+      const fake = yield* Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink)
+      const model = yield* attach({ ...fake, navigate: () => Effect.never })
+      const browser = yield* BrowserImpl.make({
+        ...model,
+        navigationCommand: (frame) => {
+          const command = model.navigationCommand(frame)
+          Deferred.doneUnsafe(registered, Effect.void)
+          return command
+        }
+      })
+      const tab = yield* browser.newPage()
+      const waiting = yield* tab.goto("https://example.test/navigation").pipe(
+        Effect.provideService(Scheduler.MaxOpsBeforeYield, 1),
+        Effect.forkChild
+      )
+      yield* Deferred.await(registered)
+      yield* Fiber.interrupt(waiting)
+      // No command remains. Later page-initiated navigations must age out normally.
+      const url = "https://example.test/later"
+      for (let index = 0; index < 260; index++) {
+        const id = `later-${index}`
+        yield* sink({ _tag: "RequestSent", request: request(id, url, Option.some(id as PageNavigation.Id), tab.id) })
+      }
+      assert.deepStrictEqual(model.progress("later-0" as PageNavigation.Id), Option.none())
+    })))
+
   for (const kind of ["fragment", "error page"] as const) {
     it.effect(`describes the document for a navigation (${kind}) that ended before the reply`, () =>
       Effect.gen(function*() {
@@ -164,6 +197,40 @@ describe("a navigation's progress", () => {
         assert.notInclude(hint, kind === "fragment" ? "committed a document" : "without a document")
       }))
   }
+
+  it.effect("includes the error document Firefox later attributed to a failed navigation", () =>
+    Effect.gen(function*() {
+      const fold = yield* setup
+      const url = "https://example.test/" as Url.Url
+      const document = "error-page" as Target.DocumentId
+      yield* fold.sink({
+        _tag: "NavigationStarted",
+        navigable: page,
+        navigation,
+        url,
+        initiatedAs: "crossDocument",
+        sameDocument: false
+      })
+      yield* fold.sink({
+        _tag: "NavigationEnded",
+        navigation,
+        outcome: { _tag: "Failed", error: "network error", errorDocument: Option.none() },
+        evidence: "bidi:browsingContext.navigate"
+      })
+      yield* fold.sink({
+        _tag: "DocumentCommitted",
+        document,
+        navigable: page,
+        url: "about:neterror" as Url.Url,
+        origin: "null",
+        name: Option.none(),
+        createdBy: { _tag: "UnattributedErrorPage" },
+        replaced: Option.none(),
+        evidence: "bidi:browsingContext.navigationCommitted"
+      })
+      yield* fold.sink({ _tag: "ErrorDocumentAttributed", document, navigation })
+      assert.include(PageImpl.navigationHint(fold.progress(navigation), ms(10), "strict"), "committed an error page")
+    }))
 
   it.effect("clears an awaited navigation's ended pause after other pauses fill the obligation index", () =>
     Effect.gen(function*() {
@@ -354,6 +421,29 @@ describe("a navigation's progress", () => {
 })
 
 describe("a navigable's latest navigation", () => {
+  it.effect("returns frame report history to its bound when concurrent commands finish", () =>
+    Effect.gen(function*() {
+      const fold = yield* setup
+      const frames: Array<Target.NavigableId> = []
+      const commands: Array<Model.NavigationCommand> = []
+      for (let index = 0; index < 1025; index++) {
+        const frame = `child-${index}` as Target.NavigableId
+        yield* fold.sink({ _tag: "FrameAdded", frame, page, parent: page })
+        frames.push(frame)
+        commands.push(fold.navigationCommand(frame))
+        yield* fold.sink({
+          _tag: "NavigationStarted",
+          navigation: `nav-${index}` as PageNavigation.Id,
+          navigable: frame,
+          url: "about:blank" as Url.Url,
+          initiatedAs: "crossDocument",
+          sameDocument: false
+        })
+      }
+      for (const command of commands) command.end()
+      assert.isAtMost(frames.filter((frame) => fold.reportedNavigations(frame).length > 0).length, 1024)
+    }))
+
   it.effect("does not attribute a second command's request to the first when every report slot has a live command", () =>
     Effect.gen(function*() {
       const fold = yield* setup
@@ -554,6 +644,54 @@ describe("a navigation's timeout hint", () => {
       Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))
     )
   })
+
+  it.effect("delivers a shared navigation's outcome after one of its two goto callers is interrupted", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const bothWaiting = yield* Deferred.make<void>()
+      const { attach, sink } = yield* Model.make()
+      const fake = yield* Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink)
+      // Two command replies that name the same reserved loader share its navigation id.
+      const model = yield* attach({ ...fake, navigate: () => Effect.succeed(navigation) })
+      let readers = 0
+      const browser = yield* BrowserImpl.make({
+        ...model,
+        navigation: (id) =>
+          model.navigation(id).pipe(
+            Effect.tap(() => ++readers === 2 ? Deferred.succeed(bothWaiting, undefined) : Effect.void)
+          )
+      })
+      const tab = yield* browser.newPage()
+      const other = yield* browser.newPage()
+      const url = "https://example.test/shared" as Url.Url
+      const goto = tab.goto(url).pipe(Deadline.within("1 second"), Effect.flip)
+      const first = yield* goto.pipe(Effect.forkChild)
+      const second = yield* goto.pipe(Effect.forkChild)
+      yield* Deferred.await(bothWaiting)
+      yield* sink({
+        _tag: "NavigationStarted",
+        navigable: tab.id,
+        navigation,
+        url,
+        initiatedAs: "crossDocument",
+        sameDocument: false
+      })
+      yield* Fiber.interrupt(first)
+      for (let index = 0; index < 260; index++) {
+        yield* fake.navigate(other.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+      }
+      yield* sink({
+        _tag: "NavigationEnded",
+        navigation,
+        outcome: { _tag: "NoContent", status: 204, response: Option.none() },
+        evidence: "cdp:Network.responseReceived"
+      })
+      yield* TestClock.adjust("1 second")
+      const error = yield* Fiber.join(second)
+      assert.strictEqual(error._tag, "PageError", String(error))
+    })).pipe(Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))))
 
   it.effect("does not deny a document commit received before a navigation command replies", () => {
     const committed = Deferred.makeUnsafe<void>()
