@@ -3006,52 +3006,24 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   /**
    * The text an element renders, by the rules an HTML element's `innerText` follows, for an element that has no
-   * `innerText`, such as an SVG or MathML text box: its text content when it isn't rendered itself, else the text of
-   * its descendants that are displayed and visible, each run in its computed `text-transform`, in the element's
-   * language. `aria-hidden` descendants stay in, as they do in `innerText`.
+   * `innerText`, such as an SVG or MathML text box: its text content when it isn't rendered itself, else the text, as
+   * written, of its descendants that are rendered and visible, so not what an SVG `title` holds. `aria-hidden`
+   * descendants stay in, as they do in `innerText`.
    */
   const editorText = (element: Element): string => {
-    const rendered = dom.getClientRects(element).length > 0 || getComputedStyle(element).display === "contents"
-    if (!rendered) return dom.textContent(element) ?? ""
-    const langOwner = dom.closest(element, "[lang]")
-    const lang = (langOwner === null ? "" : dom.getAttribute(langOwner, "lang") ?? "").trim()
-    const upper = (text: string): string => {
-      try {
-        return text.toLocaleUpperCase(lang === "" ? undefined : lang)
-      } catch {
-        return text.toUpperCase()
-      }
-    }
-    const lower = (text: string): string => {
-      try {
-        return text.toLocaleLowerCase(lang === "" ? undefined : lang)
-      } catch {
-        return text.toLowerCase()
-      }
-    }
+    const rendered = (each: Element): boolean =>
+      dom.getClientRects(each).length > 0 || getComputedStyle(each).display === "contents"
+    if (!rendered(element)) return dom.textContent(element) ?? ""
     let text = ""
-    const walk = (parent: Element, style: CSSStyleDeclaration): void => {
+    const walk = (parent: Element): void => {
+      const visible = getComputedStyle(parent).visibility === "visible"
       for (const node of Array.from(dom.childNodes(parent))) {
         if (node instanceof Element) {
-          const own = getComputedStyle(node)
-          if (own.display === "none") continue
-          walk(node, own)
-        } else if (node instanceof Text && style.visibility === "visible") {
-          const run = dom.textContent(node) ?? ""
-          const transform = style.textTransform
-          if (transform === "uppercase") text += upper(run)
-          else if (transform === "lowercase") text += lower(run)
-          else if (transform === "capitalize") {
-            // A word continues across runs, so only a letter after a non-word character starts one
-            for (const character of run) {
-              const starts = !/[\p{L}\p{N}\p{M}'\u2019]/u.test(text.slice(-1))
-              text += starts && /\p{L}/u.test(character) ? upper(character) : character
-            }
-          } else text += run
-        }
+          if (rendered(node)) walk(node)
+        } else if (node instanceof Text && visible) text += dom.textContent(node) ?? ""
       }
     }
-    walk(element, getComputedStyle(element))
+    walk(element)
     return text
   }
 
