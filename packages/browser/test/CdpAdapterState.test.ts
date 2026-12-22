@@ -8448,6 +8448,36 @@ describe("CdpAdapter headers of a document response", () => {
       }).pipe(Effect.scoped))
   }
 
+  // A failed load doesn't end the wait either: Chromium can send the ExtraInfo after `loadingFailed`
+  for (const [end, apply] of ends) {
+    it.effect(`releases a document response held past its load's failure when its ${end}`, () =>
+      Effect.gen(function*() {
+        const fixture = yield* pendingDocument(true)
+        const { commit, facts, state } = fixture
+        commit()
+        fixture.apply("Network.loadingFailed", {
+          requestId: "L1",
+          timestamp: 0,
+          type: "Document",
+          errorText: "net::ERR_ABORTED",
+          canceled: true
+        })
+        yield* state.buffer.flush
+        assert.deepStrictEqual(tags(facts), [])
+        apply(fixture)
+        state.buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+        yield* state.buffer.flush
+        assert.deepStrictEqual(tags(facts), [
+          "ResponseReceived",
+          "RequestFailed",
+          "DocumentCommitted",
+          "NavigationEnded"
+        ])
+        assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+        assert.strictEqual(state.held.size, 0)
+      }).pipe(Effect.scoped))
+  }
+
   it.effect("finishes a document whose session lost events before its response was held", () =>
     Effect.gen(function*() {
       const { apply, commit, facts, state } = yield* pendingDocument(true, undefined, (state, target) => {
