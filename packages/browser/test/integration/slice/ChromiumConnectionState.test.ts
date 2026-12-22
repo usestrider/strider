@@ -8,6 +8,7 @@ import { Chromium } from "@usestrider/browser/chromium"
 import { CdpConnection, Protocol, Transport } from "@usestrider/browser/protocol"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
@@ -177,60 +178,104 @@ describe("connecting to a Chromium that has a service worker", () => {
     60_000
   )
 
-  for (const kind of ["service_worker", "shared_worker"] as const) {
-    it.live(
-      `a ${kind} waits for its other debugging client to resume it`,
-      () =>
-        Effect.gen(function*() {
-          const origin = yield* serve
-          const { endpoint } = yield* startable.start
-          const url = yield* Effect.promise(() => browserSocket(endpoint))
-          const client = yield* CdpConnection.make(yield* Transport.webSocket(url))
-          const attaches = yield* client.browser.subscribe(Target.attachedToTarget)
-          yield* Target.setAutoAttach({
-            autoAttach: true,
-            waitForDebuggerOnStart: true,
-            flatten: true,
-            filter: [{ type: kind }, { exclude: true }]
-          }).pipe(Protocol.on(client.browser))
-          const attached = Chromium.layerConnect(endpoint)
-          const browser = Context.get(yield* Layer.build(attached), Browser.Browser)
-          const page = yield* (yield* browser.defaultContext.control).newPage
-          yield* page.goto(origin, { waitUntil: "load" })
-          if (kind === "service_worker") {
-            yield* page.evaluateInMainWorld(() => {
-              void navigator.serviceWorker.register("/sw.js")
+  it.live(
+    "a shared worker a page of the connection starts waits for its other debugging client to resume it",
+    () =>
+      Effect.gen(function*() {
+        const origin = yield* serve
+        const { endpoint } = yield* startable.start
+        const client = yield* CdpConnection.make(
+          yield* Transport.webSocket(yield* Effect.promise(() => browserSocket(endpoint)))
+        )
+        const attaches = yield* client.browser.subscribe(Target.attachedToTarget)
+        yield* Target.setAutoAttach({
+          autoAttach: true,
+          waitForDebuggerOnStart: true,
+          flatten: true,
+          filter: [{ type: "shared_worker" }, { exclude: true }]
+        }).pipe(Protocol.on(client.browser))
+        const attached = Chromium.layerConnect(endpoint)
+        const browser = Context.get(yield* Layer.build(attached), Browser.Browser)
+        const page = yield* (yield* browser.defaultContext.control).newPage
+        yield* page.goto(origin, { waitUntil: "load" })
+        yield* page.evaluateInMainWorld(() => {
+          const worker = new SharedWorker("/shared.js")
+          Reflect.set(
+            window,
+            "workerReply",
+            new Promise<string>((resolve) => {
+              worker.port.onmessage = (event) => resolve(event.data)
             })
-          } else {
-            yield* page.evaluateInMainWorld(() => {
-              const worker = new SharedWorker("/shared.js")
-              Reflect.set(
-                window,
-                "workerReply",
-                new Promise<string>((resolve) => {
-                  worker.port.onmessage = (event) => resolve(event.data)
-                })
-              )
-            })
+          )
+        })
+        const event = Option.getOrThrow(yield* Stream.runHead(attaches).pipe(Effect.timeout("5 seconds")))
+        assert.isTrue(event.waitingForDebugger)
+        const ready = page.evaluateInMainWorld(() => Reflect.get(window, "workerReply") as Promise<string>)
+        const beforeResume = yield* ready.pipe(Effect.timeoutOption("1 second"))
+        yield* Runtime.runIfWaitingForDebugger().pipe(Protocol.on(yield* client.session(event.sessionId)))
+        assert.strictEqual(yield* ready.pipe(Effect.timeout("5 seconds")), "ready")
+        assert.deepStrictEqual(beforeResume, Option.none(), "the worker ran before the waiting client resumed it")
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(NodeSocket.layerWebSocketConstructor),
+        Effect.provide(NodeServices.layer)
+      ),
+    60_000
+  )
+
+  // Strider's page sessions place no hold on a service worker that exists before Strider connects, so connecting
+  // leaves another client's hold on it alone
+  it.live(
+    "connecting leaves a service worker another debugging client holds waiting for that client",
+    () =>
+      Effect.gen(function*() {
+        const origin = yield* serve
+        const { endpoint } = yield* startable.start
+        const client = yield* CdpConnection.make(
+          yield* Transport.webSocket(yield* Effect.promise(() => browserSocket(endpoint)))
+        )
+        const attaches = yield* client.browser.subscribe(Target.attachedToTarget)
+        yield* Target.setAutoAttach({
+          autoAttach: true,
+          waitForDebuggerOnStart: true,
+          flatten: true,
+          filter: [{ type: "service_worker" }, { exclude: true }]
+        }).pipe(Protocol.on(client.browser))
+        const created = yield* raw(endpoint, [{ method: "Target.createTarget", params: { url: "about:blank" } }])
+        const inPage = (expression: string) =>
+          raw(endpoint, [
+            { method: "Target.attachToTarget", params: { targetId: created[0].targetId, flatten: true } },
+            { method: "Runtime.evaluate", params: { expression, awaitPromise: true }, session: true }
+          ]).pipe(Effect.map((results) => results[1].result.value))
+        yield* raw(endpoint, [
+          { method: "Target.attachToTarget", params: { targetId: created[0].targetId, flatten: true } },
+          { method: "Page.enable", session: true },
+          { method: "Page.navigate", params: { url: origin }, session: true, until: "Page.loadEventFired" },
+          {
+            method: "Runtime.evaluate",
+            params: { expression: "void navigator.serviceWorker.register('/sw.js')" },
+            session: true
           }
-          const event = Option.getOrThrow(yield* Stream.runHead(attaches).pipe(Effect.timeout("5 seconds")))
-          assert.isTrue(event.waitingForDebugger)
-          const ready = kind === "service_worker"
-            ? page.evaluateInMainWorld(() => navigator.serviceWorker.ready.then(() => "ready"))
-            : page.evaluateInMainWorld(() => Reflect.get(window, "workerReply") as Promise<string>)
-          const beforeResume = yield* ready.pipe(Effect.timeoutOption("1 second"))
-          const session = yield* client.session(event.sessionId)
-          yield* Runtime.runIfWaitingForDebugger().pipe(Protocol.on(session))
-          assert.strictEqual(yield* ready.pipe(Effect.timeout("5 seconds")), "ready")
-          assert.deepStrictEqual(beforeResume, Option.none(), "the worker ran before the waiting client resumed it")
-        }).pipe(
-          Effect.scoped,
-          Effect.provide(NodeSocket.layerWebSocketConstructor),
-          Effect.provide(NodeServices.layer)
-        ),
-      60_000
-    )
-  }
+        ])
+        const event = Option.getOrThrow(yield* Stream.runHead(attaches).pipe(Effect.timeout("5 seconds")))
+        assert.isTrue(event.waitingForDebugger)
+        const connecting = yield* Layer.build(Chromium.layerConnect(endpoint)).pipe(Effect.forkScoped)
+        const readyWithin = (ms: number) =>
+          inPage(
+            `Promise.race([navigator.serviceWorker.ready.then(() => 'ready'), new Promise(r => setTimeout(() => r('waiting'), ${ms}))])`
+          )
+        assert.strictEqual(yield* readyWithin(1000), "waiting", "connecting ran the worker its other client holds")
+        yield* Runtime.runIfWaitingForDebugger().pipe(Protocol.on(yield* client.session(event.sessionId)))
+        assert.strictEqual(yield* readyWithin(5000), "ready", "the service worker never activated")
+        const browser = Context.get(yield* Fiber.join(connecting).pipe(Effect.timeout("5 seconds")), Browser.Browser)
+        assert.lengthOf(yield* browser.defaultContext.workers, 1, "the connection lists it")
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(NodeSocket.layerWebSocketConstructor),
+        Effect.provide(NodeServices.layer)
+      ),
+    60_000
+  )
 
   it.live(
     "ends an already-running service worker attached at connect once unregistered",
