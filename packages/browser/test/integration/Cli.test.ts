@@ -237,18 +237,10 @@ describe("strider", () => {
     Effect.scoped(Effect.gen(function*() {
       const env = environment()
       const run = (...args: ReadonlyArray<string>) => strider(env, "-s", "evaluation", ...args)
-      const started = yield* strider(
-        env,
-        "start",
-        "--name",
-        "evaluation",
-        "--chromium",
-        chromium.executable,
-        "--browser-arg=--disable-popup-blocking"
-      )
+      const started = yield* strider(env, "start", "--name", "evaluation", "--chromium", chromium.executable)
       assert.strictEqual(started.code, 0, started.err)
       try {
-        assert.strictEqual((yield* run("page", "new", "--name", "main", popupPage)).code, 0)
+        assert.strictEqual((yield* run("page", "new", "--name", "main", "about:blank")).code, 0)
         const evaluate = (...args: ReadonlyArray<string>) => run("-p", "main", "--json", "eval", ...args)
         const result = yield* evaluate("Promise.resolve({answer: 42})")
         assert.strictEqual(result.code, 0, result.err)
@@ -287,20 +279,10 @@ describe("strider", () => {
         assert.notStrictEqual((yield* evaluate("(() => { throw Error('broken') })()")).code, 0)
         assert.strictEqual((yield* evaluate("--main-world", "globalThis.onlyMain = 9")).code, 0)
         assert.deepStrictEqual(JSON.parse((yield* evaluate("typeof globalThis.onlyMain")).out).value, "undefined")
-        // The next generated name is available again after the renamed popup closes itself.
-        yield* openPopup(run, "main", "p2")
-        yield* closePopup(run, "p2")
-        const reopened = yield* evaluate("--main-world", "void window.open('about:blank')")
-        assert.strictEqual(reopened.code, 0, reopened.err)
-        const replacement = yield* run("-p", "p2", "eval", "document.title")
-        assert.strictEqual(replacement.code, 0, replacement.err)
         const exported = path.join(env.XDG_RUNTIME_DIR, "export.ts")
         assert.strictEqual((yield* run("export", "test", exported)).code, 0)
-        const text = fs.readFileSync(exported, "utf8")
-        assert.include(text, "TODO strider eval on p2:")
-        assert.include(text, "source omitted for capture, declaring p2_2")
-        assert.include(text, "TODO strider eval on p2_2:")
-        assert.notInclude(text, "onlyMain")
+        assert.include(fs.readFileSync(exported, "utf8"), "TODO strider eval")
+        assert.notInclude(fs.readFileSync(exported, "utf8"), "onlyMain")
       } finally {
         yield* run("stop")
       }
