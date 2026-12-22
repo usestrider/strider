@@ -796,7 +796,32 @@ describe("a call the browser leaves unanswered at the deadline", () => {
         return parent.timeout(Option.none())
       }).pipe(Operation.named("Parent"), Deadline.within("100 millis"))
       assert.notInclude(Redaction.errorMessage(timeout, timeout.message, "strict"), pattern)
+      assert.deepStrictEqual(timeout.hint, Option.some("Waiting on route REDACTED"))
+      assert.notInclude(timeout.message, pattern)
     }))
+
+  it.effect("carries the description into a detached creation that receives NoReply", () =>
+    Effect.gen(function*() {
+      const record = yield* Operation.record
+      const adapter = stub({
+        createPage: () =>
+          Effect.fail(
+            new Adapter.AdapterError({
+              reason: {
+                _tag: "Protocol",
+                error: new Protocol.ProtocolError({
+                  reason: new Protocol.NoReply({ method: "Target.createTarget", timeout: Duration.zero })
+                })
+              }
+            })
+          )
+      })
+      const error = yield* record.waitingOn(() => Option.some("Waiting on creation"), adapter.createPage(context)).pipe(
+        Effect.flip
+      )
+      assert(Deadline.isTimeout(error))
+      assert.deepStrictEqual(error.hint, Option.some("Waiting on creation"))
+    }).pipe(Operation.named("Test.detachedCreation")))
 
   for (const passed of [true, false]) {
     it.effect(

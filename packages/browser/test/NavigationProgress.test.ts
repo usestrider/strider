@@ -80,6 +80,37 @@ const setup = Effect.gen(function*() {
 const progress = (fold: Fold.Fold) => Option.getOrThrow(fold.progress(navigation))
 
 describe("a navigation's progress", () => {
+  it.effect("ends a route pause when the browser ends the obligation and its request", () =>
+    Effect.gen(function*() {
+      const fold = yield* setup
+      const sent = request("auth.0", "https://example.test/login")
+      const obligation = "auth" as Adapter.ObligationId
+      yield* fold.sink({ _tag: "RequestSent", request: sent })
+      yield* fold.sink({
+        _tag: "ObligationOpened",
+        obligation,
+        subject: {
+          _tag: "PausedRequest",
+          phase: "auth",
+          response: Option.none(),
+          challenge: Option.none(),
+          request: sent
+        }
+      })
+      fold.routeAsked(obligation, Option.some(UrlPattern.snapshot("**/login")))
+      yield* fold.sink({ _tag: "ObligationEnded", obligation, reason: "targetGone", evidence: "request canceled" })
+      yield* fold.sink({
+        _tag: "RequestFailed",
+        hop: sent.hop,
+        error: "canceled",
+        canceled: true,
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
+        at: ms(1)
+      })
+      assert.deepStrictEqual(progress(fold).paused, Option.none())
+    }))
+
   it.effect("keeps a redirected hop paused when the previous hop's decision finishes", () =>
     Effect.gen(function*() {
       const fold = yield* setup
@@ -163,6 +194,61 @@ describe("a navigation's progress", () => {
 })
 
 describe("a navigable's latest navigation", () => {
+  it.effect("does not register a removed page again when a late navigation request arrives", () =>
+    Effect.gen(function*() {
+      const fold = yield* setup
+      yield* fold.sink({ _tag: "RequestSent", request: request("a.0", "https://example.test/start") })
+      yield* fold.sink({
+        _tag: "NavigableRemoved",
+        navigable: page,
+        reason: new Target.PageClosed({ by: "command" }),
+        evidence: "test"
+      })
+      yield* fold.sink({ _tag: "RequestSent", request: request("a.1", "https://example.test/end") })
+      assert.deepStrictEqual(fold.reportedNavigations(page), [])
+      assert.deepStrictEqual(fold.progress(navigation), Option.none())
+    }))
+
+  it.effect("does not count an evicted navigation's redirect as a new command's first report", () =>
+    Effect.gen(function*() {
+      const fold = yield* setup
+      yield* fold.sink({ _tag: "RequestSent", request: request("old.0", "https://example.test/start") })
+      for (let i = 0; i < 8; i++) {
+        yield* fold.sink({
+          _tag: "NavigationStarted",
+          navigation: `fragment-${i}` as PageNavigation.Id,
+          navigable: page,
+          url: `https://example.test/current#${i}` as Url.Url,
+          initiatedAs: "fragment",
+          sameDocument: true
+        })
+      }
+      const before = fold.reportedSequence()
+      const url = "https://example.test/redirected" as Url.Url
+      yield* fold.sink({ _tag: "RequestSent", request: request("old.1", url) })
+      const since = fold.reportedNavigations(page).filter((each) => each.sequence > before)
+      assert.deepStrictEqual(PageImpl.commandsNavigation(since, Option.some(url)), Option.none())
+    }))
+
+  it.effect("keeps two command URL matches ambiguous when only the later one fits in history", () =>
+    Effect.gen(function*() {
+      const fold = yield* setup
+      const url = "https://example.test/a" as Url.Url
+      const before = fold.reportedSequence()
+      for (let i = 0; i < 9; i++) {
+        yield* fold.sink({
+          _tag: "NavigationStarted",
+          navigation: `nav-${i}` as PageNavigation.Id,
+          navigable: page,
+          url: i === 0 || i === 8 ? url : `https://example.test/other#${i}` as Url.Url,
+          initiatedAs: "crossDocument",
+          sameDocument: false
+        })
+      }
+      const since = fold.reportedNavigations(page).filter((each) => each.sequence > before)
+      assert.deepStrictEqual(PageImpl.commandsNavigation(since, Option.some(url)), Option.none())
+    }))
+
   it.effect("keeps a newer start when a previous navigation reports another request hop", () =>
     Effect.gen(function*() {
       const fold = yield* setup
@@ -232,51 +318,105 @@ describe("a navigable's latest navigation", () => {
 })
 
 describe("a navigation's timeout hint", () => {
-  it.effect("does not attribute a concurrent goto in the same frame to an unanswered goto", () => {
-    const firstSent = Deferred.makeUnsafe<void>()
-    const secondStarted = Deferred.makeUnsafe<void>()
-    const first = "https://example.test/first"
-    const second = "https://example.test/second"
+  it.effect("keeps the progress of an acknowledged goto while another tab navigates", () => {
+    const background = Deferred.makeUnsafe<(tab: Target.NavigableId) => Effect.Effect<unknown, Adapter.AdapterError>>()
+    const url = "https://example.test/waiting" as Url.Url
     const layer = BrowserImpl.layer((sink) =>
       Fake.connect([], {
         info: new Browser.Info(Fake.info),
         capabilities: new Browser.CapabilitySet({ entries: [...Fake.capabilities] })
       })(sink).pipe(Effect.map((fake) => ({
         ...fake,
-        navigate: (navigable: Target.NavigableId, url: string) =>
-          url === first
-            ? Effect.andThen(Deferred.succeed(firstSent, undefined), Effect.never)
-            : Effect.andThen(
-              sink({
-                _tag: "NavigationStarted",
-                navigable,
-                navigation: "second" as PageNavigation.Id,
-                url: url as Url.Url,
-                initiatedAs: "crossDocument",
-                sameDocument: false
-              }),
-              Effect.andThen(Deferred.succeed(secondStarted, undefined), Effect.never)
-            )
+        navigate: Effect.fnUntraced(
+          function*(navigable: Target.NavigableId, target: string, options: Adapter.NavigateOptions) {
+            yield* sink({
+              _tag: "NavigationStarted",
+              navigation,
+              navigable,
+              url,
+              initiatedAs: "crossDocument",
+              sameDocument: false
+            })
+            yield* Deferred.succeed(background, (tab) => fake.navigate(tab, target, options))
+            return navigation
+          }
+        )
       })))
     )
     return Effect.scoped(Effect.gen(function*() {
       const tab = yield* Browser.newPage()
-      const pending = yield* tab.goto(first).pipe(Deadline.within("200 millis"), Effect.flip, Effect.forkChild)
-      yield* Deferred.await(firstSent)
-      yield* tab.goto(second).pipe(Effect.forkChild)
-      yield* Deferred.await(secondStarted)
-      yield* TestClock.adjust("200 millis")
+      const other = yield* Browser.newPage()
+      const pending = yield* tab.goto(url).pipe(Deadline.within("1 second"), Effect.flip, Effect.forkChild)
+      const navigateOtherTab = yield* Deferred.await(background)
+      yield* TestClock.adjust("1 millis")
+      // These are page-initiated navigations; no caller waits for their outcome or calls model.forget.
+      for (let index = 0; index < 260; index++) yield* navigateOtherTab(other.id)
+      yield* TestClock.adjust("1 second")
       const error = yield* Fiber.join(pending)
       assert(Deadline.isTimeout(error), String(error))
+      assert.strictEqual(error.phase, "postcondition")
       assert.deepStrictEqual(
         error.hint,
-        Option.some("The browser didn't answer the navigation before the deadline; it may have started")
+        Option.some(`The navigation to "${url}" started, but sent no request before the deadline`)
       )
     })).pipe(
       Effect.provide(layer),
       Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))
     )
   })
+
+  for (const scenario of ["different URL", "same URL except fragment", "reload"] as const) {
+    it.effect(`does not attribute a concurrent goto in the same frame to an unanswered command (${scenario})`, () => {
+      const firstSent = Deferred.makeUnsafe<void>()
+      const secondStarted = Deferred.makeUnsafe<void>()
+      const first = "https://example.test/first"
+      const second = scenario === "same URL except fragment" ? `${first}#other` : "https://example.test/second"
+      const layer = BrowserImpl.layer((sink) =>
+        Fake.connect([], {
+          info: new Browser.Info(Fake.info),
+          capabilities: new Browser.CapabilitySet({ entries: [...Fake.capabilities] })
+        })(sink).pipe(Effect.map((fake) => ({
+          ...fake,
+          reload: () => Effect.andThen(Deferred.succeed(firstSent, undefined), Effect.never),
+          navigate: (navigable: Target.NavigableId, url: string) =>
+            url === first
+              ? Effect.andThen(Deferred.succeed(firstSent, undefined), Effect.never)
+              : Effect.andThen(
+                sink({
+                  _tag: "NavigationStarted",
+                  navigable,
+                  navigation: "second" as PageNavigation.Id,
+                  url: url as Url.Url,
+                  initiatedAs: "crossDocument",
+                  sameDocument: false
+                }),
+                Effect.andThen(Deferred.succeed(secondStarted, undefined), Effect.never)
+              )
+        })))
+      )
+      return Effect.scoped(Effect.gen(function*() {
+        const tab = yield* Browser.newPage()
+        const pending = yield* (scenario === "reload" ? tab.reload() : tab.goto(first)).pipe(
+          Deadline.within("200 millis"),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* Deferred.await(firstSent)
+        yield* tab.goto(second).pipe(Effect.forkChild)
+        yield* Deferred.await(secondStarted)
+        yield* TestClock.adjust("200 millis")
+        const error = yield* Fiber.join(pending)
+        assert(Deadline.isTimeout(error), String(error))
+        assert.deepStrictEqual(
+          error.hint,
+          Option.some("The browser didn't answer the navigation before the deadline; it may have started")
+        )
+      })).pipe(
+        Effect.provide(layer),
+        Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))
+      )
+    })
+  }
 
   const at = (stages: Partial<Model.NavigationProgress>): Option.Option<Model.NavigationProgress> =>
     Option.some({
