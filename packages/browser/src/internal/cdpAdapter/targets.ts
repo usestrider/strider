@@ -246,12 +246,16 @@ const attached = (
       // releases the worker's start hold, so it waits until the browser session's gate has the reply to its
       // `Fetch.enable`: sooner, the script request would go out before the worker's network events and routes are in
       // place. Chromium needs no `Runtime.runIfWaitingForDebugger` on this session first (recorded on Chromium 155).
+      // This attach can also come after Strider let the worker go as redundant and the browser session's detach
+      // ended its entry: the released entry's intercepts were settled when it ended, so this one is detached at once,
+      // since any attached session keeps the worker running. A worker the browser session hasn't attached yet, in
+      // neither map, still waits for it.
       if (kind === "service_worker" && parent !== undefined) {
         const targetId = info.targetId
         state.buffer.start(
           state.buffer.waitFor(() => {
             if (state.control.session(key) !== session) return Effect.void
-            const entry = state.targetsById.get(targetId)
+            const entry = state.targetsById.get(targetId) ?? state.releasedWorkers.get(targetId)
             return entry?.kind === "service_worker" && entry.interceptsWritten !== undefined
               ? Deferred.await(entry.interceptsWritten).pipe(
                 Effect.andThen(
