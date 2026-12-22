@@ -16,6 +16,7 @@ import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
 import * as http from "node:http"
 import type * as net from "node:net"
+import { vi } from "vitest"
 import { chromium } from "../browsers.ts"
 import { chromiumStartable, connectionState } from "./connectionState.ts"
 
@@ -164,6 +165,26 @@ const holdingNestedWorkerAttach: Socket.WebSocketConstructor["Service"] = (url, 
   }) as typeof socket.addEventListener
   return socket
 }
+
+it("delivers a nested worker attach when the browser detach already arrived", () => {
+  vi.stubGlobal("WebSocket", EventTarget)
+  try {
+    const socket = holdingNestedWorkerAttach("ws://localhost") as WebSocket
+    const received: Array<object> = []
+    socket.addEventListener("message", (event) => received.push(JSON.parse(String(event.data))))
+    const targetInfo = { targetId: "worker", type: "service_worker" }
+    const messages = [
+      { method: "Target.attachedToTarget", params: { sessionId: "browser-worker", targetInfo } },
+      { method: "Target.detachedFromTarget", params: { sessionId: "browser-worker" } },
+      { method: "Target.attachedToTarget", sessionId: "page", params: { sessionId: "page-worker", targetInfo } },
+      { id: 1, result: {} }
+    ]
+    for (const message of messages) socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) }))
+    assert.deepStrictEqual(received, messages)
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
 
 describe("connecting to a Chromium that has a service worker", () => {
   // A service worker registered before Strider connects, with no other client attached, is the default context's
