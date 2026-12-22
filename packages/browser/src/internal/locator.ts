@@ -2021,7 +2021,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       readonly _tag: "Point"
       readonly point: { readonly x: number; readonly y: number; readonly frame?: Target.NavigableId }
     }
-    | { readonly _tag: "NotReady" }
+    | { readonly _tag: "NotReady"; readonly reasons: ReadonlyArray<Engine.NotReady> }
     | Runtime.Navigating,
     Locator.LocatorError | Target.TargetGone | Deadline.Timeout
   > {
@@ -2050,11 +2050,21 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         true,
         attempt
       ).pipe(Effect.mapError((failure) => this.sendFailure("Locator.dragTo", failure, record)))
+      // A round a locator handler restarted saw nothing to report
       if ("_tag" in answer) {
-        return answer._tag === "Navigating" ? answer : { _tag: "NotReady" } as const
+        return answer._tag === "Navigating" ? answer : { _tag: "NotReady", reasons: [] } as const
       }
       const response = answer.response
-      if (response._tag !== "Ready" || response.point === null) return { _tag: "NotReady" } as const
+      // What the target's check saw, recorded as the action's own check records it
+      if (response._tag === "NotReady") {
+        return {
+          _tag: "NotReady",
+          reasons: response.checked ? [...response.history, response.reason] : response.history
+        } as const
+      }
+      if (response._tag !== "Ready" || response.point === null) {
+        return { _tag: "NotReady", reasons: [{ _tag: "NoMatch" }] } as const
+      }
       if (answer.routed.hops.length === 0) return { _tag: "Point", point: response.point } as const
       const translated = yield* this.translate(
         answer.routed,
@@ -2067,7 +2077,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const frame = answer.routed.hops.at(-1)!.frame
       return translated._tag === "Point"
         ? { _tag: "Point", point: { ...translated.point, frame } } as const
-        : { _tag: "NotReady" } as const
+        : { _tag: "NotReady", reasons: [translated.reason] } as const
     })
   }
 
@@ -2173,7 +2183,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           readonly _tag: "Point"
           readonly point: { readonly x: number; readonly y: number; readonly frame?: Target.NavigableId }
         }
-        | { readonly _tag: "NotReady" }
+        | { readonly _tag: "NotReady"; readonly reasons: ReadonlyArray<Engine.NotReady> }
         | Runtime.Navigating,
         unknown
       >
@@ -2201,6 +2211,51 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       (options?.checks?.receivesPointer ?? pointerChecks.receivesPointer)
     const at = extra.position ?? options?.position
     const position = at === undefined ? null : { x: at.x, y: at.y }
+    // A drag's destination, checked in each attempt after the source's last check, so a trial and a drag the page
+    // dispatches check it too, and kept for the gesture the attempt sends
+    let target: { readonly x: number; readonly y: number; readonly frame?: Target.NavigableId } | undefined
+    const checkTarget = extra.target
+    const checkAlso = checkTarget === undefined ? undefined : (io: {
+      readonly attempt: object
+      readonly sourceFrame: Target.NavigableId
+    }) =>
+      Effect.gen(function*() {
+        target = undefined
+        if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, io.sourceFrame) !== undefined) {
+          return { navigating: io.sourceFrame } as const
+        }
+        const resolved = yield* Effect.raceFirst(
+          checkTarget(io.attempt).pipe(Effect.catch((failure) =>
+            Deadline.isTimeout(failure) || Target.isTargetGone(failure) ||
+              Locator.isLocatorError(failure) && failure.reason._tag === "LocatorHandlerFailed" ?
+              Effect.fail(failure) :
+              Effect.succeed({ _tag: "NotReady", reasons: [{ _tag: "NoMatch" }] } as const)
+          )),
+          Effect.as(
+            Runtime.navigationPending(owner.page, io.sourceFrame),
+            { _tag: "Navigating" as const, frame: io.sourceFrame }
+          )
+        )
+        if (resolved._tag === "Navigating") {
+          return { navigating: resolved.frame } as const
+        }
+        if (resolved._tag !== "Point") {
+          return { retry: resolved.reasons } as const
+        }
+        const navigating =
+          Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, io.sourceFrame) !== undefined
+            ? io.sourceFrame
+            : resolved.point.frame !== undefined &&
+                Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, resolved.point.frame) !==
+                  undefined
+            ? resolved.point.frame
+            : undefined
+        if (navigating !== undefined) {
+          return { navigating } as const
+        }
+        target = resolved.point
+        return "ready" as const
+      })
     return this.act(
       operation,
       options,
@@ -2220,54 +2275,6 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           }
           if (extra.button === "back" || extra.button === "forward") {
             yield* this.requires(operation, "input.sideButtons", record.id)
-          }
-          let target: { readonly x: number; readonly y: number; readonly frame?: Target.NavigableId } | undefined
-          if (extra.target !== undefined) {
-            if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, io.sourceFrame) !== undefined) {
-              if (guard) {
-                yield* io.disarm
-              }
-              return { navigating: io.sourceFrame } as const
-            }
-            const resolved = yield* Effect.raceFirst(
-              extra.target(io.attempt).pipe(Effect.catch((failure) =>
-                Deadline.isTimeout(failure) || Target.isTargetGone(failure) ||
-                  Locator.isLocatorError(failure) && failure.reason._tag === "LocatorHandlerFailed" ?
-                  Effect.fail(failure) :
-                  Effect.succeed({ _tag: "NotReady" } as const)
-              )),
-              Effect.as(
-                Runtime.navigationPending(owner.page, io.sourceFrame),
-                { _tag: "Navigating" as const, frame: io.sourceFrame }
-              )
-            )
-            if (resolved._tag === "Navigating") {
-              if (guard) {
-                yield* io.disarm
-              }
-              return { navigating: resolved.frame } as const
-            }
-            if (resolved._tag !== "Point") {
-              if (guard) {
-                yield* io.disarm
-              }
-              return { retry: { _tag: "NoMatch" } } as const
-            }
-            const navigating =
-              Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, io.sourceFrame) !== undefined
-                ? io.sourceFrame
-                : resolved.point.frame !== undefined &&
-                    Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, resolved.point.frame) !==
-                      undefined
-                ? resolved.point.frame
-                : undefined
-            if (navigating !== undefined) {
-              if (guard) {
-                yield* io.disarm
-              }
-              return { navigating } as const
-            }
-            target = resolved.point
           }
           const events = gesture(state, ready.point!, target)
           if (guard) {
@@ -2293,11 +2300,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         }).pipe(
           // A guard left armed would stop the page's next gesture: non-interrupt failures await disarm on
           // non-navigating frames, while interrupts detach immediately via underPermit's ensuring finalizer.
-          Effect.onError((cause) =>
-            guard && !Cause.hasInterruptsOnly(cause) ? io.disarm : Effect.void
-          )
+          Effect.onError((cause) => guard && !Cause.hasInterruptsOnly(cause) ? io.disarm : Effect.void)
         ),
-      { attributes: extra.attributes }
+      { attributes: extra.attributes, checkAlso }
     )
   }
 
@@ -3102,6 +3107,21 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       readonly redacted?: boolean
       readonly attributes?: Readonly<Record<string, unknown>> | undefined
       readonly result?: (ready: Extract<Engine.Response, { _tag: "Ready" }>) => A
+      /**
+       * A further check of the attempt, after the target's last check and before a trial stops or `perform` runs, as
+       * of a drag's destination: what isn't ready is retried with the reasons it saw.
+       */
+      readonly checkAlso?:
+        | ((io: {
+          readonly attempt: object
+          readonly sourceFrame: Target.NavigableId
+        }) => Effect.Effect<
+          | "ready"
+          | { readonly retry: ReadonlyArray<Engine.NotReady> }
+          | { readonly navigating: Target.NavigableId },
+          Locator.LocatorError | Target.TargetGone | Deadline.Timeout
+        >)
+        | undefined
     } = {}
   ) {
     const owner = this.owner
@@ -3642,6 +3662,17 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 )
               )
               if (Option.isNone(again)) return "again" as const
+              if (extra.checkAlso !== undefined) {
+                const sourceFrame = sourceFrameOf(again.value.routed)
+                const also = yield* extra.checkAlso({ attempt, sourceFrame })
+                if (also !== "ready") {
+                  yield* disarmBeforeRetry(sourceFrame)
+                  record.markNotSent()
+                  if ("navigating" in also) navigatingFrame = also.navigating
+                  else for (const reason of also.retry) record.observe(reason)
+                  return "again" as const
+                }
+              }
               // A trial stops at the last check, holding the permit as the action would
               if (options?.trial === true) return { done: again.value.response }
               // Input sent to the focused element starts at the page's top document: each document on the way to the
