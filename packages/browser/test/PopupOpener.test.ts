@@ -162,6 +162,20 @@ describe("Popup.opener, folded from facts", () => {
       assert.strictEqual(Handles.page(opener.value).entry.id, openerId)
     }))
 
+  it.effect("owns an already linked popup when newPage records its opener's scope", () =>
+    Effect.gen(function*() {
+      const { addOpener, addPopup, entry, fold, openerId, popupId } = yield* folded()
+      const scope = yield* Effect.scope
+      yield* addPopup
+      yield* addOpener
+      const opener = entry(openerId)
+      const popup = entry(popupId)
+      assert.strictEqual(popup.opener?.page, opener)
+      // newPage receives the created page's id before it can record its acquiring scope.
+      yield* fold.own(opener, scope)
+      assert.strictEqual(Option.getOrUndefined(popup.state.getUnsafe().owner), scope)
+    }))
+
   it.effect("inherits its opener's owner when the opening frame is reported after the popup", () =>
     Effect.gen(function*() {
       const { addFrame, addOpener, addPopupFrom, entry, fold, frameId, openerId, popupId } = yield* folded()
