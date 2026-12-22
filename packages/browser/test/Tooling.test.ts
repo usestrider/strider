@@ -1297,7 +1297,7 @@ describe("BrowserToolkit", () => {
       assert.notInclude((plain.result as BrowserToolkit.ToolFailure).message, "names no secret")
     })).pipe(Effect.provide(Browser.layerTest(""))))
 
-  it.effect("tells of each page it comes to know that no tool opened, listed or a popup, and of each named page that closes", () =>
+  it.effect("tells of each page it comes to know that no tool opened: one listed in the context, and each popup", () =>
     Effect.scoped(Effect.gen(function*() {
       const first = yield* Browser.newPage()
       const seen: Array<ToolkitImpl.Seen> = []
@@ -1311,11 +1311,7 @@ describe("BrowserToolkit", () => {
       const told = Effect.fnUntraced(function*(count: number) {
         for (let turn = 0; turn < 100 && seen.length < count; turn++) yield* Effect.yieldNow
         return seen.map((each) =>
-          each._tag === "Listed"
-            ? [each._tag, each.name, each.index]
-            : each._tag === "Popup"
-            ? [each._tag, each.name, each.openerName]
-            : [each._tag, each.name]
+          each._tag === "Listed" ? [each._tag, each.name, each.index] : [each._tag, each.name, each.openerName]
         )
       })
       // The page opened before the toolkit is found among the context's pages, at its place there
@@ -1328,10 +1324,6 @@ describe("BrowserToolkit", () => {
       yield* session.rename("p1", "shop")
       yield* TestClock.adjust("10 millis")
       assert.deepStrictEqual((yield* told(3))[2], ["Popup", "p3", "shop"])
-      // A page that closes frees its name, and says so as it does
-      yield* seen[1]!.page.close()
-      assert.deepStrictEqual((yield* told(4))[3], ["Closed", "p2"])
-      assert.isTrue(Option.isNone(session.named("p2")))
     })).pipe(Effect.provide(Browser.layerTest("-popup-popup"))))
 })
 

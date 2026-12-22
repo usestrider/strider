@@ -14,8 +14,9 @@
  * as a reader would declare it: a popup with `Popup.next` from just before the command that opened it, or with the
  * wait the session had started on its opener; a page first found among the context's pages by its place there; and
  * a segment's in its placeholder. One the export can't declare so is a marked placeholder too (Q251).
- * A page's variable lasts as long as the page: a later page that takes the name a closed page freed is declared
- * again, under a variable of its own (`p2_2`).
+ * Steps name pages by id as well as by name, and the test keys each page's variable by its id: the variable is the
+ * page's own for as long as the page, and a later page that takes the name a closed page freed is declared under a
+ * variable of its own (`p2_2`). Names give only what the test prints: a variable's base, and a placeholder's text.
  */
 import * as Schema from "effect/Schema"
 import type * as PageNavigation from "../../PageNavigation.ts"
@@ -26,10 +27,18 @@ import * as Secrets from "../secrets.ts"
 import * as ToolkitImpl from "../toolkit.ts"
 import * as Tools from "../tools.ts"
 
-/** A popup a command opened, by its name and its opener's as the command ran. */
+/** A popup a command opened, by its id and name, and its opener's. */
 export interface Opened {
   readonly page: string
+  readonly id: string
   readonly opener: string
+  readonly openerId: string
+}
+
+/** A page a step gave the session, by the name it had after the step and its id. */
+export interface Named {
+  readonly name: string
+  readonly id: string
 }
 
 /** A tool call the session ran, by its tool, with that tool's parameters. */
@@ -42,6 +51,10 @@ export type ToolStep<K extends Tools.ToolName = Tools.ToolName> = {
     readonly target: string | undefined
     /** The handle the call printed, a wait's (`w1`), a registration's (`r1`) or a page's name, or its outcome's text. */
     readonly result: string | undefined
+    /** The id of the page it names, taken as it started. */
+    readonly pageId: string | undefined
+    /** The id of the page it gave: the one `newPage` opened, `control` took, or `await` collected. */
+    readonly resultId: string | undefined
     /** The popups it opened. */
     readonly popups?: ReadonlyArray<Opened> | undefined
   }
@@ -61,11 +74,13 @@ export type Step =
   | {
     readonly _tag: "Viewport"
     readonly page: string
+    readonly id: string
     readonly viewport: { readonly width: number; readonly height: number }
   }
   | {
     readonly _tag: "NewPage"
     readonly page: string
+    readonly id: string
     readonly url: string | undefined
     /** How far its navigation waited, when it was told; the toolkit's default otherwise. */
     readonly waitUntil?: PageNavigation.LoadState | undefined
@@ -73,27 +88,26 @@ export type Step =
     readonly popups?: ReadonlyArray<Opened> | undefined
   }
   | { readonly _tag: "Remove"; readonly registration: string }
-  | { readonly _tag: "Rename"; readonly from: string; readonly to: string }
+  | { readonly _tag: "Rename"; readonly from: string; readonly to: string; readonly id: string }
   | {
     readonly _tag: "Segment"
     readonly file: string
-    /** The pages it gave the session, by the names they had after it: opened, returned, kept or popups. */
-    readonly pages?: ReadonlyArray<string> | undefined
+    /** The pages it gave the session: opened, returned, kept or popups. */
+    readonly pages?: ReadonlyArray<Named> | undefined
   }
   | {
     readonly _tag: "Eval"
     /** The page it ran on, by the name it had then. */
     readonly page: string
-    /** The pages it gave the session, by the names they had after it: popups. */
-    readonly pages?: ReadonlyArray<string> | undefined
+    readonly id: string
+    /** The pages it gave the session: popups. */
+    readonly pages?: ReadonlyArray<Named> | undefined
   }
   | ToolStep
   /** A popup that opened while a popup wait the session had started on its opener was pending: the wait gives it. */
-  | { readonly _tag: "Popup"; readonly page: string; readonly wait: string }
+  | { readonly _tag: "Popup"; readonly page: string; readonly id: string; readonly wait: string }
   /** A page the session first found among its context's pages, at `index`, with no event saying what opened it. */
-  | { readonly _tag: "Listed"; readonly page: string; readonly index: number }
-  /** A page the session let go of, closed or released, whose name a later page may take. */
-  | { readonly _tag: "Closed"; readonly page: string }
+  | { readonly _tag: "Listed"; readonly page: string; readonly id: string; readonly index: number }
 
 /** The page a tool call names, if its tool takes one. */
 const pageOf = (step: ToolStep): string | undefined => "page" in step.params ? step.params.page : undefined
@@ -121,49 +135,24 @@ const modules: { readonly [Event in typeof Tools.Event.Type]: string } = {
 const reads = new Set(["pages", "tabs", "snapshot", "find", "screenshot", "history"])
 
 /**
- * Which page a name means as the steps go: the same page from when it's given until it closes, or is renamed away
- * with the page taking its new name. A page is told by its first name and the step after which that name began to
- * mean it, encoded so no page's name can spell another's, and two passes over the steps tell pages apart alike.
- */
-const lifetimes = () => {
-  const current = new Map<string, string>()
-  const of = (name: string) => current.get(name) ?? JSON.stringify([name])
-  return {
-    of,
-    /** Moves past a step that ends a name's page, the `index`th. */
-    after: (step: Step, index: number) => {
-      if (step._tag === "Closed") current.set(step.page, JSON.stringify([step.page, index]))
-      if (step._tag === "Rename") {
-        current.set(step.to, of(step.from))
-        current.set(step.from, JSON.stringify([step.from, index]))
-      }
-    }
-  }
-}
-
-/**
- * The pages the test's statements name, and so must declare, by their lifetimes: a step's page (an evaluation's
- * placeholder names its page too), a renamed page, and the opener of a popup that is one of them, which the test
- * waits on. A page counts only for what names it while it's open, not for a later page that takes its name.
+ * The pages the test's statements name, and so must declare, by id: a step's page (an evaluation's placeholder names
+ * its page too), a renamed page, and the opener of a popup that is one of them, which the test waits on.
  */
 const namedPages = (steps: ReadonlyArray<Step>): ReadonlySet<string> => {
-  const lives = lifetimes()
   const named = new Set<string>()
   const opened: Array<Opened> = []
-  for (const [index, step] of steps.entries()) {
-    const names = step._tag === "Viewport" || step._tag === "Eval" ? [step.page] : step._tag === "Rename"
-      ? [step.from]
-      : step._tag === "Tool" && !reads.has(step.tool) && step.tool !== "release"
-      ? [pageOf(step)].filter((page) => page !== undefined)
+  for (const step of steps) {
+    const ids = step._tag === "Viewport" || step._tag === "Eval" || step._tag === "Rename" ?
+      [step.id] :
+      step._tag === "Tool" && !reads.has(step.tool) && step.tool !== "release"
+      ? [step.pageId].filter((id) => id !== undefined)
       : []
-    for (const name of names) named.add(lives.of(name))
-    const popups = step._tag === "Tool" || step._tag === "NewPage" ? step.popups ?? [] : []
-    for (const popup of popups) opened.push({ page: lives.of(popup.page), opener: lives.of(popup.opener) })
-    lives.after(step, index)
+    for (const id of ids) named.add(id)
+    if (step._tag === "Tool" || step._tag === "NewPage") opened.push(...step.popups ?? [])
   }
   for (let size = -1; size !== named.size;) {
     size = named.size
-    for (const popup of opened) if (named.has(popup.page)) named.add(popup.opener)
+    for (const popup of opened) if (named.has(popup.id)) named.add(popup.openerId)
   }
   return named
 }
@@ -472,7 +461,7 @@ export const render = (options: {
   const removed = new Set(options.steps.flatMap((step) => step._tag === "Remove" ? [step.registration] : []))
   const handle = (step: Step) =>
     step._tag === "Tool" && step.result !== undefined && removed.has(step.result) ? `const ${step.result} = ` : ""
-  // Each page's variable, by the name the session gives it now: a page renamed is the variable of its new name
+  // Each page's variable, by its id: a page renamed is the variable of its new name
   const taken = new Set([...reserved, ...Object.keys(imports)])
   const fresh = (base: string) => {
     let name = base
@@ -481,24 +470,22 @@ export const render = (options: {
     return name
   }
   const variables = new Map<string, string>()
-  const declare = (page: string) => {
+  const declare = (id: string, page: string) => {
     const name = fresh(variable(page))
-    variables.set(page, name)
+    variables.set(id, name)
     return name
   }
-  // A page no command opened is declared only where a statement names it, in its own lifetime
-  const namedLives = namedPages(options.steps)
-  const lives = lifetimes()
-  const named = { has: (page: string) => namedLives.has(lives.of(page)) }
-  /** The popups a wait the session started gives, declared from it when a statement first names them. */
+  // A page no command opened is declared only where a statement names it
+  const named = namedPages(options.steps)
+  /** By id, the popups a wait the session started gives, declared from it when a statement first names them. */
   const pending = new Map<string, string>()
   /** A page's variable, declared first if it's a page the session only saw, or a placeholder if no step opened it. */
-  const use = (page: string): string => {
-    const known = variables.get(page)
+  const use = (id: string, page: string): string => {
+    const known = variables.get(id)
     if (known !== undefined) return known
-    const wait = pending.get(page)
-    pending.delete(page)
-    const declared = declare(page)
+    const wait = pending.get(id)
+    pending.delete(id)
+    const declared = declare(id, page)
     if (wait !== undefined) {
       body.push(`const ${declared} = yield* ${wait}`)
       return declared
@@ -516,19 +503,19 @@ export const render = (options: {
    * placeholder.
    */
   const popupsOf = (popups: ReadonlyArray<Opened> | undefined, self: string | undefined) => {
-    const shown = (popups ?? []).filter((popup) => named.has(popup.page))
-    const ours = new Set(shown.map((popup) => popup.page))
+    const shown = (popups ?? []).filter((popup) => named.has(popup.id))
+    const ours = new Set(shown.map((popup) => popup.id))
     const firsts = new Set<string>()
     const waits = shown.map((popup) => {
-      const first = !firsts.has(popup.opener) && !ours.has(popup.opener)
-      firsts.add(popup.opener)
+      const first = !firsts.has(popup.openerId) && !ours.has(popup.openerId)
+      firsts.add(popup.openerId)
       return { ...popup, first, wait: undefined as string | undefined }
     })
     const subscribe = (own: boolean) => {
       for (const each of waits) {
-        if (!each.first || (each.opener === self) !== own) continue
+        if (!each.first || (each.openerId === self) !== own) continue
         used.add("Popup")
-        const opener = use(each.opener)
+        const opener = use(each.openerId, each.opener)
         each.wait = fresh(`${opener}Popups`)
         body.push(`const ${each.wait} = yield* Popup.next(${opener})`)
       }
@@ -539,10 +526,10 @@ export const render = (options: {
       after: () => {
         for (const each of waits) {
           if (each.wait !== undefined) {
-            body.push(`const ${declare(each.page)} = yield* ${each.wait}`)
+            body.push(`const ${declare(each.id, each.page)} = yield* ${each.wait}`)
             continue
           }
-          const declared = declare(each.page)
+          const declared = declare(each.id, each.page)
           placeholders.push(`page ${each.page}, a popup that Popup.next can't single out`)
           body.push(
             `// TODO page ${each.page}: one of several popups the command above opened, which Popup.next can't single out; declare it here, as ${declared}`
@@ -575,7 +562,7 @@ export const render = (options: {
     return parts.length > 1 ? `Redacted.make(${revealed(text)})` : quote(text)
   }
   const viewports = new Map<string, string>()
-  for (const [index, step] of options.steps.entries()) {
+  for (const step of options.steps) {
     const input = step._tag === "Tool" ? step.params : step._tag === "NewPage" ? step.url : undefined
     for (const diagnostic of Secrets.diagnostics(input, Object.keys(options.secrets))) {
       body.push(
@@ -588,7 +575,7 @@ export const render = (options: {
       )
     }
     if (step._tag === "Viewport") {
-      const page = use(step.page)
+      const page = use(step.id, step.page)
       const registration = fresh(`${page}Viewport`)
       body.push(
         `const ${registration} = yield* ${page}.emulate({ viewport: { width: ${step.viewport.width}, height: ${step.viewport.height} } })`
@@ -599,8 +586,10 @@ export const render = (options: {
       continue
     }
     if (step._tag === "Eval") {
-      const target = use(step.page)
-      const pages = (step.pages ?? []).filter((page) => named.has(page) && !variables.has(page)).map(declare)
+      const target = use(step.id, step.page)
+      const pages = (step.pages ?? []).filter((page) => named.has(page.id) && !variables.has(page.id)).map((page) =>
+        declare(page.id, page.name)
+      )
       const declaring = pages.length === 0 ? "" : `, declaring ${listed(pages)}`
       placeholders.push(`strider eval on ${target}: restore browser evaluation and its side effects${declaring}`)
       body.push(
@@ -610,28 +599,23 @@ export const render = (options: {
     }
     if (step._tag === "Segment") {
       // A segment runs only inside a session: its code goes here by hand, declaring the pages later steps name
-      const pages = (step.pages ?? []).filter((page) => named.has(page) && !variables.has(page)).map(declare)
+      const pages = (step.pages ?? []).filter((page) => named.has(page.id) && !variables.has(page.id)).map((page) =>
+        declare(page.id, page.name)
+      )
       const declaring = pages.length === 0 ? "" : `, declaring ${listed(pages)}`
       placeholders.push(`strider run ${step.file}, which runs only in a session${declaring}`)
       body.push(`// TODO strider run ${step.file}: a segment runs only in a session; put its steps here${declaring}`)
       continue
     }
-    if (step._tag === "Closed") {
-      // The name means no page from here: a later page that takes it is declared again, under a variable of its own
-      variables.delete(step.page)
-      pending.delete(step.page)
-      lives.after(step, index)
-      continue
-    }
     if (step._tag === "Popup") {
-      if (!variables.has(step.page)) pending.set(step.page, step.wait)
+      if (!variables.has(step.id)) pending.set(step.id, step.wait)
       continue
     }
     if (step._tag === "Listed") {
       // As a reader waits for a page no event announces: by its place among the context's pages
-      if (named.has(step.page) && !variables.has(step.page)) {
+      if (named.has(step.id) && !variables.has(step.id)) {
         body.push(
-          `const ${declare(step.page)} = (yield* context.pages.waitFor((pages) => pages.length >= ${
+          `const ${declare(step.id, step.page)} = (yield* context.pages.waitFor((pages) => pages.length >= ${
             step.index + 1
           }))[${step.index}]!`
         )
@@ -639,9 +623,9 @@ export const render = (options: {
       continue
     }
     if (step._tag === "NewPage") {
-      const popups = popupsOf(step.popups, step.page)
+      const popups = popupsOf(step.popups, step.id)
       popups.before()
-      const page = declare(step.page)
+      const page = declare(step.id, step.page)
       body.push(`const ${page} = yield* context.newPage`)
       popups.declared()
       if (step.url !== undefined) body.push(`yield* ${page}.goto(${revealed(step.url)}${waited(step.waitUntil)})`)
@@ -654,10 +638,8 @@ export const render = (options: {
     }
     if (step._tag === "Rename") {
       // `page name`: later steps name the page by its new name, which is a variable of its own from here
-      const from = use(step.from)
-      variables.delete(step.from)
-      lives.after(step, index)
-      const to = declare(step.to)
+      const from = use(step.id, step.from)
+      const to = declare(step.id, step.to)
       body.push(`const ${to} = ${from}`)
       const viewport = viewports.get(from)
       if (viewport !== undefined) {
@@ -674,7 +656,7 @@ export const render = (options: {
       placeholders.push(`strider control ${tab}, a tab of the browser's own`)
       body.push(
         `// TODO strider control ${tab}: a tab of the browser's own; take it with page.control in the test${
-          step.result === undefined ? "" : `, as ${declare(step.result)}`
+          step.result === undefined || step.resultId === undefined ? "" : `, as ${declare(step.resultId, step.result)}`
         }`
       )
       continue
@@ -686,11 +668,12 @@ export const render = (options: {
       body.push(
         `// TODO strider release -p ${name}: the session gave the tab back here; close the scope it was taken in`
       )
-      variables.delete(name)
+      if (step.pageId !== undefined) variables.delete(step.pageId)
       continue
     }
     const pageName = pageOf(step)
-    const page = pageName === undefined ? "page" : use(pageName)
+    // A recorded call that names a page took its id as it started
+    const page = pageName === undefined ? "page" : use(step.pageId ?? pageName, pageName)
     if (step.target?.startsWith("pipe(")) {
       used.add("Condition")
       used.add("Expect")
@@ -698,11 +681,12 @@ export const render = (options: {
     const target = step.target === undefined ? "" : queryOn(page, step.target)
     // Through strider mcp, newPage opens a page under the name the toolkit gave it
     const opens = step.tool === "newPage" ? step.result ?? step.params.name ?? "page" : undefined
-    const popups = popupsOf(step.popups, opens)
+    const opensId = opens === undefined ? undefined : step.resultId ?? opens
+    const popups = popupsOf(step.popups, opensId)
     popups.before()
     switch (step.tool) {
       case "newPage": {
-        const opened = declare(opens!)
+        const opened = declare(opensId!, opens!)
         body.push(`const ${opened} = yield* context.newPage`)
         popups.declared()
         if (step.params.url !== undefined) {
@@ -781,11 +765,12 @@ export const render = (options: {
       case "await": {
         // A popup a statement named before the session collected it is declared already
         const popup = step.result !== undefined ? /^popup (\S+),/.exec(step.result)?.[1] : undefined
-        if (popup !== undefined) pending.delete(popup)
+        const popupId = popup === undefined ? undefined : step.resultId ?? popup
+        if (popupId !== undefined) pending.delete(popupId)
         body.push(
-          popup === undefined || variables.has(popup)
+          popup === undefined || popupId === undefined || variables.has(popupId)
             ? `yield* ${step.params.wait}`
-            : `const ${declare(popup)} = yield* ${step.params.wait}`
+            : `const ${declare(popupId, popup)} = yield* ${step.params.wait}`
         )
         break
       }
