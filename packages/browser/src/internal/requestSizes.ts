@@ -175,6 +175,13 @@ export const cdp = (total: number, framing: CdpFraming | undefined, decoded: num
   })
 }
 
+/**
+ * A failed Chromium hop's sizes: only its response's header bytes, which `Network.responseReceived` counted over
+ * HTTP/1.x, as nothing at its failure says what the transfer or the body came to.
+ */
+export const cdpFailed = (framing: CdpFraming | undefined): Sizes =>
+  new Sizes({ ...empty(), responseHeadersSize: framing === undefined ? Option.none() : framing.headerBytes })
+
 /** At most 1000 active collectors per opted-in context; no request entries are retained. */
 export interface Collector {
   readonly owner: string

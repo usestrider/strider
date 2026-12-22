@@ -121,12 +121,18 @@ export const reportReadiness = (
   }
 }
 
-/** Reports a held response, and its load's end if that came first, before any readiness waiting on them. */
-export const release = (state: State, request: RequestEntry) => {
+/**
+ * Reports a held response, and its load's end if that came first, before any readiness waiting on them. `confirmed`
+ * says its promised `ExtraInfo` came; one released without it, as its frame or session ends, its headers may have
+ * been lost, or it is evicted, may have been a 304's revalidation, which only that `ExtraInfo` says, so its byte
+ * counts aren't taken as the network's.
+ */
+export const release = (state: State, request: RequestEntry, confirmed = false) => {
   const held = request.held
   if (held === undefined) return
   request.held = undefined
   state.held.delete(request)
+  if (!confirmed) request.network = false
   const report = () => {
     emitResponse(state, request, held.response)
     for (const report of held.after) report()

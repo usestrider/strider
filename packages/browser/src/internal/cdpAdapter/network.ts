@@ -91,7 +91,7 @@ const deliver = (
     request.received = fields
     // A reloaded document's response event gives the cached 200 its revalidation answered; this, the server's 304
     if (statusCode !== undefined) request.receivedStatus = { code: statusCode, text: statusText ?? "" }
-    release(state, request)
+    release(state, request, true)
   } else request.sentReported = true
 }
 
@@ -331,6 +331,7 @@ const fail = (
     return
   }
   if (Deferred.isDoneUnsafe(request.finished)) return
+  const collected = request.frame?.page.context.requestSizes?.has(request.hop) === true
   request.frame?.page.context.requestTiming?.delete(request.hop)
   request.frame?.page.context.requestSizes?.delete(request.hop)
   // Keep the failed hop eligible for late sent headers. Earlier redirect obligations
@@ -344,16 +345,24 @@ const fail = (
     )
   )
   const at = Adapter.now()
-  const failed = () =>
+  const failed = () => {
+    // A response's header bytes are counted as it arrives (over HTTP/1.x), so a load that fails after it keeps
+    // them, for a response the network sent. A held response's `ExtraInfo` says whether it was a 304's
+    // revalidation; one released without it isn't counted (`release`). Chromium never counts a request's, and a
+    // failure leaves the transfer and body unknown
+    const headers = Sizes.cdpFailed(request.network ? request.framing : undefined)
+    if (collected && Option.isSome(headers.responseHeadersSize)) {
+      state.buffer.emit({ _tag: "HopSizes", hop: request.hop, sizes: headers })
+    }
     state.buffer.emit({
       _tag: "RequestFailed",
       hop: request.hop,
       error: errorText,
-      // Chromium's sizes count a response's headers only as its load finishes, and never a request's
-      ...Sizes.noHeaders,
+      ...Sizes.headerBytes(headers),
       canceled,
       at
     })
+  }
   // Chromium can send a response's ExtraInfo after its load fails, as it does for a 204, a download or an empty error
   // page, so a held response still waits for it, and the failure is reported after it
   if (request.held !== undefined) request.held.after.push(failed)
@@ -916,9 +925,9 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       request.frame?.page.context.requestTiming?.get(request.hop)?.finish(params.timestamp)
       request.frame?.page.context.requestTiming?.delete(request.hop)
       request.frame?.page.context.requestSizes?.delete(request.hop)
-      // Counted only for a response the network sent, which a held response's `ExtraInfo` still has to say: a 304
-      // is the cache's. So a load that finishes before it, as an image's or a small response's can, is reported
-      // as the response is, with its bytes counted then
+      // Counted only for a response the network sent. For a held response, only its `ExtraInfo` says that, as a
+      // 304 is the cache's: a load that finishes before it, as an image's or a small response's can, is reported
+      // as the response is released, and counted only if that `ExtraInfo` came (`release`)
       const at = Adapter.now()
       const finish = () => {
         const counted = request.network
