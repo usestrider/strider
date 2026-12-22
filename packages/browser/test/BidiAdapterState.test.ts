@@ -12307,6 +12307,50 @@ it.effect("keeps a frameless redirect's sent and response-pause snapshots in agr
     assert.deepStrictEqual(snapshot.initiator, sent[1]!.initiator)
   }))
 
+it.effect("routes a frameless redirect by its page's routes once its frame is removed", () =>
+  Effect.gen(function*() {
+    const { state, page, facts } = yield* withPage()
+    const registration = state.ids.registration()
+    state.intercepts.set(registration, {
+      registration,
+      bidi: "route" as State.InterceptEntry["bidi"],
+      scope: { _tag: "Page", page: page.id },
+      globs: [],
+      phases: ["request"]
+    })
+    const frame = Tree.addNavigable(state, {
+      context: "child" as BrowsingContext.BrowsingContext,
+      parent: page.bidi,
+      userContext: "default",
+      originalOpener: null,
+      url: "about:blank"
+    }, false)!
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const first = {
+      context: frame.bidi,
+      navigation: null,
+      timestamp: 1,
+      redirectCount: 0,
+      isBlocked: false,
+      request: { request: "fetch", url: "https://example.test/start", method: "GET", headers: [], destination: "" }
+    }
+    handlers.apply("network.beforeRequestSent", first, { state })
+    Tree.removeNavigable(state, frame, new Target.Vanished({}), "test")
+    handlers.apply("network.beforeRequestSent", {
+      ...first,
+      timestamp: 2,
+      redirectCount: 1,
+      isBlocked: true,
+      intercepts: ["route"],
+      request: { ...first.request, url: "https://example.test/end" }
+    }, { state })
+    yield* state.buffer.flush
+    const opened = facts.find((fact) => fact._tag === "ObligationOpened")
+    assert(opened?.subject._tag === "PausedRequest", "the page's route matches the redirect")
+    assert.deepStrictEqual(opened.subject.request.initiator, { _tag: "Unattributed" })
+    assert.strictEqual(opened.subject.page, page.id)
+  }))
+
 describe("Firefox held challenge handling", () => {
   const requestParams = (
     request: string,
