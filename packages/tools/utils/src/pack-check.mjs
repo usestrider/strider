@@ -161,8 +161,9 @@ const experimentalZip = { specifier: "effect/encoding/Zip", file: "/effect/dist/
 const experimentalTrace = { specifier: "@usestrider/browser/Trace", file: "/@usestrider/browser/dist/Trace\\.js$" }
 const refusedFor = (name) => name === "@usestrider/vitest" ? [experimentalZip, experimentalTrace] : [experimentalZip]
 
-/** The Vitest declarations a type-check reads from its root and `VitestBrowser`, which must reach no Trace. */
-const traceFreeDeclarations = { name: "@usestrider/vitest", entries: ["dist/index.d.ts", "dist/VitestBrowser.d.ts"] }
+/** The Vitest entry points whose declarations must reach no Trace, and the declaration file Trace's are. */
+const traceFreeDeclarations = ["@usestrider/vitest", "@usestrider/vitest/VitestBrowser"]
+const traceDeclarations = /\/node_modules\/@usestrider\/browser\/dist\/Trace\.d\.ts$/
 
 // A module hook that refuses the modules `STRIDER_REFUSED` lists, each by its specifier or by the file another
 // specifier resolves to, such as a barrel's `./Zip.js` or a URL of the file with a query or hash, and records each
@@ -193,44 +194,6 @@ registerHooks({
   }
 })
 `
-
-/**
- * The modules a declaration file names: after `from`, `import` and `import(`, skipping comments, such as a JSDoc
- * example's imports, and the text of other strings. Declarations hold no regular expressions, so no `/` starts one.
- */
-export const moduleSpecifiers = (text) => {
-  const found = []
-  let previous = ""
-  let i = 0
-  while (i < text.length) {
-    const c = text[i]
-    if (c === "/" && text[i + 1] === "/") {
-      const end = text.indexOf("\n", i)
-      i = end === -1 ? text.length : end
-    } else if (c === "/" && text[i + 1] === "*") {
-      const end = text.indexOf("*/", i + 2)
-      i = end === -1 ? text.length : end + 2
-    } else if (c === "\"" || c === "'" || c === "`") {
-      let j = i + 1
-      while (j < text.length && text[j] !== c) j += text[j] === "\\" ? 2 : 1
-      if (previous === "from" || previous === "import" || previous === "import(") found.push(text.slice(i + 1, j))
-      previous = "string"
-      i = j + 1
-    } else if (/\s/.test(c)) {
-      i++
-    } else {
-      const word = /^[A-Za-z_$][\w$]*/.exec(text.slice(i, i + 64))
-      if (word !== null) {
-        previous = word[0]
-        i += word[0].length
-      } else {
-        previous = c === "(" && previous === "import" ? "import(" : c
-        i++
-      }
-    }
-  }
-  return found
-}
 
 const failures = []
 const fail = (message) => failures.push(message)
@@ -423,50 +386,37 @@ export const packCheck = (root) => {
       )
     }
 
-    // Vitest's root and VitestBrowser type-check without Trace: their declarations, and Browser's they import,
-    // reach no Trace, by its subpath or through Browser's root, which re-exports it. The walk is checked first on
-    // declarations that do reach it.
-    const modules = path.join(consumer, "node_modules")
-    const browserExports = packed.find(({ name }) => name === "@usestrider/browser").pkg.exports
-    const tracePaths = (entries) => {
-      const found = []
-      const seen = new Set()
-      const queue = entries.map((entry) => ({ file: entry, from: path.relative(modules, entry) }))
-      while (queue.length > 0) {
-        const { file, from } = queue.shift()
-        if (seen.has(file)) continue
-        seen.add(file)
-        if (!fs.existsSync(file)) {
-          found.push(`${from}: ${path.relative(modules, file)} doesn't exist`)
-          continue
-        }
-        const specifiers = moduleSpecifiers(fs.readFileSync(file, "utf8"))
-        for (const specifier of specifiers) {
-          const chain = `${from} > ${specifier}`
-          let target
-          if (specifier.startsWith(".")) {
-            target = path.resolve(path.dirname(file), specifier.replace(/\.(ts|js)$/, ".d.ts"))
-          } else if (specifier === "@usestrider/browser" || specifier.startsWith("@usestrider/browser/")) {
-            const subpath = `.${specifier.slice("@usestrider/browser".length)}`
-            const resolved = resolveExport(browserExports, subpath)
-            if (typeof resolved !== "string") {
-              found.push(`${chain}: not exported`)
-              continue
-            }
-            target = path.join(modules, "@usestrider/browser", resolved.replace(/\.js$/, ".d.ts"))
-          } else {
-            continue
-          }
-          if (specifier === experimentalTrace.specifier || target.endsWith("/@usestrider/browser/dist/Trace.d.ts")) {
-            found.push(chain)
-          } else {
-            queue.push({ file: target, from: chain })
-          }
-        }
-      }
-      return found
+    // Vitest's root and VitestBrowser type-check without Trace: the declarations the compiler reads for an import of
+    // each, under `nodenext` and with no ambient types, don't include Browser's Trace. The check is first run on
+    // declarations that do reach it, each imported as a subpath of the Vitest package.
+    const tsc = path.join(root, "node_modules", ".bin", "tsc")
+    const readsTrace = (specifiers) => {
+      fs.writeFileSync(
+        path.join(consumer, "trace-free.ts"),
+        specifiers.map((specifier, index) => `import type * as m${index} from ${JSON.stringify(specifier)}\n`).join(
+          ""
+        ) +
+          "export {}\n"
+      )
+      fs.writeFileSync(
+        path.join(consumer, "tsconfig.trace-free.json"),
+        JSON.stringify({
+          compilerOptions: {
+            module: "nodenext",
+            moduleResolution: "nodenext",
+            target: "es2022",
+            noEmit: true,
+            types: []
+          },
+          files: ["trace-free.ts"]
+        })
+      )
+      const listed = run(tsc, ["-p", path.join(consumer, "tsconfig.trace-free.json"), "--listFilesOnly"], {
+        cwd: consumer
+      })
+      return listed.split("\n").map((line) => line.trim()).filter((line) => traceDeclarations.test(line))
     }
-    const vitestDist = path.join(modules, traceFreeDeclarations.name, "dist")
+    const vitestDist = path.join(consumer, "node_modules", "@usestrider", "vitest", "dist")
     const helper = path.join(vitestDist, "trace-fixture-helper.d.ts")
     fs.writeFileSync(helper, "export type { Options } from \"@usestrider/browser/Trace\"\n")
     for (
@@ -486,14 +436,31 @@ export const packCheck = (root) => {
     ) {
       const fixture = path.join(vitestDist, `trace-fixture-${name}.d.ts`)
       fs.writeFileSync(fixture, source)
-      if (tracePaths([fixture]).length === 0) fail(`declaration walk missed Trace reached by ${name}`)
-      fs.rmSync(fixture)
+      try {
+        if (readsTrace([`@usestrider/vitest/trace-fixture-${name}`]).length === 0) {
+          fail(`declaration check missed Trace reached by ${name}`)
+        }
+      } catch (error) {
+        fail(`declaration check on ${name}: ${String(error.stdout || error.stderr || error.message).trim()}`)
+      } finally {
+        fs.rmSync(fixture)
+      }
     }
     fs.rmSync(helper)
-    const reachedTrace = tracePaths(traceFreeDeclarations.entries.map((entry) => path.join(vitestDist, entry.slice(5))))
-    if (reachedTrace.length > 0) {
-      fail(`Vitest declarations that reach ${experimentalTrace.specifier}:\n  ${reachedTrace.join("\n  ")}`)
+    try {
+      const reachedTrace = readsTrace(traceFreeDeclarations)
+      if (reachedTrace.length > 0) {
+        fail(`${traceFreeDeclarations.join(" and ")} declarations read ${reachedTrace.join(", ")}`)
+      }
+    } catch (error) {
+      fail(
+        `listing the declarations of ${traceFreeDeclarations.join(" and ")}: ${
+          String(error.stdout || error.stderr || error.message).trim()
+        }`
+      )
     }
+    fs.rmSync(path.join(consumer, "trace-free.ts"))
+    fs.rmSync(path.join(consumer, "tsconfig.trace-free.json"))
     fs.writeFileSync(path.join(consumer, "imports.ts"), fs.readFileSync(path.join(consumer, "imports.mjs"), "utf8"))
     fs.writeFileSync(
       path.join(consumer, "tsconfig.json"),
