@@ -218,6 +218,7 @@ const decideRequest = (
   // What the routes asked do once the request is decided, such as removing one that has run out of uses
   const settled: Array<Effect.Effect<void>> = []
   return decideByRoutes(fold, adapter, request, settled).pipe(
+    Effect.ensuring(Effect.sync(() => fold.requestDecided(request.obligation))),
     Effect.ensuring(Effect.suspend(() => Effect.all(settled, { discard: true })))
   )
 }
@@ -287,10 +288,17 @@ const decideByRoutes = Effect.fnUntraced(function*(
     : { _tag: "Continue", overrides: Option.none() }
   let changed: Model.ChangedRequest | undefined
   let matched = false
+  // The route whose decision the browser refused, which the default then replaces
+  let refusedBy = Option.none<Redaction.RoutePattern>()
   for (const route of routes) {
     if (!route.matches(changed?.seen.url ?? paused.request.url)) continue
     matched = true
+    // A timeout of the navigation the request belongs to names the route it waits on
+    fold.routeAsked(obligation, Option.some(route.pattern))
     const answer = yield* route.ask(obligation, paused, changed)
+    // A decision the route made stays named while the browser applies it; one that fell through asked nothing yet
+    if (answer._tag === "Decided") fold.pauseDecided(obligation, Option.some(route.pattern), "route")
+    else fold.routeAsked(obligation, Option.none())
     if (answer.settled !== undefined) settled.push(answer.settled)
     if (answer._tag === "Fallthrough") {
       if (answer.changed !== undefined) changed = answer.changed
@@ -308,6 +316,7 @@ const decideByRoutes = Effect.fnUntraced(function*(
       // one, so it gets the default
       const why = refused(sent)
       if (Option.isNone(why)) return
+      refusedBy = Option.some(route.pattern)
       const { preset } = route
       const shown = Redaction.describeUrl(paused.request.url, preset)
       yield* logUnhandled(
@@ -316,6 +325,8 @@ const decideByRoutes = Effect.fnUntraced(function*(
     }
     break
   }
+  // Where no route decided, the default is the decision the browser applies
+  fold.pauseDecided(obligation, refusedBy, "default")
   if (!matched) return yield* resolve(adapter, obligation, fallback)
   yield* fold.autoResolved(owner, {
     _tag: "PausedRequest",

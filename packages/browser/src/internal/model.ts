@@ -50,6 +50,7 @@ import type * as Input from "./input.ts"
 import * as Obligations from "./obligations.ts"
 import * as Ownership from "./ownership.ts"
 import type { Readable } from "./readable.ts"
+import type * as Redaction from "./redaction.ts"
 
 /** What happens to a dialog no handler claims (UserContext.Options.dialogs; CONCEPTS.md §5). */
 export type DialogPolicy = "dismiss" | "accept" | "leaveOpen"
@@ -188,6 +189,8 @@ export type RouteAnswer =
 export interface RouteEntry {
   readonly phase: "request" | "response" | "auth"
   readonly preset: Diagnostics.Preset
+  /** The pattern the route was registered for, as a navigation's timeout hint names it. */
+  readonly pattern: Redaction.RoutePattern
   readonly matches: (url: string) => boolean
   /** Asks the route, in its own scope, with its own budget, about the request as the routes before it changed it. */
   readonly ask: (
@@ -670,6 +673,53 @@ export interface NavigationEntry {
   readonly outcome: Deferred.Deferred<Adapter.NavigationOutcome>
 }
 
+/**
+ * How far a navigation got, as the model saw it: what a navigation's timeout names. Each stage is the latest the
+ * browser reported, so a redirect's next request replaces the one before and clears its pause and status.
+ */
+export interface NavigationProgress {
+  /** Where it was going, once the browser reported its start. */
+  readonly started: Option.Option<Url.Url>
+  /** Its latest request: where it went, and when the model saw it sent, on the browser's clock. */
+  readonly request: Option.Option<{ readonly url: string; readonly sent: MonotonicInstant.MonotonicInstant }>
+  /**
+   * That request, paused until the browser applies a decision or ends the pause: the pattern of the route being
+   * asked about it, or none while it waits for the first; once decided, `decided` says by a route, `route` naming it,
+   * or by the default, applied where no route decided.
+   */
+  readonly paused: Option.Option<{
+    readonly route: Option.Option<Redaction.RoutePattern>
+    readonly decided?: "route" | "default" | undefined
+  }>
+  /** The status the response to that request came with, or a paused response carried. */
+  readonly status: Option.Option<number>
+  /**
+   * How it ended, once the browser reported it, as when the end comes before its command's reply: what it left in its
+   * frame (a new document, its own document for a same-document navigation, an error page, or none), and the
+   * outcome's tag. A commit seen before the end sets it too, and an error page attributed to it, before or after
+   * its end, makes it an error page.
+   */
+  readonly ended?: {
+    readonly document: "new" | "same" | "error" | "none"
+    readonly outcome: string
+  } | undefined
+}
+
+/** A navigation as the browser first reported it in a page or a frame. */
+export interface ReportedNavigation {
+  readonly navigation: PageNavigation.Id
+  /** Where it was first seen going: its start's URL, or its first request's. */
+  readonly url: string
+  /** Its place among every navigation the model has seen reported, counting from 1. */
+  readonly sequence: number
+}
+
+/** A navigation command in flight in a page or a frame (`Model.navigationCommand`). */
+export interface NavigationCommand {
+  readonly overlapped: () => boolean
+  readonly end: () => void
+}
+
 export interface Model {
   /** Owns background cleanup until the connection ends. */
   readonly scope: Scope.Scope
@@ -726,9 +776,45 @@ export interface Model {
     context: ContextEntry,
     observe: StorageSourceObserver["observe"]
   ) => Effect.Effect<void, never, Scope.Scope>
-  /** The navigation's entry, created by whichever comes first: its first fact, or the caller waiting for it. */
+  /**
+   * The navigation's entry, created by whichever comes first: its first fact, or the caller waiting for it. Each call
+   * holds it for that caller until its `forget`.
+   */
   readonly navigation: (id: PageNavigation.Id) => Effect.Effect<NavigationEntry>
-  /** Forgets a navigation once its caller has its outcome. */
+  /**
+   * How far a navigation got, until it is forgotten or its page or frame goes. One a caller waits on, or the first
+   * reported in a frame while a navigation command is in flight there, is kept whatever the bound; any other may be
+   * dropped past it, so `None` doesn't mean the browser reported nothing.
+   */
+  readonly progress: (id: PageNavigation.Id) => Option.Option<NavigationProgress>
+  /**
+   * The navigation the browser most recently reported for the first time in a page or a frame, by its start or a
+   * request or pause that names it, until the navigable goes. A navigation counts only at its first report, so a
+   * later request of one the model has seen, such as a redirect's, doesn't make it the latest; one seen so long ago
+   * that the model has dropped it would count again.
+   */
+  readonly latestNavigation: (navigable: Target.NavigableId) => Option.Option<PageNavigation.Id>
+  /**
+   * The last two navigations first reported in a page or a frame, oldest first, until the navigable goes: enough to
+   * tell whether exactly one was reported after a given sequence. Nothing in it ties a navigation to the command
+   * that started it.
+   */
+  readonly reportedNavigations: (navigable: Target.NavigableId) => ReadonlyArray<ReportedNavigation>
+  /** The sequence of the navigation most recently reported in any navigable; 0 before any. */
+  readonly reportedSequence: () => number
+  /**
+   * Notes a navigation command this connection sends in a page or a frame, until its `end`, at its reply or exit.
+   * `overlapped` says whether another of the connection's navigation commands in that navigable was in flight at any
+   * point since this one was sent. Until it ends, the navigable keeps its reports, and the first navigation reported
+   * there since it was sent keeps its progress, however many other navigations arrive. Its caller registers it with
+   * `end` as the release, so an interruption can't leave it in flight; once it ends, the navigable's reports are
+   * trimmed back within their bound.
+   */
+  readonly navigationCommand: (navigable: Target.NavigableId) => NavigationCommand
+  /**
+   * Releases one caller's hold on a navigation (`navigation`), once it has its outcome or leaves: each caller holds it
+   * once, and the navigation and its progress are forgotten once nothing holds them, another caller or a command.
+   */
   readonly forget: (id: PageNavigation.Id) => Effect.Effect<void>
   /** Where a pointer guard's verdict arrives, by the token the action armed it with (`Adapter.guardVerdicts`). */
   readonly guardVerdict: (token: string) => Effect.Effect<Deferred.Deferred<string | null>>
@@ -868,6 +954,11 @@ export const make = Effect.fnUntraced(function*() {
         configure: fold.configure,
         observeStorageSources: fold.observeStorageSources,
         navigation: fold.navigation,
+        progress: fold.progress,
+        latestNavigation: fold.latestNavigation,
+        reportedNavigations: fold.reportedNavigations,
+        reportedSequence: fold.reportedSequence,
+        navigationCommand: fold.navigationCommand,
         forget: fold.forget,
         guardVerdict: fold.guardVerdict,
         forgetGuard: fold.forgetGuard,

@@ -5,7 +5,7 @@
  * navigation to end and names it (redacted) if the deadline passes first.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, NetworkRequest, PageNavigation } from "@usestrider/browser"
+import { Browser, Deadline, NetworkRequest, type Page, PageNavigation } from "@usestrider/browser"
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -124,6 +124,14 @@ const timed = Effect.fnUntraced(function*<A, E, R>(effect: Effect.Effect<A, E, R
   return { exit, elapsed: Math.round(performance.now() - started) }
 })
 
+/** A goto's timeout, within 1 second, and its hint. */
+const timedOut = Effect.fnUntraced(function*(page: Page.Page, url: string) {
+  const error = yield* page.goto(url, { waitUntil: "load" }).pipe(Deadline.within("1 second"), Effect.flip)
+  assert(Deadline.isTimeout(error), String(error))
+  assert(Option.isSome(error.hint), String(error))
+  return error.hint.value
+})
+
 export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.Browser, E>) =>
   describe(`${name} stalled navigation`, () => {
     layer(backend, { excludeTestServices: true, timeout })((it) => {
@@ -240,6 +248,41 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
             )
             assert.strictEqual(failed.reason._tag, "NavigationFailed", String(failed))
             assert.isBelow(afterReset, 1000, `goto ended ${afterReset} ms after the reset`)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "names a goto's request its server never answered when the goto times out",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            const hint = yield* timedOut(page, `${served.origin}/unanswered?token=secret`)
+            assert.match(
+              hint,
+              new RegExp(
+                `^The navigation's request to "${served.origin}/unanswered\\?token=REDACTED" was sent \\d+ ms before the deadline, and no response came$`
+              )
+            )
+            yield* served.respond("/unanswered", 204)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "names the route that hadn't decided a goto's request when the goto times out",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            // Under the strict preset, the default, a glob pattern is redacted
+            yield* page.route("**/held", () => Effect.never)
+            const hint = yield* timedOut(page, `${served.origin}/held`)
+            assert.strictEqual(
+              hint,
+              `The navigation's request to "${served.origin}/held" was paused, and the route for REDACTED hadn't decided it by the deadline`
+            )
           })),
         timeout
       )

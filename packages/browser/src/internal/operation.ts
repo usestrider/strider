@@ -248,7 +248,7 @@ export class Record implements Operation.Operation {
   private overlap: Diagnostics.DispatchState = { _tag: "NotSent" }
   private beforeOverlap: Diagnostics.DispatchState = { _tag: "NotSent" }
   private replyUncertain = false
-  private unanswered: { readonly hint: string; readonly at: MonotonicInstant.MonotonicInstant } | undefined
+  private unanswered: { readonly hint: TimeoutHint; readonly at: MonotonicInstant.MonotonicInstant } | undefined
 
   cleanup: Diagnostics.CleanupState = { _tag: "NotNeeded" }
   /** The locator handler trigger whose wait to be hidden the operation's deadline ended, if one's did. */
@@ -265,18 +265,22 @@ export class Record implements Operation.Operation {
   readonly clock: BrowserClock.BrowserClock
   /** The URL the operation was asked to load, as the diagnostics preset showed it when the operation opened. */
   readonly url: Option.Option<string>
+  /** The diagnostics preset in force when the operation opened, which a hint noted from a step renders under. */
+  readonly preset: Diagnostics.Preset
   constructor(
     name: string,
     id: Diagnostics.OperationId,
     budget: Budget,
     clock: BrowserClock.BrowserClock,
-    url: Option.Option<string> = Option.none()
+    url: Option.Option<string> = Option.none(),
+    preset: Diagnostics.Preset = "strict"
   ) {
     this.name = name
     this.id = id
     this.budget = budget
     this.clock = clock
     this.url = url
+    this.preset = preset
   }
 
   /** Active writes have no reply yet; merely running steps do not hold an overlap open. */
@@ -387,11 +391,35 @@ export class Record implements Operation.Operation {
   /**
    * A call the browser left unanswered at the deadline `at`: its `Timeout`'s hint, which this operation's and its
    * enclosing operations' `Timeout`s take where their callers give none. An enclosing operation with a later deadline
-   * didn't end with the call, so it takes the hint only at its own deadline.
+   * didn't end with the call, so it takes the hint only at its own deadline. A hint in both presets keeps both, so
+   * an enclosing operation's `Timeout` takes the rendering for its own preset (`preset`), in its hint and message.
    */
-  noteUnanswered(hint: string, at: MonotonicInstant.MonotonicInstant = this.budget.at): void {
+  noteUnanswered(hint: TimeoutHint, at: MonotonicInstant.MonotonicInstant = this.budget.at): void {
     if (at >= this.budget.at) this.unanswered = { hint, at }
     for (const parent of this.parents) parent.noteUnanswered(hint, at)
+  }
+
+  /**
+   * Runs `self` with `describe` saying what the operation waits on meanwhile: a bounded adapter call that times out
+   * in it takes the hint `describe` returns at the deadline, where it returns one, in place of the call's own, which
+   * can say only which command went unanswered.
+   */
+  waitingOn<A, E, R>(describe: () => TimeoutHint, self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
+    // In the fiber's context, so only `self` and the fibers it forks see it, and nothing has to restore it
+    return Effect.flatMap(
+      Effect.service(WaitingOn),
+      (waiting) => Effect.provideService(self, WaitingOn, new Map(waiting).set(this, describe))
+    )
+  }
+
+  /**
+   * The hint of a call that timed out in the current fiber: what this operation said it waits on there
+   * (`waitingOn`), or else `own`.
+   */
+  described(own: TimeoutHint): TimeoutHint {
+    const fiber = Fiber.getCurrent()
+    const said = fiber === undefined ? undefined : fiber.getRef(WaitingOn).get(this)?.()
+    return said === undefined || (Option.isOption(said) && Option.isNone(said)) ? own : said
   }
 
   /** Records or clears a pending-navigation timeout hint on this operation alone. */
@@ -464,7 +492,14 @@ export class Record implements Operation.Operation {
    * doing: an event wait's `waitingForEvent`. Its hint is `hint`, or, where that is `None`, the hint of a call the
    * browser left unanswered at the deadline (`noteUnanswered`), which says what the operation was waiting on.
    */
-  timeout(hint: TimeoutHint, phase?: Phase): Deadline.Timeout {
+  timeout(given: TimeoutHint, phase?: Phase): Deadline.Timeout {
+    // A hint noted from a step renders under this operation's own preset, which may be stricter than the step's
+    const noted = this.unanswered?.hint
+    const hint: TimeoutHint = "preset" in given || Option.isSome(given) || noted === undefined
+      ? given
+      : "preset" in noted
+      ? { preset: this.preset, values: noted.values }
+      : noted
     const last = Option.fromNullishOr(this.history.at(-1))
     const timeout = new Deadline.Timeout({
       operation: this.name,
@@ -472,9 +507,7 @@ export class Record implements Operation.Operation {
       budget: this.budget.budget,
       last,
       history: [...this.history],
-      hint: "preset" in hint
-        ? Option.some(hint.values[hint.preset])
-        : Option.orElse(hint, () => Option.fromUndefinedOr(this.unanswered?.hint)),
+      hint: "preset" in hint ? Option.some(hint.values[hint.preset]) : hint,
       url: this.url,
       diagnostics: this.diagnostics()
     })
@@ -607,6 +640,12 @@ export const diagnosticsNow = (): Diagnostics.Diagnostics => {
 /** The id of the operation running in the current fiber, or, outside any operation, one of its own. */
 export const idNow = (): Diagnostics.OperationId => running()?.id ?? operationId()
 
+/** What each operation said the current fiber waits on, by its record (`Record.waitingOn`). */
+const WaitingOn = Context.Reference<ReadonlyMap<Record, () => TimeoutHint>>(
+  "@usestrider/browser/internal/Operation/WaitingOn",
+  { defaultValue: () => new Map() }
+)
+
 /** The record `Operation.Current` holds in the current fiber, read where no effect runs. */
 const running = (): Record | undefined => {
   const fiber = Fiber.getCurrent()
@@ -628,10 +667,9 @@ export const start = (name: string, attributes?: Spans.Options["attributes"]): E
   Effect.gen(function*() {
     const clock = yield* Effect.service(BrowserClock.CurrentClock)
     const full = attributes?.["url.full"]
-    const url = typeof full === "string"
-      ? Option.some(Spans.redactUrl(full, yield* Diagnostics.CurrentPreset))
-      : Option.none()
-    return new Record(name, operationId(), yield* budget, clock, url)
+    const preset = yield* Diagnostics.CurrentPreset
+    const url = typeof full === "string" ? Option.some(Spans.redactUrl(full, preset)) : Option.none()
+    return new Record(name, operationId(), yield* budget, clock, url, preset)
   })
 
 /**
