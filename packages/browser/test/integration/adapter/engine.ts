@@ -5112,6 +5112,56 @@ i::before {
             )
           }), timeout)
 
+        it.effect("an editor gives its text to another element that references it and keeps its own hint", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div data-t contenteditable id="editor" aria-placeholder="Hint" title="Tip">Value</div>
+<button data-t aria-labelledby="editor">Fallback</button><input aria-describedby="editor">
+<div contenteditable id="empty" aria-placeholder="Hint" title="Tip"></div>
+<button data-t aria-labelledby="empty">Fallback</button>
+<div data-t contenteditable id="self" aria-labelledby="self suffix" aria-placeholder="Hint">Value</div>
+<span id="suffix">Suffix</span>`
+            )
+            const names = namesOf(yield* send(marked))
+            const descriptions = count(
+              yield* send({
+                op: "count",
+                steps: [{ ...role("textbox"), description: text("Value", true) }]
+              })
+            )
+            assert.deepStrictEqual({ names, descriptions }, {
+              names: ["Hint", "Value", "Fallback", "Hint Suffix"],
+              descriptions: 1
+            })
+          }), timeout)
+
+        it.effect("snapshots and name assertions use the exposed name for editable paragraphs", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div contenteditable><div id="nested" contenteditable role="paragraph" title="Tip">Value</div>
+<div id="focusable" contenteditable role="paragraph" tabindex="0" title="Tip">Value</div></div>
+<img id="image" contenteditable role="paragraph" alt="Alt" aria-placeholder="Hint"
+src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
+            )
+            const names = []
+            for (const [selector, expected] of [["#nested", ""], ["#focusable", "Tip"], ["#image", "Hint"]] as const) {
+              const steps = [{ _tag: "Css", selector }] as const
+              const snapshot = yield* send({ op: "snapshot", steps, interactivity: false, depth: null })
+              assert(snapshot._tag === "Snapshot")
+              const check = yield* send({
+                op: "expect",
+                steps,
+                cap: 0,
+                expectation: { _tag: "AccessibleName", expected: text(expected, true), ignoreCase: false }
+              })
+              assert(check._tag === "Expected")
+              names.push([snapshot.root.name._tag === "None" ? "" : snapshot.root.name.value, check.observed])
+            }
+            assert.deepStrictEqual(names, [["", ""], ["Tip", "Tip"], ["Hint", "Hint"]])
+          }), timeout)
+
         it.effect("an implicit generic role takes an author's name, and an explicit one doesn't", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
