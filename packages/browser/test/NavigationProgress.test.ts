@@ -5,7 +5,7 @@ import {
   NetworkRequest,
   NetworkResponse,
   type PageNavigation,
-  type Target,
+  Target,
   type Url,
   type UserContext
 } from "@usestrider/browser"
@@ -127,6 +127,34 @@ describe("a navigation's progress", () => {
       yield* fold.forget(navigation)
       assert.isTrue(Option.isNone(fold.progress(navigation)))
     }))
+})
+
+describe("a navigable's latest navigation", () => {
+  it.effect("is the latest a request, a pause or a start named in it, until it goes", () =>
+    Effect.gen(function*() {
+      const fold = yield* setup
+      assert.isTrue(Option.isNone(fold.latestNavigation(page)))
+      // A request can name its navigation before the browser reports the navigation's start
+      yield* fold.sink({ _tag: "RequestSent", request: request("a.0", "https://example.com/a") })
+      assert.deepStrictEqual(fold.latestNavigation(page), Option.some(navigation))
+      const next = "next" as PageNavigation.Id
+      yield* fold.sink({
+        _tag: "NavigationStarted",
+        navigation: next,
+        navigable: page,
+        url: "https://example.com/b" as Url.Url,
+        initiatedAs: "crossDocument",
+        sameDocument: false
+      })
+      assert.deepStrictEqual(fold.latestNavigation(page), Option.some(next))
+      yield* fold.sink({
+        _tag: "NavigableRemoved",
+        navigable: page,
+        reason: new Target.PageClosed({ by: "command" }),
+        evidence: "test"
+      })
+      assert.isTrue(Option.isNone(fold.latestNavigation(page)))
+    }).pipe(Effect.provideService(BrowserClock.CurrentClock, clock)))
 })
 
 describe("a navigation's timeout hint", () => {
