@@ -15,7 +15,7 @@ import * as Stream from "effect/Stream"
 import type * as FilePath from "../FilePath.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import { now } from "./adapter.ts"
-import { absoluteOn, basename, dirname, hostRules, trimEnd } from "./paths.ts"
+import { absoluteOn, basename, dirname, fullyQualified, hostRules, trimEnd } from "./paths.ts"
 import type * as Runtime from "./runtime.ts"
 
 /** The monotonic clock, anchored to wall time when a recording starts. */
@@ -45,22 +45,26 @@ export interface WriteFailure {
 }
 
 /**
- * An output path, absolute. With Effect's `Path`, every path is resolved with it, an absolute one included, so a
- * Windows path rooted at `\` gets the current drive as a relative one does, and two output paths compare alike.
- * Without it, an absolute path by the host's rules is returned as given, and a relative one is refused. On POSIX,
- * `C:\trace.zip` is a relative name.
+ * An output path, absolute. A path fully qualified by the host's rules is returned as given: on POSIX, one that
+ * starts at `/`; on Windows, one at a drive's root (`C:\`) or a UNC share (`\\server\share`). Its `..` is left for
+ * the file system, which on POSIX follows a symbolic link before it applies `..`. With Effect's `Path`, any other
+ * path is resolved with it, so a Windows path rooted at `\` gets the current drive. Without it, a path absolute by
+ * the host's rules is returned as given, and a relative one is refused. On POSIX, `C:\trace.zip` is a relative name.
  */
 export const resolve = (
   runtime: Runtime.Runtime,
   path: FilePath.Local | string
-): Effect.Effect<FilePath.Local, WriteFailure> =>
-  Option.match(runtime.path, {
+): Effect.Effect<FilePath.Local, WriteFailure> => {
+  const rules = hostRules(runtime.path)
+  if (fullyQualified(path, rules)) return Effect.succeed(path as FilePath.Local)
+  return Option.match(runtime.path, {
     onNone: () =>
-      absoluteOn(path, hostRules(runtime.path))
+      absoluteOn(path, rules)
         ? Effect.succeed(path as FilePath.Local)
         : Effect.fail({ path, hint: "The path is relative, and the browser's layer was built without Effect's Path" }),
     onSome: (paths) => Effect.succeed(paths.resolve(path) as FilePath.Local)
   })
+}
 
 /**
  * A path as the file system has it, its symbolic links followed: the real path of the part of it that exists,

@@ -64,6 +64,24 @@ describe("Paths.absoluteOn", () => {
   })
 })
 
+describe("Paths.fullyQualified", () => {
+  it("reads a POSIX path from / as fully qualified, its .. included", () => {
+    assert.isTrue(Paths.fullyQualified("/tmp/latest/../trace.zip", "posix"))
+    assert.isFalse(Paths.fullyQualified("trace.zip", "posix"))
+    assert.isFalse(Paths.fullyQualified("\\\\server\\share\\trace.zip", "posix"))
+    assert.isFalse(Paths.fullyQualified("C:\\trace.zip", "posix"))
+  })
+
+  it("reads a Windows drive root or UNC share as fully qualified, and a current-drive root as not", () => {
+    assert.isTrue(Paths.fullyQualified("C:\\work\\trace.zip", "win32"))
+    assert.isTrue(Paths.fullyQualified("c:/work/trace.zip", "win32"))
+    assert.isTrue(Paths.fullyQualified("\\\\server\\share\\trace.zip", "win32"))
+    assert.isFalse(Paths.fullyQualified("\\work\\bodies", "win32"))
+    assert.isFalse(Paths.fullyQualified("C:work", "win32"))
+    assert.isFalse(Paths.fullyQualified("work", "win32"))
+  })
+})
+
 describe("Paths.within", () => {
   it("refuses a path outside a POSIX directory whose name holds a backslash", () => {
     assert.strictEqual(Paths.within("/tmp/a\\b", "/tmp/a/b/c", "posix"), undefined)
