@@ -1,4 +1,5 @@
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem"
+import * as NodePath from "@effect/platform-node/NodePath"
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
 import { Browser, ConsoleMessage, Diagnostics, Trace, UncaughtException, Url } from "@usestrider/browser"
@@ -18,6 +19,7 @@ import type * as FilePath from "../src/FilePath.ts"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as Events from "../src/internal/events.ts"
 import * as Handles from "../src/internal/handles.ts"
+import * as Paths from "../src/internal/paths.ts"
 import * as Recordings from "../src/internal/recordings.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
 
@@ -557,6 +559,18 @@ describe("Recordings.writeStream", () => {
 })
 
 describe("Recordings.resolve", () => {
+  it.effect("keeps a current-drive resourcesDir beside a relative Windows HAR", () =>
+    Effect.gen(function*() {
+      const fs = yield* FileSystem.FileSystem
+      const win32 = yield* Path.Path
+      const path = { ...win32, resolve: (...parts: Array<string>) => win32.resolve("C:\\work", ...parts) }
+      const host = { ...runtime(fs), path: Option.some(path) }
+      const har = yield* Recordings.resolve(host, "cart.har")
+      const resources = yield* Recordings.resolve(host, "\\work\\bodies")
+      const rules = Paths.hostRules(host.path)
+      assert.strictEqual(Paths.within(Paths.dirname(har, rules), resources, rules), "bodies")
+    }).pipe(Effect.provide(Layer.merge(NodeFileSystem.layer, NodePath.layerWin32))))
+
   it.effect.skipIf(process.platform === "win32")(
     "resolves a drive-looking POSIX filename against the host directory",
     () =>
