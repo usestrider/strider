@@ -259,13 +259,19 @@ describe("connecting to a Chromium that has a service worker", () => {
         ])
         const event = Option.getOrThrow(yield* Stream.runHead(attaches).pipe(Effect.timeout("5 seconds")))
         assert.isTrue(event.waitingForDebugger)
+        // DevTools clients can name their setup script for the Sources panel before allowing startup.
+        const workerSession = yield* client.session(event.sessionId)
+        const setup = yield* Runtime.evaluate({
+          expression: "self.setupComplete = () => true\n//# sourceURL=debugger-setup.js"
+        }).pipe(Protocol.on(workerSession), Effect.timeout("2 seconds"))
+        assert.isUndefined(setup.exceptionDetails)
         const connecting = yield* Layer.build(Chromium.layerConnect(endpoint)).pipe(Effect.forkScoped)
         const readyWithin = (ms: number) =>
           inPage(
             `Promise.race([navigator.serviceWorker.ready.then(() => 'ready'), new Promise(r => setTimeout(() => r('waiting'), ${ms}))])`
           )
         assert.strictEqual(yield* readyWithin(1000), "waiting", "connecting ran the worker its other client holds")
-        yield* Runtime.runIfWaitingForDebugger().pipe(Protocol.on(yield* client.session(event.sessionId)))
+        yield* Runtime.runIfWaitingForDebugger().pipe(Protocol.on(workerSession))
         assert.strictEqual(yield* readyWithin(5000), "ready", "the service worker never activated")
         const browser = Context.get(yield* Fiber.join(connecting).pipe(Effect.timeout("5 seconds")), Browser.Browser)
         assert.lengthOf(yield* browser.defaultContext.workers, 1, "the connection lists it")
