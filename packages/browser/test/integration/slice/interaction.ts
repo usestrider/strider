@@ -1536,6 +1536,27 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }), timeout)
       }
 
+      it.effect(
+        "delivers a synthetic drop at the checked centre of a partly visible target",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="source" draggable="true" style="position:fixed;left:100px">Drag</button>
+            <div id="target" style="position:fixed;left:-60px;top:10px;width:100px;height:40px"
+              ondragover="event.preventDefault()" ondrop="this.textContent = event.clientX"></div>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const target = page.locator("#target")
+              yield* page.locator("#source").dragTo(target, { html: "synthetic" })
+              // The visible part spans [0, 40), so its centre is 20.
+              assert.strictEqual(yield* target.readText, "20")
+            }))
+          }),
+        timeout
+      )
+
       for (const mode of ["wholly covered", "explicit covered", "disabled pointer checks", "drag target"] as const) {
         it.effect(`preserves ${mode} through parent coverage`, () =>
           Effect.gen(function*() {
