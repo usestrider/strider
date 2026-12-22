@@ -300,7 +300,7 @@ declare const newPage: (options?: UserContext.Options | undefined) => Effect<Pag
 declare const newContext: (options?: UserContext.Options | undefined) => Effect<UserContext.UserContext, UserContext.UserContextError, Browser | Scope>
 
 // Deadline: dual combinators over any effect
-declare const within: Dual<Duration.Input, Reason.InvalidInput>              // one deadline for everything inside, shared; nesting can only shorten it
+declare const within: Dual<Duration.Input, Reason.InvalidInput>              // one deadline for the Strider calls inside, shared; nesting can only shorten it
 declare const withDefaultBudget: Dual<Duration.Input, Reason.InvalidInput>   // what an operation gets when no deadline encloses it; 30 seconds unless set
 declare const remaining: Effect<Option<Duration>>       // time left before the enclosing deadline
 declare const CurrentDeadline: Context.Reference<Option<MonotonicInstant>>   // read freely; set only through within

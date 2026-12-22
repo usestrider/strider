@@ -15,7 +15,8 @@ another is a step of it. An operation has one deadline for everything it does, f
 input to confirming the result. Without one around it, it gets the default budget, 30 seconds. Launching a browser
 is an operation too, `Browser.launch`, so a launch layer built under a deadline has that deadline.
 
-`Deadline.within` sets one deadline for everything inside, shared rather than per step:
+`Deadline.within` sets one deadline for the operations and event waits inside it, shared rather than per step. Other
+effects inside, such as `Deferred.await` or `Effect.sleep`, don't stop at it; bound those with `Effect.timeout`:
 
 ```ts
 import { Deadline, Expect, Page } from "@usestrider/browser"

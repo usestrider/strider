@@ -57,8 +57,9 @@ const readBudget = (input: Duration.Input) =>
  * An event wait takes the deadline in force where it subscribes, at `next`, not where it is awaited. Put
  * `within` around `next` to give a wait its own budget.
  *
- * Only Strider's operations and event waits read the deadline. Other effects inside, such as `Deferred.await`,
- * `Fiber.join` or `Effect.sleep`, run as long as they take; bound them with `Effect.timeout`.
+ * Only Strider's operations and the event waits subscribed inside enforce the deadline. Other effects inside, such
+ * as `Deferred.await`, `Fiber.join` or `Effect.sleep`, run as long as they take, even after it passes; bound them with
+ * `Effect.timeout`. Code inside can still read the time left with `remaining`.
  *
  * **Example** (A shared budget for a checkout)
  *
