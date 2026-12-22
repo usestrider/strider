@@ -34,6 +34,12 @@ const serve = Effect.acquireRelease(
         response.end()
         return
       }
+      // Only a declaration at its top level, so it has nowhere there to pause before
+      if (request.url === "/declarations-sw.js") {
+        response.writeHead(200, { "content-type": "text/javascript" })
+        response.end("function declared() {}")
+        return
+      }
       if (request.url === "/shared.js") {
         response.writeHead(200, { "content-type": "text/javascript" })
         response.end("onconnect = event => event.ports[0].postMessage('ready')")
@@ -229,7 +235,8 @@ describe("connecting to a Chromium that has a service worker", () => {
   )
 
   // Strider's page sessions place no hold on a service worker that exists before Strider connects, so connecting
-  // leaves another client's hold on it alone
+  // leaves another client's hold on it alone. Once that client resumes it, the worker starts, and Strider still lets
+  // go of it once it's unregistered. The named setup script's worker has no top-level statement to pause before, and starts with no listener.
   for (const named of [false, true]) {
     it.live(
       named
@@ -261,7 +268,9 @@ describe("connecting to a Chromium that has a service worker", () => {
             { method: "Page.navigate", params: { url: origin }, session: true, until: "Page.loadEventFired" },
             {
               method: "Runtime.evaluate",
-              params: { expression: "void navigator.serviceWorker.register('/sw.js')" },
+              params: {
+                expression: `void navigator.serviceWorker.register('${named ? "/declarations-sw.js" : "/sw.js"}')`
+              },
               session: true
             }
           ])
@@ -303,7 +312,8 @@ describe("connecting to a Chromium that has a service worker", () => {
             ),
             Browser.Browser
           )
-          assert.lengthOf(yield* browser.defaultContext.workers, 1, "the connection lists it")
+          const workers = yield* browser.defaultContext.workers
+          assert.lengthOf(workers, 1, "the connection lists it")
           assert.strictEqual(workerSessions.size, 1, "Strider attached the service worker")
           assert.deepStrictEqual(
             resumed.filter((session) => workerSessions.has(session)),
@@ -322,6 +332,16 @@ describe("connecting to a Chromium that has a service worker", () => {
             afterResume,
             "ready",
             "the service worker never activated once its other client resumed it"
+          )
+          // Chromium keeps a worker any session is attached to, so the other client lets go first
+          yield* Target.detachFromTarget({ sessionId: event.sessionId }).pipe(Protocol.on(client.browser))
+          assert.isTrue(
+            yield* inPage("navigator.serviceWorker.getRegistration().then(r => r.unregister())"),
+            "the service worker was unregistered"
+          )
+          assert(
+            Option.isSome(yield* workers[0]!.closed.pipe(Effect.timeoutOption("5 seconds"))),
+            "the unregistered service worker its other client held is still running"
           )
         }).pipe(
           Effect.scoped,
