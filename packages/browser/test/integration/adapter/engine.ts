@@ -5134,7 +5134,10 @@ i::before {
 <button data-t><span role="textbox">A<span hidden>X</span></span></button>
 <button data-t><span contenteditable aria-labelledby="suffix">A</span></button>
 <span contenteditable role="slider" aria-valuenow="42" id="editable-slider">A</span>
-<button data-t aria-labelledby="editable-slider">Fallback</button>`
+<button data-t aria-labelledby="editable-slider">Fallback</button>
+<button data-t><span contenteditable aria-label="Own">A</span></button>
+<button data-t><span contenteditable role="img" id="editable-img">A<span hidden>X</span></span></button>
+<button data-t aria-labelledby="editable-img">Fallback</button>`
             )
             const names = namesOf(yield* send(marked))
             const descriptions = count(
@@ -5155,6 +5158,9 @@ i::before {
                 "AB",
                 "Editor label Suffix",
                 "Value",
+                "A",
+                "A",
+                "A",
                 "A",
                 "A",
                 "A",
