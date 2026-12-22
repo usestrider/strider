@@ -8793,6 +8793,33 @@ describe("CdpAdapter headers of a document response", () => {
     }
   }
 
+  // The page's own fetch has its ExtraInfo on the page's session, so a loss there releases it
+  for (const when of ["before", "after"] as const) {
+    it.effect(`releases a page's own held fetch response when its session lost events ${when} its load ended`, () =>
+      Effect.gen(function*() {
+        const { facts, state, target } = yield* withPage()
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const event = { state, target, received: 0 }
+        handlers.apply(
+          "Network.requestWillBeSent",
+          { ...sent(landed.response.url), loaderId: "", frameId: undefined },
+          event
+        )
+        handlers.apply("Network.responseReceived", { ...landed, loaderId: "", frameId: undefined }, event)
+        if (when === "before") Targets.lost(state, target.session)
+        handlers.apply("Network.loadingFinished", { ...finished, requestId: "R1" }, event)
+        if (when === "after") {
+          // Its load's end alone doesn't release it: it waits for its ExtraInfo
+          assert.strictEqual(state.held.size, 1)
+          Targets.lost(state, target.session)
+        }
+        yield* state.buffer.flush
+        assert.deepStrictEqual(tags(facts), ["ResponseReceived", "RequestFinished"])
+        assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], undefined)
+        assert.strictEqual(state.held.size, 0)
+      }).pipe(Effect.scoped))
+  }
+
   it.effect("gives a subresource its Set-Cookie when the ExtraInfo comes after its load fails", () =>
     Effect.gen(function*() {
       const { apply, commit, facts, state } = yield* pendingDocument()
