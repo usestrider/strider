@@ -30,6 +30,7 @@ import {
   type Event,
   type HeldChallenge,
   isChallengeResponse,
+  type NavigableEntry,
   navigableOf,
   networkContextOf,
   type ObligationEntry,
@@ -54,11 +55,12 @@ export const requestSnapshot = (
     url: Urls.reportedSent(params.request.url),
     ...HeaderFields.of(fieldsOf(params.request.headers)),
     resourceType: resourceType(params.request),
-    initiator: request.navigable === undefined
+    // As the hop's `network.beforeRequestSent` attributed it
+    initiator: request.hopNavigable === undefined
       ? { _tag: "Unattributed" }
       : {
         _tag: "Document",
-        navigable: request.navigable.id,
+        navigable: request.hopNavigable.id,
         navigation: Option.fromUndefinedOr(request.navigation?.id)
       },
     cause: request.cause,
@@ -67,20 +69,31 @@ export const requestSnapshot = (
   })
 
 /**
- * Where a paused request whose initiator names no frame paused, so its routes decide it: the page of the frame it
- * started in, while that page is open, as for a keepalive request's redirect after its iframe was removed; else its
- * context.
+ * Where a paused request belongs, for its routes and its owner alike: the navigable it was blocked in, while Strider
+ * knows it; else the page of the frame it started in, while that page is open, as for a keepalive request's redirect
+ * after its iframe was removed; else its context. `owner` names that page or context for the fold when the request's
+ * initiator names no frame Strider still knows.
  */
 const pausedIn = (
   state: State,
   request: NetworkRequest.NetworkRequest,
+  blockedIn: NavigableEntry | undefined,
   entry: RequestEntry | undefined,
   context: ContextEntry | undefined
-): { readonly page?: L1Target.NavigableId; readonly context?: UserContext.Id } => {
-  if (request.initiator._tag !== "Unattributed") return {}
-  const page = entry?.navigable?.page
-  if (page !== undefined && navigableOf(state, page.bidi) === page) return { page: page.id }
-  return context === undefined ? {} : { context: context.id }
+): {
+  readonly where: Declarations.Placement | undefined
+  readonly owner: { readonly page?: L1Target.NavigableId; readonly context?: UserContext.Id }
+} => {
+  const live = (navigable: NavigableEntry | undefined): navigable is NavigableEntry =>
+    navigable !== undefined && navigableOf(state, navigable.bidi) === navigable
+  const started = entry?.navigable?.page
+  const base = live(blockedIn) ? blockedIn : live(started) ? started : undefined
+  const where = base !== undefined ? placement(base) : context === undefined ? undefined : { context: context.id }
+  if (request.initiator._tag === "Document" && live(entry?.hopNavigable)) return { where, owner: {} }
+  return {
+    where,
+    owner: base !== undefined ? { page: base.page.id } : context === undefined ? {} : { context: context.id }
+  }
 }
 
 /** Continues a paused request as if nothing had paused it. */
@@ -111,10 +124,9 @@ export const pause = (
   authSource?: "server" | "proxy",
   preFacts?: ReadonlyArray<Adapter.Fact>
 ): boolean => {
-  const navigable = navigableOf(state, params.context)
-  const where = navigable === undefined ? undefined : placement(navigable)
   const entry = state.requests.get(params.request.request)
   const context = networkContextOf(state, params, entry)
+  const { owner, where } = pausedIn(state, request, navigableOf(state, params.context), entry, context)
   const wanted = [...state.intercepts.values()].some((intercept) =>
     (params.intercepts ?? []).includes(intercept.bidi) && intercept.phases.includes(phase) &&
     (where === undefined
@@ -170,7 +182,7 @@ export const pause = (
         ...request,
         ...HeaderFields.of(HeaderFields.fieldsOf(Kit.applyHeaderChange(carried, headersOf(params.request.headers))))
       }),
-      ...pausedIn(state, request, entry, context),
+      ...owner,
       phase,
       response,
       authSource,

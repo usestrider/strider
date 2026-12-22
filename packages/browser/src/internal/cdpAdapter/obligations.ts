@@ -14,6 +14,8 @@ import * as Runtime from "../../cdp/Runtime.ts"
 import * as NetworkRequest from "../../NetworkRequest.ts"
 import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
+import type * as L1Target from "../../Target.ts"
+import type * as UserContext from "../../UserContext.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as ContentCoding from "../contentCoding.ts"
@@ -166,11 +168,18 @@ const pausedRequest = (
   })
 
 /**
- * The page a paused request whose initiator names no frame paused in, so that page's routes decide it, as for a
- * redirect Chromium pauses after the frame that sent it was removed.
+ * Where a paused request whose initiator names no frame paused, so its routes decide it: its page, as for a redirect
+ * Chromium pauses after the frame that sent it was removed, or for a worker with no page, the worker's context.
  */
-const pausedIn = (request: NetworkRequest.NetworkRequest, target: TargetEntry) =>
-  request.initiator._tag === "Unattributed" && target.page !== undefined ? { page: target.page.id } : {}
+const pausedIn = (
+  state: State,
+  request: NetworkRequest.NetworkRequest,
+  target: TargetEntry
+): { readonly page?: L1Target.NavigableId; readonly context?: UserContext.Id } => {
+  if (request.initiator._tag !== "Unattributed") return {}
+  const where = placementOf(state, target)
+  return where === undefined ? {} : where.page !== undefined ? { page: where.page } : { context: where.context }
+}
 
 /** A hop's headers with the change it carries, as `Fetch.continueRequest` takes them. */
 const carriedHeaders = (change: Kit.HeaderChange, headers: Network.Headers) =>
@@ -464,7 +473,7 @@ const paused = (
     subject: {
       _tag: "PausedRequest",
       request: snapshot,
-      ...pausedIn(snapshot, target),
+      ...pausedIn(state, snapshot, target),
       phase,
       response: params.responseStatusCode === undefined
         ? Option.none()
@@ -582,7 +591,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         subject: {
           _tag: "PausedRequest",
           request: snapshot,
-          ...pausedIn(snapshot, target),
+          ...pausedIn(state, snapshot, target),
           phase: "auth",
           response: Option.none(),
           authSource: params.authChallenge.source === "Server" ? "server" : "proxy",

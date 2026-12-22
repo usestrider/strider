@@ -107,6 +107,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           wallTime: Kit.wallTime(params.timestamp),
           context,
           navigable: navigableOf(state, params.context),
+          hopNavigable: undefined,
           navigation: navigation !== undefined && resourceType(data) === "document" ? navigation : undefined,
           cause: Option.none(),
           finished: Deferred.makeUnsafe(),
@@ -135,6 +136,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         } else if (early.request === request) early.urls.add(Kit.normalize(data.url))
       }
       const navigable = navigableOf(state, params.context)
+      request.hopNavigable = navigable
       request.cause = Kit.requestCause(params.initiator, params.initiator?.stackTrace?.callFrames, 0)
       const snapshot = new NetworkRequest.NetworkRequest({
         hop: request.hop,
