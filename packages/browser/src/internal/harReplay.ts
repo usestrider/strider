@@ -22,7 +22,6 @@
 import * as Bytes from "effect/Bytes"
 import * as Effect from "effect/Effect"
 import * as Encoding from "effect/encoding/Base64"
-import * as Zip from "effect/encoding/Zip"
 import * as FileSystem from "effect/FileSystem"
 import * as Cookies from "effect/http/Cookies"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
@@ -60,6 +59,8 @@ const read = Effect.fnUntraced(function*(path: string) {
     // counted as the zip is read, since two entries of one name are one in `files`
     const names: Array<string> = []
     const hars: Array<Uint8Array> = []
+    // Effect marks Zip experimental: it loads here, on a zip's read, so programs that never read one don't load it
+    const Zip = yield* Effect.promise(() => import("effect/encoding/Zip"))
     yield* Stream.make(bytes).pipe(
       Stream.pipeThroughChannel(Zip.decode()),
       Stream.runForEach((entry) =>

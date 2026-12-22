@@ -9,6 +9,8 @@
 // - a project with only the packages and their peers installed imports every subpath under Node, type-checks an
 //   import of each with `moduleResolution: "nodenext"`, and runs `strider --help`, which, without its optional
 //   peer `@effect/platform-node`, says to install it.
+// - the entry points 1.0 keeps stable import with Effect's experimental `effect/encoding/Zip` unresolvable, without
+//   trying to resolve it, so a change to that module reaches only the operations that read or write an archive.
 // - `packages/cli`, the command to install globally, packs its bin and `LICENSE`, and is the one package with
 //   `dependencies`, the library and what the command runs on, so it runs under pnpm's isolated layout, as a global
 //   install lays it out, where the library's optional peer would otherwise never be linked. It also runs with Bun
@@ -72,6 +74,115 @@ const subpaths = (pkg, files) => {
   }
   return [...found].map(([key, target]) => ({ key, target }))
 }
+
+/**
+ * The entry points 1.0 keeps stable, by package: what must load without Effect's experimental `Zip`. Har, Ledger and
+ * Trace stay experimental, and so do the subpaths left out here.
+ */
+export const stableEntryPoints = {
+  "@usestrider/browser": [
+    ".",
+    ...[
+      "AriaPattern",
+      "AriaRole",
+      "AutoResolution",
+      "Binding",
+      "Browser",
+      "BrowserWorker",
+      "Capability",
+      "Condition",
+      "ConsoleMessage",
+      "CookieJar",
+      "Deadline",
+      "Declaration",
+      "Device",
+      "Diagnostics",
+      "Dialog",
+      "DialogClose",
+      "Download",
+      "Emulation",
+      "Expect",
+      "FileChooser",
+      "FileInput",
+      "FilePath",
+      "Frame",
+      "InitScript",
+      "JSHandle",
+      "Keyboard",
+      "LaunchProfile",
+      "Locator",
+      "MonotonicInstant",
+      "Mouse",
+      "NetworkConnection",
+      "NetworkRequest",
+      "NetworkRequestEnd",
+      "NetworkResponse",
+      "Operation",
+      "OriginStorage",
+      "Page",
+      "PageClock",
+      "PageLifecycle",
+      "PageNavigation",
+      "Pixels",
+      "Popup",
+      "Reason",
+      "Route",
+      "ScriptTag",
+      "Snapshot",
+      "StorageState",
+      "StyleTag",
+      "Subscription",
+      "Target",
+      "UncaughtException",
+      "Url",
+      "UserContext",
+      "VideoWriter",
+      "Watchable",
+      "WebAuthn",
+      "WebSocketObservation",
+      "WebSocketRoute"
+    ].map((module) => `./${module}`),
+    "./bidi/Bidi",
+    "./chromium/Chromium",
+    "./firefox/Firefox",
+    "./webkit/WebKit",
+    "./cli/CurrentSession",
+    "./cli/Segment",
+    "./protocol/SocketConnector",
+    "./test/TestRun"
+  ]
+}
+
+/** The experimental module the stable entry points must not load. */
+const experimentalZip = { specifier: "effect/encoding/Zip", file: /\/effect\/dist\/encoding\/Zip\.js$/ }
+
+// A module hook that refuses Zip, by its specifier or by the file another specifier resolves to, such as a barrel's
+// `./Zip.js` or a URL of the file with a query or hash, and records each attempt, one line each, in the file
+// `STRIDER_ZIP_ATTEMPTS` names. Node's synchronous hooks see `require` as well as `import`
+const zipRefusingHook = `import * as fs from "node:fs"
+import { registerHooks } from "node:module"
+const record = (attempt) => fs.appendFileSync(process.env.STRIDER_ZIP_ATTEMPTS, attempt + "\\n")
+const file = (url) => {
+  const parsed = new URL(url)
+  parsed.search = ""
+  parsed.hash = ""
+  return parsed.href
+}
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === ${JSON.stringify(experimentalZip.specifier)}) {
+      record(specifier + " from " + context.parentURL)
+      throw new Error("pack-check refuses " + specifier)
+    }
+    const resolved = nextResolve(specifier, context)
+    if (${experimentalZip.file}.test(file(resolved.url))) {
+      record(specifier + " (" + resolved.url + ") from " + context.parentURL)
+      throw new Error("pack-check refuses " + resolved.url)
+    }
+    return resolved
+  }
+})
+`
 
 const failures = []
 const fail = (message) => failures.push(message)
@@ -179,6 +290,74 @@ export const packCheck = (root) => {
     } catch (error) {
       const lines = String(error.stderr || error.message).trim().split("\n")
       fail(`importing the subpaths under Node:\n${lines.slice(0, 12).join("\n")}`)
+    }
+    // The stable entry points import, each in a Node of its own, with Zip refused and no attempt to resolve it
+    fs.writeFileSync(path.join(consumer, "zip-refusing-register.mjs"), zipRefusingHook)
+    const checkImport = (specifier) => {
+      const attempts = path.join(work, "zip-attempts")
+      fs.rmSync(attempts, { force: true })
+      let failed
+      try {
+        run("node", [
+          "--import",
+          "./zip-refusing-register.mjs",
+          "--input-type=module",
+          "-e",
+          `await import(${JSON.stringify(specifier)})`
+        ], {
+          cwd: consumer,
+          env: { ...process.env, STRIDER_ZIP_ATTEMPTS: attempts }
+        })
+      } catch (error) {
+        // The exit status decides; the output only describes it, as a thrown string has no "Error" in it
+        const lines = String(error.stderr || error.message).trim().split("\n").filter((line) => line.trim() !== "")
+        failed = lines.find((line) => /Error/.test(line)) ?? lines.at(-1) ?? `exit status ${error.status}`
+      }
+      const tried = fs.existsSync(attempts) ? fs.readFileSync(attempts, "utf8").trim().split("\n") : []
+      if (tried.length > 0) return `${specifier}: ${tried.length} attempt(s), first ${tried[0]}`
+      if (failed !== undefined) return `${specifier}: failed to import: ${failed}`
+    }
+
+    // Exercise the guard in the installed consumer, including module loads initiated by a dependency.
+    for (
+      const [name, source] of [
+        ["import-zip", "await import(\"effect/encoding/Zip\")"],
+        ["encoding-barrel", "await import(\"effect/encoding\")"],
+        [
+          "require-zip",
+          "import { createRequire } from \"node:module\"; createRequire(import.meta.url)(\"effect/encoding/Zip\")"
+        ],
+        ["zip-url", "await import(new URL(\"./Zip.js?copy#instance\", import.meta.resolve(\"effect/encoding\")))"]
+      ]
+    ) {
+      const fixture = `./${name}.mjs`
+      const completed = `${name}.loaded`
+      fs.writeFileSync(
+        path.join(consumer, fixture),
+        `import { writeFileSync } from "node:fs"\n${source}\nwriteFileSync(${JSON.stringify(completed)}, "")\n`
+      )
+      if (!checkImport(fixture)?.includes("attempt(s)")) fail(`Zip guard missed ${name}`)
+      if (fs.existsSync(path.join(consumer, completed))) fail(`Zip guard allowed ${name} to load Zip`)
+    }
+    fs.writeFileSync(path.join(consumer, "rejected.mjs"), "throw \"module unavailable\"")
+    if (checkImport("./rejected.mjs") === undefined) fail("Zip guard accepted an import that threw a string")
+
+    const loadedZip = []
+    for (const [name, entries] of Object.entries(stableEntryPoints)) {
+      if (!packed.some((each) => each.name === name)) {
+        fail(`${name}: has stable entry points listed but isn't packed`)
+        continue
+      }
+      for (const entry of entries) {
+        const specifier = entry === "." ? name : `${name}/${entry.slice(2)}`
+        const failure = checkImport(specifier)
+        if (failure !== undefined) loadedZip.push(failure)
+      }
+    }
+    if (loadedZip.length > 0) {
+      fail(
+        `stable entry points that load ${experimentalZip.specifier}, or fail without it:\n  ${loadedZip.join("\n  ")}`
+      )
     }
     fs.writeFileSync(path.join(consumer, "imports.ts"), fs.readFileSync(path.join(consumer, "imports.mjs"), "utf8"))
     fs.writeFileSync(

@@ -68,6 +68,10 @@ const setup = (body: unknown, grant: Option.Option<Access.Grant> = Option.none()
 const bytes = (text: string) => ({ _tag: "Bytes", bytes: new TextEncoder().encode(text) })
 
 describe("Request body subscriptions", () => {
+  it("exposes the target, filter and predicate arity for both subscriptions", () => {
+    assert.deepStrictEqual([NetworkRequest.next.length, NetworkRequest.stream.length], [3, 3])
+  })
+
   it.live("collects before returning, decodes before any response and owns the result after scope closure", () =>
     Effect.gen(function*() {
       const world = setup(bytes("hello"))
