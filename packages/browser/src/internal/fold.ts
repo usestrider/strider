@@ -156,7 +156,13 @@ export interface Fold {
     route: Model.RouteEntry
   ) => Effect.Effect<void, never, Scope.Scope>
   readonly grant: (context: Model.ContextEntry, grant: Model.GrantEntry) => Effect.Effect<void, never, Scope.Scope>
+  /**
+   * Gives a page its owner, and passes it on to the live popups the page opened that have none, and theirs, adding
+   * their releases to that scope as at a popup's addition.
+   */
   readonly own: (page: Model.PageEntry, scope: Scope.Scope) => Effect.Effect<void>
+  /** Gives a page its owner and nothing else: a transfer moves each of its pages itself. */
+  readonly reown: (page: Model.PageEntry, scope: Scope.Scope) => Effect.Effect<void>
   /** A handler's stay at the page's `beforeunload` prompt, which the browser accepted. */
   readonly stayed: (page: Model.PageEntry) => Effect.Effect<void>
   /** The page's open prompt, which nothing will decide: operations on the page fail with `PromptBlocking`. */
@@ -311,12 +317,15 @@ export const make = Effect.fnUntraced(function*(options: {
   // The popups whose opener the backend named before the model had it, by the opener's id: an attached browser can
   // list a popup before the page or frame that opened it
   const awaitingOpener = new Map<Target.NavigableId, Set<Model.PageEntry>>()
-  const resolveOpener = (id: Target.NavigableId, opener: Model.PageEntry) => {
-    const waiting = awaitingOpener.get(id)
-    if (waiting === undefined) return
-    awaitingOpener.delete(id)
-    for (const popup of waiting) popup.opener = opener
-  }
+  // The pages a page opened as popups, which are owned with their opener and reported on its popups; not the pages
+  // an attached browser already had, which name an opener too
+  const opened = new WeakSet<Model.PageEntry>()
+  // Crashed pages, by their id and their frames' ids, until their context ends: a popup the backend adds after its
+  // opener crashed still names it, and a crashed opener is given until its context ends
+  const crashed = new Map<Target.NavigableId, Model.PageEntry>()
+  // The page that opened a popup, by the opener id the backend gave: a live page, the page of a live frame, or a
+  // crashed page whose context lives
+  const openerOf = (id: Target.NavigableId) => pages.get(id) ?? frames.get(id) ?? crashed.get(id)
   const documents = new Map<Target.DocumentId, Model.DocumentEntry>()
   const navigations = NetworkIndex.bounded<PageNavigation.Id, Model.NavigationEntry>(maxNavigations)
   // A page's navigations and its frames', from their start to their end: where they went, for the event
@@ -866,7 +875,6 @@ export const make = Effect.fnUntraced(function*(options: {
     Target.NavigableId,
     {
       readonly entry: Model.PageEntry
-      readonly opener: Option.Option<Model.PageEntry>
       url: Url.Url
       failed: boolean
       readonly withheld: Array<() => void>
@@ -897,6 +905,50 @@ export const make = Effect.fnUntraced(function*(options: {
     }
   )
 
+  /**
+   * Links the popups waiting for the page or frame `id` to its page, `opener`. One the opener opened takes the
+   * opener's owner, as at its addition, and its release is added to that scope now if the popup is already
+   * published; a held one's is added when it is published.
+   */
+  const resolveOpener = Effect.fnUntraced(function*(id: Target.NavigableId, opener: Model.PageEntry) {
+    const waiting = awaitingOpener.get(id)
+    if (waiting === undefined) return
+    awaitingOpener.delete(id)
+    for (const popup of waiting) popup.opener = opener.asOpener
+    yield* passOwner(opener)
+  })
+
+  /**
+   * Passes a page's owner on to the live popups linked to it that it opened and that have none yet, and to theirs. A
+   * published popup's release is added to that scope now; a held one's is added when it is published.
+   */
+  const passOwner = Effect.fnUntraced(function*(from: Model.PageEntry) {
+    const owner = from.state.getUnsafe().owner
+    if (Option.isNone(owner)) return
+    const next = [from]
+    for (let page = next.pop(); page !== undefined; page = next.pop()) {
+      for (const popup of pages.values()) {
+        if (popup.opener?.page !== page) continue
+        if (!opened.has(popup) || Option.isSome(popup.state.getUnsafe().owner)) continue
+        yield* update(popup.state, (state) => ({ ...state, owner }))
+        if (!heldPages.has(popup.id)) {
+          // Forked, as in `publishPage`
+          yield* Scope.addFinalizer(owner.value, options.release(popup, owner.value)).pipe(Effect.forkIn(modelScope))
+        }
+        next.push(popup)
+      }
+    }
+  })
+
+  /**
+   * The live page a held popup is reported on when it is published or fails: the page it is linked to by then, which
+   * can have been reported after the popup.
+   */
+  const heldOpener = (entry: Model.PageEntry): Option.Option<Model.PageEntry> => {
+    const page = entry.opener?.page
+    return opened.has(entry) && page !== undefined && pages.get(page.id) === page ? Option.some(page) : Option.none()
+  }
+
   const endPage = Effect.fnUntraced(function*(page: Model.PageEntry, reason: Target.CloseReason) {
     if (page.contextEntry.timings !== undefined) {
       for (const hop of hops.values()) {
@@ -909,6 +961,10 @@ export const make = Effect.fnUntraced(function*(options: {
       }
     }
     pages.delete(page.id)
+    const crash = reason._tag === "PageCrashed"
+    if (crash) crashed.set(page.id, page)
+    // A page that ends other than by crashing is never given as an opener again
+    else page.asOpener.page = undefined
     page.contextEntry.storageSources?.origins.delete(page.id)
     if (page.opener === undefined && Option.isSome(page.openerId)) {
       const waiting = awaitingOpener.get(page.openerId.value)
@@ -928,6 +984,7 @@ export const make = Effect.fnUntraced(function*(options: {
       if (owner !== page) continue
       closing.add(frame)
       frames.delete(frame)
+      if (crash) crashed.set(frame, page)
       page.contextEntry.storageSources?.origins.delete(frame)
     }
     forgetProgress((navigable) => closing.has(navigable))
@@ -1009,6 +1066,12 @@ export const make = Effect.fnUntraced(function*(options: {
     entry.timings?.clear()
     entry.sizes?.clear()
     contexts.delete(entry.id)
+    // Its crashed pages are no longer given as openers
+    for (const [id, page] of crashed) {
+      if (page.contextEntry !== entry) continue
+      crashed.delete(id)
+      page.asOpener.page = undefined
+    }
     yield* update(contextList, (list) => list.filter((each) => each !== entry))
     for (const hop of hops.values()) {
       if (Option.isSome(hop.context) && hop.context.value === entry) Deferred.doneUnsafe(hop.sentKnown, Effect.void)
@@ -1132,8 +1195,15 @@ export const make = Effect.fnUntraced(function*(options: {
             ? Option.flatMap(fact.origin.opener, (id) => Option.fromNullishOr(pages.get(id)))
             : Option.none()
           const openerId = fact.origin._tag === "Created" ? Option.none<Target.NavigableId>() : fact.origin.opener
-          // Owned with its opener, released by the scope that acquired it (CONCEPTS.md §3)
-          const owner = Option.flatMap(opener, (page) => page.state.getUnsafe().owner)
+          // A popup a frame opened names that frame's page; one added after its opener crashed names the crashed
+          // page, though it isn't reported on that page's popups, which ended with it
+          const openerPage = Option.isSome(openerId) ? openerOf(openerId.value) : undefined
+          // Owned with its opener, released by the scope that acquired it (CONCEPTS.md §3), whichever of the
+          // opener's crash and the popup's addition the backend reported first
+          const ownable = fact.kind === "popup" && fact.origin._tag === "Opened"
+          const owner = ownable && openerPage !== undefined
+            ? openerPage.state.getUnsafe().owner
+            : Option.none<Scope.Scope>()
           const entry: Model.PageEntry = {
             execution: Execution.ordinary,
             id: fact.page,
@@ -1176,19 +1246,21 @@ export const make = Effect.fnUntraced(function*(options: {
               connection: Events.make(target, cap)
             },
             openerId,
-            // A popup a frame opened names that frame's page
-            opener: Option.isSome(openerId) ? pages.get(openerId.value) ?? frames.get(openerId.value) : undefined
+            opener: openerPage?.asOpener,
+            asOpener: { page: undefined }
           }
+          entry.asOpener.page = entry
+          if (ownable) opened.add(entry)
           pages.set(fact.page, entry)
           if (entry.opener === undefined && Option.isSome(openerId)) {
             const waiting = awaitingOpener.get(openerId.value)
             if (waiting === undefined) awaitingOpener.set(openerId.value, new Set([entry]))
             else waiting.add(entry)
           }
-          resolveOpener(fact.page, entry)
+          yield* resolveOpener(fact.page, entry)
           // Known at once, so the facts about it fold, but published only once it is ready when the backend says so
           if (fact.held === true) {
-            heldPages.set(fact.page, { entry, opener, url: fact.url, failed: false, withheld: [] })
+            heldPages.set(fact.page, { entry, url: fact.url, failed: false, withheld: [] })
           } else yield* publishPage(entry, opener, fact.url)
           return
         }
@@ -1197,7 +1269,7 @@ export const make = Effect.fnUntraced(function*(options: {
           if (held === undefined || held.failed) return
           heldPages.delete(fact.page)
           // Published before its events, so a caller woken by one finds the page in its context
-          yield* publishPage(held.entry, held.opener, held.url)
+          yield* publishPage(held.entry, heldOpener(held.entry), held.url)
           for (const release of held.withheld) release()
           return
         }
@@ -1209,8 +1281,9 @@ export const make = Effect.fnUntraced(function*(options: {
           if (held === undefined || held.failed) return
           held.failed = true
           held.withheld.length = 0
-          if (Option.isSome(held.opener)) {
-            Events.publish(held.opener.value.events.popup, {
+          const opener = heldOpener(held.entry)
+          if (Option.isSome(opener)) {
+            Events.publish(opener.value.events.popup, {
               page: held.entry,
               url: yield* cell(Option.none<Url.Url>()),
               failure: fact.description
@@ -1222,7 +1295,7 @@ export const make = Effect.fnUntraced(function*(options: {
           const page = pageOf(fact.page)
           if (Option.isNone(page)) return
           frames.set(fact.frame, page.value)
-          resolveOpener(fact.frame, page.value)
+          yield* resolveOpener(fact.frame, page.value)
           const frame: Model.FrameEntry = {
             id: fact.frame,
             parent: fact.parent,
@@ -1278,7 +1351,11 @@ export const make = Effect.fnUntraced(function*(options: {
         }
         case "NavigableRemoved": {
           const owner = frames.get(fact.navigable)
-          if (owner !== undefined) yield* removeFrame(owner, fact.navigable)
+          if (owner !== undefined) {
+            // A crash removes a page's frames before the page, so each is kept here, as `endPage` keeps the page
+            if (fact.reason._tag === "PageCrashed") crashed.set(fact.navigable, owner)
+            yield* removeFrame(owner, fact.navigable)
+          }
           const page = pages.get(fact.navigable)
           if (page !== undefined) yield* endPage(page, fact.reason)
           return
@@ -2052,7 +2129,13 @@ export const make = Effect.fnUntraced(function*(options: {
         update(context.state, (state) => ({ ...state, grants: [...state.grants, grant] })),
         update(context.state, (state) => ({ ...state, grants: state.grants.filter((each) => each !== grant) }))
       ),
-    own: (page, scope) => apply(update(page.state, (state) => ({ ...state, owner: Option.some(scope) }))),
+    own: (page, scope) =>
+      apply(
+        update(page.state, (state) => ({ ...state, owner: Option.some(scope) })).pipe(
+          Effect.andThen(passOwner(page))
+        )
+      ),
+    reown: (page, scope) => apply(update(page.state, (state) => ({ ...state, owner: Option.some(scope) }))),
     stayed: (page) => apply(update(page.state, (state) => ({ ...state, stayed: state.stayed + 1 }))),
     undecided: (page, prompt) =>
       apply(updateOpen(page, (open) =>

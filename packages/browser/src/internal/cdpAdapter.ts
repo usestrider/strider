@@ -346,6 +346,8 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
   ended: (session, reason) =>
     Effect.suspend(() => {
       if (session.key === undefined) {
+        // No popup attaches after the connection, so none can name a crashed page
+        state.crashedTargets.clear()
         for (const context of state.contexts.values()) context.proxy = undefined
         for (const target of state.targets.values()) {
           target.proxyAuth?.clear()
@@ -419,6 +421,7 @@ export const connect: (
     root = client.root
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
+        state.crashedTargets.clear()
         for (const context of state.contexts.values()) context.proxy = undefined
         for (const target of state.targets.values()) {
           target.proxyAuth?.clear()

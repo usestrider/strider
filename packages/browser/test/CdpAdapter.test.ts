@@ -31,10 +31,12 @@ import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import { TestClock } from "effect/testing"
 import * as Tracer from "effect/Tracer"
+import { vi } from "vitest"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as CdpAdapter from "../src/internal/cdpAdapter.ts"
+import * as CdpState from "../src/internal/cdpAdapter/state.ts"
 import * as Cleanup from "../src/internal/declarationCleanup.ts"
 import * as Fold from "../src/internal/fold.ts"
 import * as Handles from "../src/internal/handles.ts"
@@ -8111,7 +8113,7 @@ describe("CDP navigation of a tab attached while it loads", () => {
     ))
 })
 
-describe("CDP popup window size confirmation", () => {
+describe("CDP popup attachment", () => {
   const popupHarness = Effect.fn("popupHarness")(function*(
     ownership: "launched" | "attached",
     windows: Readonly<Record<string, { readonly windowId: number; readonly width: number; readonly height: number }>>,
@@ -8120,6 +8122,7 @@ describe("CDP popup window size confirmation", () => {
   ) {
     const browser = yield* makeBrowser
     const commands: Array<Sent> = []
+    const added: Array<Extract<Adapter.Fact, { readonly _tag: "PageAdded" }>> = []
     const ready = yield* Queue.unbounded<string>()
     const frames = new Map<string, { readonly id: string; readonly parentId?: string | undefined }>()
     const resumed = new Map<string, Deferred.Deferred<void>>()
@@ -8184,7 +8187,10 @@ describe("CDP popup window size confirmation", () => {
     }).pipe(Effect.forkScoped)
     const adapter = yield* CdpAdapter.connect(browser.transport, {
       ownership,
-      sink: (fact) => fact._tag === "PageReady" ? Queue.offer(ready, fact.page).pipe(Effect.asVoid) : Effect.void
+      sink: (fact) => {
+        if (fact._tag === "PageAdded") added.push(fact)
+        return fact._tag === "PageReady" ? Queue.offer(ready, fact.page).pipe(Effect.asVoid) : Effect.void
+      }
     })
     const attach = (sessionId: string, targetId: string, waitingForDebugger: boolean, openerId?: string) => {
       frames.set(sessionId, { id: targetId })
@@ -8238,8 +8244,43 @@ describe("CDP popup window size confirmation", () => {
       commands.filter((command) =>
         command.sessionId === sessionId && command.method === "Emulation.setDeviceMetricsOverride"
       ).map((command) => command.params)
-    return { adapter, browser, commands, attach, attachIframe, viewports }
+    return { adapter, browser, commands, attach, attachIframe, viewports, added }
   })
+
+  it.effect("reports the crashed opener's page id when the popup attaches after its session ends", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { added, attach, browser } = yield* popupHarness("launched", {})
+        const opener = yield* attach("S1", "T1", true)
+        yield* browser.receive({ method: "Inspector.targetCrashed", sessionId: "S1", params: {} })
+        yield* drain
+        const popup = yield* attach("S2", "T2", true, "T1")
+        const fact = added.find((each) => each.page === popup)
+        assert(fact?.origin._tag === "Opened")
+        assert.deepStrictEqual(fact.origin.opener, Option.some(opener))
+      }).pipe(Effect.scoped)
+    ))
+
+  it.effect("forgets crashed opener targets when the default context ends on disconnect", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const make = vi.spyOn(CdpState, "make")
+        try {
+          const { adapter, attach, browser } = yield* popupHarness("attached", {})
+          const state = make.mock.results[0]!.value as CdpState.State
+          yield* attach("S1", "T1", false)
+          yield* browser.receive({ method: "Inspector.targetCrashed", sessionId: "S1", params: {} })
+          yield* drain
+          assert.isTrue(state.crashedTargets.has("T1"))
+          yield* browser.lose("test disconnect")
+          yield* adapter.closed
+          yield* drain
+          assert.strictEqual(state.crashedTargets.size, 0)
+        } finally {
+          make.mockRestore()
+        }
+      }).pipe(Effect.scoped)
+    ))
 
   it.effect("keeps the context's viewport for a tab in the opener's own window after a matching blocked open", () =>
     Effect.gen(function*() {
@@ -8747,7 +8788,7 @@ describe("CDP popup window size confirmation", () => {
 })
 
 describe("CDP readiness with a stylesheet awaiting received headers", () => {
-  const navigations = ["goto(load)", "reload(domContentLoaded)", "goto(load) with missing headers"] as const
+  const navigations = ["goto(load)", "reload(domContentLoaded)", "goto(load) with headers after its failure"] as const
   const checkReadiness = (navigation: typeof navigations[number]) =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
@@ -8755,7 +8796,7 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
         const navigate = yield* Deferred.make<Sent>()
         const ready = yield* Queue.unbounded<void>()
         const reload = navigation === "reload(domContentLoaded)"
-        const missing = navigation === "goto(load) with missing headers"
+        const failed = navigation === "goto(load) with headers after its failure"
         const status = reload ? 200 : 304
         const statusText = reload ? "OK" : "Not Modified"
         const origin = "http://127.0.0.1"
@@ -8882,7 +8923,7 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
           hasExtraInfo: true,
           frameId: "T1"
         })
-        if (!missing) {
+        if (!failed) {
           yield* send("Network.loadingFinished", { requestId, timestamp: 1.01, encodedDataLength: 251 })
         }
         if (!reload) yield* send("Page.loadEventFired", { timestamp: 1.03 })
@@ -8928,7 +8969,23 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
         assert.strictEqual(otherStatus._tag === "Open" && otherStatus.document.readiness, "complete")
         assert.isUndefined(atReadiness.pollUnsafe(), "the other page can become ready while the headers are pending")
 
-        if (missing) {
+        const extraInfo = Effect.gen(function*() {
+          yield* send("Network.requestWillBeSentExtraInfo", {
+            requestId,
+            associatedCookies: [],
+            headers: { "If-Modified-Since": "Wed, 21 Oct 2015 07:28:00 GMT" }
+          })
+          yield* send("Network.responseReceivedExtraInfo", {
+            requestId,
+            blockedCookies: [],
+            headers: { "x-test-reply": "3", "content-type": "text/css" },
+            headersText: `HTTP/1.1 ${status} ${statusText}\r\ncontent-type: text/css\r\nx-test-reply: 3\r\n\r\n`,
+            resourceIPAddressSpace: "Loopback",
+            statusCode: status
+          })
+        })
+
+        if (failed) {
           yield* TestClock.adjust("1 second")
           const error = Option.getOrThrow(Exit.findErrorOption(yield* Fiber.join(atReadiness)))
           assert.isTrue(Deadline.isTimeout(error), "the navigation's deadline still applies")
@@ -8939,6 +8996,12 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
             errorText: "net::ERR_ABORTED",
             canceled: true
           })
+          // Chromium can send the headers after the failure, so the response and the readiness still wait for them
+          yield* drain
+          const pending = yield* page.status
+          assert.isFalse(pending._tag === "Open" && pending.document.readiness === "complete")
+          assert.isEmpty((yield* NetworkResponse.history(page, { url: stylesheet })).entries)
+          yield* extraInfo
           yield* page.status.waitFor((status) => status._tag === "Open" && status.document.readiness === "complete")
           const responses = (yield* NetworkResponse.history(page, { url: stylesheet })).entries
           assert.deepStrictEqual(responses.map(({ hop, status }) => [hop, status]), [[requests[0]!.hop, status]])
@@ -8947,19 +9010,7 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
           return
         }
 
-        yield* send("Network.requestWillBeSentExtraInfo", {
-          requestId,
-          associatedCookies: [],
-          headers: { "If-Modified-Since": "Wed, 21 Oct 2015 07:28:00 GMT" }
-        })
-        yield* send("Network.responseReceivedExtraInfo", {
-          requestId,
-          blockedCookies: [],
-          headers: { "x-test-reply": "3", "content-type": "text/css" },
-          headersText: `HTTP/1.1 ${status} ${statusText}\r\ncontent-type: text/css\r\nx-test-reply: 3\r\n\r\n`,
-          resourceIPAddressSpace: "Loopback",
-          statusCode: status
-        })
+        yield* extraInfo
         const result = yield* Fiber.join(atReadiness)
         if (Exit.isFailure(result)) return yield* Effect.failCause(result.cause)
         const responses = result.value.entries

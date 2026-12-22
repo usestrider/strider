@@ -41,13 +41,16 @@ import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Scope from "effect/Scope"
+import { execFileSync } from "node:child_process"
 import * as fs from "node:fs"
 import * as http from "node:http"
-import type * as net from "node:net"
+import * as https from "node:https"
+import * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
 import * as zlib from "node:zlib"
 import { site, tlsSite } from "../adapter/harness.ts"
+import { openssl } from "../browsers.ts"
 import {
   cachesFetches,
   continueSendsCurrentCookies,
@@ -1417,20 +1420,61 @@ export const declarations = (
           }))
         }), timeout)
 
-      // Firefox permits non-Secure cookies in a storage partition.
+      // A continued request on Firefox carries the Cookie header Firefox chose when the request paused, so a strict
+      // cookie of another public-suffix site stays out, though the URL alone would match it.
       if (name === "Firefox") {
         it.effect("keeps distinct public-suffix sites separate when a continue changes another header", () =>
           Effect.gen(function*() {
             yield* Effect.scoped(Effect.gen(function*() {
-              const server = yield* Effect.acquireRelease(
-                Effect.promise(() =>
-                  new Promise<http.Server>((resolve) => {
-                    const server = http.createServer((request, response) => {
-                      const url = new URL(request.url!, "http://a.co.uk")
+              const sockets = new Set<net.Socket>()
+              const track = (socket: net.Socket) => {
+                sockets.add(socket)
+                socket.on("close", () =>
+                  sockets.delete(socket))
+                socket.on("error", () =>
+                  socket.destroy())
+              }
+              const directory = yield* Effect.acquireRelease(
+                Effect.sync(() =>
+                  fs.mkdtempSync(path.join(os.tmpdir(), "strider-psl-"))
+                ),
+                (directory) =>
+                  Effect.sync(() =>
+                    fs.rmSync(directory, { recursive: true, force: true })
+                  )
+              )
+              const key = path.join(directory, "key.pem")
+              const cert = path.join(directory, "cert.pem")
+              execFileSync(openssl, [
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                key,
+                "-out",
+                cert,
+                "-days",
+                "1",
+                "-subj",
+                "/CN=a.co.uk",
+                "-addext",
+                "subjectAltName=DNS:a.co.uk,DNS:b.co.uk"
+              ], { stdio: "ignore" })
+              // The TLS server answers both sites; the proxy tunnels each CONNECT to it, without DNS
+              const tls = yield* Effect.acquireRelease(
+                Effect.callback<https.Server>((resume) => {
+                  const server = https.createServer(
+                    { key: fs.readFileSync(key), cert: fs.readFileSync(cert) },
+                    (request, response) => {
+                      const url = new URL(request.url!, `https://${request.headers.host}`)
                       if (url.pathname === "/echo") {
                         response.writeHead(200, {
                           "content-type": "application/json",
-                          "access-control-allow-origin": "http://a.co.uk",
+                          "access-control-allow-origin": "https://a.co.uk",
                           "access-control-allow-credentials": "true"
                         })
                         response.end(JSON.stringify(request.headers.cookie ?? null))
@@ -1438,44 +1482,89 @@ export const declarations = (
                         response.writeHead(200, { "content-type": "text/html" })
                         response.end(url.searchParams.get("html") ?? "")
                       }
-                    })
-                    server.listen(0, "127.0.0.1", () =>
-                      resolve(server))
-                  })
-                ),
-                (server) =>
-                  Effect.promise(() =>
-                    new Promise<void>((resolve) => {
-                      server.closeAllConnections()
-                      server.close(() =>
-                        resolve()
-                      )
-                    })
+                    }
                   )
+                  server.on("connection", track)
+                  server.listen(0, "127.0.0.1", () =>
+                    resume(Effect.succeed(server)))
+                }),
+                (server) =>
+                  Effect.callback<void>((resume) => {
+                    server.closeAllConnections()
+                    server.close(() =>
+                      resume(Effect.void)
+                    )
+                  })
+              )
+              const tlsPort = (tls.address() as net.AddressInfo).port
+              const proxy = yield* Effect.acquireRelease(
+                Effect.callback<http.Server>((resume) => {
+                  const server = http.createServer((_request, response) => {
+                    response.writeHead(502)
+                    response.end()
+                  })
+                  server.on("connect", (request, socket, head) => {
+                    const target = new URL(`http://${request.url}`)
+                    if (target.hostname !== "a.co.uk" && target.hostname !== "b.co.uk") {
+                      socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                      return
+                    }
+                    const upstream = net.connect(tlsPort, "127.0.0.1", () => {
+                      socket.write("HTTP/1.1 200 Connection Established\r\n\r\n")
+                      upstream.write(head)
+                      socket.pipe(upstream).pipe(socket)
+                    })
+                    track(upstream)
+                    upstream.on("error", () =>
+                      socket.destroy())
+                    socket.on("error", () =>
+                      upstream.destroy())
+                    socket.on("close", () =>
+                      upstream.destroy())
+                  })
+                  server.on("connection", track)
+                  server.listen(0, "127.0.0.1", () =>
+                    resume(Effect.succeed(server)))
+                }),
+                (server) =>
+                  Effect.callback<void>((resume) => {
+                    for (const socket of sockets) {
+                      socket.destroy()
+                    }
+                    server.closeAllConnections()
+                    server.close(() =>
+                      resume(Effect.void)
+                    )
+                  })
               )
               const context = yield* Browser.newContext({
-                proxy: { server: `http://127.0.0.1:${(server.address() as net.AddressInfo).port}` }
+                acceptInsecureCerts: true,
+                proxy: { server: `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}`, bypass: [] }
               })
-              yield* context.cookies.set({
-                name: "strict",
-                value: "1",
-                scope: { url: "http://b.co.uk" },
-                sameSite: "strict",
-                partitionKey: {
-                  _tag: "Partitioned",
-                  topLevelSite: Url.Site.make("http://a.co.uk"),
-                  crossSiteAncestor: Option.none()
-                }
-              })
+              // Both are b.co.uk's, in a.co.uk's partition, which a fetch from a.co.uk is in: only SameSite tells them
+              // apart, and only strict is withheld from a cross-site request
+              for (const sameSite of ["strict", "none"] as const) {
+                yield* context.cookies.set({
+                  name: sameSite,
+                  value: "1",
+                  scope: { url: "https://b.co.uk" },
+                  sameSite,
+                  partitionKey: {
+                    _tag: "Partitioned",
+                    topLevelSite: Url.Site.make("https://a.co.uk"),
+                    crossSiteAncestor: Option.none()
+                  }
+                })
+              }
               const page = yield* context.newPage
-              yield* page.route("http://b.co.uk/echo", () =>
+              yield* page.route("https://b.co.uk/echo", () =>
                 Route.continueWith(HttpClientRequest.setHeader("x-other", "1")))
               const result = yield* run(
                 page,
-                "http://a.co.uk",
-                `return fetch('http://b.co.uk/echo', { credentials: 'include' }).then(r => r.json())`
+                "https://a.co.uk",
+                `return fetch('https://b.co.uk/echo', { credentials: 'include' }).then(r => r.json())`
               )
-              assert.strictEqual(result, null)
+              assert.strictEqual(result, "none=1")
             }))
           }), timeout)
       }

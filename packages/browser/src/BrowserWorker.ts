@@ -81,7 +81,16 @@ export interface ObservedBrowserWorker extends Pipeable.Pipeable, Inspectable.In
   /**
    * Waits as long as the worker lives, then gives the reason it ended.
    *
+   * **Details**
+   *
+   * A dedicated worker whose page Strider closes, with `page.close`, the page's scope, or its context's removal, ends
+   * with the page's reason: `PageClosed`, with what closed the page and the reason `page.close` was given.
+   *
    * **Gotchas**
+   *
+   * On Chromium and WebKit, the dedicated worker of a page that closes itself (`window.close()`) can end with
+   * `RealmDestroyed` rather than the page's `PageClosed`, because those browsers end the worker before they report the
+   * page's close.
    *
    * On Chromium, a dedicated worker's handle closes when the page leaves its document. If the browser restores
    * that document from the back/forward cache, `page.workers` gives a fresh handle for each surviving worker.

@@ -565,6 +565,36 @@ const withWidgetSession = Effect.fn("withWidgetSession")(function*(page: Page.Pa
 })
 ```
 
+Browsers also refuse a cookie that breaks the rules for its name prefix or its partition, so `set` fails with
+`InvalidInput` naming the rule, and so do `newContext` and `setStorageState` for a saved state that holds one,
+before they change anything:
+
+- A name starting with `__Secure-` needs Secure.
+- A name starting with `__Host-` needs Secure, path `/`, and a host-only domain: one without a leading dot. A
+  `{ url }` scope's default path is the URL's directory, so `https://example.com/app/page` gives `/app`, which a
+  `__Host-` cookie can't have.
+- Browsers match both prefixes in any case, so `__host-` and `__SECURE-` follow the same rules.
+- A partitioned cookie needs Secure. Stock WebKit fails `set` with `Unsupported` (`cookies.partitioned`) for one
+  that otherwise follows the rules.
+
+A [cookie-sharing HTTP client](/docs/pages/http-cookies) skips a response cookie that breaks a rule and returns the
+response, as a browser would. A `__Host-` cookie scoped by a domain without a leading dot, or by the site's root URL, is
+accepted:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const withHostSession = Effect.fn("withHostSession")(function*(page: Page.Page) {
+  yield* page.context.cookies.set({
+    name: "__Host-session",
+    value: "abc123",
+    scope: { domain: "app.example.com", path: "/" },
+    secure: true
+  })
+})
+```
+
 ## Replacing storage in a live context
 
 `context.setStorageState` replaces a live context's cookies and storage with a saved state, such as another user's

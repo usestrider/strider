@@ -168,6 +168,8 @@ export const endedEvent = (
   // Its sockets' handshakes can no longer be sent
   const keys = `${session.key ?? ""}|`
   for (const key of state.webSocketUrls.keys()) if (key.startsWith(keys)) state.webSocketUrls.delete(key)
+  // A worker's realm ends with its page's reason while the page closes, as the browser ends the worker's session
+  // before the page's; otherwise it is destroyed
   if (worker !== undefined) {
     state.workers.delete(session)
     if (worker.realm !== undefined) {
@@ -176,7 +178,7 @@ export const endedEvent = (
         worker.realm,
         reason.why === "connectionLost"
           ? Kit.closed(state)
-          : worker.target.page.context.processEnd?.() ?? state.browserEnd ?? new L1Target.RealmDestroyed({})
+          : closingReason(state, worker.target.page) ?? new L1Target.RealmDestroyed({})
       )
     }
     return

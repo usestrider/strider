@@ -52,6 +52,7 @@ import { frameDocument, targetKind } from "./mapping.ts"
 import { handOver } from "./network.ts"
 import { mayMissExtraInfo, releaseHeld } from "./responses.ts"
 import {
+  closingOf,
   closingReason,
   ContextEntry,
   type ContextGate,
@@ -70,6 +71,7 @@ import {
   placement,
   rendererGone,
   requestScope,
+  settlePendingLoss,
   settleWithoutWorkers,
   type State,
   type TargetEntry,
@@ -170,7 +172,10 @@ const attached = (
       const id = reserved?.id ?? state.ids.navigable()
       const openerId = info.openerId === undefined
         ? Option.none<L1Target.NavigableId>()
-        : Option.some(state.targetsById.get(info.openerId)?.page?.id ?? reserveId(state, info.openerId, id))
+        : Option.some(
+          state.targetsById.get(info.openerId)?.page?.id ?? state.crashedTargets.get(info.openerId)?.id ??
+            reserveId(state, info.openerId, id)
+        )
       const page: PageEntry = {
         id,
         targetId: info.targetId,
@@ -241,12 +246,16 @@ const attached = (
       // releases the worker's start hold, so it waits until the browser session's gate has the reply to its
       // `Fetch.enable`: sooner, the script request would go out before the worker's network events and routes are in
       // place. Chromium needs no `Runtime.runIfWaitingForDebugger` on this session first (recorded on Chromium 155).
+      // This attach can also come after Strider let the worker go as redundant and the browser session's detach
+      // ended its entry: the released entry's intercepts were settled when it ended, so this one is detached at once,
+      // since any attached session keeps the worker running. A worker the browser session hasn't attached yet, in
+      // neither map, still waits for it.
       if (kind === "service_worker" && parent !== undefined) {
         const targetId = info.targetId
         state.buffer.start(
           state.buffer.waitFor(() => {
             if (state.control.session(key) !== session) return Effect.void
-            const entry = state.targetsById.get(targetId)
+            const entry = state.targetsById.get(targetId) ?? state.releasedWorkers.get(targetId)
             return entry?.kind === "service_worker" && entry.interceptsWritten !== undefined
               ? Deferred.await(entry.interceptsWritten).pipe(
                 Effect.andThen(
@@ -446,13 +455,16 @@ const dropTargetState = (
   }
   dropPendingWhere(state, (pending) => pending.target === target, true)
   for (const [key, undecided] of state.undecidedPauses) {
-    if (undecided.target === target) state.undecidedPauses.delete(key)
+    if (undecided.target !== target) continue
+    state.undecidedPauses.delete(key)
+    settlePendingLoss(state, key)
   }
   // A preflight still waiting for the request it precedes is never reported, nor are its events
   for (const [key, waiting] of state.awaitingInitiator) {
     if (waiting.target !== target) continue
     state.awaitingInitiator.delete(key)
     state.earlyHeaders.delete(key)
+    settlePendingLoss(state, key)
   }
   let droppedAttemptHold = false
   const surviving = new Set<TargetEntry>()
@@ -656,15 +668,20 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
     : reason.why === "crashed"
     ? new L1Target.PageCrashed({})
     : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
-  // A page's realms end with it, for its reason; a worker's or a frame's end with its page's, where the page ended
-  // first, as a crashed page's children do, and are destroyed otherwise
-  const pageEnd = page === undefined && target.page !== undefined ? state.endedPages.get(target.page.id) : undefined
+  // A page's realms end with it, for its reason. A worker's or a frame's end with their page's reason where the page
+  // ended first, as a crashed page's children do, or is closing, as the browser ends a dedicated worker's session
+  // before its page's; otherwise they are destroyed
+  const owner = page === undefined ? target.page : undefined
   for (const realm of Array.from(state.realms.values())) {
     if (realm.target === target) {
       removeRealm(
         state,
         realm,
-        why ?? pageEnd ??
+        why ??
+          (owner === undefined
+            ? undefined
+            : state.endedPages.get(owner.id) ??
+              (reason.why === "connectionLost" ? undefined : closingOf(state, realm)())) ??
           (reason.why === "connectionLost" ? Kit.closed(state) : state.browserEnd ?? new L1Target.RealmDestroyed({}))
       )
     }
@@ -694,20 +711,26 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
   const target = state.targets.get(session)
   // Overflow does not identify the discarded requests, and a frame-tree resync cannot replay their events.
   if (target !== undefined) markRequestEventGap(state, target)
-  // Nor can it say whether a held response's `ExtraInfo` or end was among what it discarded, so they go now
-  releaseHeld(
-    state,
-    (request) =>
-      request.target.session === session || request.responder?.session === session ||
-      requestScope(request.target).session === session
-  )
-  // A response still to come may be promised an `ExtraInfo` that was discarded before it
+  // Nor can it say whether a held response's `ExtraInfo` was among what it discarded, so they go now. Chromium sends
+  // a request's `ExtraInfo` on its scope's session (`requestScope`), the page's or the frame's for a dedicated worker's
+  // fetch, whose own session reports the rest, so only a loss there bears on the wait: a lost end on the reporting
+  // session is the request-event gap's (`markRequestEventGap`)
+  releaseHeld(state, (request) => requestScope(request.target).session === session)
+  // A response still to come may be promised an `ExtraInfo` that was discarded before it, for the requests it knows
+  // and for those it knows only by an `ExtraInfo` that came first, which a dedicated worker announces later
   for (const request of state.requests.values()) {
-    if (
-      request.target.session === session || request.responder?.session === session ||
-      requestScope(request.target).session === session
-    ) {
-      mayMissExtraInfo(state, request)
+    if (requestScope(request.target).session === session) mayMissExtraInfo(state, request)
+  }
+  const scoped = `${session.key ?? ""}|`
+  for (const [key, early] of state.earlyHeaders) {
+    if (key.startsWith(scoped)) early.unsure = true
+  }
+  // and for those it knows by id before registering them: a CORS preflight waiting for the fetch it names, and a
+  // request whose Fetch pause came before its request event. Each starts marked when it is registered, as one with an
+  // early `ExtraInfo` does, and the mark goes with its wait if it is never registered
+  for (const table of [state.awaitingInitiator, state.pendingAttribution, state.undecidedPauses]) {
+    for (const key of table.keys()) {
+      if (key.startsWith(scoped) && !state.requests.has(key)) state.lostWhilePending.add(key)
     }
   }
   target?.prefetchRedirects?.clear()

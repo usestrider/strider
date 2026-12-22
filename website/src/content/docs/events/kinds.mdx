@@ -163,7 +163,7 @@ const openedBy = Effect.fn("openedBy")(
 ```
 
 The opener comes back as an observed page, which reads but doesn't act; if you made the opener, you already hold it
-as a `Page`. A crashed opener is still given, and its `closed` gives `PageCrashed`. On WebKit, `Popup.opener` fails
+as a `Page`. A crashed opener is still given until its context is removed, and its `closed` gives `PageCrashed`. On WebKit, `Popup.opener` fails
 with `Unsupported` too.
 
 ## Dialogs and file choosers

@@ -101,6 +101,55 @@ export const toAdapter = (cookie: CookieJar.Cookie): Adapter.Cookie => ({
   priority: Option.map(cookie.priority, capitalized)
 })
 
+/** The fields of a cookie that decide whether a browser stores it, whatever their source. */
+export interface RuleFields {
+  readonly name: string
+  readonly domain: string
+  readonly path: string
+  readonly secure: boolean
+  readonly sameSite: string | undefined
+  readonly partitioned: boolean
+}
+
+/** A cookie rule a browser applies, which a cookie breaks: the field it concerns, what it takes, and the rule. */
+export interface BrokenRule {
+  readonly input: string
+  readonly expected: string
+  readonly rule: string
+}
+
+/**
+ * The first rule a browser refuses a cookie by that the cookie breaks, or `undefined` when it breaks none: a
+ * `SameSite=None` cookie needs `Secure`; a `__Secure-` name needs `Secure`; a `__Host-` name needs `Secure`, a
+ * host-only domain (none with a leading dot), and path `/`; a partitioned cookie needs `Secure`. Browsers match the
+ * name prefixes in any case, so `__host-` is held to the `__Host-` rule. Refusing these here gives every backend the
+ * same outcome, where one would refuse, another store, and another drop the cookie.
+ */
+export const brokenRule = (cookie: RuleFields): BrokenRule | undefined => {
+  const name = cookie.name.toLowerCase()
+  if (cookie.sameSite?.toLowerCase() === "none" && !cookie.secure) {
+    return {
+      input: "sameSite",
+      expected: "\"lax\" or \"strict\", for a cookie that isn't Secure",
+      rule: "SameSite=None needs Secure"
+    }
+  }
+  if (name.startsWith("__secure-") && !cookie.secure) {
+    return { input: "secure", expected: "Secure, for a __Secure- cookie", rule: "A __Secure- cookie needs Secure" }
+  }
+  if (name.startsWith("__host-") && (!cookie.secure || cookie.domain.startsWith(".") || cookie.path !== "/")) {
+    return {
+      input: !cookie.secure ? "secure" : "scope",
+      expected: "Secure, a host-only domain, and path /, for a __Host- cookie",
+      rule: "A __Host- cookie needs Secure, no leading-dot domain, and path /"
+    }
+  }
+  if (cookie.partitioned && !cookie.secure) {
+    return { input: "secure", expected: "Secure, for a partitioned cookie", rule: "A partitioned cookie needs Secure" }
+  }
+  return undefined
+}
+
 /** A cookie to set, as the adapter takes it, or why it can't be one. */
 const fromInput = (input: CookieJar.Input, preset: Diagnostics.Preset): Adapter.Cookie | Reason.InvalidInput => {
   const invalid = (field: string, expected: string, hint: string) =>
@@ -151,11 +200,11 @@ const fromInput = (input: CookieJar.Input, preset: Diagnostics.Preset): Adapter.
     if (Option.isNone(when)) return invalid("expires", "a date", "It isn't one")
     expires = Option.some(DateTime.toEpochMillis(when.value) / 1000)
   }
-  // Every browser refuses a SameSite=None cookie that isn't Secure, so it could never be stored
-  if (input.sameSite === "none" && !secure) {
-    return invalid("sameSite", "\"lax\" or \"strict\", for a cookie that isn't Secure", "SameSite=None needs Secure")
-  }
   const partition = input.partitionKey
+  const partitioned = partition !== undefined && partition._tag === "Partitioned"
+  // A cookie a browser refuses could never be stored, and backends differ in how they fail, so it's refused here
+  const broken = brokenRule({ name: input.name, domain, path, secure, sameSite: input.sameSite, partitioned })
+  if (broken !== undefined) return invalid(broken.input, broken.expected, broken.rule)
   return {
     name: input.name,
     value,
@@ -165,9 +214,9 @@ const fromInput = (input: CookieJar.Input, preset: Diagnostics.Preset): Adapter.
     httpOnly: input.httpOnly ?? false,
     secure,
     sameSite: Option.map(Option.fromUndefinedOr(input.sameSite), capitalized),
-    partitionKey: partition === undefined || partition._tag === "Unpartitioned"
-      ? Option.none()
-      : Option.some({ topLevelSite: partition.topLevelSite, crossSiteAncestor: partition.crossSiteAncestor }),
+    partitionKey: partitioned
+      ? Option.some({ topLevelSite: partition.topLevelSite, crossSiteAncestor: partition.crossSiteAncestor })
+      : Option.none(),
     priority: Option.none()
   }
 }
