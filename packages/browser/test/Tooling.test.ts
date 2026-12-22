@@ -1354,7 +1354,7 @@ describe("strider", () => {
     assert.strictEqual(ExportTest.locatorOf("shop", "css=#out", undefined), `shop.locator("#out")`)
   })
 
-  it("exports a framed ref scoped to its iframes, each by its place among its document's iframes", () => {
+  it("exports a framed ref in the frame of the iframe a fresh snapshot has at its recorded place", () => {
     const node = (
       role: string,
       ref: string | undefined,
@@ -1387,16 +1387,19 @@ describe("strider", () => {
     }
     collect(root)
     const snapshot = { root, refs } as unknown as Snapshot.Snapshot
-    assert.strictEqual(
-      ExportTest.locatorOf("shop", "f3e1", snapshot),
-      `shop.pipe((page) => page.frame(page.locator("iframe").nth(1)).getByRole("button", { name: "Pay", exact: true }))`
-    )
-    assert.strictEqual(
-      ExportTest.locatorOf("shop", "f4e1", snapshot),
-      `shop.pipe((page) => { const frame1 = page.frame(page.locator("iframe").nth(1)); ` +
-        `const frame2 = frame1.frame(frame1.locator("iframe").nth(1)); ` +
-        `return frame2.getByRole("button", { name: "Confirm", exact: true }) })`
-    )
+    // The snapshot's iframes, depth-first: e1, f1e1, e2, f3e2, f3e3
+    const framed = (target: string, place: number, query: string | undefined) => {
+      const locator = ExportTest.locatorOf("shop", target, snapshot)
+      assert.isTrue(locator.startsWith("(yield* shop.pipe((page) => Effect.gen(function*() {"), locator)
+      assert.include(locator, `const found = frames[${place}]`)
+      assert.include(locator, `"an iframe at place ${place + 1} among the snapshot's iframes"`)
+      assert.isTrue(locator.endsWith(`return ${query ?? "iframe"}\n        })))`), locator)
+    }
+    framed("f3e1", 2, `page.frame(iframe).getByRole("button", { name: "Pay", exact: true })`)
+    framed("f4e1", 4, `page.frame(iframe).getByRole("button", { name: "Confirm", exact: true })`)
+    // An iframe's own ref, at the page or in a frame, is that iframe's snapshot ref
+    framed("e2", 2, undefined)
+    framed("f3e3", 4, undefined)
     const { text } = ExportTest.render({
       name: "framed click",
       browser: { _tag: "Launch", backend: "chromium", executablePath: "/usr/bin/chromium" },
@@ -1415,8 +1418,26 @@ describe("strider", () => {
         }
       ]
     })
-    assert.include(text, `import { Browser } from "@usestrider/browser"`)
-    // An iframe's own ref is its parent document's, so the page's iframe is on the page
-    assert.strictEqual(ExportTest.locatorOf("shop", "e2", snapshot), `shop.getByRole("iframe")`)
+    assert.include(text, `import { Browser, Condition, Expect } from "@usestrider/browser"`)
+    // A query that takes no snapshot imports neither
+    const unframed = ExportTest.render({
+      name: "click",
+      browser: { _tag: "Launch", backend: "chromium", executablePath: "/usr/bin/chromium" },
+      secrets: {},
+      state: undefined,
+      steps: [
+        { _tag: "NewPage", page: "shop", id: "shop", url: undefined },
+        {
+          _tag: "Tool",
+          tool: "click",
+          params: { page: "shop", target: `role=button[name="Pay"]` },
+          pageId: "shop",
+          target: ExportTest.queryOf(`role=button[name="Pay"]`, snapshot),
+          result: undefined,
+          resultId: undefined
+        }
+      ]
+    })
+    assert.include(unframed.text, `import { Browser } from "@usestrider/browser"`)
   })
 })
