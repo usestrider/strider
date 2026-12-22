@@ -1,0 +1,71 @@
+/**
+ * The internal path helpers split a host path by the host's rules: on POSIX at `/` alone, where `\` is an ordinary
+ * character of a name, and on Windows at `/` and `\`.
+ */
+import { assert, describe, it } from "@effect/vitest"
+import * as Option from "effect/Option"
+import * as Paths from "../src/internal/paths.ts"
+
+describe("Paths.hostRules", () => {
+  it("reads Path's separator", () => {
+    assert.strictEqual(Paths.hostRules(Option.some({ sep: "/" })), "posix")
+    assert.strictEqual(Paths.hostRules(Option.some({ sep: "\\" })), "win32")
+  })
+
+  it("falls back to the platform without Path", () => {
+    assert.strictEqual(Paths.hostRules(Option.none()), process.platform === "win32" ? "win32" : "posix")
+  })
+})
+
+describe("Paths.dirname", () => {
+  it("splits at the last slash alone on POSIX", () => {
+    assert.strictEqual(Paths.dirname("/tmp/out\\trace.zip", "posix"), "/tmp")
+    assert.strictEqual(Paths.dirname("/tmp/out/trace.zip", "posix"), "/tmp/out")
+    assert.strictEqual(Paths.dirname("/trace.zip", "posix"), "/")
+    assert.strictEqual(Paths.dirname("/", "posix"), "/")
+    assert.strictEqual(Paths.dirname("a\\b", "posix"), ".")
+    assert.strictEqual(Paths.dirname("C:\\out\\trace.zip", "posix"), ".")
+  })
+
+  it("splits at either slash on Windows, keeping a drive's root", () => {
+    assert.strictEqual(Paths.dirname("C:\\out\\trace.zip", "win32"), "C:\\out")
+    assert.strictEqual(Paths.dirname("C:/out/trace.zip", "win32"), "C:/out")
+    assert.strictEqual(Paths.dirname("C:\\trace.zip", "win32"), "C:\\")
+    assert.strictEqual(Paths.dirname("/tmp/out\\trace.zip", "win32"), "/tmp/out")
+    assert.strictEqual(Paths.dirname("trace.zip", "win32"), ".")
+  })
+})
+
+describe("Paths.basename", () => {
+  it("takes what follows the directory by each platform's rules", () => {
+    assert.strictEqual(Paths.basename("/tmp/out\\trace.zip", "posix"), "out\\trace.zip")
+    assert.strictEqual(Paths.basename("/tmp/out\\trace.zip", "win32"), "trace.zip")
+    assert.strictEqual(Paths.basename("C:\\trace.zip", "win32"), "trace.zip")
+    assert.strictEqual(Paths.basename("/", "posix"), "")
+  })
+})
+
+describe("Paths.within", () => {
+  it("refuses a path outside a POSIX directory whose name holds a backslash", () => {
+    assert.strictEqual(Paths.within("/tmp/a\\b", "/tmp/a/b/c", "posix"), undefined)
+    assert.strictEqual(Paths.within("/tmp/a\\b", "/tmp/a\\b/c", "posix"), "c")
+    assert.strictEqual(Paths.within("/tmp", "/tmp/x\\y/z", "posix"), "x\\y/z")
+    assert.strictEqual(Paths.within("/tmp/a", "b\\..\\..\\c", "posix"), "b\\..\\..\\c")
+  })
+
+  it("splits at either slash on Windows", () => {
+    assert.strictEqual(Paths.within("/tmp/a\\b", "/tmp/a/b/c", "win32"), "c")
+    assert.strictEqual(Paths.within("C:\\out", "C:/out/bodies\\x.png", "win32"), "bodies/x.png")
+    assert.strictEqual(Paths.within("C:\\out", "bodies\\..\\..\\x.png", "win32"), undefined)
+    assert.strictEqual(Paths.within("C:\\out", "D:\\out\\x.png", "win32"), undefined)
+  })
+
+  it("names the directory itself as empty, and refuses a path that climbs out, on both", () => {
+    for (const rules of ["posix", "win32"] as const) {
+      assert.strictEqual(Paths.within("/tmp/a", "/tmp/a", rules), "")
+      assert.strictEqual(Paths.within("/tmp/a", "/tmp/a/./b/../c", rules), "c")
+      assert.strictEqual(Paths.within("/tmp/a", "../b", rules), undefined)
+      assert.strictEqual(Paths.within("/tmp/a", "/tmp/ab", rules), undefined)
+    }
+  })
+})
