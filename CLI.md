@@ -376,7 +376,7 @@ Candidates:
 
 ## Browser evaluation
 
-Use `eval` for a quick read or change in a named page without writing a segment.
+Use `eval` for a quick read or change in a page without writing a segment. `-p` takes the page's name, or the name the session generated for it, such as `p1`.
 It awaits one JavaScript expression, including a promise.
 
 ```sh

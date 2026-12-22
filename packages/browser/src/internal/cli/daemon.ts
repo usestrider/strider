@@ -634,7 +634,9 @@ export const commands = (getDaemon: () => Daemon) => {
           const viewport = yield* parseViewport(size)
           const name = yield* pageFlag
           const daemon = getDaemon()
-          const page = yield* daemon.session.page(name).pipe(Effect.mapError((failure) => new CommandFailed(failure)))
+          const page = yield* daemon.session.pageNamed(name).pipe(
+            Effect.mapError((failure) => new CommandFailed(failure))
+          )
           yield* setViewport(daemon, page, viewport).pipe(Effect.mapError(failedWith))
           daemon.recorder.record({ _tag: "Viewport", page: name, viewport })
           yield* Console.log(`${name} viewport ${viewport.width}x${viewport.height}`)
@@ -770,7 +772,7 @@ export const commands = (getDaemon: () => Daemon) => {
           // Accept one final statement terminator; keep all earlier source and trailing whitespace intact.
           const expressionSource = source.replace(/;(\s*)$/, "$1")
           const name = yield* pageFlag
-          const page = yield* daemon.session.page(name)
+          const page = yield* daemon.session.pageNamed(name)
           // The callable only supplies browser source. It is never compiled or invoked in the daemon.
           const fn = Object.assign((): unknown => undefined, {
             toString: () =>
@@ -1517,7 +1519,7 @@ const executeSegment = Effect.fnUntraced(function*(
   const current: CurrentSession.CurrentSession = {
     context: daemon.context,
     page: (name) =>
-      daemon.session.page(name).pipe(
+      daemon.session.keptPage(name).pipe(
         Effect.mapError((failure) => new CurrentSession.PageNotFound({ name, hint: failure.message }))
       ),
     // The page's ownership moves to the session's scope, which then closes it
