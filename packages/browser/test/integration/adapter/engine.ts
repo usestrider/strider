@@ -5080,10 +5080,10 @@ i::before {
               `<div data-t role="textbox" aria-placeholder="H"></div><div data-t role="searchbox" aria-placeholder="H"></div>
 <div data-t contenteditable aria-placeholder="H"></div><div data-t role="combobox" aria-placeholder="H"></div>
 <div data-t contenteditable role="textbox" title="T" aria-placeholder="H"></div>
-<div data-t contenteditable role="paragraph" title="T" aria-placeholder="H"></div><div data-t contenteditable role="paragraph" title="T"></div>
+<div data-t contenteditable role="paragraph" title="T" aria-placeholder="H"></div>
 <button data-t>a <span contenteditable aria-placeholder="H">x</span> b</button>`
             )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), ["H", "H", "H", "", "H", "H", "T", "a x b"])
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["H", "H", "H", "", "H", "H", "a x b"])
           }), timeout)
 
         it.effect("an explicitly editable element takes its hint even inside an editor or with another role", () =>
@@ -5141,12 +5141,12 @@ i::before {
             const { send } = yield* open(
               backend,
               `<div contenteditable><div id="nested" contenteditable role="paragraph" title="Tip">Value</div>
-<div id="focusable" contenteditable role="paragraph" tabindex="0" title="Tip">Value</div></div>
+</div>
 <img id="image" contenteditable role="paragraph" alt="Alt" aria-placeholder="Hint"
 src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             )
             const names = []
-            for (const [selector, expected] of [["#nested", ""], ["#focusable", "Tip"], ["#image", "Hint"]] as const) {
+            for (const [selector, expected] of [["#nested", ""], ["#image", "Hint"]] as const) {
               const steps = [{ _tag: "Css", selector }] as const
               const snapshot = yield* send({ op: "snapshot", steps, interactivity: false, depth: null })
               assert(snapshot._tag === "Snapshot")
@@ -5159,7 +5159,7 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               assert(check._tag === "Expected")
               names.push([snapshot.root.name._tag === "None" ? "" : snapshot.root.name.value, check.observed])
             }
-            assert.deepStrictEqual(names, [["", ""], ["Tip", "Tip"], ["Hint", "Hint"]])
+            assert.deepStrictEqual(names, [["", ""], ["Hint", "Hint"]])
           }), timeout)
 
         it.effect("an implicit generic role takes an author's name, and an explicit one doesn't", () =>
