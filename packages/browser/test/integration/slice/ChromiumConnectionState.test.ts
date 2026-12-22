@@ -124,14 +124,17 @@ const raw = (
 /**
  * A WebSocket constructor for Strider's connection that holds back each service worker's attach under a page's,
  * frame's or worker's session (an attach whose outer message has a session) until the browser session's detach of
- * that worker's own session arrives, then delivers the attach just after it. Chromium may report the second attach
- * as Strider releases the worker; this makes it arrive once the browser session's entry has ended.
+ * that worker's own session arrives, then delivers the attach just after it. An attach that comes after that detach
+ * passes straight through. Chromium may report the second attach as Strider releases the worker; this makes it
+ * arrive once the browser session's entry has ended. Every other message passes through in order.
  */
 const holdingNestedWorkerAttach: Socket.WebSocketConstructor["Service"] = (url, options) => {
   const socket = new globalThis.WebSocket(url, options as string | Array<string> | undefined)
   // The browser session's service worker sessions, by target; the nested attaches held, by target
   const browserSessions = new Map<string, string>()
   const held = new Map<string, Array<MessageEvent>>()
+  // The service workers whose browser session has already detached
+  const detached = new Set<string>()
   const listen = socket.addEventListener.bind(socket) as (
     type: string,
     listener: (event: MessageEvent) => void,
@@ -144,7 +147,7 @@ const holdingNestedWorkerAttach: Socket.WebSocketConstructor["Service"] = (url, 
       if (message.method === "Target.attachedToTarget" && message.params.targetInfo.type === "service_worker") {
         const targetId: string = message.params.targetInfo.targetId
         if (message.sessionId === undefined) browserSessions.set(targetId, message.params.sessionId)
-        else {
+        else if (!detached.has(targetId)) {
           held.set(targetId, [...(held.get(targetId) ?? []), event])
           return
         }
@@ -153,6 +156,7 @@ const holdingNestedWorkerAttach: Socket.WebSocketConstructor["Service"] = (url, 
         for (const [targetId, session] of browserSessions) {
           if (session !== message.params.sessionId) continue
           browserSessions.delete(targetId)
+          detached.add(targetId)
           const attaches = held.get(targetId) ?? []
           held.delete(targetId)
           listener(event)
