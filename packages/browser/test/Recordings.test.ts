@@ -42,6 +42,26 @@ const readTraceEvents = Effect.fnUntraced(function*(fs: FileSystem.FileSystem, a
 })
 
 describe("Trace.exportTrace", () => {
+  it.effect.skipIf(process.platform === "win32")(
+    "writes to the filesystem parent of a POSIX directory symlink",
+    () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const root = yield* fs.makeTempDirectoryScoped()
+        yield* fs.makeDirectory(`${root}/project/run`, { recursive: true })
+        yield* fs.symlink(`${root}/project/run`, `${root}/latest`)
+        const parent = `${root}/latest/..`
+        yield* fs.writeFileString(`${parent}/reference.txt`, "reference")
+        const expected = `${root}/project`
+        assert.include(yield* fs.readDirectory(expected), "reference.txt")
+        const page = yield* Browser.newPage()
+        const trace = yield* Trace.record(page)
+        yield* trace.exportTrace(`${parent}/trace.zip`)
+        assert.notInclude(yield* fs.readDirectory(root), "trace.zip")
+        assert.include(yield* fs.readDirectory(expected), "trace.zip")
+      }).pipe(Effect.scoped, Effect.provide(Browser.layerTest("").pipe(Layer.provideMerge(NodeServices.layer))))
+  )
+
   it.effect("redacts console location URLs under the export preset and preserves their coordinates", () =>
     Effect.gen(function*() {
       const fs = yield* FileSystem.FileSystem
