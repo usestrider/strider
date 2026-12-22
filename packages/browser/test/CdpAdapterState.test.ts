@@ -8684,13 +8684,30 @@ describe("CdpAdapter headers of a document response", () => {
 
   it.effect("gives an empty 404's error page its Set-Cookie when the ExtraInfo comes after the load fails", () =>
     Effect.gen(function*() {
-      const { apply, commit, facts, state } = yield* pendingDocument(false, undefined, undefined, 404)
+      const { apply, facts, state } = yield* pendingDocument(false, undefined, undefined, 404)
       apply("Network.loadingFailed", failed("net::ERR_HTTP_RESPONSE_CODE_FAILURE", false))
       lateExtraInfo(apply, 404)
-      commit()
+      // Chromium commits its error page under the request's loader, with the site's URL as `unreachableUrl`
+      apply("Page.frameNavigated", {
+        frame: {
+          id: "T1",
+          loaderId: "L1",
+          url: "chrome-error://chromewebdata/",
+          unreachableUrl: url,
+          domainAndRegistry: "",
+          securityOrigin: "://",
+          mimeType: "text/html",
+          secureContextType: "InsecureScheme",
+          crossOriginIsolatedContextType: "NotIsolated",
+          gatedAPIFeatures: []
+        },
+        type: "Navigation"
+      })
       yield* state.buffer.flush
       assert.deepStrictEqual(tags(facts), ["ResponseReceived", "RequestFailed", "DocumentCommitted", "NavigationEnded"])
       assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], cookie)
+      const ended = facts.find((fact) => fact._tag === "NavigationEnded")
+      assert.strictEqual(ended?._tag === "NavigationEnded" ? ended.outcome._tag : undefined, "Committed")
     }).pipe(Effect.scoped))
 
   // The pinned Chromium sent `downloadWillBegin` after the failure and the ExtraInfo; both orders are covered
