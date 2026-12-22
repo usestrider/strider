@@ -309,14 +309,9 @@ export const make = Effect.fnUntraced(function*(options: {
   // Frames, by the page they belong to
   const frames = new Map<Target.NavigableId, Model.PageEntry>()
   // The popups whose opener the backend named before the model had it, by the opener's id: an attached browser can
-  // list a popup before the page or frame that opened it
-  const awaitingOpener = new Map<Target.NavigableId, Set<Model.PageEntry>>()
-  const resolveOpener = (id: Target.NavigableId, opener: Model.PageEntry) => {
-    const waiting = awaitingOpener.get(id)
-    if (waiting === undefined) return
-    awaitingOpener.delete(id)
-    for (const popup of waiting) popup.opener = opener.asOpener
-  }
+  // list a popup before the page or frame that opened it. Each says whether it is owned with its opener: a popup
+  // the opener opened is, a page an attached browser already had isn't
+  const awaitingOpener = new Map<Target.NavigableId, Map<Model.PageEntry, boolean>>()
   // Crashed pages, by their id and their frames' ids, until their context ends: a popup the backend adds after its
   // opener crashed still names it, and a crashed opener is given until its context ends
   const crashed = new Map<Target.NavigableId, Model.PageEntry>()
@@ -903,6 +898,26 @@ export const make = Effect.fnUntraced(function*(options: {
     }
   )
 
+  /**
+   * Links the popups waiting for the page or frame `id` to its page, `opener`. One the opener opened takes the
+   * opener's owner, as at its addition, and its release is added to that scope now if the popup is already
+   * published; a held one's is added when it is published.
+   */
+  const resolveOpener = Effect.fnUntraced(function*(id: Target.NavigableId, opener: Model.PageEntry) {
+    const waiting = awaitingOpener.get(id)
+    if (waiting === undefined) return
+    awaitingOpener.delete(id)
+    for (const [popup, ownable] of waiting) {
+      popup.opener = opener.asOpener
+      const owner = opener.state.getUnsafe().owner
+      if (!ownable || Option.isNone(owner) || Option.isSome(popup.state.getUnsafe().owner)) continue
+      yield* update(popup.state, (state) => ({ ...state, owner }))
+      if (heldPages.has(popup.id)) continue
+      // Forked, as in `publishPage`
+      yield* Scope.addFinalizer(owner.value, options.release(popup, owner.value)).pipe(Effect.forkIn(modelScope))
+    }
+  })
+
   const endPage = Effect.fnUntraced(function*(page: Model.PageEntry, reason: Target.CloseReason) {
     if (page.contextEntry.timings !== undefined) {
       for (const hop of hops.values()) {
@@ -1154,7 +1169,10 @@ export const make = Effect.fnUntraced(function*(options: {
           const openerPage = Option.isSome(openerId) ? openerOf(openerId.value) : undefined
           // Owned with its opener, released by the scope that acquired it (CONCEPTS.md §3), whichever of the
           // opener's crash and the popup's addition the backend reported first
-          const owner = openerPage === undefined ? Option.none<Scope.Scope>() : openerPage.state.getUnsafe().owner
+          const ownable = fact.kind === "popup" && fact.origin._tag === "Opened"
+          const owner = ownable && openerPage !== undefined
+            ? openerPage.state.getUnsafe().owner
+            : Option.none<Scope.Scope>()
           const entry: Model.PageEntry = {
             execution: Execution.ordinary,
             id: fact.page,
@@ -1204,10 +1222,10 @@ export const make = Effect.fnUntraced(function*(options: {
           pages.set(fact.page, entry)
           if (entry.opener === undefined && Option.isSome(openerId)) {
             const waiting = awaitingOpener.get(openerId.value)
-            if (waiting === undefined) awaitingOpener.set(openerId.value, new Set([entry]))
-            else waiting.add(entry)
+            if (waiting === undefined) awaitingOpener.set(openerId.value, new Map([[entry, ownable]]))
+            else waiting.set(entry, ownable)
           }
-          resolveOpener(fact.page, entry)
+          yield* resolveOpener(fact.page, entry)
           // Known at once, so the facts about it fold, but published only once it is ready when the backend says so
           if (fact.held === true) {
             heldPages.set(fact.page, { entry, opener, url: fact.url, failed: false, withheld: [] })
@@ -1244,7 +1262,7 @@ export const make = Effect.fnUntraced(function*(options: {
           const page = pageOf(fact.page)
           if (Option.isNone(page)) return
           frames.set(fact.frame, page.value)
-          resolveOpener(fact.frame, page.value)
+          yield* resolveOpener(fact.frame, page.value)
           const frame: Model.FrameEntry = {
             id: fact.frame,
             parent: fact.parent,
@@ -1300,7 +1318,11 @@ export const make = Effect.fnUntraced(function*(options: {
         }
         case "NavigableRemoved": {
           const owner = frames.get(fact.navigable)
-          if (owner !== undefined) yield* removeFrame(owner, fact.navigable)
+          if (owner !== undefined) {
+            // A crash removes a page's frames before the page, so each is kept here, as `endPage` keeps the page
+            if (fact.reason._tag === "PageCrashed") crashed.set(fact.navigable, owner)
+            yield* removeFrame(owner, fact.navigable)
+          }
           const page = pages.get(fact.navigable)
           if (page !== undefined) yield* endPage(page, fact.reason)
           return
