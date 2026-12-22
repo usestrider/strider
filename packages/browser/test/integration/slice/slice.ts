@@ -206,7 +206,7 @@ export const slice = (
             yield* served.requested(stalled)
             const second = yield* page.goto(next)
             assert(second._tag === "Committed", String(second))
-            const failed = yield* Fiber.join(first).pipe(Deadline.within("1 second"), Effect.flip)
+            const failed = yield* Fiber.join(first).pipe(Effect.timeout("1 second"), Effect.flip)
             assert(failed._tag === "PageError", String(failed))
             assert.strictEqual(failed.reason._tag, "NavigationSuperseded", failed.message)
             assert.strictEqual(yield* page.title, "next")
