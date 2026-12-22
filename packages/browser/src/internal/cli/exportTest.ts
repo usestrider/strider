@@ -763,9 +763,12 @@ export const render = (options: {
         break
       }
       case "await": {
-        // A popup a statement named before the session collected it is declared already
-        const popup = step.result !== undefined ? /^popup (\S+),/.exec(step.result)?.[1] : undefined
-        const popupId = popup === undefined ? undefined : step.resultId ?? popup
+        // A popup the session collected has the id the toolkit reported, and its name is in the result; a popup a
+        // statement named before the session collected it is declared already
+        const popupId = step.resultId
+        const popup = popupId === undefined || step.result === undefined
+          ? undefined
+          : /^popup (.+?), at /s.exec(step.result)?.[1]
         if (popupId !== undefined) pending.delete(popupId)
         body.push(
           popup === undefined || popupId === undefined || variables.has(popupId)

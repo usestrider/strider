@@ -273,11 +273,9 @@ const record = (
   taken: string | undefined
 ) => {
   const result = typeof outcome === "string" ? outcome : handleOf(outcome)
-  // A page newPage opened or control took, and a popup await collected, is declared by its step
-  const declared = call.tool === "newPage" || call.tool === "control" ||
-      (call.tool === "await" && result !== undefined && /^popup \S+,/.test(result))
-    ? taken
-    : undefined
+  // A page newPage opened or control took, and a popup await collected, is declared by its step: the toolkit reports
+  // the page as the call takes it, and an await that collected anything else reports none
+  const declared = call.tool === "newPage" || call.tool === "control" || call.tool === "await" ? taken : undefined
   daemon.recorder.record({ _tag: "Tool", ...call, target, result, pageId, resultId: declared }, running)
   if (declared !== undefined) daemon.recorder.declared(declared)
   // A popup wait gives the next popup its page opens

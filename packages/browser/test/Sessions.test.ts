@@ -602,8 +602,6 @@ const keyed = (steps: ReadonlyArray<Unkeyed>): Array<ExportTest.Step> => {
           ? step.result ?? step.params.name ?? "page"
           : step.tool === "control"
           ? step.result
-          : step.tool === "await" && step.result !== undefined
-          ? /^popup (\S+),/.exec(step.result)?.[1]
           : undefined
         return {
           ...step,
@@ -1011,8 +1009,9 @@ describe("strider export test", () => {
           target: `getByRole("button", { name: "Open", exact: true })`,
           result: undefined
         },
-        tool("await", { wait: "w1" }, "popup p2, at about:blank so far"),
-        { _tag: "Rename", from: "p2", to: "consent-form" },
+        // The daemon records the id of the popup the toolkit reported collecting
+        { ...tool("await", { wait: "w1" }, "popup p2, at about:blank so far"), resultId: "popup" },
+        { _tag: "Rename", from: "p2", to: "consent-form", id: "popup" },
         {
           _tag: "Tool",
           tool: "click",
@@ -1303,10 +1302,10 @@ describe("strider export test", () => {
         { _tag: "NewPage", page: "main", url: undefined },
         tool("next", { page: "main", event: "popup" }, "w1"),
         open("main"),
-        { _tag: "Popup", page: "p1", wait: "w1" },
+        { _tag: "Popup", page: "p1", id: "popup", wait: "w1" },
         tool("goto", { page: "p1", url: "https://shop.example.com/help" }),
         // Collected after a step named it, so declared already
-        tool("await", { wait: "w1" }, "popup p1, at https://shop.example.com/help so far"),
+        { ...tool("await", { wait: "w1" }, "popup p1, at https://shop.example.com/help so far"), resultId: "popup" },
         // Found among the context's pages with no event that said what opened it, as on stock WebKit
         { _tag: "Listed", page: "p2", index: 2 },
         tool("goto", { page: "p2", url: "https://shop.example.com/chat" }),
