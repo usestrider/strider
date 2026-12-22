@@ -1088,7 +1088,7 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     ...(pageless(target)
       ? configureWorker(state, target, (command) => command.pipe(on, Effect.asVoid), written)
       : configureDedicatedWorker(state, target, (command) => command.pipe(on, Effect.asVoid))),
-    resume(target.session, waiting)
+    resume(target.session, waiting || pageless(target))
   ], {
     concurrency: "unbounded",
     discard: true
