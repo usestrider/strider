@@ -1506,6 +1506,57 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         )
       }
 
+      for (const mode of ["gesture", "synthetic", "trial"] as const) {
+        it.effect(`waits for an offscreen explicit drop point during a ${mode} drag`, () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="source" draggable="${mode === "synthetic"}" style="position:fixed;left:100px">Drag</button>
+              <div id="target" style="position:fixed;left:-60px;top:10px;width:100px;height:40px"
+                ondragover="event.preventDefault()" ondrop="this.textContent = event.clientX"></div>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const target = page.locator("#target")
+              const outcome = yield* page.locator("#source").dragTo(target, {
+                targetPosition: { x: 10, y: 10 },
+                html: mode === "synthetic" ? "synthetic" : "native",
+                trial: mode === "trial"
+              }).pipe(Deadline.within("1 second"), Effect.result)
+              const dropped = yield* target.readText
+              assert(outcome._tag === "Failure", `drag succeeded; drop clientX: ${dropped}`)
+              const error = outcome.failure
+              assert(Deadline.isTimeout(error), String(error))
+              assert(
+                error.history.some((entry) => (entry.value as { _tag: string })._tag === "OutsideViewport"),
+                JSON.stringify(error.history)
+              )
+              assert.strictEqual(dropped, "")
+            }))
+          }), timeout)
+      }
+
+      it.effect(
+        "delivers a synthetic drop at the checked centre of a partly visible target",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="source" draggable="true" style="position:fixed;left:100px">Drag</button>
+            <div id="target" style="position:fixed;left:-60px;top:10px;width:100px;height:40px"
+              ondragover="event.preventDefault()" ondrop="this.textContent = event.clientX"></div>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const target = page.locator("#target")
+              yield* page.locator("#source").dragTo(target, { html: "synthetic" })
+              // The visible part spans [0, 40), so its centre is 20.
+              assert.strictEqual(yield* target.readText, "20")
+            }))
+          }),
+        timeout
+      )
+
       for (const mode of ["wholly covered", "explicit covered", "disabled pointer checks", "drag target"] as const) {
         it.effect(`preserves ${mode} through parent coverage`, () =>
           Effect.gen(function*() {
@@ -4487,7 +4538,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 () =>
                   Effect.gen(function*() {
                     const fill = yield* target.fill("new").pipe(Effect.forkScoped)
-                    yield* Deferred.await(armed).pipe(Deadline.within("2 seconds"))
+                    yield* Deferred.await(armed).pipe(Effect.timeout("2 seconds"))
                     yield* page.evaluateInMainWorld(() => {
                       const other = document.getElementById("other") as HTMLInputElement
                       other.focus()
@@ -4502,15 +4553,15 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                     const ordinary = yield* page.keyboard.insertText("x").pipe(Effect.forkScoped)
                     yield* Deferred.await(queued)
                     yield* Effect.yieldNow
-                    yield* Fiber.interrupt(fill).pipe(Deadline.within("2 seconds"))
-                    yield* Deferred.await(cleaning).pipe(Deadline.within("2 seconds"))
+                    yield* Fiber.interrupt(fill).pipe(Effect.timeout("2 seconds"))
+                    yield* Deferred.await(cleaning).pipe(Effect.timeout("2 seconds"))
                     assert.strictEqual(
                       ordinary.pollUnsafe(),
                       undefined,
                       "queued input must remain blocked during cleanup"
                     )
                     yield* Deferred.succeed(release, undefined)
-                    yield* Fiber.join(ordinary).pipe(Deadline.within("2 seconds"))
+                    yield* Fiber.join(ordinary).pipe(Effect.timeout("2 seconds"))
                     assert.strictEqual(yield* page.locator("#other").readValue, "otherx")
                     assert.strictEqual(yield* target.readText, "old")
                   }),
@@ -4569,9 +4620,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 () =>
                   Effect.gen(function*() {
                     const fill = yield* target.fill("new").pipe(Effect.forkScoped)
-                    yield* Deferred.await(armed).pipe(Deadline.within("2 seconds"))
-                    yield* Fiber.interrupt(fill).pipe(Deadline.within("2 seconds"))
-                    yield* Deferred.await(failed).pipe(Deadline.within("2 seconds"))
+                    yield* Deferred.await(armed).pipe(Effect.timeout("2 seconds"))
+                    yield* Fiber.interrupt(fill).pipe(Effect.timeout("2 seconds"))
+                    yield* Deferred.await(failed).pipe(Effect.timeout("2 seconds"))
                     yield* page.evaluateInMainWorld(() => {
                       const other = document.getElementById("other") as HTMLInputElement
                       other.focus()
@@ -4640,13 +4691,13 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   () =>
                     Effect.gen(function*() {
                       const fiber = yield* target.fill("new").pipe(Deadline.within("2 seconds"), Effect.forkScoped)
-                      yield* Deferred.await(armed).pipe(Deadline.within("2 seconds"))
+                      yield* Deferred.await(armed).pipe(Effect.timeout("2 seconds"))
                       let opening: Fiber.Fiber<unknown, unknown> | undefined
                       if (phase === "dialog") {
                         opening = yield* page.evaluateInMainWorld(() => alert("hold insertion cleanup")).pipe(
                           Effect.forkScoped
                         )
-                        yield* Deferred.await(shown).pipe(Deadline.within("2 seconds"))
+                        yield* Deferred.await(shown).pipe(Effect.timeout("2 seconds"))
                       }
                       if (phase !== "failure") yield* Fiber.interrupt(fiber)
                       const exit = yield* Fiber.await(fiber)
@@ -9790,7 +9841,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 () =>
                   Effect.gen(function*() {
                     const fiber = yield* click.pipe(Effect.forkScoped)
-                    yield* Deferred.await(pressed).pipe(Deadline.within("5 seconds"))
+                    yield* Deferred.await(pressed).pipe(Effect.timeout("5 seconds"))
                     yield* Fiber.interrupt(fiber)
                     const state = target.owner.page.inputState
                     assert.isTrue(

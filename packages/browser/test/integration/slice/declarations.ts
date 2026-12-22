@@ -3,6 +3,7 @@
  * phase, init scripts and their order, emulation, permission grants and the page clock, with call sites 6, 7,
  * 10 and 11, and `Unsupported` wherever a backend can't do something.
  */
+import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient"
 import { assert, describe, layer } from "@effect/vitest"
 import {
   AutoResolution,
@@ -30,6 +31,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Headers from "effect/http/Headers"
 import * as HttpBody from "effect/http/HttpBody"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
@@ -39,12 +41,16 @@ import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Scope from "effect/Scope"
+import { execFileSync } from "node:child_process"
 import * as fs from "node:fs"
 import * as http from "node:http"
-import type * as net from "node:net"
+import * as https from "node:https"
+import * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
+import * as zlib from "node:zlib"
 import { site, tlsSite } from "../adapter/harness.ts"
+import { openssl } from "../browsers.ts"
 import {
   cachesFetches,
   continueSendsCurrentCookies,
@@ -733,6 +739,76 @@ export const declarations = (
 
       // ── Routes ──
 
+      it.effect("fetches a paused POST on the host and fulfills the browser request from its response", () =>
+        Effect.gen(function*() {
+          const { origin, served } = yield* site
+          const page = yield* SharedContext.newPage
+          const path = "/echo?source=route-fetch&encoding=gzip"
+          const route = yield* page.route(`${origin}${path}`, (paused) =>
+            Route.fetch(paused, { change: HttpClientRequest.setHeader("x-route-fetch", "host") }).pipe(
+              Effect.flatMap((response) => {
+                assert.isUndefined(response.headers["content-encoding"])
+                assert.isUndefined(response.headers["content-length"])
+                return Route.fulfill(HttpServerResponse.fromClientResponse(response))
+              })
+            )).pipe(Effect.provide(FetchHttpClient.layer))
+          const received = yield* run(
+            page,
+            origin,
+            `return fetch('${path}', { method: 'POST', body: 'from the page' }).then(r => r.json())`
+          )
+          assert.include(received as object, { method: "POST", url: path, body: "from the page" })
+          const requests = served.filter((request) =>
+            request.path === path
+          )
+          assert.lengthOf(requests, 1)
+          assert.strictEqual(requests[0]?.headers["x-route-fetch"], "host")
+          assert.strictEqual(yield* route.hits, 1)
+        }), timeout)
+
+      it.effect("fulfills an encoded body, from a host client or given, decoded to the page", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const path = "/echo?encoding=gzip"
+          yield* page.route(`${origin}${path}`, (paused) =>
+            Route.fetch(paused, { responseBodyEncoding: "encoded" }).pipe(
+              Effect.flatMap((response) =>
+                Route.fulfill(HttpServerResponse.fromClientResponse(response))
+              )
+            )).pipe(Effect.provide(NodeHttpClient.layerNodeHttp))
+          const received = yield* run(
+            page,
+            origin,
+            `return fetch('${path}').then(r => r.json()).then(body => body.url)`
+          )
+          assert.strictEqual(received, path)
+          // A body fulfilled with a content coding is the encoded content, and the page reads it decoded with the
+          // headers as given, all of it though it is longer than the encoded Content-Length; one that doesn't
+          // decode fails the page's load
+          const long = "gzip ".repeat(1000)
+          const encoded = (body: Uint8Array) =>
+            HttpServerResponse.uint8Array(body, {
+              contentType: "application/json",
+              headers: { "content-encoding": "gzip" }
+            })
+          yield* page.route(`${origin}/gzipped`, () =>
+            Route.fulfill(encoded(zlib.gzipSync(JSON.stringify({ from: long })))))
+          yield* page.route(`${origin}/undecodable`, () =>
+            Route.fulfill(encoded(new TextEncoder().encode("not gzip"))))
+          assert.deepStrictEqual(
+            yield* run(
+              page,
+              origin,
+              `return Promise.all([
+                fetch('/gzipped').then(async (r) => [r.headers.get('content-encoding'), (await r.json()).from.length]),
+                fetch('/undecodable').then((r) => r.text()).then(() => 'read', () => 'failed')
+              ])`
+            ),
+            [["gzip", long.length], "failed"]
+          )
+        }), timeout)
+
       it.effect("applies and releases a route immediately before navigation on a live page", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -1049,6 +1125,33 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("preserves encoding metadata when a fulfilled response has no message body", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const body = zlib.gzipSync("representation")
+          const headers = { "content-encoding": "gzip", "content-length": String(body.length) }
+          yield* page.route(`${origin}/head`, () =>
+            Route.fulfill(HttpServerResponse.uint8Array(body, { headers })))
+          yield* page.route(`${origin}/unmodified`, () =>
+            Route.fulfill(HttpServerResponse.empty({ status: 304, headers })))
+          assert.deepStrictEqual(
+            yield* run(
+              page,
+              origin,
+              `return Promise.all([fetch('/head', { method: 'HEAD' }), fetch('/unmodified')].map(async (pending) => {
+                try {
+                  const response = await pending
+                  return [response.status, response.headers.get('content-encoding'), response.headers.get('content-length'), await response.text()]
+                } catch (error) {
+                  return String(error)
+                }
+              }))`
+            ),
+            [[200, "gzip", String(body.length), ""], [304, "gzip", String(body.length), ""]]
+          )
+        }), timeout)
+
       it.effect("fulfills HEAD at the response phase with the caller's length and no body", () =>
         Effect.gen(function*() {
           if (!(yield* supports("interception.responseFulfill"))) {
@@ -1317,20 +1420,61 @@ export const declarations = (
           }))
         }), timeout)
 
-      // Firefox permits non-Secure cookies in a storage partition.
+      // A continued request on Firefox carries the Cookie header Firefox chose when the request paused, so a strict
+      // cookie of another public-suffix site stays out, though the URL alone would match it.
       if (name === "Firefox") {
         it.effect("keeps distinct public-suffix sites separate when a continue changes another header", () =>
           Effect.gen(function*() {
             yield* Effect.scoped(Effect.gen(function*() {
-              const server = yield* Effect.acquireRelease(
-                Effect.promise(() =>
-                  new Promise<http.Server>((resolve) => {
-                    const server = http.createServer((request, response) => {
-                      const url = new URL(request.url!, "http://a.co.uk")
+              const sockets = new Set<net.Socket>()
+              const track = (socket: net.Socket) => {
+                sockets.add(socket)
+                socket.on("close", () =>
+                  sockets.delete(socket))
+                socket.on("error", () =>
+                  socket.destroy())
+              }
+              const directory = yield* Effect.acquireRelease(
+                Effect.sync(() =>
+                  fs.mkdtempSync(path.join(os.tmpdir(), "strider-psl-"))
+                ),
+                (directory) =>
+                  Effect.sync(() =>
+                    fs.rmSync(directory, { recursive: true, force: true })
+                  )
+              )
+              const key = path.join(directory, "key.pem")
+              const cert = path.join(directory, "cert.pem")
+              execFileSync(openssl, [
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                key,
+                "-out",
+                cert,
+                "-days",
+                "1",
+                "-subj",
+                "/CN=a.co.uk",
+                "-addext",
+                "subjectAltName=DNS:a.co.uk,DNS:b.co.uk"
+              ], { stdio: "ignore" })
+              // The TLS server answers both sites; the proxy tunnels each CONNECT to it, without DNS
+              const tls = yield* Effect.acquireRelease(
+                Effect.callback<https.Server>((resume) => {
+                  const server = https.createServer(
+                    { key: fs.readFileSync(key), cert: fs.readFileSync(cert) },
+                    (request, response) => {
+                      const url = new URL(request.url!, `https://${request.headers.host}`)
                       if (url.pathname === "/echo") {
                         response.writeHead(200, {
                           "content-type": "application/json",
-                          "access-control-allow-origin": "http://a.co.uk",
+                          "access-control-allow-origin": "https://a.co.uk",
                           "access-control-allow-credentials": "true"
                         })
                         response.end(JSON.stringify(request.headers.cookie ?? null))
@@ -1338,44 +1482,89 @@ export const declarations = (
                         response.writeHead(200, { "content-type": "text/html" })
                         response.end(url.searchParams.get("html") ?? "")
                       }
-                    })
-                    server.listen(0, "127.0.0.1", () =>
-                      resolve(server))
-                  })
-                ),
-                (server) =>
-                  Effect.promise(() =>
-                    new Promise<void>((resolve) => {
-                      server.closeAllConnections()
-                      server.close(() =>
-                        resolve()
-                      )
-                    })
+                    }
                   )
+                  server.on("connection", track)
+                  server.listen(0, "127.0.0.1", () =>
+                    resume(Effect.succeed(server)))
+                }),
+                (server) =>
+                  Effect.callback<void>((resume) => {
+                    server.closeAllConnections()
+                    server.close(() =>
+                      resume(Effect.void)
+                    )
+                  })
+              )
+              const tlsPort = (tls.address() as net.AddressInfo).port
+              const proxy = yield* Effect.acquireRelease(
+                Effect.callback<http.Server>((resume) => {
+                  const server = http.createServer((_request, response) => {
+                    response.writeHead(502)
+                    response.end()
+                  })
+                  server.on("connect", (request, socket, head) => {
+                    const target = new URL(`http://${request.url}`)
+                    if (target.hostname !== "a.co.uk" && target.hostname !== "b.co.uk") {
+                      socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                      return
+                    }
+                    const upstream = net.connect(tlsPort, "127.0.0.1", () => {
+                      socket.write("HTTP/1.1 200 Connection Established\r\n\r\n")
+                      upstream.write(head)
+                      socket.pipe(upstream).pipe(socket)
+                    })
+                    track(upstream)
+                    upstream.on("error", () =>
+                      socket.destroy())
+                    socket.on("error", () =>
+                      upstream.destroy())
+                    socket.on("close", () =>
+                      upstream.destroy())
+                  })
+                  server.on("connection", track)
+                  server.listen(0, "127.0.0.1", () =>
+                    resume(Effect.succeed(server)))
+                }),
+                (server) =>
+                  Effect.callback<void>((resume) => {
+                    for (const socket of sockets) {
+                      socket.destroy()
+                    }
+                    server.closeAllConnections()
+                    server.close(() =>
+                      resume(Effect.void)
+                    )
+                  })
               )
               const context = yield* Browser.newContext({
-                proxy: { server: `http://127.0.0.1:${(server.address() as net.AddressInfo).port}` }
+                acceptInsecureCerts: true,
+                proxy: { server: `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}`, bypass: [] }
               })
-              yield* context.cookies.set({
-                name: "strict",
-                value: "1",
-                scope: { url: "http://b.co.uk" },
-                sameSite: "strict",
-                partitionKey: {
-                  _tag: "Partitioned",
-                  topLevelSite: Url.Site.make("http://a.co.uk"),
-                  crossSiteAncestor: Option.none()
-                }
-              })
+              // Both are b.co.uk's, in a.co.uk's partition, which a fetch from a.co.uk is in: only SameSite tells them
+              // apart, and only strict is withheld from a cross-site request
+              for (const sameSite of ["strict", "none"] as const) {
+                yield* context.cookies.set({
+                  name: sameSite,
+                  value: "1",
+                  scope: { url: "https://b.co.uk" },
+                  sameSite,
+                  partitionKey: {
+                    _tag: "Partitioned",
+                    topLevelSite: Url.Site.make("https://a.co.uk"),
+                    crossSiteAncestor: Option.none()
+                  }
+                })
+              }
               const page = yield* context.newPage
-              yield* page.route("http://b.co.uk/echo", () =>
+              yield* page.route("https://b.co.uk/echo", () =>
                 Route.continueWith(HttpClientRequest.setHeader("x-other", "1")))
               const result = yield* run(
                 page,
-                "http://a.co.uk",
-                `return fetch('http://b.co.uk/echo', { credentials: 'include' }).then(r => r.json())`
+                "https://a.co.uk",
+                `return fetch('https://b.co.uk/echo', { credentials: 'include' }).then(r => r.json())`
               )
-              assert.strictEqual(result, null)
+              assert.strictEqual(result, "none=1")
             }))
           }), timeout)
       }
@@ -2904,7 +3093,7 @@ export const declarations = (
             const response = yield* next
             assert.strictEqual(response.status, 401)
             if (mode === "routed 401") {
-              assert.strictEqual(yield* Deferred.await(routed).pipe(Deadline.within("5 seconds")), 401)
+              assert.strictEqual(yield* Deferred.await(routed).pipe(Effect.timeout("5 seconds")), 401)
             }
             yield* Effect.sync(() =>
               pending!.end()
@@ -2990,7 +3179,7 @@ export const declarations = (
                 document.title = "done"
               })
           })
-          yield* Deferred.await(headersSent).pipe(Deadline.within("5 seconds"))
+          yield* Deferred.await(headersSent).pipe(Effect.timeout("5 seconds"))
           yield* Expect.that(
             page.title,
             Condition.make("received the fetch headers", (title: string) =>
@@ -3259,9 +3448,11 @@ export const declarations = (
               const outcome = yield* Effect.flip(page.goto(`${origin}/auth`).pipe(Deadline.within("2 seconds")))
               if (Deadline.isTimeout(outcome)) {
                 assert.include(outcome.message, `navigating to "${origin}/auth"`)
-                assert.strictEqual(
-                  Option.getOrUndefined(outcome.hint),
-                  "The navigation had no outcome before the deadline"
+                // The browser holds the challenged request and reports no response for it
+                assert.match(
+                  Option.getOrElse(outcome.hint, () =>
+                    ""),
+                  /^The navigation's request to "[^"]*\/auth" was sent \d+ ms before the deadline, and no response came$/
                 )
               } else {
                 assert(Page.isPageError(outcome) && outcome.reason._tag === "NavigationFailed", String(outcome))

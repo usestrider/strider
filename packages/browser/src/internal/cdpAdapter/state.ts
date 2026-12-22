@@ -166,8 +166,10 @@ export interface TargetEntry {
    */
   scriptLoaded?: Deferred.Deferred<void> | undefined
   /**
-   * For a shared worker: done once its gate has had the reply to its `Fetch.enable`, or it has ended. The request
-   * for its main script, paused on the session of the frame that made it, waits on it (`Obligations`).
+   * For a shared or service worker: done once its gate has had the reply to its `Fetch.enable`, success or error, or
+   * had none to send, or the worker has ended. A shared worker's main script request, paused on the session of the
+   * frame that made it, waits on it (`Obligations`), and so does a page session's detach of a service worker, which
+   * releases the worker's start hold (`attached`).
    */
   interceptsWritten?: Deferred.Deferred<void> | undefined
   /**
@@ -177,6 +179,18 @@ export interface TargetEntry {
   released?: boolean | undefined
   /** For a service worker: set once its redundancy watch is installed (`watchRedundant`). */
   watched?: boolean | undefined
+  /**
+   * For a service worker that existed before Strider connected and didn't wait, which another client may hold: done
+   * once Chromium reports its script loaded (`Inspector.workerScriptLoaded`), after its top level has run. Its
+   * redundancy watch is armed with no breakpoint and evaluated again then if it found the script not yet started.
+   */
+  entryLoaded?: Deferred.Deferred<void> | undefined
+  /**
+   * For a service worker: set when its attach was received before the reply to the browser session's auto-attach
+   * (`State.autoAttachReplied`), so it existed before any of Strider's page sessions could hold it, and Strider has
+   * no start hold of its own to release.
+   */
+  existing?: boolean | undefined
   /** The intercept patterns last applied, so a change is applied once. */
   intercepts: string
   /**
@@ -552,11 +566,21 @@ export const withdrawHop = (state: State, attribution: Attribution | undefined, 
   attribution.request = undefined
 }
 
+/**
+ * Forgets that `key`'s scope lost events while it waited (`State.lostWhilePending`) once nothing waits under it:
+ * no CORS preflight, pause attribution or undecided pause.
+ */
+export const settlePendingLoss = (state: State, key: string) => {
+  if (state.awaitingInitiator.has(key) || state.pendingAttribution.has(key) || state.undecidedPauses.has(key)) return
+  state.lostWhilePending.delete(key)
+}
+
 /** Forgets every pending pause attribution under `key`, withdrawing each hop it named. */
 export const dropPending = (state: State, key: string, targetClosed = false) => {
   const queue = state.pendingAttribution.get(key)
   if (queue === undefined) return
   state.pendingAttribution.delete(key)
+  settlePendingLoss(state, key)
   for (const attribution of queue) withdrawHop(state, attribution, targetClosed)
 }
 
@@ -573,7 +597,10 @@ export const dropPendingEntry = (
   const index = queue.indexOf(attribution)
   if (index === -1) return
   queue.splice(index, 1)
-  if (queue.length === 0) state.pendingAttribution.delete(key)
+  if (queue.length === 0) {
+    state.pendingAttribution.delete(key)
+    settlePendingLoss(state, key)
+  }
   withdrawHop(state, attribution, targetClosed)
 }
 
@@ -590,8 +617,10 @@ export const dropPendingWhere = (
       if (predicate(attribution)) withdrawHop(state, attribution, targetClosed)
       else queue[write++] = attribution
     }
-    if (write === 0) state.pendingAttribution.delete(key)
-    else queue.length = write
+    if (write === 0) {
+      state.pendingAttribution.delete(key)
+      settlePendingLoss(state, key)
+    } else queue.length = write
   }
 }
 
@@ -686,8 +715,8 @@ export interface RequestEntry {
    */
   readonly owed: Array<{ readonly hop: NetworkRequest.HopId; readonly phase: ExtraInfo["phase"] }>
   /**
-   * The `ExtraInfo` its response says will follow may never come, so a document's response waits for it no longer
-   * than its load (`mayMissExtraInfo`).
+   * The `ExtraInfo` its response says will follow may never come, so its held response waits for it no longer than
+   * its load (`mayMissExtraInfo`).
    */
   extraInfoUnsure?: boolean | undefined
   /**
@@ -855,6 +884,12 @@ export interface State extends Kit.Ending {
   readonly pages: Map<L1Target.NavigableId, PageEntry>
   /** Why each page that ended did, for an operation that names it after. */
   readonly endedPages: Map<L1Target.NavigableId, L1Target.CloseReason>
+  /**
+   * The page each crashed page's target, and its frames' targets, belonged to, by target id, until the page's context
+   * is removed: a popup Chromium attaches after its opener crashed names the opener by its target id, which the
+   * crashed session's end took out of `targetsById`.
+   */
+  readonly crashedTargets: Map<string, PageEntry>
   readonly frames: Map<string, FrameEntry>
   readonly navigables: Map<L1Target.NavigableId, FrameEntry>
   readonly documents: Map<L1Target.DocumentId, DocumentEntry>
@@ -892,8 +927,19 @@ export interface State extends Kit.Ending {
    * its chain before Network reports it, so the one attempt is counted from the first pause.
    */
   readonly credentialsAttempted: Map<string, Map<string, TargetEntry | undefined>>
-  /** ExtraInfo that came before its request, by request key; a few hundred at most. */
-  readonly earlyHeaders: Map<string, Array<ExtraInfo>>
+  /**
+   * ExtraInfo that came before its request, by request key; a few hundred at most. `unsure` says the session that
+   * sent it has lost events since it came, so the request starts marked as possibly missing the rest
+   * (`mayMissExtraInfo`).
+   */
+  readonly earlyHeaders: Map<string, { readonly extras: Array<ExtraInfo>; unsure: boolean }>
+  /**
+   * The keys of requests known only by id, waiting in `awaitingInitiator`, `pendingAttribution` or `undecidedPauses`,
+   * whose scope's session lost events while they waited: each starts marked as possibly missing its `ExtraInfo`
+   * when it is registered (`mayMissExtraInfo`). A key goes when its request registers or it leaves all three
+   * (`settlePendingLoss`), so it never marks a later request with the same key.
+   */
+  readonly lostWhilePending: Set<string>
   /**
    * The URLs of WebSockets created whose handshake hasn't been sent, by request key: `webSocketCreated` names it,
    * the handshake's request event doesn't. With each, the request id its handshake will have, which the socket's
@@ -998,6 +1044,12 @@ export interface State extends Kit.Ending {
   readonly redundantBinding: string
   /** Targets attached now existed before the connection: they are adopted. */
   attachedAtConnect: boolean
+  /**
+   * The receive sequence of the reply to the browser session's `setAutoAttach`, once it's received. Chromium sends
+   * the attach of every target that existed before that reply, and none of Strider's page sessions sets its own
+   * auto-attach until after it, so a worker whose attach was received earlier already existed.
+   */
+  autoAttachReplied: number | undefined
   /** The service and shared workers attached at connect, whose first syncs the connect waits for. */
   readonly connectWorkers: Array<ProtocolClient.Session>
   /** Whether a launch gave the whole browser a proxy, which a context created without one must not take. */
@@ -1042,6 +1094,7 @@ export const make = (options: {
     reservedIds: new Map(),
     pages: new Map(),
     endedPages: new Map(),
+    crashedTargets: new Map(),
     frames: new Map(),
     navigables: new Map(),
     documents: new Map(),
@@ -1068,6 +1121,7 @@ export const make = (options: {
     bodyStreams: new Set(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
+    lostWhilePending: new Set(),
     webSocketUrls: new Map(),
     unreported: new Map(),
     undecidedPauses: new Map(),
@@ -1095,6 +1149,7 @@ export const make = (options: {
     releasedWorkers: new Map(),
     redundantBinding: `__strider:service-worker-redundant:${crypto.randomUUID()}`,
     attachedAtConnect: true,
+    autoAttachReplied: undefined,
     connectWorkers: [],
     launchProxy: false,
     popupWindowFrame: undefined
@@ -1133,7 +1188,8 @@ export const contextKey = (target: TargetEntry, contextId: number) => `${target.
  * turn. A page or frame and its dedicated workers share one space of `Network` ids, and Chromium splits a request's
  * events between their sessions: a dedicated worker's script is sent, with its `ExtraInfo`, on the session it was
  * attached through, and its response, data and end come on the worker's; a request the worker sends itself has its
- * `ExtraInfo` on that other session; and Chromium pauses the worker's requests there too (recorded, Chromium 155).
+ * `ExtraInfo` on the scope's session, the page's or out-of-process frame's this walk reaches, a nested worker's too;
+ * and Chromium pauses the worker's requests there too (recorded, Chromium 155).
  */
 export const requestScope = (target: TargetEntry): TargetEntry => {
   let scope = target
@@ -1337,6 +1393,7 @@ export const resumeUndecided = (state: State, target: TargetEntry, networkId: st
   if (undecided === undefined) return
   state.undecidedPauses.delete(key)
   undecided.resume()
+  settlePendingLoss(state, key)
 }
 
 /**
@@ -1352,6 +1409,7 @@ export const markRequestEventGap = (state: State, target: TargetEntry) => {
     if (undecided.target !== target && undecided.target !== scope) continue
     state.undecidedPauses.delete(key)
     undecided.resume()
+    settlePendingLoss(state, key)
   }
 }
 
@@ -1367,6 +1425,7 @@ export const settleWithoutWorkers = (state: State, worker: TargetEntry) => {
     if (undecided.target !== scope || undecided.reason !== "worker") continue
     state.undecidedPauses.delete(key)
     undecided.resume()
+    settlePendingLoss(state, key)
   }
 }
 
@@ -1421,6 +1480,21 @@ export const placementOf = (state: State, target: TargetEntry): Declarations.Pla
   if (target.page !== undefined) return placement(target.page)
   const context = state.workerContexts.get(target)
   return context === undefined ? undefined : { context: context.id }
+}
+
+/**
+ * Where a request whose initiator names no frame was sent, so its routes and events are decided there: its page, as
+ * for a redirect Chromium pauses after the frame that sent it was removed, or for a worker with no page, the worker's
+ * context, as for a new service worker's script, requested before the worker has a realm.
+ */
+export const unattributedIn = (
+  state: State,
+  initiator: NetworkRequest.Initiator,
+  target: TargetEntry
+): { readonly page?: L1Target.NavigableId; readonly context?: UserContext.Id } => {
+  if (initiator._tag !== "Unattributed") return {}
+  const where = placementOf(state, target)
+  return where === undefined ? {} : where.page !== undefined ? { page: where.page } : { context: where.context }
 }
 
 /**

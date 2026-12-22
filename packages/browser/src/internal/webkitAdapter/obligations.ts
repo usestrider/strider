@@ -11,6 +11,7 @@ import * as Automation from "../../webkit-automation-protocol/Automation.ts"
 import * as Network from "../../webkit-stock-protocol/Network.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as ContentCoding from "../contentCoding.ts"
 import * as HeaderFields from "../headerFields.ts"
 import * as StatusPhrases from "../statusPhrases.ts"
 import * as Urls from "../urls.ts"
@@ -24,8 +25,7 @@ import { type Event, type PageEntry, type RequestEntry, requestKey, type State, 
 const pausedRequest = (
   hop: NetworkRequest.HopId,
   request: Pick<Network.Request, "url" | "method" | "headers">,
-  entry: RequestEntry | undefined,
-  target: TargetEntry
+  entry: RequestEntry | undefined
 ) =>
   new NetworkRequest.NetworkRequest({
     hop,
@@ -33,11 +33,19 @@ const pausedRequest = (
     url: Urls.reportedSent(request.url),
     ...HeaderFields.of(HeaderFields.fieldsOfJoined(request.headers)),
     resourceType: entry?.resourceType ?? "other",
-    initiator: requestInitiator(entry, { _tag: "Document", navigable: target.page.id, navigation: Option.none() }),
+    initiator: requestInitiator(entry, { _tag: "Unattributed" }),
     cause: entry?.cause ?? Option.none(),
     wallTime: entry?.wallTime ?? Date.now(),
     at: Adapter.now()
   })
+
+/**
+ * The page a paused request whose initiator names no frame or worker paused in, so the page's routes, and its
+ * context's, decide it: stock WebKit pauses a request on its page's session, as for a service worker's script
+ * download, which names no frame.
+ */
+const pausedIn = (request: NetworkRequest.NetworkRequest, target: TargetEntry) =>
+  request.initiator._tag === "Unattributed" ? { page: target.page.id } : {}
 
 // ── Dialogs: opened and closed, as stock WebKit's Automation says when asked (QUIRKS.md, Q206) ──────────────
 
@@ -114,17 +122,18 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         phase: "request",
         postData: params.request.postData ?? request?.postData[request.redirects]
       })
+      const snapshot = pausedRequest(
+        request?.hop ?? state.ids.hop(state.ids.request(), 0),
+        params.request,
+        request
+      )
       state.buffer.emit({
         _tag: "ObligationOpened",
         obligation,
         subject: {
           _tag: "PausedRequest",
-          request: pausedRequest(
-            request?.hop ?? state.ids.hop(state.ids.request(), 0),
-            params.request,
-            request,
-            target
-          ),
+          request: snapshot,
+          ...pausedIn(snapshot, target),
           phase: "request",
           response: Option.none(),
           challenge: Option.none()
@@ -152,23 +161,24 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         postData: request?.postData[request.redirects]
       })
       const hop = request?.hop ?? state.ids.hop(state.ids.request(), 0)
+      // The pause carries only the response: the request is as its request event gave it. One with no entry had no
+      // request event this adapter saw, so nothing says more than a GET with no headers
+      const snapshot = pausedRequest(
+        hop,
+        {
+          url: params.response.url,
+          method: request?.method ?? "GET",
+          headers: request?.requestHeaders ?? ({} as Network.Headers)
+        },
+        request
+      )
       state.buffer.emit({
         _tag: "ObligationOpened",
         obligation,
         subject: {
           _tag: "PausedRequest",
-          // The pause carries only the response: the request is as its request event gave it. One with no entry
-          // had no request event this adapter saw, so nothing says more than a GET with no headers
-          request: pausedRequest(
-            hop,
-            {
-              url: params.response.url,
-              method: request?.method ?? "GET",
-              headers: request?.requestHeaders ?? ({} as Network.Headers)
-            },
-            request,
-            target
-          ),
+          request: snapshot,
+          ...pausedIn(snapshot, target),
           phase: "response",
           response: Option.some(
             new NetworkResponse.NetworkResponse({
@@ -197,13 +207,17 @@ const obligationOf = (state: State, id: Adapter.ObligationId) =>
 export const resolve = Effect.fnUntraced(function*(
   state: State,
   id: Adapter.ObligationId,
-  decision: Adapter.Decision
+  given: Adapter.Decision
 ) {
   const obligation = yield* obligationOf(state, id)
+  let decision = given
   switch (obligation._tag) {
     case "PausedRequest": {
       const on = Protocol.on(obligation.target.session)
       const requestId = obligation.requestId as Network.RequestId
+      // WebKit delivers a fulfilled body to the page as content, whatever its headers' Content-Encoding says; it
+      // can fail only a request it paused before sending, so an undecodable body paused at its response goes as given
+      decision = ContentCoding.forPage(given, obligation.phase === "request")
       const send = (() => {
         switch (decision._tag) {
           case "Continue": {

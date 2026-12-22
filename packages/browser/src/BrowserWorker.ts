@@ -16,9 +16,13 @@
  * running until that page leaves it, as the Service Workers specification has it. Strider learns this from the
  * worker's own `statechange` event, through a listener added before the worker's script runs. A classic worker with a
  * top-level `function serviceWorker()` declaration overwrites `self.serviceWorker` before Strider's pre-script pause,
- * and a worker whose script had already run when Strider attached—such as one already running on a browser Strider
- * connected to—gets the listener after the script's own; in those cases, overwriting `self.serviceWorker`, replacing
- * the event methods, or stopping `statechange` propagation keeps the worker running.
+ * and a worker that already existed when Strider connected to its browser—running, or held by another debugging
+ * client—gets the listener without a pause. Strider adds it as soon as it connects, at whatever point the worker's
+ * script has reached, even while that client has its top level paused; if the worker has no version yet, Strider adds
+ * it once the script's top level has run, after any `statechange` listener of the script's own. In those cases,
+ * overwriting `self.serviceWorker`, replacing the event methods, or stopping `statechange` propagation keeps the worker
+ * running. One whose `self.serviceWorker` is still `null` once its script has run gets no listener, and Strider logs a
+ * warning.
  *
  * @stability unstable
  * @since 0.1.0
@@ -77,7 +81,16 @@ export interface ObservedBrowserWorker extends Pipeable.Pipeable, Inspectable.In
   /**
    * Waits as long as the worker lives, then gives the reason it ended.
    *
+   * **Details**
+   *
+   * A dedicated worker whose page Strider closes, with `page.close`, the page's scope, or its context's removal, ends
+   * with the page's reason: `PageClosed`, with what closed the page and the reason `page.close` was given.
+   *
    * **Gotchas**
+   *
+   * On Chromium and WebKit, the dedicated worker of a page that closes itself (`window.close()`) can end with
+   * `RealmDestroyed` rather than the page's `PageClosed`, because those browsers end the worker before they report the
+   * page's close.
    *
    * On Chromium, a dedicated worker's handle closes when the page leaves its document. If the browser restores
    * that document from the back/forward cache, `page.workers` gives a fresh handle for each surviving worker.

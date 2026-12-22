@@ -34,6 +34,7 @@ import * as Target from "../Target.ts"
 import type * as Url from "../Url.ts"
 import type * as UserContext from "../UserContext.ts"
 import * as Adapter from "./adapter.ts"
+import * as BrowserClock from "./browserClock.ts"
 import * as ConsoleArguments from "./consoleArguments.ts"
 import * as Events from "./events.ts"
 import * as Execution from "./execution.ts"
@@ -43,6 +44,7 @@ import * as Navigated from "./navigated.ts"
 import * as NetworkIndex from "./networkIndex.ts"
 import type * as Obligations from "./obligations.ts"
 import * as Readable from "./readable.ts"
+import type * as Redaction from "./redaction.ts"
 import * as Urls from "./urls.ts"
 
 /** The most navigations remembered at once: a page's own navigations nobody waits for are dropped oldest first. */
@@ -121,6 +123,27 @@ export interface Fold {
   ) => Effect.Effect<void, never, Scope.Scope>
   readonly navigation: (id: PageNavigation.Id) => Effect.Effect<Model.NavigationEntry>
   readonly forget: (id: PageNavigation.Id) => Effect.Effect<void>
+  readonly progress: (id: PageNavigation.Id) => Option.Option<Model.NavigationProgress>
+  readonly latestNavigation: (navigable: Target.NavigableId) => Option.Option<PageNavigation.Id>
+  readonly reportedNavigations: (navigable: Target.NavigableId) => ReadonlyArray<Model.ReportedNavigation>
+  readonly reportedSequence: () => number
+  readonly navigationCommand: (navigable: Target.NavigableId) => Model.NavigationCommand
+  /**
+   * Marks the route being asked about a paused request, or none between routes: what a timeout of the navigation it
+   * belongs to names.
+   */
+  readonly routeAsked: (obligation: Adapter.ObligationId, route: Option.Option<Redaction.RoutePattern>) => void
+  /** Marks a paused request decided, or ended undecided: its navigation is no longer paused. */
+  readonly requestDecided: (obligation: Adapter.ObligationId) => void
+  /**
+   * Marks a paused request decided, by the route `by` names or else by the default, while the browser applies the
+   * decision: its navigation stays paused until the decision is sent or the browser ends the pause.
+   */
+  readonly pauseDecided: (
+    obligation: Adapter.ObligationId,
+    route: Option.Option<Redaction.RoutePattern>,
+    decided: "route" | "default"
+  ) => void
   readonly guardVerdict: (token: string) => Effect.Effect<Deferred.Deferred<string | null>>
   readonly forgetGuard: (token: string) => Effect.Effect<void>
   readonly register: <K extends "promptHandlers" | "chooserHandlers">(
@@ -133,7 +156,13 @@ export interface Fold {
     route: Model.RouteEntry
   ) => Effect.Effect<void, never, Scope.Scope>
   readonly grant: (context: Model.ContextEntry, grant: Model.GrantEntry) => Effect.Effect<void, never, Scope.Scope>
+  /**
+   * Gives a page its owner, and passes it on to the live popups the page opened that have none, and theirs, adding
+   * their releases to that scope as at a popup's addition.
+   */
   readonly own: (page: Model.PageEntry, scope: Scope.Scope) => Effect.Effect<void>
+  /** Gives a page its owner and nothing else: a transfer moves each of its pages itself. */
+  readonly reown: (page: Model.PageEntry, scope: Scope.Scope) => Effect.Effect<void>
   /** A handler's stay at the page's `beforeunload` prompt, which the browser accepted. */
   readonly stayed: (page: Model.PageEntry) => Effect.Effect<void>
   /** The page's open prompt, which nothing will decide: operations on the page fail with `PromptBlocking`. */
@@ -169,6 +198,53 @@ interface Input {
   readonly done: Deferred.Deferred<unknown>
 }
 
+/** A navigation's progress as the fold keeps it: the request hop its stages are of, and the stages, updated in place. */
+type Progress = { -readonly [K in keyof Model.NavigationProgress]: Model.NavigationProgress[K] } & {
+  /** The navigable it runs in, with which it is dropped. */
+  readonly navigable: Target.NavigableId
+  hop: NetworkRequest.HopId | undefined
+  /** The obligation its request is paused by, which alone can end the pause. */
+  pausedBy: Adapter.ObligationId | undefined
+}
+
+/**
+ * What a navigation's end left in its frame, by its outcome: a new document, its own document (a same-document
+ * navigation), an error page, or none. A commit seen before the end counts.
+ */
+const endedWith = (
+  outcome: Adapter.NavigationOutcome,
+  before: Model.NavigationProgress["ended"]
+): NonNullable<Model.NavigationProgress["ended"]>["document"] => {
+  switch (outcome._tag) {
+    case "Committed":
+    case "Restored":
+    case "Activated":
+      return "new"
+    case "SameDocument":
+      return "same"
+    case "Failed":
+      return Option.isSome(outcome.errorDocument) ? "error" : before?.document ?? "none"
+    default:
+      return before?.document ?? "none"
+  }
+}
+
+/** How many navigables the fold keeps the navigation reports of, the oldest dropped past it. */
+const maxNavigables = 1024
+
+/** What a navigable reported of its navigations, and sent of this connection's navigation commands. */
+interface Reports {
+  /** The navigation it most recently reported first, and the one before. */
+  latest: Model.ReportedNavigation | undefined
+  previous: Model.ReportedNavigation | undefined
+  /** The navigations it reported, the oldest dropped past the bound, so a later report doesn't count them again. */
+  readonly seen: Set<PageNavigation.Id>
+  /** This connection's navigation commands in it with no reply yet, and how many it has sent. */
+  readonly commands: Set<{ first: PageNavigation.Id | undefined }>
+  inFlight: number
+  sent: number
+}
+
 export const make = Effect.fnUntraced(function*(options: {
   /** Releases a popup its opener's owner releases (`ownership.ts`). */
   readonly release: (page: Model.PageEntry, by: Scope.Scope) => Effect.Effect<void>
@@ -177,6 +253,7 @@ export const make = Effect.fnUntraced(function*(options: {
 }) {
   const consoleArguments = options.consoleArguments ?? ConsoleArguments.make()
   const modelScope = yield* Effect.scope
+  const clock = yield* BrowserClock.CurrentClock
 
   // ── The stream ──
 
@@ -240,12 +317,15 @@ export const make = Effect.fnUntraced(function*(options: {
   // The popups whose opener the backend named before the model had it, by the opener's id: an attached browser can
   // list a popup before the page or frame that opened it
   const awaitingOpener = new Map<Target.NavigableId, Set<Model.PageEntry>>()
-  const resolveOpener = (id: Target.NavigableId, opener: Model.PageEntry) => {
-    const waiting = awaitingOpener.get(id)
-    if (waiting === undefined) return
-    awaitingOpener.delete(id)
-    for (const popup of waiting) popup.opener = opener
-  }
+  // The pages a page opened as popups, which are owned with their opener and reported on its popups; not the pages
+  // an attached browser already had, which name an opener too
+  const opened = new WeakSet<Model.PageEntry>()
+  // Crashed pages, by their id and their frames' ids, until their context ends: a popup the backend adds after its
+  // opener crashed still names it, and a crashed opener is given until its context ends
+  const crashed = new Map<Target.NavigableId, Model.PageEntry>()
+  // The page that opened a popup, by the opener id the backend gave: a live page, the page of a live frame, or a
+  // crashed page whose context lives
+  const openerOf = (id: Target.NavigableId) => pages.get(id) ?? frames.get(id) ?? crashed.get(id)
   const documents = new Map<Target.DocumentId, Model.DocumentEntry>()
   const navigations = NetworkIndex.bounded<PageNavigation.Id, Model.NavigationEntry>(maxNavigations)
   // A page's navigations and its frames', from their start to their end: where they went, for the event
@@ -270,7 +350,170 @@ export const make = Effect.fnUntraced(function*(options: {
       if (gone(each.frame)) navigatingPages.delete(each.navigation)
     }
   }
-  const navigationHops = new Set<NetworkRequest.HopId>()
+  // The navigation of each navigation request, and the navigable it runs in, until its response or its end
+  const navigationHops = NetworkIndex.bounded<
+    NetworkRequest.HopId,
+    { readonly navigation: PageNavigation.Id; readonly navigable: Target.NavigableId }
+  >(maxHops)
+  // How far each navigation got, by id, until it is forgotten or its navigable goes: kept apart from `navigations`,
+  // whose entries a caller waits on. A navigation something still reads is held apart from the bound, so other
+  // pages' navigations can't push out what it reached: one a caller waits on (`navigation` until `forget`), and the
+  // first reported in a navigable while a navigation command there is in flight, until the command ends. Each reader
+  // holds it once, so one leaving keeps it for the others: the holds are as many as the commands in flight and the
+  // callers waiting, and the last release returns it to the bounded indexes
+  const progress = NetworkIndex.bounded<PageNavigation.Id, Progress>(maxNavigations)
+  // How many callers wait on each navigation, each holding it once
+  const awaited = new Map<PageNavigation.Id, number>()
+  const holds = new Map<PageNavigation.Id, number>()
+  const pinned = new Map<PageNavigation.Id, Progress>()
+  const progressGet = (id: PageNavigation.Id): Option.Option<Progress> => {
+    const kept = pinned.get(id)
+    return kept !== undefined ? Option.some(kept) : progress.get(id)
+  }
+  const progressOf = (id: PageNavigation.Id, navigable: Target.NavigableId): Progress => {
+    const found = progressGet(id)
+    if (Option.isSome(found)) return found.value
+    const made: Progress = {
+      navigable,
+      hop: undefined,
+      pausedBy: undefined,
+      started: Option.none(),
+      request: Option.none(),
+      paused: Option.none(),
+      status: Option.none()
+    }
+    if (holds.has(id)) pinned.set(id, made)
+    else progress.set(id, made)
+    return made
+  }
+  // The outcome entries of held navigations, apart from `navigations`' bound
+  const heldEntries = new Map<PageNavigation.Id, Model.NavigationEntry>()
+  // A hold keeps everything a reader of the navigation reads: its progress, and its outcome's entry
+  const hold = (id: PageNavigation.Id) => {
+    holds.set(id, (holds.get(id) ?? 0) + 1)
+    const found = progress.get(id)
+    if (Option.isSome(found)) {
+      progress.delete(id)
+      pinned.set(id, found.value)
+    }
+    const entry = navigations.get(id)
+    if (Option.isSome(entry)) {
+      navigations.delete(id)
+      heldEntries.set(id, entry.value)
+    }
+  }
+  const release = (id: PageNavigation.Id) => {
+    const left = (holds.get(id) ?? 0) - 1
+    if (left > 0) return void holds.set(id, left)
+    holds.delete(id)
+    const kept = pinned.get(id)
+    pinned.delete(id)
+    if (kept !== undefined) progress.set(id, kept)
+    const entry = heldEntries.get(id)
+    heldEntries.delete(id)
+    if (entry !== undefined) navigations.set(id, entry)
+  }
+  // What each navigable has reported of its navigations and sent of this connection's navigation commands, until it
+  // goes: how a navigation whose id isn't known yet, as while its command is unanswered, can be found. A navigation
+  // counts once, at its first report: its start, or a request or pause of one not seen before
+  let reportedSequence = 0
+  const reportsIn = new Map<Target.NavigableId, Reports>()
+  // Whether the fold still has the navigable: nothing is recorded for one that went, which a late hop can't revive
+  const known = (navigable: Target.NavigableId) =>
+    pages.has(navigable) || frames.has(navigable) || heldPages.has(navigable)
+  const reportsOf = (navigable: Target.NavigableId): Reports => {
+    const found = reportsIn.get(navigable)
+    if (found !== undefined) return found
+    const made: Reports = {
+      latest: undefined,
+      previous: undefined,
+      seen: new Set(),
+      commands: new Set(),
+      inFlight: 0,
+      sent: 0
+    }
+    reportsIn.set(navigable, made)
+    return made
+  }
+  // Past the bound, the oldest navigables go first, until it is within it again, but never one with a command in
+  // flight, which still reads its reports, nor `keeping`, which its caller is about to use: while those are more than
+  // the bound, the map holds them all, and the last command to end brings it back within it
+  const trimReports = (keeping?: Target.NavigableId) => {
+    if (reportsIn.size <= maxNavigables) return
+    for (const [key, each] of reportsIn) {
+      if (reportsIn.size <= maxNavigables) return
+      if (each.inFlight > 0 || key === keeping) continue
+      reportsIn.delete(key)
+    }
+  }
+  const reported = (navigable: Target.NavigableId, id: PageNavigation.Id, url: string) => {
+    const reports = reportsOf(navigable)
+    trimReports(navigable)
+    if (reports.seen.has(id)) return
+    reports.seen.add(id)
+    if (reports.seen.size > maxNavigations) reports.seen.delete(reports.seen.values().next().value!)
+    reports.previous = reports.latest
+    reports.latest = { navigation: id, url, sequence: ++reportedSequence }
+    // The first reported since a command was sent is the only one the command could name, so it is held for it
+    for (const command of reports.commands) {
+      if (command.first !== undefined) continue
+      command.first = id
+      hold(id)
+    }
+  }
+  // The paused requests of navigations, by obligation, until they are decided, the browser ends them or their hop,
+  // or their navigable goes
+  const pausedNavigations = NetworkIndex.bounded<Adapter.ObligationId, Progress>(maxHops)
+  // Ends a pause: only the obligation that opened it can, so an earlier hop's leaves the one a later hop opened
+  // A pause's progress, by its obligation: from the bounded index, or for a held navigation by the obligation it
+  // records, whatever the index dropped
+  const pausedEntry = (obligation: Adapter.ObligationId): Progress | undefined => {
+    const indexed = pausedNavigations.get(obligation)
+    if (Option.isSome(indexed)) return indexed.value
+    for (const entry of pinned.values()) if (entry.pausedBy === obligation) return entry
+    return undefined
+  }
+  const unpause = (obligation: Adapter.ObligationId) => {
+    const entry = pausedEntry(obligation)
+    pausedNavigations.delete(obligation)
+    if (entry === undefined || entry.pausedBy !== obligation) return
+    entry.pausedBy = undefined
+    entry.paused = Option.none()
+  }
+  // Drops what the fold keeps of the navigations in navigables that went
+  const forgetProgress = (gone: (navigable: Target.NavigableId) => boolean) => {
+    for (const navigable of reportsIn.keys()) if (gone(navigable)) reportsIn.delete(navigable)
+    for (const [id, entry] of progress.entries()) if (gone(entry.navigable)) progress.delete(id)
+    for (const [id, entry] of pinned) {
+      if (!gone(entry.navigable)) continue
+      pinned.delete(id)
+      heldEntries.delete(id)
+    }
+    for (const [hop, entry] of navigationHops.entries()) if (gone(entry.navigable)) navigationHops.delete(hop)
+    for (const [obligation, entry] of pausedNavigations.entries()) {
+      if (gone(entry.navigable)) pausedNavigations.delete(obligation)
+    }
+  }
+  // A navigation's latest request hop, which a new hop replaces, with what was seen of the hop before it; nothing
+  // for a navigable the fold no longer has
+  const requested = (
+    navigable: Target.NavigableId,
+    id: PageNavigation.Id,
+    hop: NetworkRequest.HopId,
+    url: string
+  ): Progress | undefined => {
+    if (!known(navigable)) return undefined
+    reported(navigable, id, url)
+    const entry = progressOf(id, navigable)
+    if (entry.hop !== hop) {
+      entry.hop = hop
+      entry.request = Option.some({ url, sent: clock.now() })
+      entry.paused = Option.none()
+      entry.pausedBy = undefined
+      entry.status = Option.none()
+    }
+    return entry
+  }
   const responses = NetworkIndex.bounded<NetworkRequest.HopId, NetworkResponse.NetworkResponse>(maxResponses)
   const hops = NetworkIndex.hops<Model.HopEntry, Model.HopEnd>(maxHops, { _tag: "Forgotten" }, (hop) => {
     if (Option.isSome(hop.context)) hop.context.value.timings?.delete(hop.request.hop)
@@ -418,12 +661,16 @@ export const make = Effect.fnUntraced(function*(options: {
   })
 
   /** The navigation's entry, made now if it isn't there yet. */
-  const navigation = (id: PageNavigation.Id): Model.NavigationEntry =>
-    Option.getOrElse(navigations.get(id), () => {
+  const navigation = (id: PageNavigation.Id): Model.NavigationEntry => {
+    const kept = heldEntries.get(id)
+    if (kept !== undefined) return kept
+    return Option.getOrElse(navigations.get(id), () => {
       const entry: Model.NavigationEntry = { id, outcome: Deferred.makeUnsafe<Adapter.NavigationOutcome>() }
-      navigations.set(id, entry)
+      if (holds.has(id)) heldEntries.set(id, entry)
+      else navigations.set(id, entry)
       return entry
     })
+  }
 
   // The pointer guards whose verdict an action waits for, by token, until it has it
   const guards = new Map<string, Deferred.Deferred<string | null>>()
@@ -467,6 +714,7 @@ export const make = Effect.fnUntraced(function*(options: {
       frames.delete(frame)
       page.contextEntry.storageSources?.origins.delete(frame)
     }
+    forgetProgress((navigable) => gone.has(navigable))
     for (const frame of list) {
       if (gone.has(frame.id)) publishLifecycle(page, { _tag: "FrameRemoved", page: page.id, frame: frame.id })
     }
@@ -627,7 +875,6 @@ export const make = Effect.fnUntraced(function*(options: {
     Target.NavigableId,
     {
       readonly entry: Model.PageEntry
-      readonly opener: Option.Option<Model.PageEntry>
       url: Url.Url
       failed: boolean
       readonly withheld: Array<() => void>
@@ -658,6 +905,50 @@ export const make = Effect.fnUntraced(function*(options: {
     }
   )
 
+  /**
+   * Links the popups waiting for the page or frame `id` to its page, `opener`. One the opener opened takes the
+   * opener's owner, as at its addition, and its release is added to that scope now if the popup is already
+   * published; a held one's is added when it is published.
+   */
+  const resolveOpener = Effect.fnUntraced(function*(id: Target.NavigableId, opener: Model.PageEntry) {
+    const waiting = awaitingOpener.get(id)
+    if (waiting === undefined) return
+    awaitingOpener.delete(id)
+    for (const popup of waiting) popup.opener = opener.asOpener
+    yield* passOwner(opener)
+  })
+
+  /**
+   * Passes a page's owner on to the live popups linked to it that it opened and that have none yet, and to theirs. A
+   * published popup's release is added to that scope now; a held one's is added when it is published.
+   */
+  const passOwner = Effect.fnUntraced(function*(from: Model.PageEntry) {
+    const owner = from.state.getUnsafe().owner
+    if (Option.isNone(owner)) return
+    const next = [from]
+    for (let page = next.pop(); page !== undefined; page = next.pop()) {
+      for (const popup of pages.values()) {
+        if (popup.opener?.page !== page) continue
+        if (!opened.has(popup) || Option.isSome(popup.state.getUnsafe().owner)) continue
+        yield* update(popup.state, (state) => ({ ...state, owner }))
+        if (!heldPages.has(popup.id)) {
+          // Forked, as in `publishPage`
+          yield* Scope.addFinalizer(owner.value, options.release(popup, owner.value)).pipe(Effect.forkIn(modelScope))
+        }
+        next.push(popup)
+      }
+    }
+  })
+
+  /**
+   * The live page a held popup is reported on when it is published or fails: the page it is linked to by then, which
+   * can have been reported after the popup.
+   */
+  const heldOpener = (entry: Model.PageEntry): Option.Option<Model.PageEntry> => {
+    const page = entry.opener?.page
+    return opened.has(entry) && page !== undefined && pages.get(page.id) === page ? Option.some(page) : Option.none()
+  }
+
   const endPage = Effect.fnUntraced(function*(page: Model.PageEntry, reason: Target.CloseReason) {
     if (page.contextEntry.timings !== undefined) {
       for (const hop of hops.values()) {
@@ -670,6 +961,10 @@ export const make = Effect.fnUntraced(function*(options: {
       }
     }
     pages.delete(page.id)
+    const crash = reason._tag === "PageCrashed"
+    if (crash) crashed.set(page.id, page)
+    // A page that ends other than by crashing is never given as an opener again
+    else page.asOpener.page = undefined
     page.contextEntry.storageSources?.origins.delete(page.id)
     if (page.opener === undefined && Option.isSome(page.openerId)) {
       const waiting = awaitingOpener.get(page.openerId.value)
@@ -689,8 +984,10 @@ export const make = Effect.fnUntraced(function*(options: {
       if (owner !== page) continue
       closing.add(frame)
       frames.delete(frame)
+      if (crash) crashed.set(frame, page)
       page.contextEntry.storageSources?.origins.delete(frame)
     }
+    forgetProgress((navigable) => closing.has(navigable))
     // Its close is an event before its channels end, so a page's stream and its context's both see it
     publishLifecycle(page, { _tag: "Closed", page: page.id, frame: page.id, reason })
     heldPages.delete(page.id)
@@ -769,6 +1066,12 @@ export const make = Effect.fnUntraced(function*(options: {
     entry.timings?.clear()
     entry.sizes?.clear()
     contexts.delete(entry.id)
+    // Its crashed pages are no longer given as openers
+    for (const [id, page] of crashed) {
+      if (page.contextEntry !== entry) continue
+      crashed.delete(id)
+      page.asOpener.page = undefined
+    }
     yield* update(contextList, (list) => list.filter((each) => each !== entry))
     for (const hop of hops.values()) {
       if (Option.isSome(hop.context) && hop.context.value === entry) Deferred.doneUnsafe(hop.sentKnown, Effect.void)
@@ -790,6 +1093,10 @@ export const make = Effect.fnUntraced(function*(options: {
 
   /** Ends a hop the browser reported ending, and publishes the end once, to the hop's owner. */
   const endHop = (id: NetworkRequest.HopId, end: Model.RequestEndEvent["end"]) => {
+    navigationHops.delete(id)
+    // A pause ends with its request
+    for (const [obligation, entry] of pausedNavigations.entries()) if (entry.hop === id) unpause(obligation)
+    for (const entry of pinned.values()) if (entry.hop === id && entry.pausedBy !== undefined) unpause(entry.pausedBy)
     const hop = hops.get(id)
     if (Option.isNone(hop)) return
     Deferred.doneUnsafe(hop.value.sentKnown, Effect.void)
@@ -821,6 +1128,23 @@ export const make = Effect.fnUntraced(function*(options: {
       : initiator._tag === "Worker"
       ? realmOwners.get(initiator.realm) ?? nobody
       : nobody
+  }
+
+  /**
+   * Whose a request event or a paused request is: the page the backend names for a request whose initiator names
+   * no frame; else its initiator's owner; else, when that has neither a page nor a context, as for an unattributed
+   * request or one whose frame's page has closed, the context the backend names.
+   */
+  const ownerOfReported = (
+    request: NetworkRequest.NetworkRequest,
+    page: Target.NavigableId | undefined,
+    context: UserContext.Id | undefined
+  ): Model.Owner => {
+    if (page !== undefined) return ownerOfPage(pageOf(page))
+    const owner = ownerOfRequest(request)
+    return context !== undefined && Option.isNone(owner.page) && Option.isNone(owner.context)
+      ? { page: Option.none(), context: Option.fromNullishOr(contexts.get(context)) }
+      : owner
   }
 
   /**
@@ -871,8 +1195,15 @@ export const make = Effect.fnUntraced(function*(options: {
             ? Option.flatMap(fact.origin.opener, (id) => Option.fromNullishOr(pages.get(id)))
             : Option.none()
           const openerId = fact.origin._tag === "Created" ? Option.none<Target.NavigableId>() : fact.origin.opener
-          // Owned with its opener, released by the scope that acquired it (CONCEPTS.md §3)
-          const owner = Option.flatMap(opener, (page) => page.state.getUnsafe().owner)
+          // A popup a frame opened names that frame's page; one added after its opener crashed names the crashed
+          // page, though it isn't reported on that page's popups, which ended with it
+          const openerPage = Option.isSome(openerId) ? openerOf(openerId.value) : undefined
+          // Owned with its opener, released by the scope that acquired it (CONCEPTS.md §3), whichever of the
+          // opener's crash and the popup's addition the backend reported first
+          const ownable = fact.kind === "popup" && fact.origin._tag === "Opened"
+          const owner = ownable && openerPage !== undefined
+            ? openerPage.state.getUnsafe().owner
+            : Option.none<Scope.Scope>()
           const entry: Model.PageEntry = {
             execution: Execution.ordinary,
             id: fact.page,
@@ -915,19 +1246,21 @@ export const make = Effect.fnUntraced(function*(options: {
               connection: Events.make(target, cap)
             },
             openerId,
-            // A popup a frame opened names that frame's page
-            opener: Option.isSome(openerId) ? pages.get(openerId.value) ?? frames.get(openerId.value) : undefined
+            opener: openerPage?.asOpener,
+            asOpener: { page: undefined }
           }
+          entry.asOpener.page = entry
+          if (ownable) opened.add(entry)
           pages.set(fact.page, entry)
           if (entry.opener === undefined && Option.isSome(openerId)) {
             const waiting = awaitingOpener.get(openerId.value)
             if (waiting === undefined) awaitingOpener.set(openerId.value, new Set([entry]))
             else waiting.add(entry)
           }
-          resolveOpener(fact.page, entry)
+          yield* resolveOpener(fact.page, entry)
           // Known at once, so the facts about it fold, but published only once it is ready when the backend says so
           if (fact.held === true) {
-            heldPages.set(fact.page, { entry, opener, url: fact.url, failed: false, withheld: [] })
+            heldPages.set(fact.page, { entry, url: fact.url, failed: false, withheld: [] })
           } else yield* publishPage(entry, opener, fact.url)
           return
         }
@@ -936,7 +1269,7 @@ export const make = Effect.fnUntraced(function*(options: {
           if (held === undefined || held.failed) return
           heldPages.delete(fact.page)
           // Published before its events, so a caller woken by one finds the page in its context
-          yield* publishPage(held.entry, held.opener, held.url)
+          yield* publishPage(held.entry, heldOpener(held.entry), held.url)
           for (const release of held.withheld) release()
           return
         }
@@ -948,8 +1281,9 @@ export const make = Effect.fnUntraced(function*(options: {
           if (held === undefined || held.failed) return
           held.failed = true
           held.withheld.length = 0
-          if (Option.isSome(held.opener)) {
-            Events.publish(held.opener.value.events.popup, {
+          const opener = heldOpener(held.entry)
+          if (Option.isSome(opener)) {
+            Events.publish(opener.value.events.popup, {
               page: held.entry,
               url: yield* cell(Option.none<Url.Url>()),
               failure: fact.description
@@ -961,7 +1295,7 @@ export const make = Effect.fnUntraced(function*(options: {
           const page = pageOf(fact.page)
           if (Option.isNone(page)) return
           frames.set(fact.frame, page.value)
-          resolveOpener(fact.frame, page.value)
+          yield* resolveOpener(fact.frame, page.value)
           const frame: Model.FrameEntry = {
             id: fact.frame,
             parent: fact.parent,
@@ -993,6 +1327,10 @@ export const make = Effect.fnUntraced(function*(options: {
           }
           // A page's navigations are its events, and its frames' too, each naming its navigable
           const page = pageOf(fact.navigable)
+          if (known(fact.navigable)) {
+            progressOf(fact.navigation, fact.navigable).started = Option.some(fact.url)
+            reported(fact.navigable, fact.navigation, fact.url)
+          }
           if (Option.isSome(page)) {
             started.set(fact.navigation, {
               navigation: fact.navigation,
@@ -1013,7 +1351,11 @@ export const make = Effect.fnUntraced(function*(options: {
         }
         case "NavigableRemoved": {
           const owner = frames.get(fact.navigable)
-          if (owner !== undefined) yield* removeFrame(owner, fact.navigable)
+          if (owner !== undefined) {
+            // A crash removes a page's frames before the page, so each is kept here, as `endPage` keeps the page
+            if (fact.reason._tag === "PageCrashed") crashed.set(fact.navigable, owner)
+            yield* removeFrame(owner, fact.navigable)
+          }
           const page = pages.get(fact.navigable)
           if (page !== undefined) yield* endPage(page, fact.reason)
           return
@@ -1023,6 +1365,15 @@ export const make = Effect.fnUntraced(function*(options: {
           const page = pages.get(fact.navigable)
           const owner = frames.get(fact.navigable)
           if (page === undefined && owner === undefined) return
+          // Read guarded: a fact built by hand can leave it out
+          const createdBy = fact.createdBy as Adapter.DocumentCreatedBy | undefined
+          if (createdBy?._tag === "Navigation") {
+            const entry = progressGet(createdBy.navigation)
+            if (Option.isSome(entry)) entry.value.ended = { document: "new", outcome: "Committed" }
+          } else if (createdBy?._tag === "ErrorPage") {
+            const entry = progressGet(createdBy.navigation)
+            if (Option.isSome(entry)) entry.value.ended = { document: "error", outcome: "Failed" }
+          }
           documents.set(fact.document, {
             id: fact.document,
             navigable: fact.navigable,
@@ -1174,11 +1525,20 @@ export const make = Effect.fnUntraced(function*(options: {
           return
         }
         case "ErrorDocumentAttributed": {
-          // Provenance only: the original observation already changed the document tree. In particular,
-          // late attribution of an ended document must not revive it or reset the current page's readiness.
+          // The document tree is left as it is: the original observation already changed it, and late attribution
+          // of an ended document must not revive it or reset the current page's readiness. The navigation's
+          // progress learns it committed an error page, before or after its end, as an `ErrorPage` commit tells it
+          const entry = progressGet(fact.navigation)
+          if (Option.isSome(entry)) {
+            entry.value.ended = { document: "error", outcome: entry.value.ended?.outcome ?? "Failed" }
+          }
           return
         }
         case "NavigationEnded": {
+          const reached = progressGet(fact.navigation)
+          if (Option.isSome(reached)) {
+            reached.value.ended = { document: endedWith(fact.outcome, reached.value.ended), outcome: fact.outcome._tag }
+          }
           // The event first, then the outcome: `goto` returns once the outcome is latched, and a `next` its caller
           // subscribes then must not see the navigation `goto` made
           const pending = navigatingPages.get(fact.navigation)
@@ -1214,13 +1574,13 @@ export const make = Effect.fnUntraced(function*(options: {
         case "RequestSent": {
           const initiator = fact.request.initiator
           if (initiator._tag === "Document" && Option.isSome(initiator.navigation)) {
-            navigationHops.add(fact.request.hop)
+            navigationHops.set(fact.request.hop, {
+              navigation: initiator.navigation.value,
+              navigable: initiator.navigable
+            })
+            requested(initiator.navigable, initiator.navigation.value, fact.request.hop, fact.request.url)
           }
-          const owner = fact.page !== undefined
-            ? ownerOfPage(pageOf(fact.page))
-            : fact.request.initiator._tag === "Unattributed" && fact.context !== undefined
-            ? { page: Option.none(), context: Option.fromNullishOr(contexts.get(fact.context)) }
-            : ownerOfRequest(fact.request)
+          const owner = ownerOfReported(fact.request, fact.page, fact.context)
           if (Option.isSome(owner.context)) {
             const listener = owner.context.value.storageSources
             if (listener !== undefined) {
@@ -1323,7 +1683,19 @@ export const make = Effect.fnUntraced(function*(options: {
           return
         }
         case "ResponseReceived": {
-          if (navigationHops.delete(fact.response.hop)) responses.set(fact.response.hop, fact.response)
+          // A held navigation's hop is found among the held, whatever the bounded index dropped
+          for (const entry of pinned.values()) {
+            if (entry.hop === fact.response.hop) entry.status = Option.some(fact.response.status)
+          }
+          const navigating = navigationHops.get(fact.response.hop)
+          if (Option.isSome(navigating)) {
+            navigationHops.delete(fact.response.hop)
+            responses.set(fact.response.hop, fact.response)
+            const entry = progressGet(navigating.value.navigation)
+            if (Option.isSome(entry) && entry.value.hop === fact.response.hop) {
+              entry.value.status = Option.some(fact.response.status)
+            }
+          }
           const hop = hops.get(fact.response.hop)
           if (Option.isNone(hop)) return
           yield* update(hop.value.state, (state) => ({ ...state, response: Option.some(fact.response) }))
@@ -1460,7 +1832,25 @@ export const make = Effect.fnUntraced(function*(options: {
           // Who decides is chosen now, in order with the registrations folded before it
           if (fact.subject._tag === "PausedRequest") {
             const paused = fact.subject
-            const owner = ownerOfRequest(paused.request)
+            const owner = ownerOfReported(paused.request, paused.page, paused.context)
+            const initiator = paused.request.initiator
+            if (initiator._tag === "Document" && Option.isSome(initiator.navigation)) {
+              const entry = requested(
+                initiator.navigable,
+                initiator.navigation.value,
+                paused.request.hop,
+                paused.request.url
+              )
+              if (entry !== undefined) {
+                // A response or a challenge paused carries the response it paused at
+                if (Option.isSome(paused.response)) {
+                  entry.status = Option.some(paused.response.value.status)
+                }
+                entry.paused = Option.some({ route: Option.none() })
+                entry.pausedBy = fact.obligation
+                pausedNavigations.set(fact.obligation, entry)
+              }
+            }
             const routes = [
               ...(Option.isSome(owner.page) ? [...owner.page.value.state.getUnsafe().routes].reverse() : []),
               ...(Option.isSome(owner.context) ? [...owner.context.value.state.getUnsafe().routes].reverse() : [])
@@ -1522,6 +1912,11 @@ export const make = Effect.fnUntraced(function*(options: {
             context,
             policy: Option.flatMap(context, (context) => context.state.getUnsafe().settings.policy)
           })
+          return
+        }
+        case "ObligationEnded": {
+          // The browser ended it, as when its request failed: its navigation is no longer paused
+          unpause(fact.obligation)
           return
         }
         case "PromptClosed": {
@@ -1650,8 +2045,66 @@ export const make = Effect.fnUntraced(function*(options: {
     lost,
     context: (id, isDefault, created) => apply(ensureContext(id, isDefault, created)),
     configure: (context, settings) => apply(update(context.state, (state) => ({ ...state, settings }))),
-    navigation: (id) => apply(Effect.sync(() => navigation(id))),
-    forget: (id) => apply(Effect.sync(() => void navigations.delete(id))),
+    navigation: (id) =>
+      apply(Effect.sync(() => {
+        awaited.set(id, (awaited.get(id) ?? 0) + 1)
+        hold(id)
+        return navigation(id)
+      })),
+    // Releases one caller's hold, and drops the navigation once nothing holds it: another caller or a command in
+    // flight that still holds it keeps all of it
+    forget: (id) =>
+      apply(Effect.sync(() => {
+        const waiting = awaited.get(id) ?? 0
+        if (waiting > 0) {
+          if (waiting > 1) awaited.set(id, waiting - 1)
+          else awaited.delete(id)
+          release(id)
+        }
+        if (holds.has(id)) return
+        navigations.delete(id)
+        progress.delete(id)
+      })),
+    progress: progressGet,
+    latestNavigation: (navigable) => Option.fromUndefinedOr(reportsIn.get(navigable)?.latest?.navigation),
+    reportedNavigations: (navigable) => {
+      const reports = reportsIn.get(navigable)
+      return reports === undefined ? [] : [reports.previous, reports.latest].filter((each) => each !== undefined)
+    },
+    reportedSequence: () => reportedSequence,
+    navigationCommand: (navigable) => {
+      if (!known(navigable)) return { overlapped: () => true, end: () => {} }
+      const reports = reportsOf(navigable)
+      const already = reports.inFlight > 0
+      const sentBefore = reports.sent
+      // In flight before the bound is applied, so the trim can't drop the reports this command reads
+      reports.inFlight++
+      reports.sent++
+      trimReports(navigable)
+      const command: { first: PageNavigation.Id | undefined } = { first: undefined }
+      reports.commands.add(command)
+      let ended = false
+      return {
+        overlapped: () => already || reports.sent - sentBefore > 1,
+        end: () => {
+          if (ended) return
+          ended = true
+          reports.inFlight--
+          reports.commands.delete(command)
+          if (command.first !== undefined) release(command.first)
+          trimReports()
+        }
+      }
+    },
+    routeAsked: (obligation, route) => {
+      const entry = pausedEntry(obligation)
+      if (entry !== undefined && entry.pausedBy === obligation) entry.paused = Option.some({ route })
+    },
+    pauseDecided: (obligation, route, decided) => {
+      const entry = pausedEntry(obligation)
+      if (entry !== undefined && entry.pausedBy === obligation) entry.paused = Option.some({ route, decided })
+    },
+    requestDecided: unpause,
     guardVerdict: (token) =>
       apply(Effect.sync(() => {
         const verdict = Deferred.makeUnsafe<string | null>()
@@ -1676,7 +2129,13 @@ export const make = Effect.fnUntraced(function*(options: {
         update(context.state, (state) => ({ ...state, grants: [...state.grants, grant] })),
         update(context.state, (state) => ({ ...state, grants: state.grants.filter((each) => each !== grant) }))
       ),
-    own: (page, scope) => apply(update(page.state, (state) => ({ ...state, owner: Option.some(scope) }))),
+    own: (page, scope) =>
+      apply(
+        update(page.state, (state) => ({ ...state, owner: Option.some(scope) })).pipe(
+          Effect.andThen(passOwner(page))
+        )
+      ),
+    reown: (page, scope) => apply(update(page.state, (state) => ({ ...state, owner: Option.some(scope) }))),
     stayed: (page) => apply(update(page.state, (state) => ({ ...state, stayed: state.stayed + 1 }))),
     undecided: (page, prompt) =>
       apply(updateOpen(page, (open) =>

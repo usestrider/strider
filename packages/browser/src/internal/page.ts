@@ -10,7 +10,8 @@
  *
  * A navigation resolves at commit, with the outcome the adapter reports for the navigation it started, or with
  * the readiness `waitUntil` asks for of the document it committed, all under one deadline; a navigation with
- * no outcome by then is `Timeout{postcondition}` (CONCEPTS.md §4).
+ * no outcome by then is `Timeout{postcondition}` (CONCEPTS.md §4), whose hint names the furthest stage the model saw
+ * of it (`navigationHint`).
  */
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
@@ -268,6 +269,103 @@ export const invalidReferer = (referer: unknown, preset: Diagnostics.Preset): Re
   })
 
 /**
+ * Why a navigation had no outcome by the deadline: the furthest stage the browser reported of it, under `preset`.
+ * A paused request is the furthest, since nothing goes on until a decision; then its response, its request, and its
+ * start.
+ */
+export const navigationHint = (
+  progress: Option.Option<Model.NavigationProgress>,
+  now: MonotonicInstant.MonotonicInstant,
+  preset: Diagnostics.Preset
+): string => {
+  // Nothing kept of it isn't proof nothing happened: the record may have been dropped
+  if (Option.isNone(progress)) {
+    return "The navigation had no outcome before the deadline, and none of its stages was kept"
+  }
+  const { ended, paused, request, started, status } = progress.value
+  const where = Option.isSome(request)
+    ? Option.some(request.value.url)
+    : Option.map(started, (url): string => url)
+  const to = Option.match(where, {
+    onNone: () => "The navigation",
+    onSome: (url) => `The navigation to ${Redaction.describeUrl(url, preset)}`
+  })
+  // The browser reported its end, as it can before the command's reply
+  if (ended !== undefined) {
+    const unanswered = "but the browser didn't answer the navigation before the deadline"
+    switch (ended.document) {
+      case "new":
+        return `${to} committed a document, ${unanswered}`
+      case "same":
+        return `${to} stayed in its document (${ended.outcome}), ${unanswered}`
+      case "error":
+        return `${to} failed and committed an error page, ${unanswered}`
+      case "none":
+        return `${to} ended (${ended.outcome}) without a document, ${unanswered}`
+    }
+  }
+  if (Option.isSome(request)) {
+    const url = Redaction.describeUrl(request.value.url, preset)
+    if (Option.isSome(paused)) {
+      const { decided, route } = paused.value
+      if (decided === "default") {
+        return Option.match(route, {
+          onNone: () =>
+            `The navigation's request to ${url} was paused, and no route decided it; the browser hadn't applied the default by the deadline`,
+          onSome: (pattern) =>
+            `The navigation's request to ${url} was decided by the route for ${
+              Redaction.routePattern(pattern, preset)
+            }, but the browser refused that decision and hadn't applied the default by the deadline`
+        })
+      }
+      return Option.match(route, {
+        onNone: () => `The navigation's request to ${url} was paused, and no route was asked about it by the deadline`,
+        onSome: (pattern) =>
+          decided === "route"
+            ? `The navigation's request to ${url} was decided by the route for ${
+              Redaction.routePattern(pattern, preset)
+            }, but the browser hadn't applied the decision by the deadline`
+            : `The navigation's request to ${url} was paused, and the route for ${
+              Redaction.routePattern(pattern, preset)
+            } hadn't decided it by the deadline`
+      })
+    }
+    if (Option.isSome(status)) {
+      return `The navigation's request to ${url} was answered with ${status.value}, but no document committed before the deadline`
+    }
+    const ago = Math.max(0, Math.round((now - request.value.sent) / 1e6))
+    return `The navigation's request to ${url} was sent ${ago} ms before the deadline, and no response came`
+  }
+  if (Option.isSome(started)) return `${to} started, but sent no request before the deadline`
+  return "The navigation had no outcome before the deadline, and none of its stages was kept"
+}
+
+/**
+ * The navigation a navigation command still unanswered started, where nothing else could have: the one navigation
+ * first reported in its frame since the command was sent, when it was the only one and was first seen going to
+ * `expected`, compared without the fragment a request never carries. None for a command with no URL to compare, as a
+ * traversal's. The caller also checks that no other navigation command was in flight in the frame meanwhile; no
+ * backend's protocol ties a navigation to its command before the reply, so a navigation that passes both checks
+ * could still be the page's own, started at the same URL.
+ */
+export const commandsNavigation = (
+  since: ReadonlyArray<Model.ReportedNavigation>,
+  expected: Option.Option<string>
+): Option.Option<PageNavigation.Id> => {
+  if (Option.isNone(expected) || since.length !== 1) return Option.none()
+  const comparable = (raw: string) => Urls.sent(URL.parse(raw)?.href ?? raw)
+  return comparable(since[0]!.url) === comparable(expected.value) ? Option.some(since[0]!.navigation) : Option.none()
+}
+
+/** The URL of a page's or a frame's current document, if it has one. */
+const documentUrl = Effect.fnUntraced(function*(model: Model.Model, navigable: Target.NavigableId) {
+  const id = yield* model.documentOf(navigable)
+  if (Option.isNone(id)) return Option.none<string>()
+  const document = model.document(id.value)
+  return Option.isSome(document) ? Option.some<string>((yield* document.value.state.get).url) : Option.none<string>()
+})
+
+/**
  * Waits for a navigation the adapter started, then for `waitUntil` on the document it committed. A frame's
  * navigation that its frame's removal ended, before or after it committed, fails with the frame's removal.
  */
@@ -280,7 +378,8 @@ export const navigateIn = <E>(
     outcomeScope: Scope.Scope
   ) => Effect.Effect<Option.Option<PageNavigation.Id>, Target.TargetGone | E | Deadline.Timeout>,
   waitUntil: PageNavigation.LoadState,
-  accept: ReadonlyArray<typeof NavigationOptions.GotoAccept.Type> = []
+  accept: ReadonlyArray<typeof NavigationOptions.GotoAccept.Type> = [],
+  reloads = false
 ) => {
   const model = target.runtime.model
   return Effect.gen(function*() {
@@ -288,19 +387,48 @@ export const navigateIn = <E>(
     const record = yield* Operation.record
     const id = record.id
     const budget = record.budget
-    // The command that starts it is bounded too: a browser that never answers it can't keep the caller waiting
+    const preset = yield* Diagnostics.CurrentPreset
+    // The furthest stage the browser reported of a navigation, read at the deadline
+    const stageOf = (navigation: PageNavigation.Id): Operation.TimeoutHint => {
+      const progress = model.progress(navigation)
+      const now = record.clock.now()
+      return {
+        preset,
+        values: { local: navigationHint(progress, now, "local"), strict: navigationHint(progress, now, "strict") }
+      }
+    }
+    // The command that starts it is bounded too: a browser that never answers it can't keep the caller waiting.
+    // Chromium and Firefox answer only once the response comes, and nothing before the reply ties a navigation to
+    // the command, so a navigation reported in the frame meanwhile is named only where nothing else Strider sent
+    // could have started it (`commandsNavigation`)
+    // Where the command should go: a goto's URL, or the document a reload reloads; a traversal's is unknown
+    const reloaded = reloads ? yield* documentUrl(model, target.navigable) : Option.none<string>()
+    const expected = Option.isSome(url) ? Option.some<string>(url.value) : reloaded
+    const before = model.reportedSequence()
+    // Registered with its end as the release, so an interruption as it starts can't leave it in flight; the reply
+    // ends it earlier, and ending it twice does nothing
+    const command = yield* Effect.acquireRelease(
+      Effect.sync(() => model.navigationCommand(target.navigable)),
+      (command) => Effect.sync(command.end)
+    )
+    const unanswered = (): Operation.TimeoutHint => {
+      const since = model.reportedNavigations(target.navigable).filter((each) => each.sequence > before)
+      const own = command.overlapped() ? Option.none() : commandsNavigation(since, expected)
+      // Its stages, where they were kept: a navigation named with none would be named for nothing
+      return Option.isSome(own) && Option.isSome(model.progress(own.value))
+        ? stageOf(own.value)
+        : Option.some("The browser didn't answer the navigation before the deadline; it may have started")
+    }
     record.markSent()
     const started = yield* record.bound(
-      start(id, yield* Effect.scope),
-      () => Option.some("The browser didn't answer the navigation before the deadline; it may have started")
+      record.waitingOn(unanswered, start(id, yield* Effect.scope)).pipe(Effect.ensuring(Effect.sync(command.end))),
+      unanswered
     )
     if (Option.isNone(started)) return Option.none<PageNavigation.PageNavigation>()
     record.markConfirmed()
-    const navigation = yield* model.navigation(started.value)
-    const outcome = yield* record.bound(
-      Deferred.await(navigation.outcome),
-      () => Option.some("The navigation had no outcome before the deadline")
-    ).pipe(Effect.ensuring(model.forget(started.value)))
+    // Awaiting it holds what the model keeps of it; the hold is released with this scope, interrupted or not
+    const navigation = yield* Effect.acquireRelease(model.navigation(started.value), () => model.forget(started.value))
+    const outcome = yield* record.bound(Deferred.await(navigation.outcome), () => stageOf(started.value))
     // Where it ended: the document's URL, which a same-document navigation set, or where it was going
     const document = "document" in outcome ? model.document(outcome.document) : Option.none()
     const at = Option.isSome(document)
@@ -791,7 +919,9 @@ export const make = (owner: PageOwner): Page.Page => {
               Effect.map(Option.some),
               Effect.mapError((error) => failure("Page.reload", id, error))
             ),
-          waitUntil
+          waitUntil,
+          [],
+          true
         ).pipe(Effect.map(Option.getOrThrow))),
     back: (options) =>
       withWaitUntil("Page.back", options, "commit", (waitUntil) =>
@@ -877,6 +1007,7 @@ export const make = (owner: PageOwner): Page.Page => {
           runtime,
           scope: declared,
           routes: entry,
+          context: owner.context,
           target: { _tag: "Page", id: entry.id },
           operation: "Page.route"
         },

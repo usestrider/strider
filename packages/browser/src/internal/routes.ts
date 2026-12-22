@@ -17,10 +17,12 @@ import * as Headers from "effect/http/Headers"
 import * as HttpBody from "effect/http/HttpBody"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
+import * as HttpUrl from "effect/http/Url"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Deadline from "../Deadline.ts"
 import * as Diagnostics from "../Diagnostics.ts"
@@ -29,6 +31,7 @@ import * as Reason from "../Reason.ts"
 import * as Route from "../Route.ts"
 import type * as Target from "../Target.ts"
 import type * as Url from "../Url.ts"
+import type * as UserContext from "../UserContext.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BaseUrl from "./baseUrl.ts"
 import * as BrowserClock from "./browserClock.ts"
@@ -39,6 +42,7 @@ import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Redaction from "./redaction.ts"
 import * as RouteDecision from "./routeDecision.ts"
+import * as RouteFetch from "./routeFetch.ts"
 import type * as Runtime from "./runtime.ts"
 import * as Spans from "./spans.ts"
 import * as UrlPattern from "./urlPattern.ts"
@@ -51,6 +55,7 @@ export interface Owner {
   readonly scope: Adapter.DeclarationScope
   /** The page or context the route is added to. */
   readonly routes: Model.PageEntry | Model.ContextEntry
+  readonly context: UserContext.UserContext
   readonly target: Target.Description
   /** `Page.route` or `UserContext.route`. */
   readonly operation: string
@@ -105,6 +110,50 @@ const bytesOf = (body: { arrayBuffer(): Promise<ArrayBuffer> }) =>
 /** Why a route's decision can't be sent: a handler failure, so the default applies. */
 class Undecidable extends Data.TaggedError("Undecidable")<{ readonly message: string }> {}
 
+/**
+ * A body's bytes, read from its own variant rather than through a web `Request`, which drops the body of a GET or
+ * HEAD, with the content type its serialization chose for a raw value or a form, such as a form's boundary.
+ */
+const sentBody = (
+  body: Exclude<HttpBody.HttpBody, HttpBody.Empty>,
+  preset: Diagnostics.Preset
+): Effect.Effect<{ readonly bytes: Uint8Array; readonly contentType: string | undefined }, Undecidable> => {
+  const unsendable = (cause: unknown) => {
+    const message = cause instanceof Error ? cause.message : String(cause)
+    return new Undecidable({
+      message: preset === "local" && message !== "" ? `its body can't be sent: ${message}` : "its body can't be sent"
+    })
+  }
+  switch (body._tag) {
+    case "Uint8Array":
+      return Effect.succeed({ bytes: body.body, contentType: undefined })
+    case "Raw":
+    case "FormData":
+      return Effect.tryPromise({
+        try: async () => {
+          const response = new Response(body._tag === "Raw" ? body.body as BodyInit : body.formData)
+          const bytes = new Uint8Array(await response.arrayBuffer())
+          return { bytes, contentType: response.headers.get("content-type") ?? undefined }
+        },
+        catch: unsendable
+      })
+    case "Stream":
+      return body.stream.pipe(
+        Stream.runCollect,
+        Effect.map((chunks) => {
+          const bytes = new Uint8Array(chunks.reduce((length, chunk) => length + chunk.length, 0))
+          let offset = 0
+          for (const chunk of chunks) {
+            bytes.set(chunk, offset)
+            offset += chunk.length
+          }
+          return { bytes, contentType: undefined }
+        }),
+        Effect.mapError(unsendable)
+      )
+  }
+}
+
 /** Two sets of headers alike, as the browser would be sent them. */
 const sameHeaders = (a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean => {
   const entries = (headers: Readonly<Record<string, unknown>>) =>
@@ -158,7 +207,9 @@ const keepingBrowserOwned = (
 /**
  * A paused request, changed by `change` on top of the changes before it: what the routes below see, and what
  * continuing it sends, which is only what differs from the request the browser paused, so a header added doesn't
- * resend the body. A body a change set, an empty one included, is read once, and reused while later changes keep it.
+ * resend the body. A body a change set, an empty one included, is read once, without building a web `Request`, and
+ * the changed request carries its bytes and content type on, so later changes that keep it keep both. A
+ * `Content-Type` a change sets itself wins over the body's.
  * A new URL with another scheme than the paused request's is never continued to, so the request continues unchanged;
  * the routes below still see it, and one of them may fulfill it.
  * The browser's own headers stay as it paused them, and a continue leaves out `Cookie`, so the browser sends its
@@ -173,47 +224,52 @@ const changedTo = (
   Effect.gen(function*() {
     const original = unchanged(paused)
     const base = previous?.request ?? original
-    const request = keepingBrowserOwned(change(base), original)
+    const changed = keepingBrowserOwned(change(base), original)
+    // Resolved as a web `Request` would resolve it, without building one, which would read or consume the body
     const url = (request: HttpClientRequest.HttpClientRequest) =>
-      Effect.map(HttpClientRequest.toWeb(request), (web) => web.url).pipe(
-        Effect.mapError((error) =>
-          new Undecidable({
-            message: preset === "local" && error.message !== ""
-              ? `its URL doesn't parse: ${error.message}`
-              : `its URL doesn't parse (${Redaction.describeUrl(request.url, preset)})`
-          })
-        )
-      )
+      Result.match(HttpUrl.make(request.url, request.urlParams, Option.getOrUndefined(request.hash)), {
+        onSuccess: (resolved) => Effect.succeed(resolved.href),
+        onFailure: (error) =>
+          Effect.fail(
+            new Undecidable({
+              message: preset === "local" && error.message !== ""
+                ? `its URL doesn't parse: ${error.message}`
+                : `its URL doesn't parse (${Redaction.describeUrl(request.url, preset)})`
+            })
+          )
+      })
     // A fragment is never sent: the routes below see the URL without it, and one that changes only the fragment
     // changes nothing the browser is sent
     const before = Urls.sent(yield* url(original))
-    const after = Urls.sent(yield* url(request))
-    const headers = sameHeaders(request.headers, original.headers) ? undefined : plain(request.headers)
+    const after = Urls.sent(yield* url(changed))
+    let request = changed
     let body: Uint8Array | undefined
-    if (request.body !== base.body) {
-      if (request.body._tag === "Empty") {
+    if (changed.body !== base.body) {
+      if (changed.body._tag === "Empty") {
         body = new Uint8Array(0)
       } else {
-        const web = yield* HttpClientRequest.toWeb(request).pipe(
-          Effect.mapError((error) =>
-            new Undecidable({
-              message: preset === "local" && error.message !== ""
-                ? `its body can't be sent: ${error.message}`
-                : "its body can't be sent"
-            })
-          )
+        // A new body is read once, and the request carries its bytes on, so the routes below see the same body and
+        // can read it again. It says what it is, unless the change set the header itself: the body's own type, or
+        // the one its serialization chose, as a form's boundary
+        const read = yield* sentBody(changed.body, preset)
+        body = read.bytes
+        const stated = Object.keys(changed.headers).some((name) => name.toLowerCase() === "content-type")
+        const contentType = changed.body.contentType ?? read.contentType
+        request = HttpClientRequest.makeWith(
+          changed.method,
+          changed.url,
+          changed.urlParams,
+          changed.hash,
+          stated || contentType === undefined
+            ? changed.headers
+            : Headers.set(changed.headers, "content-type", contentType),
+          HttpBody.uint8Array(read.bytes, contentType)
         )
-        body = yield* bytesOf(web)
       }
     } else if (previous !== undefined && Option.isSome(previous.body)) {
       body = previous.body.value
     }
-    // A new body says what it is, unless the change set the header itself
-    const contentType = "contentType" in request.body ? request.body.contentType : undefined
-    const typed = body !== undefined && contentType !== undefined &&
-        !Object.keys(request.headers).some((name) => name.toLowerCase() === "content-type")
-      ? { ...(headers ?? plain(original.headers)), "content-type": contentType }
-      : headers
+    const typed = sameHeaders(request.headers, original.headers) ? undefined : plain(request.headers)
     // The browser says a body's length: Chromium refuses the header from a client. Without a cookie, it sends the
     // store's current ones
     const withType = typed === undefined
@@ -366,7 +422,8 @@ const intercepted = (
   pattern: Redaction.RoutePattern,
   obligation: Adapter.ObligationId,
   paused: Model.PausedRequestEvent,
-  changed: Model.ChangedRequest | undefined
+  changed: Model.ChangedRequest | undefined,
+  source: RouteFetch.Source | undefined
 ): Route.Intercepted => {
   const adapter = owner.runtime.model.adapter
   const failed = bodyError(owner, pattern)
@@ -379,7 +436,9 @@ const intercepted = (
   }
   switch (paused.phase) {
     case "request":
-      return { ...base, phase: "request" }
+      return source === undefined
+        ? { ...base, phase: "request" }
+        : new RouteFetch.RequestHandle(base.request, base.requestBody, source)
     case "response":
       return {
         ...base,
@@ -460,9 +519,11 @@ export const register = <E, R, P extends Route.Phase>(
     const context = yield* Effect.context<R>()
     const budget = yield* Effect.service(Deadline.DefaultBudget)
     const clock = yield* Effect.service(BrowserClock.CurrentClock)
-    const scope = yield* Scope.fork(yield* Effect.scope)
+    const registrationScope = yield* Effect.scope
+    const scope = yield* Scope.fork(registrationScope)
     const fibers = yield* FiberSet.make<Route.Decision<P>, E>().pipe(Scope.provide(scope))
     const hits = yield* SubscriptionRef.make(0)
+    const source = phase === "request" ? { owner, pattern: snapshot, registrationScope, routeScope: scope } : undefined
     // Requests are decided concurrently, so a use is claimed before the handler runs: between yields, nothing else
     // runs. A route that has run out of uses, or was removed, claims no more, and closes its scope once the last
     // request it claimed is decided, not before, since closing it interrupts the handlers still running and
@@ -490,33 +551,61 @@ export const register = <E, R, P extends Route.Phase>(
     const route: Model.RouteEntry = {
       phase,
       preset,
+      pattern: snapshot,
       matches,
       ask: (obligation, paused, changed) =>
         Effect.suspend((): Effect.Effect<Model.RouteAnswer> => {
           if (left === 0) return Effect.succeed({ _tag: "Fallthrough" } as const)
           left--
           deciding++
-          return decide(obligation, paused, changed).pipe(
+          const given = intercepted(owner, snapshot, obligation, paused, changed, source)
+          return decide(paused, changed, given).pipe(
             Effect.map((answer): Model.RouteAnswer => ({ ...answer, settled })),
-            Effect.onInterrupt(() => settled)
+            Effect.onExit((exit) => {
+              const release = RouteFetch.releaseResponses(given)
+              return Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)
+                ? release.pipe(Effect.ensuring(settled))
+                : release
+            })
           )
         })
     }
+    const encode = (
+      data: Exclude<RouteDecision.Data, { readonly _tag: "Fallthrough" | "FallthroughWith" }>,
+      paused: Model.PausedRequestEvent,
+      changed: Model.ChangedRequest | undefined
+    ) => toAdapter(data, paused, changed, preset).pipe(Effect.provideContext(context), Effect.exit)
+    type HandlerResult = Exit.Exit<Route.Decision<P>, E> | {
+      readonly _tag: "Encoded"
+      readonly decision: Exit.Exit<Adapter.Decision, Undecidable>
+    }
     const decide = Effect.fnUntraced(
       function*(
-        obligation: Adapter.ObligationId,
         paused: Model.PausedRequestEvent,
-        changed: Model.ChangedRequest | undefined
+        changed: Model.ChangedRequest | undefined,
+        given: Route.Intercepted
       ) {
         yield* SubscriptionRef.update(hits, (count) => count + 1)
-        const given = intercepted(owner, snapshot, obligation, paused, changed) as Route.Intercepted<P>
         const request = changed?.seen ?? paused.request
         // Each decision has the route's budget from when it starts, not the deadline in force at `route`
         const fiber = yield* FiberSet.run(
           fibers,
-          Effect.provideContext(handler(given).pipe(Operation.apart(owner.operation, budget)), context)
+          Effect.provideContext(
+            handler(given as Route.Intercepted<P>).pipe(Operation.apart(owner.operation, budget)),
+            context
+          )
         )
-        const exit = yield* Fiber.await(fiber).pipe(BrowserClock.timeoutOn(clock, Duration.toMillis(budget)))
+        const exit = yield* Fiber.await(fiber).pipe(
+          Effect.flatMap((exit): Effect.Effect<HandlerResult> => {
+            const fetched = RouteFetch.decided(given)
+            // A streamed fulfill can still be reading the host response while encoding the browser decision.
+            const data = fetched && Exit.isSuccess(exit) ? RouteDecision.data(exit.value) : undefined
+            return data?._tag === "Fulfill"
+              ? Effect.map(encode(data, paused, changed), (decision) => ({ _tag: "Encoded" as const, decision }))
+              : Effect.succeed(exit)
+          }),
+          BrowserClock.timeoutOn(clock, Duration.toMillis(budget))
+        )
         const failed = (why: string, cause: Cause.Cause<unknown> = Cause.empty) =>
           Handlers.report(
             `${owner.operation}: the route ${pattern} didn't decide ${request.method} ${
@@ -527,6 +616,11 @@ export const register = <E, R, P extends Route.Phase>(
         if (Option.isNone(exit)) {
           yield* Fiber.interrupt(fiber)
           return yield* failed(`it took more than ${Duration.format(budget)}`)
+        }
+        if (exit.value._tag === "Encoded") {
+          const { decision } = exit.value
+          if (Exit.isFailure(decision)) return yield* failed("its decision couldn't be made", decision.cause)
+          return { _tag: "Decided", decision: decision.value } as const
         }
         // Interrupted by its route's scope closing while it ran: the routes below decide, as they would had it
         // never matched. A handler that interrupted itself gets the default, as for any other failure.
@@ -545,10 +639,7 @@ export const register = <E, R, P extends Route.Phase>(
           if (Exit.isFailure(next)) return yield* failed("its change couldn't be made", next.cause)
           return { _tag: "Fallthrough", changed: next.value } as const
         }
-        const decision = yield* toAdapter(data, paused, changed, preset).pipe(
-          Effect.provideContext(context),
-          Effect.exit
-        )
+        const decision = yield* encode(data, paused, changed)
         if (Exit.isFailure(decision)) return yield* failed("its decision couldn't be made", decision.cause)
         return { _tag: "Decided", decision: decision.value } as const
       }

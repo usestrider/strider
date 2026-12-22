@@ -12,6 +12,10 @@ export const resolve = {
         /^@usestrider\/browser\/(ai|bidi|bidi-protocol|cdp|chromium|cli|experimental|firefox|protocol|test|webkit|webkit-automation-protocol|webkit-stock-protocol)$/,
       replacement: src("$1/index.ts")
     },
+    {
+      find: /^@usestrider\/browser\/package\.json$/,
+      replacement: path.join(import.meta.dirname, "packages/browser/package.json")
+    },
     { find: /^@usestrider\/browser\/(.+)$/, replacement: src("$1.ts") },
     { find: /^@usestrider\/vitest$/, replacement: path.join(import.meta.dirname, "packages/vitest/src/index.ts") }
   ]

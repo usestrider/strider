@@ -1,12 +1,37 @@
 {
-  "status": "missing",
-  "api": [],
-  "notes": "The parent capability is missing; this option is not implemented by that contract.",
-  "capabilities": [],
+  "status": "different",
+  "api": [
+    {
+      "module": "Route",
+      "symbol": "fetch",
+      "url": "/docs/api/browser/Route#fetch"
+    }
+  ],
+  "notes": "Use change with HttpClientRequest.setHeaders. The context supplies cookies for each hop, and explicit Cookie applies to the first exchange.",
+  "capabilities": [
+    "interception.request",
+    "cookies"
+  ],
   "id": "option-route-fetch-headers",
   "upstream": [
     "method:Route.fetch"
   ],
   "option": "headers",
-  "requirements": []
+  "requirements": [
+    {
+      "unavailable": [
+        "chromium.attached",
+        "firefox.attached",
+        "webkit.attached"
+      ],
+      "file": "packages/browser/src/internal/routeFetch.ts",
+      "quote": "This connection cannot verify the context's inherited network settings"
+    }
+  ],
+  "decision": {
+    "file": "docs/decisions.md",
+    "anchor": "request-routes-fetch-through-the-programs-client",
+    "quote": "A request-phase route can explicitly use the same client and cookie sharing while the original request waits for its decision.",
+    "revision": "dd0cd084e2f51129e5e5b05b2fe46d162904138d"
+  }
 }

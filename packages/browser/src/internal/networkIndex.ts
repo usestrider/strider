@@ -15,6 +15,7 @@ export interface Bounded<K, V> {
   readonly delete: (key: K) => boolean
   readonly has: (key: K) => boolean
   readonly values: () => ReadonlyArray<V>
+  readonly entries: () => ReadonlyArray<readonly [K, V]>
   readonly size: () => number
 }
 
@@ -29,6 +30,7 @@ export const bounded = <K, V>(max: number): Bounded<K, V> => {
     delete: (key) => map.delete(key),
     has: (key) => map.has(key),
     values: () => Array.from(map.values()),
+    entries: () => Array.from(map.entries()),
     size: () => map.size
   }
 }

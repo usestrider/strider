@@ -108,6 +108,15 @@ export const Opened = Context.Reference<(page: string) => void>("@usestrider/bro
 })
 
 /**
+ * Told of the page a call gives the session and names in its result, by its id, as the call takes it: the page
+ * `newPage` opens, before it navigates, the tab `control` takes, or the popup `await` collects. The CLI's daemon
+ * records the page by this id, since the name the result prints may pass to another page before the call returns.
+ */
+export const Taken = Context.Reference<(page: string) => void>("@usestrider/browser/internal/toolkit/Taken", {
+  defaultValue: () => () => {}
+})
+
+/**
  * How far `newPage` and `goto` wait when not told: the document's HTML parsed, so a snapshot straight after has its
  * content. The library's own `Page.goto` returns at commit.
  */
@@ -223,8 +232,16 @@ export interface Session {
   ) => Effect.Effect<{ readonly page: Page.Page; readonly name: string }, Tools.ToolFailure>
   /** Renames a page. */
   readonly rename: (from: string, to: string) => Effect.Effect<void, Tools.ToolFailure>
-  /** The page with a name; fails, naming the others, when there is none. */
-  readonly page: (name: string) => Effect.Effect<Page.Page, Tools.ToolFailure>
+  /**
+   * The page with a name, whether given (with `keep`, `page new --name` or `page name`) or generated (`p1`, `p2`…);
+   * fails `PageNotFound`, naming the others, when there is none.
+   */
+  readonly pageNamed: (name: string) => Effect.Effect<Page.Page, Tools.ToolFailure>
+  /**
+   * The page kept under a name that was given to it, for a segment's `CurrentSession.page`; fails `PageNotFound`
+   * for a name the session generated (`p1`), as for a name no page has.
+   */
+  readonly keptPage: (name: string) => Effect.Effect<Page.Page, Tools.ToolFailure>
   /** The context's pages, each named. */
   readonly pages: Effect.Effect<ReadonlyArray<{ readonly name: string; readonly page: Page.Page }>>
   /** The page with a name, as the toolkit knows it now, without listing the context's pages again. */
@@ -383,7 +400,7 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
         : Effect.succeed(page)
     })
 
-  /** `session.page`: finds a page by a name it was given, never by a generated handle. */
+  /** `session.keptPage`: finds a page by a name it was given, never by a generated handle. */
   const keptNamed = (name: string): Effect.Effect<Page.Page, Tools.ToolFailure> =>
     Effect.flatMap(pageNamed(name), (page) =>
       kept.has(name) ? Effect.succeed(page) : Effect.fail(
@@ -658,6 +675,7 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
       const page = yield* context.newPage.pipe(Scope.provide(scope), Effect.mapError(toFailure))
       const opened = yield* Opened
       opened(page.id)
+      ;(yield* Taken)(page.id)
       // Taken while the page opened: closed again, as a failed navigation's page is
       const closeAgain = Effect.andThen(forget(page), Effect.ignore(page.close()))
       if (name !== undefined && byName.has(name)) {
@@ -731,6 +749,7 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
             controlled.set(page.id, grant)
             return yield* Effect.gen(function*() {
               const named = yield* nameOf(page, name)
+              ;(yield* Taken)(page.id)
               return { page: named, url: String(yield* restore(page.url)) }
             }).pipe(Effect.onError(() => forget(page)))
           })
@@ -951,14 +970,16 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
                     wait,
                     (popup) =>
                       Effect.flatMap(nameOf(popup), (popupName) =>
-                        Effect.map(popup.url, (at) => `popup ${popupName}, at ${at} so far`))
+                        Effect.flatMap(Taken, (taken) => {
+                          taken(popup.id)
+                          return Effect.map(popup.url, (at) => `popup ${popupName}, at ${at} so far`)
+                        }))
                   ))
               case "dialog":
                 return Effect.map(
                   Dialog.next(page),
                   (wait) =>
-                    Effect.map(wait, (dialog) =>
-                      `dialog ${dialog._tag} "${dialog.message}" on ${nameNow(page, name)}`)
+                    Effect.map(wait, (dialog) => `dialog ${dialog._tag} "${dialog.message}" on ${nameNow(page, name)}`)
                 )
               case "download":
                 return Effect.map(
@@ -1176,7 +1197,8 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
           }
           return Effect.void
         })),
-    page: keptNamed,
+    pageNamed,
+    keptPage: keptNamed,
     pages: Effect.map(Effect.orDie(refresh), (pages) => pages.map((page) => ({ name: nameById.get(page.id)!, page }))),
     named: (name) => Option.fromNullishOr(byName.get(name)).pipe(Option.filter((page) => !closed(page))),
     latest: (name) =>

@@ -2496,6 +2496,53 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      // Chromium pauses a keepalive request's redirect even after the frame that sent it has detached; Firefox 158
+      // sends no request for a keepalive fetch started by a removed iframe's pagehide handler
+      if (name === "Chromium") {
+        it.effect(
+          "names no frame on a routed redirect paused after its frame is removed",
+          () =>
+            Effect.gen(function*() {
+              const { origin, url } = yield* fixture((origin) => {
+                const leaving = fixtureUrl(
+                  origin,
+                  `<script>addEventListener("pagehide", () => { fetch("/redirect-to?to=${
+                    encodeURIComponent("/json?from=pagehide")
+                  }", { keepalive: true }) })</script>`
+                )
+                return `<iframe src="${leaving}"></iframe>`
+              })
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.goto(url)
+                yield* Expect.toBeAttached(page.frame(page.locator("iframe")).locator("script"))
+                assert.lengthOf((yield* page.frames).children, 1)
+                const removed = yield* Deferred.make<void>()
+                const routed = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+                // The keepalive request's first hop is held until the iframe is gone, so its redirect pauses after it
+                yield* page.route(
+                  `${origin}/redirect-to*`,
+                  () => Deferred.await(removed).pipe(Effect.andThen(Route.continue))
+                )
+                yield* page.route(
+                  `${origin}/json?from=pagehide`,
+                  ({ request }) => Deferred.succeed(routed, request).pipe(Effect.andThen(Route.continue))
+                )
+                yield* page.evaluate(() => document.querySelector("iframe")?.remove())
+                assert.lengthOf((yield* page.frames).children, 0)
+                yield* Deferred.succeed(removed, undefined)
+                const paused = yield* Deferred.await(routed)
+                assert.deepStrictEqual(
+                  NetworkRequest.frame(paused),
+                  Option.none(),
+                  "the redirect, sent by the removed iframe, names no frame"
+                )
+              }))
+            }),
+          timeout
+        )
+      }
+
       if (attributesDedicatedWorkerRequests[name]) {
         it.effect(
           "attributes a dedicated worker's requests to its worker realm on page, context and routes",
@@ -2795,7 +2842,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             yield* page.evaluateInMainWorld(() => {
               void fetch("/cart", { method: "POST" })
             })
-            yield* Deferred.await(decoding).pipe(Deadline.within("5 seconds"))
+            yield* Deferred.await(decoding).pipe(Effect.timeout("5 seconds"))
             yield* Fiber.interrupt(fiber)
             assert.isTrue(Exit.hasInterrupts(yield* Fiber.await(fiber)))
             assert.isFalse(yield* Deferred.isDone(interrupted))
@@ -2873,7 +2920,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             const request = yield* sent
             const hop = Option.getOrThrow(Handles.page(page).runtime.model.hop(request.hop))
             // The model's completion signal avoids depending on response-body collection to test links.
-            yield* Deferred.await(hop.end).pipe(Deadline.within("5 seconds"))
+            yield* Deferred.await(hop.end).pipe(Effect.timeout("5 seconds"))
             assert.strictEqual(
               yield* page.evaluateInMainWorld(() => document.head.innerHTML),
               "<title>unfollowed</title>"
@@ -2958,7 +3005,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             yield* page.evaluateInMainWorld(() => undefined)
             const request = yield* manual
             const hop = Option.getOrThrow(Handles.page(page).runtime.model.hop(request.hop))
-            yield* Deferred.await(hop.end).pipe(Deadline.within("5 seconds"))
+            yield* Deferred.await(hop.end).pipe(Effect.timeout("5 seconds"))
             const outcome = yield* links.to(request).pipe(Effect.result)
             // Nothing proves a manual fetch's chain ended: it reads as the observed attempt or as unknown, never `None`
             if (outcome._tag === "Failure") {
@@ -2973,7 +3020,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             if (Option.isSome(next)) {
               // Chromium reports a successor attempt, also exposed by Playwright, then cancels it.
               const attempt = Option.getOrThrow(Handles.page(page).runtime.model.hop(next.value.hop))
-              const end = yield* Deferred.await(attempt.end).pipe(Deadline.within("5 seconds"))
+              const end = yield* Deferred.await(attempt.end).pipe(Effect.timeout("5 seconds"))
               assert.strictEqual(end._tag, "Failed")
               if (end._tag === "Failed") assert.isTrue(end.canceled)
               assert.isTrue(Option.isNone(yield* links.to(next.value)))
@@ -3060,7 +3107,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             const response = yield* script
             const worker = yield* started
             const hop = Option.getOrThrow(Handles.page(page).runtime.model.hop(response.hop))
-            yield* Deferred.await(hop.end).pipe(Deadline.within("5 seconds"))
+            yield* Deferred.await(hop.end).pipe(Effect.timeout("5 seconds"))
             yield* page.getByText("Stop").click()
             yield* worker.closed
             const read = yield* response.body.pipe(Stream.runCollect, Deadline.within("5 seconds"), Effect.exit)
@@ -3190,7 +3237,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               yield* page.pipe(Expect.toHaveTitle("blocked"))
               const request = yield* initial
               const hop = Option.getOrThrow(Handles.page(page).runtime.model.hop(request.hop))
-              yield* Deferred.await(hop.end).pipe(Deadline.within("5 seconds"))
+              yield* Deferred.await(hop.end).pipe(Effect.timeout("5 seconds"))
               assert.strictEqual((yield* redirect).status, 302)
             })),
           timeout
@@ -3305,6 +3352,22 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               assert.strictEqual(ended._tag, "TargetGone", String(ended))
             }))
           }),
+        timeout
+      )
+
+      it.effect(
+        "ends a running dedicated worker with its page's reason when the page is closed",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => "<script>window.worker = new Worker('/worker.js')</script>")
+            const page = yield* SharedContext.newPage
+            const started = yield* BrowserWorker.next(page)
+            yield* page.goto(url)
+            const worker = yield* started
+            yield* page.close({ reason: "The checkout finished" })
+            const closed = yield* worker.closed
+            assert.deepInclude(closed, { _tag: "PageClosed", by: "command", reason: "The checkout finished" })
+          })),
         timeout
       )
 

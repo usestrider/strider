@@ -16,6 +16,7 @@ import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as ContentCoding from "../contentCoding.ts"
 import * as Declarations from "../declarations.ts"
 import * as HeaderFields from "../headerFields.ts"
 import * as ProtocolClient from "../protocolClient.ts"
@@ -47,7 +48,8 @@ import {
   requestOfPause,
   requestPausedAs,
   type State,
-  type TargetEntry
+  type TargetEntry,
+  unattributedIn
 } from "./state.ts"
 import { finishBeforeUnload } from "./tree.ts"
 
@@ -153,14 +155,20 @@ const pausedRequest = (
       carried === undefined ? request.headers : Kit.applyHeaderChange(carried, Kit.headersOf(request.headers))
     )),
     resourceType: entry?.resourceType ?? resourceTypes[resourceType] ?? "other",
-    // A pause can come before the Network event that names the frame: the frame the pause names, else its page's
-    initiator: requestInitiator(state, target, entry, frameOf(state, frameId) ?? target.page),
+    // A pause can come before the Network event that names the frame, so the frame the pause names stands in for
+    // it. One Strider doesn't know, such as a frame already removed whose keepalive request's redirect pauses after
+    // its `Page.frameDetached`, names no frame, as the request's own event would; `pausedIn` names its page instead
+    initiator: requestInitiator(state, target, entry, frameOf(state, frameId)),
     // `Fetch.requestPaused` carries no initiator: a hop paused before its `Network.requestWillBeSent` has none yet
     cause: entry?.cause ?? Option.none(),
     // A hop paused before its `Network.requestWillBeSent` has no browser time yet
     wallTime: entry !== undefined && entry.hop === hop ? entry.wallTime : Date.now(),
     at: Adapter.now()
   })
+
+/** Where a paused request whose initiator names no frame paused, so its routes decide it (`unattributedIn`). */
+const pausedIn = (state: State, request: NetworkRequest.NetworkRequest, target: TargetEntry) =>
+  unattributedIn(state, request.initiator, target)
 
 /** A hop's headers with the change it carries, as `Fetch.continueRequest` takes them. */
 const carriedHeaders = (change: Kit.HeaderChange, headers: Network.Headers) =>
@@ -438,21 +446,23 @@ const paused = (
     (attribution === undefined
       ? state.ids.hop(state.ids.request(), 0)
       : pendingHop(state, attribution, known !== undefined || attribution.redirectedFrom !== undefined))
+  const snapshot = pausedRequest(
+    state,
+    hop,
+    params.request,
+    params.resourceType,
+    params.frameId,
+    request,
+    target,
+    carried
+  )
   state.buffer.emit({
     _tag: "ObligationOpened",
     obligation,
     subject: {
       _tag: "PausedRequest",
-      request: pausedRequest(
-        state,
-        hop,
-        params.request,
-        params.resourceType,
-        params.frameId,
-        request,
-        target,
-        carried
-      ),
+      request: snapshot,
+      ...pausedIn(state, snapshot, target),
       phase,
       response: params.responseStatusCode === undefined
         ? Option.none()
@@ -563,12 +573,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         response: undefined
       })
       const hop = request?.hop ?? state.ids.hop(state.ids.request(), 0)
+      const snapshot = pausedRequest(state, hop, params.request, params.resourceType, params.frameId, request, target)
       state.buffer.emit({
         _tag: "ObligationOpened",
         obligation,
         subject: {
           _tag: "PausedRequest",
-          request: pausedRequest(state, hop, params.request, params.resourceType, params.frameId, request, target),
+          request: snapshot,
+          ...pausedIn(state, snapshot, target),
           phase: "auth",
           response: Option.none(),
           authSource: params.authChallenge.source === "Server" ? "server" : "proxy",
@@ -754,10 +766,12 @@ const answering = <A, E>(
 const decide = (
   state: State,
   obligation: Extract<ObligationEntry, { _tag: "PausedRequest" }>,
-  decision: Adapter.Decision
+  given: Adapter.Decision
 ): Effect.Effect<void, Protocol.ProtocolError> => {
   const on = Protocol.on(obligation.target.session)
   const requestId = obligation.requestId as Fetch.RequestId
+  // Chromium delivers a fulfilled body to the page as content, whatever its headers' Content-Encoding says
+  const decision = ContentCoding.forPage(given, true)
   switch (decision._tag) {
     case "Continue": {
       const overrides = Option.getOrUndefined(decision.overrides)

@@ -9,10 +9,10 @@
 import * as Browser from "@usestrider/browser/Browser"
 import type * as FilePath from "@usestrider/browser/FilePath"
 import * as TestRun from "@usestrider/browser/test/TestRun"
-import * as Trace from "@usestrider/browser/Trace"
 import type * as UserContext from "@usestrider/browser/UserContext"
 import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
+import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
@@ -22,6 +22,7 @@ import { createHash } from "node:crypto"
 import { rm } from "node:fs/promises"
 import { resolve } from "node:path"
 import { recordArtifact, type TestContext, TestRunner } from "vitest"
+import * as TraceLoader from "./internal/traceLoader.ts"
 
 declare module "vitest" {
   interface TestArtifactRegistry {
@@ -113,6 +114,37 @@ const testRun = makeTestRun(() => TestRunner.getCurrentTest())
  * scripts a page loads, such as a `<script src>`'s, unless `includeScriptBodies` is `true`; JavaScript fetched with
  * `fetch` or `XMLHttpRequest` keeps its body.
  *
+ * **Gotchas**
+ *
+ * Recording loads `@usestrider/browser/Trace` when the first context is enrolled, and only on the Browser versions
+ * this package was tested with: the same major and minor as the version it was built with, and not lower. On
+ * another version, or where the module is missing or fails to load, one warning per test file
+ * (per worker when Vitest's `isolate` is off), `VitestBrowser: failure tracing is unavailable`, gives the reason,
+ * and tests run untraced.
+ *
+ * **Example** (Tracing failures with a polled screencast and no DOM snapshots)
+ *
+ * ```ts import.meta.vitest
+ * import { NodeServices } from "@effect/platform-node"
+ * import { Chromium } from "@usestrider/browser/chromium"
+ * import { VitestBrowser } from "@usestrider/vitest"
+ * import { Layer } from "effect"
+ *
+ * const trace: VitestBrowser.TraceOptions = {
+ *   directory: ".data/test-traces",
+ *   screencast: { polled: "500 millis" },
+ *   domSnapshots: false,
+ *   network: false
+ * }
+ *
+ * const BrowserLive = VitestBrowser.layer(
+ *   Chromium.layer({ executablePath: "/usr/bin/chromium" }).pipe(
+ *     Layer.provide(NodeServices.layer)
+ *   ),
+ *   { trace }
+ * )
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -123,9 +155,9 @@ export type TraceOptions =
      * Screenshots before each action, as it writes its input, and after it; before and after each navigation; and
      * after each page-associated expectation. @default "perAction"
      */
-    readonly screenshots?: Trace.CaptureOptions["screenshots"]
+    readonly screenshots?: "perAction" | "off" | undefined
     /** Frames rendered by the browser, or screenshots polled at a finite, positive interval. @default "off" */
-    readonly screencast?: Trace.CaptureOptions["screencast"]
+    readonly screencast?: "native" | { readonly polled: Duration.Input } | "off" | undefined
     /** Directory for failed attempts; created recursively when an archive is exported. */
     readonly directory: string
     /** Keeps the bodies of the scripts a page loads in the network entries; needs network capture. @default false */
@@ -147,7 +179,7 @@ export type TraceOptions =
   )
 
 interface RecordingEntry {
-  readonly recording: Trace.Recording
+  readonly recording: TraceLoader.Recording
   readonly finish: (failed: boolean) => Effect.Effect<void>
 }
 
@@ -170,6 +202,11 @@ const warn = (effect: Effect.Effect<unknown, unknown>): Effect.Effect<void> =>
  * immediately; attachments use the captured task. Works with a browser layer shared by a block, without rebuilding the browser, and
  * with a per-effect browser layer in either composition order. Complete attachments before the callback ends;
  * Vitest does not guarantee that artifacts attached later reach reporters.
+ *
+ * Where the layer's `trace` option can't record, because the installed Browser is outside the versions this package
+ * was tested with or its Trace module can't be loaded, one warning per test file (per worker when Vitest's
+ * `isolate` is off), `VitestBrowser: failure tracing is unavailable`, says why, and the callback keeps its result,
+ * identity, and attachments; an interruption still interrupts.
  *
  * **Example** (Binding a callback over a shared browser)
  *
@@ -213,15 +250,17 @@ export const withTest = (
       const recordings = {
         add: Effect.fnUntraced(function*(target: UserContext.UserContext, options: TraceOptions) {
           if (!active) return
+          const tracer = yield* TraceLoader.tracer
+          if (tracer === undefined || !active) return
           const capture = {
             screenshots: options.screenshots ?? "perAction",
             screencast: options.screencast ?? "off",
             ...(options.includeScriptBodies === true ? { includeScriptBodies: true } : {})
           } as const
-          const settings: Trace.Options = options.domSnapshots === false
+          const settings: TraceLoader.Settings = options.domSnapshots === false
             ? { ...capture, domSnapshots: false, network: options.network ?? true }
             : { ...capture, domSnapshots: true, network: options.network ?? true }
-          const recording = yield* Trace.record(target, settings).pipe(Effect.exit)
+          const recording = yield* tracer.record(target, settings).pipe(Effect.exit)
           if (Exit.isFailure(recording)) {
             if (Cause.hasInterrupts(recording.cause)) return yield* Effect.interrupt
             yield* Effect.logWarning("VitestBrowser: could not start failure tracing", recording.cause)
@@ -254,7 +293,7 @@ export const withTest = (
             }
           })
           entries.push({ recording: recording.value, finish })
-          // Registered after Trace.record: export while both recording and target are still alive.
+          // Registered after the recording starts: export while both recording and target are still alive.
           yield* Effect.addFinalizer((exit) => active && Exit.isFailure(exit) ? exportFailure : Effect.void)
         })
       }
@@ -289,7 +328,12 @@ export const withTest = (
  * targets to export before that scope closes. Recording, export, attachment, and deletion failures log warnings
  * and preserve the test result. Abrupt process termination and failures outside the bound effect cannot be traced.
  *
- * Automatic tracing is off unless `trace` is supplied.
+ * Automatic tracing is off unless `trace` is supplied. With it, the first enrolled context loads
+ * `@usestrider/browser/Trace`, only on the Browser versions this package was tested with: the same major and minor as
+ * the version it was built with, and not lower. On another version, or where the module is missing or fails to load,
+ * one warning per test file (per worker when Vitest's `isolate` is off),
+ * `VitestBrowser: failure tracing is unavailable`, gives the reason, and tests run untraced with their usual result,
+ * identity, and attachments.
  *
  * Without `withTest(context)`, identity and attachments use Vitest’s global current-test lookup. This supports
  * sequential tests only: concurrent callbacks can read another test or attach to it. Bind each callback with

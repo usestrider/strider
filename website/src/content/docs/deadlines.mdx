@@ -15,7 +15,7 @@ another is a step of it. An operation has one deadline for everything it does, f
 input to confirming the result. Without one around it, it gets the default budget, 30 seconds. Launching a browser
 is an operation too, `Browser.launch`, so a launch layer built under a deadline has that deadline.
 
-`Deadline.within` sets one deadline for everything inside, shared rather than per step:
+`Deadline.within` sets one deadline for the operations and event waits inside it, shared rather than per step:
 
 ```ts
 import { Deadline, Expect, Page } from "@usestrider/browser"
@@ -32,6 +32,30 @@ const pay = Effect.fn("pay")(function*(page: Page.Page) {
 - A nested deadline can only be shorter.
 - A real browser's deadlines run on the real clock, even under `TestClock`;
   [`Browser.layerTest`](/docs/tools/testing)'s on Effect's.
+
+Other effects, such as `Deferred.await` or `Effect.sleep`, don't stop at a deadline, even inside `Deadline.within`.
+Bound those with `Effect.timeout`, which fails with a `TimeoutError` when the time runs out. Here the click has a
+deadline, and the wait for the dialog handler to pass on the confirm's message has a timeout:
+
+```ts
+import { Deadline, Dialog, Page } from "@usestrider/browser"
+import { Deferred, Effect } from "effect"
+
+const deleteProject = Effect.fn("deleteProject")(function*(page: Page.Page) {
+  const asked = yield* Deferred.make<string>()
+  yield* Dialog.handle(
+    page,
+    (dialog) =>
+      Deferred.succeed(asked, dialog.message).pipe(
+        Effect.andThen(Dialog.acceptAll(dialog))
+      )
+  )
+  yield* page.getByRole("button", { name: "Delete project" }).click().pipe(
+    Deadline.within("5 seconds")
+  )
+  return yield* Deferred.await(asked).pipe(Effect.timeout("5 seconds"))
+})
+```
 
 When several steps can each take longer than 30 seconds, `Deadline.withDefaultBudget` raises the default rather
 than sharing one total: each operation inside gets the whole budget from when it starts. A deadline from `within`
@@ -110,6 +134,14 @@ id (`Waiting for the page's pending navigation to "https://shop.example.com/chec
 In both cases, URLs are shown as the
 [diagnostics preset](/docs/errors#diagnostics) in force shows them: under the default,
 `"strict"`, without credentials or fragment and with each query value `REDACTED`; under `"local"`, whole.
+
+When `goto`, [`reload`](/docs/api/browser/Page#Page.reload), [`back`](/docs/api/browser/Page#Page.back), or
+[`forward`](/docs/api/browser/Page#Page.forward) itself times out, its `hint` names the furthest stage of the navigation
+that Strider saw: its request sent with no response, held by a route, answered with a status but no document
+committed, or committed but short of `waitUntil` (`The navigation's request to "https://shop.example.com/cart?session=REDACTED"
+was sent 1250 ms before the deadline, and no response came`). When the browser hasn't answered the navigation command
+itself and Strider can't tell which navigation the command started, the hint says only that the browser didn't answer
+and the navigation may have started.
 
 ```ts
 import { Deadline, Diagnostics, Page } from "@usestrider/browser"

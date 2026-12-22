@@ -123,9 +123,7 @@ export const capabilities = (
       entry("input.modifierSides", "supported"),
       entry("initScripts.workers", "supported", ["dedicated workers started after the script was declared"]),
       entry("initScripts.reusedWindow", "supported"),
-      entry("network.serviceWorkers", "partial", [
-        "a new service worker's script load isn't reported: Chromium fetches it before the worker starts"
-      ]),
+      entry("network.serviceWorkers", "supported"),
       entry(
         "pauseOnStart.popups",
         ownership === "launched" ? "supported" : "unsupported",
@@ -348,6 +346,8 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
   ended: (session, reason) =>
     Effect.suspend(() => {
       if (session.key === undefined) {
+        // No popup attaches after the connection, so none can name a crashed page
+        state.crashedTargets.clear()
         for (const context of state.contexts.values()) context.proxy = undefined
         for (const target of state.targets.values()) {
           target.proxyAuth?.clear()
@@ -421,6 +421,7 @@ export const connect: (
     root = client.root
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
+        state.crashedTargets.clear()
         for (const context of state.contexts.values()) context.proxy = undefined
         for (const target of state.targets.values()) {
           target.proxyAuth?.clear()
@@ -485,7 +486,15 @@ export const connect: (
           { type: "shared_worker" },
           { exclude: true }
         ]
-      }).pipe(Protocol.on(root), Effect.catch(failConnect))
+      }).pipe(
+        Protocol.on(root),
+        // Recorded as the reader receives the reply, before it folds any attach received after it, which the fiber
+        // that sent the command can't see in order
+        Effect.provideService(ProtocolClient.ReplyReceived, (sequence) => {
+          state.autoAttachReplied = sequence
+        }),
+        Effect.catch(failConnect)
+      )
       // Targets that existed before are attached by now; from here on, new pages were created
       yield* root.drainObserved
       // A page whose renderer is gone, as one that crashed before, ends as soon as the browser says so, and isn't

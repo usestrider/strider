@@ -345,6 +345,9 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
       ], { concurrency: "unbounded", discard: true })
       context.proxy = undefined
       forgetRetiredFrames(state, context)
+      for (const [targetId, page] of state.crashedTargets) {
+        if (page.context === context) state.crashedTargets.delete(targetId)
+      }
       state.contexts.delete(id)
       state.contextsByCdp.delete(browserContextId)
       yield* state.buffer.run(() => state.buffer.emit({ _tag: "UserContextRemoved", context: id }))

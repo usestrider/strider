@@ -3,15 +3,42 @@
   "upstream": [
     "method:Route.fetch"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "No Route.fetch request client; no built-in APIRequestContext equivalent.",
-  "capabilities": [],
+  "status": "different",
+  "api": [
+    {
+      "module": "Route",
+      "symbol": "fetch",
+      "url": "/docs/api/browser/Route#fetch"
+    }
+  ],
+  "notes": "Fetch a separate scoped response from the request phase through an Effect HTTP client. Strider shares context cookies across hops and answers scoped Basic challenges. Its headers match the client's declared response body encoding, and Route.fulfill reads the body whole and gives the page the decoded content on every backend: Chromium and stock WebKit decode gzip, deflate, br, and zstd where the host's Node.js has it, an undecodable body fails the request except at stock WebKit's response phase, and a response without a body goes as given. Proxy, custom TLS and unverifiable inherited policies are refused before sending, including relevant launch settings.",
+  "capabilities": [
+    "interception.request",
+    "cookies"
+  ],
   "audit": {
     "sources": [
-      "packages/browser/src/Route.ts"
+      "packages/browser/src/Route.ts",
+      "packages/browser/src/internal/routeFetch.ts",
+      "packages/browser/src/UserContext.ts"
     ],
     "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
   },
-  "requirements": []
+  "requirements": [
+    {
+      "unavailable": [
+        "chromium.attached",
+        "firefox.attached",
+        "webkit.attached"
+      ],
+      "file": "packages/browser/src/internal/routeFetch.ts",
+      "quote": "This connection cannot verify the context's inherited network settings"
+    }
+  ],
+  "decision": {
+    "file": "docs/decisions.md",
+    "anchor": "request-routes-fetch-through-the-programs-client",
+    "quote": "A request-phase route can explicitly use the same client and cookie sharing while the original request waits for its decision.",
+    "revision": "dd0cd084e2f51129e5e5b05b2fe46d162904138d"
+  }
 }

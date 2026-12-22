@@ -1,12 +1,31 @@
 {
-  "status": "missing",
-  "api": [],
-  "notes": "The parent capability is missing; this option is not implemented by that contract.",
-  "capabilities": [],
+  "status": "has",
+  "api": [
+    {
+      "module": "Route",
+      "symbol": "fetch",
+      "url": "/docs/api/browser/Route#fetch"
+    }
+  ],
+  "notes": "Defaults to 20. Zero returns the first response; a positive limit fails if the chain has another redirect.",
+  "capabilities": [
+    "interception.request",
+    "cookies"
+  ],
   "id": "option-route-fetch-maxredirects",
   "upstream": [
     "method:Route.fetch"
   ],
   "option": "maxRedirects",
-  "requirements": []
+  "requirements": [
+    {
+      "unavailable": [
+        "chromium.attached",
+        "firefox.attached",
+        "webkit.attached"
+      ],
+      "file": "packages/browser/src/internal/routeFetch.ts",
+      "quote": "This connection cannot verify the context's inherited network settings"
+    }
+  ]
 }

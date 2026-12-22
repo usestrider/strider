@@ -258,6 +258,7 @@ const makeContext = (
           runtime,
           scope: declared,
           routes: entry,
+          context,
           target: { _tag: "UserContext" },
           operation: "UserContext.route"
         },
@@ -476,10 +477,13 @@ const cached = <E extends object, H>(make: (entry: E) => H) => {
 /** How a launch configures a browser's default context, for the connection's life (`layerLaunched`). */
 const configureDefault = new WeakMap<
   Browser.Browser,
-  (options: UserContext.Options) => Effect.Effect<unknown, UserContext.UserContextError | Deadline.Timeout, Scope.Scope>
+  (
+    options: UserContext.Options,
+    networkRefusal: "proxy" | "tls" | undefined
+  ) => Effect.Effect<unknown, UserContext.UserContextError | Deadline.Timeout, Scope.Scope>
 >()
 
-export const make = Effect.fnUntraced(function*(model: Model.Model) {
+export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetwork?: Model.LaunchNetworkPolicy) {
   const adapter = model.adapter
   // The contexts this connection created, controlled for their whole lives, with their pages
   const contexts = new Map<UserContext.Id, UserContext.UserContext>()
@@ -641,6 +645,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       readonly adopt?: boolean
       /** The default context of a launch, configured for the connection's life */
       readonly launch?: true
+      readonly networkRefusal?: "proxy" | "tls" | undefined
     }
   ): Effect.Effect<UserContext.UserContext, UserContext.UserContextError | Deadline.Timeout, Scope.Scope> => {
     const operation = mode === undefined || !("context" in mode)
@@ -652,6 +657,11 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
     const awaiting: { entry?: Model.ContextEntry } = {}
     return Effect.gen(function*() {
       const { id } = yield* Operation.record
+      // A saved cookie browsers refuse fails the same way on every backend, so it's checked before any option the
+      // backend may not support
+      if (options?.storageState !== undefined) {
+        yield* StorageStates.refuseBrokenCookies(options.storageState, id, operation)
+      }
       const proxy = options?.proxy === undefined ? Option.none<Adapter.ProxyOptions>() : Option.some(
         yield* Proxy.normalize(options.proxy, adapter.info.product).pipe(
           Effect.mapError((reason) => contextError(operation, reason, id))
@@ -772,7 +782,6 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       if (options?.storageState !== undefined) {
         yield* StorageStates.refuseUnsupportedOpfs(runtime, options.storageState, id, operation)
         yield* StorageStates.refuseNamelessCookies(runtime, options.storageState, id, operation)
-        yield* StorageStates.refuseInsecureSameSiteNone(options.storageState, id, operation)
         const partitions = yield* StorageStates.unsupportedPartitions(runtime, options.storageState)
         if (partitions.length > 0) {
           return yield* Effect.fail(contextError(
@@ -977,6 +986,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
         yield* model.route(entry, {
           phase: "auth",
           preset: yield* Diagnostics.CurrentPreset,
+          // The context's credentials answer every challenge
+          pattern: UrlPattern.snapshot("**"),
           matches: () => true,
           ask: (_obligation, paused) =>
             Effect.succeed({
@@ -1026,15 +1037,29 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       // A reclaim that fails before it commits rolls its declarations back, and the earlier directory with them
       const priorDownloads = entry.downloads
       const priorChallenges = entry.cancelsChallenges
+      const priorNetworkPolicy = entry.routeFetchPolicy
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
           if (committed()) return
           entry.downloads = priorDownloads
           entry.cancelsChallenges = priorChallenges
+          entry.routeFetchPolicy = priorNetworkPolicy
         })
       )
       // An adopted context declares nothing here, but it records what its claim said, so a later claim keeps it
       entry.cancelsChallenges = cancelsChallenges
+      const existing = mode !== undefined && "context" in mode
+      const inheritedNetwork = existing && mode.launch !== true ? undefined : launchedNetwork
+      const networkRefusal = existing ? mode.networkRefusal : undefined
+      entry.routeFetchPolicy = networkRefusal ?? (Option.isSome(proxy)
+        ? "proxy"
+        : options?.acceptInsecureCerts === true || preparedCertificates !== undefined
+        ? "tls"
+        : inheritedNetwork !== "direct"
+        ? inheritedNetwork
+        : credentials === undefined
+        ? "direct"
+        : { username: credentials.username, password: credentials.password, origin: credentialOrigin })
       entry.downloads = asked !== "deny" && Option.isSome(downloads)
         ? { path: downloads.value, temporary: asked === "temporary" }
         : undefined
@@ -1146,6 +1171,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
   })
 
   const defaultEntry = yield* model.context(adapter.defaultContext)
+  defaultEntry.routeFetchPolicy = launchedNetwork
   const defaultContext = makeObservedContext(runtime, defaultEntry, upgradeContext(defaultEntry))
   const browser: Browser.Browser = {
     [BrowserTypeId]: BrowserTypeId,
@@ -1241,11 +1267,12 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
   ClaimHooks.register(browser, { runtime, context: newContext, recover })
   // A launch's default context options, for the connection's life: the context is borrowed, never owned, so its
   // declarations are released when the connection's scope closes and the context itself is never removed
-  configureDefault.set(browser, (options) =>
+  configureDefault.set(browser, (options, networkRefusal) =>
     setupContext(options, {
       context: adapter.defaultContext,
       ownership: { committed: false },
-      launch: true
+      launch: true,
+      networkRefusal
     }))
   return browser
 })
@@ -1255,9 +1282,12 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
  * for the layer's scope.
  */
 export const layer = <E, R>(
-  connect: (sink: Adapter.Sink) => Effect.Effect<Adapter.AdapterConnection, E, R>
+  connect: (sink: Adapter.Sink) => Effect.Effect<Adapter.AdapterConnection, E, R>,
+  launchedNetwork?: true
 ): Layer.Layer<Browser.Browser, E, Exclude<R, Scope.Scope>> =>
-  Layer.effect(BrowserService.Browser)(Effect.map(build(connect), ({ browser }) => browser))
+  Layer.effect(BrowserService.Browser)(
+    Effect.map(build(connect, undefined, launchedNetwork === true ? "direct" : undefined), ({ browser }) => browser)
+  )
 
 /**
  * The layer a backend's launch builds: `layer`, whose default context takes `defaultContext` for the connection's
@@ -1275,14 +1305,15 @@ export const layerLaunched = <E, R>(
     E,
     R
   >,
-  refuseDefault?: (options: UserContext.Options) => Reason.Unsupported | undefined
+  refuseDefault?: (options: UserContext.Options) => Reason.Unsupported | undefined,
+  networkPolicy?: () => Model.LaunchNetworkPolicy
 ): Layer.Layer<
   Browser.Browser,
   E | Browser.BrowserError | UserContext.UserContextError | Deadline.Timeout,
   Exclude<R, Scope.Scope>
 > =>
   Layer.effect(BrowserService.Browser)(Effect.gen(function*() {
-    const { proxy: requested, ...rest } = defaultContext ?? {}
+    const { proxy: requested, acceptInsecureCerts, ...rest } = defaultContext ?? {}
     const refuse = (reason: UserContext.UserContextErrorReason) =>
       Effect.flatMap(Operation.record, ({ id }) => Effect.fail(contextError("Browser.launch", reason, id)))
         .pipe(Operation.named("Browser.launch"))
@@ -1303,11 +1334,18 @@ export const layerLaunched = <E, R>(
       return yield* Launch.bound(
         record,
         Effect.gen(function*() {
-          const { browser, scope } = yield* build((sink) => connect(sink, proxy), outside)
+          const { browser, scope } = yield* build(
+            (sink) => connect(sink, proxy),
+            outside,
+            networkPolicy?.() ?? "direct"
+          )
           if (defaultContext !== undefined) {
             yield* Launch.waiting("the default context's configuration")
             // In the browser's scope, which closes as the layer's does
-            yield* configureDefault.get(browser)!(rest).pipe(
+            yield* configureDefault.get(browser)!(
+              rest,
+              proxy !== undefined ? "proxy" : acceptInsecureCerts === true ? "tls" : undefined
+            ).pipe(
               Scope.provide(scope),
               Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause)))
             )
@@ -1320,7 +1358,8 @@ export const layerLaunched = <E, R>(
 
 const build = Effect.fnUntraced(function*<E, R>(
   connect: (sink: Adapter.Sink) => Effect.Effect<Adapter.AdapterConnection, E, R>,
-  outside?: Context.Context<never>
+  outside?: Context.Context<never>,
+  launchedNetwork?: Model.LaunchNetworkPolicy
 ) {
   // The browser lives in a scope of its own, and the closing mark is the outer scope's last finalizer, so it runs
   // before anything the browser's scope gained, such as a context's process or a page, closes
@@ -1335,7 +1374,7 @@ const build = Effect.fnUntraced(function*<E, R>(
     yield* Effect.addFinalizer(() => closing)
     const adapter = yield* connect(sink).pipe(Scope.provide(inner))
     const model = yield* attach(adapter).pipe(Scope.provide(inner))
-    return { browser: yield* make(model).pipe(Scope.provide(inner)), scope: inner }
+    return { browser: yield* make(model, launchedNetwork).pipe(Scope.provide(inner)), scope: inner }
   }).pipe(
     // A build that fails or is interrupted, as at a launch's deadline, closes what it started, such as the browser
     Effect.onExit((exit) => Exit.isFailure(exit) ? Scope.close(inner, exit) : Effect.void)

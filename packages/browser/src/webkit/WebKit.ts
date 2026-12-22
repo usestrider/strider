@@ -257,7 +257,7 @@ export const layer = (
 > =>
   BrowserImpl.layerLaunched(
     "WebKit",
-    LaunchSettings.launchedDefaultContext(options),
+    options.defaultContext,
     WebKitAutomation.refuseProxy,
     (sink, proxy) =>
       Effect.gen(function*() {
@@ -277,7 +277,8 @@ export const layer = (
           video
         })
       }),
-    WebKitAutomation.refuseDefault
+    WebKitAutomation.refuseDefault,
+    () => LaunchSettings.networkPolicy("WebKit", options)
   )
 
 /**

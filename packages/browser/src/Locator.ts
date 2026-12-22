@@ -1248,7 +1248,9 @@ export interface ReadonlyLocator
  * Pointer actions, `scrollIntoView`, and the `inViewport` and `receivesPointer` checks require a layout box on
  * the target and on each ancestor iframe. They wait with `NotVisible` while a box is missing, even with
  * `checks: { visible: false }`. A `display: contents` target can use the boxes of its rendered content.
- * With `inViewport` on, a zero-size box still reports `OutsideViewport` when no nonempty fragment is in view.
+ * With `inViewport` on, a zero-size box still reports `OutsideViewport` when no nonempty fragment is in view, and
+ * an explicit `position` or `targetPosition` must itself lie in the viewport and every parent frame: a point no
+ * scroll brings there waits with `OutsideViewport`, even with `receivesPointer` off.
  *
  * **Gotchas**
  *
@@ -1483,7 +1485,8 @@ export interface DragOptions extends PointerOptions {
    * Where to drop, from the top left of the target's padding box, or for a target with `display: contents`, from
    * the top left of the bounds of what it renders.
    * The target is checked without `receivesPointer`: its default is the first geometric fragment centre,
-   * even when covered. It follows the same viewport/frame clipping and rounding rules as `position`.
+   * even when covered, and always with `inViewport`. It follows the same viewport/frame clipping and rounding rules
+   * as `position`: a point no scroll brings into view waits with `OutsideViewport`.
    *
    * @default the centre of the target's first nonempty client rectangle after viewport and parent-frame clipping
    */
@@ -2389,7 +2392,8 @@ export interface Locator extends ReadonlyLocator {
   ): ActionEffect
   /**
    * Drags the one match onto `target`, with the same checks and guard as `click`. The target's checks are
-   * visible, enabled, notInert, and inViewport. The rendered override applies to both endpoints.
+   * visible, enabled, notInert, and inViewport, after the element's and before any input, in a trial and a synthetic
+   * drag too. The rendered override applies to both endpoints.
    *
    * **Details**
    *

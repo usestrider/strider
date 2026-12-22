@@ -32,6 +32,7 @@ import {
   type RealmEntry,
   removeCloseRequest,
   retireFrame,
+  settlePendingLoss,
   type State,
   type TargetEntry
 } from "./state.ts"
@@ -94,8 +95,7 @@ export const endNavigation = (
         refuseCloseRequests(state, frame.page, navigation.pendingCloses, received)
         navigation.pendingCloses = undefined
       }
-      // A download's response leaves the frame, which can't wait for its headers
-      holdForDocument(state, navigation, outcome._tag === "Download")
+      holdForDocument(state, navigation)
       forgetNavigation(state, navigation)
     },
     beforeReport === undefined
@@ -276,7 +276,6 @@ export const removeFrame = (
   })
 }
 
-/** Ends a page: its frames, its obligations, its input state, and a wait for it to be ready. */
 /** Releases the ids an ended popup held for an opener that never attached; safe to run again. */
 const releaseReserved = (state: State, popup: L1Target.NavigableId) => {
   for (const [targetId, reserved] of state.reservedIds) {
@@ -285,23 +284,34 @@ const releaseReserved = (state: State, popup: L1Target.NavigableId) => {
   }
 }
 
+/** Ends a page: its frames, its obligations, its input state, and a wait for it to be ready. */
 export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseReason, evidence: string) => {
   // Every page ends here, by detach or by either crash event, so a popup's hold on its opener's id ends with it
   releaseReserved(state, page.id)
   if (page.ended) return
   page.ended = true
   state.endedPages.set(page.id, reason)
+  if (reason._tag === "PageCrashed") {
+    state.crashedTargets.set(page.targetId, page)
+    // Its out-of-process frames' targets too, which can open popups; its workers' can't
+    for (const [targetId, target] of state.targetsById) {
+      if (target.page === page && target.kind === "iframe") state.crashedTargets.set(targetId, page)
+    }
+  }
   releaseHeld(state, (_, held) => held?.page === page)
   const main = state.frames.get(page.targetId)
   if (main !== undefined) removeFrame(state, main, reason, evidence)
   dropPendingWhere(state, (pending) => pending.target.page === page || pending.target === page.target, true)
   for (const [key, undecided] of state.undecidedPauses) {
-    if (undecided.target.page === page || undecided.target === page.target) state.undecidedPauses.delete(key)
+    if (undecided.target.page !== page && undecided.target !== page.target) continue
+    state.undecidedPauses.delete(key)
+    settlePendingLoss(state, key)
   }
   for (const [key, waiting] of state.awaitingInitiator) {
     if (waiting.target.page !== page && waiting.target !== page.target) continue
     state.awaitingInitiator.delete(key)
     state.earlyHeaders.delete(key)
+    settlePendingLoss(state, key)
   }
   // A chain on a page that's gone carries nothing, whether or not its request reported an end
   for (const [key, carried] of state.carried) {

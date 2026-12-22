@@ -237,10 +237,18 @@ describe("strider", () => {
     Effect.scoped(Effect.gen(function*() {
       const env = environment()
       const run = (...args: ReadonlyArray<string>) => strider(env, "-s", "evaluation", ...args)
-      const started = yield* strider(env, "start", "--name", "evaluation", "--chromium", chromium.executable)
+      const started = yield* strider(
+        env,
+        "start",
+        "--name",
+        "evaluation",
+        "--chromium",
+        chromium.executable,
+        "--browser-arg=--disable-popup-blocking"
+      )
       assert.strictEqual(started.code, 0, started.err)
       try {
-        assert.strictEqual((yield* run("page", "new", "--name", "main", "about:blank")).code, 0)
+        assert.strictEqual((yield* run("page", "new", "--name", "main", popupPage)).code, 0)
         const evaluate = (...args: ReadonlyArray<string>) => run("-p", "main", "--json", "eval", ...args)
         const result = yield* evaluate("Promise.resolve({answer: 42})")
         assert.strictEqual(result.code, 0, result.err)
@@ -279,10 +287,20 @@ describe("strider", () => {
         assert.notStrictEqual((yield* evaluate("(() => { throw Error('broken') })()")).code, 0)
         assert.strictEqual((yield* evaluate("--main-world", "globalThis.onlyMain = 9")).code, 0)
         assert.deepStrictEqual(JSON.parse((yield* evaluate("typeof globalThis.onlyMain")).out).value, "undefined")
+        // The next generated name is available again after the renamed popup closes itself.
+        yield* openPopup(run, "main", "p2")
+        yield* closePopup(run, "p2")
+        const reopened = yield* evaluate("--main-world", "void window.open('about:blank')")
+        assert.strictEqual(reopened.code, 0, reopened.err)
+        const replacement = yield* run("-p", "p2", "eval", "document.title")
+        assert.strictEqual(replacement.code, 0, replacement.err)
         const exported = path.join(env.XDG_RUNTIME_DIR, "export.ts")
         assert.strictEqual((yield* run("export", "test", exported)).code, 0)
-        assert.include(fs.readFileSync(exported, "utf8"), "TODO strider eval")
-        assert.notInclude(fs.readFileSync(exported, "utf8"), "onlyMain")
+        const text = fs.readFileSync(exported, "utf8")
+        assert.include(text, "TODO strider eval on p2:")
+        assert.include(text, "source omitted for capture, declaring p2_2")
+        assert.include(text, "TODO strider eval on p2_2:")
+        assert.notInclude(text, "onlyMain")
       } finally {
         yield* run("stop")
       }
@@ -1083,6 +1101,53 @@ describe("strider", () => {
     )
   }
 
+  it.live(
+    "exports the page MCP opened when its name changes during navigation",
+    () =>
+      Effect.scoped(Effect.gen(function*() {
+        const served = yield* site
+        const env = environment()
+        const run = (...args: ReadonlyArray<string>) => strider(env, "-s", "renamed", ...args)
+        const started = yield* strider(env, "start", "--name", "renamed", "--chromium", chromium.executable)
+        assert.strictEqual(started.code, 0, started.err)
+        try {
+          const route = "/opening"
+          const finish = yield* served.hold(route)
+          const url = served.origin + route
+          const opened = yield* mcpTools(env, ["-s", "renamed", "mcp"], [
+            { name: "newPage", arguments: { name: "shop", url } }
+          ]).pipe(Effect.forkChild)
+          yield* served.requested(route)
+          const renamed = yield* run("-p", "shop", "page", "name", "original")
+          assert.strictEqual(renamed.code, 0, renamed.err)
+          const replacement = yield* run("page", "new", "--name", "shop")
+          assert.strictEqual(replacement.code, 0, replacement.err)
+          yield* finish
+          const [answer] = yield* Fiber.join(opened)
+          assert.isNotTrue(answer.result.isError, JSON.stringify(answer))
+          const visited = yield* run("-p", "shop", "goto", "about:blank")
+          assert.strictEqual(visited.code, 0, visited.err)
+          const file = path.join(env.XDG_RUNTIME_DIR, "export.ts")
+          const exported = yield* run("export", "test", file)
+          assert.strictEqual(exported.code, 0, exported.err)
+          const text = fs.readFileSync(file, "utf8")
+          const receiver = (destination: string) => {
+            const goto = text.split("\n").find((line) => line.includes(`.goto(${JSON.stringify(destination)}`))
+            return goto?.match(/(\w+)\.goto/)?.[1]
+          }
+          const openingPage = receiver(url)
+          const replacementPage = receiver("about:blank")
+          assert.isString(openingPage, text)
+          assert.isString(replacementPage, text)
+          assert.notStrictEqual(replacementPage, openingPage, text)
+          assert.notInclude(text, "TODO page")
+        } finally {
+          yield* run("stop")
+        }
+      })),
+    timeout
+  )
+
   // The document's head arrives at once and its body three seconds later, so the document commits well before
   // it is parsed: page new waits for domContentLoaded unless told to return at commit
   for (const waitUntil of [undefined, "commit"] as const) {
@@ -1211,6 +1276,16 @@ describe("strider", () => {
           if (unwaited === undefined) yield* Effect.sleep("100 millis")
         }
         assert.isDefined(unwaited, "the popup is listed")
+        // Export while eval is the only command that has used the popup, before the rename needs its variable.
+        const onPopup = yield* run("-s", "shop", "-p", unwaited!, "eval", "document.title")
+        assert.strictEqual(onPopup.code, 0, onPopup.err)
+        const popupTest = path.join(env.XDG_RUNTIME_DIR, "popup.test.ts")
+        const popupExport = yield* run("-s", "shop", "export", "test", popupTest)
+        assert.strictEqual(popupExport.code, 0, popupExport.err)
+        const popupSource = fs.readFileSync(popupTest, "utf8")
+        const todo = popupSource.indexOf("// TODO strider eval")
+        assert.isAtLeast(todo, 0)
+        assert.include(popupSource.slice(0, todo), `const ${unwaited} = yield* shopPopups`)
         assert.strictEqual((yield* run("-s", "shop", "-p", unwaited!, "page", "name", "help")).code, 0)
         assert.strictEqual((yield* run("-s", "shop", "-p", "help", "expect", "css=p", "visible")).code, 0)
         // A route and a dialog decision, each a registration
@@ -1369,10 +1444,12 @@ describe("strider", () => {
             `        const shopPopups = yield* Popup.next(shop)`,
             `        yield* shop.getByRole("button", { name: "Open", exact: true }).click()`,
             `        const ${unwaited} = yield* shopPopups`,
-            `        const help = ${unwaited}`,
-            `        yield* help.locator("p").pipe(Expect.toBeVisible)`,
             ``
           ].join("\n")
+        )
+        assert.include(
+          exported,
+          `const help = ${unwaited}\n        yield* help.locator("p").pipe(Expect.toBeVisible)\n`
         )
         // The route the session removed ends where it did, through its handle; the dialog handler it kept doesn't
         assert.include(exported, `const r1 = yield* shop.route("**/api/status", () => Route.fulfill(`)
@@ -1418,6 +1495,15 @@ describe("strider", () => {
         assert.notInclude(exported, "%C3% names no secret")
         // The page's own script holds the password it checks, so the statement is what is checked
         assert.notInclude(exported, `.fill("hunter2")`)
+        // A page opened without a name is found by the name the session gave it, by eval and page viewport too
+        const unnamed = yield* run("-s", "shop", "page", "new")
+        assert.strictEqual(unnamed.code, 0, unnamed.err)
+        const generated = unnamed.out.trim()
+        assert.match(generated, /^p\d+$/)
+        const evaluated = yield* run("-s", "shop", "-p", generated, "eval", "1")
+        assert.strictEqual(evaluated.code, 0, evaluated.err)
+        const sized = yield* run("-s", "shop", "-p", generated, "page", "viewport", "800x600")
+        assert.strictEqual(sized.code, 0, sized.err)
         assert.match((yield* run("sessions")).out, /^shop  chromium · pages shop, child, help, p\d+/)
       } finally {
         yield* run("-s", "shop", "stop")

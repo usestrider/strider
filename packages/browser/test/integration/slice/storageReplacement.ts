@@ -324,58 +324,118 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
         60000
       )
       it.effect(
-        "refuses a SameSite=None cookie that isn't Secure, which no browser stores, and lists nothing",
+        "refuses a cookie that is SameSite=None or partitioned without Secure, or breaks the __Secure- or __Host- name rules, and lists nothing",
         () =>
           Effect.scoped(Effect.gen(function*() {
-            const { origin } = yield* site
             const context = yield* Browser.newContext()
-            const set = yield* Effect.exit(
-              context.cookies.set({
-                name: "cross",
+            const page = yield* context.newPage
+            const url = "https://probe.test"
+            const refused: ReadonlyArray<CookieJar.Input> = [
+              { name: "cross", value: "1", scope: { url }, sameSite: "none", secure: false },
+              { name: "__Secure-plain", value: "1", scope: { url }, secure: false },
+              { name: "__secure-lower", value: "1", scope: { url }, secure: false },
+              { name: "__Host-plain", value: "1", scope: { url }, secure: false },
+              { name: "__host-lower", value: "1", scope: { url }, secure: false },
+              { name: "__Host-wide", value: "1", scope: { domain: ".probe.test", path: "/" }, secure: true },
+              { name: "__Host-deep", value: "1", scope: { domain: "probe.test", path: "/sub" }, secure: true },
+              // A URL scope's default path is the URL's directory, here /sub
+              { name: "__Host-dir", value: "1", scope: { url: `${url}/sub/page` }, secure: true },
+              {
+                name: "chip",
                 value: "1",
-                scope: { url: origin },
-                sameSite: "none",
-                secure: false
-              })
+                scope: { url },
+                secure: false,
+                sameSite: "lax",
+                partitionKey: {
+                  _tag: "Partitioned",
+                  topLevelSite: Url.Site.make(url),
+                  crossSiteAncestor: Option.some(false)
+                }
+              }
+            ]
+            for (const input of refused) {
+              const set = yield* Effect.exit(context.cookies.set(input))
+              assert(Exit.isFailure(set), `set ${input.name} succeeded`)
+              const error = Exit.findErrorOption(set)
+              assert(
+                Option.isSome(error) && error.value._tag === "CookieJarError" &&
+                  error.value.reason._tag === "InvalidInput",
+                `${input.name}: ${String(set)}`
+              )
+            }
+            // A secure __Host- cookie with a domain scope without a leading dot is host-only, so it's kept
+            yield* context.cookies.set({
+              name: "__Host-kept",
+              value: "1",
+              scope: { domain: "probe.test", path: "/" },
+              secure: true
+            })
+            // WebKit lists only the cookies its open pages were sent
+            yield* page.route(
+              `${url}/**`,
+              () => Route.fulfill(HttpServerResponse.text("<p>probe</p>", { contentType: "text/html" }))
             )
-            assert(Exit.isFailure(set), "set succeeded")
-            const error = Exit.findErrorOption(set)
-            assert(
-              Option.isSome(error) && error.value._tag === "CookieJarError" &&
-                error.value.reason._tag === "InvalidInput",
-              String(set)
-            )
-            assert.include(["sameSite", "secure"], error.value.reason.input)
-            assert.lengthOf(yield* context.cookies.list, 0)
+            yield* page.goto(`${url}/sub/x`, { waitUntil: "load" })
+            assert.deepStrictEqual((yield* context.cookies.list).map((cookie) => cookie.name), ["__Host-kept"])
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.cookie), "__Host-kept=1")
           })),
         60000
       )
       it.effect(
-        "refuses a state with a SameSite=None cookie that isn't Secure before changing the context",
+        "refuses a state with a cookie that breaks SameSite=None, prefix, or partition rules before changing the context",
         () =>
           Effect.scoped(Effect.gen(function*() {
             const { origin } = yield* site
             const context = yield* tracked()
             yield* context.cookies.set({ name: "kept", value: "1", scope: { url: origin } })
-            const state = new StorageState.StorageState({
-              cookies: [
-                new CookieJar.Cookie({
-                  name: CookieJar.Name.make("cross"),
-                  value: Redacted.make("1"),
-                  domain: CookieJar.Domain.make(new URL(origin).hostname),
-                  path: "/",
-                  expires: Option.none(),
-                  httpOnly: false,
-                  secure: false,
-                  sameSite: Option.some("none"),
-                  partitionKey: { _tag: "Unpartitioned" },
-                  priority: Option.none()
-                })
-              ],
-              origins: []
-            })
-            const error = yield* Effect.flip(replace(context, state))
-            assert(error._tag === "UserContextError" && error.reason._tag === "InvalidInput", String(error))
+            const host = new URL(origin).hostname
+            const cookie = (fields: Partial<ConstructorParameters<typeof CookieJar.Cookie>[0]>) =>
+              new CookieJar.Cookie({
+                name: CookieJar.Name.make("cross"),
+                value: Redacted.make("1"),
+                domain: CookieJar.Domain.make(host),
+                path: "/",
+                expires: Option.none(),
+                httpOnly: false,
+                secure: false,
+                sameSite: Option.none(),
+                partitionKey: { _tag: "Unpartitioned" },
+                priority: Option.none(),
+                ...fields
+              })
+            const refused = [
+              cookie({ sameSite: Option.some("none") }),
+              cookie({ name: CookieJar.Name.make("__Secure-plain") }),
+              cookie({ name: CookieJar.Name.make("__secure-lower") }),
+              cookie({ name: CookieJar.Name.make("__Host-plain") }),
+              cookie({
+                name: CookieJar.Name.make("__Host-wide"),
+                domain: CookieJar.Domain.make(`.${host}`),
+                secure: true
+              }),
+              cookie({ name: CookieJar.Name.make("__Host-deep"), path: "/sub", secure: true }),
+              cookie({
+                name: CookieJar.Name.make("chip"),
+                partitionKey: {
+                  _tag: "Partitioned",
+                  topLevelSite: Url.Site.make(`${new URL(origin).protocol}//${host}`),
+                  crossSiteAncestor: Option.some(false)
+                }
+              })
+            ]
+            for (const refusedCookie of refused) {
+              const state = new StorageState.StorageState({ cookies: [refusedCookie], origins: [] })
+              const error = yield* Effect.flip(replace(context, state))
+              assert(
+                error._tag === "UserContextError" && error.reason._tag === "InvalidInput",
+                `${refusedCookie.name}: ${String(error)}`
+              )
+              const creation = yield* Effect.flip(Effect.scoped(Browser.newContext({ storageState: state })))
+              assert(
+                creation._tag === "UserContextError" && creation.reason._tag === "InvalidInput",
+                `${refusedCookie.name}: ${String(creation)}`
+              )
+            }
             // WebKit lists only the cookies its open pages were sent
             const page = yield* context.newPage
             yield* page.goto(origin, { waitUntil: "load" })

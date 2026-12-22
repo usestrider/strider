@@ -805,6 +805,72 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(result.frames, 0)
           }), timeout)
 
+        // A button far larger than its scroller: the centre of its viewport-clipped box lies outside the scrollport
+        const largeInScroller =
+          `<div style="width:200px;height:200px;overflow:auto"><button id="go" style="width:6000px;height:6000px;border-width:8px">Go</button></div>`
+        // Counts every rendering update, not only the engine's frame callbacks: a clipping observation waits for an
+        // update through an intersection observer. The counter's callback is registered first in each update, so a
+        // round that ends in an update's frame callbacks has counted that update.
+        const countUpdates = `() => {
+          const frame = globalThis.requestAnimationFrame.bind(globalThis)
+          globalThis.engineTestUpdates = 0
+          const tick = () => { globalThis.engineTestUpdates++; frame(tick) }
+          frame(tick)
+        }`
+        const updatesDuring = Effect.fnUntraced(function*(
+          call: Effect.Success<ReturnType<typeof open>>["call"],
+          request: Extract<Engine.Request, { op: "act" }>,
+          revalidated: boolean
+        ) {
+          const result = yield* call(
+            `async (json) => {
+            const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+            const request = JSON.parse(json)
+            let before = globalThis.engineTestUpdates
+            const first = JSON.parse(await engine.run(JSON.stringify({ ...request, stability: "capture" })))
+            if (!${revalidated}) return JSON.stringify({ response: first, updates: globalThis.engineTestUpdates - before })
+            if (first._tag !== "Ready" || typeof first.stability !== "string") throw new Error("No stability evidence")
+            before = globalThis.engineTestUpdates
+            const response = JSON.parse(await engine.run(JSON.stringify({ ...request, stability: first.stability })))
+            return JSON.stringify({ response, updates: globalThis.engineTestUpdates - before })
+          }`,
+            [string(JSON.stringify(request))]
+          )
+          assert(result._tag === "Value", result._tag === "Exception" ? result.text : "")
+          assert(result.value.type === "string")
+          const measured = JSON.parse(result.value.value) as { response: unknown; updates: number }
+          return {
+            response: yield* Engine.decodeResponse(JSON.stringify(measured.response)).pipe(Effect.orDie),
+            updates: measured.updates
+          }
+        })
+
+        it.effect("reuses same-frame stability on an element larger than its scroller", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, largeInScroller, countUpdates)
+            // A point already in view: no round scrolls, so the rounds differ only in how they check clipping
+            const result = yield* updatesDuring(call, {
+              ...point(2),
+              action: { _tag: "Point", position: { x: 50, y: 50 }, guard: false }
+            }, true)
+            assert.strictEqual(result.response._tag, "Ready", JSON.stringify(result.response))
+            // The button is painted inside the scrollport, so no clipping observation waits for an update
+            assert.strictEqual(result.updates, 0)
+          }), timeout)
+
+        it.effect("scrolls an explicit position's point before sampling stability", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(backend, largeInScroller, countUpdates)
+            const result = yield* updatesDuring(call, {
+              ...point(2),
+              action: { _tag: "Point", position: { x: 1900, y: 1910 }, guard: false }
+            }, false)
+            assert.strictEqual(result.response._tag, "Ready", JSON.stringify(result.response))
+            // The first sample scrolls the point without waiting; stability then takes one sample in each of the
+            // next `stable + 1` updates, with no observation between them: 3 updates for `stable: 2`
+            assert.strictEqual(result.updates, 3)
+          }), timeout)
+
         for (const mutation of ["disable", "replace"] as const) {
           it.effect(`rechecks readiness after clipping observation: ${mutation}`, () =>
             Effect.gen(function*() {
@@ -2600,6 +2666,334 @@ export const engine = (backend: Backend) =>
             })
             assert(response._tag === "Ready", JSON.stringify(response))
             assert.deepStrictEqual(response.point, { x: 58, y: 76 })
+          }), timeout)
+
+        it.effect("waits for an explicit point outside the viewport even with pointer coverage disabled", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<button id=\"go\" style=\"position:fixed;left:-60px;top:10px;width:100px;height:40px;border:0\">Go</button>"
+            )
+            const request = point(2)
+            const response = yield* send({
+              ...request,
+              checks: { ...request.checks, receivesPointer: false },
+              action: { _tag: "Point", position: { x: 10, y: 10 }, guard: false },
+              sample: true
+            })
+            assert(response._tag === "NotReady", JSON.stringify(response))
+            assert.strictEqual(response.reason._tag, "OutsideViewport")
+          }), timeout)
+
+        it.effect("scrolls a fractional explicit point into the last visible pixel of a scroller", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div style="position:fixed;left:-199px;top:10px;width:200px;height:40px;overflow:hidden">
+                <div id="go" style="width:6000px;height:40px"></div>
+              </div>`
+            )
+            // Only [0, 1) of the scroller is on screen. Confirm the requested offset can be brought there.
+            const reachable = yield* call(
+              `() => {
+              const target = document.getElementById("go")
+              target.parentElement.scrollLeft = 1701
+              const x = target.getBoundingClientRect().left + 1900.75
+              return x
+            }`,
+              []
+            )
+            assert(reachable._tag === "Value" && reachable.value.type === "number")
+            assert.strictEqual(reachable.value.value, 0.75)
+            // Try both a distant point and one just outside, where a fractional scroll can round to no movement.
+            for (const start of [0, 1702]) {
+              yield* call(`() => { document.getElementById("go").parentElement.scrollLeft = ${start} }`, [])
+              const request = point(0)
+              const response = yield* send({
+                ...request,
+                checks: { ...request.checks, receivesPointer: false },
+                action: { _tag: "Point", position: { x: 1900.75, y: 10 }, guard: false }
+              })
+              const landed = yield* call(
+                "() => document.getElementById(\"go\").getBoundingClientRect().left + 1900.75",
+                []
+              )
+              assert(landed._tag === "Value" && landed.value.type === "number")
+              assert(
+                response._tag === "Ready" && response.point !== null,
+                JSON.stringify({ start, response, x: landed.value.value })
+              )
+              assert.isTrue(response.scrolled)
+              assert.isAtLeast(response.point.x, 0)
+              assert.isBelow(response.point.x, 1)
+            }
+          }), timeout)
+
+        it.effect("keeps the cost of checking a fixed point independent of an unrelated scroll range", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div id="box" style="width:100px;height:60px;overflow:hidden">
+                <div id="content" style="height:20px"></div>
+                <button id="go" style="position:fixed;left:-60px;top:10px;width:100px;height:40px;border:0">Go</button>
+              </div>`,
+              `() => {
+                globalThis.scrollCalls = 0
+                const scrollTo = Element.prototype.scrollTo
+                Element.prototype.scrollTo = function(...args) {
+                  if (this.id === "box") globalThis.scrollCalls++
+                  return scrollTo.apply(this, args)
+                }
+              }`
+            )
+            const request = point(0)
+            const probes = Effect.fnUntraced(function*(width: number) {
+              yield* call(
+                `() => {
+                    document.getElementById("content").style.width = "${width}px"
+                    globalThis.scrollCalls = 0
+                  }`,
+                []
+              )
+              const response = yield* send({
+                ...request,
+                sample: true,
+                checks: { ...request.checks, receivesPointer: false },
+                action: { _tag: "Point", position: { x: 10, y: 10 }, guard: false }
+              })
+              assert(
+                response._tag === "NotReady" && response.reason._tag === "OutsideViewport",
+                JSON.stringify(response)
+              )
+              const calls = yield* call("() => globalThis.scrollCalls", [])
+              assert(calls._tag === "Value" && calls.value.type === "number")
+              return calls.value.value
+            })
+            const short = yield* probes(1024)
+            const long = yield* probes(1_048_576)
+            assert.strictEqual(long, short)
+          }), timeout)
+
+        it.effect("reaches explicit points at the last offsets of a fractional scroll range", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div style="position:fixed;left:calc(100vw - 1px);top:10px;width:402px;height:60px;overflow:clip">
+                <div id="box" style="height:30px;overflow:hidden;transform-origin:0 0">
+                  <div id="go" style="height:60px"></div>
+                </div>
+              </div>`
+            )
+            // Only the first viewport pixel of the box is visible. With skew, the box's bounding width
+            // overestimates how much a scroll step moves the point, so the initial estimate can round to zero.
+            const setOffset = (offset: number) =>
+              call(`() => { document.getElementById("box").scrollLeft = ${offset} }`, [])
+            const request = point(0)
+            const outcomes: Array<string> = []
+            const fixtures = [
+              // Both widths round to 101, though the box can scroll horizontally.
+              { box: 100.5, content: 101.125, zoom: 2, skew: 0, inside: 100, x: 1.5 },
+              // The reported range is one. The visible position is at the native endpoint beyond it.
+              { box: 100.5, content: 102.125, zoom: 2, skew: 88, inside: 100, x: 3.25 },
+              // The native endpoint crosses the interval. The last whole offset before it is inside.
+              { box: 100.375, content: 102.625, zoom: 4, skew: 89.6, inside: 2, x: 8.5 },
+              // Only the fractional end is inside. Asking for its rounded scrollLeft again moves the point out.
+              { box: 100.375, content: 102.625, zoom: 4, skew: 89.6, inside: 100, x: 9.5 },
+              // The same, started at offset 2, which the browser can report as the fractional end's offset too.
+              { box: 100.375, content: 102.625, zoom: 4, skew: 89.6, inside: 100, x: 9.5, start: 2 },
+              // Moving the point by 0.005 viewport pixels crosses the edge while both offsets can still read as 2.
+              { box: 100.375, content: 102.625, zoom: 4, skew: 0, scaleX: 0.005, inside: 100, x: 1.0425, start: 2 }
+            ]
+            for (const fixture of fixtures) {
+              yield* call(
+                `() => {
+                  const box = document.getElementById("box")
+                  box.style.width = "${fixture.box}px"
+                  box.style.zoom = "${fixture.zoom}"
+                  box.style.transform = "skewX(${fixture.skew}deg) scaleX(${fixture.scaleX ?? 1})"
+                  document.getElementById("go").style.width = "${fixture.content}px"
+                }`,
+                []
+              )
+              const action = () =>
+                send({
+                  ...request,
+                  checks: { ...request.checks, receivesPointer: false },
+                  action: { _tag: "Point", position: { x: fixture.x, y: 0.01 }, guard: false }
+                })
+              yield* setOffset(fixture.inside)
+              const reachable = yield* action()
+              assert(reachable._tag === "Ready", JSON.stringify({ fixture, reachable }))
+              yield* setOffset("start" in fixture ? fixture.start : 0)
+              const response = yield* action()
+              outcomes.push(response._tag === "NotReady" ? response.reason._tag : response._tag)
+            }
+            assert.deepStrictEqual(outcomes, ["Ready", "Ready", "Ready", "Ready", "Ready", "Ready"])
+          }), timeout)
+
+        it.effect("scrolls an explicit point inside a body with layout containment", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<!doctype html><style>body{margin:0;width:100px;overflow:auto;contain:layout}</style>
+                <div id="go" style="width:4000px;height:30px"></div>`
+            )
+            const request = point(0)
+            const action = () =>
+              send({
+                ...request,
+                checks: { ...request.checks, receivesPointer: false },
+                action: { _tag: "Point", position: { x: 1900, y: 8 }, guard: false }
+              })
+            yield* call("() => { document.body.scrollLeft = 1890 }", [])
+            const reachable = yield* action()
+            assert(reachable._tag === "Ready", JSON.stringify(reachable))
+            yield* call("() => { document.body.scrollLeft = 0 }", [])
+            const response = yield* action()
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        it.effect("reaches an explicit point in a box that scrolls less than a pixel on its only axis", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div style="position:fixed;left:calc(100vw - 1px);top:10px;width:402px;height:60px;overflow:clip">
+                <div id="box" style="width:100.5px;height:30px;overflow:hidden;zoom:2">
+                  <div id="go" style="width:101.125px;height:30px"></div>
+                </div>
+              </div>`
+            )
+            // Both widths round to 101 and nothing overflows vertically, though the box can scroll horizontally
+            const setOffset = (offset: number) =>
+              call(`() => { document.getElementById("box").scrollLeft = ${offset} }`, [])
+            const request = point(0)
+            const action = () =>
+              send({
+                ...request,
+                checks: { ...request.checks, receivesPointer: false },
+                action: { _tag: "Point", position: { x: 1.5, y: 0.01 }, guard: false }
+              })
+            yield* setOffset(100)
+            const reachable = yield* action()
+            assert(reachable._tag === "Ready", JSON.stringify({ at: "native end", reachable }))
+            yield* setOffset(0)
+            const response = yield* action()
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        it.effect("doesn't scroll an overflowing ancestor that isn't a scroll container", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div id="box" style="width:100px;height:60px">
+                <div style="width:1024px;height:20px"></div>
+                <button id="go" style="position:fixed;left:-60px;top:10px;width:100px;height:40px;border:0">Go</button>
+              </div>`,
+              `() => {
+                globalThis.scrollCalls = 0
+                for (const name of ["scrollTo", "scrollBy"]) {
+                  const native = Element.prototype[name]
+                  Element.prototype[name] = function(...args) {
+                    if (this.id === "box") globalThis.scrollCalls++
+                    return native.apply(this, args)
+                  }
+                }
+              }`
+            )
+            const request = point(0)
+            const response = yield* send({
+              ...request,
+              sample: true,
+              checks: { ...request.checks, receivesPointer: false },
+              action: { _tag: "Point", position: { x: 10, y: 10 }, guard: false }
+            })
+            assert(response._tag === "NotReady" && response.reason._tag === "OutsideViewport", JSON.stringify(response))
+            const calls = yield* call("() => globalThis.scrollCalls", [])
+            assert(calls._tag === "Value" && calls.value.type === "number")
+            assert.strictEqual(calls.value.value, 0)
+          }), timeout)
+
+        it.effect("reaches an explicit point across adjacent scroll snap positions", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div style="position:fixed;left:-1px;top:10px;width:256px;height:40px;overflow:hidden;
+                transform-origin:0 0;transform:scaleX(0.0078125);scroll-snap-type:x mandatory">
+                <div id="go" style="position:relative;width:1024px;height:40px">
+                  <div style="position:absolute;left:64px;width:1px;height:1px;scroll-snap-align:start"></div>
+                  <div style="position:absolute;left:128px;width:1px;height:1px;scroll-snap-align:start"></div>
+                </div>
+              </div>`
+            )
+            const position = { x: 2 - 1 / 256, y: 10 }
+            const atSnap = Effect.fnUntraced(function*(left: number) {
+              const result = yield* call(
+                `() => {
+                const target = document.getElementById("go")
+                target.parentElement.scrollLeft = ${left}
+                return target.getBoundingClientRect().left + ${position.x}
+              }`,
+                []
+              )
+              assert(result._tag === "Value" && result.value.type === "number")
+              return Number(result.value.value)
+            })
+            const inside = yield* atSnap(64)
+            assert.isAtLeast(inside, 0)
+            assert.isBelow(inside, 1)
+            const request = point(0)
+            const action = () =>
+              send({
+                ...request,
+                checks: { ...request.checks, receivesPointer: false },
+                action: { _tag: "Point", position, guard: false }
+              })
+            const reachable = yield* action()
+            assert(reachable._tag === "Ready", JSON.stringify(reachable))
+            assert.isBelow(yield* atSnap(128), 0)
+            const response = yield* action()
+            assert(response._tag === "Ready" && response.point !== null, JSON.stringify(response))
+            assert.isAtLeast(response.point.x, 0)
+            assert.isBelow(response.point.x, 1)
+          }), timeout)
+
+        it.effect("keeps a scaled scroll that moves an explicit point across the viewport edge", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div style="position:fixed;left:-1px;top:10px;width:256px;height:40px;overflow:hidden;
+                transform-origin:0 0;transform:scaleX(0.0078125)">
+                <div id="go" style="width:1024px;height:40px"></div>
+              </div>`
+            )
+            // Each scroll pixel moves the point 1/128 viewport pixel. Both sides of zero are reachable.
+            const offset = 2 - 1 / 256
+            const atScroll = (left: number) =>
+              call(
+                `() => {
+                  const target = document.getElementById("go")
+                  target.parentElement.scrollLeft = ${left}
+                  return target.getBoundingClientRect().left + ${offset}
+                }`,
+                []
+              )
+            const inside = yield* atScroll(126)
+            assert(inside._tag === "Value" && inside.value.type === "number")
+            assert(typeof inside.value.value === "number")
+            assert.isAtLeast(inside.value.value, 0)
+            assert.isBelow(inside.value.value, 1)
+            const outside = yield* atScroll(128)
+            assert(outside._tag === "Value" && outside.value.type === "number")
+            assert.strictEqual(outside.value.value, -1 / 256)
+            const request = point(0)
+            const response = yield* send({
+              ...request,
+              checks: { ...request.checks, receivesPointer: false },
+              action: { _tag: "Point", position: { x: offset, y: 10 }, guard: false }
+            })
+            assert(response._tag === "Ready" && response.point !== null, JSON.stringify(response))
+            assert.isAtLeast(response.point.x, 0)
+            assert.isBelow(response.point.x, 1)
           }), timeout)
 
         it.effect("scrolls explicit positions to whole viewport pixels inside the visible interval", () =>
@@ -6711,6 +7105,39 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
             const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
             assert(snapshot._tag === "Snapshot")
             assert.include(JSON.stringify(snapshot.root), "\"Go\"")
+          }), timeout)
+
+        it.effect("scrolls a body's explicit point on a page with a form named documentElement", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<!doctype html><style>html{overflow:hidden}body{margin:0;width:100px;overflow:auto}</style>
+                <form name="documentElement"></form><div id="go" style="width:4000px;height:30px"></div>`
+            )
+            const request = point(0)
+            const response = yield* send({
+              ...request,
+              checks: { ...request.checks, receivesPointer: false },
+              action: { _tag: "Point", position: { x: 1900, y: 8 }, guard: false }
+            })
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        it.effect("scrolls an explicit point inside a form named body", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<!doctype html><form name="body" style="width:100px;overflow:hidden">
+                <div id="go" style="width:4000px;height:30px"></div>
+              </form>`
+            )
+            const request = point(0)
+            const response = yield* send({
+              ...request,
+              checks: { ...request.checks, receivesPointer: false },
+              action: { _tag: "Point", position: { x: 1900, y: 8 }, guard: false }
+            })
+            assert(response._tag === "Ready", JSON.stringify(response))
           }), timeout)
 
         it.effect("sees focus on a page with an image named activeElement", () =>
