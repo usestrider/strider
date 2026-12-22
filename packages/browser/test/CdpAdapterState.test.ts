@@ -8733,9 +8733,15 @@ describe("CdpAdapter headers of a document response", () => {
   }
 
   for (const outcome of ["failed", "finished"] as const) {
-    for (const gap of ["page", "worker"] as const) {
+    for (
+      const [gap, when] of [
+        ["page", "before the response"],
+        ["worker", "before the response"],
+        ["worker", "after the load ended"]
+      ] as const
+    ) {
       const headers = gap === "worker" ? "late" : "available"
-      it.effect(`reports a ${outcome} worker fetch with its ${headers} headers after ${gap} session loss`, () =>
+      it.effect(`reports a ${outcome} worker fetch with its ${headers} headers when its ${gap} session lost events ${when}`, () =>
         Effect.gen(function*() {
           const { facts, page, state, target } = yield* withPage()
           const worker: State.TargetEntry = {
@@ -8754,13 +8760,14 @@ describe("CdpAdapter headers of a document response", () => {
             loaderId: "",
             frameId: undefined
           }, event)
-          Targets.lost(state, gap === "worker" ? worker.session : target.session)
+          if (when === "before the response") Targets.lost(state, gap === "worker" ? worker.session : target.session)
           handlers.apply("Network.responseReceived", { ...landed, loaderId: "", frameId: undefined }, event)
           if (outcome === "failed") {
             handlers.apply("Network.loadingFailed", failed("net::ERR_CONNECTION_RESET", false, "R1", "Fetch"), event)
           } else {
             handlers.apply("Network.loadingFinished", { ...finished, requestId: "R1" }, event)
           }
+          if (when === "after the load ended") Targets.lost(state, worker.session)
           if (gap === "worker") {
             // The parent session delivers this dedicated worker's ExtraInfo even when the worker session lost events.
             lateExtraInfo((method, params) => handlers.apply(method, params, { state, target, received: 0 }), 200, "R1")
