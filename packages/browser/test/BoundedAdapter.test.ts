@@ -4,7 +4,7 @@
  * is closed; outside an operation, a call is the adapter's.
  */
 import { assert, describe, it } from "@effect/vitest"
-import { Deadline } from "@usestrider/browser"
+import { Deadline, Diagnostics } from "@usestrider/browser"
 import { Protocol } from "@usestrider/browser/protocol"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
@@ -20,6 +20,7 @@ import * as Input from "../src/internal/input.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Recorders from "../src/internal/recorders.ts"
+import * as Redaction from "../src/internal/redaction.ts"
 import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
 import type * as Target from "../src/Target.ts"
 import type * as UserContext from "../src/UserContext.ts"
@@ -743,6 +744,59 @@ const manualClock = () => {
 
 describe("a call the browser leaves unanswered at the deadline", () => {
   const read = "The browser didn't answer the cookie read before the deadline"
+
+  it.effect("keeps an unrelated call's hint when a sibling is waiting on navigation", () =>
+    Effect.gen(function*() {
+      const record = yield* Operation.record
+      const entered = yield* Deferred.make<void>()
+      const sibling = yield* record.waitingOn(
+        () => Option.some("Waiting for navigation"),
+        Effect.andThen(Deferred.succeed(entered, undefined), Effect.never)
+      ).pipe(Effect.forkChild)
+      yield* Deferred.await(entered)
+      const error = yield* stub({}).cookies(context).pipe(Effect.flip)
+      yield* Fiber.interrupt(sibling)
+      assert(Deadline.isTimeout(error))
+      assert.deepStrictEqual(error.hint, Option.some(read))
+    }).pipe(Operation.named("Test.overlap"), Deadline.within("100 millis")))
+
+  it.effect("restores descriptions after overlapping waits are interrupted in start order", () =>
+    Effect.gen(function*() {
+      const record = yield* Operation.record
+      const wait = Effect.fnUntraced(function*(hint: string) {
+        const entered = yield* Deferred.make<void>()
+        const fiber = yield* record.waitingOn(
+          () => Option.some(hint),
+          Effect.andThen(Deferred.succeed(entered, undefined), Effect.never)
+        ).pipe(Effect.forkChild)
+        yield* Deferred.await(entered)
+        return fiber
+      })
+      const first = yield* wait("first")
+      const second = yield* wait("second")
+      yield* Fiber.interrupt(first)
+      yield* Fiber.interrupt(second)
+      assert.deepStrictEqual(record.described(Option.some(read)), Option.some(read))
+    }).pipe(Operation.named("Test.interruption")))
+
+  it.effect("retains the strict form of a local step's unanswered hint for its enclosing timeout", () =>
+    Effect.gen(function*() {
+      const pattern = "**/private-route-marker"
+      const adapter = stub({})
+      const timeout = yield* Effect.gen(function*() {
+        const parent = yield* Operation.record
+        yield* Effect.gen(function*() {
+          const step = yield* Operation.record
+          const preset = yield* Diagnostics.CurrentPreset
+          yield* step.waitingOn(() => ({
+            preset,
+            values: { local: `Waiting on route ${pattern}`, strict: "Waiting on route REDACTED" }
+          }), adapter.cookies(context))
+        }).pipe(Operation.named("Step"), Diagnostics.withPreset("local"), Effect.ignore)
+        return parent.timeout(Option.none())
+      }).pipe(Operation.named("Parent"), Deadline.within("100 millis"))
+      assert.notInclude(Redaction.errorMessage(timeout, timeout.message, "strict"), pattern)
+    }))
 
   for (const passed of [true, false]) {
     it.effect(

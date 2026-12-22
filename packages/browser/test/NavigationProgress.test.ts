@@ -1,6 +1,8 @@
 /** How far a navigation got, as the model keeps it, and the hint a navigation's timeout gives for each stage. */
 import { assert, describe, it } from "@effect/vitest"
 import {
+  Browser,
+  Deadline,
   type MonotonicInstant,
   NetworkRequest,
   NetworkResponse,
@@ -9,11 +11,17 @@ import {
   type Url,
   type UserContext
 } from "@usestrider/browser"
+import * as Clock from "effect/Clock"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
+import { TestClock } from "effect/testing"
 import type * as Adapter from "../src/internal/adapter.ts"
+import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as Fake from "../src/internal/fake.ts"
 import * as Fold from "../src/internal/fold.ts"
 import type * as Model from "../src/internal/model.ts"
 import * as PageImpl from "../src/internal/page.ts"
@@ -72,6 +80,31 @@ const setup = Effect.gen(function*() {
 const progress = (fold: Fold.Fold) => Option.getOrThrow(fold.progress(navigation))
 
 describe("a navigation's progress", () => {
+  it.effect("keeps a redirected hop paused when the previous hop's decision finishes", () =>
+    Effect.gen(function*() {
+      const fold = yield* setup
+      const pause = (hop: string, url: string, obligation: Adapter.ObligationId) =>
+        fold.sink({
+          _tag: "ObligationOpened",
+          obligation,
+          subject: {
+            _tag: "PausedRequest",
+            phase: "request",
+            response: Option.none(),
+            challenge: Option.none(),
+            request: request(hop, url)
+          }
+        })
+      const first = "first pause" as Adapter.ObligationId
+      const second = "redirect pause" as Adapter.ObligationId
+      yield* pause("a.0", "https://example.test/start", first)
+      yield* pause("a.1", "https://example.test/end", second)
+      const route = Option.some(UrlPattern.snapshot("**/end"))
+      fold.routeAsked(second, route)
+      fold.requestDecided(first)
+      assert.deepStrictEqual(progress(fold).paused, Option.some({ route }))
+    }))
+
   it.effect("keeps its start, its latest request, a pause and the route asked, and the response's status", () =>
     Effect.gen(function*() {
       const fold = yield* setup
@@ -130,6 +163,47 @@ describe("a navigation's progress", () => {
 })
 
 describe("a navigable's latest navigation", () => {
+  it.effect("keeps a newer start when a previous navigation reports another request hop", () =>
+    Effect.gen(function*() {
+      const fold = yield* setup
+      yield* fold.sink({ _tag: "RequestSent", request: request("old.0", "https://example.test/old") })
+      const next = "next" as PageNavigation.Id
+      yield* fold.sink({
+        _tag: "NavigationStarted",
+        navigation: next,
+        navigable: page,
+        url: "https://example.test/new" as Url.Url,
+        initiatedAs: "crossDocument",
+        sameDocument: false
+      })
+      yield* fold.sink({ _tag: "RequestSent", request: request("old.1", "https://example.test/redirected") })
+      assert.deepStrictEqual(fold.latestNavigation(page), Option.some(next))
+    }))
+
+  for (const removed of ["page", "child frame"] as const) {
+    it.effect(`drops navigation progress with its ${removed}`, () =>
+      Effect.gen(function*() {
+        const fold = yield* setup
+        const navigable = removed === "page" ? page : "child" as Target.NavigableId
+        if (removed === "child frame") yield* fold.sink({ _tag: "FrameAdded", page, parent: page, frame: navigable })
+        yield* fold.sink({
+          _tag: "NavigationStarted",
+          navigation,
+          navigable,
+          url: "https://example.test/" as Url.Url,
+          initiatedAs: "crossDocument",
+          sameDocument: false
+        })
+        yield* fold.sink({
+          _tag: "NavigableRemoved",
+          navigable,
+          reason: new Target.PageClosed({ by: "command" }),
+          evidence: "test"
+        })
+        assert.deepStrictEqual(fold.progress(navigation), Option.none())
+      }))
+  }
+
   it.effect("is the latest a request, a pause or a start named in it, until it goes", () =>
     Effect.gen(function*() {
       const fold = yield* setup
@@ -158,6 +232,52 @@ describe("a navigable's latest navigation", () => {
 })
 
 describe("a navigation's timeout hint", () => {
+  it.effect("does not attribute a concurrent goto in the same frame to an unanswered goto", () => {
+    const firstSent = Deferred.makeUnsafe<void>()
+    const secondStarted = Deferred.makeUnsafe<void>()
+    const first = "https://example.test/first"
+    const second = "https://example.test/second"
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: [...Fake.capabilities] })
+      })(sink).pipe(Effect.map((fake) => ({
+        ...fake,
+        navigate: (navigable: Target.NavigableId, url: string) =>
+          url === first
+            ? Effect.andThen(Deferred.succeed(firstSent, undefined), Effect.never)
+            : Effect.andThen(
+              sink({
+                _tag: "NavigationStarted",
+                navigable,
+                navigation: "second" as PageNavigation.Id,
+                url: url as Url.Url,
+                initiatedAs: "crossDocument",
+                sameDocument: false
+              }),
+              Effect.andThen(Deferred.succeed(secondStarted, undefined), Effect.never)
+            )
+      })))
+    )
+    return Effect.scoped(Effect.gen(function*() {
+      const tab = yield* Browser.newPage()
+      const pending = yield* tab.goto(first).pipe(Deadline.within("200 millis"), Effect.flip, Effect.forkChild)
+      yield* Deferred.await(firstSent)
+      yield* tab.goto(second).pipe(Effect.forkChild)
+      yield* Deferred.await(secondStarted)
+      yield* TestClock.adjust("200 millis")
+      const error = yield* Fiber.join(pending)
+      assert(Deadline.isTimeout(error), String(error))
+      assert.deepStrictEqual(
+        error.hint,
+        Option.some("The browser didn't answer the navigation before the deadline; it may have started")
+      )
+    })).pipe(
+      Effect.provide(layer),
+      Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))
+    )
+  })
+
   const at = (stages: Partial<Model.NavigationProgress>): Option.Option<Model.NavigationProgress> =>
     Option.some({
       started: Option.none(),
