@@ -324,40 +324,14 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
         60000
       )
       it.effect(
-        "refuses a SameSite=None cookie that isn't Secure, which no browser stores, and lists nothing",
-        () =>
-          Effect.scoped(Effect.gen(function*() {
-            const { origin } = yield* site
-            const context = yield* Browser.newContext()
-            const set = yield* Effect.exit(
-              context.cookies.set({
-                name: "cross",
-                value: "1",
-                scope: { url: origin },
-                sameSite: "none",
-                secure: false
-              })
-            )
-            assert(Exit.isFailure(set), "set succeeded")
-            const error = Exit.findErrorOption(set)
-            assert(
-              Option.isSome(error) && error.value._tag === "CookieJarError" &&
-                error.value.reason._tag === "InvalidInput",
-              String(set)
-            )
-            assert.include(["sameSite", "secure"], error.value.reason.input)
-            assert.lengthOf(yield* context.cookies.list, 0)
-          })),
-        60000
-      )
-      it.effect(
-        "refuses a cookie that breaks the __Secure- or __Host- name rules, or is partitioned without Secure, and lists nothing",
+        "refuses a cookie that is SameSite=None or partitioned without Secure, or breaks the __Secure- or __Host- name rules, and lists nothing",
         () =>
           Effect.scoped(Effect.gen(function*() {
             const context = yield* Browser.newContext()
             const page = yield* context.newPage
             const url = "https://probe.test"
             const refused: ReadonlyArray<CookieJar.Input> = [
+              { name: "cross", value: "1", scope: { url }, sameSite: "none", secure: false },
               { name: "__Secure-plain", value: "1", scope: { url }, secure: false },
               { name: "__secure-lower", value: "1", scope: { url }, secure: false },
               { name: "__Host-plain", value: "1", scope: { url }, secure: false },
