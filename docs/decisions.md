@@ -2503,7 +2503,10 @@ and Playwright where they agree, and where they disagree it is the name the pinn
 the browser exposes to assistive technology, which is what a role query stands for. So a submit, reset, button, or
 image input is named by its label before its value; a `value` attribute names the input whenever it is present, even
 blank, and its default `Submit` or `Reset` applies only without one; and a table's caption names it even when empty,
-with its `summary` attribute only where there's no caption. Rejected: the HTML-AAM draft as written, which leaves out
+with its `summary` attribute only where there's no caption. A text field with nothing else to name it is named by its
+`aria-placeholder` after its `placeholder`, and an element with a `textbox` or `searchbox` role, or an editable root
+with no role, that isn't a native field is named by its `aria-placeholder` before its `title`, as Chromium names a
+rich text editor. Rejected: the HTML-AAM draft as written, which leaves out
 names the browser gives, such as a table's summary and an image input's value; and Playwright's `roleUtils`, which
 reads no label on a submit, reset, or button input and names one with a blank value `Submit` or `Reset`.
 
