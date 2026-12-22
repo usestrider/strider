@@ -789,13 +789,34 @@ describe("a navigation's timeout hint", () => {
 
   it("says it committed or ended while its command was unanswered", () => {
     assert.deepStrictEqual(
-      hint(at({ ...sent, ended: { committed: true, outcome: "Committed" } })).local,
+      hint(at({ ...sent, ended: { document: "new", outcome: "Committed" } })).local,
       `The navigation to "${url}" committed a document, but the browser didn't answer the navigation before the deadline`
     )
     assert.deepStrictEqual(
-      hint(at({ ...sent, ended: { committed: false, outcome: "Failed" } })).strict,
+      hint(at({ ...sent, ended: { document: "none", outcome: "Failed" } })).strict,
       `The navigation to "https://example.com/secret?token=REDACTED" ended (Failed) without a document, but the browser didn't answer the navigation before the deadline`
     )
+  })
+
+  it("says what a navigation that ended before its command's reply left in its frame", () => {
+    assert.strictEqual(
+      hint(at({ ...sent, ended: { document: "same", outcome: "SameDocument" } })).local,
+      `The navigation to "${url}" stayed in its document (SameDocument), but the browser didn't answer the navigation before the deadline`
+    )
+    assert.strictEqual(
+      hint(at({ ...sent, ended: { document: "error", outcome: "Failed" } })).local,
+      `The navigation to "${url}" failed and committed an error page, but the browser didn't answer the navigation before the deadline`
+    )
+  })
+
+  it("says a route's decision the browser refused, while the default isn't applied", () => {
+    const route = Option.some(UrlPattern.snapshot(/secret/))
+    assert.deepStrictEqual(hint(at({ ...sent, paused: Option.some({ route, decided: "default" }) })), {
+      local:
+        `The navigation's request to "${url}" was decided by the route for /secret/, but the browser refused that decision and hadn't applied the default by the deadline`,
+      strict:
+        `The navigation's request to "https://example.com/secret?token=REDACTED" was decided by the route for REDACTED, but the browser refused that decision and hadn't applied the default by the deadline`
+    })
   })
 
   it("says a decision the browser hadn't applied, by a route or the default", () => {
