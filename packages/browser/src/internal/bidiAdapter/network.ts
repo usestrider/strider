@@ -37,6 +37,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const data = params.request
       let request = state.requests.get(data.request)
       let retry = false
+      // The event starts a hop: a new request or a redirect, rather than the same hop sent again
+      let newHop = false
       if (request === undefined && Urls.answeredLocally(data.url)) {
         // The browser answers it itself: no request, and no route sees it, so a pause for it goes on at once
         if (params.isBlocked) state.buffer.later(continued(state, "request", data.request))
@@ -67,6 +69,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request.fulfilled = false
         request.redirects = params.redirectCount
         request.hop = state.ids.hop(request.id, request.redirects)
+        newHop = true
         request.wallTime = Kit.wallTime(params.timestamp)
         request.bodySizes[request.redirects] = data.bodySize
         state.hops.set(request.hop, request)
@@ -107,6 +110,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           wallTime: Kit.wallTime(params.timestamp),
           context,
           navigable: navigableOf(state, params.context),
+          hopNavigable: undefined,
           navigation: navigation !== undefined && resourceType(data) === "document" ? navigation : undefined,
           cause: Option.none(),
           finished: Deferred.makeUnsafe(),
@@ -119,6 +123,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request.bodySizes[params.redirectCount] = data.bodySize
         state.requests.set(data.request, request)
         state.hops.set(request.hop, request)
+        newHop = true
       }
       if (request.navigation !== undefined) {
         request.navigation.documentHop = request.hop
@@ -134,7 +139,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           })
         } else if (early.request === request) early.urls.add(Kit.normalize(data.url))
       }
-      const navigable = navigableOf(state, params.context)
+      // A hop keeps the frame its first event named, so a retry sent after its frame was removed keeps it too
+      if (newHop) request.hopNavigable = navigableOf(state, params.context)
+      const navigable = request.hopNavigable
       request.cause = Kit.requestCause(params.initiator, params.initiator?.stackTrace?.callFrames, 0)
       const snapshot = new NetworkRequest.NetworkRequest({
         hop: request.hop,

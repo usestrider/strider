@@ -16,6 +16,7 @@ import * as FileSystem from "effect/FileSystem"
 import * as Headers from "effect/http/Headers"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
+import * as Queue from "effect/Queue"
 import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
@@ -12265,6 +12266,92 @@ it.effect("keeps each BiDi hop's wall time in request and later pause snapshots"
     assert.deepStrictEqual(paused, [1_000_500, 1_001_250])
   }).pipe(Effect.scoped))
 
+it.effect("keeps a frameless redirect's sent and response-pause snapshots in agreement", () =>
+  Effect.gen(function*() {
+    const { state, page, facts } = yield* withPage()
+    const frame = Tree.addNavigable(state, {
+      context: "child" as BrowsingContext.BrowsingContext,
+      parent: page.bidi,
+      userContext: "default",
+      originalOpener: null,
+      url: "about:blank"
+    }, false)!
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const first = {
+      context: frame.bidi,
+      navigation: null,
+      timestamp: 1,
+      redirectCount: 0,
+      isBlocked: false,
+      request: { request: "fetch", url: "https://example.test/start", method: "GET", headers: [], destination: "" }
+    }
+    handlers.apply("network.beforeRequestSent", first, { state })
+    Tree.removeNavigable(state, frame, new Target.Vanished({}), "test")
+    const redirected = {
+      ...first,
+      timestamp: 2,
+      redirectCount: 1,
+      request: { ...first.request, url: "https://example.test/end" }
+    }
+    handlers.apply("network.beforeRequestSent", redirected, { state })
+    yield* state.buffer.flush
+    const sent = facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request] : [])
+    assert.lengthOf(sent, 2)
+    assert.deepStrictEqual(Request.frame(sent[0]!), Option.some(frame.id))
+    assert.deepStrictEqual(Request.frame(sent[1]!), Option.none())
+    const entry = [...state.requests.values()][0]!
+    const snapshot = Obligations.requestSnapshot(
+      redirected as unknown as Parameters<typeof Obligations.requestSnapshot>[0],
+      entry
+    )
+    assert.strictEqual(snapshot.hop, sent[1]!.hop)
+    assert.deepStrictEqual(snapshot.initiator, sent[1]!.initiator)
+  }))
+
+it.effect("routes a frameless redirect by its page's routes once its frame is removed", () =>
+  Effect.gen(function*() {
+    const { state, page, facts } = yield* withPage()
+    const registration = state.ids.registration()
+    state.intercepts.set(registration, {
+      registration,
+      bidi: "route" as State.InterceptEntry["bidi"],
+      scope: { _tag: "Page", page: page.id },
+      globs: [],
+      phases: ["request"]
+    })
+    const frame = Tree.addNavigable(state, {
+      context: "child" as BrowsingContext.BrowsingContext,
+      parent: page.bidi,
+      userContext: "default",
+      originalOpener: null,
+      url: "about:blank"
+    }, false)!
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const first = {
+      context: frame.bidi,
+      navigation: null,
+      timestamp: 1,
+      redirectCount: 0,
+      isBlocked: false,
+      request: { request: "fetch", url: "https://example.test/start", method: "GET", headers: [], destination: "" }
+    }
+    handlers.apply("network.beforeRequestSent", first, { state })
+    Tree.removeNavigable(state, frame, new Target.Vanished({}), "test")
+    handlers.apply("network.beforeRequestSent", {
+      ...first,
+      timestamp: 2,
+      redirectCount: 1,
+      isBlocked: true,
+      intercepts: ["route"],
+      request: { ...first.request, url: "https://example.test/end" }
+    }, { state })
+    yield* state.buffer.flush
+    const opened = facts.find((fact) => fact._tag === "ObligationOpened")
+    assert(opened?.subject._tag === "PausedRequest", "the page's route matches the redirect")
+    assert.deepStrictEqual(opened.subject.request.initiator, { _tag: "Unattributed" })
+    assert.strictEqual(opened.subject.page, page.id)
+  }))
+
 describe("Firefox held challenge handling", () => {
   const requestParams = (
     request: string,
@@ -12330,6 +12417,43 @@ describe("Firefox held challenge handling", () => {
       content: { size: 0 }
     }
   })
+
+  it.effect("keeps the context owner of a response pause whose previously attributed page has closed", () =>
+    Effect.gen(function*() {
+      const { state, page, facts } = yield* withPage()
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "observe" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [],
+        phases: ["response"]
+      })
+      const url = "https://example.test/resource"
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      handlers.apply("network.beforeRequestSent", requestParams("R1", url), { state })
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "script" }), "test")
+      const response = challengeResponse("R1", url)
+      handlers.apply("network.responseStarted", {
+        ...response,
+        isBlocked: true,
+        intercepts: ["observe"],
+        response: { ...response.response, status: 200, statusText: "OK", headers: [] }
+      }, { state })
+      yield* state.buffer.flush
+      const opened = facts.find((fact) => fact._tag === "ObligationOpened")
+      assert(opened?.subject._tag === "PausedRequest")
+      assert.deepStrictEqual(Request.frame(opened.subject.request), Option.some(page.id))
+      assert.isUndefined(opened.subject.page)
+      assert.strictEqual(opened.subject.context, page.context.id)
+      const fold = yield* Fold.make({ release: () => Effect.void })
+      for (const fact of facts) yield* fold.sink(fact)
+      assert.isTrue((yield* fold.contexts.get).some((context) => context.id === page.context.id))
+      const pause = yield* Queue.take(fold.obligations)
+      assert(pause._tag === "PausedRequest")
+      assert.deepStrictEqual(pause.owner.page, Option.none())
+      assert.deepStrictEqual(Option.map(pause.owner.context, (context) => context.id), Option.some(page.context.id))
+    }))
 
   it.effect("reports a 401 with only Proxy-Authenticate at headers", () =>
     Effect.gen(function*() {
@@ -12958,6 +13082,36 @@ describe("Firefox held challenge handling", () => {
       yield* state.buffer.flush
       assert.strictEqual(facts.filter((fact) => fact._tag === "HopHeaders").length, 1)
       assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
+    }))
+
+  it.effect("keeps the original frame on a same-hop retry after the frame was removed", () =>
+    Effect.gen(function*() {
+      const { state, page, facts } = yield* withPage()
+      const frame = Tree.addNavigable(state, {
+        context: "child" as BrowsingContext.BrowsingContext,
+        parent: page.bidi,
+        userContext: "default",
+        originalOpener: null,
+        url: "about:blank"
+      }, false)!
+      const url = "https://example.test/resource"
+      const first = { ...requestParams("R1", url), context: frame.bidi }
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      handlers.apply("network.beforeRequestSent", first, { state })
+      Tree.removeNavigable(state, frame, new Target.Vanished({}), "test")
+      handlers.apply("network.responseStarted", { ...challengeResponse("R1", url), context: frame.bidi }, { state })
+      handlers.apply("network.beforeRequestSent", { ...first, timestamp: 2 }, { state })
+      yield* state.buffer.flush
+      const sent = facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request] : [])
+      assert.lengthOf(sent, 1, "the retry did not start a second hop")
+      assert.deepStrictEqual(Request.frame(sent[0]!), Option.some(frame.id))
+      const entry = state.requests.get("R1")!
+      const paused = Obligations.requestSnapshot(
+        first as unknown as Parameters<typeof Obligations.requestSnapshot>[0],
+        entry
+      )
+      assert.strictEqual(paused.hop, sent[0]!.hop)
+      assert.deepStrictEqual(Request.frame(paused), Request.frame(sent[0]!))
     }))
 
   it.effect("preserves the hop's wallTime across a same-hop credentials retry and its pause snapshots", () =>

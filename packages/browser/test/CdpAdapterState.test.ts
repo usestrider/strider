@@ -9412,6 +9412,40 @@ describe("CDP request attribution snapshots", () => {
       assert.deepStrictEqual(auth.initiator, published.request.initiator)
     }).pipe(Effect.scoped))
 
+  it.effect("reports a worker pause's known context when it has no page or realm", () =>
+    Effect.gen(function*() {
+      const { state, page, target, facts } = yield* withPage()
+      const worker: State.TargetEntry = {
+        ...target,
+        kind: "shared_worker",
+        targetId: "shared-worker",
+        session: { ...session, key: "worker" as Protocol.SessionKey },
+        page: undefined,
+        frame: undefined,
+        realm: undefined
+      }
+      state.workerContexts.set(worker, page.context)
+      state.registry.add({ _tag: "Browser" }, {
+        _tag: "Intercept",
+        patterns: ["*"],
+        phases: ["request"]
+      }, state.ids.registration())
+      const handlers = Obligations.register(Kit.handlers<State.Event>())
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: "R1",
+        frameId: "",
+        resourceType: "Fetch",
+        request: sent(`${origin}/resource`).request
+      }, { state, target: worker, received: 1 })
+      yield* state.buffer.flush
+      const opened = facts.find((fact) => fact._tag === "ObligationOpened")
+      assert(opened?.subject._tag === "PausedRequest")
+      assert.deepStrictEqual(opened.subject.request.initiator, { _tag: "Unattributed" })
+      assert.isUndefined(opened.subject.page)
+      assert.strictEqual(opened.subject.context, page.context.id)
+    }).pipe(Effect.scoped))
+
   it.effect("gives a worker's paused request the same owner frame as its sent event", () =>
     Effect.gen(function*() {
       const { state, target, page, facts } = yield* withPage()

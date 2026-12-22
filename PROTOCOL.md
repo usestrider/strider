@@ -1397,7 +1397,8 @@ already-tracked requests), `Network.requestServedFromMemoryCache`, or `Page.fram
   strictly advancing `treeReceived` and keeping the same completion `Deferred`.
 - A non-worker, non-service-worker-script request whose frame vanished before committing (removed in flight before
   `Page.getResourceTree()` ran) falls back to `initiator: Unattributed` with `page: target.page.id` (retaining context
-  cleanup) without leaking a frame; service-worker script downloads remain context-only.
+  cleanup) without leaking a frame; a service-worker script download's request event remains context-only, while
+  its paused snapshots carry `page: target.page.id`, so the page's routes, and its context's, still decide it.
 - A provisional target's main-frame document `Network.requestWillBeSent` flushes the committed target's held events
   before processing the replay. This applies any queued cancellation first, so the replay can adopt the original
   request. `Target.didCommitProvisionalTarget` still flushes held events on the committed target before the swap,
