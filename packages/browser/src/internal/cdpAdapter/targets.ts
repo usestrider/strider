@@ -1123,9 +1123,12 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
   // evaluation's own script pauses at the armed breakpoint; the `Debugger.paused` handler resumes it with no watch of
   // its own, and the watch goes in as the evaluation then runs. One whose global has no version yet hasn't started
   // its script, and keeps the breakpoint until it does. A worker that existed before Strider connected has no
-  // breakpoint and no `Debugger` (`armRedundancyWatch`), so the evaluation doesn't pause. One another client still
-  // holds answers `pending`, and the watch is evaluated again once Chromium reports its script loaded
-  // (`Inspector.workerScriptLoaded`), which it does after the script's top level has run.
+  // breakpoint and no `Debugger` (`armRedundancyWatch`), so the evaluation doesn't pause. Its first evaluation is
+  // unconditional and may install the watch at any point in the script, even while another client has its top level
+  // paused. One another client still holds answers `pending`, and the watch is evaluated again once Chromium reports
+  // its script loaded (`Inspector.workerScriptLoaded`), which it does after the script's top level has run, so only
+  // that evaluation comes after the script's own listeners. A `pending` answer there means the script left the global
+  // with no version, and is logged as the worker having no watch.
   const entryLoaded = target.entryLoaded
   const untilLoaded = entryLoaded === undefined ? Effect.void : Effect.raceFirst(
     Deferred.await(entryLoaded),
@@ -1139,9 +1142,19 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
       : entryLoaded !== undefined
       ? watch(state, target).pipe(
         Effect.flatMap((done) =>
-          done || target.ended ? Effect.void : untilLoaded.pipe(Effect.andThen(watch(state, target)))
-        ),
-        Effect.asVoid
+          done || target.ended
+            ? Effect.void
+            : untilLoaded.pipe(
+              Effect.andThen(watch(state, target)),
+              Effect.flatMap((done) =>
+                done || target.ended
+                  ? Effect.void
+                  : Effect.logWarning(
+                    `The service worker ${target.targetId} has no redundancy watch: its global has no version after its script loaded`
+                  )
+              )
+            )
+        )
       )
       : Effect.suspend(() => target.watched === true ? Effect.succeed(true) : watch(state, target)).pipe(
         Effect.flatMap((done) => done ? Debugger.disable().pipe(on, Effect.ignore) : Effect.void)
