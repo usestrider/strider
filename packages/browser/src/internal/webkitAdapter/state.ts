@@ -89,6 +89,11 @@ export interface PageEntry {
   closeLock?: Semaphore.Semaphore | undefined
   /** Set once `Automation.closeBrowsingContext` has answered, while the page's end event is still pending. */
   closeConfirmed?: boolean | undefined
+  /**
+   * Set once the page proxy has left the browser's list (`Envelope.pageProxyRemoved`): the sessions that end next,
+   * its page target's and workers' and then its own, end with the page.
+   */
+  removed?: boolean | undefined
   ended: boolean
 }
 
@@ -193,6 +198,21 @@ export const closingReason = (state: State, page: PageEntry): L1Target.CloseReas
   page.closing ??
     page.context.processEnd?.() ??
     (page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
+
+/**
+ * Why a session that ends with its page proxy's ends: the connection's loss, the page's lost model, or the page's
+ * closing reason, and otherwise the page closed itself, which is the only close stock WebKit's list reports.
+ */
+export const pageEndReason = (
+  state: State,
+  page: PageEntry,
+  why: Protocol.SessionEnded["why"]
+): L1Target.CloseReason =>
+  why === "connectionLost"
+    ? Kit.closed(state)
+    : why === "modelUnavailable"
+    ? new L1Target.ModelUnavailable({})
+    : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
 
 /** Serializes forced closes of `page` so concurrent calls do not clobber `closing` or send duplicate closes. */
 export const closeLock = (page: PageEntry) => page.closeLock ??= Semaphore.makeUnsafe(1)

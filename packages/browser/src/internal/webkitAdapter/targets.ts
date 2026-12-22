@@ -45,6 +45,7 @@ import {
   type FrameEntry,
   frameKey,
   loaderKey,
+  pageEndReason,
   type PageEntry,
   placement,
   type RealmEntry,
@@ -168,19 +169,11 @@ export const endedEvent = (
   // Its sockets' handshakes can no longer be sent
   const keys = `${session.key ?? ""}|`
   for (const key of state.webSocketUrls.keys()) if (key.startsWith(keys)) state.webSocketUrls.delete(key)
-  // A worker's realm ends with its page's reason while the page closes, as the browser ends the worker's session
-  // before the page's; otherwise it is destroyed
+  // A worker's realm ends with its page's reason while the page closes, or once its page proxy has left the list,
+  // whose session ends after the worker's; otherwise it is destroyed
   if (worker !== undefined) {
     state.workers.delete(session)
-    if (worker.realm !== undefined) {
-      removeRealm(
-        state,
-        worker.realm,
-        reason.why === "connectionLost"
-          ? Kit.closed(state)
-          : closingReason(state, worker.target.page) ?? new L1Target.RealmDestroyed({})
-      )
-    }
+    if (worker.realm !== undefined) removeRealm(state, worker.realm, realmEndReason(state, worker.target.page, reason))
     return
   }
   if (target !== undefined) {
@@ -224,17 +217,11 @@ export const endedEvent = (
         }
       }
     }
-    // A closing page's target takes its realms with the page, for the page's reason; one that ends as the page
-    // swaps processes destroys them
-    const closing = closingReason(state, page)
+    // A closing page's target, or one whose page proxy has left the list, takes its realms with the page, for the
+    // page's reason; one that ends as the page swaps processes destroys them
+    const why = realmEndReason(state, page, reason)
     for (const realm of Array.from(state.realms.values())) {
-      if (realm.target === target) {
-        removeRealm(
-          state,
-          realm,
-          reason.why === "connectionLost" ? Kit.closed(state) : closing ?? new L1Target.RealmDestroyed({})
-        )
-      }
+      if (realm.target === target) removeRealm(state, realm, why)
     }
     if (page.provisional === target) page.provisional = undefined
     if (
@@ -250,17 +237,31 @@ export const endedEvent = (
   }
   const page = proxyPage?.session === session ? proxyPage : undefined
   if (page === undefined) return
-  const why: L1Target.CloseReason = reason.why === "connectionLost"
-    ? Kit.closed(state)
-    : reason.why === "modelUnavailable"
-    ? new L1Target.ModelUnavailable({})
-    : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
-  endPage(state, page, why, `webkit: the page proxy's session ended (${reason.why})`)
+  endPage(state, page, pageEndReason(state, page, reason.why), `webkit: the page proxy's session ended (${reason.why})`)
 }
+
+// Why a page target's or worker's realms end. Once the page proxy has left the list (`Envelope.pageProxyRemoved`),
+// the proxy's own end follows theirs and decides the page's reason, so they take that reason now. A target or
+// worker that ends on its own, as on a process swap or `Worker.workerTerminated`, destroys its realms unless the
+// page is closing.
+const realmEndReason = (
+  state: State,
+  page: PageEntry,
+  reason: Protocol.SessionEnded
+): L1Target.CloseReason =>
+  page.removed === true
+    ? pageEndReason(state, page, reason.why)
+    : reason.why === "connectionLost"
+    ? Kit.closed(state)
+    : closingReason(state, page) ?? new L1Target.RealmDestroyed({})
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Envelope.pageProxyCreated, (params, { state }) => pageProxyCreated(state, params))
+    .on(Envelope.pageProxyRemoved, (params, { state }) => {
+      const page = state.pagesByProxy.get(params.pageProxyId)
+      if (page !== undefined) page.removed = true
+    })
     .on(Target.targetCreated, (params, { state, page }) => {
       if (page !== undefined) targetCreated(state, page, params)
     })

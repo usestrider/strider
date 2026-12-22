@@ -88,9 +88,8 @@ export interface ObservedBrowserWorker extends Pipeable.Pipeable, Inspectable.In
    *
    * **Gotchas**
    *
-   * On Chromium and WebKit, the dedicated worker of a page that closes itself (`window.close()`) can end with
-   * `RealmDestroyed` rather than the page's `PageClosed`, because those browsers end the worker before they report the
-   * page's close.
+   * On Chromium, the dedicated worker of a page that closes itself (`window.close()`) can end with `RealmDestroyed`
+   * rather than the page's `PageClosed`, because Chromium ends the worker before it reports the page's close.
    *
    * On Chromium, a dedicated worker's handle closes when the page leaves its document. If the browser restores
    * that document from the back/forward cache, `page.workers` gives a fresh handle for each surviving worker.

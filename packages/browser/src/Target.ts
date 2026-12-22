@@ -501,9 +501,9 @@ export class Vanished extends Schema.Error<Vanished>("@usestrider/browser/Target
  * - Documents and realms: `DocumentReplaced`, `DocumentEvicted`, `DocumentDestroyed`, `DocumentUnloaded`,
  *   `RealmDestroyed`. A realm that ends with a page Strider closes (`page.close`, the page's scope, or its
  *   context's removal) carries the page's reason instead, such as `PageClosed` with the reason `page.close` was
- *   given; so does a dedicated worker of that page. On Chromium and WebKit, the worker of a page that closes itself
- *   (`window.close()`) can end with `RealmDestroyed`, because those browsers end the worker before they report the
- *   page's close.
+ *   given; so does a dedicated worker of that page. On Chromium, the worker of a page that closes itself
+ *   (`window.close()`) can end with `RealmDestroyed`, because Chromium ends the worker before it reports the page's
+ *   close.
  *   A dedicated worker can take the reason its frame ended: on Firefox, a removed frame's worker ends with
  *   `FrameDetached` when the frame's removal arrives before the worker's own destruction (or Firefox omits the
  *   worker's), and with `RealmDestroyed` when the worker's destruction arrives first; on Chromium and WebKit it ends
