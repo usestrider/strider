@@ -2227,7 +2227,7 @@ backend; `FileInput.remote` paths therefore can't be dropped.
 
 ## Shared DOM roles
 
-Role assertions, role locators, and snapshots use one DOM role computation, retaining HTML-AAM `generic` roles for plain elements such as `div`. This keeps existing locator and snapshot meaning consistent even where Playwright omits generic roles. An implicit `generic` is only HTML-AAM's fallback for an element with no role of its own, such as a bare `a`, a `span`, or an element whose role token is unknown, so it takes the name its author gives it with `aria-label`, `aria-labelledby`, or `title`, as in the browsers and Playwright; only an explicit `role="generic"` prohibits a name, and a presentation conflict on an element whose implicit role is `generic` is resolved as for an element with no role. Presentation conflicts and required-child inheritance are resolved in that shared computation, including inherited-role exceptions on the child and cancellation on its parent. Tabindex focusability uses HTML integer parsing: skip ASCII whitespace, accept an optional sign and leading ASCII digits, and ignore trailing text. This agrees with native focus behavior for `0.5` and `2abc`; copying Playwright’s JavaScript number conversion would reject `2abc` and accept non-ASCII leading whitespace. Rejected: a matcher-specific role model that changes the meaning of the same element between querying, asserting, and inspecting it; copying upstream inheritance where it conflicts with ARIA's focusability or global-property exceptions; dropping the implicit `generic` role to match Playwright, which would change what role locators and snapshots find; and prohibiting a name on an implicit `generic`, which drops labels the browsers and Playwright keep.
+Role assertions, role locators, and snapshots use one DOM role computation, retaining HTML-AAM `generic` roles for plain elements such as `div`. This keeps existing locator and snapshot meaning consistent even where Playwright omits generic roles. An implicit `generic` is only HTML-AAM's fallback for an element with no role of its own, such as a bare `a`, a `span`, or an element whose role token is unknown, so it takes the name its author gives it with `aria-label`, `aria-labelledby`, or `title`, as in the browsers and Playwright; only an explicit `role="generic"` prohibits a name (an element made editable by its own `contenteditable` attribute is still named by its `aria-placeholder`, as under any role that prohibits a name), and a presentation conflict on an element whose implicit role is `generic` is resolved as for an element with no role. Presentation conflicts and required-child inheritance are resolved in that shared computation, including inherited-role exceptions on the child and cancellation on its parent. Tabindex focusability uses HTML integer parsing: skip ASCII whitespace, accept an optional sign and leading ASCII digits, and ignore trailing text. This agrees with native focus behavior for `0.5` and `2abc`; copying Playwright’s JavaScript number conversion would reject `2abc` and accept non-ASCII leading whitespace. Rejected: a matcher-specific role model that changes the meaning of the same element between querying, asserting, and inspecting it; copying upstream inheritance where it conflicts with ARIA's focusability or global-property exceptions; dropping the implicit `generic` role to match Playwright, which would change what role locators and snapshots find; and prohibiting a name on an implicit `generic`, which drops labels the browsers and Playwright keep.
 
 ## Retrying CSS assertion cardinality
 
@@ -2504,9 +2504,22 @@ and Playwright where they agree, and where they disagree it is the name the pinn
 the browser exposes to assistive technology, which is what a role query stands for. So a submit, reset, button, or
 image input is named by its label before its value; a `value` attribute names the input whenever it is present, even
 blank, and its default `Submit` or `Reset` applies only without one; and a table's caption names it even when empty,
-with its `summary` attribute only where there's no caption. Rejected: the HTML-AAM draft as written, which leaves out
-names the browser gives, such as a table's summary and an image input's value; and Playwright's `roleUtils`, which
-reads no label on a submit, reset, or button input and names one with a blank value `Submit` or `Reset`.
+with its `summary` attribute only where there's no caption. A text field (a text, password, number, search, tel,
+email, or url input, or a `textarea`) with nothing else to name it is named by its `title`, then its `placeholder`,
+then its `aria-placeholder`, as HTML-AAM and Chromium name it, where Playwright reads no `aria-placeholder`; a native
+`input` keeps that order even with an explicit `textbox` role. Rich text editors go past this rule: accname and
+Playwright agree on giving an editor no name from `aria-placeholder`, but an element other than an `input` or
+`textarea` with a `textbox` or `searchbox` role, or made editable by its own `contenteditable` attribute
+(`contenteditable="false"` makes none), is named by its `aria-placeholder` before its content and its `title`, even
+under a role that otherwise has no name, because that is the name Chromium gives assistive technology, and a role
+query is how a test finds an editor by the hint it shows. The `title` stays its description, as in Chromium, and the
+hint is only the editor's own name: an element that contains or references the editor takes the text the editor
+renders (all its text when the editor itself isn't rendered), ahead of the editor's own label or range value, as Chromium gives it. Rejected for editors:
+accname and Playwright's omission, under which `getByRole("textbox", { name })` can't find an editor known only by
+its hint; and keeping `title` ahead of the hint, which matches no browser. Rejected: the HTML-AAM draft as written,
+which leaves out names the browser gives, such as a table's summary and an image input's value; and Playwright's
+`roleUtils`, which reads no label on a submit, reset, or button input and names one with a blank value `Submit` or
+`Reset`.
 
 ## A timer that throws fails the page clock's operation
 

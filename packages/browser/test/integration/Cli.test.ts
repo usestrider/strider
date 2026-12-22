@@ -2537,7 +2537,8 @@ describe("strider", () => {
             if (backend === "webkit") yield* useXvfb()
             const pixel = "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="
             // Each private string reaches the name of a node other than the field itself: an ancestor named from
-            // its content, a clickable element, an empty field named from the field before it, an image's alt.
+            // its content, a clickable element, an empty field named from the field before it, an image's alt. A
+            // field inside another name gives the text it shows, not the label of an element in it.
             const html = `<title>probe</title>
 <h2><span contenteditable="true">heading-descendant-private</span></h2>
 <a href="#x"><span contenteditable="plaintext-only">link-descendant-private</span></a>
@@ -2549,7 +2550,7 @@ describe("strider", () => {
 <select aria-label="Plan"><option id="chosen-option" selected>option-private</option></select><button aria-labelledby="chosen-option"></button>
 <div role="textbox" aria-label="Rich"><span id="inside-aria">aria-descendant-private</span></div><button aria-labelledby="inside-aria"></button>
 <div onclick="void 0"><div role="textbox" aria-label="Inner"><img alt="aria-image-private" src="${pixel}"></div></div>
-<h4><span contenteditable="true"><b aria-label="descendant-label-private">x</b></span></h4>
+<h4><span contenteditable="true"><b aria-label="child-label">labelled-descendant-private</b></span></h4>
 <h5><span contenteditable="true"><b title="descendant-title-private"></b></span></h5>
 <h6><span contenteditable="true" aria-label="public-field-label">field-root-private</span></h6>
 <h3>public-heading</h3>
@@ -2599,7 +2600,7 @@ describe("strider", () => {
                 "option-private",
                 "aria-descendant-private",
                 "aria-image-private",
-                "descendant-label-private",
+                "labelled-descendant-private",
                 "descendant-title-private",
                 "field-root-private"
               ]
