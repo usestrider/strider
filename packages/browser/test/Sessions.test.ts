@@ -1277,6 +1277,117 @@ describe("strider export test", () => {
     )
     assert.deepStrictEqual(placeholders, ["strider eval on p1: restore browser evaluation and its side effects"])
   })
+  describe("a name a closed page freed, given to a later page", () => {
+    const render = (steps: ReadonlyArray<ExportTest.Step>) =>
+      ExportTest.render({ name: "shop", browser: launched, secrets: {}, state: undefined, steps })
+    const goto = (page: string) => tool("goto", { page, url: "https://shop.example.com/help" })
+
+    it("declares the page an evaluation opened under it in the evaluation's placeholder", () => {
+      const { text } = render([
+        { _tag: "NewPage", page: "main", url: undefined },
+        open("main", [{ page: "p1", opener: "main" }]),
+        { _tag: "Rename", from: "p1", to: "p2" },
+        { _tag: "Eval", page: "p2" },
+        { _tag: "Closed", page: "p2" },
+        { _tag: "Eval", page: "main", pages: ["p2"] },
+        { _tag: "Eval", page: "p2" }
+      ])
+      assert.include(
+        text,
+        [
+          `        // TODO strider eval on p2: restore browser evaluation and its side effects; source omitted for capture`,
+          `        // TODO strider eval on main: restore browser evaluation and its side effects; source omitted for capture, declaring p2_2`,
+          `        // TODO strider eval on p2_2: restore browser evaluation and its side effects; source omitted for capture`,
+          ``
+        ].join("\n")
+      )
+    })
+
+    it("declares a popup a wait gave from that wait, and a listed page by its place", () => {
+      const { text } = render([
+        { _tag: "NewPage", page: "main", url: undefined },
+        tool("next", { page: "main", event: "popup" }, "w1"),
+        open("main"),
+        { _tag: "Popup", page: "p1", wait: "w1" },
+        goto("p1"),
+        { _tag: "Closed", page: "p1" },
+        tool("next", { page: "main", event: "popup" }, "w2"),
+        open("main"),
+        { _tag: "Popup", page: "p1", wait: "w2" },
+        goto("p1"),
+        { _tag: "Closed", page: "p1" },
+        { _tag: "Listed", page: "p1", index: 1 },
+        goto("p1")
+      ])
+      assert.include(
+        text,
+        [
+          `        const p1 = yield* w1`,
+          `        yield* p1.goto("https://shop.example.com/help", { waitUntil: "domContentLoaded" })`,
+          `        const w2 = yield* Popup.next(main)`,
+          `        yield* main.getByRole("button", { name: "Open", exact: true }).click()`,
+          `        const p1_2 = yield* w2`,
+          `        yield* p1_2.goto("https://shop.example.com/help", { waitUntil: "domContentLoaded" })`,
+          `        const p1_3 = (yield* context.pages.waitFor((pages) => pages.length >= 2))[1]!`,
+          `        yield* p1_3.goto("https://shop.example.com/help", { waitUntil: "domContentLoaded" })`,
+          ``
+        ].join("\n")
+      )
+    })
+
+    it("declares a popup an await collected from it", () => {
+      const { text } = render([
+        { _tag: "NewPage", page: "main", url: undefined },
+        open("main", [{ page: "p1", opener: "main" }]),
+        goto("p1"),
+        { _tag: "Closed", page: "p1" },
+        tool("next", { page: "main", event: "popup" }, "w1"),
+        open("main"),
+        { _tag: "Popup", page: "p1", wait: "w1" },
+        tool("await", { wait: "w1" }, "popup p1, at about:blank so far"),
+        goto("p1")
+      ])
+      assert.include(
+        text,
+        [
+          `        const p1_2 = yield* w1`,
+          `        yield* p1_2.goto("https://shop.example.com/help", { waitUntil: "domContentLoaded" })`,
+          ``
+        ].join("\n")
+      )
+    })
+
+    it("leaves a closed page's wait and popup to it alone", () => {
+      const { placeholders, text } = render([
+        { _tag: "NewPage", page: "main", url: undefined },
+        // Neither popup is named while it's open
+        tool("next", { page: "main", event: "popup" }, "w1"),
+        open("main"),
+        { _tag: "Popup", page: "p1", wait: "w1" },
+        { _tag: "Closed", page: "p1" },
+        open("main", [{ page: "p2", opener: "main" }]),
+        { _tag: "Closed", page: "p2" },
+        // Pages no command the test repeats opened
+        goto("p1"),
+        { _tag: "Listed", page: "p2", index: 1 },
+        goto("p2")
+      ])
+      assert.notInclude(text, "yield* w1\n")
+      assert.notInclude(text, "mainPopups")
+      assert.include(
+        text,
+        [
+          `        // TODO page p1: the session had it, but no command the test repeats opened it; declare it here, as p1`,
+          `        yield* p1.goto("https://shop.example.com/help", { waitUntil: "domContentLoaded" })`,
+          `        const p2 = (yield* context.pages.waitFor((pages) => pages.length >= 2))[1]!`,
+          `        yield* p2.goto("https://shop.example.com/help", { waitUntil: "domContentLoaded" })`,
+          ``
+        ].join("\n")
+      )
+      assert.deepStrictEqual(placeholders, ["page p1, which no command the test repeats opened"])
+    })
+  })
+
 })
 
 describe("strider export test's recorder", () => {
@@ -1383,6 +1494,32 @@ describe("strider export test's recorder", () => {
     recorder.popup({ id: "D", name: "p3", opener: "A", openerName: "shop" })
     assert.deepStrictEqual(recorder.steps, [{ _tag: "Segment", file: "pay.ts", pages: ["p1", "p2", "p3"] }])
   })
+  it("records where a page closed: after the command acting on it, or where its name is given again", () => {
+    const recorder = Recorder.make()
+    recorder.declared("A")
+    const clicking = recorder.begin("action", ["A"])
+    // The click closes its own page
+    recorder.closed({ id: "A", name: "shop" })
+    recorder.record(click, clicking)
+    recorder.end(clicking)
+    // Closed with no command acting on it
+    recorder.closed({ id: "B", name: "p1" })
+    // Closed as a command acting on it runs, and its name given to a page found in the context before it ends
+    const running = recorder.begin("segment", ["C"])
+    recorder.closed({ id: "C", name: "p2" })
+    recorder.listed({ id: "D", name: "p2", index: 1 })
+    recorder.record({ _tag: "Segment", file: "pay.ts" }, running)
+    recorder.end(running)
+    assert.deepStrictEqual(recorder.steps, [
+      click,
+      { _tag: "Closed", page: "shop" },
+      { _tag: "Closed", page: "p1" },
+      { _tag: "Closed", page: "p2" },
+      { _tag: "Listed", page: "p2", index: 1 },
+      { _tag: "Segment", file: "pay.ts" }
+    ])
+  })
+
 })
 
 describe("CLI artifact names", () => {
