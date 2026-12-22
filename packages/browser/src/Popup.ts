@@ -189,8 +189,8 @@ export const history: {
  * **Details**
  *
  * It is the same page the context's `pages` gives for the opener, so a caller who holds the opener as a `Page` can
- * compare the two by `id`. A crashed opener is still given, and its `closed` gives `PageCrashed`. A page already
- * open when Strider attached to its browser names its opener too.
+ * compare the two by `id`. A crashed opener is still given, until its context is removed, and its `closed` gives
+ * `PageCrashed`. A page already open when Strider attached to its browser names its opener too.
  *
  * **Gotchas**
  *

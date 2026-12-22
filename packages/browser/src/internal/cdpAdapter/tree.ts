@@ -276,7 +276,6 @@ export const removeFrame = (
   })
 }
 
-/** Ends a page: its frames, its obligations, its input state, and a wait for it to be ready. */
 /** Releases the ids an ended popup held for an opener that never attached; safe to run again. */
 const releaseReserved = (state: State, popup: L1Target.NavigableId) => {
   for (const [targetId, reserved] of state.reservedIds) {
@@ -285,12 +284,20 @@ const releaseReserved = (state: State, popup: L1Target.NavigableId) => {
   }
 }
 
+/** Ends a page: its frames, its obligations, its input state, and a wait for it to be ready. */
 export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseReason, evidence: string) => {
   // Every page ends here, by detach or by either crash event, so a popup's hold on its opener's id ends with it
   releaseReserved(state, page.id)
   if (page.ended) return
   page.ended = true
   state.endedPages.set(page.id, reason)
+  if (reason._tag === "PageCrashed") {
+    state.crashedTargets.set(page.targetId, page)
+    // Its out-of-process frames' targets too, which can open popups; its workers' can't
+    for (const [targetId, target] of state.targetsById) {
+      if (target.page === page && target.kind === "iframe") state.crashedTargets.set(targetId, page)
+    }
+  }
   releaseHeld(state, (_, held) => held?.page === page)
   const main = state.frames.get(page.targetId)
   if (main !== undefined) removeFrame(state, main, reason, evidence)

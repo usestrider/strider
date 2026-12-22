@@ -869,6 +869,12 @@ export interface State extends Kit.Ending {
   readonly pages: Map<L1Target.NavigableId, PageEntry>
   /** Why each page that ended did, for an operation that names it after. */
   readonly endedPages: Map<L1Target.NavigableId, L1Target.CloseReason>
+  /**
+   * The page each crashed page's target, and its frames' targets, belonged to, by target id, until the page's context
+   * is removed: a popup Chromium attaches after its opener crashed names the opener by its target id, which the
+   * crashed session's end took out of `targetsById`.
+   */
+  readonly crashedTargets: Map<string, PageEntry>
   readonly frames: Map<string, FrameEntry>
   readonly navigables: Map<L1Target.NavigableId, FrameEntry>
   readonly documents: Map<L1Target.DocumentId, DocumentEntry>
@@ -1062,6 +1068,7 @@ export const make = (options: {
     reservedIds: new Map(),
     pages: new Map(),
     endedPages: new Map(),
+    crashedTargets: new Map(),
     frames: new Map(),
     navigables: new Map(),
     documents: new Map(),

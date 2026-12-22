@@ -170,7 +170,10 @@ const attached = (
       const id = reserved?.id ?? state.ids.navigable()
       const openerId = info.openerId === undefined
         ? Option.none<L1Target.NavigableId>()
-        : Option.some(state.targetsById.get(info.openerId)?.page?.id ?? reserveId(state, info.openerId, id))
+        : Option.some(
+          state.targetsById.get(info.openerId)?.page?.id ?? state.crashedTargets.get(info.openerId)?.id ??
+            reserveId(state, info.openerId, id)
+        )
       const page: PageEntry = {
         id,
         targetId: info.targetId,

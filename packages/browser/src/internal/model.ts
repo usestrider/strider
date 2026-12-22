@@ -533,11 +533,22 @@ export interface PageEntry {
    */
   readonly openerId: Option.Option<Target.NavigableId>
   /**
-   * The opener's page, once the model has it, or the page of the frame that opened this one: an adopted page can
-   * be listed before its opener, so this is set when the opener's page or frame is added, and kept after it ends,
-   * so a crashed opener stays readable.
+   * The opener's `asOpener`, once the model has the opener, or that of the page of the frame that opened this one:
+   * an adopted page can be listed before its opener, so this is set when the opener's page or frame is added. It
+   * holds the opener's page while the opener can still be given: a crashed opener's until its context ends, even
+   * when the popup is added after the crash.
    */
-  opener: PageEntry | undefined
+  opener: OpenerRef | undefined
+  /**
+   * What this page's popups hold it by. The fold empties it once this page ends other than by crashing, or its
+   * context ends, so no popup, live or ended, keeps the page's entry after it can no longer be given.
+   */
+  readonly asOpener: OpenerRef
+}
+
+/** A page as its popups hold it: `undefined` once it can no longer be given as their opener. */
+export interface OpenerRef {
+  page: PageEntry | undefined
 }
 
 /**
@@ -977,7 +988,7 @@ export const make = Effect.fnUntraced(function*() {
           Effect.suspend(() => {
             const entry = fold.page(page)
             if (Option.isNone(entry)) return Effect.void
-            return fold.own(entry.value, to).pipe(
+            return fold.reown(entry.value, to).pipe(
               Effect.andThen(Scope.addFinalizer(to, ownership.release(entry.value, to)))
             )
           })

@@ -1334,10 +1334,12 @@ describe("CDP crash session cleanup", () => {
         ...target,
         page,
         kind: "worker",
+        targetId: "worker-target",
         ownerFrameId: "T1",
         session: { ...session, key: "worker" as Protocol.SessionKey }
       }
       state.targets.set(worker.session, worker)
+      state.targetsById.set(worker.targetId, worker)
       const realm = Tree.addRealm(state, {
         uniqueId: "worker-realm",
         contextId: 1,
@@ -1367,6 +1369,8 @@ describe("CDP crash session cleanup", () => {
       const error = failed(failure)
       assert(error.reason._tag === "Gone")
       assert.strictEqual(error.reason.reason._tag, "PageCrashed")
+
+      assert.isFalse(state.crashedTargets.has(worker.targetId), "a dedicated worker cannot be a popup opener")
     }).pipe(Effect.scoped))
 
   // Chromium ends a page's session on crash, keeps an iframe's session open while failing pending commands so it can
