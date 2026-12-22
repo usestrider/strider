@@ -694,10 +694,14 @@ export interface NavigationProgress {
   /** The status the response to that request came with, or a paused response carried. */
   readonly status: Option.Option<number>
   /**
-   * How it ended, once the browser reported it, as when the end comes before its command's reply: whether a document
-   * committed for it, and the outcome's tag.
+   * How it ended, once the browser reported it, as when the end comes before its command's reply: what it left in its
+   * frame (a new document, its own document for a same-document navigation, an error page, or none), and the
+   * outcome's tag. A commit seen before the end sets it too.
    */
-  readonly ended?: { readonly committed: boolean; readonly outcome: string } | undefined
+  readonly ended?: {
+    readonly document: "new" | "same" | "error" | "none"
+    readonly outcome: string
+  } | undefined
 }
 
 /** A navigation as the browser first reported it in a page or a frame. */

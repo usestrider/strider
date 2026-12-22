@@ -292,16 +292,31 @@ export const navigationHint = (
   })
   // The browser reported its end, as it can before the command's reply
   if (ended !== undefined) {
-    return ended.committed
-      ? `${to} committed a document, but the browser didn't answer the navigation before the deadline`
-      : `${to} ended (${ended.outcome}) without a document, but the browser didn't answer the navigation before the deadline`
+    const unanswered = "but the browser didn't answer the navigation before the deadline"
+    switch (ended.document) {
+      case "new":
+        return `${to} committed a document, ${unanswered}`
+      case "same":
+        return `${to} stayed in its document (${ended.outcome}), ${unanswered}`
+      case "error":
+        return `${to} failed and committed an error page, ${unanswered}`
+      case "none":
+        return `${to} ended (${ended.outcome}) without a document, ${unanswered}`
+    }
   }
   if (Option.isSome(request)) {
     const url = Redaction.describeUrl(request.value.url, preset)
     if (Option.isSome(paused)) {
       const { decided, route } = paused.value
       if (decided === "default") {
-        return `The navigation's request to ${url} was paused, and no route decided it; the browser hadn't applied the default by the deadline`
+        return Option.match(route, {
+          onNone: () =>
+            `The navigation's request to ${url} was paused, and no route decided it; the browser hadn't applied the default by the deadline`,
+          onSome: (pattern) =>
+            `The navigation's request to ${url} was decided by the route for ${
+              Redaction.routePattern(pattern, preset)
+            }, but the browser refused that decision and hadn't applied the default by the deadline`
+        })
       }
       return Option.match(route, {
         onNone: () => `The navigation's request to ${url} was paused, and no route was asked about it by the deadline`,
@@ -406,10 +421,9 @@ export const navigateIn = <E>(
     )
     if (Option.isNone(started)) return Option.none<PageNavigation.PageNavigation>()
     record.markConfirmed()
-    const navigation = yield* model.navigation(started.value)
-    const outcome = yield* record.bound(Deferred.await(navigation.outcome), () => stageOf(started.value)).pipe(
-      Effect.ensuring(model.forget(started.value))
-    )
+    // Awaiting it holds what the model keeps of it; the hold is released with this scope, interrupted or not
+    const navigation = yield* Effect.acquireRelease(model.navigation(started.value), () => model.forget(started.value))
+    const outcome = yield* record.bound(Deferred.await(navigation.outcome), () => stageOf(started.value))
     // Where it ended: the document's URL, which a same-document navigation set, or where it was going
     const document = "document" in outcome ? model.document(outcome.document) : Option.none()
     const at = Option.isSome(document)
