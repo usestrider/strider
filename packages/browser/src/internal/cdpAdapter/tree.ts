@@ -291,6 +291,12 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   if (page.ended) return
   page.ended = true
   state.endedPages.set(page.id, reason)
+  if (reason._tag === "PageCrashed") {
+    state.crashedTargets.set(page.targetId, page)
+    for (const [targetId, target] of state.targetsById) {
+      if (target.page === page) state.crashedTargets.set(targetId, page)
+    }
+  }
   releaseHeld(state, (_, held) => held?.page === page)
   const main = state.frames.get(page.targetId)
   if (main !== undefined) removeFrame(state, main, reason, evidence)
