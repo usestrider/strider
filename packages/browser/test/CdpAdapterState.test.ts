@@ -9882,6 +9882,36 @@ describe("CDP CORS preflight attribution", () => {
       )
     }).pipe(Effect.scoped))
 
+  it.effect("keeps a preflight's received headers through event loss with 500 other preflights waiting", () =>
+    Effect.gen(function*() {
+      const { state, target, facts } = yield* withPage()
+      state.targets.set(target.session, target)
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target, received: 0 }
+      handlers.apply("Network.requestWillBeSent", preflight, event)
+      handlers.apply("Network.responseReceivedExtraInfo", {
+        ...received(204, preflightReceivedHeaders),
+        requestId: "P1"
+      }, event)
+      for (let i = 0; i < 500; i++) {
+        handlers.apply("Network.requestWillBeSent", {
+          ...preflight,
+          requestId: `other-preflight-${i}`,
+          initiator: { ...preflight.initiator, requestId: `other-fetch-${i}` }
+        }, event)
+      }
+      Targets.lost(state, target.session)
+      handlers.apply("Network.requestWillBeSent", fetch, event)
+      handlers.apply("Network.responseReceived", answered, event)
+      handlers.apply("Network.loadingFinished", { requestId: "P1", timestamp: 1, encodedDataLength: 0 }, event)
+      yield* state.buffer.flush
+      const [request] = preflightSent(facts)
+      assert.isDefined(request)
+      const response = facts.find((fact) => fact._tag === "ResponseReceived" && fact.response.hop === request.hop)
+      assert(response?._tag === "ResponseReceived", "the preflight delivered its already-received response")
+      assert.strictEqual(response.response.headers["access-control-allow-origin"], origin)
+    }).pipe(Effect.scoped))
+
   it.effect("publishes a held preflight before its buffered response and finish", () =>
     Effect.gen(function*() {
       const { state, target, page, facts } = yield* withPage()
