@@ -17,10 +17,12 @@ import * as Headers from "effect/http/Headers"
 import * as HttpBody from "effect/http/HttpBody"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
+import * as HttpUrl from "effect/http/Url"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Deadline from "../Deadline.ts"
 import * as Diagnostics from "../Diagnostics.ts"
@@ -108,6 +110,50 @@ const bytesOf = (body: { arrayBuffer(): Promise<ArrayBuffer> }) =>
 /** Why a route's decision can't be sent: a handler failure, so the default applies. */
 class Undecidable extends Data.TaggedError("Undecidable")<{ readonly message: string }> {}
 
+/**
+ * A body's bytes, read from its own variant rather than through a web `Request`, which drops the body of a GET or
+ * HEAD, with the content type its serialization chose for a raw value or a form, such as a form's boundary.
+ */
+const sentBody = (
+  body: Exclude<HttpBody.HttpBody, HttpBody.Empty>,
+  preset: Diagnostics.Preset
+): Effect.Effect<{ readonly bytes: Uint8Array; readonly contentType: string | undefined }, Undecidable> => {
+  const unsendable = (cause: unknown) => {
+    const message = cause instanceof Error ? cause.message : String(cause)
+    return new Undecidable({
+      message: preset === "local" && message !== "" ? `its body can't be sent: ${message}` : "its body can't be sent"
+    })
+  }
+  switch (body._tag) {
+    case "Uint8Array":
+      return Effect.succeed({ bytes: body.body, contentType: undefined })
+    case "Raw":
+    case "FormData":
+      return Effect.tryPromise({
+        try: async () => {
+          const response = new Response(body._tag === "Raw" ? body.body as BodyInit : body.formData)
+          const bytes = new Uint8Array(await response.arrayBuffer())
+          return { bytes, contentType: response.headers.get("content-type") ?? undefined }
+        },
+        catch: unsendable
+      })
+    case "Stream":
+      return body.stream.pipe(
+        Stream.runCollect,
+        Effect.map((chunks) => {
+          const bytes = new Uint8Array(chunks.reduce((length, chunk) => length + chunk.length, 0))
+          let offset = 0
+          for (const chunk of chunks) {
+            bytes.set(chunk, offset)
+            offset += chunk.length
+          }
+          return { bytes, contentType: undefined }
+        }),
+        Effect.mapError(unsendable)
+      )
+  }
+}
+
 /** Two sets of headers alike, as the browser would be sent them. */
 const sameHeaders = (a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean => {
   const entries = (headers: Readonly<Record<string, unknown>>) =>
@@ -161,7 +207,9 @@ const keepingBrowserOwned = (
 /**
  * A paused request, changed by `change` on top of the changes before it: what the routes below see, and what
  * continuing it sends, which is only what differs from the request the browser paused, so a header added doesn't
- * resend the body. A body a change set, an empty one included, is read once, and reused while later changes keep it.
+ * resend the body. A body a change set, an empty one included, is read once, without building a web `Request`, and
+ * the changed request carries its bytes and content type on, so later changes that keep it keep both. A
+ * `Content-Type` a change sets itself wins over the body's.
  * A new URL with another scheme than the paused request's is never continued to, so the request continues unchanged;
  * the routes below still see it, and one of them may fulfill it.
  * The browser's own headers stay as it paused them, and a continue leaves out `Cookie`, so the browser sends its
@@ -176,47 +224,52 @@ const changedTo = (
   Effect.gen(function*() {
     const original = unchanged(paused)
     const base = previous?.request ?? original
-    const request = keepingBrowserOwned(change(base), original)
+    const changed = keepingBrowserOwned(change(base), original)
+    // Resolved as a web `Request` would resolve it, without building one, which would read or consume the body
     const url = (request: HttpClientRequest.HttpClientRequest) =>
-      Effect.map(HttpClientRequest.toWeb(request), (web) => web.url).pipe(
-        Effect.mapError((error) =>
-          new Undecidable({
-            message: preset === "local" && error.message !== ""
-              ? `its URL doesn't parse: ${error.message}`
-              : `its URL doesn't parse (${Redaction.describeUrl(request.url, preset)})`
-          })
-        )
-      )
+      Result.match(HttpUrl.make(request.url, request.urlParams, Option.getOrUndefined(request.hash)), {
+        onSuccess: (resolved) => Effect.succeed(resolved.href),
+        onFailure: (error) =>
+          Effect.fail(
+            new Undecidable({
+              message: preset === "local" && error.message !== ""
+                ? `its URL doesn't parse: ${error.message}`
+                : `its URL doesn't parse (${Redaction.describeUrl(request.url, preset)})`
+            })
+          )
+      })
     // A fragment is never sent: the routes below see the URL without it, and one that changes only the fragment
     // changes nothing the browser is sent
     const before = Urls.sent(yield* url(original))
-    const after = Urls.sent(yield* url(request))
-    const headers = sameHeaders(request.headers, original.headers) ? undefined : plain(request.headers)
+    const after = Urls.sent(yield* url(changed))
+    let request = changed
     let body: Uint8Array | undefined
-    if (request.body !== base.body) {
-      if (request.body._tag === "Empty") {
+    if (changed.body !== base.body) {
+      if (changed.body._tag === "Empty") {
         body = new Uint8Array(0)
       } else {
-        const web = yield* HttpClientRequest.toWeb(request).pipe(
-          Effect.mapError((error) =>
-            new Undecidable({
-              message: preset === "local" && error.message !== ""
-                ? `its body can't be sent: ${error.message}`
-                : "its body can't be sent"
-            })
-          )
+        // A new body is read once, and the request carries its bytes on, so the routes below see the same body and
+        // can read it again. It says what it is, unless the change set the header itself: the body's own type, or
+        // the one its serialization chose, as a form's boundary
+        const read = yield* sentBody(changed.body, preset)
+        body = read.bytes
+        const stated = Object.keys(changed.headers).some((name) => name.toLowerCase() === "content-type")
+        const contentType = changed.body.contentType ?? read.contentType
+        request = HttpClientRequest.makeWith(
+          changed.method,
+          changed.url,
+          changed.urlParams,
+          changed.hash,
+          stated || contentType === undefined
+            ? changed.headers
+            : Headers.set(changed.headers, "content-type", contentType),
+          HttpBody.uint8Array(read.bytes, contentType)
         )
-        body = yield* bytesOf(web)
       }
     } else if (previous !== undefined && Option.isSome(previous.body)) {
       body = previous.body.value
     }
-    // A new body says what it is, unless the change set the header itself
-    const contentType = "contentType" in request.body ? request.body.contentType : undefined
-    const typed = body !== undefined && contentType !== undefined &&
-        !Object.keys(request.headers).some((name) => name.toLowerCase() === "content-type")
-      ? { ...(headers ?? plain(original.headers)), "content-type": contentType }
-      : headers
+    const typed = sameHeaders(request.headers, original.headers) ? undefined : plain(request.headers)
     // The browser says a body's length: Chromium refuses the header from a client. Without a cookie, it sends the
     // store's current ones
     const withType = typed === undefined
