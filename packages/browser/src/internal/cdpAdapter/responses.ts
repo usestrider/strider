@@ -2,8 +2,9 @@
  * Responses, reported with the headers the network received: a response that says `ExtraInfo` will follow is held
  * until it does, with the facts after it (QUIRKS.md, Q158), and goes with the headers it has when its frame, its
  * session or its page ends, it is evicted from the kept requests, or its load ends where its headers may never come.
- * Its load's end, finished or failed, doesn't release it otherwise. A document's response comes before its navigation's commit and end, which
- * wait for it with every fact after them.
+ * Its load's end, finished or failed, doesn't release it otherwise.
+ *
+ * A document's response comes before its navigation's commit and end, which wait for it with every fact after them.
  */
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
@@ -178,7 +179,9 @@ export const releaseIfExtraInfoMayBeMissing = (state: State, request: RequestEnt
  *
  * - One that moved to another session (`handOver`): Chromium sends `ExtraInfo` to the session the frame has then, and
  *   drops it where that session hasn't enabled `Network` yet.
- * - One whose session lost events before its response came (`lost`): its `ExtraInfo` may have been among them.
+ * - One whose `ExtraInfo` session lost events before its response came (`lost`): its `ExtraInfo` may have been among
+ *   them. That is the session of its scope (`requestScope`): a dedicated worker's fetch is reported on the worker's
+ *   session, but its `ExtraInfo` comes on its page's or frame's, so a loss on the worker's alone doesn't count.
  * - One whose redirect reserved `ExtraInfo`. A reused prefetch redirect can promise it and get none on the
  *   navigation's request ID. With a matching prior prefetch redirect, the adapter reserves neither phase for it.
  *   Otherwise the redirect can take the last hop's events, so the document is released at its load's end.
