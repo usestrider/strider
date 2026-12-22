@@ -103,7 +103,7 @@ The end of a browser connection closes the lifetimes still open on it. Closing t
 
 On unexpected connection loss for a process Strider launched, the adapter uses a known exit status immediately or waits up to 50 ms for one before disconnect cleanup can signal the process. An exit code gives `BrowserClosed`, a confirmed signal gives `BrowserCrashed`, and expiry with unknown status gives `ConnectionLost`. An attached client reports unexpected loss immediately as `ConnectionLost`. On stock WebKit, an independent context's MiniBrowser has its own connection. Losing it unexpectedly applies the same classification to that context and its held targets while the main browser stays connected.
 
-A realm that ends with its page carries the page's reason, so an evaluation pending as its page closes fails with `PageClosed`. A realm whose document went is `RealmDestroyed`. Frames' documents are folded too. The model keeps each frame's parent and current document, which a frame locator resolves in and `page.frames` shows.
+A realm that ends with a page Strider closes (by command, with its scope, or with its context's removal) carries the page's reason, so an evaluation pending as its page closes fails with `PageClosed`; a dedicated worker of that page ends with the same reason. A page that closes itself can end its workers with `RealmDestroyed` on Chromium and WebKit, which end the worker before they report the page's close. A realm whose document went is `RealmDestroyed`. Frames' documents are folded too. The model keeps each frame's parent and current document, which a frame locator resolves in and `page.frames` shows.
 
 ```ts
 // ── Containment ────────────────────────────────────────────
