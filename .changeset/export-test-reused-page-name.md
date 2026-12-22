@@ -2,10 +2,10 @@
 "@usestrider/browser": patch
 ---
 
-`strider export test` declares a page that takes the name a closed page freed under a variable of its own. When a
-page renamed to a name such as `p2` closed and the session gave `p2` to a later popup, the export used the closed
-page's `p2` for the popup's statements and never declared it. The session now records where a page closes or is
-released, and the export declares the later page where it declares any page no command opened, under its own
-variable: in that case, in the placeholder of the `eval` that opened the popup, as `p2_2`. A command acting on the
-closed page as it closed keeps its variable. A closed popup that no
-statement named while it was open is no longer declared, or left to a placeholder, because a later page took its name.
+`strider export test` gives each page a variable of its own for as long as the page, even when a later page takes the
+name a closed page freed. The export identified pages by name, so a later page under a closed page's name, such as
+`p2`, could share the closed page's variable or be declared twice, and a command that ran on a page while another took
+its name could be written against the wrong page. The session now records which page each command named by the page's
+id, taken as the command starts, and the export declares the later page under its own variable, `p2_2`, while every
+statement keeps the variable of the page it ran on. A popup seen after the command it is attributed to is now declared
+from that command even when its name belonged to another page in between, instead of being left to a placeholder.
