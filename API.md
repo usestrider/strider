@@ -1426,7 +1426,8 @@ const toolkit = yield* BrowserToolkit.make({
 //   fill(page, target, text | %secret%), press(page, key), select(page, target, values), scroll(page, target),
 //   screenshot(page), next(page, event, filter) → a wait handle, await(wait), expect(page, target, condition),
 //   history(page, event, filter)
-// parameters are Schemas: a model's "e12" is decoded to a Snapshot.RefId and checked against that page's latest snapshot
+// parameters are Schemas: a model's "e12" (or "f2e12" inside a frame) is decoded to a Snapshot.RefId and checked against
+//   that page's latest snapshot
 LanguageModel.generateText({ prompt, toolkit })
 McpServer.toolkit(toolkit)
 ```
