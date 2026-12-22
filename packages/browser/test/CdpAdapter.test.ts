@@ -8788,7 +8788,7 @@ describe("CDP popup attachment", () => {
 })
 
 describe("CDP readiness with a stylesheet awaiting received headers", () => {
-  const navigations = ["goto(load)", "reload(domContentLoaded)", "goto(load) with missing headers"] as const
+  const navigations = ["goto(load)", "reload(domContentLoaded)", "goto(load) with headers after its failure"] as const
   const checkReadiness = (navigation: typeof navigations[number]) =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
@@ -8796,7 +8796,7 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
         const navigate = yield* Deferred.make<Sent>()
         const ready = yield* Queue.unbounded<void>()
         const reload = navigation === "reload(domContentLoaded)"
-        const missing = navigation === "goto(load) with missing headers"
+        const failed = navigation === "goto(load) with headers after its failure"
         const status = reload ? 200 : 304
         const statusText = reload ? "OK" : "Not Modified"
         const origin = "http://127.0.0.1"
@@ -8923,7 +8923,7 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
           hasExtraInfo: true,
           frameId: "T1"
         })
-        if (!missing) {
+        if (!failed) {
           yield* send("Network.loadingFinished", { requestId, timestamp: 1.01, encodedDataLength: 251 })
         }
         if (!reload) yield* send("Page.loadEventFired", { timestamp: 1.03 })
@@ -8969,7 +8969,23 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
         assert.strictEqual(otherStatus._tag === "Open" && otherStatus.document.readiness, "complete")
         assert.isUndefined(atReadiness.pollUnsafe(), "the other page can become ready while the headers are pending")
 
-        if (missing) {
+        const extraInfo = Effect.gen(function*() {
+          yield* send("Network.requestWillBeSentExtraInfo", {
+            requestId,
+            associatedCookies: [],
+            headers: { "If-Modified-Since": "Wed, 21 Oct 2015 07:28:00 GMT" }
+          })
+          yield* send("Network.responseReceivedExtraInfo", {
+            requestId,
+            blockedCookies: [],
+            headers: { "x-test-reply": "3", "content-type": "text/css" },
+            headersText: `HTTP/1.1 ${status} ${statusText}\r\ncontent-type: text/css\r\nx-test-reply: 3\r\n\r\n`,
+            resourceIPAddressSpace: "Loopback",
+            statusCode: status
+          })
+        })
+
+        if (failed) {
           yield* TestClock.adjust("1 second")
           const error = Option.getOrThrow(Exit.findErrorOption(yield* Fiber.join(atReadiness)))
           assert.isTrue(Deadline.isTimeout(error), "the navigation's deadline still applies")
@@ -8980,6 +8996,12 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
             errorText: "net::ERR_ABORTED",
             canceled: true
           })
+          // Chromium can send the headers after the failure, so the response and the readiness still wait for them
+          yield* drain
+          const pending = yield* page.status
+          assert.isFalse(pending._tag === "Open" && pending.document.readiness === "complete")
+          assert.isEmpty((yield* NetworkResponse.history(page, { url: stylesheet })).entries)
+          yield* extraInfo
           yield* page.status.waitFor((status) => status._tag === "Open" && status.document.readiness === "complete")
           const responses = (yield* NetworkResponse.history(page, { url: stylesheet })).entries
           assert.deepStrictEqual(responses.map(({ hop, status }) => [hop, status]), [[requests[0]!.hop, status]])
@@ -8988,19 +9010,7 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
           return
         }
 
-        yield* send("Network.requestWillBeSentExtraInfo", {
-          requestId,
-          associatedCookies: [],
-          headers: { "If-Modified-Since": "Wed, 21 Oct 2015 07:28:00 GMT" }
-        })
-        yield* send("Network.responseReceivedExtraInfo", {
-          requestId,
-          blockedCookies: [],
-          headers: { "x-test-reply": "3", "content-type": "text/css" },
-          headersText: `HTTP/1.1 ${status} ${statusText}\r\ncontent-type: text/css\r\nx-test-reply: 3\r\n\r\n`,
-          resourceIPAddressSpace: "Loopback",
-          statusCode: status
-        })
+        yield* extraInfo
         const result = yield* Fiber.join(atReadiness)
         if (Exit.isFailure(result)) return yield* Effect.failCause(result.cause)
         const responses = result.value.entries
