@@ -223,8 +223,16 @@ export interface Session {
   ) => Effect.Effect<{ readonly page: Page.Page; readonly name: string }, Tools.ToolFailure>
   /** Renames a page. */
   readonly rename: (from: string, to: string) => Effect.Effect<void, Tools.ToolFailure>
-  /** The page with a name; fails, naming the others, when there is none. */
-  readonly page: (name: string) => Effect.Effect<Page.Page, Tools.ToolFailure>
+  /**
+   * The page with a name, whether given (with `keep`, `page new --name` or `page name`) or generated (`p1`, `p2`…);
+   * fails `PageNotFound`, naming the others, when there is none.
+   */
+  readonly pageNamed: (name: string) => Effect.Effect<Page.Page, Tools.ToolFailure>
+  /**
+   * The page kept under a name that was given to it, for a segment's `CurrentSession.page`; fails `PageNotFound`
+   * for a name the session generated (`p1`), as for a name no page has.
+   */
+  readonly keptPage: (name: string) => Effect.Effect<Page.Page, Tools.ToolFailure>
   /** The context's pages, each named. */
   readonly pages: Effect.Effect<ReadonlyArray<{ readonly name: string; readonly page: Page.Page }>>
   /** The page with a name, as the toolkit knows it now, without listing the context's pages again. */
@@ -383,7 +391,7 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
         : Effect.succeed(page)
     })
 
-  /** `session.page`: finds a page by a name it was given, never by a generated handle. */
+  /** `session.keptPage`: finds a page by a name it was given, never by a generated handle. */
   const keptNamed = (name: string): Effect.Effect<Page.Page, Tools.ToolFailure> =>
     Effect.flatMap(pageNamed(name), (page) =>
       kept.has(name) ? Effect.succeed(page) : Effect.fail(
@@ -1176,7 +1184,8 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
           }
           return Effect.void
         })),
-    page: keptNamed,
+    pageNamed,
+    keptPage: keptNamed,
     pages: Effect.map(Effect.orDie(refresh), (pages) => pages.map((page) => ({ name: nameById.get(page.id)!, page }))),
     named: (name) => Option.fromNullishOr(byName.get(name)).pipe(Option.filter((page) => !closed(page))),
     latest: (name) =>

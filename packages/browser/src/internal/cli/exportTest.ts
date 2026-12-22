@@ -78,7 +78,13 @@ export type Step =
     /** The pages it gave the session, by the names they had after it: opened, returned, kept or popups. */
     readonly pages?: ReadonlyArray<string> | undefined
   }
-  | { readonly _tag: "Eval"; readonly pages?: ReadonlyArray<string> | undefined }
+  | {
+    readonly _tag: "Eval"
+    /** The page it ran on, by the name it had then. */
+    readonly page: string
+    /** The pages it gave the session, by the names they had after it: popups. */
+    readonly pages?: ReadonlyArray<string> | undefined
+  }
   | ToolStep
   /** A popup that opened while a popup wait the session had started on its opener was pending: the wait gives it. */
   | { readonly _tag: "Popup"; readonly page: string; readonly wait: string }
@@ -111,17 +117,19 @@ const modules: { readonly [Event in typeof Tools.Event.Type]: string } = {
 const reads = new Set(["pages", "tabs", "snapshot", "find", "screenshot", "history"])
 
 /**
- * The pages the test's statements name, and so must declare: a step's page, a renamed page, and the opener of a popup
- * that is one of them, which the test waits on.
+ * The pages the test's statements name, and so must declare: a step's page (an evaluation's placeholder names its
+ * page too), a renamed page, and the opener of a popup that is one of them, which the test waits on.
  */
 const namedPages = (steps: ReadonlyArray<Step>): ReadonlySet<string> => {
-  const named = new Set(steps.flatMap((step) =>
-    step._tag === "Viewport" ? [step.page] : step._tag === "Rename"
-      ? [step.from]
-      : step._tag === "Tool" && !reads.has(step.tool) && step.tool !== "release"
-      ? [pageOf(step)].filter((page) => page !== undefined)
-      : []
-  ))
+  const named = new Set(
+    steps.flatMap((step) =>
+      step._tag === "Viewport" || step._tag === "Eval" ? [step.page] : step._tag === "Rename"
+        ? [step.from]
+        : step._tag === "Tool" && !reads.has(step.tool) && step.tool !== "release"
+        ? [pageOf(step)].filter((page) => page !== undefined)
+        : []
+    )
+  )
   const opened = steps.flatMap((step) => step._tag === "Tool" || step._tag === "NewPage" ? step.popups ?? [] : [])
   for (let size = -1; size !== named.size;) {
     size = named.size
@@ -559,11 +567,12 @@ export const render = (options: {
       continue
     }
     if (step._tag === "Eval") {
+      const target = use(step.page)
       const pages = (step.pages ?? []).filter((page) => named.has(page) && !variables.has(page)).map(declare)
       const declaring = pages.length === 0 ? "" : `, declaring ${listed(pages)}`
-      placeholders.push(`strider eval: restore browser evaluation and its side effects${declaring}`)
+      placeholders.push(`strider eval on ${target}: restore browser evaluation and its side effects${declaring}`)
       body.push(
-        `// TODO strider eval: restore browser evaluation and its side effects; source omitted for capture${declaring}`
+        `// TODO strider eval on ${target}: restore browser evaluation and its side effects; source omitted for capture${declaring}`
       )
       continue
     }

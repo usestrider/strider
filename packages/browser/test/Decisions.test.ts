@@ -29,6 +29,7 @@ import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import { TestClock } from "effect/testing"
 import * as http from "node:http"
 import { gzipSync } from "node:zlib"
@@ -104,7 +105,11 @@ const routed = (
   const connection = typeof launch === "string"
     ? BrowserImpl.layer(connect, launch === "launched" ? true : undefined)
     : BrowserImpl.layerLaunched(Fake.info.product, launch, () => undefined, connect)
-  const pause = Effect.fnUntraced(function*(page: Page.Page, url = "https://example.com/original") {
+  const pause = Effect.fnUntraced(function*(
+    page: Page.Page,
+    url = "https://example.com/original",
+    method: NetworkRequest.NetworkRequest["method"] = requestBody === undefined ? "GET" : "POST"
+  ) {
     yield* send({
       _tag: "ObligationOpened",
       obligation: "request-contract" as Adapter.ObligationId,
@@ -115,7 +120,7 @@ const routed = (
         challenge: Option.none(),
         request: new NetworkRequest.NetworkRequest({
           hop: "Q1.0" as NetworkRequest.HopId,
-          method: requestBody === undefined ? "GET" : "POST",
+          method,
           url: url as NetworkRequest.NetworkRequest["url"],
           headerFields: [],
           headers: Headers.fromInput(headers),
@@ -803,6 +808,203 @@ describe("decision Effects", () => {
       })).pipe(Effect.provide(fixture.connection))
     })
   }
+
+  for (const method of ["GET", "HEAD"] as const) {
+    it.effect(`sends a body continueWith sets on a ${method}`, () => {
+      const fixture = routed()
+      return Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* page.route(
+          "https://example.com/**",
+          () => Route.continueWith(HttpClientRequest.setBody(HttpBody.text("x")))
+        )
+        const calls = yield* fixture.pause(page, undefined, method)
+        const decision = calls[0]!
+        assert(decision._tag === "Continue")
+        assert.strictEqual(new TextDecoder().decode(Option.getOrThrow(decision.overrides).body), "x")
+      })).pipe(Effect.provide(fixture.connection))
+    })
+
+    it.effect(`shows a route below the body fallthroughWith sets on a ${method}`, () => {
+      const fixture = routed()
+      return Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        let seen: Option.Option<Uint8Array> | undefined
+        yield* page.route("https://example.com/**", ({ requestBody }) =>
+          Effect.gen(function*() {
+            seen = yield* requestBody
+            return yield* Route.continue
+          }))
+        yield* page.route(
+          "https://example.com/**",
+          () => Route.fallthroughWith(HttpClientRequest.setBody(HttpBody.text("x")))
+        )
+        const calls = yield* fixture.pause(page, undefined, method)
+        const decision = calls[0]!
+        assert(decision._tag === "Continue")
+        assert.strictEqual(new TextDecoder().decode(Option.getOrThrow(seen!)), "x")
+        assert.strictEqual(new TextDecoder().decode(Option.getOrThrow(decision.overrides).body), "x")
+      })).pipe(Effect.provide(fixture.connection))
+    })
+  }
+
+  for (const [variant, body] of [["FormData", HttpBody.formData], ["Raw", HttpBody.raw]] as const) {
+    it.effect(`sends a ${variant} form with the content type its serialization chose`, () => {
+      const fixture = routed()
+      return Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const form = new FormData()
+        form.set("field", "value")
+        yield* page.route(
+          "https://example.com/**",
+          () => Route.continueWith(HttpClientRequest.setBody(body(form)))
+        )
+        const calls = yield* fixture.pause(page)
+        const decision = calls[0]!
+        assert(decision._tag === "Continue")
+        const overrides = Option.getOrThrow(decision.overrides)
+        const contentType = overrides.headers?.["content-type"] ?? ""
+        const boundary = /^multipart\/form-data; boundary=(.+)$/.exec(contentType)?.[1]
+        assert(boundary !== undefined, contentType)
+        const text = new TextDecoder().decode(overrides.body)
+        assert(text.startsWith(`--${boundary}\r\n`), text)
+        assert(text.includes(`name="field"\r\n\r\nvalue\r\n`), text)
+      })).pipe(Effect.provide(fixture.connection))
+    })
+  }
+
+  it.effect("sends a raw body's declared type when the request has no content-type header", () => {
+    const fixture = routed()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const body = HttpBody.raw("{\"ok\":true}", { contentType: "application/json" })
+      yield* page.route(
+        "https://example.com/**",
+        () =>
+          Route.continueWith((request) =>
+            HttpClientRequest.makeWith(
+              request.method,
+              request.url,
+              request.urlParams,
+              request.hash,
+              request.headers,
+              body
+            )
+          )
+      )
+      const [decision] = yield* fixture.pause(page)
+      assert(decision?._tag === "Continue")
+      const overrides = Option.getOrThrow(decision.overrides)
+      assert.strictEqual(new TextDecoder().decode(overrides.body), "{\"ok\":true}")
+      assert.strictEqual(overrides.headers?.["content-type"], "application/json")
+    })).pipe(Effect.provide(fixture.connection))
+  })
+
+  it.effect("keeps the form boundary visible to the next route and on the continued request", () => {
+    const fixture = routed()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const form = new FormData()
+      form.set("field", "value")
+      let seen: string | undefined
+      yield* page.route("https://example.com/**", ({ request }) => {
+        seen = request.headers["content-type"]
+        return Route.continueWith(HttpClientRequest.setHeader("x-next", "yes"))
+      })
+      yield* page.route(
+        "https://example.com/**",
+        () => Route.fallthroughWith(HttpClientRequest.setBody(HttpBody.formData(form)))
+      )
+      const [decision] = yield* fixture.pause(page)
+      assert(decision?._tag === "Continue")
+      const overrides = Option.getOrThrow(decision.overrides)
+      const boundary = /^--([^\r\n]+)\r\n/.exec(new TextDecoder().decode(overrides.body))?.[1]
+      assert.isDefined(boundary)
+      const expected = `multipart/form-data; boundary=${boundary}`
+      assert.deepStrictEqual([seen, overrides.headers?.["content-type"]], [expected, expected])
+    })).pipe(Effect.provide(fixture.connection))
+  })
+
+  it.effect("sends the content type a later route sets over a kept form's", () => {
+    const fixture = routed()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const form = new FormData()
+      form.set("field", "value")
+      yield* page.route(
+        "https://example.com/**",
+        () => Route.continueWith(HttpClientRequest.setHeader("content-type", "text/plain"))
+      )
+      yield* page.route(
+        "https://example.com/**",
+        () => Route.fallthroughWith(HttpClientRequest.setBody(HttpBody.formData(form)))
+      )
+      const [decision] = yield* fixture.pause(page)
+      assert(decision?._tag === "Continue")
+      const overrides = Option.getOrThrow(decision.overrides)
+      assert.include(new TextDecoder().decode(overrides.body), `name="field"`)
+      assert.strictEqual(overrides.headers?.["content-type"], "text/plain")
+    })).pipe(Effect.provide(fixture.connection))
+  })
+
+  it.effect("reads a POST stream body only once when continuing it", () => {
+    const fixture = routed()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      let reads = 0
+      const stream = Stream.fromEffect(Effect.promise(async () => Uint8Array.of(++reads)))
+      yield* page.route(
+        "https://example.com/**",
+        () => Route.continueWith(HttpClientRequest.setBody(HttpBody.stream(stream)))
+      )
+      const [decision] = yield* fixture.pause(page, undefined, "POST")
+      assert(decision?._tag === "Continue")
+      assert.strictEqual(reads, 1)
+      assert.deepStrictEqual(Option.getOrThrow(decision.overrides).body, Uint8Array.of(1))
+    })).pipe(Effect.provide(fixture.connection))
+  })
+
+  it.effect("continues a raw stream body after a later route changes a POST header", () => {
+    const fixture = routed()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const stream = new Blob(["payload"]).stream()
+      yield* page.route(
+        "https://example.com/**",
+        () => Route.continueWith(HttpClientRequest.setHeader("x-next", "yes"))
+      )
+      yield* page.route(
+        "https://example.com/**",
+        () => Route.fallthroughWith(HttpClientRequest.setBody(HttpBody.raw(stream)))
+      )
+      const [decision] = yield* fixture.pause(page, undefined, "POST")
+      assert(decision?._tag === "Continue")
+      const overrides = Option.getOrThrow(decision.overrides)
+      assert.strictEqual(new TextDecoder().decode(overrides.body), "payload")
+      assert.strictEqual(overrides.headers?.["x-next"], "yes")
+    })).pipe(Effect.provide(fixture.connection))
+  })
+
+  it.effect("sends a stream continueWith sets as its collected bytes", () => {
+    const fixture = routed()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const encoder = new TextEncoder()
+      yield* page.route(
+        "https://example.com/**",
+        () =>
+          Route.continueWith(HttpClientRequest.setBody(
+            HttpBody.stream(Stream.make(encoder.encode("ab"), encoder.encode("c")), "text/plain")
+          ))
+      )
+      const calls = yield* fixture.pause(page)
+      const decision = calls[0]!
+      assert(decision._tag === "Continue")
+      const overrides = Option.getOrThrow(decision.overrides)
+      assert.strictEqual(new TextDecoder().decode(overrides.body), "abc")
+      assert.strictEqual(overrides.headers?.["content-type"], "text/plain")
+    })).pipe(Effect.provide(fixture.connection))
+  })
 
   const toFile = HttpClientRequest.setUrl("file:///tmp/foo")
   for (
