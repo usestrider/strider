@@ -385,9 +385,15 @@ export const queryOf = (
   }
 }
 
+/**
+ * Whether a query waits for a snapshot: a framed ref's, an iframe's own, or a snapshot-based password query, which
+ * all start so. Any other query starts with a locator method's name, so a selector's text can't produce this.
+ */
+const waitsForSnapshot = (query: string): boolean => query.startsWith("pipe((page) => Effect.gen(")
+
 /** A query on a page's variable. Snapshot-based queries wait for a matching snapshot first, so they're yielded. */
 const queryOn = (page: string, query: string): string =>
-  query.startsWith("pipe((page) => Effect.gen(") ? `(yield* ${page}.${query})` : `${page}.${query}`
+  waitsForSnapshot(query) ? `(yield* ${page}.${query})` : `${page}.${query}`
 
 /** A locator expression for a target, on the page variable `page`. */
 export const locatorOf = (page: string, target: string, snapshot: Snapshot.Snapshot | undefined): string =>
@@ -726,8 +732,10 @@ export const render = (options: {
     // A recorded call that names a page took its id as it started
     const page = pageName === undefined ? "page" : use(step.pageId ?? pageName, pageName)
     // Snapshot-based queries wait with Expect.that and a Condition; any other query uses neither
-    if (step.target?.includes("Expect.")) used.add("Expect")
-    if (step.target?.includes("Condition.")) used.add("Condition")
+    if (step.target !== undefined && waitsForSnapshot(step.target)) {
+      used.add("Condition")
+      used.add("Expect")
+    }
     const target = step.target === undefined ? "" : queryOn(page, step.target)
     // Through strider mcp, newPage opens a page under the name the toolkit gave it
     const opens = step.tool === "newPage" ? step.result ?? step.params.name ?? "page" : undefined
