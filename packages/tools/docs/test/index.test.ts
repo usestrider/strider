@@ -45,6 +45,16 @@ export interface Widget {
  */
 export const make = (): number => 1
 
+export const enabled = (options?: {
+  /** @stability experimental */
+  readonly verbose?: boolean
+}) => options?.verbose === true
+
+export const render: (options: {
+  /** @stability experimental */
+  format?(value: number): string
+}) => string = (options) => options.format?.(1) ?? ""
+
 /**
  * Why a widget failed.
  *
@@ -110,6 +120,14 @@ describe("INDEX.md", () => {
   it("states a member's stability only where it carries its own", () => {
     expect(written).toContain("  - `readonly draw: () => void` (experimental)\n")
     expect(written).toContain("  - `readonly size: number`\n")
+  })
+
+  it("indexes a tagged option when the arrow return type is inferred", () => {
+    expect(written).toContain("  - `options.verbose?: boolean` (experimental)\n")
+  })
+
+  it("retains the parameters of a tagged method option", () => {
+    expect(written).toContain("  - `options.format?(value: number): string` (experimental)\n")
   })
 
   it("shows a deprecation with its version and replacement", () => {
