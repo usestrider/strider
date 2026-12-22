@@ -339,3 +339,30 @@ describe("a navigation's timeout hint", () => {
     })
   })
 })
+
+describe("the navigation an unanswered command started", () => {
+  const reported = (id: string, url: string, sequence: number): Model.ReportedNavigation => ({
+    navigation: id as PageNavigation.Id,
+    url,
+    sequence
+  })
+  const a = reported("a", "https://example.test/a#top", 1)
+  const b = reported("b", "https://example.test/b", 2)
+
+  it("is, for a goto, the one going to its URL, without the fragment", () => {
+    const url = Option.some("https://example.test/a" as Url.Url)
+    assert.deepStrictEqual(PageImpl.commandsNavigation([a, b], url), Option.some(a.navigation))
+    assert.deepStrictEqual(PageImpl.commandsNavigation([b], url), Option.none())
+    // Two going to its URL leave it unknown
+    assert.deepStrictEqual(
+      PageImpl.commandsNavigation([a, reported("c", "https://example.test/a", 3)], url),
+      Option.none()
+    )
+  })
+
+  it("is, for a reload or a traversal, the only one reported", () => {
+    assert.deepStrictEqual(PageImpl.commandsNavigation([b], Option.none()), Option.some(b.navigation))
+    assert.deepStrictEqual(PageImpl.commandsNavigation([a, b], Option.none()), Option.none())
+    assert.deepStrictEqual(PageImpl.commandsNavigation([], Option.none()), Option.none())
+  })
+})
