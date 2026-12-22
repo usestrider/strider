@@ -3051,6 +3051,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         return native
       }
     }
+    // A text box that isn't a native field, such as a rich text editor, is named by its aria-placeholder, even one of
+    // whitespace, before its content and title, as Chromium names it; not as a descendant in another element's
+    // content. It records no source, so the title stays the description.
+    const hint = dom.getAttribute(element, "aria-placeholder") ?? ""
+    if (hint !== "" && context.embedded !== "descendant" && hintNamesFirst(element)) return hint
     // 2F: name from content. In the target's own content, only a descendant whose role allows it.
     const fromContent = context.embedded === "reference" ||
       (role !== null && NAME_FROM_CONTENT.has(role)) ||
@@ -3068,10 +3073,6 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         return content
       }
     }
-    // A text box that isn't a native field, such as a rich text editor, is named by its aria-placeholder before its
-    // title, as Chromium names it
-    const hint = dom.getAttribute(element, "aria-placeholder") ?? ""
-    if (hint.trim() !== "" && placeholderNamesFirst(element)) return hint
     // 2I: the tooltip, except on a presentational element, then an image input's default, then a placeholder
     const title = role === "none" || role === "presentation" ? "" : dom.getAttribute(element, "title") ?? ""
     if (title.trim() !== "") {
@@ -3084,24 +3085,31 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (inField(element)) context.contribution.fieldContent = true
       return "Submit"
     }
-    // Only a text field takes a placeholder: a non-empty placeholder attribute, even one of whitespace, then
-    // aria-placeholder
+    // Only a text field takes a placeholder: a non-empty placeholder attribute, even one of whitespace, without the
+    // line breaks HTML strips from it, then aria-placeholder
     if (!typed(element)) return ""
-    const placeholder = dom.getAttribute(element, "placeholder") ?? ""
+    const placeholder = (dom.getAttribute(element, "placeholder") ?? "").replace(/[\r\n]/g, "")
     if (placeholder !== "") return placeholder
     return hint.trim() !== "" ? hint : ""
   }
 
   /**
-   * Whether an element is a text box other than a native field, named by its aria-placeholder before its title: one
-   * whose explicit role is textbox or searchbox, or the root of an editable region with no role of its own.
+   * Whether an element is a text box other than a native field, named by its aria-placeholder before its content and
+   * title: one whose explicit role is textbox or searchbox, or one made editable by its own `contenteditable`
+   * attribute, whatever its role. An element that only inherits editability from an ancestor isn't one.
    */
-  const placeholderNamesFirst = (element: Element): boolean => {
+  const hintNamesFirst = (element: Element): boolean => {
     if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) return false
     const explicit = explicitRole(element)
-    if (explicit !== null) return explicit === "textbox" || explicit === "searchbox"
-    const parent = composedParent(element)
-    return contentEditable(element) && !(parent instanceof HTMLElement && dom.isContentEditable(parent))
+    return explicit === "textbox" || explicit === "searchbox" || ownlyEditable(element)
+  }
+
+  const EDITABLE_VALUES = new Set(["", "true", "plaintext-only"])
+
+  /** Whether an element is editable through a valid `contenteditable` attribute of its own. */
+  const ownlyEditable = (element: Element): boolean => {
+    const value = dom.getAttribute(element, "contenteditable")
+    return value !== null && EDITABLE_VALUES.has(asciiLowercase(value)) && contentEditable(element)
   }
 
   /** The context for a native label, legend or caption: a reference, hidden if it or an enclosing one is. */
@@ -3182,10 +3190,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /**
    * Whether an element's role prohibits it a name of its own. Only an explicit `generic` does: the implicit one is
    * HTML-AAM's fallback for an element with no role, such as a bare `a`, a `div` or an unknown role token, whose
-   * `aria-label`, `aria-labelledby` and `title` the browsers keep.
+   * `aria-label`, `aria-labelledby` and `title` the browsers keep. An element its own `contenteditable` makes
+   * editable keeps its name whatever its role, as Chromium names it.
    */
   const prohibitsName = (element: Element, role: string | null): boolean =>
-    role !== null && NAME_PROHIBITED.has(role) && (role !== "generic" || explicitRole(element) === "generic")
+    role !== null && NAME_PROHIBITED.has(role) && (role !== "generic" || explicitRole(element) === "generic") &&
+    !ownlyEditable(element)
 
   /** An element's accessible name, as a flat string. With `includeHidden`, hidden descendants count too. */
   const accessibleName = (element: Element, includeHidden: boolean): string => {
