@@ -2549,6 +2549,65 @@ describe("PendingNavigation", () => {
     viewport: { left: 0, top: 0, right: 100, bottom: 100 }
   } as const
 
+  it.effect("holds page input until the source guard comes off after a drag destination frame is lost", () =>
+    Effect.gen(function*() {
+      const child = Target.NavigableId.make("child")
+      const childDoc = Target.DocumentId.make("child-doc")
+      const removing = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      let inputSent = false
+      const h = yield* makeHarness({
+        contentFrame: () => Effect.succeedSome(child),
+        onEngine: (_document, request) => request.op === "frame" ? frameGeometry : undefined,
+        onInput: () =>
+          Effect.sync(() => {
+            inputSent = true
+          }),
+        onEvaluate: (document, _realm, call) => {
+          if (call.functionDeclaration === Engine.element) return frameElement(document)
+          if (call.functionDeclaration !== Engine.run) return undefined
+          const arg = call.arguments[0]
+          if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
+          const request = JSON.parse(arg.value.value) as Engine.Request
+          if (document === childDoc && request.op === "act") {
+            return Effect.fail(
+              new Adapter.AdapterError({
+                reason: { _tag: "Gone", target: { _tag: "Frame", id: child }, reason: new Target.FrameDetached({}) }
+              })
+            )
+          }
+          if (request.op === "disarm") {
+            return Deferred.succeed(removing, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.as({
+                _tag: "Value" as const,
+                value: { type: "string" as const, value: JSON.stringify({ _tag: "Guarded", blocked: null }) }
+              })
+            )
+          }
+          return undefined
+        }
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+        yield* h.commitNavigation(child, "loaded", childDoc, "https://example.com/child")
+        const target = page.frame(page.locator("iframe")).locator("#target")
+        const drag = yield* page.locator("#source").dragTo(target).pipe(Effect.flip, Effect.forkScoped)
+        yield* Deferred.await(removing)
+        const click = yield* page.locator("#other").click({ checks: { receivesPointer: false } }).pipe(
+          Effect.forkScoped
+        )
+        yield* TestClock.adjust("10 millis")
+        const sentWhileArmed = inputSent
+        yield* Deferred.succeed(release, undefined)
+        const error = yield* Fiber.join(drag)
+        assert.strictEqual(error._tag, "TargetGone")
+        yield* Fiber.join(click)
+        assert.isFalse(sentWhileArmed, "the next click was dispatched while the source guard was still armed")
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
   for (const action of ["focus", "ancestor fill guard", "setInputFiles", "drop"] as const) {
     it.effect(`allows main-frame input during child navigation while ${action} is preparing input`, () =>
       Effect.gen(function*() {

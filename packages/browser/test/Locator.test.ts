@@ -2108,7 +2108,11 @@ const syntheticDrag = (from: Locator.Locator, to: Locator.Locator) =>
         to,
         undefined,
         record,
-        (hint: string) => () => record.timeout(Option.some(hint))
+        (hint: string) => () => record.timeout(Option.some(hint)),
+        undefined,
+        // The points the drag's checks found, in the document's viewport
+        { x: 0, y: 0 },
+        { x: 0, y: 0 }
       )) as Effect.Effect<unknown, unknown>)
   ).pipe(Effect.flip, Effect.option)
 

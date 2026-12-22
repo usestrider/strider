@@ -4378,6 +4378,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     bottom: Math.min(innerHeight, inherited?.bottom ?? innerHeight)
   })
 
+  /** Whether a point lies inside bounds, half-open: a point on the right or bottom edge is outside them. */
+  const insideBounds = (point: { readonly x: number; readonly y: number }, bounds: Clip): boolean =>
+    point.x >= bounds.left && point.x < bounds.right && point.y >= bounds.top && point.y < bounds.bottom
+
   /** Whether an element has no box of its own: with `display: contents`, its children take its place. */
   const boxless = (element: Element): boolean => getComputedStyle(element).display === "contents"
 
@@ -4831,7 +4835,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   }
 
   /**
-   * Scrolls an explicit position's point into view: in each ancestor with scrollable overflow, innermost first, then
+   * Scrolls an explicit position's point into view: in each ancestor whose overflow lets it scroll, innermost first, then
    * in the viewport. Aligning the element can't reach a point far inside an element larger than the scrollport.
    * Which ancestors scroll the point, which way, and by how much, is measured on each axis, not read from their
    * styles: an ancestor counts only when its scroll offset moves the point, and the move gives its scale, negative in
@@ -4843,8 +4847,18 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * page viewport grid (`local + origin`) whose frame-local coordinate stays inside `[low, high)` whenever one fits, so
    * browsers with sub-pixel scroll offsets and whole-pixel pointer delivery don't round a half-pixel scroll target onto
    * an adjacent CSS pixel, including inside fractionally positioned frames. Without an alignment, a point the browser
-   * already paints the element at is left where it is, and no ancestor is tried. Answers whether a scroller brought the
-   * point closer.
+   * already paints the element at is left where it is, and no ancestor is tried. An ancestor scrolls on an axis
+   * whose computed `overflow` isn't `visible` or `clip`, since its rounded scroll and client sizes can hide a range
+   * under a pixel. Whole scroll offsets, snapping, a scale that moves the point less than a pixel a scroll step, or
+   * positions reported in coarse steps can leave the point outside the interval after the estimate and its
+   * correction. The point's position moves one way only as the offset grows, so the scroller is then scrolled past
+   * its end each way, which the browser clamps to: a way whose end leaves the point short of the interval is skipped,
+   * so a scroller that doesn't move the point costs two end probes per searched axis, whatever its range. Towards an
+   * end that reaches or crosses the interval, whole offsets are walked with doubling steps until the point does, and
+   * the whole offsets between the last two are bisected for one that puts it inside, up to the last one before a
+   * fractional end: about log₂ of the scroll range in scrolls. A scroller's landing is kept when it puts the point
+   * inside the interval and moved it, which a landing that brings the point into the interval from outside it does
+   * however little it moved, or nearer it by at least a hundredth of a pixel, and put back otherwise. Answers whether a scroller brought the point closer.
    */
   const scrollToPoint = (
     element: Element,
@@ -4864,10 +4878,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     // there, needs no scroll: nothing is tried, so no ancestor sees a scroll event
     if (alignment === undefined) {
       const point = positionPoint(element, position)
-      if (
-        point.x >= bounds.left && point.x < bounds.right && point.y >= bounds.top && point.y < bounds.bottom &&
-        paintedAt(element, point.x, point.y)
-      ) return false
+      if (insideBounds(point, bounds) && paintedAt(element, point.x, point.y)) return false
     }
     const offset = (point: number, low: number, high: number, origin: number): number => {
       if (point >= low && point < high && alignment === undefined) return 0
@@ -4904,33 +4915,129 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const start = scrollOffset()
       const estimate = distance(upright) || (mirrored === null ? 0 : distance(mirrored))
       if (estimate === 0) return
-      // A scroller at its end has room only the other way, and a mirrored one moves the point the other way
+      // The scroll range, which the DOM rounds to whole pixels, so the end it gives is off by up to a pixel. A scroll
+      // that leaves the offset where it was isn't an end either: it may only have snapped back to it, or moved less
+      // than a scroll step
+      const range = axis === "x"
+        ? dom.scrollWidth(scroller) - dom.clientWidth(scroller)
+        : dom.scrollHeight(scroller) - dom.clientHeight(scroller)
+      const scrollTo = (to: number) =>
+        dom.scrollTo(scroller, { [axis === "x" ? "left" : "top"]: to, behavior: "instant" })
+      // The interval the point is placed in: a mirrored axis's when the point moved against the scroll
+      const intervalOf = (moved: number, by: number) =>
+        mirrored !== null && by !== 0 && moved / by < 0 ? mirrored : upright
+      // How far a coordinate is from an interval, 0 inside it; its high end is outside it
+      const gap = (at: number, interval: Interval) =>
+        at < interval.low ? interval.low - at : at >= interval.high ? at - interval.high + 0.01 : 0
+      // A scroller at an end of its range has room only the other way, and a mirrored one moves the point the other
+      // way. Its offsets run from 0 to the range, or from minus the range to 0 where it scrolls from the right or the
+      // bottom, so one within a pixel of 0 or of the range's size, which is rounded, may be at an end. One that isn't
+      // only costs a retry, which the search below follows
+      const atEnd = Math.abs(start) <= 1 || Math.abs(start) >= range - 1
       scrollBy(estimate / scale)
-      if (mirrored !== null && scrollOffset() === start) scrollBy(-estimate / scale)
+      if (mirrored !== null && atEnd && scrollOffset() === start) scrollBy(-estimate / scale)
       const by = scrollOffset() - start
-      if (by === 0) return
-      let moved = before - read()
-      let wanted = estimate
+      let interval = intervalOf(before - read(), by)
+      const moved = before - read()
       // Less than a hundredth of a pixel is the rounding of a transform, not a move
-      if (Math.abs(moved) >= 0.01) {
-        wanted = distance(mirrored !== null && moved / by < 0 ? mirrored : upright)
+      if (by !== 0 && Math.abs(moved) >= 0.01) {
         // The measured scale and direction correct what the estimate left
-        const rest = (wanted - moved) * by / moved
-        if (Math.abs(rest) >= 1) {
-          scrollBy(rest)
-          moved = before - read()
-        }
+        const rest = (distance(interval) - moved) * by / moved
+        if (Math.abs(rest) >= 1) scrollBy(rest)
       }
-      if (Math.abs(wanted) - Math.abs(wanted - moved) >= 0.01) scrolled = true
-      else dom.scrollTo(scroller, { [axis === "x" ? "left" : "top"]: start, behavior: "instant" })
+      // Whole scroll offsets, snapping, a scale that moves the point less than a pixel a step, or positions a browser
+      // reports in coarse steps can leave the point outside the interval. Its position moves one way only as the
+      // offset grows, in steps where the scroller snaps, so a reading at the scroller's end one way that neither
+      // reaches nor crosses the interval rules out every offset that way. Where the end's reading does, whole offsets
+      // from the landing are walked towards that end with doubling steps until the reading reaches or crosses it, and
+      // the last two offsets are then bisected for one inside
+      const sideOf = (at: number, of: Interval) => at < of.low ? -1 : at >= of.high ? 1 : 0
+      const probe = (to: number) => {
+        scrollTo(to)
+        const at = read()
+        const of = intervalOf(before - at, scrollOffset() - start)
+        return { offset: scrollOffset(), at, interval: of, side: sideOf(at, of) }
+      }
+      const landedAt = read()
+      const from = sideOf(landedAt, interval)
+      if (from !== 0) {
+        const landed = scrollOffset()
+        const base = Math.round(landed)
+        // Upright, a larger offset moves the point towards lower coordinates; a measured move says which way it goes
+        const first = by !== 0 && Math.abs(moved) >= 0.01 && moved / by < 0 ? -from : from
+        let found: ReturnType<typeof probe> | null = null
+        search: for (const direction of [first, -first]) {
+          // An offset the rounded range and two pixels more away is past the end this way, which the browser clamps
+          // it to: where it lands is the end
+          const end = probe(base + direction * (range + 2))
+          if (end.side === 0) {
+            found = end
+            break
+          }
+          if (end.side === from) continue
+          // A browser can report the end's offset rounded, so the whole offset next to it may lie before the real
+          // end: the search runs up to the whole offset past the reported one, which the end's reading stands for
+          let far = direction > 0 ? Math.floor(end.offset) + 1 : Math.ceil(end.offset) - 1
+          const bound = Math.abs(far - base)
+          let near = base
+          for (let step = 1; step < bound; step *= 2) {
+            const tried = probe(base + direction * step)
+            if (tried.side === 0) {
+              found = tried
+              break search
+            }
+            if (tried.side !== from) {
+              far = base + direction * step
+              break
+            }
+            near = base + direction * step
+          }
+          // Crossed between `near` and `far`: bisect the whole offsets strictly between them, so the last whole
+          // offset before a fractional end is tried too
+          while (Math.floor(Math.min(near, far)) + 1 < Math.max(near, far)) {
+            const low = Math.floor(Math.min(near, far)) + 1
+            const high = Math.ceil(Math.max(near, far)) - 1
+            const middle = Math.min(high, Math.max(low, Math.round((near + far) / 2)))
+            const at = probe(middle)
+            if (at.side === 0) {
+              found = at
+              break search
+            }
+            if (at.side === from) near = middle
+            else far = middle
+          }
+          break
+        }
+        // A found offset was the search's last probe, so the scroller is already there: the offset the browser reports
+        // for it can be rounded, and scrolling to that would leave it
+        if (found === null) scrollTo(landed)
+        else interval = found.interval
+      }
+      // A landing is kept when it puts the point inside the interval and moved it, or nearer it than the point was by
+      // a hundredth of a pixel, more than a transform's rounding. A browser can report two offsets rounded to the same
+      // one, so a landing moved when its offset reads differently, when its point reads a hundredth of a pixel apart,
+      // or when it brought the point into the interval from outside it, however little it moved: the point crossed
+      // the interval's edge
+      const after = read()
+      const kept = gap(after, interval) === 0
+        ? scrollOffset() !== start || Math.abs(before - after) >= 0.01 || gap(before, interval) > 0
+        : Math.abs(before - after) >= 0.01 && gap(after, interval) <= gap(before, interval) - 0.01
+      if (kept) scrolled = true
+      else scrollTo(start)
     }
     const viewport = dom.scrollingElement(document)
+    // The root's overflow goes to the viewport, so it never scrolls itself. A body whose overflow went there too is
+    // tried like any other ancestor: scrolling it moves nothing, so the search skips it at the cost of its end probes
+    const root = dom.documentElement(document)
+    // An axis scrolls when its overflow isn't `visible` or `clip`, decided from the style: the scroll and client
+    // sizes are rounded to whole pixels, so equal ones can hide a scroll range under a pixel
+    const scrollsOn = (overflow: string) => overflow !== "visible" && overflow !== "clip"
     for (let ancestor = flatParent(element); ancestor !== null; ancestor = flatParent(ancestor)) {
-      if (
-        ancestor === viewport ||
-        (dom.scrollWidth(ancestor) <= dom.clientWidth(ancestor) &&
-          dom.scrollHeight(ancestor) <= dom.clientHeight(ancestor))
-      ) continue
+      if (ancestor === viewport || ancestor === root) continue
+      const style = getComputedStyle(ancestor)
+      const scrollsX = scrollsOn(style.overflowX)
+      const scrollsY = scrollsOn(style.overflowY)
+      if (!scrollsX && !scrollsY) continue
       // The client box in viewport pixels, scaled as the browser draws the border box
       const rect = dom.getBoundingClientRect(ancestor)
       const width = ancestor instanceof HTMLElement ? dom.offsetWidth(ancestor) : 0
@@ -4947,20 +5054,24 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const startY = dom.clientTop(ancestor) * scaleY
       const sizeX = dom.clientWidth(ancestor) * scaleX
       const sizeY = dom.clientHeight(ancestor) * scaleY
-      shift(
-        ancestor,
-        "x",
-        scaleX,
-        shown(rect.left + startX, sizeX, across),
-        shown(rect.right - startX - sizeX, sizeX, across)
-      )
-      shift(
-        ancestor,
-        "y",
-        scaleY,
-        shown(rect.top + startY, sizeY, down),
-        shown(rect.bottom - startY - sizeY, sizeY, down)
-      )
+      if (scrollsX) {
+        shift(
+          ancestor,
+          "x",
+          scaleX,
+          shown(rect.left + startX, sizeX, across),
+          shown(rect.right - startX - sizeX, sizeX, across)
+        )
+      }
+      if (scrollsY) {
+        shift(
+          ancestor,
+          "y",
+          scaleY,
+          shown(rect.top + startY, sizeY, down),
+          shown(rect.bottom - startY - sizeY, sizeY, down)
+        )
+      }
     }
     if (viewport !== null) {
       shift(viewport, "x", 1, across, null)
@@ -5617,7 +5728,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       ) {
         reason = { _tag: "OutsideViewport" }
         state.scrolled = true
-      } else if (checks.stable > 0) {
+      } else if (
+        // An explicit position's point must itself be in view: part of the element being in view doesn't put it
+        // there, and a point no scroller can move stays outside
+        position !== null && checks.inViewport &&
+        !insideBounds(positionPoint(element, position), viewportBounds(request.clip))
+      ) reason = { _tag: "OutsideViewport" }
+      else if (checks.stable > 0) {
         const rect = action._tag === "Measure" ? dom.getBoundingClientRect(element) : boundingRect(element)
         state.still = state.box !== null && sameRect(state.box, rect) ? state.still + 1 : 1
         state.taken = Math.min(state.taken + 1, checks.stable + 1)

@@ -1506,6 +1506,57 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         )
       }
 
+      for (const mode of ["gesture", "synthetic", "trial"] as const) {
+        it.effect(`waits for an offscreen explicit drop point during a ${mode} drag`, () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="source" draggable="${mode === "synthetic"}" style="position:fixed;left:100px">Drag</button>
+              <div id="target" style="position:fixed;left:-60px;top:10px;width:100px;height:40px"
+                ondragover="event.preventDefault()" ondrop="this.textContent = event.clientX"></div>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const target = page.locator("#target")
+              const outcome = yield* page.locator("#source").dragTo(target, {
+                targetPosition: { x: 10, y: 10 },
+                html: mode === "synthetic" ? "synthetic" : "native",
+                trial: mode === "trial"
+              }).pipe(Deadline.within("1 second"), Effect.result)
+              const dropped = yield* target.readText
+              assert(outcome._tag === "Failure", `drag succeeded; drop clientX: ${dropped}`)
+              const error = outcome.failure
+              assert(Deadline.isTimeout(error), String(error))
+              assert(
+                error.history.some((entry) => (entry.value as { _tag: string })._tag === "OutsideViewport"),
+                JSON.stringify(error.history)
+              )
+              assert.strictEqual(dropped, "")
+            }))
+          }), timeout)
+      }
+
+      it.effect(
+        "delivers a synthetic drop at the checked centre of a partly visible target",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="source" draggable="true" style="position:fixed;left:100px">Drag</button>
+            <div id="target" style="position:fixed;left:-60px;top:10px;width:100px;height:40px"
+              ondragover="event.preventDefault()" ondrop="this.textContent = event.clientX"></div>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const target = page.locator("#target")
+              yield* page.locator("#source").dragTo(target, { html: "synthetic" })
+              // The visible part spans [0, 40), so its centre is 20.
+              assert.strictEqual(yield* target.readText, "20")
+            }))
+          }),
+        timeout
+      )
+
       for (const mode of ["wholly covered", "explicit covered", "disabled pointer checks", "drag target"] as const) {
         it.effect(`preserves ${mode} through parent coverage`, () =>
           Effect.gen(function*() {
