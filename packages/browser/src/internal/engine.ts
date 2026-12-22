@@ -4857,8 +4857,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * end that reaches or crosses the interval, whole offsets are walked with doubling steps until the point does, and
    * the whole offsets between the last two are bisected for one that puts it inside, up to the last one before a
    * fractional end: about log₂ of the scroll range in scrolls. A scroller's landing is kept when it puts the point
-   * inside the interval, however little it moved, or nearer it by at least a hundredth of a pixel, and put back
-   * otherwise. Answers whether a scroller brought the point closer.
+   * inside the interval and moved it, which a landing that brings the point into the interval from outside it does
+   * however little it moved, or nearer it by at least a hundredth of a pixel, and put back otherwise. Answers whether a scroller brought the point closer.
    */
   const scrollToPoint = (
     element: Element,
@@ -5013,12 +5013,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         if (found === null) scrollTo(landed)
         else interval = found.interval
       }
-      // A landing is kept when it puts the point inside the interval, however little it moved, or nearer it than
-      // the point was by a hundredth of a pixel, more than a transform's rounding. A browser can report two offsets
-      // rounded to the same one, so a landing whose point reads a hundredth of a pixel apart has moved too
+      // A landing is kept when it puts the point inside the interval and moved it, or nearer it than the point was by
+      // a hundredth of a pixel, more than a transform's rounding. A browser can report two offsets rounded to the same
+      // one, so a landing moved when its offset reads differently, when its point reads a hundredth of a pixel apart,
+      // or when it brought the point into the interval from outside it, however little it moved: the point crossed
+      // the interval's edge
       const after = read()
       const kept = gap(after, interval) === 0
-        ? scrollOffset() !== start || Math.abs(before - after) >= 0.01
+        ? scrollOffset() !== start || Math.abs(before - after) >= 0.01 || gap(before, interval) > 0
         : Math.abs(before - after) >= 0.01 && gap(after, interval) <= gap(before, interval) - 0.01
       if (kept) scrolled = true
       else scrollTo(start)
