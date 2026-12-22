@@ -1397,6 +1397,20 @@ describe("strider export test", () => {
       )
     })
 
+    it("replays overlapping page opens in the order the pages opened", () => {
+      const recorder = Recorder.make()
+      const slow = recorder.begin("action")
+      const fast = recorder.begin("action")
+      // Both pages open before either navigation finishes. The second request got its page first.
+      recorder.opening(fast)
+      recorder.opening(slow)
+      recorder.record(newPage("first", "A"), fast)
+      recorder.end(fast)
+      recorder.record(newPage("second", "B"), slow)
+      recorder.end(slow)
+      assert.deepStrictEqual(recorder.steps, [newPage("first", "A"), newPage("second", "B")])
+    })
+
     it("declares a page where it opened, before a rename recorded while it navigated", () => {
       const recorder = Recorder.make()
       const opening = recorder.begin("action")
