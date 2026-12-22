@@ -40,7 +40,8 @@ import { site } from "../adapter/harness.ts"
 import {
   answersAlertInSameProcessPopup,
   confirmsGuardedFillHiddenBySavedEventMethod,
-  supports
+  supports,
+  workerEndsWithSelfClosedPage
 } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -198,7 +199,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
         }), timeout)
 
       it.effect(
-        "ends a running dedicated worker with its popup's reason when the popup closes itself",
+        "ends a running dedicated worker with the backend's reason when its popup closes itself",
         () =>
           Effect.scoped(Effect.gen(function*() {
             const { url } = yield* fixture((origin) =>
@@ -219,7 +220,10 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
             yield* popup.getByText("Close").click()
             const closed = yield* popup.closed
             assert.deepInclude(closed, { _tag: "PageClosed", by: "script" })
-            assert.deepStrictEqual(yield* worker.closed, closed)
+            assert.deepStrictEqual(
+              yield* worker.closed,
+              workerEndsWithSelfClosedPage[name as keyof typeof workerEndsWithSelfClosedPage]
+            )
           })),
         timeout
       )
