@@ -979,8 +979,7 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
                 return Effect.map(
                   Dialog.next(page),
                   (wait) =>
-                    Effect.map(wait, (dialog) =>
-                      `dialog ${dialog._tag} "${dialog.message}" on ${nameNow(page, name)}`)
+                    Effect.map(wait, (dialog) => `dialog ${dialog._tag} "${dialog.message}" on ${nameNow(page, name)}`)
                 )
               case "download":
                 return Effect.map(
