@@ -156,7 +156,13 @@ export interface Fold {
     route: Model.RouteEntry
   ) => Effect.Effect<void, never, Scope.Scope>
   readonly grant: (context: Model.ContextEntry, grant: Model.GrantEntry) => Effect.Effect<void, never, Scope.Scope>
+  /**
+   * Gives a page its owner, and passes it on to the live popups the page opened that have none, and theirs, adding
+   * their releases to that scope as at a popup's addition.
+   */
   readonly own: (page: Model.PageEntry, scope: Scope.Scope) => Effect.Effect<void>
+  /** Gives a page its owner and nothing else: a transfer moves each of its pages itself. */
+  readonly reown: (page: Model.PageEntry, scope: Scope.Scope) => Effect.Effect<void>
   /** A handler's stay at the page's `beforeunload` prompt, which the browser accepted. */
   readonly stayed: (page: Model.PageEntry) => Effect.Effect<void>
   /** The page's open prompt, which nothing will decide: operations on the page fail with `PromptBlocking`. */
@@ -908,29 +914,29 @@ export const make = Effect.fnUntraced(function*(options: {
     const waiting = awaitingOpener.get(id)
     if (waiting === undefined) return
     awaitingOpener.delete(id)
-    for (const popup of waiting) {
-      popup.opener = opener.asOpener
-      yield* inheritOwner(popup, opener)
-    }
+    for (const popup of waiting) popup.opener = opener.asOpener
+    yield* passOwner(opener)
   })
 
   /**
-   * Gives a popup its opener's owner, when the popup was opened by it and has none yet, and passes it on to the live
-   * popups the popup opened meanwhile, and theirs. A published popup's release is added to that scope now; a held
-   * one's is added when it is published.
+   * Passes a page's owner on to the live popups linked to it that it opened and that have none yet, and to theirs. A
+   * published popup's release is added to that scope now; a held one's is added when it is published.
    */
-  const inheritOwner = Effect.fnUntraced(function*(first: Model.PageEntry, opener: Model.PageEntry) {
-    const owner = opener.state.getUnsafe().owner
+  const passOwner = Effect.fnUntraced(function*(from: Model.PageEntry) {
+    const owner = from.state.getUnsafe().owner
     if (Option.isNone(owner)) return
-    const next = [first]
-    for (let popup = next.pop(); popup !== undefined; popup = next.pop()) {
-      if (!opened.has(popup) || Option.isSome(popup.state.getUnsafe().owner)) continue
-      yield* update(popup.state, (state) => ({ ...state, owner }))
-      if (!heldPages.has(popup.id)) {
-        // Forked, as in `publishPage`
-        yield* Scope.addFinalizer(owner.value, options.release(popup, owner.value)).pipe(Effect.forkIn(modelScope))
+    const next = [from]
+    for (let page = next.pop(); page !== undefined; page = next.pop()) {
+      for (const popup of pages.values()) {
+        if (popup.opener?.page !== page) continue
+        if (!opened.has(popup) || Option.isSome(popup.state.getUnsafe().owner)) continue
+        yield* update(popup.state, (state) => ({ ...state, owner }))
+        if (!heldPages.has(popup.id)) {
+          // Forked, as in `publishPage`
+          yield* Scope.addFinalizer(owner.value, options.release(popup, owner.value)).pipe(Effect.forkIn(modelScope))
+        }
+        next.push(popup)
       }
-      for (const each of pages.values()) if (each.opener?.page === popup) next.push(each)
     }
   })
 
@@ -2123,7 +2129,13 @@ export const make = Effect.fnUntraced(function*(options: {
         update(context.state, (state) => ({ ...state, grants: [...state.grants, grant] })),
         update(context.state, (state) => ({ ...state, grants: state.grants.filter((each) => each !== grant) }))
       ),
-    own: (page, scope) => apply(update(page.state, (state) => ({ ...state, owner: Option.some(scope) }))),
+    own: (page, scope) =>
+      apply(
+        update(page.state, (state) => ({ ...state, owner: Option.some(scope) })).pipe(
+          Effect.andThen(passOwner(page))
+        )
+      ),
+    reown: (page, scope) => apply(update(page.state, (state) => ({ ...state, owner: Option.some(scope) }))),
     stayed: (page) => apply(update(page.state, (state) => ({ ...state, stayed: state.stayed + 1 }))),
     undecided: (page, prompt) =>
       apply(updateOpen(page, (open) =>

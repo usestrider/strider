@@ -988,7 +988,7 @@ export const make = Effect.fnUntraced(function*() {
           Effect.suspend(() => {
             const entry = fold.page(page)
             if (Option.isNone(entry)) return Effect.void
-            return fold.own(entry.value, to).pipe(
+            return fold.reown(entry.value, to).pipe(
               Effect.andThen(Scope.addFinalizer(to, ownership.release(entry.value, to)))
             )
           })
