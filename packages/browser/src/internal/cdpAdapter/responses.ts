@@ -1,7 +1,8 @@
 /**
  * Responses, reported with the headers the network received: a response that says `ExtraInfo` will follow is held
- * until it does, with the facts after it (QUIRKS.md, Q158), and goes with the headers it has when its request fails,
- * or its frame or its session ends, first. A document's response comes before its navigation's commit and end, which
+ * until it does, with the facts after it (QUIRKS.md, Q158), and goes with the headers it has when its frame, its
+ * session or its page ends, it is evicted from the kept requests, or its load ends where its headers may never come.
+ * Its load's end, finished or failed, doesn't release it otherwise. A document's response comes before its navigation's commit and end, which
  * wait for it with every fact after them.
  */
 import * as Deferred from "effect/Deferred"
@@ -158,17 +159,20 @@ export const releaseHeld = (state: State, ends: (request: RequestEntry, frame: F
   }
 }
 
-/** Once a request's load finishes or fails, releases its response if its promised headers may have been lost. */
+/**
+ * Once a request's load finishes or fails, releases its response with the headers it has if its promised headers may
+ * have been lost, whatever waits for it: a worker's fetch, which holds up no commit or readiness, too.
+ */
 export const releaseIfExtraInfoMayBeMissing = (state: State, request: RequestEntry) => {
-  if (
-    request.held !== undefined && request.extraInfoUnsure === true &&
-    (request.held.place !== undefined || request.document !== undefined) && Deferred.isDoneUnsafe(request.finished)
-  ) release(state, request)
+  if (request.held !== undefined && request.extraInfoUnsure === true && Deferred.isDoneUnsafe(request.finished)) {
+    release(state, request)
+  }
 }
 
 /**
- * Marks a request whose promised `ExtraInfo` may never come. A document's response can block its commit, and a
- * subresource's can block its document's readiness, so either goes with the headers it has when the request ends.
+ * Marks a request whose promised `ExtraInfo` may never come. Its response goes with the headers it has when the
+ * request ends, as nothing else may report it: a document's can block its commit, a subresource's its document's
+ * readiness, and any response the facts after it.
  * Chromium can send other requests' headers after `Network.loadingFinished` or `Network.loadingFailed`, as they come
  * from different processes. There are three cases where the headers can be lost:
  *
