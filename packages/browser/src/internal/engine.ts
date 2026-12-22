@@ -3065,8 +3065,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     // An editor inside another element's name, reached as a descendant or through a reference, gives the text it
     // renders, as Chromium gives it: ahead of its own aria-labelledby, aria-label and any range value, whatever its
     // role, and without the names of its children or its hidden descendants, unless it isn't rendered itself, when
-    // it gives all its text, as innerText does. Only the element whose name is being
-    // computed is exempt, even when its aria-labelledby names itself.
+    // it gives all its text, as innerText does. Only the element whose name is being computed is exempt, even when
+    // its aria-labelledby names itself.
     if (element !== nameRoot && hintNamesFirst(element)) {
       context.visited.add(element)
       const value = element instanceof HTMLElement ? dom.innerText(element) : editorText(element)

@@ -5139,7 +5139,15 @@ i::before {
 <button data-t><span contenteditable role="img" id="editable-img">A<span hidden>X</span></span></button>
 <button data-t aria-labelledby="editable-img">Fallback</button>
 <svg><text id="svg-editor" role="textbox" style="text-transform: uppercase">aBc<tspan display="none">X</tspan></text></svg>
-<button data-t aria-labelledby="svg-editor">Fallback</button>`
+<button data-t aria-labelledby="svg-editor">Fallback</button>
+<svg><text role="textbox" id="language" style="text-transform: uppercase"><tspan lang="tr">i</tspan></text></svg>
+<button data-t aria-labelledby="language">Fallback</button>
+<svg><text role="textbox" id="title" style="">a<title>tip</title>b</text></svg>
+<button data-t aria-labelledby="title">Fallback</button>
+<svg><text role="textbox" id="quote" style="text-transform: capitalize"><tspan>say '</tspan><tspan>hello'</tspan></text></svg>
+<button data-t aria-labelledby="quote">Fallback</button>
+<svg><text role="textbox" id="astral" style="text-transform: capitalize"><tspan>𐐨</tspan><tspan>ing</tspan></text></svg>
+<button data-t aria-labelledby="astral">Fallback</button>`
             )
             const names = namesOf(yield* send(marked))
             const descriptions = count(
@@ -5168,7 +5176,11 @@ i::before {
                 "A",
                 "A",
                 "A",
-                "ABC"
+                "ABC",
+                "İ",
+                "ab",
+                "Say 'Hello'",
+                "𐐨Ing"
               ],
               descriptions: 2
             })
