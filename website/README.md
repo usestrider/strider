@@ -162,7 +162,9 @@ type's; the entry lists the tagged inline options of both. Every module and decl
 member or inline option one only where it carries its own tag; `@since` is shown on a declaration only where it
 differs from its module's. A deprecation and the open-output and unstable-Effect-types labels show as tags linked to
 the Versioning guide, with what they say beneath the signature (`packages/tools/docs/src/labels.ts` reads them, for
-`INDEX.md` too).
+`INDEX.md` too), their module and field names set as inline code. In the sidebar, an experimental module carries a
+small `exp` mark, read as "experimental", which the filter's results keep, and a section whose modules are all
+experimental says so once in its heading; a module's name wraps, after a `/` first, rather than being cut off.
 
 The dataset also holds `code.json`: what TypeScript read in every example and guide block (each identifier's
 classification, quick info, and the declaration it names). The site doesn't use it yet; an Expressive Code plugin

@@ -289,6 +289,12 @@ body {
   line-height: 1.35;
 }
 
+/* A module's name, which wraps rather than being cut off: after a `/` first, where the markup offers a break */
+.side-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 /* A module's stability after its name, as a filter's results show it */
 .side-link:has(.side-note) {
   display: flex;
@@ -398,6 +404,15 @@ body {
   font-family: var(--mono);
   font-size: 0.82em;
   font-weight: 400;
+  background: var(--ground);
+  padding: 0.1em 0.35em;
+}
+
+/* The names in a declaration's release notices, which sit outside the prose, set as its inline code is so that
+   each reads as an item of its own */
+.release-notice code {
+  font-family: var(--mono);
+  font-size: 0.82em;
   background: var(--ground);
   padding: 0.1em 0.35em;
 }
