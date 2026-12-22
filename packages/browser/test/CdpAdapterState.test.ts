@@ -14919,6 +14919,34 @@ for (const held of [false, true]) {
   }
 }
 
+it.effect("leaves a failed revalidation's header size unknown when its session loses the 304", () =>
+  Effect.gen(function*() {
+    const { state, target, page, facts } = yield* withPage(session, false, true)
+    Object.assign(target, { page })
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const event = { state, target, received: 0 }
+    handlers.apply("Network.requestWillBeSent", sent(landed.response.url), event)
+    // A conditional fetch aborted while reading its cached body. Only ExtraInfo identified the 304.
+    // Chromium reported the cached 200 as HTTP/1.1, fromDiskCache false, with 175 encoded bytes.
+    Targets.lost(state, target.session)
+    handlers.apply("Network.responseReceived", {
+      ...landed,
+      response: { ...landed.response, fromDiskCache: false, encodedDataLength: 175 }
+    }, event)
+    handlers.apply("Network.loadingFailed", {
+      requestId: "R1",
+      timestamp: 2,
+      type: "Fetch",
+      errorText: "net::ERR_ABORTED",
+      canceled: true
+    }, event)
+    yield* state.buffer.flush
+    assert.deepStrictEqual({
+      failed: facts.flatMap((fact) => fact._tag === "RequestFailed" ? [fact.responseHeadersBytes] : []),
+      sizes: facts.flatMap((fact) => fact._tag === "HopSizes" ? [fact.sizes.responseHeadersSize] : [])
+    }, { failed: [Option.none()], sizes: [] })
+  }).pipe(Effect.scoped))
+
 for (const outcome of ["success", "failure"] as const) {
   it.effect(`ends size ingestion only after confirmed context disposal (${outcome})`, () =>
     Effect.gen(function*() {
