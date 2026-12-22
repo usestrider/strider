@@ -31,10 +31,12 @@ import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import { TestClock } from "effect/testing"
 import * as Tracer from "effect/Tracer"
+import { vi } from "vitest"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as CdpAdapter from "../src/internal/cdpAdapter.ts"
+import * as CdpState from "../src/internal/cdpAdapter/state.ts"
 import * as Cleanup from "../src/internal/declarationCleanup.ts"
 import * as Fold from "../src/internal/fold.ts"
 import * as Handles from "../src/internal/handles.ts"
@@ -8099,6 +8101,27 @@ describe("CDP popup attachment", () => {
         const fact = added.find((each) => each.page === popup)
         assert(fact?.origin._tag === "Opened")
         assert.deepStrictEqual(fact.origin.opener, Option.some(opener))
+      }).pipe(Effect.scoped)
+    ))
+
+  it.effect("forgets crashed opener targets when the default context ends on disconnect", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const make = vi.spyOn(CdpState, "make")
+        try {
+          const { adapter, attach, browser } = yield* popupHarness("attached", {})
+          const state = make.mock.results[0]!.value as CdpState.State
+          yield* attach("S1", "T1", false)
+          yield* browser.receive({ method: "Inspector.targetCrashed", sessionId: "S1", params: {} })
+          yield* drain
+          assert.isTrue(state.crashedTargets.has("T1"))
+          yield* browser.lose("test disconnect")
+          yield* adapter.closed
+          yield* drain
+          assert.strictEqual(state.crashedTargets.size, 0)
+        } finally {
+          make.mockRestore()
+        }
       }).pipe(Effect.scoped)
     ))
 
