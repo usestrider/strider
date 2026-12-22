@@ -10,6 +10,8 @@ include `inViewport`, waits the same way. A call that dispatched at such a point
 deadline.
 
 `dragTo` now checks its target in a `trial` and in a drag with `html: "synthetic"` too, before any event, where it
-checked it only before a native drag's input. A drag whose target isn't ready records why in its timeout's history,
-where it recorded `NoMatch`. On Chromium, an explicit point in a scroller with less than a scroll step of it in view
-is scrolled into that part, where it could land just outside it and wait until the deadline.
+checked it only before a native drag's input. A synthetic drag's events carry the points those checks found, where
+they carried the centre of each whole box, outside the viewport for a target partly out of view. A drag whose target
+isn't ready records why in its timeout's history, where it recorded `NoMatch`. On Chromium and stock WebKit, an
+explicit point in a scroller with less than a scroll step of it in view is scrolled into that part, where it could
+land just outside it, or not move, and wait until the deadline.
