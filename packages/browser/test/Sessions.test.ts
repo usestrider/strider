@@ -1397,6 +1397,37 @@ describe("strider export test", () => {
       )
     })
 
+    it("declares a page where it opened, before a rename recorded while it navigated", () => {
+      const recorder = Recorder.make()
+      const opening = recorder.begin("action")
+      opening.pages.add("first")
+      recorder.opening(opening)
+      // A command that fails after opening its page leaves nothing in the place it held
+      const failing = recorder.begin("action")
+      failing.pages.add("failed")
+      recorder.opening(failing)
+      recorder.record({ _tag: "Rename", from: "shop", to: "original", id: "first" })
+      recorder.record(newPage("shop", "replacement"))
+      recorder.end(failing)
+      recorder.record(newPage("shop", "first"), opening)
+      recorder.end(opening)
+      recorder.record(gotoOn("original", "first"))
+      recorder.record(gotoOn("shop", "replacement"))
+      assert.deepStrictEqual(recorder.steps.map((step) => step._tag), [
+        "NewPage",
+        "Rename",
+        "NewPage",
+        "Tool",
+        "Tool"
+      ])
+      const { text } = render(recorder.steps)
+      assert.notInclude(text, "TODO page")
+      const receivers = [...text.matchAll(/yield\* (\w+)\.goto\(/g)].map((match) => match[1])
+      assert.strictEqual(receivers.length, 2, text)
+      assert.strictEqual(receivers[0], "original", text)
+      assert.notStrictEqual(receivers[1], receivers[0], text)
+    })
+
     it("keeps an overlapping command on the tab that release gave back", () => {
       const { text } = render([
         { ...tool("control", { tab: "N7", name: "mail" }, "mail"), resultId: "old" },
