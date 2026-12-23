@@ -1124,7 +1124,7 @@ export const contents = (
           assert.strictEqual(yield* input.readValue, "new")
         }), timeout)
 
-      it.effect("setInputFiles sets the files of a file input adopted from another document", () =>
+      it.effect("setInputFiles sets bytes and local files on a file input adopted from another document", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           const page = yield* SharedContext.newPage
@@ -1144,6 +1144,23 @@ export const contents = (
               file.name)
           )
           assert.deepStrictEqual(names, ["note.txt"])
+          const byPath = page.locator("#adopted").setInputFiles(FileInput.local(import.meta.filename)).pipe(
+            Deadline.within("5 seconds")
+          )
+          if (!(yield* supports("upload.adoptedInput"))) {
+            const error = yield* Effect.flip(byPath)
+            assert.deepInclude((error as { readonly reason: unknown }).reason, {
+              _tag: "Unsupported",
+              capability: "upload.adoptedInput"
+            })
+            return
+          }
+          yield* byPath
+          const local = yield* page.evaluateInMainWorld(() =>
+            Array.from(document.querySelector<HTMLInputElement>("#adopted")!.files ?? [], (file) =>
+              file.name)
+          )
+          assert.deepStrictEqual(local, ["contents.ts"])
         }), timeout)
 
       it.effect("boundingBox measures a display: contents element adopted from another document", () =>
@@ -3185,9 +3202,7 @@ register(function (self, n) {
             )
             const several = reasonOf(
               yield* Effect.exit(
-                page.locator("p").evaluateHandle((element) =>
-                  element
-                )
+                page.locator("p").evaluateHandle((element) => element)
               )
             ) as unknown as Locator.LocatorError
             assert.strictEqual(several.reason._tag, "StrictViolation")
@@ -3326,7 +3341,9 @@ register(function (self, n) {
                     (window as { flag?: boolean }).flag = true, 300)
                   return false
                 })
-                : page.evaluateInMainWorld(() => (window as { flag?: boolean }).flag === true)
+                : page.evaluateInMainWorld(() =>
+                  (window as { flag?: boolean }).flag === true
+                )
             )
             yield* Expect.that(flag, Condition.make("set", (set: boolean) => set)).pipe(
               Expect.withChecks(Expect.Checks.animationFrame(page)),
@@ -3399,8 +3416,7 @@ register(function (self, n) {
             // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
             yield* Expect.that(
               ready,
-              Condition.make("ready", (value: boolean) =>
-                value)
+              Condition.make("ready", (value: boolean) => value)
             ).pipe(
               Expect.withChecks(Expect.Checks.mutation(page)),
               Deadline.within("1 second"),

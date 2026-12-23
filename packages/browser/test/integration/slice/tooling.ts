@@ -468,12 +468,22 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
               document.body.append(document.adoptNode(input))
               document.querySelector("button")!.onclick = () => input.click()
             })
+            const delivered = yield* supports("upload.adoptedInput")
+            // Where the files are refused, the chooser is canceled and reported
+            const resolution = delivered
+              ? undefined
+              : yield* AutoResolution.next(page, { subject: "FileChooser" })
             yield* page.getByRole("button", { name: "First" }).click()
             assert.strictEqual((yield* first)._tag, "Single")
+            if (resolution !== undefined) assert.strictEqual((yield* resolution).decision, "cancel")
             const second = yield* FileChooser.next(page)
             yield* page.locator("input[multiple]").click()
             assert.strictEqual((yield* second)._tag, "Multiple")
-            yield* page.locator("output").pipe(Expect.toHaveText("tooling.ts"), Deadline.within("5 seconds"))
+            if (delivered) {
+              yield* page.locator("output").pipe(Expect.toHaveText("tooling.ts"), Deadline.within("5 seconds"))
+            } else {
+              assert.strictEqual(yield* page.locator("output").readText, "")
+            }
           }))
         }), timeout)
 
