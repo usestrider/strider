@@ -323,7 +323,17 @@ export const register = <E, R>(
         ? fail(failure.reason as typeof WebSocketRoute.WebSocketRouteErrorReason.Type)
         : failure.error
     }
-    const evaluate = (realm: Target.RealmId, functionDeclaration: string, state?: RealmState | undefined) =>
+    /**
+     * Runs a shim command in a realm. With `dispatch`, the command is the running operation's own action (a send, a
+     * close, an open, or a connect), and the operation records whether it reached the page; preparatory and
+     * bookkeeping commands record nothing.
+     */
+    const evaluate = (
+      realm: Target.RealmId,
+      functionDeclaration: string,
+      state?: RealmState | undefined,
+      dispatch = false
+    ) =>
       Effect.suspend(() => {
         const current = state ?? realmStates.get(realm)
         if (isRealmRetired(realm, current)) {
@@ -340,7 +350,7 @@ export const register = <E, R>(
               })
             )
           )
-          : Effect.flatMap(Operation.current, (running) => {
+          : Effect.flatMap(dispatch ? Operation.current : Effect.succeed(Option.none()), (running) => {
             const call = adapter.evaluate(realm, {
               functionDeclaration,
               arguments: [{ _tag: "Handle", handle: holder.handle }],
@@ -348,8 +358,6 @@ export const register = <E, R>(
               result: "value",
               userActivation: false
             })
-            // A command run inside an operation, such as a send or a close, is its dispatch; the detached
-            // bookkeeping commands run outside any operation and record none
             return Option.isNone(running)
               ? call
               : Effect.andThen(Operation.sending(running.value), Operation.answered(running.value, call))
@@ -385,9 +393,15 @@ export const register = <E, R>(
       )
     const command = (
       connection: Pick<Connection, "id" | "realm" | "realmState">,
-      value: Record<string, unknown>
+      value: Record<string, unknown>,
+      dispatch = false
     ) =>
-      evaluate(connection.realm, Shim.command(token, { id: connection.id, ...value }), connection.realmState).pipe(
+      evaluate(
+        connection.realm,
+        Shim.command(token, { id: connection.id, ...value }),
+        connection.realmState,
+        dispatch
+      ).pipe(
         Effect.tapError((error) =>
           Effect.suspend(() => {
             const current = connections.get(`${connection.realm}:${connection.id}`)
@@ -495,15 +509,14 @@ export const register = <E, R>(
         const bytes = message._tag === "Binary" ? message.data.byteLength : Admission.textBytes(message.data)
         const sequence = allocation.reserveHost(bytes)
         if (sequence === undefined) {
-          // The page is told the connection failed, but this send's message never left: its dispatch stays unsent
-          yield* terminate(connection, "routing overflow").pipe(Operation.detached)
+          yield* terminate(connection, "routing overflow")
           return yield* Effect.fail(
             fail(
               overflow(bytes > MiB ? "1 MiB message" : "2 MiB or 256 pending host sends")
             )
           )
         }
-        yield* command(connection, { type: "send", direction, message: encode(message) }).pipe(
+        yield* command(connection, { type: "send", direction, message: encode(message) }, true).pipe(
           Effect.ensuring(Effect.sync(() => {
             allocation.completeHost(sequence)
           }))
@@ -531,7 +544,7 @@ export const register = <E, R>(
             return yield* Effect.fail(realmGone(connection.realm, retiredReason(connection.realmState)))
           }
           if (SubscriptionRef.getUnsafe(connection.status) === "closed") return
-          yield* command(connection, { type: "close", direction, code, reason })
+          yield* command(connection, { type: "close", direction, code, reason }, true)
         },
         Operation.named("WebSocketRoute.close", { attributes: { "browser.realm.id": connection.realm } })
       )
@@ -658,8 +671,20 @@ export const register = <E, R>(
               yield* command(connection, { type: "grant", direction: "server", bytes: MiB, serial: 1 })
             }
             if (mode === "mock") yield* SubscriptionRef.set(status, "open")
-            yield* command(connection, { type: mode === "mock" ? "open" : "connect", protocol })
-            return mode === "mock" ? "" : yield* Deferred.await(opened)
+            yield* command(connection, { type: mode === "mock" ? "open" : "connect", protocol }, true)
+            if (mode === "mock") return ""
+            // The cleanup that fails `opened` runs apart from this operation: its error takes this one's diagnostics
+            return yield* Deferred.await(opened).pipe(
+              Effect.mapError((error) =>
+                Target.isTargetGone(error)
+                  ? new Target.TargetGone({
+                    target: error.target,
+                    reason: error.reason,
+                    diagnostics: Operation.diagnosticsNow()
+                  })
+                  : error
+              )
+            )
           }
         )
         // Failing is a decision too: it is recorded before the page is told, and the page is told apart from the
