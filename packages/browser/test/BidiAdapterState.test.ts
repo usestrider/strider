@@ -11936,6 +11936,57 @@ describe("BiDi carried header lifetime", () => {
       assert.strictEqual(state.carried.size, 0)
       assert.include(sent, "network.removeIntercept")
     }))
+
+  it.effect("hands a route a rebuilt request for a redirect hop that carries a header change, naming the event's hop", () =>
+    Effect.gen(function*() {
+      const { state, facts } = yield* withPage({ "network.addIntercept": { intercept: "carry" } })
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "route" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [],
+        phases: ["request"]
+      })
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const params = {
+        context: "C1",
+        userContext: "default",
+        navigation: null,
+        timestamp: 1,
+        redirectCount: 0,
+        isBlocked: true,
+        intercepts: ["route"],
+        request: {
+          request: "rebuilt",
+          url: "http://site.test/redirect",
+          method: "GET",
+          headers: [],
+          destination: "",
+          bodySize: 0
+        }
+      }
+      handlers.apply("network.beforeRequestSent", params, { state })
+      yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
+        _tag: "Continue",
+        overrides: Option.some({ headers: { "x-chain": "1" } })
+      })
+      handlers.apply("network.beforeRequestSent", {
+        ...params,
+        timestamp: 2,
+        redirectCount: 1,
+        request: { ...params.request, url: "http://site.test/next" }
+      }, { state })
+      yield* state.buffer.flush
+      const paused = facts.findLast((fact) => fact._tag === "ObligationOpened")
+      assert(paused?.subject._tag === "PausedRequest", "the route pauses the redirect hop")
+      const routed = paused.subject.request
+      const sentFact = facts.find((fact) => fact._tag === "RequestSent" && fact.request.hop === routed.hop)
+      assert(sentFact?._tag === "RequestSent", "the redirect hop's request event names the paused request's hop")
+      // A separate object from the event's, which the model accepts in its reads as handed to the route
+      assert.notStrictEqual(routed, sentFact.request)
+      assert.deepStrictEqual(Headers.get(routed.headers, "x-chain"), Option.some("1"))
+    }))
 })
 
 describe("BiDi navigation of a page attached while it loads", () => {
