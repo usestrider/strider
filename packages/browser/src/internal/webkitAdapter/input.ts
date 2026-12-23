@@ -317,7 +317,16 @@ export const frameHandleOf = (
  * An element as Automation's node handle in its frame, found by its path from the inspector's object; one adopted
  * from another document is refused under the caller's capability.
  */
-const nodeHandleOf = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding, capability: string) {
+/**
+ * Automation's node handle for a bound element. An element that keeps another window's prototypes is refused under
+ * `capability`, and every element, while the page's global `Node` is replaced, under `replacedCapability`.
+ */
+const nodeHandleOf = Effect.fnUntraced(function*(
+  state: State,
+  node: Adapter.NodeBinding,
+  capability: string,
+  replacedCapability: string
+) {
   const document = yield* documentOf(state, node.document)
   const frame = document.frame
   const target = yield* targetOf(frame.page)
@@ -381,7 +390,7 @@ const nodeHandleOf = Effect.fnUntraced(function*(state: State, node: Adapter.Nod
   }
   if (reference === JSON.parse(replacedNode)) {
     return yield* Effect.fail(Kit.unsupported(
-      capability,
+      replacedCapability,
       "the page replaced its global Node, and stock WebKit's Automation makes a node handle only for an instance of the page's current Node"
     ))
   }
@@ -395,7 +404,12 @@ const nodeHandleOf = Effect.fnUntraced(function*(state: State, node: Adapter.Nod
 
 /** The frame an iframe holds, as Automation resolves it, then the inspector's frame showing the same document. */
 export const contentFrameLaunched = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
-  const { frame, frameHandle, handle, nodeHandle, process } = yield* nodeHandleOf(state, node, "frames.contentFrame")
+  const { frame, frameHandle, handle, nodeHandle, process } = yield* nodeHandleOf(
+    state,
+    node,
+    "frames.contentFrame",
+    "frames.contentFrame"
+  )
   const child = yield* Automation.resolveChildFrameHandle({
     browsingContextHandle: handle,
     frameHandle,
@@ -440,7 +454,12 @@ export const setInputFilesLaunched = Effect.fnUntraced(function*(
       }
     }
   }
-  const { frameHandle, handle, nodeHandle, process } = yield* nodeHandleOf(state, node, "upload.otherWindowInput")
+  const { frameHandle, handle, nodeHandle, process } = yield* nodeHandleOf(
+    state,
+    node,
+    "upload.otherWindowInput",
+    "upload.replacedNode"
+  )
   yield* automationOf(
     process,
     Automation.setFilesForInputFileUpload({

@@ -348,8 +348,9 @@ it, even once a page adopts it into its own document. Launched WebKit can't give
 keeps another window's prototypes, such as one created in an iframe's document (`upload.otherWindowInput`), or enter
 such an iframe with a frame locator (`frames.contentFrame`); both fail with `Unsupported`, and
 [`FileInput.bytes`](/docs/api/browser/FileInput#bytes) still work. An element adopted from a document of the same
-window, such as one `document.implementation.createHTMLDocument()` made, works. A page that replaces its global `Node`
-makes both fail for every element.
+window, such as one `document.implementation.createHTMLDocument()` made, works. While the page's global `Node` is
+replaced or removed, both fail for every element: local paths under `upload.replacedNode`, frames under
+`frames.contentFrame`.
 
 **Multipart forms with files set by path can crash the web process.** When Strider launches a WebKitGTK or WPE
 2.54.x MiniBrowser, submitting a native `multipart/form-data` form after selecting a file with `FileInput.local`

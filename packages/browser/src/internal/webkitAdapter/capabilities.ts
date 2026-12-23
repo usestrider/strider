@@ -188,6 +188,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("fileChooser", "unsupported", ["stock WebKit's inspector reports no file chooser"]),
       entry("fileChooser.detachedInput", "unsupported", ["stock WebKit's inspector reports no file chooser"]),
       entry("upload.otherWindowInput", "supported", ["files given by path are transferred through the page"]),
+      entry("upload.replacedNode", "unsupported", [
+        "attached, no DOM constructors are kept as a document starts, so the page-side transfer reads the page's global Node, and fails once the page replaces or removes it"
+      ]),
       entry("downloads", "unsupported", [`${noDownloads}: a navigation that becomes one ends as BecameDownload`]),
       entry("downloads.progress", "unsupported", [noDownloads]),
       entry("downloads.cancel", "unsupported", [noDownloads]),
@@ -441,6 +444,9 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "upload.otherWindowInput": ["unsupported", [
       "files given by path can't be set on an input that keeps another window's prototypes, such as one created in an iframe's document and adopted: stock WebKit's Automation makes no node handle for it; an input adopted from a document of the same window, and files given as bytes, work"
     ]],
+    "upload.replacedNode": ["unsupported", [
+      "files given by path are refused for every input while the page's global Node is replaced or removed: stock WebKit's Automation makes a node handle only for an instance of the page's current Node; files given as bytes work"
+    ]],
     "fileChooser.detachedInput": ["unsupported", [
       "files given by path can't be set on an input that isn't in the document: stock WebKit's Automation makes no node handle for a disconnected element"
     ]],
@@ -484,7 +490,8 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     ]],
     "frames.contentFrame": ["partial", [
       "found through Automation, by its document",
-      "an iframe that keeps another window's prototypes, such as one created in an iframe's document and adopted, is refused: stock WebKit's Automation makes no node handle for it"
+      "an iframe that keeps another window's prototypes, such as one created in an iframe's document and adopted, is refused: stock WebKit's Automation makes no node handle for it",
+      "every iframe is refused while the page's global Node is replaced or removed: Automation makes a node handle only for an instance of the page's current Node"
     ]]
   }
   const base = attachedCapabilities(info, video).entries

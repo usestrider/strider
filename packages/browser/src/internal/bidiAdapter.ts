@@ -222,6 +222,7 @@ export const capabilities = (
           "an attached session leaves file choosers to the browser"
         ]),
       entry("upload.otherWindowInput", "supported"),
+      entry("upload.replacedNode", "supported"),
       entry("downloads", "supported"),
       entry("downloads.progress", "unsupported", ["WebDriver BiDi reports a download's start and end only"]),
       access.downloads._tag === "Present"
