@@ -132,7 +132,6 @@ export const register = <E, R>(
   Effect.gen(function*() {
     const fail = (reason: typeof WebSocketRoute.WebSocketRouteErrorReason.Type) =>
       new WebSocketRoute.WebSocketRouteError({ reason, diagnostics: Operation.diagnosticsNow() })
-    const record = yield* Operation.record
     const adapter = runtime.model.adapter
     // A relative pattern resolves against the context's base URL, with its scheme made a WebSocket one
     // A value that isn't a string reaches here only from untyped code, and fails to compile
@@ -319,7 +318,7 @@ export const register = <E, R>(
       Queue.offerUnsafe(faults, { realm, destroyed: true, reason })
     }
     const mapped = (error: Adapter.AdapterError | Deadline.Timeout) => {
-      const failure = Operation.fromAdapter(error, record.id, runtime.backend)
+      const failure = Operation.fromAdapter(error, Operation.idNow(), runtime.backend)
       return failure._tag === "Reason"
         ? fail(failure.reason as typeof WebSocketRoute.WebSocketRouteErrorReason.Type)
         : failure.error
@@ -341,12 +340,19 @@ export const register = <E, R>(
               })
             )
           )
-          : adapter.evaluate(realm, {
-            functionDeclaration,
-            arguments: [{ _tag: "Handle", handle: holder.handle }],
-            awaitPromise: true,
-            result: "value",
-            userActivation: false
+          : Effect.flatMap(Operation.current, (running) => {
+            const call = adapter.evaluate(realm, {
+              functionDeclaration,
+              arguments: [{ _tag: "Handle", handle: holder.handle }],
+              awaitPromise: true,
+              result: "value",
+              userActivation: false
+            })
+            // A command run inside an operation, such as a send or a close, is its dispatch; the detached
+            // bookkeeping commands run outside any operation and record none
+            return Option.isNone(running)
+              ? call
+              : Effect.andThen(Operation.sending(running.value), Operation.answered(running.value, call))
           }).pipe(
             Effect.mapError((error) => {
               const failure = mapped(error)
@@ -489,7 +495,8 @@ export const register = <E, R>(
         const bytes = message._tag === "Binary" ? message.data.byteLength : Admission.textBytes(message.data)
         const sequence = allocation.reserveHost(bytes)
         if (sequence === undefined) {
-          yield* terminate(connection, "routing overflow")
+          // The page is told the connection failed, but this send's message never left: its dispatch stays unsent
+          yield* terminate(connection, "routing overflow").pipe(Operation.detached)
           return yield* Effect.fail(
             fail(
               overflow(bytes > MiB ? "1 MiB message" : "2 MiB or 256 pending host sends")
