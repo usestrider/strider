@@ -8,8 +8,9 @@ don't make, so a route on the `http:` URL sees the request. Before, Chromium loa
 never saw it, and restoring a storage state's plain-HTTP origin on a public host could write its storage into the
 HTTPS origin and report success. `LaunchProfile.stock` leaves the feature on.
 
-Restoring a storage state, or exporting an origin the context visited earlier and has no open document on, now fails
-when the hidden page Strider opens on that origin to write or read its storage loads at another origin, naming both
+Restoring a storage state, or exporting an entry of the context's storage history (which includes the origins of a
+storage state it was given) that no open document of the same origin and partition can be read for, now fails when the
+hidden page Strider opens on that origin to write or read its storage loads at another origin, naming both
 URLs, instead of using the other origin's storage. `Browser.newContext` and `UserContext.exportStorageState` fail with
 `BackendFailure`, and `UserContext.setStorageState` with `PartiallyApplied`. Under `LaunchProfile.stock`, a restore of
 a public host's plain-HTTP origin on Chromium that used to succeed on the HTTPS origin now fails when the hidden page
