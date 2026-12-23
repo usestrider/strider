@@ -244,7 +244,7 @@ class LaunchProfile extends Schema.Class<LaunchProfile>("@usestrider/browser/Lau
   prefs: Schema.Record(Schema.String, Schema.Union([Schema.String, Schema.Number, Schema.Boolean]))
 }) {}
 declare const stock: LaunchProfile                       // the browser's own defaults; nothing added
-declare const automation: LaunchProfile                  // first-run, sync and update prompts off; Chromium infobars hidden; and Firefox's new-tab preloading and JSON viewer off, so a JSON response is the document served, and its new pages opened as windows, so a page behind a popup keeps rendering
+declare const automation: LaunchProfile                  // first-run, sync and update prompts off; Chromium infobars hidden and plain-HTTP navigations to public hosts kept on HTTP (HttpsUpgrades off); and Firefox's new-tab preloading and JSON viewer off, so a JSON response is the document served, and its new pages opened as windows, so a page behind a popup keeps rendering
 declare const concurrent: LaunchProfile                  // automation, plus background-timer and renderer throttling off, for many pages at once
 
 program.pipe(Effect.provide(Chromium.layer({ executablePath: "/usr/bin/chromium" })))
