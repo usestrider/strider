@@ -1234,7 +1234,8 @@ export class RequestError
  * the total less its headers. After an interim 103 response, Chromium's header count includes that response's
  * header block too, so the body, the total less the headers, stays exact.
  * Sums and differences require valid counts from the same completed network hop. Cache,
- * revalidation, routed responses, and uncollected worker requests can leave every field unavailable.
+ * revalidation, and routed responses can leave every field unavailable. A worker's requests are counted in its
+ * context like a frame's, a service or shared worker's in the context it serves.
  * Chromium's and stock WebKit's received `Transfer-Encoding` and `Content-Encoding` headers and native protocol select
  * which native count is the response body; no size is estimated from header objects, Content-Length, or downloaded bodies.
  *
@@ -1341,8 +1342,8 @@ export class Timing extends Schema.Class<Timing>("@usestrider/browser/NetworkReq
  *
  * Response-header boundaries differ by backend. Chromium reports header start when present, Firefox its
  * native response start, and stock WebKit its native response-header start. Unknown origins leave dependent
- * values unavailable. Stock WebKit's ambiguous zero phases are unavailable. Worker requests without a
- * page-attributed native timing collector also have unavailable phases.
+ * values unavailable. Stock WebKit's ambiguous zero phases are unavailable. A worker's requests are timed in its
+ * context like a frame's, a service or shared worker's in the context it serves.
  *
  * **Example** (Opting into timings)
  *

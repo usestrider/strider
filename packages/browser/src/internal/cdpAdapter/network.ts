@@ -27,7 +27,9 @@ import { carryIntercepts } from "./declare.ts"
 import { postData, resourceTypes } from "./mapping.ts"
 import { emitResponse, mayMissExtraInfo, release, releaseIfExtraInfoMayBeMissing, servedBy } from "./responses.ts"
 import {
+  collecting,
   credentialsScope,
+  dropCollectors,
   dropPending,
   dropUnroutedAuthPauses,
   type Event,
@@ -45,10 +47,12 @@ import {
   requestOfPause,
   resumeUndecided,
   settlePendingLoss,
+  sizesOf,
   type State,
   streamOwner,
   takePendingAttribution,
   type TargetEntry,
+  timingOf,
   unattributedIn,
   type WorkerBody
 } from "./state.ts"
@@ -173,7 +177,7 @@ const webSocketFrame = (
 }
 
 /**
- * Chunk accounting belongs only to live page-attributed sessions in an opted-in context.
+ * Chunk accounting belongs only to live sessions of an opted-in context: a page's, or a service or shared worker's.
  * The reader may see attachment state before the fold catches up. Launched browsers pause new targets;
  * attached browsers need not pause pages. Both send Network.enable only from the gate, after the fold registers
  * the target, so chunk events cannot precede registration. The claims path refuses requestSizes on existing
@@ -187,11 +191,12 @@ export const eventScopes = (state: State): NonNullable<ProtocolClient.Fold["even
       // A service worker's response is counted against the limit its body mirror reads it to
       if (target.bodyMirror !== undefined) return true
       const page = target.page ?? target.frame?.page
-      // A service or shared worker's chunks are counted where its context streams bodies, or a reader streams one
+      // A service or shared worker's chunks are counted where its context collects sizes or streams bodies, or a
+      // reader streams one
       if (page === undefined) {
         const context = state.workerContexts.get(target)
         return context !== undefined && !context.disposed &&
-          (state.bodyStreams.has(context) || state.streaming.has(session))
+          (context.requestSizes !== undefined || state.bodyStreams.has(context) || state.streaming.has(session))
       }
       return !page.ended && !page.context.disposed &&
         (page.context.requestSizes !== undefined || state.bodyStreams.has(page) || state.streaming.has(session))
@@ -338,9 +343,8 @@ const fail = (
     return
   }
   if (Deferred.isDoneUnsafe(request.finished)) return
-  const collected = request.frame?.page.context.requestSizes?.has(request.hop) === true
-  request.frame?.page.context.requestTiming?.delete(request.hop)
-  request.frame?.page.context.requestSizes?.delete(request.hop)
+  const collected = sizesOf(state, request) !== undefined
+  dropCollectors(state, request)
   // Keep the failed hop eligible for late sent headers. Earlier redirect obligations
   // still consume their own ExtraInfo first. A held response goes before the failure, which waits behind it.
   const phases = new Set<ExtraInfo["phase"]>(["request", ...request.ahead.map((extra) => extra.phase)])
@@ -519,11 +523,10 @@ const redirect = (
     // An unrecognized prefetch reuse can still take a later hop's ExtraInfo.
     if (request.resourceType === "document") mayMissExtraInfo(state, request)
   } else noExtraInfo(state, request)
-  const timing = request.frame?.page.context.requestTiming?.get(request.hop)
+  const timing = timingOf(state, request)
   timing?.response(ended.response.timing)
   if (ended.timestamp !== undefined) timing?.finish(ended.timestamp)
-  request.frame?.page.context.requestTiming?.delete(request.hop)
-  request.frame?.page.context.requestSizes?.delete(request.hop)
+  dropCollectors(state, request)
   emitResponse(state, request, ended.response)
   state.buffer.emit({ _tag: "RequestFinished", hop: request.hop, ...Sizes.unknown, at: Adapter.now() })
   // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
@@ -565,22 +568,25 @@ const sent = (
     readonly adopted?: NetworkRequest.HopId | undefined
   }
 ) => {
-  if (
-    request.frame?.page.context.requestSizes !== undefined &&
-    !(target.page ?? target.frame?.page ?? request.frame.page).context.disposed
-  ) {
-    Sizes.keep(request.frame.page.context.requestSizes, request.hop, request.frame.id)
+  const found = collecting(state, request)
+  // A request queued past its context's disposal keeps nothing
+  const collects = found === undefined || found.context.disposed ||
+      (target.page ?? target.frame?.page)?.context.disposed === true
+    ? undefined
+    : found
+  if (collects?.context.requestSizes !== undefined) {
+    Sizes.keep(collects.context.requestSizes, request.hop, collects.owner)
   }
-  if (request.frame?.page.context.requestTiming !== undefined && hop.clock !== undefined) {
+  if (collects?.context.requestTiming !== undefined && hop.clock !== undefined) {
     const id = request.hop
     Timing.keep(
-      request.frame.page.context.requestTiming,
+      collects.context.requestTiming,
       id,
       Timing.collector(
         Timing.cdp,
         hop.clock,
         (timing) => state.buffer.emit({ _tag: "HopTiming", hop: id, timing }),
-        request.frame.id
+        collects.owner
       )
     )
   }
@@ -878,7 +884,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         // A held response is reported later, and its load can fail first: a 204's failure ends its navigation by it
         request.navigation.status = params.response.status
       }
-      request.frame?.page.context.requestTiming?.get(request.hop)?.response(
+      timingOf(state, request)?.response(
         servedBy(request, params.response) === "network" ? params.response.timing : undefined
       )
       // The network's headers, `Set-Cookie` among them, come in an `ExtraInfo` the response says will follow; it
@@ -904,8 +910,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       } else if (request !== undefined && bodyStreamed(state, request)) {
         request.receivedBytes = (request.receivedBytes ?? 0) + params.dataLength
       }
-      if ((target.page ?? target.frame?.page)?.context.requestSizes === undefined) return
-      const sizes = request?.frame?.page.context.requestSizes?.get(request.hop)
+      const sizes = request === undefined ? undefined : sizesOf(state, request)
       if (sizes !== undefined && sizes.decoded !== undefined) {
         const length = Sizes.count(params.dataLength)
         sizes.decoded = Option.isSome(length)
@@ -932,10 +937,9 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       endAuthObligations(state, target, request, params.requestId, "cdp:Network.loadingFinished")
       // A request the next commit already ended stays failed
       if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
-      const sizes = request.frame?.page.context.requestSizes?.get(request.hop)
-      request.frame?.page.context.requestTiming?.get(request.hop)?.finish(params.timestamp)
-      request.frame?.page.context.requestTiming?.delete(request.hop)
-      request.frame?.page.context.requestSizes?.delete(request.hop)
+      const sizes = sizesOf(state, request)
+      timingOf(state, request)?.finish(params.timestamp)
+      dropCollectors(state, request)
       // Counted only for a response the network sent. For a held response, only its `ExtraInfo` says that, as a
       // 304 is the cache's: a load that finishes before it, as an image's or a small response's can, is reported
       // as the response is released, and counted only if that `ExtraInfo` came (`release`)

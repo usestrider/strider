@@ -46,7 +46,8 @@ when a redirect hop completed. Firefox uses each redirect hop's own request time
 The stock WebKit inspector omits timing on redirect responses, so all timing fields for those hops are `None`.
 Stock WebKit uses fetch start and native response-header start when available. Its ambiguous zero phases are
 unavailable, and its finish timestamp can fall back to when the inspector reports completion.
-Cache responses, reused connections, and worker requests without a page-attributed collector may lack phases.
+Cache responses and reused connections may lack phases. A worker's requests are timed in its context like a
+frame's, a service or shared worker's in the context it serves.
 Available cache timings describe browser-reported cache access, not a second transfer to the server. Cache reuse
 can also omit a second observable request entirely, as with memory-cached scripts; do not wait for a request event
 to prove cache reuse. Response source labels alone do not establish whether the server was contacted.

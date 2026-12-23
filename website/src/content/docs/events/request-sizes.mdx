@@ -64,9 +64,9 @@ can differ between protocols. Sums and differences use valid same-hop native cou
 headers, Content-Length, or decoded text.
 
 Redirect hops keep separate observations. Chromium and stock WebKit redirect totals are unavailable; Firefox
-can report completed redirect-hop counts. Cache, revalidation, routed responses, and
-worker requests without a page-attributed collector can leave fields unavailable. Cache reuse can also omit a
-second request event altogether. Neither absent events nor response source labels establish zero transfer.
+can report completed redirect-hop counts. Cache, revalidation, and routed responses can leave fields
+unavailable. A worker's requests are counted in its context like a frame's, a service or shared worker's in the
+context it serves. Cache reuse can also omit a second request event altogether. Neither absent events nor response source labels establish zero transfer.
 
 Pass the original retained request, or the request a [route](/docs/events/routes) handler was given, and its page
 or context. Copies, decoded requests, eviction, foreign targets,

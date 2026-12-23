@@ -65,6 +65,7 @@ import {
   dropUnroutedAuthPauses,
   endObligations,
   type Event,
+  forgetWorker,
   type FrameEntry,
   markRequestEventGap,
   type PageEntry,
@@ -74,6 +75,7 @@ import {
   requestScope,
   settlePendingLoss,
   settleWithoutWorkers,
+  sizesOf,
   type State,
   type TargetEntry,
   type WindowSize,
@@ -668,7 +670,7 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
     state.releasedWorkers.set(target.targetId, target)
     return
   }
-  state.workerContexts.delete(target)
+  forgetWorker(state, target)
   const page = target.kind === "page" ? target.page : undefined
   const why: L1Target.CloseReason | undefined = page === undefined
     ? undefined
@@ -705,7 +707,7 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
 /** A service worker Strider let go of has ended: its realm ends with it. */
 const workerDestroyed = (state: State, target: TargetEntry, why: L1Target.CloseReason) => {
   state.releasedWorkers.delete(target.targetId)
-  state.workerContexts.delete(target)
+  forgetWorker(state, target)
   for (const realm of Array.from(state.realms.values())) {
     if (realm.target === target) removeRealm(state, realm, why)
   }
@@ -716,7 +718,7 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
   // A resync cannot recover discarded chunks. Keep independent native totals, but never publish an undercount.
   for (const request of state.requests.values()) {
     if (request.target.session !== session && request.responder?.session !== session) continue
-    const sizes = request.frame?.page.context.requestSizes?.get(request.hop)
+    const sizes = sizesOf(state, request)
     if (sizes !== undefined) sizes.decoded = undefined
   }
   const target = state.targets.get(session)
