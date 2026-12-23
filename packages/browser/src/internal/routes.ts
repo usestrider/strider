@@ -427,8 +427,10 @@ const intercepted = (
 ): Route.Intercepted => {
   const adapter = owner.runtime.model.adapter
   const failed = bodyError(owner, pattern)
+  const request = changed?.seen ?? paused.request
+  owner.runtime.model.handedOut(request)
   const base = {
-    request: changed?.seen ?? paused.request,
+    request,
     // A body a change cleared is none, as a request without one has
     requestBody: changed !== undefined && Option.isSome(changed.body)
       ? Effect.succeed(Option.filter(changed.body, (bytes) => bytes.length > 0))

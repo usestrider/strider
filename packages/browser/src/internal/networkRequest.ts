@@ -483,19 +483,22 @@ const observation = <A>(
           diagnostics: Operation.diagnosticsNow()
         })
       )
-    const found = model.hop(request.hop)
-    if (Option.isNone(found) || found.value.request !== request) return yield* unavailable("notRetained")
+    // The hop's own request, or one this runtime handed a route for it; keyed by the hop's id from here on, which a
+    // route's request paused before its request event doesn't carry
+    const found = model.observedHop(request)
+    if (Option.isNone(found)) return yield* unavailable("notRetained")
     const hop = found.value
+    const id = hop.request.hop
     return yield* Effect.suspend(() => {
       // Validate ownership at the read, even when phase data was retained before the owner ended.
-      if (Option.getOrUndefined(model.hop(request.hop)) !== hop) return unavailable("notRetained")
+      if (Option.getOrUndefined(model.hop(id)) !== hop) return unavailable("notRetained")
       if (!ownsHop(owner, hop)) return unavailable("foreignTarget")
       if (
         Deferred.isDoneUnsafe(model.lost) || Deferred.isDoneUnsafe(owner.behind.entry.closed) ||
         Option.exists(hop.page, (page) => Deferred.isDoneUnsafe(page.closed)) ||
         Option.exists(hop.context, (context) => Deferred.isDoneUnsafe(context.closed))
       ) return unavailable("ownerLost")
-      const initiator = request.initiator
+      const initiator = hop.request.initiator
       if (initiator._tag === "Document") {
         const page = Option.getOrUndefined(hop.page)
         if (
@@ -515,7 +518,7 @@ const observation = <A>(
       const context = Option.getOrUndefined(hop.context)
       const store = context === undefined ? undefined : read(context)
       if (store === undefined) return unavailable(kind === "timing" ? "timingNotEnabled" : "sizesNotEnabled")
-      return Effect.succeed(store.get(request.hop) ?? empty())
+      return Effect.succeed(store.get(id) ?? empty())
     })
   }).pipe(Operation.named(`NetworkRequest.${kind}`, {
     attributes: {
@@ -722,21 +725,24 @@ export const failure = (
           diagnostics: Operation.diagnosticsNow()
         })
       )
-    const found = model.hop(request.hop)
-    if (Option.isNone(found) || found.value.request !== request) return yield* unavailable("notRetained")
+    // The hop's own request, or one this runtime handed a route for it; keyed by the hop's id from here on, which a
+    // route's request paused before its request event doesn't carry
+    const found = model.observedHop(request)
+    if (Option.isNone(found)) return yield* unavailable("notRetained")
     const hop = found.value
+    const id = hop.request.hop
     const polled = yield* Deferred.poll(hop.end)
     return yield* Effect.suspend(() => {
       // Validate after polling, before reading the captured terminal value. In particular, the fold's
       // synthetic disconnect failure is cleanup evidence, not a browser-reported network failure.
-      if (Option.getOrUndefined(model.hop(request.hop)) !== hop) return unavailable("notRetained")
+      if (Option.getOrUndefined(model.hop(id)) !== hop) return unavailable("notRetained")
       if (!ownsHop(owner, hop)) return unavailable("foreignTarget")
       if (
         Deferred.isDoneUnsafe(model.lost) || Deferred.isDoneUnsafe(owner.behind.entry.closed) ||
         Option.exists(hop.page, (page) => Deferred.isDoneUnsafe(page.closed)) ||
         Option.exists(hop.context, (context) => Deferred.isDoneUnsafe(context.closed))
       ) return unavailable("ownerLost")
-      const initiator = request.initiator
+      const initiator = hop.request.initiator
       if (initiator._tag === "Document") {
         const page = Option.getOrUndefined(hop.page)
         if (
@@ -809,15 +815,18 @@ export const redirects: (
           current._tag === "Page"
             ? Option.exists(hop.page, (page) => page === current.behind.entry)
             : Option.exists(hop.context, (context) => context === current.behind.entry)
-        const source = runtime.model.hop(request.hop)
-        if (Option.isNone(source)) return yield* fail("evicted")
-        if (source.value.request !== request) return yield* fail("unavailable")
+        if (Option.isNone(runtime.model.hop(request.hop))) return yield* fail("evicted")
+        // The hop's own request, or one this runtime handed a route for it; its neighbors are found from the hop's
+        // id, which a route's request paused before its request event doesn't carry
+        const source = runtime.model.observedHop(request)
+        if (Option.isNone(source)) return yield* fail("unavailable")
         if (!owned(source.value)) return yield* fail("foreignTarget")
-        const separator = request.hop.lastIndexOf(".")
-        const ordinal = ids.redirectsOf(request.hop)
+        const id = source.value.request.hop
+        const separator = id.lastIndexOf(".")
+        const ordinal = ids.redirectsOf(id)
         if (direction === -1 && ordinal === 0) return Option.none()
         const adjacent = runtime.model.hop(
-          ids.hop(request.hop.slice(0, separator) as NetworkRequest.Id, ordinal + direction)
+          ids.hop(id.slice(0, separator) as NetworkRequest.Id, ordinal + direction)
         )
         if (Option.isSome(adjacent)) {
           if (!owned(adjacent.value)) return yield* fail("foreignTarget")
@@ -832,12 +841,13 @@ export const redirects: (
         const response = (yield* source.value.state.get).response
         if (Option.isNone(response)) return yield* fail("unavailable")
         if ([301, 302, 303, 307, 308].includes(response.value.status)) {
-          const navigation = request.initiator._tag === "Document" ? request.initiator.navigation : Option.none()
+          const initiator = source.value.request.initiator
+          const navigation = initiator._tag === "Document" ? initiator.navigation : Option.none()
           if (Option.isSome(navigation) && Option.isSome(source.value.page)) {
             const channel = source.value.page.value.events.navigation
             const ended = channel.entries.find(({ value }) => value.navigation === navigation.value)
             if (
-              ended?.value.outcome._tag === "Committed" && Option.contains(ended.value.outcome.response, request.hop)
+              ended?.value.outcome._tag === "Committed" && Option.contains(ended.value.outcome.response, id)
             ) {
               return Option.none()
             }

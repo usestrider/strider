@@ -61,7 +61,8 @@ commits, with `net::ERR_ABORTED` and `canceled` `Some(true)`.
 
 ## Observation lifetime
 
-Pass the original request object and the page or context that observed it. The connection's existing index keeps
+Pass the original request object, or the request a [route](/docs/events/routes) handler was given, and the page
+or context that observed it. The connection's existing index keeps
 at most 1000 request hops, dropping completed hops first; this read adds no retention or browser instrumentation.
 
 An observation that is missing, evicted, copied, or decoded fails with `RequestError`, whose reason is

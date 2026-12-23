@@ -531,5 +531,65 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
           )
           assert.deepStrictEqual(statuses, served.sent().map(([kind, status]) => [kind, status, "network"]))
         }).pipe(Effect.scoped), 60_000)
+
+      it.effect(
+        "accepts a route handler's request for timing, sizes, failure and redirect links",
+        () =>
+          Effect.gen(function*() {
+            const server = http.createServer((request, response) => {
+              if (request.url === "/routed-redirect") {
+                response.writeHead(302, { location: "/routed-target", "cache-control": "no-store" })
+                response.end()
+              } else {
+                response.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" })
+                response.end(request.url === "/routed-target" ? "routed" : "<title>routed</title>")
+              }
+            })
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                server.closeAllConnections()
+                server.close()
+              })
+            )
+            yield* Effect.promise(() => new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve)))
+            const address = server.address()
+            assert(address !== null && typeof address !== "string")
+            const origin = `http://127.0.0.1:${address.port}`
+            const context = yield* Browser.newContext({ requestTiming: true, requestSizes: true })
+            const page = yield* context.newPage
+            yield* page.goto(origin)
+            const kept = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+            yield* page.route(
+              `${origin}/routed-redirect`,
+              ({ request }) => Deferred.succeed(kept, request).pipe(Effect.andThen(Route.continue))
+            )
+            const firstSent = yield* NetworkRequest.next(page, { url: `${origin}/routed-redirect` })
+            const lastSent = yield* NetworkRequest.next(page, { url: `${origin}/routed-target` })
+            const fetched = yield* page.evaluateInMainWorld(async () => (await fetch("/routed-redirect")).text())
+            assert.strictEqual(fetched, "routed")
+            const first = yield* firstSent
+            const last = yield* lastSent
+            yield* ended(page, first)
+            yield* ended(page, last)
+            const routed = yield* Deferred.await(kept)
+            assert.strictEqual(routed.hop, first.hop)
+            assert.deepStrictEqual(
+              yield* NetworkRequest.timing(page, routed),
+              yield* NetworkRequest.timing(page, first),
+              "timing"
+            )
+            assert.deepStrictEqual(
+              yield* NetworkRequest.sizes(page, routed),
+              yield* NetworkRequest.sizes(page, first),
+              "sizes"
+            )
+            assert.deepStrictEqual(yield* NetworkRequest.failure(page, routed), Option.none(), "failure")
+            const links = yield* NetworkRequest.redirects(page)
+            assert.deepStrictEqual(yield* links.from(routed), Option.none(), "from")
+            assert.strictEqual(Option.getOrThrow(yield* links.to(routed)).hop, last.hop, "to")
+            assert.strictEqual(Option.getOrThrow(yield* links.from(last)).hop, first.hop)
+          }).pipe(Effect.scoped),
+        60_000
+      )
     })
   })

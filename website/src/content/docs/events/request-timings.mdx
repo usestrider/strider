@@ -52,7 +52,8 @@ can also omit a second observable request entirely, as with memory-cached script
 to prove cache reuse. Response source labels alone do not establish whether the server was contacted.
 Unknown origins leave dependent timings unavailable. These native timings do not change [HAR recordings](/docs/tools/recordings).
 
-Pass the original request instance and its page or context. The connection retains at most 1000 hops, dropping
+Pass the original request instance, or the request a [route](/docs/events/routes) handler was given, and its page
+or context. The connection retains at most 1000 hops, dropping
 finished hops first. Copied or decoded requests, eviction, foreign targets, and loss of the owning page, context,
 frame, worker, or connection refuse with `NetworkRequest.RequestError` / `RequestUnavailable`. A context that did
 not opt in refuses with `timingNotEnabled`. Request history does not pin timing data. Save the returned `Timing`

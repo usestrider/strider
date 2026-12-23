@@ -768,6 +768,17 @@ export interface Model {
    * that event: done with the hop as the event folds it, or with why the event won't come.
    */
   readonly issuedHop: (hop: NetworkRequest.HopId) => Option.Option<Deferred.Deferred<IssuedHop>>
+  /**
+   * Records a request this runtime handed a route handler for a hop, so the reads of a retained hop accept it as an
+   * observation of that hop: the pause's own request, or the one a route sees after an earlier route changed it.
+   */
+  readonly handedOut: (request: NetworkRequest.NetworkRequest) => void
+  /**
+   * The hop a request observes while the model keeps it: the hop whose own request it is, or the hop a request
+   * recorded by `handedOut` names, through the hop a provisional id was adopted onto. `None` for a copy, a request
+   * another runtime made, or a hop the model no longer keeps.
+   */
+  readonly observedHop: (request: NetworkRequest.NetworkRequest) => Option.Option<HopEntry>
   /** Ends when the connection does. */
   readonly lost: Deferred.Deferred<void>
 
@@ -959,6 +970,8 @@ export const make = Effect.fnUntraced(function*() {
         response: fold.response,
         hop: fold.hop,
         issuedHop: fold.issuedHop,
+        handedOut: fold.handedOut,
+        observedHop: fold.observedHop,
         lost: fold.lost,
         context: (id) => fold.context(id, false),
         createdContext: (id) => fold.context(id, false, true),
