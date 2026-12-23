@@ -285,9 +285,13 @@ after resizing, on Chromium earlier than 160.
 **Cross-site frames render only in view,** so actions scroll each iframe into view first.
 
 **A service worker ends once nothing can use it.** Chromium keeps a worker running while a debugger is attached,
-so Strider lets go of a service worker once it is unregistered or replaced by a newer version, and its [`closed`](/docs/api/browser/BrowserWorker#ObservedBrowserWorker.closed) completes when Chromium ends it. A
-worker that still controls a page runs until that page leaves it. A classic worker with a top-level
-`function serviceWorker()` declaration overwrites `self.serviceWorker` before Strider's pre-script pause, and a
+so Strider lets go of a service worker once it is unregistered or replaced by a newer version, and its
+[`closed`](/docs/api/browser/BrowserWorker#ObservedBrowserWorker.closed) completes when Chromium ends it. A worker that
+still controls a page runs until that page leaves it. A service worker Strider is attached to doesn't stop for being
+idle, since Chromium turns its idle timeout off while a debugger is attached. To test a worker's restart, stop it with
+`ServiceWorker.stopWorker` through [the raw protocol](#the-raw-protocol), with the `versionId` that
+`ServiceWorker.workerVersionUpdated` reports; the worker that starts again keeps its context's routes. A classic worker
+with a top-level `function serviceWorker()` declaration overwrites `self.serviceWorker` before Strider's pre-script pause, and a
 worker that already existed when Strider connected to its browser—running, or held by another debugging client—gets
 Strider's `statechange` listener without a pause. Strider adds it as soon as it connects, at whatever point the
 worker's script has reached, even while that client has its top level paused; if the worker has no version yet,
