@@ -468,6 +468,27 @@ describe("Route.fromHar", () => {
       assert.strictEqual(bodyText(stored), "stored")
     }).pipe(Effect.provide(NodeServices.layer)))
 
+  // On POSIX a backslash is an ordinary filename character, so the HAR's directory is the one before its last slash
+  it.effect.skipIf(process.platform === "win32")(
+    "reads a plain HAR's files beside it when its POSIX filename holds a literal backslash",
+    () =>
+      Effect.gen(function*() {
+        fs.mkdirSync(path.join(directory, "backslash"))
+        write("backslash/logo.png", new Uint8Array([4, 5, 6]))
+        const logo = entry("GET", "https://shop.example.com/logo.png", { status: 200 })
+        const file = write(
+          "backslash/x\\y.har",
+          harOf([{
+            ...logo,
+            response: { ...logo.response, content: { size: 3, mimeType: "image/png", _file: "logo.png" } }
+          }])
+        )
+        const handler = yield* Route.fromHar(file)
+        const answered = fulfilled(yield* handler(paused("GET", "https://shop.example.com/logo.png")))
+        assert.deepStrictEqual(answered.body._tag === "Uint8Array" ? Array.from(answered.body.body) : [], [4, 5, 6])
+      }).pipe(Effect.provide(NodeServices.layer))
+  )
+
   it.effect("fails as it is made, naming the file, for a _file outside the HAR's directory or missing", () =>
     Effect.gen(function*() {
       fs.mkdirSync(path.join(directory, "escapes"), { recursive: true })

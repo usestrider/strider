@@ -5032,6 +5032,177 @@ i::before {
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Go"])
           }), timeout)
 
+        it.effect("aria-placeholder names a text field", () =>
+          Effect.gen(function*() {
+            const fields = ["text", "password", "number", "search", "tel", "email", "url"]
+              .map((type) =>
+                `<input data-t type="${type}" aria-placeholder="H">`
+              ).join("")
+            const { send } = yield* open(backend, `${fields}<textarea data-t aria-placeholder="H"></textarea>`)
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["H", "H", "H", "H", "H", "H", "H", "H"])
+          }), timeout)
+
+        it.effect("aria-placeholder comes after title and a non-empty placeholder", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<input data-t title="T" aria-placeholder="H"><input data-t placeholder="P" aria-placeholder="H">
+<input data-t aria-label="L" aria-placeholder="H"><input data-t placeholder="" aria-placeholder="H">
+<input data-t placeholder=" " aria-placeholder="H"><input data-t title=" " aria-placeholder="H">
+<input data-t placeholder="&#10;" aria-placeholder="H"><input data-t placeholder="a&#10;b" aria-placeholder="H">`
+            )
+            assert.deepStrictEqual(
+              namesOf(yield* send(marked)).map((name) =>
+                name.trim()
+              ),
+              ["T", "P", "L", "H", "", "H", "H", "ab"]
+            )
+          }), timeout)
+
+        it.effect("neither placeholder names a control that isn't a text field", () =>
+          Effect.gen(function*() {
+            const hints = `placeholder="P" aria-placeholder="H"`
+            const inputs = ["checkbox", "radio", "date", "range", "color", "button"]
+              .map((type) =>
+                `<input data-t type="${type}" ${hints}>`
+              ).join("")
+            const { send } = yield* open(
+              backend,
+              `${inputs}<select data-t ${hints}><option>One</option></select><input data-t type="image" ${hints}>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", "", "", "", "", "", "", "Submit"])
+          }), timeout)
+
+        it.effect("aria-placeholder names a text box that isn't a native field, before its title", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div data-t role="textbox" aria-placeholder="H"></div><div data-t role="searchbox" aria-placeholder="H"></div>
+<div data-t contenteditable aria-placeholder="H"></div><div data-t role="combobox" aria-placeholder="H"></div>
+<div data-t contenteditable role="textbox" title="T" aria-placeholder="H"></div>
+<div data-t contenteditable role="paragraph" title="T" aria-placeholder="H"></div>
+<button data-t>a <span contenteditable aria-placeholder="H">x</span> b</button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["H", "H", "H", "", "H", "H", "a x b"])
+          }), timeout)
+
+        it.effect("an explicitly editable element takes its hint even inside an editor or with another role", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div data-t contenteditable role="button" aria-placeholder="H" title="T">value</div>
+<div data-t contenteditable role="generic" aria-placeholder="H" title="T"></div>
+<div contenteditable><div data-t contenteditable aria-placeholder="H" title="T"></div>
+<div data-t aria-placeholder="H"></div></div>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["H", "H", "H", ""])
+          }), timeout)
+
+        it.effect("a whitespace-only aria-placeholder leaves a text box's title for its description", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<div data-t role="textbox" aria-placeholder=" " title="T"></div>`)
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [{ ...role("textbox", text("", true)), description: text("T", true) }]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("an editor gives its text to another element that references it and keeps its own hint", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div data-t contenteditable id="editor" aria-placeholder="Hint" title="Tip">Value</div>
+<button data-t aria-labelledby="editor">Fallback</button><input aria-describedby="editor">
+<div contenteditable id="empty" aria-placeholder="Hint" title="Tip"></div>
+<button data-t aria-labelledby="empty">Fallback</button>
+<div data-t contenteditable id="self" aria-labelledby="self suffix" aria-placeholder="Hint">Value</div>
+<span id="suffix">Suffix</span>
+<div contenteditable id="no-hint" title="Tip"></div><button data-t aria-labelledby="no-hint">Fallback</button>
+<div role="textbox" id="textbox" title="Tip"></div><button data-t aria-labelledby="textbox">Fallback</button>
+<div id="plain" title="Tip"></div><button data-t aria-labelledby="plain">Fallback</button>
+<button data-t>A<span contenteditable aria-placeholder="Hint" title="Tip"></span>B</button>
+<div data-t role="textbox" id="labelled" aria-labelledby="labelled suffix" aria-label="Editor label"
+  aria-placeholder="Hint">Value</div>
+<button data-t aria-labelledby="labelled">Fallback</button><input aria-describedby="labelled">
+<button data-t><span contenteditable id="with-hidden">A<span hidden>X</span></span></button>
+<button data-t aria-labelledby="with-hidden">Fallback</button>
+<button data-t><span role="textbox">A<span hidden>X</span></span></button>
+<button data-t><span contenteditable aria-labelledby="suffix">A</span></button>
+<span contenteditable role="slider" aria-valuenow="42" id="editable-slider">A</span>
+<button data-t aria-labelledby="editable-slider">Fallback</button>
+<button data-t><span contenteditable aria-label="Own">A</span></button>
+<button data-t><span contenteditable role="img" id="editable-img">A<span hidden>X</span></span></button>
+<button data-t aria-labelledby="editable-img">Fallback</button>
+<svg><text id="svg-editor" role="textbox">aBc<tspan display="none">X</tspan></text></svg>
+<button data-t aria-labelledby="svg-editor">Fallback</button>
+<svg><text role="textbox" id="title">a<title>tip</title>b</text></svg>
+<button data-t aria-labelledby="title">Fallback</button>`
+            )
+            const names = namesOf(yield* send(marked))
+            const descriptions = count(
+              yield* send({
+                op: "count",
+                steps: [{ ...role("textbox"), description: text("Value", true) }]
+              })
+            )
+            assert.deepStrictEqual({ names, descriptions }, {
+              names: [
+                "Hint",
+                "Value",
+                "Fallback",
+                "Hint Suffix",
+                "Fallback",
+                "Fallback",
+                "Tip",
+                "AB",
+                "Editor label Suffix",
+                "Value",
+                "A",
+                "A",
+                "A",
+                "A",
+                "A",
+                "A",
+                "A",
+                "A",
+                "aBc",
+                "ab"
+              ],
+              descriptions: 2
+            })
+          }), timeout)
+
+        it.effect("snapshots and name assertions use the exposed name for editable paragraphs", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div contenteditable><div id="nested" contenteditable role="paragraph" title="Tip">Value</div>
+</div>
+<img id="image" contenteditable role="paragraph" alt="Alt" aria-placeholder="Hint"
+src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
+            )
+            const names = []
+            for (const [selector, expected] of [["#nested", ""], ["#image", "Hint"]] as const) {
+              const steps = [{ _tag: "Css", selector }] as const
+              const snapshot = yield* send({ op: "snapshot", steps, interactivity: false, depth: null })
+              assert(snapshot._tag === "Snapshot")
+              const check = yield* send({
+                op: "expect",
+                steps,
+                cap: 0,
+                expectation: { _tag: "AccessibleName", expected: text(expected, true), ignoreCase: false }
+              })
+              assert(check._tag === "Expected")
+              names.push([snapshot.root.name._tag === "None" ? "" : snapshot.root.name.value, check.observed])
+            }
+            assert.deepStrictEqual(names, [["", ""], ["Hint", "Hint"]])
+          }), timeout)
+
         it.effect("an implicit generic role takes an author's name, and an explicit one doesn't", () =>
           Effect.gen(function*() {
             const { send } = yield* open(

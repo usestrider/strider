@@ -83,7 +83,8 @@ A busy document may retain listeners until it executes the queued release or end
 
 - **Every tool names its page.** There's no current tab. Pages are named when created (`p1`, `p2`, or the model's
   name) or when first seen, as a popup is.
-- **A target is a ref or a locator:** `e12` from the page's latest snapshot, or `role=button[name="Save"]`,
+- **A target is a ref or a locator:** `e12` from the page's latest snapshot, or `f2e12` for an element inside a
+  frame, or `role=button[name="Save"]`,
   `text="Add to cart"`, `label=Email`, `testid=cart`, `css=…`. A ref from another page's snapshot is refused.
 - **Waits for later events are explicit.** `next` subscribes and `await` collects; `expect` waits for a condition.
   Action tools do not add a wait for later page events, but they await browser/protocol completion, which can

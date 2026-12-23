@@ -3,7 +3,7 @@
  * name: a case runs where the backend has what it needs, and checks the refusal where it hasn't.
  */
 import { assert } from "@effect/vitest"
-import { Browser, type ConsoleMessage } from "@usestrider/browser"
+import { Browser, type ConsoleMessage, Target } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 
@@ -172,6 +172,17 @@ export const workerFetchesBypassCache: Readonly<Record<"Chromium" | "Firefox" | 
   Chromium: true,
   Firefox: false,
   WebKit: true
+}
+
+/**
+ * The reason a running dedicated worker ends with when its page closes itself (`window.close()`): the page's own,
+ * `PageClosed { by: "script" }`, except on Chromium, which detaches the worker before anything on the wire says the
+ * page is closing, so the worker ends as `RealmDestroyed`.
+ */
+export const workerEndsWithSelfClosedPage: Readonly<Record<"Chromium" | "Firefox" | "WebKit", Target.CloseReason>> = {
+  Chromium: new Target.RealmDestroyed({}),
+  Firefox: new Target.PageClosed({ by: "script" }),
+  WebKit: new Target.PageClosed({ by: "script" })
 }
 
 /** Whether dedicated-worker requests name the worker's realm. Firefox reports the starting document. */

@@ -108,7 +108,7 @@ describe("HarLog.text", () => {
         Stream.mapError((error): Recordings.WriteFailure => ({ path: "", hint: error.message }))
       )
       yield* Recordings.writeStream(
-        { fileSystem: Option.some(fs) } as Runtime.Runtime,
+        { fileSystem: Option.some(fs), path: Option.none() } as Runtime.Runtime,
         "/recording.har" as FilePath.Local,
         text
       )

@@ -67,6 +67,7 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
   apply: (session, method, params, received) =>
     Effect.suspend(() => {
       const event = State.eventOf(state, session)
+      state.applying = received
       if (event.target !== undefined && event.worker === undefined) {
         if (FrameDiscovery.hold(event.state, event.target, method, params, received)) {
           return state.buffer.flush
@@ -76,9 +77,9 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
       return state.buffer.flush
     }),
   lost: (session) => Effect.sync(() => Targets.lostEvent(State.eventOf(state, session))),
-  ended: (session, reason) =>
+  ended: (session, reason, received) =>
     Effect.suspend(() => {
-      Targets.endedEvent(State.eventOf(state, session), reason)
+      Targets.endedEvent(State.eventOf(state, session), reason, received)
       return state.buffer.flush
     })
 })

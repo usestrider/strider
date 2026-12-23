@@ -3004,12 +3004,46 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return content + (renders ? cssContent(element, "::after", hidden) ?? "" : "")
   }
 
+  /**
+   * The text an element renders, by the rules an HTML element's `innerText` follows, for an element that has no
+   * `innerText`, such as an SVG or MathML text box: its text content when it isn't rendered itself, else the text, as
+   * written, of its descendants that are rendered and visible, so not what an SVG `title` holds. `aria-hidden`
+   * descendants stay in, as they do in `innerText`.
+   */
+  const editorText = (element: Element): string => {
+    const rendered = (each: Element): boolean =>
+      dom.getClientRects(each).length > 0 || getComputedStyle(each).display === "contents"
+    if (!rendered(element)) return dom.textContent(element) ?? ""
+    let text = ""
+    const walk = (parent: Element): void => {
+      const visible = getComputedStyle(parent).visibility === "visible"
+      for (const node of Array.from(dom.childNodes(parent))) {
+        if (node instanceof Element) {
+          if (rendered(node)) walk(node)
+        } else if (node instanceof Text && visible) text += dom.textContent(node) ?? ""
+      }
+    }
+    walk(element)
+    return text
+  }
+
   const nameOfElementValue = (element: Element, context: NameContext): string => {
     if (context.visited.has(element)) return ""
     // 2A: hidden, unless asked for or in a traversal from a hidden reference
     if (!context.includeHidden && !context.hiddenReference && hiddenFromAccessibility(element)) {
       context.visited.add(element)
       return ""
+    }
+    // An editor inside another element's name, reached as a descendant or through a reference, gives the text it
+    // renders, as Chromium gives it: ahead of its own aria-labelledby, aria-label and any range value, whatever its
+    // role, and without the names of its children or its hidden descendants, unless it isn't rendered itself, when
+    // it gives all its text, as innerText does. Only the element whose name is being computed is exempt, even when
+    // its aria-labelledby names itself.
+    if (element !== nameRoot && hintNamesFirst(element)) {
+      context.visited.add(element)
+      const value = element instanceof HTMLElement ? dom.innerText(element) : editorText(element)
+      if (value.trim() !== "") context.contribution.fieldContent = true
+      return value
     }
     // 2B: aria-labelledby, not followed twice
     if (!context.labelledBy) {
@@ -3030,9 +3064,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     // Marked only now, so an element whose aria-labelledby names itself still reaches its own aria-label
     context.visited.add(element)
     const role = roleOf(element)
-    // 2E: an embedded control inside another element's name contributes its value, unless it names itself
-    const namesItself = referencedElements(element, "aria-labelledby").includes(element)
-    if (context.embedded !== "self" && !namesItself && embeddedControlRole(role)) {
+    // 2E: an embedded control inside another element's name, reached as a descendant or through a reference,
+    // contributes its value. Only the element whose name is being computed is exempt, even when its
+    // aria-labelledby names itself.
+    if (element !== nameRoot && embeddedControlRole(role)) {
       const value = embeddedValue(element, role, context)
       if (value.trim() !== "") context.contribution.fieldContent = true
       return value
@@ -3051,6 +3086,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         return native
       }
     }
+    // A text box that isn't a native field, such as a rich text editor, is named by its aria-placeholder, even one of
+    // whitespace, before its content and title, as Chromium names it. Only its own name: inside another element's
+    // name, it has given the text it renders. It records no source, so the title stays the description.
+    const hint = dom.getAttribute(element, "aria-placeholder") ?? ""
+    if (hint !== "" && element === nameRoot && hintNamesFirst(element)) return hint
     // 2F: name from content. In the target's own content, only a descendant whose role allows it.
     const fromContent = context.embedded === "reference" ||
       (role !== null && NAME_FROM_CONTENT.has(role)) ||
@@ -3080,11 +3120,31 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (inField(element)) context.contribution.fieldContent = true
       return "Submit"
     }
-    const placeholder = dom.getAttribute(element, "placeholder") ?? ""
-    if ((element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) && placeholder.trim() !== "") {
-      return placeholder
-    }
-    return ""
+    // Only a text field takes a placeholder: a non-empty placeholder attribute, even one of whitespace, without the
+    // line breaks HTML strips from it, then aria-placeholder
+    if (!typed(element)) return ""
+    const placeholder = (dom.getAttribute(element, "placeholder") ?? "").replace(/[\r\n]/g, "")
+    if (placeholder !== "") return placeholder
+    return hint.trim() !== "" ? hint : ""
+  }
+
+  /**
+   * Whether an element is a text box other than a native field, named by its aria-placeholder before its content and
+   * title: one whose explicit role is textbox or searchbox, or one made editable by its own `contenteditable`
+   * attribute, whatever its role. An element that only inherits editability from an ancestor isn't one.
+   */
+  const hintNamesFirst = (element: Element): boolean => {
+    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) return false
+    const explicit = explicitRole(element)
+    return explicit === "textbox" || explicit === "searchbox" || ownlyEditable(element)
+  }
+
+  const EDITABLE_VALUES = new Set(["", "true", "plaintext-only"])
+
+  /** Whether an element is editable through a valid `contenteditable` attribute of its own. */
+  const ownlyEditable = (element: Element): boolean => {
+    const value = dom.getAttribute(element, "contenteditable")
+    return value !== null && EDITABLE_VALUES.has(asciiLowercase(value)) && contentEditable(element)
   }
 
   /** The context for a native label, legend or caption: a reference, hidden if it or an enclosing one is. */
@@ -3170,6 +3230,16 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const prohibitsName = (element: Element, role: string | null): boolean =>
     role !== null && NAME_PROHIBITED.has(role) && (role !== "generic" || explicitRole(element) === "generic")
 
+  /**
+   * The name of an element whose role prohibits one: a text box that isn't a native field, such as an editable
+   * paragraph, is still named by a non-empty aria-placeholder, as Chromium names it, and by nothing else.
+   */
+  const prohibitedName = (element: Element, includeHidden: boolean): string => {
+    if (!includeHidden && hiddenFromAccessibility(element)) return ""
+    const hint = dom.getAttribute(element, "aria-placeholder") ?? ""
+    return hint !== "" && hintNamesFirst(element) ? flatString(hint) : ""
+  }
+
   /** An element's accessible name, as a flat string. With `includeHidden`, hidden descendants count too. */
   const accessibleName = (element: Element, includeHidden: boolean): string => {
     const cache = includeHidden ? hiddenNameCache : nameCache
@@ -3182,7 +3252,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     let name: string
     try {
       // This restriction is on the root, not on descendants or references contributing to another element's name.
-      name = prohibitsName(element, role) ? "" : flatString(
+      name = prohibitsName(element, role) ? prohibitedName(element, includeHidden) : flatString(
         nameOfElement(element, {
           visited: new Set(),
           labelledBy: false,

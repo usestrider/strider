@@ -3,8 +3,8 @@
  * parameters, results and failures, and failure mode `"return"`, so a failure reaches the model as data.
  *
  * Every page tool names its page. Every result is the call's outcome and a digest, `sinceLast`: what the event
- * logs recorded since the previous call. A target is a ref from the page's latest snapshot (`e12`), or a
- * locator string that maps to one query: `role=button[name="Save"]`, `text="Add to cart"`, `label=Email`,
+ * logs recorded since the previous call. A target is a ref from the page's latest snapshot (`e12`, or `f2e12` inside a
+ * frame), or a locator string that maps to one query: `role=button[name="Save"]`, `text="Add to cart"`, `label=Email`,
  * `testid=cart`, `css=…`.
  */
 import * as Tool from "effect/ai/Tool"
@@ -27,13 +27,16 @@ const PageName = Schema.String.annotate({ description: "The page, by the name `p
 // The tools that act bring their page to the front first, as a person would
 const front = " Brings the page to the front first."
 
-/** A ref, as a target names one: `e` and a number, decoded to a `Snapshot.RefId`. */
-export const Ref = Snapshot.RefId.pipe(Schema.check(Schema.isPattern(/^e\d+$/)))
+/**
+ * A ref, as a target names one: `e` and a number, after `f` and a number for an element inside a frame, decoded to a
+ * `Snapshot.RefId`.
+ */
+export const Ref = Snapshot.RefId.pipe(Schema.check(Schema.isPattern(/^(f\d+)?e\d+$/)))
 
 /** A target: a ref, which is checked against the page's latest snapshot, or a locator string. */
 const Target = Schema.Union([Ref, Schema.String]).annotate({
   description:
-    "A ref from the page's latest snapshot (e12), or role=button[name=\"Save\"], text=\"Add to cart\", label=Email, testid=cart, or css=…"
+    "A ref from the page's latest snapshot (e12, or f2e12 inside a frame), or role=button[name=\"Save\"], text=\"Add to cart\", label=Email, testid=cart, or css=…"
 })
 
 const Digest = Schema.Array(Schema.String).annotate({
