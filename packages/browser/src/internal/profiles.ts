@@ -19,6 +19,10 @@ export type Profile = "stock" | "automation" | "concurrent"
  *   drop the page's `Origin` on a cross-origin redirect's hop (DevTools' interceptor removes the header the CORS
  *   loader sets on the hop, and nothing sets it again), so a page with a route would send a redirected request
  *   without it. Chromium 157 fixes it upstream (chromium/chromium@79620941b27a); remove the switch on that roll.
+ *   It turns off HttpsUpgrades, which rewrites a navigation to `http://` on a public host into `https://` before
+ *   the request goes out (loopback and IP hosts are exempt), so a page's route on the `http:` URL never sees it
+ *   and the page lands on another origin. Off, Chromium keeps `http://` navigations on HTTP, as Firefox and WebKit
+ *   do, and a restored storage state's plain-HTTP origin is the one its pages load.
  * - `concurrent` includes all automation settings and adds the throttling switches for many pages at once.
  *   Pages can observe those (timer cadence, background rendering), so they are opt-in.
  */
@@ -37,7 +41,7 @@ const chromiumAutomation: ReadonlyArray<string> = [
   "--disable-hang-monitor",
   "--disable-prompt-on-repost",
   "--disable-component-extensions-with-background-pages",
-  "--disable-features=Translate,MediaRouter,DialMediaRouteProvider,OptimizationHints,AutofillServerCommunication,AvoidCorsURLLoaderRestartOnRedirect",
+  "--disable-features=Translate,MediaRouter,DialMediaRouteProvider,OptimizationHints,AutofillServerCommunication,AvoidCorsURLLoaderRestartOnRedirect,HttpsUpgrades",
   "--metrics-recording-only",
   "--password-store=basic",
   "--use-mock-keychain"

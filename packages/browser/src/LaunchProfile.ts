@@ -47,6 +47,10 @@ export const stock: LaunchProfile = new LaunchProfile({
  *   shrinks the page area.
  * - Chromium turns off `AvoidCorsURLLoaderRestartOnRedirect`. Chromium 155 and 156 otherwise send a cross-origin
  *   redirect's hop without the page's `Origin` header while a page has a route. `stock` leaves the feature on.
+ * - Chromium turns off `HttpsUpgrades`, so a navigation to `http://` on a public host stays on HTTP, as in Firefox
+ *   and WebKit, and a route on its `http:` URL answers it. `stock` leaves the feature on: Chromium loads such a URL
+ *   over HTTPS, a route on the `http:` URL doesn't see the request, and restoring or exporting a storage state's
+ *   plain-HTTP origin on a public host fails.
  * - Firefox's new-tab preloading is off, preventing hidden new-tab browsers from being loaded and announced as pages.
  * - Firefox's JSON viewer is off, which a page can tell: a JSON response's document is the JSON as served, as in
  *   Chromium and WebKit, not the viewer's page.

@@ -1070,6 +1070,20 @@ const seedLeafIn = (
 }
 
 /**
+ * The failure of a seed page whose top-level document loaded at another origin than `requested`'s, as when Chromium's
+ * HTTPS-Upgrades loads a public host's `http:` URL over HTTPS: its storage is another origin's, so the seed fails
+ * rather than writing or reading it. `undefined` when the page is closed or at the requested origin.
+ */
+const elsewhere = (state: Model.PageState, requested: string): Error | undefined => {
+  if (state.status._tag !== "Open") return undefined
+  const actual = state.status.url
+  if (URL.parse(actual)?.origin === URL.parse(requested)?.origin) return undefined
+  return new Error(
+    `the page asked for ${requested} loaded ${actual}, another origin, so its storage isn't the requested origin's`
+  )
+}
+
+/**
  * Navigates a seed page to a document of `origin`, which the seed page's single route fulfills, and returns it: the
  * origin itself, or for a partition the last of frames nested down a chain of ancestor origins (resolved directly
  * from `entry.state.frames` without running the page query engine).
@@ -1106,6 +1120,8 @@ const seedDocument = Effect.fnUntraced(function*<E>(
         )
       }
       yield* page.goto(urls[0]!, { waitUntil: "load" }).pipe(Effect.mapError(fail))
+      const landed = elsewhere(entry.state.getUnsafe(), urls[0]!)
+      if (landed !== undefined) return yield* Effect.fail(fail(landed))
       const immediate = seedLeafIn(entry, entry.state.getUnsafe(), normalizedUrls)
       const resolved = immediate !== undefined
         ? Option.some(immediate)
@@ -1123,8 +1139,11 @@ const seedDocument = Effect.fnUntraced(function*<E>(
     const seedUrl = `${origin.origin}${seedPath}/${path}`
     responses.set(normalizeUrl(seedUrl), "<!DOCTYPE html><title>storage state</title>")
     yield* page.goto(seedUrl, { waitUntil: "load" }).pipe(Effect.mapError(fail))
-    const state = (yield* entry.state.get).status
+    const current = yield* entry.state.get
+    const state = current.status
     if (state._tag !== "Open") return yield* Effect.fail(fail(new Error("the page closed")))
+    const landed = elsewhere(current, seedUrl)
+    if (landed !== undefined) return yield* Effect.fail(fail(landed))
     return state.document.id
   }).pipe(Effect.ensuring(Effect.sync(() => responses.clear())))
 })
