@@ -1507,6 +1507,65 @@ export const streamOwner = (state: State, target: TargetEntry): PageEntry | Cont
 /** A service or shared worker: a worker with no page, whose declarations are its context's. */
 export const pageless = (target: TargetEntry) => target.kind === "service_worker" || target.kind === "shared_worker"
 
+/**
+ * The owner a worker's request timing and sizes are kept under in its context, which no navigable id can equal
+ * (navigable ids are `N` and a number), so ending the worker drops only its own.
+ */
+export const workerCollectorOwner = (target: TargetEntry) => `worker:${target.targetId}`
+
+/**
+ * The context whose request timing and sizes a request is kept in, with the owner whose end drops them: its frame's
+ * page's context, under the frame's navigable, or for a worker's request, which has no frame, the worker's context,
+ * its page's for a dedicated worker and the context it serves for a service or shared worker, under the worker.
+ */
+export const collecting = (
+  state: State,
+  request: RequestEntry
+): { readonly context: ContextEntry; readonly owner: string } | undefined => {
+  if (request.frame !== undefined) return { context: request.frame.page.context, owner: request.frame.id }
+  const context = workerContext(state, request.target)
+  return context === undefined ? undefined : { context, owner: workerCollectorOwner(request.target) }
+}
+
+/** The timing collector of a request's current hop, where its context keeps one. */
+export const timingOf = (state: State, request: RequestEntry) =>
+  collecting(state, request)?.context.requestTiming?.get(request.hop)
+
+/** The size collector of a request's current hop, where its context keeps one. */
+export const sizesOf = (state: State, request: RequestEntry) =>
+  collecting(state, request)?.context.requestSizes?.get(request.hop)
+
+/** Stops collecting a request's current hop's timing and sizes. */
+export const dropCollectors = (state: State, request: RequestEntry) => {
+  const context = collecting(state, request)?.context
+  context?.requestTiming?.delete(request.hop)
+  context?.requestSizes?.delete(request.hop)
+}
+
+/** Drops the timing and size collectors a context keeps under an owner, a frame or a worker that has ended. */
+export const dropOwnedCollectors = (context: ContextEntry, owner: string) => {
+  for (const [hop, timing] of context.requestTiming ?? []) {
+    if (timing.owner === owner) context.requestTiming?.delete(hop)
+  }
+  for (const [hop, sizes] of context.requestSizes ?? []) {
+    if (sizes.owner === owner) context.requestSizes?.delete(hop)
+  }
+}
+
+/** A worker's context: a dedicated worker's page's, or the context a service or shared worker serves. */
+const workerContext = (state: State, target: TargetEntry): ContextEntry | undefined =>
+  target.kind === "worker" ? target.page?.context : pageless(target) ? state.workerContexts.get(target) : undefined
+
+/**
+ * Forgets an ended worker: the timing and sizes its requests still had kept in its context, and for a service or
+ * shared worker, the context itself.
+ */
+export const forgetWorker = (state: State, target: TargetEntry) => {
+  const context = workerContext(state, target)
+  if (context !== undefined) dropOwnedCollectors(context, workerCollectorOwner(target))
+  state.workerContexts.delete(target)
+}
+
 /** Where a context's downloads go, if a declaration allows them to a directory. */
 export const downloadDirectory = (state: State, context: UserContext.Id) => {
   const behavior = state.registry.downloads(context)

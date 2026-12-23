@@ -21,6 +21,7 @@ import {
   ContextEntry,
   contextKey,
   type DocumentEntry,
+  dropOwnedCollectors,
   dropPendingWhere,
   endObligations,
   type FrameEntry,
@@ -227,16 +228,7 @@ export const removeFrame = (
 ) => {
   beforeFrameRemoval(state, frame, received)
   Kit.removeNavigable(state.buffer, frame, reason, evidence, (frame, reason) => {
-    if (frame.page.context.requestTiming !== undefined) {
-      for (const [hop, timing] of frame.page.context.requestTiming) {
-        if (timing.owner === frame.id) frame.page.context.requestTiming.delete(hop)
-      }
-    }
-    if (frame.page.context.requestSizes !== undefined) {
-      for (const [hop, timing] of frame.page.context.requestSizes) {
-        if (timing.owner === frame.id) frame.page.context.requestSizes.delete(hop)
-      }
-    }
+    dropOwnedCollectors(frame.page.context, frame.id)
     state.frames.delete(frame.frameId)
     state.navigables.delete(frame.id)
     for (const observed of frame.pendingNavigates) observed.clear()
