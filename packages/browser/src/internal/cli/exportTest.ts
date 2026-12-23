@@ -122,7 +122,7 @@ const matchers: { readonly [State in typeof Tools.ExpectedState.Type]: string } 
 }
 
 /** The module whose `next` waits for each event `next` names. */
-const modules: { readonly [Event in typeof Tools.Event.Type]: string } = {
+const modules: { readonly [Event in typeof Tools.Event.Type]: keyof typeof imports } = {
   navigation: "PageNavigation",
   popup: "Popup",
   dialog: "Dialog",
@@ -428,8 +428,9 @@ const reserved = [
   "WebKit"
 ]
 
-const imports: Readonly<Record<string, string>> = {
+const imports = {
   Browser: "Browser",
+  Condition: "Condition",
   Config: "Config",
   Deadline: "Deadline",
   Dialog: "Dialog",
@@ -441,7 +442,7 @@ const imports: Readonly<Record<string, string>> = {
   Route: "Route",
   ConsoleMessage: "ConsoleMessage",
   StorageState: "StorageState"
-}
+} as const
 
 /**
  * Whether the test file can hold an endpoint, given as `--attach` was: one that parses, with `//` right after its
@@ -485,7 +486,7 @@ export const render = (options: {
   readonly placeholders: ReadonlyArray<string>
   readonly endpointVariable: string | undefined
 } => {
-  const used = new Set<string>(["Browser"])
+  const used = new Set<keyof typeof imports | "Redacted">(["Browser"])
   const placeholders: Array<string> = []
   const contextOptions = [
     options.viewport === undefined
@@ -903,9 +904,7 @@ export const render = (options: {
       `  return ${connect("Redacted.value(endpoint)")}`,
       `}))`
     ].join("\n")
-  const library = [...used].filter((each) => each !== "Config" && each !== "Redacted").map((each) =>
-    imports[each] ?? each
-  ).sort()
+  const library = [...used].flatMap((each) => each === "Config" || each === "Redacted" ? [] : [imports[each]]).sort()
   const needsResponse = options.steps.some((step) =>
     step._tag === "Tool" && step.tool === "route" && step.params.action === "fulfill"
   )
