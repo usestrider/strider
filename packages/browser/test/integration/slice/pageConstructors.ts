@@ -145,6 +145,33 @@ export const pageConstructors = <R>(it: ReturnType<typeof SharedContext.guard<R>
       timeout
     )
 
+    it.effect("reads a shadow host's text after the page replaces NodeList iteration", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        yield* page.goto(fixtureUrl(origin, `<div id="host"></div>`), { waitUntil: "load" })
+        yield* page.evaluateInMainWorld(() => {
+          const root = document.querySelector("#host")!.attachShadow({ mode: "open" })
+          root.innerHTML = "<span>Inside</span>"
+        })
+        // The engine installs with the first query, before the page replaces the iterator
+        assert.strictEqual(yield* page.locator("#host").count, 1)
+        yield* Effect.addFinalizer(() =>
+          page.evaluateInMainWorld(() => {
+            const saved = Symbol.for("strider-test/NodeList-iterator")
+            const original = (globalThis as any)[saved]
+            if (original !== undefined) NodeList.prototype[Symbol.iterator] = original
+          }).pipe(Effect.ignore)
+        )
+        yield* page.evaluateInMainWorld(() => {
+          ;(globalThis as any)[Symbol.for("strider-test/NodeList-iterator")] = NodeList.prototype[Symbol.iterator]
+          NodeList.prototype[Symbol.iterator] = function() {
+            throw new Error("page iterator replacement")
+          }
+        })
+        assert.strictEqual(yield* page.locator("#host").readText.pipe(Deadline.within("5 seconds")), "Inside")
+      }), timeout)
+
     it.effect("fills an input after the page replaces Element and HTMLInputElement", () =>
       Effect.gen(function*() {
         const { origin } = yield* site
