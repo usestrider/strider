@@ -249,6 +249,17 @@ describe("an observation whose source lost events", () => {
       timedOut(yield* Effect.flip(later))
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 
+  it.effect("reports a source loss to the reader even when the connection stream has no buffer limit", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const connections = yield* NetworkConnection.stream(page).pipe(
+        Subscription.withCapacity(Number.POSITIVE_INFINITY)
+      )
+      yield* produce(() => lose(page))
+      const failed = yield* read(connections)
+      assert.strictEqual(overflow(failed.value).diagnostics.operationId, failed.id)
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
   it.live("still interrupts a wait whose scope closes", () =>
     Effect.gen(function*() {
       const page = yield* Browser.newPage()
