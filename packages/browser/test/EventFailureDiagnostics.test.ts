@@ -185,6 +185,19 @@ describe("an event wait's TargetGone", () => {
       assert.strictEqual(gone(failed.value).diagnostics.operationId, after(subscribed.id))
     })))
 
+  it.live("fails with a predicate's own EventOverflow rather than being interrupted", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const events = channel()
+      const own = new Subscription.EventOverflow({
+        bound: 1,
+        at: now(),
+        diagnostics: yield* Operation.currentDiagnostics
+      })
+      const wait = yield* Events.next(kind, events, () => true, () => Effect.fail(own))
+      Events.publish(events, "first")
+      assert.strictEqual(yield* Effect.flip(wait), own)
+    })))
+
   it.live("names the wait at its deadline", () =>
     Effect.scoped(Effect.gen(function*() {
       const events = channel()
