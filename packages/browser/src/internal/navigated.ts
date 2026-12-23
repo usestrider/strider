@@ -143,7 +143,9 @@ const attached = (page: Model.PageEntry, frame: Target.NavigableId) =>
 /**
  * Whether a frame's navigation that didn't get anywhere ended with the frame's removal. A browser can report the
  * navigation's failure, its load canceled, just before the frame's removal, so one round trip first brings in what
- * the browser sent before it. A page's own navigation, and one that got somewhere, didn't.
+ * the browser sent before it. A removal can't answer with a 204 or 205, start a download, or leave a command with
+ * nothing to do, so those ask nothing: the round trip can wait for a busy parent frame. A page's own navigation, and
+ * one that got somewhere, didn't.
  */
 export const left = Effect.fnUntraced(function*(
   model: Model.Model,
@@ -154,6 +156,7 @@ export const left = Effect.fnUntraced(function*(
   if (outcome._tag === "FrameRemoved") return true
   if (frame === page.id || gotSomewhere(outcome)) return false
   if (!(yield* attached(page, frame))) return true
+  if (outcome._tag !== "Failed" && outcome._tag !== "Superseded" && outcome._tag !== "Canceled") return false
   yield* model.adapter.settled(frame, Option.none())
   return !(yield* attached(page, frame))
 })
