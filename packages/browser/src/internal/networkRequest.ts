@@ -436,7 +436,7 @@ export const stream = (target: Target, filter?: BodyFilter, where?: Subscription
           const context = Context.omit(Context.Service<never, unknown>(Operation.CurrentKey), Deadline.CurrentDeadline)(
             yield* Effect.context<unknown>()
           )
-          const stream = yield* Events.stream(
+          const stream = yield* Events.unreadStream(
             kind("NetworkRequest.stream", filter),
             channel,
             accepts,
@@ -454,7 +454,7 @@ export const stream = (target: Target, filter?: BodyFilter, where?: Subscription
           const queue = yield* Stream.toQueue(filtered, { capacity: yield* Subscription.Capacity }).pipe(
             Operation.detached
           )
-          return Stream.fromQueue(queue)
+          return Events.readEnd(Stream.fromQueue(queue))
         })
       )
   ).pipe(Operation.named("NetworkRequest.stream"))

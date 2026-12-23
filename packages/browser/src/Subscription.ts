@@ -201,8 +201,10 @@ export const isSubscriptionError = (u: unknown): u is SubscriptionError =>
  *
  * **Details**
  *
- * It's read when a stream subscribes. A stream whose consumer falls further behind fails with `EventOverflow`.
- * `next` has no bound: it keeps what arrives until its first match or its deadline.
+ * It's read when a stream subscribes. A stream whose consumer falls further behind fails with `EventOverflow`,
+ * alone. A stream also fails with it when the source of its events loses some, as a page script watching
+ * WebSockets does past its limits: that fails every stream that could have taken them, even one with an empty or
+ * unbounded buffer. `next` has no bound: it keeps what arrives until its first match or its deadline.
  *
  * @stability unstable
  * @category references
@@ -250,25 +252,33 @@ export const withCapacity: {
 const EventOverflowTypeId = "~@usestrider/browser/Subscription/EventOverflow"
 
 /**
- * Error for a stream whose consumer fell further behind than its buffer allows.
+ * Error for a stream that can't give every event: its consumer fell further behind than its buffer allows, or the
+ * source of its events stopped reporting them.
  *
  * **Details**
  *
- * Only that stream fails; other subscriptions to the same events go on. `bound` is its buffer's size
- * (`Capacity`) and `at` is when it overflowed.
+ * A consumer that falls behind fails only its own stream; other subscriptions to the same events go on. A source that
+ * loses events, as a page script watching WebSockets does past its limits, fails every stream that could have taken
+ * them, even one with an empty or unbounded buffer. `bound` is the buffer's size (`Capacity`), which is `Infinity` for
+ * an unbounded one, and `at` is when the stream overflowed. `diagnostics` describes the operation that reads the
+ * failure from the stream, not the one that subscribed, as for the `TargetGone` a stream fails with; read outside any
+ * operation, it has an `operationId` of its own.
  *
  * @stability unstable
  * @category errors
  * @since 0.1.0
  */
 export class EventOverflow extends Schema.TaggedError<EventOverflow>(EventOverflowTypeId)("EventOverflow", {
-  bound: Schema.Int,
+  bound: Schema.Number,
   at: MonotonicInstant.MonotonicInstant,
   diagnostics: Diagnostics.Diagnostics
 }) {
   readonly [EventOverflowTypeId] = EventOverflowTypeId
   override get message(): string {
-    return `A consumer fell more than ${this.bound} events behind`
+    // No consumer can fall behind an unbounded buffer, so only the source can have lost events
+    return this.bound === Number.POSITIVE_INFINITY
+      ? "The source of a stream's events stopped reporting them"
+      : `A consumer fell more than ${this.bound} events behind`
   }
 }
 
