@@ -19876,7 +19876,8 @@ describe("CDP element and page commands on an ending session", () => {
     // "sameProcess": a child frame on the page's own session, whose world Chromium refuses to make for want of it
     of: "page" | "frame" | "sameProcess",
     name: keyof typeof commands,
-    refusal?: (page: State.PageEntry) => void
+    refusal?: (page: State.PageEntry) => void,
+    crash = false
   ) {
     const command = commands[name]
     let end: Effect.Effect<never, Protocol.ProtocolError>
@@ -19948,6 +19949,14 @@ describe("CDP element and page commands on an ending session", () => {
         return Effect.fail(new Protocol.ProtocolError({ reason: printingFailed }))
       }
       if (of === "page") page.closing = new Target.PageClosed({ by: "command" })
+      if (crash) {
+        Targets.register(Kit.handlers<State.Event>()).apply("Inspector.targetCrashed", {}, {
+          state,
+          target,
+          received: 1
+        })
+        return Effect.fail(crashedReply)
+      }
       const ended = new Protocol.SessionEnded({ why: "detached" })
       Targets.ended(state, wire, ended)
       return Effect.fail(new Protocol.ProtocolError({ reason: ended }))
@@ -19965,6 +19974,63 @@ describe("CDP element and page commands on an ending session", () => {
         assert.deepStrictEqual(error.reason.reason, new Target.PageClosed({ by: "command" }))
       }).pipe(Effect.scoped))
   }
+
+  it.effect("contentFrame keeps the page's close reason when only the child renderer crashes during close", () =>
+    Effect.gen(function*() {
+      const closing = new Target.PageClosed({ by: "command", reason: "finished" })
+      const { error } = yield* endUnder("frame", "contentFrame", (page) => {
+        page.closing = closing
+      }, true)
+      assert(error.reason._tag === "Gone")
+      assert.strictEqual(error.reason.target._tag, "Page")
+      assert.deepStrictEqual(error.reason.reason, closing)
+    }).pipe(Effect.scoped))
+
+  it.effect("pdf keeps its refusal when the overlapping close fails and the page stays open", () =>
+    Effect.gen(function*() {
+      const printing = yield* Deferred.make<void>()
+      const closing = yield* Deferred.make<void>()
+      const refused = yield* Deferred.make<void>()
+      const closeReply = yield* Deferred.make<never, Protocol.ProtocolError>()
+      const wire = {
+        ...session,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          if (command.method === "Page.printToPDF") {
+            return Deferred.succeed(printing, undefined).pipe(
+              Effect.andThen(Deferred.await(closing)),
+              Effect.andThen(Effect.fail(new Protocol.ProtocolError({ reason: printingFailed }))),
+              Effect.tapError(() => Deferred.succeed(refused, undefined))
+            )
+          }
+          if (command.method === "Target.closeTarget") {
+            return Deferred.succeed(closing, undefined).pipe(Effect.andThen(Deferred.await(closeReply)))
+          }
+          return Effect.succeed({})
+        }
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(wire)
+      const pdf = yield* commands.pdf.run(state, {} as Adapter.NodeBinding, page).pipe(Effect.flip, Effect.forkChild)
+      yield* Deferred.await(printing)
+      const close = yield* Contexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(
+        Effect.flip,
+        Effect.forkChild
+      )
+      yield* Deferred.await(refused)
+      yield* Deferred.fail(
+        closeReply,
+        new Protocol.ProtocolError({
+          reason: new Protocol.NoReply({ method: "Target.closeTarget", timeout: Duration.seconds(5) })
+        })
+      )
+      const failure = yield* Fiber.join(close)
+      assert(failure.reason._tag === "Protocol")
+      assert.strictEqual(failure.reason.error.reason._tag, "NoReply")
+      assert.isUndefined(page.closing)
+      assert.strictEqual(yield* State.pageNow(state, page.id), page)
+      const error = yield* Fiber.join(pdf)
+      assert(error.reason._tag === "Protocol", JSON.stringify(error.reason))
+      assert.deepStrictEqual(error.reason.error.reason, printingFailed)
+    }).pipe(Effect.scoped))
 
   it.effect("pdf refused while its page is closing by command fails as Gone with that reason", () =>
     Effect.gen(function*() {
