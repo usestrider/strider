@@ -91,6 +91,46 @@ export const dom = function(
 ) {
   type P = { x: number; y: number }
   type Q = [P, P, P, P]
+  // Node kinds, told by brand rather than with instanceof: a node keeps the prototypes of the window that made it, so
+  // one adopted from an iframe's document is no instance of this window's Element. Where this runs in the page's
+  // world, the getters come from the originals kept as the document started, so a page's replaced globals don't count
+  const keptConstructors = (globalThis as any)[Symbol.for("@usestrider/browser/constructors")] as
+    | Partial<typeof globalThis>
+    | undefined
+  const nodeTypeGetter = Object.getOwnPropertyDescriptor((keptConstructors?.Node ?? Node).prototype, "nodeType")!.get!
+  const hostGetter = Object.getOwnPropertyDescriptor((keptConstructors?.ShadowRoot ?? ShadowRoot).prototype, "host")!
+    .get!
+  const nodeTypeOf = (value: unknown): number => {
+    try {
+      return Reflect.apply(nodeTypeGetter, value, [])
+    } catch {
+      return 0
+    }
+  }
+  const isElement = (value: unknown): value is Element => nodeTypeOf(value) === 1
+  const isShadowRoot = (value: unknown): value is ShadowRoot => {
+    if (nodeTypeOf(value) !== 11) return false
+    try {
+      Reflect.apply(hostGetter, value, [])
+      return true
+    } catch {
+      return false
+    }
+  }
+  const isText = (value: unknown): value is Text => nodeTypeOf(value) === 3 || nodeTypeOf(value) === 4
+  const localNameGetter = Object.getOwnPropertyDescriptor(
+    (keptConstructors?.Element ?? Element).prototype,
+    "localName"
+  )!
+    .get!
+  const namespaceGetter = Object.getOwnPropertyDescriptor(
+    (keptConstructors?.Element ?? Element).prototype,
+    "namespaceURI"
+  )!
+    .get!
+  const isSlot = (value: unknown): value is HTMLSlotElement =>
+    isElement(value) && Reflect.apply(namespaceGetter, value, []) === "http://www.w3.org/1999/xhtml" &&
+    Reflect.apply(localNameGetter, value, []) === "slot"
   const ancestors: Array<Element> = []
   const empty = {
     quads: [] as Array<Q>,
@@ -117,7 +157,7 @@ export const dom = function(
         slot.assignedNodes().includes(node)
       )
     const root = node.getRootNode()
-    return slot ?? node.parentElement ?? (root instanceof ShadowRoot ? root.host : null)
+    return slot ?? node.parentElement ?? (isShadowRoot(root) ? root.host : null)
   }
   const number = (s: string) => parseFloat(s) || 0
   const dimensions = (node: Element, style: CSSStyleDeclaration) => {
@@ -144,19 +184,19 @@ export const dom = function(
     // rect counts only with a positive area, as the engine's `pieceRects` counts what such an element renders
     const rects: Array<DOMRect> = []
     const visit = (node: Node) => {
-      const shadow = node instanceof Element ? node.shadowRoot ?? roots.find((root) => root.host === node) : undefined
-      const assigned = node instanceof HTMLSlotElement ? node.assignedNodes({ flatten: true }) : []
+      const shadow = isElement(node) ? node.shadowRoot ?? roots.find((root) => root.host === node) : undefined
+      const assigned = isSlot(node) ? node.assignedNodes({ flatten: true }) : []
       const children = shadow !== undefined
         ? Array.from(shadow.childNodes)
         : assigned.length > 0
         ? assigned
         : Array.from(node.childNodes)
       for (const child of children) {
-        if (child instanceof Element && getComputedStyle(child).display === "contents") visit(child)
-        else if (child instanceof Element || child instanceof Text) {
+        if (isElement(child) && getComputedStyle(child).display === "contents") visit(child)
+        else if (isElement(child) || isText(child)) {
           const range = document.createRange()
           range.selectNodeContents(child)
-          const own = child instanceof Element ? child.getClientRects() : range.getClientRects()
+          const own = isElement(child) ? child.getClientRects() : range.getClientRects()
           rects.push(...Array.from(own).filter((r) => r.width > 0 && r.height > 0))
         }
       }

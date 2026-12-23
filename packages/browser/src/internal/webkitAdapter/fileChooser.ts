@@ -27,7 +27,9 @@ const queueKey = `Symbol.for("@usestrider/browser/fileChoosers")`
  * isn't composed, so an input inside a shadow root never reaches the window's listener: one a click reaches, which is
  * composed, is listened to itself from the window's `click` listener. An input inside a closed shadow root is hidden
  * from that listener's `composedPath`, so a chooser it opens, other than by a script's `click` or `showPicker`, is
- * reported without its input.
+ * reported without its input. A file input and a shadow root are told by brand, through the getters of the DOM
+ * interfaces kept as the document started, so an input adopted from another document counts and a page's replaced
+ * globals don't.
  *
  * `click` and `showPicker` are replaced where the browser defines them, with their own descriptor's flags, so a page
  * sees the same properties; what it can observe is the replacement itself: its source (`toString`), and its frame on
@@ -36,19 +38,26 @@ const queueKey = `Symbol.for("@usestrider/browser/fileChoosers")`
  */
 export const source = `(() => { const key = ${queueKey}; if (Object.hasOwn(window, key)) return; const queue = []; ` +
   `Object.defineProperty(window, key, { value: queue }); const seen = new WeakSet(), watched = new WeakSet(); ` +
+  `const kept = globalThis[Symbol.for("@usestrider/browser/constructors")]; ` +
+  `const getterOf = (type, name) => Object.getOwnPropertyDescriptor(type.prototype, name).get; ` +
+  `const nodeType = getterOf(kept?.Node ?? Node, "nodeType"), localName = getterOf(kept?.Element ?? Element, "localName"); ` +
+  `const namespace = getterOf(kept?.Element ?? Element, "namespaceURI"), host = getterOf(kept?.ShadowRoot ?? ShadowRoot, "host"); ` +
+  `const isInput = (value) => { try { return Reflect.apply(nodeType, value, []) === 1 && ` +
+  `Reflect.apply(namespace, value, []) === "http://www.w3.org/1999/xhtml" && Reflect.apply(localName, value, []) === "input" } catch { return false } }; ` +
+  `const isShadowRoot = (value) => { try { return Reflect.apply(nodeType, value, []) === 11 && (Reflect.apply(host, value, []), true) } catch { return false } }; ` +
   `const record = (event) => { const input = event.target; if (!event.isTrusted || seen.has(event) || ` +
-  `!(input instanceof HTMLInputElement) || input.type !== "file") return; seen.add(event); ` +
+  `!isInput(input) || input.type !== "file") return; seen.add(event); ` +
   `queue.push({ at: performance.timeOrigin + performance.now(), multiple: input.multiple, input }) }; ` +
   `const watch = (input) => { if (!watched.has(input)) { watched.add(input); input.addEventListener("cancel", record, true) } }; ` +
   `window.addEventListener("cancel", record, true); ` +
   `window.addEventListener("click", (event) => { const input = event.composedPath()[0]; ` +
-  `if (input instanceof HTMLInputElement && input.type === "file" && input.getRootNode() instanceof ShadowRoot) watch(input) }, true); ` +
-  `for (const name of ["click", "showPicker"]) { let owner = HTMLInputElement.prototype; ` +
+  `if (isInput(input) && input.type === "file" && isShadowRoot(input.getRootNode())) watch(input) }, true); ` +
+  `for (const name of ["click", "showPicker"]) { let owner = (kept?.HTMLInputElement ?? HTMLInputElement).prototype; ` +
   `while (owner && !Object.hasOwn(owner, name)) owner = Object.getPrototypeOf(owner); if (!owner) continue; ` +
   `const descriptor = Object.getOwnPropertyDescriptor(owner, name); const original = descriptor.value; ` +
   `if (typeof original !== "function") continue; ` +
   `Object.defineProperty(owner, name, { ...descriptor, value: { [name](...args) { ` +
-  `if (this instanceof HTMLInputElement) watch(this); ` +
+  `if (isInput(this)) watch(this); ` +
   `return Reflect.apply(original, this, args) } }[name] }) } })();`
 
 const evaluate = (realm: RealmEntry, expression: string, returnByValue: boolean) =>

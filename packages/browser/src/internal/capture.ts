@@ -78,10 +78,28 @@ export const capturer = () => {
 
   const isFrame = (name: string) => name === "IFRAME" || name === "FRAME"
 
+  // A shadow root, told by brand rather than with instanceof, which a root made in another window, as an element
+  // adopted from an iframe's document has, would fail: a document fragment that the kept ShadowRoot's host getter
+  // answers, the originals kept as the document started first, where this runs in the page's world
+  const keptConstructors = (globalThis as any)[Symbol.for("@usestrider/browser/constructors")] as
+    | Partial<typeof globalThis>
+    | undefined
+  const nodeTypeGetter = Object.getOwnPropertyDescriptor((keptConstructors?.Node ?? Node).prototype, "nodeType")!.get!
+  const hostGetter = Object.getOwnPropertyDescriptor((keptConstructors?.ShadowRoot ?? ShadowRoot).prototype, "host")!
+    .get!
+  const isShadowRoot = (value: unknown): value is ShadowRoot => {
+    try {
+      if (Reflect.apply(nodeTypeGetter, value, []) !== 11) return false
+      Reflect.apply(hostGetter, value, [])
+      return true
+    } catch {
+      return false
+    }
+  }
   // An element's open shadow root; a property a framework faked is no root
   const shadowOf = (element: Element): ShadowRoot | null => {
     const root = element.shadowRoot
-    return root instanceof ShadowRoot ? root : null
+    return isShadowRoot(root) ? root : null
   }
 
   /** Every iframe of the document, its open shadow roots' included, that no frame id is known for. */

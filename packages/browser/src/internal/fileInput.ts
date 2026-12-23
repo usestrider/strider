@@ -544,20 +544,60 @@ function dropCollected(
 ) {
   if (typeof DataTransfer !== "function" || typeof DragEvent !== "function") return "unsupported"
   const contents = getComputedStyle(element).display === "contents"
+  // Node kinds, told by brand rather than with instanceof: a node keeps the prototypes of the window that made it, so
+  // one adopted from an iframe's document is no instance of this window's Element. Where this runs in the page's
+  // world, the getters come from the originals kept as the document started, so a page's replaced globals don't count
+  const keptConstructors = (globalThis as any)[Symbol.for("@usestrider/browser/constructors")] as
+    | Partial<typeof globalThis>
+    | undefined
+  const nodeTypeGetter = Object.getOwnPropertyDescriptor((keptConstructors?.Node ?? Node).prototype, "nodeType")!.get!
+  const hostGetter = Object.getOwnPropertyDescriptor((keptConstructors?.ShadowRoot ?? ShadowRoot).prototype, "host")!
+    .get!
+  const nodeTypeOf = (value: unknown): number => {
+    try {
+      return Reflect.apply(nodeTypeGetter, value, [])
+    } catch {
+      return 0
+    }
+  }
+  const isElement = (value: unknown): value is Element => nodeTypeOf(value) === 1
+  const isShadowRoot = (value: unknown): value is ShadowRoot => {
+    if (nodeTypeOf(value) !== 11) return false
+    try {
+      Reflect.apply(hostGetter, value, [])
+      return true
+    } catch {
+      return false
+    }
+  }
+  const isText = (value: unknown): value is Text => nodeTypeOf(value) === 3 || nodeTypeOf(value) === 4
+  const localNameGetter = Object.getOwnPropertyDescriptor(
+    (keptConstructors?.Element ?? Element).prototype,
+    "localName"
+  )!
+    .get!
+  const namespaceGetter = Object.getOwnPropertyDescriptor(
+    (keptConstructors?.Element ?? Element).prototype,
+    "namespaceURI"
+  )!
+    .get!
+  const isSlot = (value: unknown): value is HTMLSlotElement =>
+    isElement(value) && Reflect.apply(namespaceGetter, value, []) === "http://www.w3.org/1999/xhtml" &&
+    Reflect.apply(localNameGetter, value, []) === "slot"
   const boxOf = (node: Element) => {
     if (!contents) return node.getBoundingClientRect()
     let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
     const visit = (current: Node) => {
-      const shadow = current instanceof Element ? current.shadowRoot : null
-      const assigned = current instanceof HTMLSlotElement ? current.assignedNodes({ flatten: true }) : []
+      const shadow = isElement(current) ? current.shadowRoot : null
+      const assigned = isSlot(current) ? current.assignedNodes({ flatten: true }) : []
       const children = shadow !== null
         ? Array.from(shadow.childNodes)
         : assigned.length > 0
         ? assigned
         : Array.from(current.childNodes)
       for (const child of children) {
-        if (child instanceof Element && getComputedStyle(child).display === "contents") visit(child)
-        else if (child instanceof Element) {
+        if (isElement(child) && getComputedStyle(child).display === "contents") visit(child)
+        else if (isElement(child)) {
           for (const rect of child.getClientRects()) {
             if (rect.width > 0 && rect.height > 0) {
               if (rect.left < left) left = rect.left
@@ -566,7 +606,7 @@ function dropCollected(
               if (rect.bottom > bottom) bottom = rect.bottom
             }
           }
-        } else if (child instanceof Text) {
+        } else if (isText(child)) {
           const range = node.ownerDocument.createRange()
           range.selectNodeContents(child)
           for (const rect of range.getClientRects()) {
@@ -593,7 +633,7 @@ function dropCollected(
       y: box.top + (contents ? 0 : element.clientTop) + position.y
     }
   const root = element.getRootNode()
-  let hit = root instanceof ShadowRoot
+  let hit = isShadowRoot(root)
     ? root.elementFromPoint(at.x, at.y)
     : element.ownerDocument.elementFromPoint(at.x, at.y)
   while (hit !== null && hit.shadowRoot !== null) {
@@ -606,9 +646,9 @@ function dropCollected(
   const contains = (ancestor: Element, node: Element) => {
     for (let current: Node | null = node; current !== null;) {
       if (current === ancestor) return true
-      current = current instanceof Element && current.assignedSlot !== null
+      current = isElement(current) && current.assignedSlot !== null
         ? current.assignedSlot
-        : current instanceof ShadowRoot
+        : isShadowRoot(current)
         ? current.host
         : current.parentNode
     }

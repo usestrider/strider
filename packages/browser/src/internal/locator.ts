@@ -213,8 +213,34 @@ const syntheticDrag = (
   keys: { readonly altKey: boolean; readonly ctrlKey: boolean; readonly metaKey: boolean; readonly shiftKey: boolean }
 ): "dropped" | "refused" | "canceled" | "unsupported" => {
   if (typeof DataTransfer !== "function" || typeof DragEvent !== "function") return "unsupported"
+  // Node kinds, told by brand rather than with instanceof: a node keeps the prototypes of the window that made it, so
+  // one adopted from an iframe's document is no instance of this window's Element. Where this runs in the page's
+  // world, the getters come from the originals kept as the document started, so a page's replaced globals don't count
+  const keptConstructors = (globalThis as any)[Symbol.for("@usestrider/browser/constructors")] as
+    | Partial<typeof globalThis>
+    | undefined
+  const nodeTypeGetter = Object.getOwnPropertyDescriptor((keptConstructors?.Node ?? Node).prototype, "nodeType")!.get!
+  const hostGetter = Object.getOwnPropertyDescriptor((keptConstructors?.ShadowRoot ?? ShadowRoot).prototype, "host")!
+    .get!
+  const nodeTypeOf = (value: unknown): number => {
+    try {
+      return Reflect.apply(nodeTypeGetter, value, [])
+    } catch {
+      return 0
+    }
+  }
+  const isElement = (value: unknown): value is Element => nodeTypeOf(value) === 1
+  const isShadowRoot = (value: unknown): value is ShadowRoot => {
+    if (nodeTypeOf(value) !== 11) return false
+    try {
+      Reflect.apply(hostGetter, value, [])
+      return true
+    } catch {
+      return false
+    }
+  }
   const root = target.getRootNode()
-  let hit = root instanceof ShadowRoot
+  let hit = isShadowRoot(root)
     ? root.elementFromPoint(end.x, end.y)
     : target.ownerDocument.elementFromPoint(end.x, end.y)
   while (hit !== null && hit.shadowRoot !== null) {
@@ -229,9 +255,9 @@ const syntheticDrag = (
   const contains = (ancestor: Element, node: Element) => {
     for (let current: Node | null = node; current !== null;) {
       if (current === ancestor) return true
-      current = current instanceof Element && current.assignedSlot !== null
+      current = isElement(current) && current.assignedSlot !== null
         ? current.assignedSlot
-        : current instanceof ShadowRoot
+        : isShadowRoot(current)
         ? current.host
         : current.parentNode
     }
