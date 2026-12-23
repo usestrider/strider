@@ -19,6 +19,7 @@ import { pageWorldOf } from "./input.ts"
 import { type FrameEntry, type PageEntry, placement, type RealmEntry, type State } from "./state.ts"
 
 const queueKey = `Symbol.for("@usestrider/browser/fileChoosers")`
+const seenKey = `Symbol.for("@usestrider/browser/fileChoosers/seen")`
 
 /**
  * The page-world script that queues each input a trusted `cancel` reaches, with when and whether it takes several
@@ -29,7 +30,9 @@ const queueKey = `Symbol.for("@usestrider/browser/fileChoosers")`
  * from that listener's `composedPath`, so a chooser it opens, other than by a script's `click` or `showPicker`, is
  * reported without its input. A file input and a shadow root are told by brand, through the getters of the DOM
  * interfaces kept as the document started, so an input adopted from another document counts and a page's replaced
- * globals don't.
+ * globals don't. An input adopted from another document keeps that window's prototype, so its `click` wrapper there
+ * listens to it too: every window records an input's `cancel` in the queue of the window whose document holds the
+ * input, and only once, with that window's set of events already seen.
  *
  * `click` and `showPicker` are replaced where the browser defines them, with their own descriptor's flags, so a page
  * sees the same properties; what it can observe is the replacement itself: its source (`toString`), and its frame on
@@ -45,9 +48,13 @@ export const source = `(() => { const key = ${queueKey}; if (Object.hasOwn(windo
   `const isInput = (value) => { try { return Reflect.apply(nodeType, value, []) === 1 && ` +
   `Reflect.apply(namespace, value, []) === "http://www.w3.org/1999/xhtml" && Reflect.apply(localName, value, []) === "input" } catch { return false } }; ` +
   `const isShadowRoot = (value) => { try { return Reflect.apply(nodeType, value, []) === 11 && (Reflect.apply(host, value, []), true) } catch { return false } }; ` +
-  `const record = (event) => { const input = event.target; if (!event.isTrusted || seen.has(event) || ` +
-  `!isInput(input) || input.type !== "file") return; seen.add(event); ` +
-  `queue.push({ at: performance.timeOrigin + performance.now(), multiple: input.multiple, input }) }; ` +
+  `const ownerDocument = getterOf(kept?.Node ?? Node, "ownerDocument"), defaultView = getterOf(kept?.Document ?? Document, "defaultView"); ` +
+  `Object.defineProperty(window, ${seenKey}, { value: seen }); ` +
+  `const home = (input) => { try { const view = Reflect.apply(defaultView, Reflect.apply(ownerDocument, input, []), []); ` +
+  `if (view !== null && view !== window && Object.hasOwn(view, key)) return [view[key], view[${seenKey}]] } catch {} return [queue, seen] }; ` +
+  `const record = (event) => { const input = event.target; if (!event.isTrusted || ` +
+  `!isInput(input) || input.type !== "file") return; const [into, once] = home(input); if (once.has(event)) return; once.add(event); ` +
+  `into.push({ at: performance.timeOrigin + performance.now(), multiple: input.multiple, input }) }; ` +
   `const watch = (input) => { if (!watched.has(input)) { watched.add(input); input.addEventListener("cancel", record, true) } }; ` +
   `window.addEventListener("cancel", record, true); ` +
   `window.addEventListener("click", (event) => { const input = event.composedPath()[0]; ` +
