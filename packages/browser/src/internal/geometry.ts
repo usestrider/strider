@@ -101,6 +101,7 @@ export const dom = function(
   const hostGetter = Object.getOwnPropertyDescriptor((keptConstructors?.ShadowRoot ?? ShadowRoot).prototype, "host")!
     .get!
   const nodeTypeOf = (value: unknown): number => {
+    if (typeof value !== "object" || value === null) return 0
     try {
       return Reflect.apply(nodeTypeGetter, value, [])
     } catch {

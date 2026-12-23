@@ -88,6 +88,8 @@ export const capturer = () => {
   const hostGetter = Object.getOwnPropertyDescriptor((keptConstructors?.ShadowRoot ?? ShadowRoot).prototype, "host")!
     .get!
   const isShadowRoot = (value: unknown): value is ShadowRoot => {
+    // Most elements have no shadow root, so a null never reaches the getter, which would throw for it
+    if (typeof value !== "object" || value === null) return false
     try {
       if (Reflect.apply(nodeTypeGetter, value, []) !== 11) return false
       Reflect.apply(hostGetter, value, [])

@@ -18,9 +18,12 @@
  * prototypes of the window that made it, so one adopted from an iframe's document is no instance of this window's
  * `Element`, and a page can replace the globals `instanceof` would read where the engine shares its world.
  *
- * It takes every constructor it calls with `new`, such as `MutationObserver`, and every DOM interface whose members it
- * reads, such as `Element`, once as it loads, and its cooperative part gets them from it, so a page that deletes or
- * replaces one afterward changes nothing. Where it shares the page's world, the page may do so before the engine is
+ * It takes every constructor it calls with `new`, such as `MutationObserver`, and the DOM interfaces whose prototypes'
+ * members it takes as it loads (`dom`), such as `Element`, once, and its cooperative part gets them from it, so a page
+ * that deletes or replaces one afterward changes nothing. The numbers it compares, such as node types and
+ * `NodeFilter.SHOW_ELEMENT`, are its own constants, and it walks a node's children through the `firstChild` and
+ * `nextSibling` getters, and a node list by index, never a `NodeList`'s iterator. Globals it calls as it goes, such as `getComputedStyle`, and
+ * the members of a value it reads directly, are still the page's where the engine shares its world. Where it shares the page's world, the page may do so before the engine is
  * installed: there it takes first the ones a script kept (`keepConstructors`), which launched stock WebKit runs as
  * each document starts, before the page's own scripts. A popup's opener can still change the popup's window before
  * that, and a browser Strider attached to keeps none. A constructor the engine finds nowhere fails only the requests
@@ -977,6 +980,7 @@ const constructorNames = [
   "Map",
   "MutationObserver",
   "Node",
+  "NodeList",
   "Promise",
   "Range",
   "RegExp",
@@ -1091,6 +1095,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const HTMLTemplateElement = constructorOf("HTMLTemplateElement")
   const HTMLTextAreaElement = constructorOf("HTMLTextAreaElement")
   const Node = constructorOf("Node")
+  const NodeList = constructorOf("NodeList")
   const Range = constructorOf("Range")
   const SVGElement = constructorOf("SVGElement")
   const Selection = constructorOf("Selection")
@@ -1150,6 +1155,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const COMMENT_NODE = 8
   const DOCUMENT_NODE = 9
   const DOCUMENT_FRAGMENT_NODE = 11
+  // `NodeFilter.SHOW_ELEMENT`, as the DOM standard numbers it, so a page that removes `NodeFilter` changes nothing
+  const SHOW_ELEMENT = 0x1
   const dom = {
     nodeType: getter(Node.prototype, "nodeType"),
     nodeName: getter(Node.prototype, "nodeName"),
@@ -1253,6 +1260,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml"
   const SVG_NAMESPACE = "http://www.w3.org/2000/svg"
   const shadowHost = getter(ShadowRoot.prototype, "host")
+  const nodeListLength = getter(NodeList.prototype, "length")
   /** A node's type, or 0 for a value that isn't a node. */
   const nodeTypeOf = (value: unknown): number => {
     if ((typeof value !== "object" && typeof value !== "function") || value === null) return 0
@@ -1825,15 +1833,35 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return false
   }
 
+  /**
+   * A node list's nodes, by index through the `length` getter taken as the engine loads, never the list's iterator,
+   * which the page can replace where the engine shares its world.
+   */
+  const nodesOf = <T extends Node>(list: NodeListOf<T>): Array<T> => {
+    const nodes: Array<T> = []
+    for (let index = 0, length = nodeListLength(list); index < length; index++) nodes.push(list[index]!)
+    return nodes
+  }
+
+  /**
+   * A node's children, through the getters taken as the engine loads, never a `NodeList`'s iterator, which the page
+   * can replace where the engine shares its world.
+   */
+  const childNodesOf = (node: Node): Array<Node> => {
+    const children: Array<Node> = []
+    for (let child = dom.firstChild(node); child !== null; child = dom.nextSibling(child)) children.push(child)
+    return children
+  }
+
   /** A node's children in the flat tree: a host's shadow tree, a slot's assigned nodes. */
   const flatChildNodes = (node: Node): Array<Node> => {
     if (isHTML(node, "slot")) {
       const assigned = node.assignedNodes({ flatten: true })
-      return assigned.length > 0 ? assigned : Array.from(dom.childNodes(node))
+      return assigned.length > 0 ? assigned : childNodesOf(node)
     }
     const shadow = isElement(node) ? dom.shadowRoot(node) : null
-    if (shadow !== null) return Array.from(shadow.childNodes)
-    return Array.from(dom.childNodes(node))
+    if (shadow !== null) return childNodesOf(shadow)
+    return childNodesOf(node)
   }
 
   /** Look for fallback boxes, including text distributed through slots and shadow trees. */
@@ -2878,9 +2906,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   /** The elements an element contains or owns through `aria-owns`, in that order. */
   const ownedDescendants = (element: Element): Array<Element> => {
-    const out = Array.from(dom.querySelectorAll(element, "*"))
+    const out = nodesOf(dom.querySelectorAll(element, "*"))
     for (const owned of referencedElements(element, "aria-owns")) {
-      out.push(owned, ...Array.from(dom.querySelectorAll(owned, "*")))
+      out.push(owned, ...nodesOf(dom.querySelectorAll(owned, "*")))
     }
     return out
   }
@@ -2923,7 +2951,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const labelsOf = (element: Element): Array<HTMLLabelElement> => {
     const labels = isHTMLElement(element) ? nativeLabels.get(dom.localName(element)) : undefined
     const list = labels === undefined ? null : call(labels, element, [])
-    return list === null ? [] : Array.from(list)
+    return list === null ? [] : nodesOf(list)
   }
 
   /**
@@ -3093,7 +3121,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const documentLanguage = (): string => {
     if (documentLang !== undefined) return documentLang
     let lang = ""
-    for (const meta of Array.from(dom.documentQuerySelectorAll(document, "meta[http-equiv][content]"))) {
+    for (const meta of nodesOf(dom.documentQuerySelectorAll(document, "meta[http-equiv][content]"))) {
       if ((dom.getAttribute(meta, "http-equiv") ?? "").toLowerCase() === "content-language") {
         lang = dom.getAttribute(meta, "content") ?? ""
       }
@@ -3673,7 +3701,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const walk = (parent: Element): void => {
       const style = getComputedStyle(parent)
       const visible = style.visibility === "visible"
-      for (const node of Array.from(dom.childNodes(parent))) {
+      for (const node of childNodesOf(parent)) {
         if (isElement(node)) {
           if (rendered(node)) walk(node)
         } else if (isText(node) && visible) text += textForName(node, style)
@@ -4442,7 +4470,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           } catch (error) {
             throw invalidCss(step.selector, error)
           }
-          return Array.from(all)
+          return nodesOf(all)
         }
         // A member with no combinator matches natively in each root. So does one that names `:scope`, the element
         // a native query runs from, which a compound tested on its own can't say.
@@ -8712,7 +8740,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         })
       }
       if (stopRootAnimations(root, stopped.cancelled)) found = true
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+      const walker = document.createTreeWalker(root, SHOW_ELEMENT)
       for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
         const shadow = (node as Element).shadowRoot
         if (shadow !== null) visit(shadow)
@@ -8724,7 +8752,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /** Whether the root, or an open shadow root under it, has animations. */
   const rootAnimated = (root: Document | ShadowRoot): boolean => {
     if (root.getAnimations().length > 0) return true
-    const walker = (root.ownerDocument ?? root as Document).createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+    const walker = (root.ownerDocument ?? root as Document).createTreeWalker(root, SHOW_ELEMENT)
     for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
       const shadow = (node as Element).shadowRoot
       if (shadow !== null && rootAnimated(shadow)) return true
