@@ -37,6 +37,7 @@ import * as Declare from "../src/internal/bidiAdapter/declare.ts"
 import * as Evaluation from "../src/internal/bidiAdapter/evaluation.ts"
 import * as Geometry from "../src/internal/bidiAdapter/geometry.ts"
 import * as HostBridge from "../src/internal/bidiAdapter/hostBridge.ts"
+import * as BidiInput from "../src/internal/bidiAdapter/input.ts"
 import * as Navigation from "../src/internal/bidiAdapter/navigation.ts"
 import * as Network from "../src/internal/bidiAdapter/network.ts"
 import * as Obligations from "../src/internal/bidiAdapter/obligations.ts"
@@ -14810,4 +14811,60 @@ describe("BiDi sandbox realms across cross-process and aborted navigations", () 
         assert.deepStrictEqual(params.serializationOptions, { maxObjectDepth: 64, maxDomDepth: 0 })
       }
     }))
+})
+
+describe("BidiAdapter element commands on a closing page", () => {
+  // Firefox 158.0 answers a command whose context closed with `no such frame`
+  const commands = {
+    contentFrame: { method: "script.callFunction", run: BidiInput.contentFrame },
+    setInputFiles: {
+      method: "input.setFiles",
+      run: (state: State.State, node: Adapter.NodeBinding) => BidiInput.setInputFiles(state, node, [])
+    },
+    geometry: {
+      method: "script.callFunction",
+      run: (state: State.State, node: Adapter.NodeBinding) => Geometry.read(state, node, "frame")
+    }
+  }
+
+  for (const name of ["contentFrame", "setInputFiles", "geometry"] as const) {
+    it.effect(`${name} fails as Gone with the page's reason when the page closes under it`, () =>
+      Effect.gen(function*() {
+        const command = commands[name]
+        let close = () => {}
+        const world = yield* withPage({}, {
+          [command.method]: () => {
+            close()
+            return new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: command.method,
+                reason: "NoSuchFrame",
+                code: "no such frame",
+                description: "Browsing Context with id C1 not found"
+              })
+            })
+          }
+        })
+        const { document, page, state } = world
+        const utility: State.RealmEntry = {
+          ...world.realm,
+          id: state.ids.realm(),
+          bidi: "R2" as State.RealmEntry["bidi"],
+          aliases: new Set(),
+          aliasIds: new Set(),
+          world: { _tag: "Isolated", name: "__strider_utility__" }
+        }
+        state.realms.set(utility.bidi, utility)
+        state.realmsById.set(utility.id, utility)
+        Tree.addWindowRealm(state, utility, document)
+        close = () => {
+          page.closing = new Target.PageClosed({ by: "command" })
+        }
+        const node = { document: document.id, binding: "node" } as Adapter.NodeBinding
+        const run = command.run(state, node) as Effect.Effect<unknown, Adapter.AdapterError>
+        const error = yield* Effect.flip(run)
+        assert(error.reason._tag === "Gone", `${error.reason._tag}: ${JSON.stringify(error.reason)}`)
+        assert.deepStrictEqual(error.reason.reason, new Target.PageClosed({ by: "command" }))
+      }).pipe(Effect.scoped))
+  }
 })

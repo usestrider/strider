@@ -30,6 +30,7 @@ import * as Capture from "../src/internal/cdpAdapter/capture.ts"
 import * as Contexts from "../src/internal/cdpAdapter/contexts.ts"
 import * as Declare from "../src/internal/cdpAdapter/declare.ts"
 import * as Evaluation from "../src/internal/cdpAdapter/evaluation.ts"
+import * as Geometry from "../src/internal/cdpAdapter/geometry.ts"
 import * as CdpInput from "../src/internal/cdpAdapter/input.ts"
 import * as Navigation from "../src/internal/cdpAdapter/navigation.ts"
 import * as Network from "../src/internal/cdpAdapter/network.ts"
@@ -19611,5 +19612,108 @@ describe("Pending attribution queue and hop adoption", () => {
           { _tag: "HopWithdrawn", hop: b0Hop, targetClosed: true }
         ]
       )
+    }).pipe(Effect.scoped))
+})
+
+describe("CDP element commands on an ending session", () => {
+  const geometryData = JSON.stringify({
+    quads: [[{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }]],
+    matrix: null,
+    width: 1,
+    height: 1,
+    contentX: 0,
+    contentY: 0,
+    pixelRatio: 1,
+    hint: null
+  })
+  const commands = {
+    contentFrame: { method: "DOM.describeNode", run: CdpInput.contentFrame },
+    setInputFiles: {
+      method: "DOM.setFileInputFiles",
+      run: (state: State.State, node: Adapter.NodeBinding) => CdpInput.setInputFiles(state, node, [])
+    },
+    geometry: {
+      method: "DOM.getBoxModel",
+      run: (state: State.State, node: Adapter.NodeBinding) => Geometry.read(state, node, "frame")
+    }
+  }
+
+  // The command's session ends under it: the detach is folded, and the command in flight fails with it
+  const endUnder = Effect.fnUntraced(function*(of: "page" | "frame", name: keyof typeof commands) {
+    const command = commands[name]
+    let end: Effect.Effect<never, Protocol.ProtocolError>
+    const wire = {
+      ...session,
+      key: "ending",
+      send: (sent: Protocol.Command<string, unknown, unknown>) =>
+        Effect.suspend(() => {
+          if (sent.method === command.method) return end
+          if (sent.method === "DOM.resolveNode") return Effect.succeed({ object: { objectId: "node-object" } })
+          if (sent.method === "Runtime.callFunctionOn") {
+            return Effect.succeed({ result: { type: "string", value: geometryData } })
+          }
+          return Effect.succeed({})
+        })
+    } as unknown as ProtocolClient.Session
+    const { state, page, target: parent } = yield* withPage(of === "page" ? wire : session)
+    state.targets.set(parent.session, parent)
+    const main = state.frames.get("T1")!
+    const commit = (frame: State.FrameEntry, loaderId: string) =>
+      Tree.commit(
+        state,
+        frame,
+        { loaderId, url: "https://example.test/", origin: "https://example.test" },
+        () => ({ _tag: "InitialBlank" }),
+        undefined,
+        "test"
+      )
+    let frame = main
+    let target = parent
+    commit(main, "main-doc")
+    if (of === "frame") {
+      frame = Tree.addFrame(state, "child", main, parent)
+      target = { ...parent, kind: "iframe", targetId: "child", session: wire, frame, page, configured: true }
+      target.event = State.dispatchContext(state, target)
+      frame.owner = target
+      state.targets.set(wire, target)
+      state.targetsById.set("child", target)
+      commit(frame, "child-doc")
+    }
+    const document = frame.document!
+    document.realms.add(Tree.addRealm(state, {
+      uniqueId: "utility",
+      contextId: 2,
+      target,
+      frame,
+      world: CdpInput.utilityWorld,
+      origin: "https://example.test"
+    }))
+    yield* state.buffer.flush
+    end = Effect.suspend(() => {
+      if (of === "page") page.closing = new Target.PageClosed({ by: "command" })
+      const ended = new Protocol.SessionEnded({ why: "detached" })
+      Targets.ended(state, wire, ended)
+      return Effect.fail(new Protocol.ProtocolError({ reason: ended }))
+    })
+    const node = { document: document.id, binding: "7" } as Adapter.NodeBinding
+    const error = yield* Effect.flip(command.run(state, node) as Effect.Effect<unknown, Adapter.AdapterError>)
+    return { error, document: document.id }
+  })
+
+  for (const name of ["contentFrame", "setInputFiles", "geometry"] as const) {
+    it.effect(`${name} fails as Gone with the page's reason when the page closes under it`, () =>
+      Effect.gen(function*() {
+        const { error } = yield* endUnder("page", name)
+        assert(error.reason._tag === "Gone", `${error.reason._tag}: ${JSON.stringify(error.reason)}`)
+        assert.deepStrictEqual(error.reason.reason, new Target.PageClosed({ by: "command" }))
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("contentFrame fails as a replaced document when only its frame's session ends", () =>
+    Effect.gen(function*() {
+      const { error, document } = yield* endUnder("frame", "contentFrame")
+      assert(error.reason._tag === "Gone", `${error.reason._tag}: ${JSON.stringify(error.reason)}`)
+      assert.deepStrictEqual(error.reason.target, { _tag: "Document", id: document })
+      assert.deepStrictEqual(error.reason.reason, new Target.DocumentReplaced({}))
     }).pipe(Effect.scoped))
 })
