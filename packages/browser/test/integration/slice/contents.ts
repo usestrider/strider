@@ -8137,12 +8137,13 @@ document.getElementById("form").addEventListener("submit", (event) => {
         timeout
       )
 
-      it.effect("setInputFiles finds a file input in a form with a control named previousElementSibling", () =>
+      it.effect("setInputFiles finds a file input in a form with controls named for tree members", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           const page = yield* SharedContext.newPage
           yield* page.goto(
-            fixtureUrl(origin, "<form><input name=\"previousElementSibling\"><input type=\"file\"></form>"),
+            fixtureUrl(origin, "<form><input name=\"previousElementSibling\"><input name=\"children\"><input name=\"shadowRoot\">" +
+              "<input type=\"file\"></form>"),
             {
               waitUntil: "load"
             }

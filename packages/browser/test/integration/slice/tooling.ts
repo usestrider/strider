@@ -458,6 +458,46 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             return Object.getOwnPropertyDescriptor(window, key)?.value instanceof WeakSet
           })
           assert.isFalse(exposesEvents)
+          // The listener keeps working when the page replaces what it would otherwise call
+          yield* Effect.scoped(Effect.gen(function*() {
+            yield* page.goto(
+              yield* fixture(`<div id="host"></div><input type="file" multiple>`),
+              { waitUntil: "load" }
+            )
+            yield* page.evaluateInMainWorld(() => {
+              document.getElementById("host")!.attachShadow({ mode: "open" }).innerHTML =
+                "<input type=\"file\" aria-label=\"Shadowed\">"
+            })
+            yield* Effect.acquireRelease(
+              page.evaluateInMainWorld(() => {
+                const saved = { apply: Reflect.apply, has: WeakSet.prototype.has, add: WeakSet.prototype.add }
+                Object.defineProperty(window, "__saved", { value: saved, configurable: true })
+                ;(Reflect as any).apply = (target: any, self: any, args: any) =>
+                  self instanceof WeakSet ? true : saved.apply(target, self, args)
+                WeakSet.prototype.has = () => true
+                WeakSet.prototype.add = function() {
+                  return this
+                }
+              }),
+              () =>
+                page.evaluateInMainWorld(() => {
+                  const saved = (window as any).__saved
+                  Reflect.apply = saved.apply
+                  WeakSet.prototype.has = saved.has
+                  WeakSet.prototype.add = saved.add
+                }).pipe(Effect.ignore)
+            )
+            yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+            const first = yield* FileChooser.next(page)
+            yield* page.getByLabel("Shadowed").click()
+            assert.strictEqual((yield* first)._tag, "Single")
+            const second = yield* FileChooser.next(page)
+            yield* page.locator("input[multiple]").click()
+            assert.strictEqual((yield* second)._tag, "Multiple")
+            const third = yield* FileChooser.next(page)
+            yield* page.getByLabel("Shadowed").click()
+            assert.strictEqual((yield* third)._tag, "Single")
+          }))
         }), timeout)
 
       it.effect("reports the next chooser after an adopted file input opens its picker", () =>
