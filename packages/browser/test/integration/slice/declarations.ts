@@ -5232,6 +5232,40 @@ export const declarations = (
           assert.deepStrictEqual(yield* read, [true, false, true])
         })), timeout)
 
+      it.effect("fires a timer at its exact deadline after resume and pauseAt", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__fired", [])
+          })
+          // A round misses only when the page's readings of the wall time and of performance.now() round apart,
+          // so the cycle repeats. Each round's timer marks its own round, so a timer an earlier round left
+          // pending doesn't count against a later one.
+          const misses: Array<string> = []
+          for (let round = 0; round < 20; round++) {
+            const deadline = yield* page.evaluateInMainWorld((round: number) => {
+              const fired = Reflect.get(window, "__fired") as Array<boolean>
+              fired[round] = false
+              setTimeout(() => {
+                fired[round] = true
+              }, 180_000)
+              return Date.now() + 180_000
+            }, round)
+            const fired = page.evaluateInMainWorld((round: number) =>
+              (Reflect.get(window, "__fired") as Array<boolean>)[round]!, round)
+            yield* page.clock.resume
+            yield* page.clock.pauseAt(deadline - 120_000)
+            yield* page.clock.setTime(deadline - 1)
+            const early = yield* fired
+            yield* page.clock.setTime(deadline)
+            const due = yield* fired
+            if (early) misses.push(`round ${round}: fired at ${deadline - 1}, 1 ms before its deadline`)
+            else if (!due) misses.push(`round ${round}: still pending at its deadline ${deadline}`)
+          }
+          assert.deepStrictEqual(misses, [])
+        })), timeout)
+
       it.effect("moves a running clock by an adjustment, firing its timers, and keeps it running", () =>
         Effect.scoped(Effect.gen(function*() {
           const page = yield* SharedContext.newPage
