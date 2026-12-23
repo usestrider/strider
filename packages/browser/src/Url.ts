@@ -114,8 +114,8 @@ export const Pattern = Schema.String.pipe(Schema.brand("~@usestrider/browser/Url
  * except that the base's username and password are left out of it, as they are of every pattern, since a request's
  * URL never carries them, while `goto` keeps them. One `goto` couldn't resolve is used as given. Errors show the
  * joined pattern. A host after `//` is written as a URL
- * writes it, in lower case and decoded, only when that adds no pattern syntax: none of `*`, `{`, `}`, `(`, `)`, or
- * `\`, and no `:` before a letter or `_` that the host as given didn't have. Otherwise it is kept as given, so a
+ * writes it, in lower case and decoded, only when that adds no pattern syntax: none of `*`, `+`, `{`, `}`, `(`, `)`,
+ * or `\`, and no `:` before a letter or `_` that the host as given didn't have. Otherwise it is kept as given, so a
  * literal host means what it would in an absolute pattern: `"//%2A.example/a"` matches no other host. Userinfo before
  * the host, up to its last `@`, is kept as given: `"//user@EXAMPLE.com/a"` is `"http://user@example.com/a"`.
  *

@@ -2737,7 +2737,7 @@ keeps them. Errors show the joined
 text. Escaping the base inside the joined string was rejected: a glob has no escape, and the form would still be read
 from the base's `*` or `:name`. Backslashes in the pattern's own text stay pattern text, since `\` is `URLPattern`'s
 escape; an exact pattern's become `/` as a link's do. A host after `//` takes the URL parser's lowercased, decoded form only when that adds no pattern syntax (none
-of `*{}()\`, and no `:` before a letter or `_` the written host didn't have), and is kept as written otherwise, so a
+of `*+{}()\`, and no `:` before a letter or `_` the written host didn't have), and is kept as written otherwise, so a
 literal host means what it would in an absolute pattern; userinfo before the host, up to its last `@`, and the rest of the pattern's text is kept as written, as an
 absolute pattern's is. Resolving the pattern with the URL parser, its syntax
 set aside under placeholders, was rejected: the parser can make placeholder text out of a literal host, by
