@@ -5552,7 +5552,8 @@ describe("CDP crash session cleanup", () => {
 
 for (
   const [change, status, location] of [
-    ["keeps its Location", Option.none<number>(), "/original"]
+    ["keeps its Location", Option.none<number>(), "/original"],
+    ["keeps its status and Location", Option.some(302), "/original"]
   ] as const
 ) {
   it.effect(`sends Fetch.continueResponse when a route on a redirect ${change}`, () =>
@@ -5644,6 +5645,30 @@ for (
       Option.some(200),
       undefined,
       { command: "Fetch.fulfillRequest", body: "", read: false }
+    ],
+    [
+      "changes a 302 to a 307 at the same Location",
+      "POST",
+      302,
+      Option.some(307),
+      undefined,
+      { command: "Fetch.fulfillRequest", body: "", read: false }
+    ],
+    [
+      "changes a 302 to a 303 with its Location among new headers",
+      "POST",
+      302,
+      Option.some(303),
+      { "content-type": "application/json", location: "/landed" },
+      { command: "Fetch.fulfillRequest", body: "", read: false }
+    ],
+    [
+      "leaves a 302 as it is",
+      "POST",
+      302,
+      Option.some(302),
+      undefined,
+      { command: "Fetch.continueResponse", body: undefined, read: false }
     ],
     [
       "adds a cookie to a 301 without Location",
