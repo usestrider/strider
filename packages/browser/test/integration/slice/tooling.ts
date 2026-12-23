@@ -448,6 +448,18 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
           }))
         }), timeout)
 
+      it.effect("keeps chooser event bookkeeping private to the listener", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("fileChooser"))) return
+          const page = yield* SharedContext.newPage
+          yield* page.goto(yield* fixture("<input type=\"file\">"), { waitUntil: "load" })
+          const exposesEvents = yield* page.evaluateInMainWorld(() => {
+            const key = Symbol.for("@usestrider/browser/fileChoosers/seen")
+            return Object.getOwnPropertyDescriptor(window, key)?.value instanceof WeakSet
+          })
+          assert.isFalse(exposesEvents)
+        }), timeout)
+
       it.effect("reports the next chooser after an adopted file input opens its picker", () =>
         Effect.gen(function*() {
           if (!(yield* supports("fileChooser"))) return

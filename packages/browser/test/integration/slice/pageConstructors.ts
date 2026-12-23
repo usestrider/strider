@@ -172,6 +172,45 @@ export const pageConstructors = <R>(it: ReturnType<typeof SharedContext.guard<R>
         assert.strictEqual(yield* page.locator("#host").readText.pipe(Deadline.within("5 seconds")), "Inside")
       }), timeout)
 
+    it.effect("names a fieldset after the page replaces children collection iteration", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        yield* page.goto(fixtureUrl(origin, "<fieldset><legend>Billing</legend></fieldset>"), { waitUntil: "load" })
+        const fieldset = page.getByRole("group", { name: "Billing" })
+        assert.strictEqual(yield* fieldset.count, 1)
+        yield* page.evaluateInMainWorld(() => {
+          Object.defineProperty(HTMLCollection.prototype, Symbol.iterator, {
+            value() {
+              throw new Error("page children iterator")
+            },
+            configurable: true
+          })
+        })
+        assert.strictEqual(yield* fieldset.count, 1)
+      }), timeout)
+
+    it.effect("selects an option after the page replaces options collection iteration", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        yield* page.goto(fixtureUrl(origin, "<select><option>One</option><option>Two</option></select>"), {
+          waitUntil: "load"
+        })
+        const select = page.locator("select")
+        assert.strictEqual(yield* select.readValue, "One")
+        yield* page.evaluateInMainWorld(() => {
+          Object.defineProperty(HTMLOptionsCollection.prototype, Symbol.iterator, {
+            value() {
+              throw new Error("page collection iterator")
+            },
+            configurable: true
+          })
+        })
+        yield* select.selectOption({ label: "Two" })
+        assert.strictEqual(yield* select.readValue, "Two")
+      }), timeout)
+
     it.effect("fills an input after the page replaces Element and HTMLInputElement", () =>
       Effect.gen(function*() {
         const { origin } = yield* site

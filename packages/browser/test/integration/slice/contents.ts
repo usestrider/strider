@@ -8136,5 +8136,45 @@ document.getElementById("form").addEventListener("submit", (event) => {
           }),
         timeout
       )
+
+      it.effect("setInputFiles does not report a same-document input as adopted when the page replaces Node", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<input type=\"file\">"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            Object.defineProperty(window, "Node", { value: function PageNode() {}, configurable: true })
+          })
+          const result = yield* page.locator("input").setInputFiles(FileInput.local(import.meta.filename)).pipe(
+            Effect.result
+          )
+          if (result._tag === "Failure") {
+            assert.deepInclude((result.failure as { readonly reason: unknown }).reason, { _tag: "Unsupported" })
+            assert.notInclude(result.failure.message, "came from another document")
+          }
+        }), timeout)
+
+      it.effect("resolves an adopted iframe or reports the documented contentFrame refusal", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<iframe></iframe>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            const child = document.querySelector("iframe")!.contentDocument!.createElement("iframe")
+            child.id = "child"
+            child.srcdoc = "<p>inside</p>"
+            document.body.append(document.adoptNode(child))
+          })
+          const frame = page.frame(page.locator("#child"))
+          if (yield* fullySupports("frames.contentFrame")) {
+            yield* frame.locator("p").pipe(Expect.toHaveText("inside"))
+          } else {
+            const error = yield* Effect.flip(frame.resolve)
+            assert.deepInclude((error as { readonly reason: unknown }).reason, {
+              _tag: "Unsupported",
+              capability: "frames.contentFrame"
+            })
+          }
+        }), timeout)
     })
   })
