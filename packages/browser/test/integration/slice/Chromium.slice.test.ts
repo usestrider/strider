@@ -20,6 +20,7 @@ import {
   type UserContext
 } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
+import { Protocol } from "@usestrider/browser/protocol"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
@@ -312,32 +313,38 @@ describe("Chromium beforeunload shared by a reload and a later request", () => {
 })
 
 describe("Chromium response route buffering", () => {
+  const heldCookie = (budget: number, held: number) =>
+    Effect.scoped(Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* Browser.newPage()
+      yield* page.goto(`${origin}/hello`)
+      const entered = yield* Deferred.make<void>()
+      yield* page.route(
+        `${origin}/unended?route-cookie`,
+        ({ response }) =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Route.continueWith({
+            headers: Headers.set(response.headers, "set-cookie", "routed=1; Path=/")
+          }))),
+        { phase: "response" }
+      ).pipe(Deadline.withDefaultBudget(budget))
+
+      const request = yield* page.evaluateInMainWorld(() =>
+        fetch("/unended?route-cookie").then((r) => r.text(), () => "")
+      ).pipe(Effect.forkChild)
+      yield* Deferred.await(entered)
+      // The server can finish the body only after the registered route's budget has expired.
+      yield* Effect.sleep(held)
+      yield* page.evaluateInMainWorld(() => fetch("/end?route-cookie").then((r) => r.status))
+      yield* Fiber.join(request)
+      assert.strictEqual(yield* page.evaluateInMainWorld(() => document.cookie), "")
+    }))
+
   layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
     it.effect("does not apply a route's cookie after its body read exceeds the decision budget", () =>
-      Effect.scoped(Effect.gen(function*() {
-        const { origin } = yield* site
-        const page = yield* Browser.newPage()
-        yield* page.goto(`${origin}/hello`)
-        const entered = yield* Deferred.make<void>()
-        yield* page.route(
-          `${origin}/unended?route-cookie`,
-          ({ response }) =>
-            Deferred.succeed(entered, undefined).pipe(Effect.andThen(Route.continueWith({
-              headers: Headers.set(response.headers, "set-cookie", "routed=1; Path=/")
-            }))),
-          { phase: "response" }
-        ).pipe(Deadline.withDefaultBudget("200 millis"))
-
-        const request = yield* page.evaluateInMainWorld(() =>
-          fetch("/unended?route-cookie").then((r) => r.text(), () => "")
-        ).pipe(Effect.forkChild)
-        yield* Deferred.await(entered)
-        // The server can finish the body only after the registered route's budget has expired.
-        yield* Effect.sleep("400 millis")
-        yield* page.evaluateInMainWorld(() => fetch("/end?route-cookie").then((r) => r.status))
-        yield* Fiber.join(request)
-        assert.strictEqual(yield* page.evaluateInMainWorld(() => document.cookie), "")
-      })))
+      heldCookie(200, 400))
+    it.effect("keeps a timed-out protocol body read inside the route budget", () =>
+      // The protocol read expires first, while the same response remains paused with its body unfinished.
+      heldCookie(850, 1000).pipe(Effect.provide(Layer.fresh(backend)), Protocol.withCommandTimeout("650 millis")))
   })
 })
 
