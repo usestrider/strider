@@ -5550,10 +5550,12 @@ describe("CDP crash session cleanup", () => {
     }).pipe(Effect.scoped))
 })
 
-for (const [change, status, location] of [
-  ["changes its status to 200", Option.some(200), "/new"],
-  ["keeps its Location", Option.none<number>(), "/original"]
-] as const) {
+for (
+  const [change, status, location] of [
+    ["changes its status to 200", Option.some(200), "/new"],
+    ["keeps its Location", Option.none<number>(), "/original"]
+  ] as const
+) {
   it.effect(`sends Fetch.continueResponse when a route on a redirect ${change}`, () =>
     Effect.gen(function*() {
       const commands: Array<string> = []
