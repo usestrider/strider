@@ -5589,6 +5589,13 @@ for (
 // The body Fetch.getResponseBody gives: `{"hello":"world"}`
 const pausedBody = "eyJoZWxsbyI6IndvcmxkIn0="
 
+/** The headers a response pauses with: a redirect's carry its `Location`. */
+const pausedHeaders = (status: number) => [
+  { name: "content-type", value: "application/json" },
+  { name: "Set-Cookie", value: "kept=1" },
+  ...(status === 302 ? [{ name: "Location", value: "/landed" }] : [])
+]
+
 for (
   const [change, method, pausedStatus, status, headers, expected] of [
     [
@@ -5624,6 +5631,22 @@ for (
       { command: "Fetch.fulfillRequest", body: "", read: false }
     ],
     [
+      "turns a 302 into a 200 with a cookie",
+      "GET",
+      302,
+      Option.some(200),
+      { "content-type": "application/json", "set-cookie": "routed=1; Path=/" },
+      { command: "Fetch.fulfillRequest", body: "", read: false }
+    ],
+    [
+      "turns a 302 into a 200",
+      "GET",
+      302,
+      Option.some(200),
+      undefined,
+      { command: "Fetch.fulfillRequest", body: "", read: false }
+    ],
+    [
       "changes a header but no cookie",
       "GET",
       200,
@@ -5653,13 +5676,13 @@ for (
         resourceType: "Fetch",
         request: { ...sent(`${origin}/json`).request, method },
         responseStatusCode: pausedStatus,
-        responseStatusText: pausedStatus === 200 ? "OK" : "No Content",
-        responseHeaders: [{ name: "content-type", value: "application/json" }, { name: "Set-Cookie", value: "kept=1" }]
+        responseStatusText: pausedStatus === 200 ? "OK" : pausedStatus === 302 ? "Found" : "No Content",
+        responseHeaders: pausedHeaders(pausedStatus)
       }, { state, target, received: 0 })
       yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
         _tag: "ContinueResponse",
         status,
-        headers: Option.some(headers)
+        headers: Option.fromUndefinedOr(headers)
       })
       assert.deepStrictEqual(
         commands.map((command) => command.method),
@@ -5670,7 +5693,9 @@ for (
       assert.strictEqual(answer.responseCode, Option.getOrElse(status, () => pausedStatus))
       assert.deepStrictEqual(
         answer.responseHeaders,
-        Object.entries(headers).map(([name, value]) => ({ name, value }))
+        headers === undefined
+          ? pausedHeaders(pausedStatus)
+          : Object.entries(headers).map(([name, value]) => ({ name, value }))
       )
     }))
 }

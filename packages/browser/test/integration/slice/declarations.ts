@@ -2488,6 +2488,24 @@ export const declarations = (
           assert.deepStrictEqual(result, changes ? [200, "/redirect", "routed=1"] : [200, "/landed", null])
         }), timeout)
 
+      it.effect("stays on a redirect a route turns into a 200, where the backend can", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/redirect`, () =>
+              Route.continueWith({ status: 200 }), { phase: "response" })
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/redirect').then(async (r) => [r.status, new URL(r.url).pathname, (await r.text()) === ''])`
+            )
+            // A backend that can't send a paused response on changed continues it as the server sent it
+            assert.deepStrictEqual(result, changes ? [200, "/redirect", true] : [200, "/landed", false])
+          }))
+        }), timeout)
+
       it.effect("follows a response a route turns into a redirect, where the backend can", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
