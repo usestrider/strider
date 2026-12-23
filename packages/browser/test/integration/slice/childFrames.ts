@@ -64,6 +64,20 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
       )
 
       it.effect(
+        "evaluates in an iframe whose javascript: source the page's policy blocks",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            const html = `<iframe id="f" src='javascript:""'></iframe>`
+            yield* page.goto(`${origin}/csp?html=${encodeURIComponent(html)}`, { waitUntil: "load" })
+            const frame = yield* page.frame(page.locator("#f")).resolve
+            assert.strictEqual(yield* frame.evaluateInMainWorld(() => location.href), "about:blank")
+          }),
+        timeout
+      )
+
+      it.effect(
         "reads and evaluates on the parent page while child iframes are removed concurrently",
         () =>
           Effect.gen(function*() {
