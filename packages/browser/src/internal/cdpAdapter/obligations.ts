@@ -763,6 +763,19 @@ const answering = <A, E>(
     }))
 }
 
+/** The statuses Chromium follows as a redirect when the response carries a Location. */
+const redirectStatuses: ReadonlySet<number> = new Set([301, 302, 303, 307, 308])
+
+const locationOf = (headers: Readonly<Record<string, string>>): string | undefined => {
+  for (const [name, value] of Object.entries(headers)) {
+    if (name.toLowerCase() === "location") return value
+  }
+  return undefined
+}
+
+const pausedLocation = (headers: ReadonlyArray<Fetch.HeaderEntry>): string | undefined =>
+  headers.find((header) => header.name.toLowerCase() === "location")?.value
+
 const decide = (
   state: State,
   obligation: Extract<ObligationEntry, { _tag: "PausedRequest" }>,
@@ -840,6 +853,31 @@ const decide = (
             })
           })
         )
+      }
+      const headers = Option.getOrUndefined(decision.headers)
+      // Chromium follows the redirect target it worked out from the server's Location when the redirect arrived:
+      // a continue that changes the headers sends that saved target with them, so the page goes where the server
+      // said while its response reports the route's Location. Only a fulfill works the target out again, from the
+      // headers it's given, so a redirect whose Location the route changed is answered with one. Chromium has
+      // already stored the server's cookies by the pause, and a redirect's body is never shown to the page
+      if (paused !== undefined && headers !== undefined && redirectStatuses.has(paused.status)) {
+        const location = locationOf(headers)
+        if (location !== undefined && location !== pausedLocation(paused.headers)) {
+          return answering(
+            obligation.attribution,
+            { status, headers },
+            false,
+            Fetch.fulfillRequest({
+              requestId,
+              responseCode: status ?? paused.status,
+              responsePhrase: status === undefined
+                ? StatusPhrases.orStandard(paused.status, paused.statusText)
+                : StatusPhrases.of(status),
+              responseHeaders: fetchHeaders(headers),
+              body: ""
+            }).pipe(on)
+          )
+        }
       }
       const send = Fetch.continueResponse({
         requestId,
