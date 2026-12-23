@@ -275,6 +275,24 @@ describe("CDP durable response collection", () => {
       })
     ))
 
+  it.effect("attaches no body mirror in a context where no service worker has attached", () =>
+    Effect.gen(function*() {
+      const fixture = yield* withBodyTarget("page", session)
+      const sent: Array<string> = []
+      const root = {
+        ...session,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.sync(() => {
+            sent.push(command.method)
+            return {}
+          })
+      } as ProtocolClient.Session
+      const state: State.State = { ...fixture.state, root: () => root }
+      yield* Effect.scoped(Declare.declare(state, fixture.where, heldBodies(1024)))
+      assert.deepStrictEqual(sent, [])
+      assert.isUndefined(fixture.target.bodyMirror)
+    }))
+
   it.effect("recognizes both mirror attaches when collection reopens before their events fold", () =>
     Effect.gen(function*() {
       const fixture = yield* withBodyTarget("page", session)
