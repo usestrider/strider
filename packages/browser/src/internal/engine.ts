@@ -3143,20 +3143,76 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * The visible string a pseudo-element generates, before any alternative text, or `""` when it generates none. An
    * image or another value that isn't a string reads as an object replacement character, as an `<img>` reads.
    */
-  const generatedString = (element: Element, pseudo: "::before" | "::after"): string => {
-    const style = getComputedStyle(element, pseudo)
+  const generatedString = (
+    element: Element,
+    pseudo: "::before" | "::after",
+    style = getComputedStyle(element, pseudo)
+  ): string => {
     const value = style.content
     if (value === "" || value === "none" || value === "normal" || style.display === "none") return ""
     return parseCssContent(element, value, true, "visible") ?? ""
   }
 
   /**
-   * What a walk back through rendered text finds at the start of an element's content: the last code unit of its
-   * `::before`, else nothing, for a box the walk reads through, else a space.
+   * How a walk back through rendered text treats a pseudo-element's box, by its own computed style, as `BoxKind`
+   * treats an element's: `none` when it generates no box (no `content`, or `display: none`), `outOfFlow` when
+   * absolutely or fixed positioned, `float` when floated, `inline` for an inline box (or `display: contents`),
+   * `inlineLevel` for another inline-level box, such as an `inline-block`, and `block` for a block-level one. The
+   * host's name plays no part, so a button's `::before` is not a replaced element.
    */
-  const startOfContent = (element: Element, style = getComputedStyle(element)): string | undefined => {
-    const before = generatedString(element, "::before")
-    if (before !== "") return before[before.length - 1]
+  type GeneratedKind = "none" | "outOfFlow" | "float" | "inline" | "inlineLevel" | "block"
+  const generatedKind = (style: CSSStyleDeclaration): GeneratedKind => {
+    const display = style.display
+    if (style.content === "none" || style.content === "normal" || display === "none") return "none"
+    if (style.position === "absolute" || style.position === "fixed") return "outOfFlow"
+    if (style.cssFloat !== "none" && style.cssFloat !== "") return "float"
+    if (display === "inline" || display === "contents") return "inline"
+    return display.startsWith("inline") || display.startsWith("ruby") ? "inlineLevel" : "block"
+  }
+
+  /**
+   * One step of a walk back through a pseudo-element's box, as `stepBack` takes one through an element of the same
+   * kind: an inline box gives the last code unit of its string, or nothing when empty, and is inline content; a
+   * positioned box gives its last code unit, or nothing, and the walk goes on past it; a block-level box is a word
+   * break when inline content follows it in the walk, and otherwise, like a float or another inline-level box, gives
+   * its last code unit, or a space when empty.
+   */
+  const stepBackGenerated = (
+    element: Element,
+    pseudo: "::before" | "::after",
+    walk: { inline: boolean }
+  ): string | undefined => {
+    const style = getComputedStyle(element, pseudo)
+    const kind = generatedKind(style)
+    if (kind === "none") return undefined
+    const text = generatedString(element, pseudo, style)
+    const last = text === "" ? undefined : text[text.length - 1]
+    switch (kind) {
+      case "inline":
+        walk.inline = true
+        return last
+      case "outOfFlow":
+        return last
+      case "block":
+        if (walk.inline) return " "
+        return last ?? " "
+      default:
+        walk.inline = true
+        return last ?? " "
+    }
+  }
+
+  /**
+   * What a walk back through rendered text finds at the start of an element's content: a step back through its
+   * `::before` (`stepBackGenerated`), continuing `walk`, else nothing, for a box the walk reads through, else a space.
+   */
+  const startOfContent = (
+    element: Element,
+    style = getComputedStyle(element),
+    walk = { inline: false }
+  ): string | undefined => {
+    const before = stepBackGenerated(element, "::before", walk)
+    if (before !== undefined) return before
     return readThrough(boxKind(element, style)) ? undefined : " "
   }
 
@@ -3168,9 +3224,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * layout box: by what comes before it in its parent, not what follows it. It renders after inline content, such as
    * text that doesn't end in white space, an inline box, even an empty one, an inline-level box other than a line
    * break, or inline generated content, and, with nothing before it, first in an inline box. It renders nothing after
-   * text ending in white space, a block-level box or generated content, or a line break, or first in a block
-   * container. Comments, boxes and generated content out of flow or floated, elements not displayed, and other white
-   * space are passed over, and a `display: contents` box's children and generated content stand in its place.
+   * text ending in white space, white space alone included, since either it renders and this node follows it, or it
+   * doesn't for the reason this node doesn't, after a block-level box or generated content, or a line break, or first
+   * in a block container. Comments, empty text, boxes and generated content out of flow or floated, and elements not
+   * displayed are passed over, and a `display: contents` box's children and generated content stand in its place.
    */
   const whiteSpaceRenders = (node: Text): boolean => {
     for (let current: Node = node;;) {
@@ -3194,22 +3251,20 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * `false` for a block-level box, and `true` for an inline or inline-level one.
    */
   const generatedBefore = (element: Element, pseudo: "::before" | "::after"): boolean | undefined => {
-    const style = getComputedStyle(element, pseudo)
-    const display = style.display
-    if (style.content === "none" || style.content === "normal" || display === "none") return undefined
-    if (style.position === "absolute" || style.position === "fixed") return undefined
-    if (style.cssFloat !== "none" && style.cssFloat !== "") return undefined
-    return display === "contents" || display.startsWith("inline") || display.startsWith("ruby")
+    const kind = generatedKind(getComputedStyle(element, pseudo))
+    if (kind === "none" || kind === "outOfFlow" || kind === "float") return undefined
+    return kind !== "block"
   }
 
   /**
    * For a node before white space, `whiteSpaceRenders`'s step back: `true` for inline content, `false` for text
-   * ending in white space, a block-level box, or a line break, or `undefined` when the node is passed over.
+   * ending in white space (white space alone included), a block-level box, or a line break, or `undefined` when the
+   * node, such as empty text, is passed over.
    */
   const inlineBefore = (node: Node): boolean | undefined => {
     if (node instanceof Text) {
       const value = dom.nodeValue(node) ?? ""
-      return blank(value) ? undefined : !blank(value[value.length - 1]!)
+      return value === "" ? undefined : !blank(value[value.length - 1]!)
     }
     if (!(node instanceof Element) || SKIPPED.has(dom.localName(node))) return undefined
     const style = getComputedStyle(node)
@@ -3260,20 +3315,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       case "none":
         return undefined
       case "contents": {
-        const after = generatedString(node, "::after")
-        if (after !== "") {
-          walk.inline = true
-          return after[after.length - 1]
-        }
+        const after = stepBackGenerated(node, "::after", walk)
+        if (after !== undefined) return after
         const children = renderedChildNodes(node)
         for (let i = children.length - 1; i >= 0; i--) {
           const found = stepBack(children[i]!, walk)
           if (found !== undefined) return found
         }
-        const before = generatedString(node, "::before")
-        if (before === "") return undefined
-        walk.inline = true
-        return before[before.length - 1]
+        return stepBackGenerated(node, "::before", walk)
       }
       case "outOfFlow":
         return lastRenderedIn(node, true, style)
@@ -3293,7 +3342,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   }
 
   /**
-   * The last code unit an element's content renders, its `::after` only with `after`, then its start. `walk` is the
+   * The last code unit an element's content renders, a step back through its `::after` only with `after`
+   * (`stepBackGenerated`), then its children, then its start. `walk` is the
    * walk it continues, for an inline box, whose content shares the line after it; without one, a walk of its own
    * starts, with no inline content after it.
    */
@@ -3303,14 +3353,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     style = getComputedStyle(element),
     walk = { inline: false }
   ): string | undefined => {
-    const generated = after ? generatedString(element, "::after") : ""
-    if (generated !== "") return generated[generated.length - 1]
+    const generated = after ? stepBackGenerated(element, "::after", walk) : undefined
+    if (generated !== undefined) return generated
     const children = renderedChildNodes(element)
     for (let i = children.length - 1; i >= 0; i--) {
       const found = stepBack(children[i]!, walk)
       if (found !== undefined) return found
     }
-    return startOfContent(element, style)
+    return startOfContent(element, style, walk)
   }
 
   /** Whether an element has an in-flow block-level child box, which puts its inline content in blocks of its own. */
@@ -3339,7 +3389,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const parent = nodeParent(current)
       if (parent === null) return " "
       const style = getComputedStyle(parent)
-      const start = startOfContent(parent, style)
+      const start = startOfContent(parent, style, walk)
       if (start !== undefined) return start
       if (boxKind(parent, style) === "outOfFlow") {
         if (walk.inline && holdsBlock(parent)) return " "
