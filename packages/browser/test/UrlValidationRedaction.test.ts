@@ -1807,7 +1807,8 @@ describe("Additional wired APIs, traces, and edge cases", () => {
             route: (_target: unknown, entry: Model.RouteEntry) =>
               Effect.sync(() => {
                 registered = entry
-              })
+              }),
+            handedOut: () => undefined
           }
         } as unknown as Runtime.Runtime,
         scope: { _tag: "Page", page: "page-1" as never },

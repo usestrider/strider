@@ -107,6 +107,10 @@ export interface Fold {
   readonly hop: (hop: NetworkRequest.HopId) => Option.Option<Model.HopEntry>
   /** See `Model.Model["issuedHop"]`. */
   readonly issuedHop: (hop: NetworkRequest.HopId) => Option.Option<Deferred.Deferred<Model.IssuedHop>>
+  /** See `Model.Model["handedOut"]`. */
+  readonly handedOut: (request: NetworkRequest.NetworkRequest) => void
+  /** See `Model.Model["observedHop"]`. */
+  readonly observedHop: (request: NetworkRequest.NetworkRequest) => Option.Option<Model.HopEntry>
   /**
    * Keeps the body a route fulfills a hop with, or forgets it when the decision wasn't applied: on the hop, or until
    * its request event comes.
@@ -547,6 +551,9 @@ export const make = Effect.fnUntraced(function*(options: {
   }
   // Hops the adapter named before their request event, until the event comes or the adapter withdraws them
   const issued = new Map<NetworkRequest.HopId, Deferred.Deferred<Model.IssuedHop>>()
+  // The requests this runtime handed route handlers: by identity, so a decoded copy or another runtime's request
+  // with the same id isn't one, and weakly, so a handler that drops its request lets it go
+  const handed = new WeakSet<NetworkRequest.NetworkRequest>()
   const settleIssued = (hop: NetworkRequest.HopId, settled: Model.IssuedHop) => {
     // Its request event has made its hop, which took any early record, or won't come
     continuedEarly.delete(hop)
@@ -1832,6 +1839,7 @@ export const make = Effect.fnUntraced(function*(options: {
           // Who decides is chosen now, in order with the registrations folded before it
           if (fact.subject._tag === "PausedRequest") {
             const paused = fact.subject
+            handed.add(paused.request)
             const owner = ownerOfReported(paused.request, paused.page, paused.context)
             const initiator = paused.request.initiator
             if (initiator._tag === "Document" && Option.isSome(initiator.navigation)) {
@@ -2028,6 +2036,14 @@ export const make = Effect.fnUntraced(function*(options: {
     response: (hop) => responses.get(canonicalHop(hop)),
     hop: (hop) => hops.get(canonicalHop(hop)),
     issuedHop: (hop) => Option.fromUndefinedOr(issued.get(hop)),
+    handedOut: (request) => {
+      handed.add(request)
+    },
+    observedHop: (request) =>
+      Option.filter(
+        hops.get(canonicalHop(request.hop)),
+        (hop) => hop.request === request || handed.has(request)
+      ),
     fulfilled: (id, body) => {
       const target = canonicalHop(id)
       const hop = hops.get(target)

@@ -1053,7 +1053,8 @@ export type End = Finished | Failed
  *
  * **Details**
  *
- * `notRetained` includes unknown, evicted, copied, or decoded request snapshots. `foreignTarget` means the
+ * `notRetained` includes unknown, evicted, copied, or decoded request snapshots; the request a route handler was
+ * given for a hop is the hop's own, not a copy. `foreignTarget` means the
  * request belongs to another page or context. `ownerLost` means its page, context, frame, worker, or browser
  * connection is gone. `timingNotEnabled` or `sizesNotEnabled` means its context did not opt into
  * the corresponding collection.
@@ -1262,8 +1263,9 @@ export class Sizes extends Schema.Class<Sizes>("@usestrider/browser/NetworkReque
  * Missing counts prove neither failure nor completion. Redirect hops never share size observations;
  * Chromium and stock WebKit redirect totals are unavailable.
  *
- * Reads require the original request instance in the bounded 1000-hop index and live page/context,
- * frame/worker, and browser owners. Copied, decoded, evicted, and foreign requests refuse with
+ * Reads require the original request instance, or the one a route handler was given for the hop, in the bounded
+ * 1000-hop index and live page/context, frame/worker, and browser owners. Copied, decoded, evicted, and foreign
+ * requests refuse with
  * `RequestError` / `RequestUnavailable`; omitted opt-in refuses with `sizesNotEnabled`.
  * History does not pin sizes. Save the returned immutable Schema snapshot to retain it beyond its owners.
  * See `Sizes` for the per-browser availability table.
@@ -1328,8 +1330,9 @@ export class Timing extends Schema.Class<Timing>("@usestrider/browser/NetworkReq
  *
  * Create the context with `requestTiming: true` before opening its pages. Omitted or false configuration
  * collects no timing state. Reads otherwise fail with `RequestError` / `RequestUnavailable`.
- * The original request must remain in the bounded 1000-hop index with live page, context, frame or worker,
- * and connection owners. Copied, decoded, evicted, and foreign requests refuse. Save the returned Schema
+ * The original request, or the one a route handler was given for the hop, must remain in the bounded 1000-hop
+ * index with live page, context, frame or worker, and connection owners. Copied, decoded, evicted, and foreign
+ * requests refuse. Save the returned Schema
  * snapshot to retain it beyond those owners. History does not pin timing observations.
  *
  * `responseEnd` appears only after successful transfer completion. A failure after headers preserves earlier
@@ -1467,7 +1470,8 @@ export const end = (
  * failed transfer can have received response headers before failing.
  * `Some` preserves the failure text and cancellation evidence; it does not classify HTTP status codes.
  *
- * Pass the original request observation and its page or context. The bounded index keeps at most 1000 hops
+ * Pass the original request observation, or the request a route handler was given for the hop, and its page or
+ * context. The bounded index keeps at most 1000 hops
  * across the connection, dropping completed hops first. Missing, evicted, copied, and foreign requests fail
  * with `RequestError` / `RequestUnavailable`. Loss of the owning page, context, frame, worker, or connection
  * makes even a completed request unavailable. Save a returned `Failure` if it must outlive that owner.
@@ -1504,7 +1508,8 @@ export const failure = (
  *
  * Both members read immediately. `None` means a proven boundary; insufficient terminal evidence fails with
  * `RedirectUnknown`, separately from `RedirectUnavailable`.
- * Pass the original snapshot received from this target, rather than a decoded or copied request.
+ * Pass the original snapshot received from this target, or the request a route handler was given for the hop,
+ * rather than a decoded or copied request.
  *
  * @stability unstable
  * @category models
@@ -1528,7 +1533,7 @@ export interface Redirects {
  * closing the target or connection also prevents reads. Access may read requests sent before it opened.
  *
  * `from` and `to` use chain identity and hop ordinal, including when URLs repeat. They require the exact original
- * snapshot and its owning page or context. Missing hops fail with `RedirectUnavailable` (`evicted`), and a retained
+ * snapshot, or the request a route handler was given for the hop, and its owning page or context. Missing hops fail with `RedirectUnavailable` (`evicted`), and a retained
  * hop owned by another target fails with `foreignTarget`. `to` gives observed links first, including Chromium's
  * canceled successor attempt for a manual fetch. Otherwise a completed failure or non-redirect response proves
  * the end. A retained committed navigation outcome naming this exact response hop also proves the end, including

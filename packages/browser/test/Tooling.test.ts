@@ -664,6 +664,28 @@ describe("Recordings", () => {
       })).pipe(Effect.provide(Browser.layerTest("--resp(cart)--")))
     }).pipe(Effect.provide(NodeServices.layer)))
 
+  // On POSIX a backslash is an ordinary filename character, so the HAR's directory is the one before its last slash
+  it.effect.skipIf(process.platform === "win32")(
+    "accepts resourcesDir beside a HAR whose POSIX filename holds a literal backslash",
+    () =>
+      Effect.gen(function*() {
+        const root = directory()
+        const out = path.join(root, "x\\y.har")
+        const resources = path.join(root, "bodies")
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const har = yield* Har.record(page, { content: "attach", resourcesDir: resources })
+          yield* TestClock.adjust("20 millis")
+          yield* har.entries.waitFor((count) => count === 1)
+          assert.strictEqual(yield* har.exportHar(out), out)
+        })).pipe(Effect.provide(Browser.layerTest("--resp(cart)--")))
+        const { log } = JSON.parse(fs.readFileSync(out, "utf8"))
+        const file: string = log.entries[0].response.content._file
+        assert.match(file, /^bodies\/[^/]+$/)
+        assert.isTrue(fs.existsSync(path.join(root, file)))
+      }).pipe(Effect.provide(NodeServices.layer))
+  )
+
   it.effect("refuses an attached body symlink whose outside target does not exist yet", () =>
     Effect.gen(function*() {
       const root = directory()

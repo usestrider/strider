@@ -68,7 +68,8 @@ can report completed redirect-hop counts. Cache, revalidation, routed responses,
 worker requests without a page-attributed collector can leave fields unavailable. Cache reuse can also omit a
 second request event altogether. Neither absent events nor response source labels establish zero transfer.
 
-Pass the original retained request and its page or context. Copies, decoded requests, eviction, foreign targets,
+Pass the original retained request, or the request a [route](/docs/events/routes) handler was given, and its page
+or context. Copies, decoded requests, eviction, foreign targets,
 and lost page, context, frame, worker, or connection owners refuse with `NetworkRequest.RequestError` /
 `RequestUnavailable`. A context without the opt-in refuses with `sizesNotEnabled`. The connection retains at most
 1000 hops; request history does not pin size observations. Save the returned `Sizes` snapshot if it must outlive
