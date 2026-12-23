@@ -21,8 +21,10 @@
  * and `performance.timeOrigin` becomes the time it counts from. After `resume`, `performance.now()` carries on in
  * real time from where it was. Controlled time moves by whole milliseconds. On a fixed or offset clock,
  * `performance.now()` runs in real time, and moves forward with the timers when `adjust` moves the clock, or when
- * `setTime` moves an offset clock forward. Animation frames on a fixed or offset clock follow the browser's
- * rendering: moving the clock doesn't run them sooner.
+ * `setTime` moves an offset clock forward. An offset clock's wall time runs on that same timeline, so a timer fires
+ * when `Date.now()` reaches the time it was set for: the clock reads the browser's `Date.now()` only where it starts
+ * running, and the two clocks can drift apart by a millisecond or so after that. Animation frames on a fixed or
+ * offset clock follow the browser's rendering: moving the clock doesn't run them sooner.
  *
  * Calls on one clock that run at the same time take turns, in the order they start: each applies to the time the
  * one before it left.
@@ -229,7 +231,8 @@ export interface PageClock {
    *
    * The clock jumps to `at` as `setTime` does, so the timers due on the way fire at most once. A timer set before
    * the pause keeps the delay it had left, in controlled time, and `performance.now()` carries on from where it
-   * was. A time earlier than the clock's own fails with `InvalidInput`, checked against the clock's time when the
+   * was. A running clock stops at the next whole millisecond, so a timer is still due at the wall time it was due
+   * at. A time earlier than the clock's own fails with `InvalidInput`, checked against the clock's time when the
    * call starts: on an offset clock, real time can pass `at` before the pause reaches a document, which then stops
    * at `at` a few milliseconds back.
    *
@@ -251,6 +254,11 @@ export interface PageClock {
   /**
    * Lets the clock run in real time again, from the time it shows now: it becomes an `offset` clock, and the
    * timers waiting on a controlled clock fire in real time, keeping the delay each had left.
+   *
+   * **Details**
+   *
+   * The wall time and `performance.now()` carry on together from where they were, so a timer fires when the wall
+   * time reaches the time it is due at, also across a later `pauseAt`.
    *
    * **Example** (Jumping to the next day, then running in real time)
    *
