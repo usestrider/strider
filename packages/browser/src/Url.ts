@@ -104,9 +104,16 @@ export const Pattern = Schema.String.pipe(Schema.brand("~@usestrider/browser/Url
  * the part of the base it replaces: `"//host/…"` takes the base's scheme, `"/…"` its scheme and host, `"?…"` the
  * base without its query, `"#…"` the base without its fragment, `""` the base without its fragment, keeping its path
  * and query, and any other the base's path up to its last `/`.
- * The `.` and `..` segments of its path are then removed. The pattern's own text is kept as written, so its `*`,
- * `**`, and `:name` parts mean what they did: with a base of `http://localhost:3000/`, `"/api/**"` is the glob
- * `"http://localhost:3000/api/**"`, and `"/products/:id"` a `URLPattern`. A host after `//` is written as a URL
+ * The `.` and `..` segments of its path are then removed, counting `%2e` as `.` as a link does. The pattern's own
+ * text is kept as written, so its `*`, `**`, and `:name` parts mean what they did: with a base of
+ * `http://localhost:3000/`, `"/api/**"` is the glob `"http://localhost:3000/api/**"`, and `"/products/:id"` a
+ * `URLPattern`. The pattern's own text alone decides which of the three forms it is, and the part taken from the base
+ * matches only as itself: with a base of `"https://example.com/wiki/Special:Random"`, `""` matches that one URL and
+ * `"?q=*"` is a glob over its query, since the base's `:Random` is no group, and a `*` in a base's path is no
+ * wildcard. An exact pattern matches the URL `goto` navigates to with the same text, `"a\\b"` matching `.../a/b`,
+ * except that the base's username and password are left out of it, as they are of every pattern, since a request's
+ * URL never carries them, while `goto` keeps them. One `goto` couldn't resolve is used as given. Errors show the
+ * joined pattern. A host after `//` is written as a URL
  * writes it, in lower case and decoded, only when that adds no pattern syntax: none of `*`, `{`, `}`, `(`, `)`, or
  * `\`, and no `:` before a letter or `_` that the host as given didn't have. Otherwise it is kept as given, so a
  * literal host means what it would in an absolute pattern: `"//%2A.example/a"` matches no other host. Userinfo before
@@ -156,7 +163,9 @@ export type Pattern = typeof Pattern.Type
  * - The browser can't match a `RegExp` or a `URLPattern` object itself, so a route given one pauses every request
  *   while it is registered, and Strider decides in Node whether it matches. Each request, matched or not, waits for
  *   that round trip. A string pattern can pause fewer: a glob, an exact URL, or the fixed start of a `URLPattern`
- *   string, up to its first `:name` or other variable part, so it can still pause some requests it doesn't match.
+ *   string, up to its first `:name` or other variable part (and the `/` before an optional group, such as
+ *   `/:id?`, which it leaves out, unless that `/` starts the path), or up to the first such character in the part of a
+ *   `baseURL` it was joined to, so it can still pause some requests it doesn't match.
  *
  * **Example** (Routing with a `RegExp` and a case-insensitive `URLPattern`)
  *

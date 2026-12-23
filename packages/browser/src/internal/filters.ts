@@ -46,12 +46,15 @@ export const url = (
   pattern === undefined
     ? Effect.succeed(Option.none())
     : Effect.gen(function*() {
-      const resolved = typeof pattern === "string" ? BaseUrl.pattern(pattern, base) : pattern
+      // A value that isn't a string reaches here only from untyped code, and fails to compile
+      const resolved = typeof pattern === "string" ? BaseUrl.resolve(pattern, base) : undefined
       try {
-        return Option.some(UrlPattern.compileString(resolved))
+        return Option.some(
+          resolved === undefined ? UrlPattern.compileString(pattern) : UrlPattern.compileMatcher(resolved.matcher)
+        )
       } catch (error) {
         const preset = yield* Diagnostics.CurrentPreset
-        const snapshot = UrlPattern.snapshot(resolved)
+        const snapshot = UrlPattern.snapshot(resolved === undefined ? pattern : resolved.text)
         const make = (p: Diagnostics.Preset) =>
           invalid(operation, input, "a URL, a glob, or a URLPattern", UrlPattern.compileHint(snapshot, error, p))
         return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))

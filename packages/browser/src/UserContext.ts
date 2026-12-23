@@ -1193,7 +1193,8 @@ export interface Options {
    *   base's path, and `"cart"` its last segment.
    * - A URL pattern, as `route`, `routeWebSocket`, a HAR's `url` and event filters take, resolves against the base
    *   unless it starts with `*` or a scheme, keeping its `*`, `**` and `:name` parts: with a base of
-   *   `http://localhost:3000/`, `"/api/**"` matches what `"http://localhost:3000/api/**"` would.
+   *   `http://localhost:3000/`, `"/api/**"` matches what `"http://localhost:3000/api/**"` would. What it takes
+   *   from the base matches only as literal text, so a `*` or `:name` in the base's path or query is no syntax.
    * - A WebSocket route's pattern takes the base's scheme as `ws:` for `http:`, and `wss:` for `https:`.
    *
    * A base that isn't an absolute URL fails with `InvalidInput`, formatted under `Diagnostics.CurrentPreset`.
