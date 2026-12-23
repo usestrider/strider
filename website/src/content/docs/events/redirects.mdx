@@ -29,7 +29,8 @@ that the chain ended. Eviction, foreign ownership, copied snapshots, release, an
 Omit the recovery when the difference between a proven boundary and uncertainty matters.
 
 The handle's `from(request)` and `to(request)` read immediately and never wait. Pass the original snapshot from
-that page's or context's [request events](/docs/events/network). A copied or decoded snapshot cannot establish
+that page's or context's [request events](/docs/events/network), or the request a [route](/docs/events/routes)
+handler was given for the hop. A copied or decoded snapshot cannot establish
 ownership. `from` returns `None` for the first hop. `to` returns observed successors first, including canceled
 attempts. Otherwise `None` requires a completed failure, a completed non-redirect response, or a retained committed
 navigation outcome naming this exact response hop. That last proof covers a navigation to a 302 without Location.

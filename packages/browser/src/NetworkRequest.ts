@@ -1508,7 +1508,8 @@ export const failure = (
  *
  * Both members read immediately. `None` means a proven boundary; insufficient terminal evidence fails with
  * `RedirectUnknown`, separately from `RedirectUnavailable`.
- * Pass the original snapshot received from this target, rather than a decoded or copied request.
+ * Pass the original snapshot received from this target, or the request a route handler was given for the hop,
+ * rather than a decoded or copied request.
  *
  * @stability unstable
  * @category models

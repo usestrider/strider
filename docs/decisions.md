@@ -2189,8 +2189,10 @@ sequential observations, not an atomic browser snapshot.
 
 ## Request failure observations
 
-Request failure reads inspect the existing bounded hop index immediately, using the original request instance
-and its live owner. Missing retention and owner loss are unavailable observations, never evidence of network
+Request failure reads inspect the existing bounded hop index immediately, using the original request instance,
+or the request Strider handed a route handler for that hop, and its live owner. Which navigation or worker owns
+the request is read from the retained hop, not the caller's object, which a route may have been handed before the
+request event named them. Missing retention and owner loss are unavailable observations, never evidence of network
 failure; returned data can be saved independently. This preserves bounded memory and avoids new work in unused
 contexts. Waiting, automatic retention, and replaying decoded snapshots were rejected for this read; scoped
 retention belongs to operations that explicitly request it. Cancellation is known only from protocol evidence,
@@ -2267,8 +2269,9 @@ actions bypass its callback or disappearance wait.
 ## Bounded redirect evidence
 
 Redirect neighbor access reads the existing bounded hop index through a scoped page or context handle. It
-adds no request tracking or cache, following [Pay for what you use](#pay-for-what-you-use). Original snapshots
-and model ownership establish which target can read a link. Observed links are authoritative, including canceled
+adds no request tracking or cache, following [Pay for what you use](#pay-for-what-you-use). Original snapshots,
+or the request a route handler was handed for the hop, and model ownership establish which target can read a link;
+the navigation that can end a chain is read from the retained hop. Observed links are authoritative, including canceled
 successor attempts. An absent link is a boundary only with terminal evidence; a committed navigation naming the
 exact hop can supply that evidence from the existing bounded event log. Insufficient proof is an explicit typed
 unknown outcome, separately recoverable from retention, ownership, and lifetime errors. Missing terminal navigation

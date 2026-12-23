@@ -498,7 +498,7 @@ const observation = <A>(
         Option.exists(hop.page, (page) => Deferred.isDoneUnsafe(page.closed)) ||
         Option.exists(hop.context, (context) => Deferred.isDoneUnsafe(context.closed))
       ) return unavailable("ownerLost")
-      const initiator = request.initiator
+      const initiator = hop.request.initiator
       if (initiator._tag === "Document") {
         const page = Option.getOrUndefined(hop.page)
         if (
@@ -742,7 +742,7 @@ export const failure = (
         Option.exists(hop.page, (page) => Deferred.isDoneUnsafe(page.closed)) ||
         Option.exists(hop.context, (context) => Deferred.isDoneUnsafe(context.closed))
       ) return unavailable("ownerLost")
-      const initiator = request.initiator
+      const initiator = hop.request.initiator
       if (initiator._tag === "Document") {
         const page = Option.getOrUndefined(hop.page)
         if (
@@ -841,7 +841,8 @@ export const redirects: (
         const response = (yield* source.value.state.get).response
         if (Option.isNone(response)) return yield* fail("unavailable")
         if ([301, 302, 303, 307, 308].includes(response.value.status)) {
-          const navigation = request.initiator._tag === "Document" ? request.initiator.navigation : Option.none()
+          const initiator = source.value.request.initiator
+          const navigation = initiator._tag === "Document" ? initiator.navigation : Option.none()
           if (Option.isSome(navigation) && Option.isSome(source.value.page)) {
             const channel = source.value.page.value.events.navigation
             const ended = channel.entries.find(({ value }) => value.navigation === navigation.value)
