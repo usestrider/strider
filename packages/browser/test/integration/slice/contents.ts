@@ -8151,10 +8151,18 @@ document.getElementById("form").addEventListener("submit", (event) => {
             Object.defineProperty(window, "Node", { value: null, configurable: true })
           })
           const unavailable = yield* upload
+          const supported = yield* fullySupports("upload.replacedNode")
           for (const result of [replaced, unavailable]) {
-            if (result._tag === "Failure") {
-              assert.deepInclude((result.failure as { readonly reason: unknown }).reason, { _tag: "Unsupported" })
-              assert.notInclude(result.failure.message, "came from another document")
+            if (supported) {
+              assert.strictEqual(result._tag, "Success")
+            } else {
+              assert.strictEqual(result._tag, "Failure")
+              if (result._tag === "Failure") {
+                assert.deepInclude((result.failure as { readonly reason: unknown }).reason, {
+                  _tag: "Unsupported",
+                  capability: "upload.replacedNode"
+                })
+              }
             }
           }
         }), timeout)
