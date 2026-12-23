@@ -2795,8 +2795,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
 
   /**
    * Where the verdict of the guard or fill watch a round arms arrives, for an action that sends input on a backend
-   * that sends verdicts, a pointer's when guarded and a fill's when it inserts text; `None` otherwise. Allocated under `page.input` with the attempt's monotonic `seq`
-   * so its token matches `${page.id}:${seq}`. The action forgets it once its attempt is over.
+   * that sends verdicts, a pointer's when guarded and a fill's when it inserts text; `None` otherwise. Allocated under
+   * `page.input` with the attempt's monotonic `seq` so its token matches `${page.id}:${seq}`. The action forgets it
+   * once its attempt is over.
    */
   private verdict(action: Engine.Action, apply: boolean, seq: number) {
     const model = this.owner.runtime.model

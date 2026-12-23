@@ -5069,6 +5069,27 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         )
       }
 
+      it.effect(
+        "fill succeeds on a field adopted from another document that locks itself once the text is in",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe id="source" srcdoc='<input id="field" value="old">'></iframe><script>
+            addEventListener("load", () => {
+              const field = document.adoptNode(source.contentDocument.getElementById("field"))
+              field.oninput = () => { field.readOnly = true; field.blur() }
+              document.body.append(field)
+            })</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const field = page.locator("#field")
+            yield* field.fill("new")
+            yield* field.pipe(Expect.toHaveValue("new"))
+          })),
+        timeout
+      )
+
       for (
         const [when, html, expected] of [
           [
