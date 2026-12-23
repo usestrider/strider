@@ -2,9 +2,11 @@
 import { assert, describe, it } from "@effect/vitest"
 import { Browser } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
 import * as BaseUrl from "../src/internal/baseUrl.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as Fake from "../src/internal/fake.ts"
+import * as Filters from "../src/internal/filters.ts"
 import * as Handles from "../src/internal/handles.ts"
 import * as UrlPattern from "../src/internal/urlPattern.ts"
 
@@ -176,6 +178,90 @@ describe("A relative URL pattern", () => {
     assert.strictEqual(BaseUrl.webSocketPattern("/ws", base), "ws://127.0.0.1:8080/ws")
     assert.strictEqual(BaseUrl.webSocketPattern("/ws/**", "https://example.com/"), "wss://example.com/ws/**")
     assert.strictEqual(BaseUrl.webSocketPattern("wss://other/ws", base), "wss://other/ws")
+  })
+})
+
+/** Whether a pattern, resolved against a base as an event filter's is, matches each URL. */
+const matching = (pattern: string, base: string, urls: ReadonlyArray<string>): ReadonlyArray<boolean> => {
+  const matches = Option.getOrThrow(Effect.runSync(Filters.url("test", pattern, base)))
+  return urls.map((url) => matches(url))
+}
+
+describe("A base URL's own text, joined to a relative pattern", () => {
+  it("matches only as literal text when the base holds a :name", () => {
+    const named = "https://en.wikipedia.org/wiki/Special:Random"
+    // Exact
+    assert.deepStrictEqual(
+      matching("", named, [named, "https://en.wikipedia.org/wiki/Special:Other", `${named}?x=1`]),
+      [true, false, false]
+    )
+    assert.deepStrictEqual(matching("?a=1", named, [`${named}?a=1`, `${named}a=1`]), [true, false])
+    // A glob of its own
+    assert.deepStrictEqual(
+      matching("?a=*", named, [`${named}?a=1`, "https://en.wikipedia.org/wiki/Special:Other?a=1"]),
+      [true, false]
+    )
+    // A URLPattern of its own
+    const inPath = "https://h.example/a:b/index.html"
+    assert.deepStrictEqual(
+      matching(":id", inPath, ["https://h.example/a:b/42", "https://h.example/aZ/42", "https://h.example/a:b/4/2"]),
+      [true, false, false]
+    )
+    assert.deepStrictEqual(
+      matching("?q=:v", named, [`${named}?q=1`, "https://en.wikipedia.org/wiki/Special:Other?q=1"]),
+      [true, false]
+    )
+  })
+
+  it("matches only as literal text when the base holds a *", () => {
+    const starred = "http://h.example/files/a*b/index.html"
+    // Exact
+    assert.deepStrictEqual(
+      matching("?q=1", starred, [`${starred}?q=1`, "http://h.example/files/aXXb/index.html?q=1"]),
+      [true, false]
+    )
+    // A glob of its own
+    assert.deepStrictEqual(
+      matching("*.png", starred.replace("index.html", ""), [
+        "http://h.example/files/a*b/x.png",
+        "http://h.example/files/aXXb/x.png"
+      ]),
+      [true, false]
+    )
+    assert.deepStrictEqual(
+      matching("img/*.png", starred, ["http://h.example/files/a*b/img/x.png", "http://h.example/files/ab/img/x.png"]),
+      [true, false]
+    )
+    // A URLPattern of its own
+    assert.deepStrictEqual(
+      matching(":id", starred, ["http://h.example/files/a*b/42", "http://h.example/files/aXXb/42"]),
+      [true, false]
+    )
+  })
+
+  it("is left out of the literal part once a parent segment removes it", () => {
+    const starred = "http://h.example/files/a*b/index.html"
+    assert.deepStrictEqual(
+      matching("../*.png", starred, ["http://h.example/files/x.png", "http://h.example/files/a*b/x.png"]),
+      [true, false]
+    )
+  })
+})
+
+describe("A relative pattern's percent-encoded dot segments", () => {
+  it("resolve as . and .. do", () => {
+    assert.strictEqual(BaseUrl.pattern("%2e%2e/img/*.png", base), "http://127.0.0.1:8080/img/*.png")
+    assert.strictEqual(BaseUrl.pattern(".%2E/img/*.png", base), "http://127.0.0.1:8080/img/*.png")
+    assert.strictEqual(BaseUrl.pattern("%2E./img/*.png", base), "http://127.0.0.1:8080/img/*.png")
+    assert.strictEqual(BaseUrl.pattern("%2e/img/*.png", base), "http://127.0.0.1:8080/app/img/*.png")
+    // The URL a link with the same text resolves to
+    assert.deepStrictEqual(matching("%2e%2e/img/x.png", base, [BaseUrl.url("%2e%2e/img/x.png", base)!.href]), [true])
+  })
+})
+
+describe("A relative exact pattern with a backslash", () => {
+  it("matches the URL goto goes to with the same text", () => {
+    assert.deepStrictEqual(matching("a\\b", base, [BaseUrl.url("a\\b", base)!.href]), [true])
   })
 })
 
