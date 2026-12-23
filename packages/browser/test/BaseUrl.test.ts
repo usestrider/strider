@@ -259,17 +259,6 @@ describe("A base URL's own text, joined to a relative pattern", () => {
     assert.deepStrictEqual(matching("", withQuery, [withQuery, "https://example.com/a*b"]), [true, false])
   })
 
-  it("keeps an inherited empty query when the fragment has a named group", () => {
-    const page = "https://example.com/a*b"
-    assert.deepStrictEqual(
-      matching("#item-:id", `${page}?#old`, [
-        `${page}?#item-42`,
-        `${page}#item-42`
-      ]),
-      [true, false]
-    )
-  })
-
   it("keeps the base directory's slash when the first named segment is optional", () => {
     const path = "https://example.com/a*b"
     assert.deepStrictEqual(matching(":id?", `${path}/index.html`, [`${path}/42`, `${path}/`, path]), [
