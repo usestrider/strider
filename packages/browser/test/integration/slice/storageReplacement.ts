@@ -629,13 +629,13 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
               })
             })
             const page = yield* context.newPage
-            yield* page.route("http://example.com/**", () =>
-              Route.fulfill(HttpServerResponse.text("<!DOCTYPE html>", { contentType: "text/html" })))
+            const html = () => Route.fulfill(HttpServerResponse.text("<!DOCTYPE html>", { contentType: "text/html" }))
+            yield* page.route("http://example.com/**", html)
+            // Answered too, so a navigation upgraded to HTTPS lands there without the network, and fails on its origin
+            yield* page.route("https://example.com/**", html)
             yield* page.goto("http://example.com/", { waitUntil: "load" })
             assert.equal(
-              yield* page.evaluateInMainWorld(() =>
-                location.origin
-              ),
+              yield* page.evaluateInMainWorld(() => location.origin),
               "http://example.com"
             )
             assert.equal(yield* page.evaluateInMainWorld(() => localStorage.getItem("restored")), "yes")
