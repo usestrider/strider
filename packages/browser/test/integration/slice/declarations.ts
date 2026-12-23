@@ -2468,6 +2468,26 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("stores a cookie when a route turns a redirect into a 200, where the backend can", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          const page = yield* Browser.newPage()
+          yield* page.route(`${origin}/redirect`, ({ response }) =>
+            Route.continueWith({
+              status: 200,
+              headers: Headers.set(response.headers, "set-cookie", "routed=1; Path=/")
+            }), { phase: "response" })
+          const result = yield* run(
+            page,
+            origin,
+            `const response = await fetch('/redirect')
+            const echo = await fetch('/echo').then((r) => r.json())
+            return [response.status, new URL(response.url).pathname, echo.headers.cookie ?? null]`
+          )
+          assert.deepStrictEqual(result, changes ? [200, "/redirect", "routed=1"] : [200, "/landed", null])
+        }), timeout)
+
       it.effect("follows a response a route turns into a redirect, where the backend can", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
