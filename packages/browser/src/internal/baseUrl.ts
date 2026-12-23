@@ -57,9 +57,19 @@ export interface Resolved {
 export const resolve = (input: string, base: string | undefined): Resolved => {
   const [literal, own] = split(input, base)
   const matcher = UrlPattern.matcherOf(literal, own)
-  // An exact pattern is the URL a link with its text resolves to, as `goto` resolves it
-  const linked = matcher.form === "exact" && literal !== "" ? URL.parse(input, base) : null
+  // An exact pattern is the URL a link with its text resolves to, as `goto` resolves it, against the base without its
+  // username and password, which the other forms leave out too and a request's URL never carries
+  const linked = matcher.form === "exact" && literal !== "" ? URL.parse(input, withoutCredentials(base)) : null
   return { text: `${literal}${own}`, matcher: linked === null ? matcher : { form: "exact", url: linked.href } }
+}
+
+/** A base URL without its username and password. */
+const withoutCredentials = (base: string | undefined): string | undefined => {
+  const parsed = base === undefined ? null : URL.parse(base)
+  if (parsed === null) return base
+  parsed.username = ""
+  parsed.password = ""
+  return parsed.href
 }
 
 /** A URL pattern resolved against the base, as the text `resolve` gives. */
