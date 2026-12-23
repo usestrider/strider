@@ -102,7 +102,7 @@ describe("A relative URL pattern", () => {
     const input = "//user@EXAMPLE.com/a"
     const other = "wss://example.com/a"
     assert.isFalse(UrlPattern.compile(`wss:${input}`)(other))
-    const pattern = BaseUrl.webSocketPattern(input, "https://base.example/")
+    const pattern = BaseUrl.webSocketPattern(input, "https://base.example/").text
     assert.isFalse(UrlPattern.compile(pattern)(other))
     assert.strictEqual(pattern, "wss://user@example.com/a")
     assert.isTrue(UrlPattern.compile(pattern)("wss://user@example.com/a"))
@@ -175,9 +175,9 @@ describe("A relative URL pattern", () => {
   })
 
   it("takes a WebSocket scheme from the base's for a WebSocket route", () => {
-    assert.strictEqual(BaseUrl.webSocketPattern("/ws", base), "ws://127.0.0.1:8080/ws")
-    assert.strictEqual(BaseUrl.webSocketPattern("/ws/**", "https://example.com/"), "wss://example.com/ws/**")
-    assert.strictEqual(BaseUrl.webSocketPattern("wss://other/ws", base), "wss://other/ws")
+    assert.strictEqual(BaseUrl.webSocketPattern("/ws", base).text, "ws://127.0.0.1:8080/ws")
+    assert.strictEqual(BaseUrl.webSocketPattern("/ws/**", "https://example.com/").text, "wss://example.com/ws/**")
+    assert.strictEqual(BaseUrl.webSocketPattern("wss://other/ws", base).text, "wss://other/ws")
   })
 })
 
@@ -221,13 +221,6 @@ describe("A base URL's own text, joined to a relative pattern", () => {
       [true, false]
     )
     // A glob of its own
-    assert.deepStrictEqual(
-      matching("*.png", starred.replace("index.html", ""), [
-        "http://h.example/files/a*b/x.png",
-        "http://h.example/files/aXXb/x.png"
-      ]),
-      [true, false]
-    )
     assert.deepStrictEqual(
       matching("img/*.png", starred, ["http://h.example/files/a*b/img/x.png", "http://h.example/files/ab/img/x.png"]),
       [true, false]

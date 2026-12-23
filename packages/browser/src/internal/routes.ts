@@ -494,11 +494,12 @@ export const register = <E, R, P extends Route.Phase>(
     }
     // A relative pattern resolves against the context's base URL, or the page's context's; a RegExp or a URLPattern
     // object is used as given
-    const filter = typeof given === "string" ? BaseUrl.pattern(given, BaseUrl.of(owner.routes)) : given
-    const filterSnapshot = typeof given === "string" ? UrlPattern.snapshot(filter) : snapshot
+    const resolved = typeof given === "string" ? BaseUrl.resolve(given, BaseUrl.of(owner.routes)) : undefined
+    const filter = resolved === undefined ? given : resolved.text
+    const filterSnapshot = resolved === undefined ? snapshot : UrlPattern.snapshot(resolved.text)
     const pattern = Redaction.routePattern(filterSnapshot, preset)
     const matches = yield* Effect.try({
-      try: () => typeof given === "string" ? UrlPattern.compileString(filter) : prepared.compile(),
+      try: () => resolved === undefined ? prepared.compile() : UrlPattern.compileMatcher(resolved.matcher),
       catch: (error) => {
         const invalid = (p: Diagnostics.Preset) =>
           new Reason.InvalidInput({

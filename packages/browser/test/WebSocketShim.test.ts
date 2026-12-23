@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as vm from "node:vm"
+import * as UrlPattern from "../src/internal/urlPattern.ts"
 import { install, join, retain } from "../src/internal/webSocketShim.ts"
 
 class Closed extends Event {
@@ -42,7 +43,7 @@ const setup = (BlobConstructor = Blob) => {
     }
   })
   const holder = vm.runInContext(`(${install.toString()})()`, context)
-  holder.add("bridge", "token", "ws://example.com/socket", "console", 0)
+  holder.add("bridge", "token", UrlPattern.matcherOf("", "ws://example.com/socket"), "console", 0)
   vm.runInContext(`globalThis.ws = new WebSocket("ws://example.com/socket")`, context)
   const dispatch = (command: object): Promise<void> => holder.dispatch("token", { id: "1", ...command })
   const waitFor = (count: number) =>
@@ -94,11 +95,11 @@ describe("WebSocket shim admission and conversion", () => {
       queueMicrotask
     })
     const holder = vm.runInContext(`(${install.toString()})()`, context)
-    holder.add("bridge", "page", "ws://example.com/**", "console", 1)
-    holder.add("bridge", "context", "ws://example.com/**", "console", 0)
-    holder.add("bridge", "other", "ws://other.com/**", "console", 0)
+    holder.add("bridge", "page", UrlPattern.matcherOf("", "ws://example.com/**"), "console", 1)
+    holder.add("bridge", "context", UrlPattern.matcherOf("", "ws://example.com/**"), "console", 0)
+    holder.add("bridge", "other", UrlPattern.matcherOf("", "ws://other.com/**"), "console", 0)
     vm.runInContext(`new WebSocket("ws://example.com/socket"); new WebSocket("ws://other.com/socket")`, context)
-    holder.add("bridge", "newer page", "ws://example.com/**", "console", 1)
+    holder.add("bridge", "newer page", UrlPattern.matcherOf("", "ws://example.com/**"), "console", 1)
     vm.runInContext(`new WebSocket("ws://example.com/socket")`, context)
     assert.deepStrictEqual(created, ["page", "other", "newer page"])
   })
@@ -156,9 +157,9 @@ describe("WebSocket shim admission and conversion", () => {
       vm.runInContext(
         `(() => {
         ${prologue}
-        __strider_webSocketRouting__.add("bridge", ${
-          JSON.stringify(token)
-        }, "ws://example.com/socket", "console", ${rank});
+        __strider_webSocketRouting__.add("bridge", ${JSON.stringify(token)}, ${
+          JSON.stringify(UrlPattern.matcherOf("", "ws://example.com/socket"))
+        }, "console", ${rank});
         return __strider_webSocketRouting__;
       })()`,
         context
@@ -205,7 +206,7 @@ describe("WebSocket shim admission and conversion", () => {
         ${
           tokens.map(([token, pattern]) =>
             `__strider_webSocketRouting__.add("bridge", ${JSON.stringify(token)}, ${
-              JSON.stringify(pattern)
+              JSON.stringify(UrlPattern.matcherOf("", pattern))
             }, "console", 0);`
           ).join("\n")
         }
@@ -246,7 +247,9 @@ describe("WebSocket shim admission and conversion", () => {
     })
     vm.runInContext(`globalThis.sealed = globalThis.__binding`, context)
     vm.runInContext(
-      `(${install.toString()})().add("__binding", "token", "ws://example.com/socket", "binding", 0)`,
+      `(${install.toString()})().add("__binding", "token", ${
+        JSON.stringify(UrlPattern.matcherOf("", "ws://example.com/socket"))
+      }, "binding", 0)`,
       context
     )
     assert.strictEqual(vm.runInContext(`typeof globalThis.__binding`, context), "undefined")

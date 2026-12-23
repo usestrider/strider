@@ -8,18 +8,21 @@
  *   base it replaces, by how it starts: `//host…` takes the base's scheme, `/…` its scheme and host, `?…` the base
  *   without its query, `#…` the base without its fragment, the empty pattern the base without its fragment, keeping
  *   its path and query, and anything else the base's path up to its last `/`. Then the `.` and `..` segments of the
- *   path, before any `?` or `#`, are removed. The pattern's own text is kept as written, so its `*`, `**` and
- *   `URLPattern` syntax mean what they did. A host after `//` is written as a URL writes it, in lower case and
+ *   path, before any `?` or `#`, are removed, `%2e` counting as `.` in either case, as a URL's path does. The
+ *   pattern's own text is kept as written, backslashes included, so its `*`, `**` and `URLPattern` syntax mean what
+ *   they did. The part of the base that is left matches only as literal text: a `*` or `:name` in the base's path
+ *   or query is no syntax, and the pattern's own text alone decides whether it is a glob, a `URLPattern` or an exact
+ *   URL. Errors and spans show the joined text. A host after `//` is written as a URL writes it, in lower case and
  *   decoded, only when that adds no pattern syntax (userinfo before it, up to its last `@`, is kept as written): none of `*{}()\`, and no `:` before a letter or `_` that the
  *   written host didn't have. Otherwise it is kept as written, so a literal host means what it would in an absolute
- *   pattern: `//%2A.example/a` matches no other host. The pattern is then read as a glob, a `URLPattern` or an exact
- *   URL, as an absolute pattern is.
+ *   pattern: `//%2A.example/a` matches no other host.
  * - A WebSocket route's pattern resolves the same way against the base with its `http:` made `ws:` and its `https:`
  *   made `wss:`.
  *
  * Without a base, a URL that isn't absolute doesn't parse, and a pattern is used as given.
  */
 import type * as Model from "./model.ts"
+import * as UrlPattern from "./urlPattern.ts"
 
 const scheme = /^[a-z][a-z0-9+.-]*:/i
 
@@ -39,10 +42,29 @@ export const url = (input: string, base: string | undefined): URL | undefined =>
     ? undefined
     : URL.parse(input) ?? (base === undefined ? null : URL.parse(input, base)) ?? undefined
 
-/** A URL pattern resolved against the base, or as given when it starts with `*` or a scheme, or there is none. */
-export const pattern = (input: string, base: string | undefined): string => {
+/**
+ * A URL pattern resolved against the base: its `text`, the joined pattern that errors and spans show, and its
+ * `matcher`, in which the base's part matches only as literal text and the pattern's own part decides its form. As
+ * given when it starts with `*` or a scheme, or there is no base.
+ */
+export interface Resolved {
+  readonly text: string
+  readonly matcher: UrlPattern.Matcher
+}
+
+/** A URL pattern resolved against the base, with the base's part kept apart from the pattern's own. */
+export const resolve = (input: string, base: string | undefined): Resolved => {
+  const [literal, own] = split(input, base)
+  return { text: `${literal}${own}`, matcher: UrlPattern.matcherOf(literal, own) }
+}
+
+/** A URL pattern resolved against the base, as the text `resolve` gives. */
+export const pattern = (input: string, base: string | undefined): string => resolve(input, base).text
+
+/** A relative pattern's resolution as the base's part, which is literal text, and the pattern's own. */
+const split = (input: string, base: string | undefined): readonly [literal: string, own: string] => {
   const parsed = base === undefined ? null : URL.parse(base)
-  if (parsed === null || input.startsWith("*") || scheme.test(input)) return input
+  if (parsed === null || input.startsWith("*") || scheme.test(input)) return ["", input]
   const authority = `${parsed.protocol}//${parsed.host}`
   if (input.startsWith("//")) {
     const end = input.slice(2).search(/[/?#]/)
@@ -51,14 +73,15 @@ export const pattern = (input: string, base: string | undefined): string => {
     // Only the host and port are normalised; userinfo, up to the last `@`, is kept as written
     const at = written.lastIndexOf("@") + 1
     const host = normalised(written.slice(at), parsed.protocol)
-    return `${parsed.protocol}//${written.slice(0, at)}${host}${withoutDotSegments(rest)}`
+    return [parsed.protocol, `//${written.slice(0, at)}${host}${withoutDotSegments("", rest)[1]}`]
   }
-  if (input.startsWith("/")) return `${authority}${withoutDotSegments(input)}`
-  if (input.startsWith("?")) return `${authority}${parsed.pathname}${input}`
+  if (input.startsWith("/")) return [authority, withoutDotSegments("", input)[1]]
+  if (input.startsWith("?")) return [`${authority}${parsed.pathname}`, input]
   // An empty pattern is the base itself, as an empty reference is in a URL
-  if (input === "" || input.startsWith("#")) return `${authority}${parsed.pathname}${parsed.search}${input}`
+  if (input === "" || input.startsWith("#")) return [`${authority}${parsed.pathname}${parsed.search}`, input]
   const directory = parsed.pathname.slice(0, parsed.pathname.lastIndexOf("/") + 1)
-  return `${authority}${withoutDotSegments(`${directory}${input}`)}`
+  const [path, own] = withoutDotSegments(directory, input)
+  return [`${authority}${path}`, own]
 }
 
 /**
@@ -72,32 +95,52 @@ const normalised = (host: string, protocol: string): string => {
   return (written.match(named)?.length ?? 0) > (host.match(named)?.length ?? 0) ? host : written
 }
 
-/** A path with its `.` and `..` segments removed (RFC 3986, 5.2.4), up to its first `?` or `#`, which stay as written. */
-const withoutDotSegments = (pathAndRest: string): string => {
+/** A `.` segment, as the URL parser reads one: `%2e` too, in either case. */
+const isDot = (segment: string): boolean => segment === "." || segment.toLowerCase() === "%2e"
+
+/** A `..` segment, as the URL parser reads one: `.%2e`, `%2e.` and `%2e%2e` too, in either case. */
+const isDoubleDot = (segment: string): boolean =>
+  segment.length >= 2 && segment.toLowerCase().replaceAll("%2e", ".") === ".."
+
+/**
+ * A base's directory (empty, or ending in `/`) joined to a pattern's path, with the `.` and `..` segments removed
+ * (RFC 3986, 5.2.4) up to the pattern's first `?` or `#`, which stay as written. Returned as what is left of the
+ * directory and what follows it, so the directory's part can match literally.
+ */
+const withoutDotSegments = (directory: string, pathAndRest: string): readonly [directory: string, own: string] => {
   const end = pathAndRest.search(/[?#]/)
   const path = end === -1 ? pathAndRest : pathAndRest.slice(0, end)
   const rest = end === -1 ? "" : pathAndRest.slice(end)
-  const segments = path.split("/")
-  const output: Array<string> = []
+  // The directory's segments, without the empty one after its last `/`, where the pattern's first joins it
+  const fromBase = directory === "" ? [] : directory.slice(0, -1).split("/")
+  const segments = [
+    ...fromBase.map((text) => ({ text, own: false })),
+    ...path.split("/").map((text) => ({ text, own: true }))
+  ]
+  const output: Array<{ readonly text: string; readonly own: boolean }> = []
   segments.forEach((segment, index) => {
     const last = index === segments.length - 1
-    if (segment === ".") {
-      if (last) output.push("")
-    } else if (segment === "..") {
+    if (segment.own && isDot(segment.text)) {
+      if (last) output.push({ text: "", own: true })
+    } else if (segment.own && isDoubleDot(segment.text)) {
       if (output.length > 1) output.pop()
-      if (last) output.push("")
+      if (last) output.push({ text: "", own: true })
     } else {
       output.push(segment)
     }
   })
-  return `${output.join("/")}${rest}`
+  const kept = output.filter((segment) => !segment.own).map((segment) => segment.text)
+  const own = output.filter((segment) => segment.own).map((segment) => segment.text)
+  return kept.length === 0
+    ? ["", `${own.join("/")}${rest}`]
+    : [own.length === 0 ? kept.join("/") : `${kept.join("/")}/`, `${own.join("/")}${rest}`]
 }
 
 /** A WebSocket route's pattern, resolved against the base with its HTTP scheme made the WebSocket one. */
-export const webSocketPattern = (input: string, base: string | undefined): string => {
+export const webSocketPattern = (input: string, base: string | undefined): Resolved => {
   const parsed = base === undefined ? null : URL.parse(base)
   if (parsed !== null && (parsed.protocol === "http:" || parsed.protocol === "https:")) {
     parsed.protocol = parsed.protocol === "http:" ? "ws:" : "wss:"
   }
-  return pattern(input, parsed?.href)
+  return resolve(input, parsed?.href)
 }

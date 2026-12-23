@@ -135,7 +135,9 @@ export const register = <E, R>(
     const record = yield* Operation.record
     const adapter = runtime.model.adapter
     // A relative pattern resolves against the context's base URL, with its scheme made a WebSocket one
-    const pattern = typeof given === "string" ? BaseUrl.webSocketPattern(given, BaseUrl.of(entry)) : given
+    // A value that isn't a string reaches here only from untyped code, and fails to compile
+    const resolved = typeof given === "string" ? BaseUrl.webSocketPattern(given, BaseUrl.of(entry)) : undefined
+    const pattern = resolved === undefined ? given : resolved.text
     if (options?.implementation !== "script") {
       return yield* Effect.fail(
         fail(
@@ -165,8 +167,12 @@ export const register = <E, R>(
     }
     if (options.workers) yield* InitScripts.inWorkers(runtime).pipe(Effect.mapError(fail))
     const preset = yield* Diagnostics.CurrentPreset
-    const matches = yield* Effect.try({
-      try: () => UrlPattern.compileString(pattern),
+    const { matcher, matches } = yield* Effect.try({
+      try: () => {
+        // Compiling a value that isn't a string throws
+        const matcher = resolved?.matcher ?? UrlPattern.matcherOf("", UrlPattern.expectString(pattern))
+        return { matcher, matches: UrlPattern.compileMatcher(matcher) }
+      },
       catch: (error) => {
         const snapshot = UrlPattern.snapshot(pattern)
         const make = (p: Diagnostics.Preset) =>
@@ -190,8 +196,8 @@ export const register = <E, R>(
     // Unrelated to the token: the page can see the binding's name until the shim captures it.
     const name = `__strider_ws_${crypto.randomUUID().replaceAll("-", "")}`
     const transport = adapter.info.protocol === "webkit" ? "console" : "binding"
-    // The shim compares an exact URL as it is, so it gets the URL as the browser writes it.
-    const shimPattern = UrlPattern.normalize(pattern)
+    // The shim matches as the route does, so it gets the same matcher
+    const shimPattern = matcher
     const rank: Shim.Rank = page === undefined ? 0 : 1
     const source = Shim.source(name, token, shimPattern, transport, rank, adapter.info.protocol === "bidi")
     const allocation = Allocation.make()

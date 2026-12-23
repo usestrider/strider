@@ -1,3 +1,5 @@
+import type { Matcher } from "./urlPattern.ts"
+
 /**
  * Main-world constructor shim. This function is serialized; it must not close over host code. Given a secret,
  * constructing the shim's `WebSocket` with that secret returns the holder, so every preload script of the same
@@ -92,19 +94,19 @@ export const install = (secret?: string) => {
     if (route.transport === "console") debug({ __striderWebSocket: route.token, payload: stringify(envelope) })
     else route.binding?.(stringify(envelope))
   }
-  const add = (name: string, token: string, pattern: string, transport: string, rank: number) => {
+  const add = (name: string, token: string, pattern: Matcher, transport: string, rank: number) => {
     if (routes.some((route) => route.token === token)) return
     let match: (url: string) => boolean
-    if (pattern.includes("*")) {
-      const escape = (s: string) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")
-      const regex = new RegExp(
-        `^${pattern.split("**").map((part) => part.split("*").map(escape).join("[^/]*")).join(".*")}$`
-      )
+    if (pattern.form === "glob") {
+      const regex = new RegExp(`^${pattern.source}$`)
       match = (url) => regex.test(url)
-    } else if (/:[a-zA-Z_]/.test(pattern.replace(/^[a-z][a-z0-9+.-]*:/i, ""))) {
-      const compiled = new global.URLPattern(pattern)
+    } else if (pattern.form === "urlPattern") {
+      const compiled = new global.URLPattern(pattern.pattern)
       match = (url) => compiled.test(url)
-    } else match = (url) => url === pattern
+    } else {
+      const exact = pattern.url
+      match = (url) => url === exact
+    }
     const route = { name, token, match, transport, rank, binding: transport === "binding" ? global[name] : undefined }
     // The page must not see the binding once the shim holds it.
     if (route.binding !== undefined && Object.getOwnPropertyDescriptor(global, name)?.configurable) delete global[name]
@@ -668,7 +670,7 @@ export const install = (secret?: string) => {
     })
   }
   const holder = {
-    add: (...args: [string, string, string, string, number]) => {
+    add: (...args: [string, string, Matcher, string, number]) => {
       activate()
       add(...args)
     },
@@ -702,7 +704,7 @@ export type Rank = 0 | 1
 export const source = (
   name: string,
   token: string,
-  pattern: string,
+  pattern: Matcher,
   transport: "binding" | "console",
   rank: Rank,
   bidi = false

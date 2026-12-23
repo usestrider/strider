@@ -722,7 +722,7 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
         const matches = url === undefined
           ? undefined
           : (page: Page.ObservedPage, at: string) =>
-            UrlPattern.compile(BaseUrl.pattern(url, BaseUrl.of(Handles.page(page).entry)))(at)
+            UrlPattern.compileMatcher(BaseUrl.resolve(url, BaseUrl.of(Handles.page(page).entry)).matcher)(at)
         const found = listed.filter((each) =>
           tab !== undefined ? String(each.page.id) === tab : matches!(each.page, each.at)
         )
