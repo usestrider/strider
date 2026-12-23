@@ -20032,6 +20032,108 @@ describe("CDP element and page commands on an ending session", () => {
       assert.deepStrictEqual(error.reason.error.reason, printingFailed)
     }).pipe(Effect.scoped))
 
+  it.effect("pdf keeps its refusal when the overlapping context removal fails", () =>
+    Effect.gen(function*() {
+      const printing = yield* Deferred.make<void>()
+      const removing = yield* Deferred.make<void>()
+      const refused = yield* Deferred.make<void>()
+      const removalReply = yield* Deferred.make<never, Protocol.ProtocolError>()
+      const wire = {
+        ...session,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          if (command.method === "Page.printToPDF") {
+            return Deferred.succeed(printing, undefined).pipe(
+              Effect.andThen(Deferred.await(removing)),
+              Effect.andThen(Effect.fail(new Protocol.ProtocolError({ reason: printingFailed }))),
+              Effect.tapError(() => Deferred.succeed(refused, undefined))
+            )
+          }
+          if (command.method === "Target.disposeBrowserContext") {
+            return Deferred.succeed(removing, undefined).pipe(Effect.andThen(Deferred.await(removalReply)))
+          }
+          return Effect.succeed({})
+        }
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(wire)
+      const context = new State.ContextEntry(state.ids.userContext(), "context", false)
+      state.contexts.set(context.id, context)
+      Object.assign(page, { context })
+      const pdf = yield* commands.pdf.run(state, {} as Adapter.NodeBinding, page).pipe(Effect.flip, Effect.forkChild)
+      yield* Deferred.await(printing)
+      const removal = yield* Contexts.removeUserContext(state, context.id).pipe(Effect.flip, Effect.forkChild)
+      yield* Deferred.await(refused)
+      yield* Deferred.fail(
+        removalReply,
+        new Protocol.ProtocolError({
+          reason: new Protocol.NoReply({ method: "Target.disposeBrowserContext", timeout: Duration.seconds(5) })
+        })
+      )
+      yield* Fiber.join(removal)
+      assert.isFalse(context.removing)
+      const error = yield* Fiber.join(pdf)
+      assert(error.reason._tag === "Protocol", JSON.stringify(error.reason))
+      assert.deepStrictEqual(error.reason.error.reason, printingFailed)
+    }).pipe(Effect.scoped))
+
+  it.effect("a child frame lost during a close that then fails is a replaced document", () =>
+    Effect.gen(function*() {
+      const reading = yield* Deferred.make<void>()
+      const closing = yield* Deferred.make<void>()
+      const lost = yield* Deferred.make<void>()
+      const closeReply = yield* Deferred.make<never, Protocol.ProtocolError>()
+      const wire = {
+        ...session,
+        drainObserved: Effect.void,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          if (command.method === "Page.createIsolatedWorld") {
+            return Deferred.succeed(reading, undefined).pipe(
+              Effect.andThen(Deferred.await(closing)),
+              Effect.andThen(Effect.fail(new Protocol.ProtocolError({ reason: noSuchFrame }))),
+              Effect.tapError(() => Deferred.succeed(lost, undefined))
+            )
+          }
+          if (command.method === "Target.closeTarget") {
+            return Deferred.succeed(closing, undefined).pipe(Effect.andThen(Deferred.await(closeReply)))
+          }
+          return Effect.succeed({})
+        }
+      } as unknown as ProtocolClient.Session
+      const { state, page, target } = yield* withPage(wire)
+      state.targets.set(target.session, target)
+      const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, target)
+      Tree.commit(
+        state,
+        frame,
+        { loaderId: "child-doc", url: "https://example.test/", origin: "https://example.test" },
+        () => ({ _tag: "InitialBlank" }),
+        undefined,
+        "test"
+      )
+      yield* state.buffer.flush
+      const document = frame.document!.id
+      const read = yield* Geometry.read(state, { document, binding: "7" } as Adapter.NodeBinding, "frame").pipe(
+        Effect.flip,
+        Effect.forkChild
+      )
+      yield* Deferred.await(reading)
+      const close = yield* Contexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(
+        Effect.flip,
+        Effect.forkChild
+      )
+      yield* Deferred.await(lost)
+      yield* Deferred.fail(
+        closeReply,
+        new Protocol.ProtocolError({
+          reason: new Protocol.NoReply({ method: "Target.closeTarget", timeout: Duration.seconds(5) })
+        })
+      )
+      yield* Fiber.join(close)
+      const error = yield* Fiber.join(read)
+      assert(error.reason._tag === "Gone", JSON.stringify(error.reason))
+      assert.deepStrictEqual(error.reason.target, { _tag: "Document", id: document })
+      assert.deepStrictEqual(error.reason.reason, new Target.DocumentReplaced({}))
+    }).pipe(Effect.scoped))
+
   it.effect("pdf refused while its page is closing by command fails as Gone with that reason", () =>
     Effect.gen(function*() {
       const { error } = yield* endUnder("page", "pdf", (page) => {

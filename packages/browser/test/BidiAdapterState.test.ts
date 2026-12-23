@@ -14899,3 +14899,58 @@ describe("BidiAdapter element commands on a closing page", () => {
       assert.deepStrictEqual(error.reason.reason, new Target.DocumentReplaced({}))
     }).pipe(Effect.scoped))
 })
+
+describe("BidiAdapter refusals overlapping a close that fails", () => {
+  const refusal = new Protocol.Rejected({
+    method: "browsingContext.activate",
+    reason: "Unrecognized",
+    code: "unknown error",
+    description: "refused"
+  })
+
+  for (const removal of ["close", "context removal"] as const) {
+    it.effect(`activatePage keeps its refusal when the overlapping ${removal} fails`, () =>
+      Effect.gen(function*() {
+        const activating = yield* Deferred.make<void>()
+        const closing = yield* Deferred.make<void>()
+        const refused = yield* Deferred.make<void>()
+        const closeReply = yield* Deferred.make<never, Protocol.ProtocolError>()
+        const method = removal === "close" ? "browsingContext.close" : "browser.removeUserContext"
+        const { root } = session({})
+        const wire = {
+          ...root,
+          send: (command: Protocol.Command<string, unknown, unknown>) => {
+            if (command.method === "browsingContext.activate") {
+              return Deferred.succeed(activating, undefined).pipe(
+                Effect.andThen(Deferred.await(closing)),
+                Effect.andThen(Effect.fail(new Protocol.ProtocolError({ reason: refusal }))),
+                Effect.tapError(() => Deferred.succeed(refused, undefined))
+              )
+            }
+            if (command.method === method) {
+              return Deferred.succeed(closing, undefined).pipe(Effect.andThen(Deferred.await(closeReply)))
+            }
+            return root.send(command)
+          }
+        } as unknown as ProtocolClient.Session
+        const { page, state } = yield* withPage({}, {}, wire)
+        // No spare tab: what the close sends is beside this case
+        Windows.of(state).ending = true
+        const activation = yield* Contexts.activatePage(state, page.id).pipe(Effect.flip, Effect.forkChild)
+        yield* Deferred.await(activating)
+        if (removal === "context removal") Object.assign(page.context, { bidi: "user" })
+        const close = yield* (removal === "close"
+          ? Contexts.closePage(state, page.id, { runBeforeUnload: false })
+          : Contexts.removeUserContext(state, page.context.id)).pipe(Effect.flip, Effect.forkChild)
+        yield* Deferred.await(refused)
+        yield* Deferred.fail(
+          closeReply,
+          new Protocol.ProtocolError({ reason: new Protocol.NoReply({ method, timeout: Duration.seconds(5) }) })
+        )
+        yield* Fiber.join(close)
+        const error = yield* Fiber.join(activation)
+        assert(error.reason._tag === "Protocol", JSON.stringify(error.reason))
+        assert.deepStrictEqual(error.reason.error.reason, refusal)
+      }).pipe(Effect.scoped))
+  }
+})
