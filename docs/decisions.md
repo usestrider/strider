@@ -2315,9 +2315,11 @@ Playwright does, which lets a redirect reach a URL the test meant to mock or blo
 
 ## A route's changed cookies and redirects take effect on Chromium
 
-A response-phase route that continues a response with a new `Set-Cookie`, a redirect with a new `Location`, a
-response turned into a redirect, or a redirect turned into a status that isn't a redirect gets what Firefox gives: the cookie is
-stored, and the page goes to the route's `Location`, or stays where a redirect no longer is one. Chromium has already stored the server's cookies and saved its redirect target when the response pauses,
+A response-phase route that continues a response with a new `Set-Cookie`, a redirect with a new `Location` or a new
+redirect status, a response turned into a redirect, or a redirect turned into a status that isn't a redirect gets what
+Firefox gives: the cookie is stored, and the page goes to the route's `Location` as the new status calls for (a 307
+keeps a POST's method and body), or stays where a redirect no longer is one. Chromium has already stored the server's
+cookies and worked out its redirect, the target and the method, when the response pauses,
 and `Fetch.continueResponse` replaces only the headers the page sees, so the Chromium backend answers such a change
 with `Fetch.fulfillRequest`, which stores the cookies and works the redirect out again from the headers it's given.
 Its response is still reported as the network's. The trade, on that hop only: Chromium reports no raw headers or

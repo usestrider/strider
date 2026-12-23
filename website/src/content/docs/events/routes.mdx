@@ -267,7 +267,9 @@ const freshApi = Effect.fn("freshApi")(function*(page: Page.Page) {
 ```
 
 - The phase types what the handler gets and returns, so a decision that doesn't fit the phase doesn't compile.
-- Changing status and headers: Chromium and Firefox.
+- Changing status and headers: Chromium and Firefox. On Chromium, a response whose `Set-Cookie` the route adds or
+  changes is delivered whole, once the server has sent all of its body, so its cookie is stored; an open-ended stream,
+  such as server-sent events, never reaches the page.
 - Reading `intercepted.responseBody` and fulfilling with a patched copy: Chromium only.
 - WebKit does neither.
 

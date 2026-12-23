@@ -598,7 +598,7 @@ later context cleanup; interceptor and request state do not.
   - Backend enablement is reconciled from the union of active patterns, and is never disabled while a request is paused.
   - Decisions depend on the phase:
     - **request:** `Continue{overrides} | Fulfill | Fail`;
-    - **response:** only the decisions the backend supports; `ContinueResponse{status, headers}` on CDP and BiDi;
+    - **response:** only the decisions the backend supports; `ContinueResponse{status, headers, body?}` on CDP and BiDi, where `body` is the server's body read whole within the route's budget, which CDP sends when the change goes as a fulfill;
     - **auth:** `ProvideCredentials | DefaultAuth | CancelAuth`.
   - Defaults are continue for request and response, and `DefaultAuth` for auth.
   - BiDi cannot scope intercepts to a user context, so emulating that needs browser-wide access (§3).
