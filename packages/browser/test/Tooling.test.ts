@@ -86,6 +86,16 @@ describe("LaunchProfile", () => {
     }
   })
 
+  it("turns off Chromium's in-place CORS redirect only in the automation profiles", () => {
+    const disables = (profile: LaunchProfile.LaunchProfile) =>
+      profile.args.filter((arg) => arg.startsWith("--disable-features=")).flatMap((arg) =>
+        arg.slice("--disable-features=".length).split(",")
+      )
+    assert.include(disables(LaunchProfile.automation), "AvoidCorsURLLoaderRestartOnRedirect")
+    assert.include(disables(LaunchProfile.concurrent), "AvoidCorsURLLoaderRestartOnRedirect")
+    assert.notInclude(disables(LaunchProfile.stock), "AvoidCorsURLLoaderRestartOnRedirect")
+  })
+
   it("keeps caller feature switches verbatim after the preset", () => {
     const caller = [
       "--enable-features=CDPScreenshotNewSurface",

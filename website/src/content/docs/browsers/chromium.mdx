@@ -51,10 +51,13 @@ const LikeAUser = Chromium.layer({
 - `LaunchProfile.automation`, the default, turns off first-run pages, sync, updates, and background networking, and
   hides infobars: Chrome for Testing adds an "automated testing only" one to each new window, which shrinks the page
   area after the window opens. It leaves `CDPScreenshotNewSurface` off so Chromium uses its default screenshot path;
-  captures can still drive rendering and are not guaranteed to be unobservable to the page.
+  captures can still drive rendering and are not guaranteed to be unobservable to the page. It turns off
+  `AvoidCorsURLLoaderRestartOnRedirect`: with it on, Chromium 155 and 156 send a cross-origin redirect's hop without
+  the page's `Origin` header while the page has a [route](/docs/events/routes).
   [`LaunchProfile.concurrent`](/docs/tools/testing#concurrent-pages) includes those settings and also stops throttling
   background pages, which pages can tell. `LaunchProfile.stock` adds nothing, to run Chromium as a person does,
-  first-run pages, sync, and updates included.
+  first-run pages, sync, and updates included, and leaves that feature on, so a routed page's redirected requests can
+  lose their `Origin`.
 - Headless Chromium's user agent says `HeadlessChrome`. Set the context's
   [`emulation: { userAgent }`](/docs/pages/contexts#settings-for-a-contexts-life) to change it.
 - With `userDataDir`, the profile's logins are in the default context, not the new one `Browser.newPage()` makes:

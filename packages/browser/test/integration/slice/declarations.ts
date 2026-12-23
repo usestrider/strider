@@ -1936,19 +1936,10 @@ export const declarations = (
             encodeURIComponent(`${crossSite}/echo`)
           }').then((r) => r.json());
              return [echo.url, echo.headers.host, echo.headers['x-set'] ?? null, echo.headers.origin ?? null]`
-          // The hop keeps the Origin the browser sends it where the page has a route, which the route's continue
-          // doesn't change. Chromium leaves the Origin off a cross-origin redirect's hop while its interceptor is
-          // installed on the page, whatever it pauses, so the reference has a route on another URL
-          const unrouted = (yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* SharedContext.newPage
-            yield* page.route(`${origin}/unrelated*`, () =>
-              Route.continue)
-            return yield* run(page, origin, code)
-          }))) as ReadonlyArray<unknown>
           yield* redirected(
             HttpClientRequest.setHeader("x-set", "1"),
             code,
-            ["/echo", new URL(crossSite).host, "1", unrouted[3]],
+            ["/echo", new URL(crossSite).host, "1", origin],
             origin
           )
         }), timeout)

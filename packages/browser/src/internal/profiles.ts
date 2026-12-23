@@ -15,6 +15,10 @@ export type Profile = "stock" | "automation" | "concurrent"
  *   still drive rendering, and the profile does not promise that captures are unobservable to the page. Chromium
  *   also hides infobars: Chrome for Testing adds an "automated testing only" one to each new window shortly after
  *   it opens, which takes about 56 px from the page area and so changes the size a page had when it was created.
+ *   It turns off AvoidCorsURLLoaderRestartOnRedirect: while request interception is on, Chromium 155 and 156
+ *   drop the page's `Origin` on a cross-origin redirect's hop (DevTools' interceptor removes the header the CORS
+ *   loader sets on the hop, and nothing sets it again), so a page with a route would send a redirected request
+ *   without it. Chromium 157 fixes it upstream (chromium/chromium@79620941b27a); remove the switch on that roll.
  * - `concurrent` includes all automation settings and adds the throttling switches for many pages at once.
  *   Pages can observe those (timer cadence, background rendering), so they are opt-in.
  */
@@ -33,7 +37,7 @@ const chromiumAutomation: ReadonlyArray<string> = [
   "--disable-hang-monitor",
   "--disable-prompt-on-repost",
   "--disable-component-extensions-with-background-pages",
-  "--disable-features=Translate,MediaRouter,DialMediaRouteProvider,OptimizationHints,AutofillServerCommunication",
+  "--disable-features=Translate,MediaRouter,DialMediaRouteProvider,OptimizationHints,AutofillServerCommunication,AvoidCorsURLLoaderRestartOnRedirect",
   "--metrics-recording-only",
   "--password-store=basic",
   "--use-mock-keychain"
