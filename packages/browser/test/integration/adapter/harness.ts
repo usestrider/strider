@@ -302,14 +302,17 @@ const routes: Record<string, Route> = {
       response.end()
     })
   },
-  // A redirect to the `to` parameter, with the `status` parameter's redirect status (302 by default)
+  // A redirect to the `to` parameter, with the `status` parameter's redirect status (302 by default), setting the
+  // `cookie` parameter's cookie if it has one
   "/redirect-to": (request, response) => {
     const params = new URL(request.url ?? "/", "http://site").searchParams
+    const cookie = params.get("cookie")
     request.resume()
     request.on("end", () => {
       response.writeHead(Number(params.get("status") ?? 302), {
         location: params.get("to") ?? "/echo",
-        "access-control-allow-origin": "*"
+        "access-control-allow-origin": "*",
+        ...(cookie === null ? {} : { "set-cookie": `${cookie}; Path=/` })
       })
       response.end()
     })

@@ -2194,6 +2194,88 @@ export const declarations = (
           }), timeout)
       }
 
+      // A route's new Location on a redirect is where the page goes; stock WebKit can't send a paused response on
+      // changed (interception.responseHeaders), so there the redirect lands where the server sent it
+      const redirectChanges = [
+        { change: "a relative Location", location: "echo?moved=relative", lands: "/echo?moved=relative" },
+        { change: "an absolute Location", location: "absolute", lands: "/echo?moved=absolute" },
+        {
+          change: "a Location and status together",
+          location: "/echo?moved=307",
+          status: 307,
+          lands: "/echo?moved=307"
+        },
+        { change: "other headers but not the Location", location: undefined, lands: "/echo?from=server" }
+      ] as const
+      for (const { change, location, lands, ...rest } of redirectChanges) {
+        it.effect(`follows a redirect a response route continues with ${change}`, () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            const status = "status" in rest ? rest.status : undefined
+            yield* page.route(`${origin}/redirect-to**`, ({ response }) => {
+              const headers = Headers.set(response.headers, "x-route", "1")
+              return Route.continueWith({
+                headers: location === undefined
+                  ? headers
+                  : Headers.set(
+                    headers,
+                    "location",
+                    location === "absolute" ? `${origin}/echo?moved=absolute` : location
+                  ),
+                ...(status === undefined ? {} : { status })
+              })
+            }, { phase: "response" })
+            const response = yield* NetworkResponse.next(page, { url: `${origin}/redirect-to**` })
+            // A 302 turns a POST into a GET; the route's 307 keeps its method and body
+            const seen = yield* run(
+              page,
+              origin,
+              `const r = await fetch('/redirect-to?to=${
+                encodeURIComponent("/echo?from=server")
+              }', { method: 'POST', body: 'hello' })
+              const echo = await r.json()
+              return [echo.url, echo.method, echo.body]`
+            )
+            const followsRoute = location !== undefined && name !== "WebKit"
+            const kept = status !== undefined && name !== "WebKit"
+            assert.deepStrictEqual(seen, [
+              followsRoute ? lands : "/echo?from=server",
+              kept ? "POST" : "GET",
+              kept ? "hello" : ""
+            ])
+            const received = yield* response
+            assert.strictEqual(received.status, kept ? 307 : 302)
+            assert.strictEqual(received.headers["x-route"], name === "WebKit" ? undefined : "1")
+          }), timeout)
+      }
+
+      it.effect("stores a redirect's cookie and the cookie a route adds beside it once each", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            // A context of its own: the browser stores the cookies
+            const page = yield* Browser.newPage()
+            yield* page.route(`${origin}/redirect-to**`, ({ response }) =>
+              Route.continueWith({
+                headers: Headers.append(
+                  Headers.set(response.headers, "location", "/echo?moved=1"),
+                  "set-cookie",
+                  "routed=1; Path=/"
+                )
+              }), { phase: "response" })
+            const seen = yield* run(
+              page,
+              origin,
+              `const echo = await fetch('/redirect-to?cookie=server%3D1&to=/echo').then((r) => r.json())
+              const again = await fetch('/echo').then((r) => r.json())
+              return [echo.url, echo.headers.cookie ?? null, again.headers.cookie ?? null]`
+            )
+            const cookies = name === "WebKit" ? "server=1" : "server=1; routed=1"
+            assert.deepStrictEqual(seen, [name === "WebKit" ? "/echo" : "/echo?moved=1", cookies, cookies])
+          }))
+        }), timeout)
+
       for (const ending of ["route's scope closed", "page closed", "context closed", "aborted"] as const) {
         it.effect(`settles a held response when ${ending}`, () =>
           Effect.gen(function*() {
