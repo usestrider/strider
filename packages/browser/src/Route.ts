@@ -450,8 +450,9 @@ export interface ResponseChange {
  * into a 301, 302, 303, 307 or 308 with a `Location` is followed as a redirect, and a redirect the change turns into
  * a status that isn't a redirect, such as a 200, isn't followed. A redirect whose status the change sets to another
  * redirect status is followed as the new status calls for: a 307 or 308 keeps the request's method and body, and a
- * 303 sends a `GET`. On Chromium, a redirect with a new `Location` or a new status goes out with no body, and so does
- * a redirect turned into another status. A `Set-Cookie` the change adds or replaces is stored by the browser.
+ * 303 turns any method but `HEAD` into a `GET`. On Chromium, a redirect with a new `Location` or a new status goes out
+ * with no body, and so does a redirect turned into another status. A `Set-Cookie` the change adds or replaces is
+ * stored by the browser.
  *
  * A change can't set or remove a request header the browser owns, the ones a page's script can't set either:
  * `Cookie`, `Origin`, `Host`, `Referer`, `Content-Length`, `Trailer`, `Connection`, `Accept-Encoding`, the other

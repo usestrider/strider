@@ -806,11 +806,12 @@ const addsCookie = (
  * and whether that fulfill carries the server's body. A fulfill answers a change that sets a cookie the paused
  * headers didn't, one that changes a redirect's `Location` (Chromium would follow the server's), one that changes a
  * redirect's status to another redirect status (Chromium would keep the method and body the server's status called
- * for, where the new status may call for others), one that turns a response into a redirect (Chromium wouldn't follow it), and one that turns a redirect into something else
- * (Chromium would still follow it). A redirect, paused or sent, is a redirect status with a `Location`; a 3xx
- * without one Chromium delivers as a final response, body and all. The fulfill's body is empty where there is none
- * to show or none to read: for a redirect, paused or sent, whose body Chromium refuses to read at the pause, a
- * response to a `HEAD`, or a status without a body. `undefined` where the change goes as a continue.
+ * for, where the new status may call for others), one that turns a response into a redirect (Chromium wouldn't follow
+ * it), and one that turns a redirect into something else (Chromium would still follow it). A redirect, paused or
+ * sent, is a redirect status with a `Location`; a 3xx without one Chromium delivers as a final response, body and
+ * all. The fulfill's body is empty where there is none to show or none to read: for a redirect, paused or sent, whose
+ * body Chromium refuses to read at the pause, a response to a `HEAD`, or a status without a body. `undefined` where
+ * the change goes as a continue.
  */
 const fulfillPlan = (
   obligation: Extract<ObligationEntry, { _tag: "PausedRequest" }>,
