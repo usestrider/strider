@@ -561,11 +561,13 @@ const sent = (
     readonly adopted?: NetworkRequest.HopId | undefined
   }
 ) => {
-  const collects = collecting(state, request)
-  if (
-    collects?.context.requestSizes !== undefined &&
-    !(target.page ?? target.frame?.page)?.context.disposed && !collects.context.disposed
-  ) {
+  const found = collecting(state, request)
+  // A request queued past its context's disposal keeps nothing
+  const collects = found === undefined || found.context.disposed ||
+      (target.page ?? target.frame?.page)?.context.disposed === true
+    ? undefined
+    : found
+  if (collects?.context.requestSizes !== undefined) {
     Sizes.keep(collects.context.requestSizes, request.hop, collects.owner)
   }
   if (collects?.context.requestTiming !== undefined && hop.clock !== undefined) {

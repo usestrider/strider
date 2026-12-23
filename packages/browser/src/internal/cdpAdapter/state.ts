@@ -1516,15 +1516,18 @@ export const workerCollectorOwner = (target: TargetEntry) => `worker:${target.ta
 /**
  * The context whose request timing and sizes a request is kept in, with the owner whose end drops them: its frame's
  * page's context, under the frame's navigable, or for a worker's request, which has no frame, the worker's context,
- * its page's for a dedicated worker and the context it serves for a service or shared worker, under the worker.
+ * its page's for a dedicated worker and the context it serves for a service or shared worker, under the worker,
+ * which for a preflight reported on its page's session is the worker it names (`RequestEntry.worker`).
  */
 export const collecting = (
   state: State,
   request: RequestEntry
 ): { readonly context: ContextEntry; readonly owner: string } | undefined => {
   if (request.frame !== undefined) return { context: request.frame.page.context, owner: request.frame.id }
-  const context = workerContext(state, request.target)
-  return context === undefined ? undefined : { context, owner: workerCollectorOwner(request.target) }
+  // A dedicated worker's CORS preflight is reported on its page's session, and is still the worker's
+  const worker = request.worker ?? request.target
+  const context = workerContext(state, worker)
+  return context === undefined ? undefined : { context, owner: workerCollectorOwner(worker) }
 }
 
 /** The timing collector of a request's current hop, where its context keeps one. */
