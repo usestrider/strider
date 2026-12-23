@@ -5,7 +5,7 @@ import { Browser, StorageState } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import { Effect, FileSystem, Layer, Schema } from "effect"
 
-const browser = Chromium.layer({ executablePath: "/usr/bin/chromium" }).pipe(Layer.provide(NodeServices.layer))
+const browser = Chromium.layer({ executablePath: "/usr/bin/chromium" }).pipe(Layer.provideMerge(NodeServices.layer))
 
 describe("shop", () => {
   layer(browser, { excludeTestServices: true })((it) => {

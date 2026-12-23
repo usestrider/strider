@@ -6,7 +6,7 @@ import { Chromium } from "@usestrider/browser/chromium"
 import { Effect, FileSystem, Layer, Schema } from "effect"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 
-const browser = Chromium.layerConnect("http://localhost:9222/").pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor)))
+const browser = Chromium.layerConnect("http://localhost:9222/").pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor)))
 
 describe("shop", () => {
   layer(browser, { excludeTestServices: true })((it) => {

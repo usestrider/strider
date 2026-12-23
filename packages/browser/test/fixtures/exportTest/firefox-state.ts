@@ -4,8 +4,9 @@ import { describe, layer } from "@effect/vitest"
 import { Browser, StorageState } from "@usestrider/browser"
 import { Firefox } from "@usestrider/browser/firefox"
 import { Effect, FileSystem, Layer, Schema } from "effect"
+import * as NodeSocket from "@effect/platform-node/NodeSocket"
 
-const browser = Firefox.layer({ executablePath: "/usr/bin/firefox" }).pipe(Layer.provide(NodeServices.layer))
+const browser = Firefox.layer({ executablePath: "/usr/bin/firefox" }).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor)))
 
 describe("shop", () => {
   layer(browser, { excludeTestServices: true })((it) => {

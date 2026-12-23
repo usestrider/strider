@@ -7,7 +7,7 @@ import { Effect, FileSystem, Layer, Schema } from "effect"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { SocketConnector } from "@usestrider/browser/protocol"
 
-const browser = WebKit.layer({ executablePath: "/bin/MiniBrowser" }).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, SocketConnector.layer((endpoint) => NodeSocket.makeNet({ host: endpoint.host, port: endpoint.port })))))
+const browser = WebKit.layer({ executablePath: "/bin/MiniBrowser" }).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, SocketConnector.layer((endpoint) => NodeSocket.makeNet({ host: endpoint.host, port: endpoint.port })))))
 
 describe("shop", () => {
   layer(browser, { excludeTestServices: true })((it) => {
