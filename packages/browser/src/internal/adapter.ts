@@ -862,6 +862,11 @@ export type Decision =
     readonly _tag: "ContinueResponse"
     readonly status: Option.Option<number>
     readonly headers: Option.Option<Readonly<Record<string, string>>>
+    /**
+     * The server's body, read whole with `continuedResponseBody`, for a backend that sends the change with it;
+     * without it, such a backend refuses a change that needs it.
+     */
+    readonly body?: Uint8Array | undefined
   }
   /**
    * The request fails. `failed` is what every backend can say; the other reasons are CDP's alone
@@ -1562,6 +1567,16 @@ export interface AdapterConnection {
    * (`interception.responseBody`).
    */
   readonly pausedResponseBody: (obligation: ObligationId) => Effect.Effect<Uint8Array, AdapterError>
+  /**
+   * The server's body a response change must be sent with, read whole, where the backend sends that change with a
+   * body rather than continuing the response (Chromium, for a change its continue would leave the network stack
+   * ignoring); `None` where it continues the response, body and all, as it arrives. A route reads it within its
+   * budget and passes it on in the decision's `body`.
+   */
+  readonly continuedResponseBody: (
+    obligation: ObligationId,
+    decision: Extract<Decision, { readonly _tag: "ContinueResponse" }>
+  ) => Effect.Effect<Option.Option<Uint8Array>, AdapterError>
   readonly setInputFiles: (
     node: NodeBinding,
     files: ReadonlyArray<string>

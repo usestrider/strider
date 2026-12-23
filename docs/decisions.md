@@ -2313,16 +2313,26 @@ Playwright can count more hits. Stock WebKit pauses only a redirect's first hop,
 a later one, which the capability `interception.redirects` says. Rejected: asking about the first request only, as
 Playwright does, which lets a redirect reach a URL the test meant to mock or block, with nothing to say so.
 
-## A rewritten redirect's target is followed on Chromium
+## A route's changed cookies and redirects take effect on Chromium
 
-A response-phase route that continues a redirect with a new `Location` sends the page there on every backend that
-can change a response. Chromium follows the target it saved from the server's `Location` when the redirect arrived,
-and `Fetch.continueResponse` replaces only the headers, so the Chromium backend answers a redirect whose paused and
-outgoing statuses are both 301, 302, 303, 307 or 308, and whose `Location` the route changed, with
-`Fetch.fulfillRequest`, which works the target out again. Its response is still reported as the network's. The trade,
-on that hop only: its body is dropped, and Chromium reports no raw headers or blocked-cookie details for it. Rejected:
-refusing the change as `Unsupported`, which leaves a route unable to redirect elsewhere on Chromium, and leaving
-Chromium following the old target while the response reports the route's `Location`.
+A response-phase route that continues a response with a new `Set-Cookie`, a redirect with a new `Location` or a new
+redirect status, a response turned into a redirect, or a redirect turned into a status that isn't a redirect gets what
+Firefox gives: the cookie is stored, and the page goes to the route's `Location` as the new status calls for (a 307
+keeps a POST's method and body), or stays where a redirect no longer is one. Chromium has already stored the server's
+cookies and worked out its redirect, the target and the method, when the response pauses, and `Fetch.continueResponse`
+replaces only the headers the page sees, so the Chromium backend answers such a change with `Fetch.fulfillRequest`,
+which stores the cookies and works the redirect out again from the headers it's given. Its response is still reported as
+the network's. The trade, on that hop only: Chromium reports no raw headers or blocked-cookie details for it, a
+redirect's body is dropped (Chromium won't give a paused redirect's), and any other body is read whole before it's sent,
+so the page gets nothing until the server has finished. The read counts against the route's budget, as its handler does.
+A response whose body outruns it is reported as too slow and its cookie isn't stored, but the page still waits for the
+server to finish the body: once Chromium has begun the read, the continue sent after the budget delivers the body only
+then, so an open-ended stream such as server-sent events never reaches the page. That is kept over reading without a
+budget, which would let a route hold a response indefinitely, and over not reading at all, which leaves the cookie
+unstored on every response. Every other change still streams. Rejected: writing the route's cookies to the cookie store,
+which keeps streaming but parses `Set-Cookie` by rules of Strider's own that could store a cookie differently than
+Chromium; refusing the change as `Unsupported`, which leaves a route unable to redirect elsewhere on Chromium; and
+leaving Chromium on the server's cookies and target while the response reports the route's headers.
 
 ## Strider adds no CORS headers and answers no preflight
 

@@ -653,7 +653,7 @@ export const register = <E, R, P extends Route.Phase>(
           left--
           deciding++
           const given = intercepted(owner, snapshot, obligation, paused, changed, source)
-          return decide(paused, changed, given).pipe(
+          return decide(obligation, paused, changed, given).pipe(
             Effect.map((answer): Model.RouteAnswer => ({ ...answer, settled })),
             Effect.onExit((exit) => {
               const release = RouteFetch.releaseResponses(given)
@@ -669,12 +669,41 @@ export const register = <E, R, P extends Route.Phase>(
       paused: Model.PausedRequestEvent,
       changed: Model.ChangedRequest | undefined
     ) => toAdapter(data, paused, changed, preset).pipe(Effect.provideContext(context), Effect.exit)
+    const withResponseBody = (
+      obligation: Adapter.ObligationId,
+      data: Extract<RouteDecision.Data, { readonly _tag: "ContinueResponse" }>,
+      paused: Model.PausedRequestEvent,
+      changed: Model.ChangedRequest | undefined
+    ): Effect.Effect<Exit.Exit<Adapter.Decision, Undecidable>> =>
+      encode(data, paused, changed).pipe(
+        Effect.flatMap((encoded) => {
+          if (Exit.isFailure(encoded) || encoded.value._tag !== "ContinueResponse") return Effect.succeed(encoded)
+          const decision = encoded.value
+          // The read is part of the decision: one that fails, as for a request that ended, fails the decision,
+          // which is reported and continued by default, as any decision that couldn't be made is
+          return adapter.continuedResponseBody(obligation, decision).pipe(
+            Effect.map(Option.match({
+              onNone: () => decision,
+              onSome: (body): Adapter.Decision => ({ ...decision, body })
+            })),
+            Effect.mapError((error) =>
+              new Undecidable({
+                message: preset === "local" && error.message !== ""
+                  ? `the response's body couldn't be read: ${error.message}`
+                  : "the response's body couldn't be read"
+              })
+            ),
+            Effect.exit
+          )
+        })
+      )
     type HandlerResult = Exit.Exit<Route.Decision<P>, E> | {
       readonly _tag: "Encoded"
       readonly decision: Exit.Exit<Adapter.Decision, Undecidable>
     }
     const decide = Effect.fnUntraced(
       function*(
+        obligation: Adapter.ObligationId,
         paused: Model.PausedRequestEvent,
         changed: Model.ChangedRequest | undefined,
         given: Route.Intercepted
@@ -692,11 +721,22 @@ export const register = <E, R, P extends Route.Phase>(
         const exit = yield* Fiber.await(fiber).pipe(
           Effect.flatMap((exit): Effect.Effect<HandlerResult> => {
             const fetched = RouteFetch.decided(given)
+            const data = Exit.isSuccess(exit) ? RouteDecision.data(exit.value) : undefined
             // A streamed fulfill can still be reading the host response while encoding the browser decision.
-            const data = fetched && Exit.isSuccess(exit) ? RouteDecision.data(exit.value) : undefined
-            return data?._tag === "Fulfill"
-              ? Effect.map(encode(data, paused, changed), (decision) => ({ _tag: "Encoded" as const, decision }))
-              : Effect.succeed(exit)
+            if (fetched && data?._tag === "Fulfill") {
+              return Effect.map(encode(data, paused, changed), (decision) => ({ _tag: "Encoded" as const, decision }))
+            }
+            // A response change the backend sends with the server's body, which it reads whole first, as Chromium
+            // does for one that sets a cookie: the read is part of the decision, within the route's budget. One that
+            // outruns it is reported as a route that took too long and continues unchanged, but the browser has
+            // begun reading the body, so the page still gets it only once the server finishes it
+            if (data?._tag === "ContinueResponse" && paused.phase === "response") {
+              return Effect.map(withResponseBody(obligation, data, paused, changed), (decision) => ({
+                _tag: "Encoded" as const,
+                decision
+              }))
+            }
+            return Effect.succeed(exit)
           }),
           BrowserClock.timeoutOn(clock, Duration.toMillis(budget))
         )
