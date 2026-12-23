@@ -858,9 +858,13 @@ const decide = (
       // Chromium follows the redirect target it worked out from the server's Location when the redirect arrived:
       // a continue that changes the headers sends that saved target with them, so the page goes where the server
       // said while its response reports the route's Location. Only a fulfill works the target out again, from the
-      // headers it's given, so a redirect whose Location the route changed is answered with one. Chromium has
-      // already stored the server's cookies by the pause, and a redirect's body is never shown to the page
-      if (paused !== undefined && headers !== undefined && redirectStatuses.has(paused.status)) {
+      // headers it's given, so a redirect that stays one, whose Location the route changed, is answered with one.
+      // Chromium has already stored the server's cookies by the pause, and a redirect's body is never shown to the
+      // page
+      if (
+        paused !== undefined && headers !== undefined && redirectStatuses.has(paused.status) &&
+        redirectStatuses.has(status ?? paused.status)
+      ) {
         const location = locationOf(headers)
         if (location !== undefined && location !== pausedLocation(paused.headers)) {
           return answering(
