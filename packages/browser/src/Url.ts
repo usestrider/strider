@@ -163,8 +163,8 @@ export type Pattern = typeof Pattern.Type
  * - The browser can't match a `RegExp` or a `URLPattern` object itself, so a route given one pauses every request
  *   while it is registered, and Strider decides in Node whether it matches. Each request, matched or not, waits for
  *   that round trip. A string pattern can pause fewer: a glob, an exact URL, or the fixed start of a `URLPattern`
- *   string, up to its first `:name` or other variable part (and the `/` before a group, which an optional group
- *   leaves out), or up to the first such character in the part of a
+ *   string, up to its first `:name` or other variable part (and the `/` before an optional group, such as
+ *   `/:id?`, which it leaves out, unless that `/` starts the path), or up to the first such character in the part of a
  *   `baseURL` it was joined to, so it can still pause some requests it doesn't match.
  *
  * **Example** (Routing with a `RegExp` and a case-insensitive `URLPattern`)

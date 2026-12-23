@@ -92,11 +92,11 @@ export const covering = (resolved: BaseUrl.Resolved | undefined): string => {
 const fixedPrefix = (pattern: string): string => {
   // The scheme's colon is followed by `//`, never by a group's name
   const variable = /:[A-Za-z_$]|[(){}?\\+#*]/.exec(pattern)
-  // A `/` just before a named or regexp group is the group's prefix, which an optional or repeated group leaves out
-  // in the path, after the scheme and the authority
+  // A `/` just before a named or regexp group is the group's prefix, which an optional (`?`) group leaves out. The
+  // path's first `/` stays, since a URL with a host always has it.
   const pathStart = /^[a-z][a-z0-9+.-]*:\/\/[^/]*/i.exec(pattern)?.[0].length ?? 0
   const groupPrefix = variable !== null && /^[:(]/.test(variable[0]) && pattern[variable.index - 1] === "/" &&
-    variable.index - 1 >= pathStart
+    variable.index - 1 > pathStart && pattern[groupEnd(pattern, variable.index)] === "?"
   let fixed = variable === null ? pattern : pattern.slice(0, variable.index - (groupPrefix ? 1 : 0))
   const encoded = /[^A-Za-z0-9\-._~:/@!$&'+,;=%]/.exec(fixed)
   if (encoded !== null) fixed = fixed.slice(0, encoded.index)
@@ -107,6 +107,20 @@ const fixedPrefix = (pattern: string): string => {
   }
   const origin = URL.parse(`${parts[1]}://${parts[2]}/`)
   return origin === null ? `${parts[1]!.toLowerCase()}://` : `${origin.protocol}//${origin.host}${parts[3]}`
+}
+
+/** Where a `URLPattern` group that starts at `start` ends: past a `:name`, then past its regexp in `(…)`, if any. */
+const groupEnd = (pattern: string, start: number): number => {
+  let at = start
+  if (pattern[at] === ":") at += 1 + (/^[A-Za-z_$][\w$]*/.exec(pattern.slice(at + 1))?.[0].length ?? 0)
+  if (pattern[at] !== "(") return at
+  let depth = 0
+  for (; at < pattern.length; at++) {
+    if (pattern[at] === "\\") at++
+    else if (pattern[at] === "(") depth++
+    else if (pattern[at] === ")" && --depth === 0) return at + 1
+  }
+  return at
 }
 
 /** A header's value as the browser sends it: a redacted one unwrapped, since it is going back where it came from. */

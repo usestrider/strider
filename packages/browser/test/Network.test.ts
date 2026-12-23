@@ -44,10 +44,15 @@ describe("A URLPattern route's intercept", () => {
   it("covers the pattern's fixed prefix, written as a URL has it", () => {
     for (
       const [pattern, glob] of [
-        // The slash before a group is the group's prefix, which an optional or repeated group leaves out
-        ["https://shop.example.com/api/:id", "https://shop.example.com/api*"],
-        ["https://Shop.Example.com:443/items/:id(\\d+)", "https://shop.example.com/items*"],
-        ["http://localhost:8080/a/:b", "http://localhost:8080/a*"],
+        ["https://shop.example.com/api/:id", "https://shop.example.com/api/*"],
+        ["https://Shop.Example.com:443/items/:id(\\d+)", "https://shop.example.com/items/*"],
+        ["http://localhost:8080/a/:b", "http://localhost:8080/a/*"],
+        ["https://h.example/:id", "https://h.example/*"],
+        ["https://shop.example.com/api/:id+", "https://shop.example.com/api/*"],
+        // The slash before an optional group is its prefix, which it leaves out; the path's first slash always stays
+        ["https://shop.example.com/api/:id?", "https://shop.example.com/api*"],
+        ["https://shop.example.com/api/:id(\\d+)?", "https://shop.example.com/api*"],
+        ["https://h.example/:id?", "https://h.example/*"],
         ["https://example.com/a{/b}?/:c", "https://example.com/a*"],
         // A prefix that ends inside the origin keeps only the scheme
         ["https://:tenant.example.com/x/:y", "https://*"],
