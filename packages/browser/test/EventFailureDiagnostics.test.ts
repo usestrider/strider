@@ -3,13 +3,26 @@
  * failure; a wait's, the wait's own.
  */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, ConsoleMessage, Deadline, NetworkRequest, Subscription, Target } from "@usestrider/browser"
+import {
+  Browser,
+  ConsoleMessage,
+  Deadline,
+  NetworkConnection,
+  NetworkRequest,
+  type Page,
+  Subscription,
+  Target
+} from "@usestrider/browser"
+import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
+import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { now } from "../src/internal/adapter.ts"
 import * as Events from "../src/internal/events.ts"
 import * as Handles from "../src/internal/handles.ts"
+import type * as Model from "../src/internal/model.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as RequestBodies from "./utils/RequestBodyWorld.ts"
 
@@ -209,4 +222,43 @@ describe("an event wait's TargetGone", () => {
       const error = Option.liftPredicate(failed.value, Deadline.isTimeout)
       assert.strictEqual(Option.getOrThrow(error).diagnostics.operationId, after(subscribed.id))
     })))
+})
+
+describe("an observation whose source lost events", () => {
+  /** What a page script's observer does when it can no longer report a realm's WebSockets. */
+  const lose = (page: Page.Page) =>
+    Events.lose(
+      Handles.target(page).behind.entry.events.connection,
+      "observer",
+      { kind: "webSocket", observedBy: "script" } as unknown as Model.ConnectionEntry
+    )
+  const timedOut = (error: unknown) => {
+    assert(Deadline.isTimeout(error), `expected Timeout, got ${String(error)}`)
+  }
+
+  it.live("fails its streams, and leaves its waits to their deadline", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const connections = yield* inOperation("Subscribe", NetworkConnection.stream(page))
+      const live = yield* NetworkConnection.next(page).pipe(Deadline.within("100 millis"))
+      yield* produce(() => lose(page))
+      const later = yield* NetworkConnection.next(page).pipe(Deadline.within("100 millis"))
+      const failed = yield* read(connections.value)
+      assert.strictEqual(overflow(failed.value).diagnostics.operationId, failed.id)
+      timedOut(yield* Effect.flip(live))
+      timedOut(yield* Effect.flip(later))
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.live("still interrupts a wait whose scope closes", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const scope = yield* Scope.make()
+      const wait = yield* NetworkConnection.next(page).pipe(Scope.provide(scope))
+      yield* produce(() => lose(page))
+      // Long enough for the wait's worker to take the loss from its queue
+      yield* Effect.sleep("10 millis")
+      yield* Scope.close(scope, Exit.void)
+      const result = yield* Effect.exit(wait)
+      assert(Exit.isFailure(result) && Cause.hasInterruptsOnly(result.cause), String(result))
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 })
