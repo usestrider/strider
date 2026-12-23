@@ -2698,6 +2698,18 @@ bytes the route sent, kept with its hop and read as one chunk whatever the brows
 `NetworkResponse.body(target, response)` read of any delivered response, which would need every body kept without a
 subscription asking for it.
 
+## On Chromium, a service worker's response bodies are read through a second session
+
+Where a collection keeps bodies past a navigation, Chromium (durable messages) keeps none for a response a service
+worker makes, so the Chromium adapter attaches a second session to each page and out-of-process frame target while
+the collection lasts, with network events on, no durable messages, and buffers sized as the collection's, reads each
+such body from it as the request finishes, and keeps it. The adapter drops that session's events, which repeat the
+target's, and detaches it when the collection ends. Its renderer buffer goes with the frame's next commit, so a
+navigation that commits before the read reaches the browser still loses the body. Rejected: streaming the body as it
+arrives (`Network.streamResourceContent`), which under durable messages returns only what comes after the command
+reaches the renderer, and so lost small bodies and worker-answered navigations nearly every time; and turning durable
+messages off, which would bring these bodies back but drop every other body at its document's next navigation.
+
 ## A context's base URL resolves what its pages are given, in one place
 
 `UserContext.Options.baseURL` is the one base a context's relative input resolves against, with no default. `goto`
