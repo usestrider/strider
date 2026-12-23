@@ -59,7 +59,12 @@ describe("A URLPattern route's intercept", () => {
           "http://[2001:db8::1]:8080/items/*",
           "http://[2001:db8::1]:8080/items/1"
         ],
-        ["items/:id?", "https://shop.example/app/", "https://shop.example/app/items*", "https://shop.example/app/items"],
+        [
+          "items/:id?",
+          "https://shop.example/app/",
+          "https://shop.example/app/items*",
+          "https://shop.example/app/items"
+        ],
         // A base's escaped slash is never a group's prefix
         [":id?", "https://shop.example/app/", "https://shop.example/app/*", "https://shop.example/app/"],
         // A base's `*`, which the intercept can't write as itself, ends the prefix
