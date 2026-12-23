@@ -2315,15 +2315,16 @@ Playwright does, which lets a redirect reach a URL the test meant to mock or blo
 
 ## A route's changed cookies and redirects take effect on Chromium
 
-A response-phase route that continues a response with a new `Set-Cookie`, a redirect with a new `Location`, or a
-response turned into a redirect gets what Firefox gives: the cookie is stored, and the page goes to the route's
-`Location`. Chromium has already stored the server's cookies and saved its redirect target when the response pauses,
+A response-phase route that continues a response with a new `Set-Cookie`, a redirect with a new `Location`, a
+response turned into a redirect, or a redirect turned into another status gets what Firefox gives: the cookie is
+stored, and the page goes to the route's `Location`, or stays where a redirect no longer is one. Chromium has already stored the server's cookies and saved its redirect target when the response pauses,
 and `Fetch.continueResponse` replaces only the headers the page sees, so the Chromium backend answers such a change
 with `Fetch.fulfillRequest`, which stores the cookies and works the redirect out again from the headers it's given.
 Its response is still reported as the network's. The trade, on that hop only: Chromium reports no raw headers or
-blocked-cookie details for it, a redirect's body is dropped, and any other body is read whole before it's sent, so
-the page gets nothing until the server has finished, and an open-ended stream waits until the deadline. Every other
-change still streams. Rejected: writing the route's cookies to the cookie store, which keeps streaming but parses
+blocked-cookie details for it, a redirect's body is dropped (Chromium won't give a paused redirect's), and any other
+body is read whole before it's sent, so the page gets nothing until the server has finished. The read counts against
+the route's budget, as its handler does; an open-ended stream continues as the server sent it once the budget runs
+out, without the change, and the route is reported as too slow. Every other change still streams. Rejected: writing the route's cookies to the cookie store, which keeps streaming but parses
 `Set-Cookie` by rules of Strider's own that could store a cookie differently than Chromium; refusing the change as
 `Unsupported`, which leaves a route unable to redirect elsewhere on Chromium; and leaving Chromium on the server's
 cookies and target while the response reports the route's headers.

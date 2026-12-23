@@ -446,9 +446,10 @@ export interface ResponseChange {
  * What the change leaves alone is kept: adding a header keeps the request's body. At the `response` phase, the
  * change sets the status or headers, and the body, and the status or headers it doesn't set, stay as the server sent
  * them. The response's event, reported once the browser has taken the change, has the changed status and headers.
- * A browser following a redirect continued with a new `Location` goes to that `Location`, and a response the change
- * turns into a 301, 302, 303, 307 or 308 with a `Location` is followed as a redirect. On Chromium, such a redirect
- * goes out with no body. A `Set-Cookie` the change adds or replaces is stored by the browser.
+ * A browser following a redirect continued with a new `Location` goes to that `Location`, a response the change turns
+ * into a 301, 302, 303, 307 or 308 with a `Location` is followed as a redirect, and a redirect the change turns into
+ * another status isn't followed. On Chromium, such a redirect goes out with no body, and so does a redirect turned
+ * into another status, such as a 200. A `Set-Cookie` the change adds or replaces is stored by the browser.
  *
  * A change can't set or remove a request header the browser owns, the ones a page's script can't set either:
  * `Cookie`, `Origin`, `Host`, `Referer`, `Content-Length`, `Trailer`, `Connection`, `Accept-Encoding`, the other
@@ -478,8 +479,11 @@ export interface ResponseChange {
  * `page.context.cookies` while the route ran isn't sent with it.
  *
  * On Chromium, a response whose `Set-Cookie` the change adds or replaces reaches the page only once its whole body has
- * arrived, since the browser stores the cookie only with the whole response: an open-ended stream, such as
- * server-sent events, waits until the deadline. Other response changes reach the page as the body arrives.
+ * arrived, since the browser stores the cookie only with the whole response, and the route's budget covers that
+ * wait: an open-ended stream, such as server-sent events, waits until the budget runs out, and then continues as the
+ * server sent it, without the change, and the route is logged as having taken too long. A redirect, a response to a
+ * `HEAD` request, and a status without a body (1xx, 204, 205, 304) don't wait. Other response changes reach the page
+ * as the body arrives.
  *
  * **Example** (Adding a header to API calls)
  *
