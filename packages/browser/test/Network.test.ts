@@ -34,6 +34,13 @@ import type * as PageNavigation from "../src/PageNavigation.ts"
 import type * as Target from "../src/Target.ts"
 
 describe("A URLPattern route's intercept", () => {
+  it("pauses a request when an escaped query delimiter follows the host", () => {
+    const resolved = BaseUrl.resolve("https://h.example\\?items/by/:id", undefined)
+    const url = "https://h.example/?items/by/7"
+    assert.isTrue(UrlPattern.compileMatcher(resolved.matcher)(url))
+    assert.isTrue(Declarations.glob(Routes.covering(resolved)).test(url))
+  })
+
   it("pauses the canonical pathname when the pattern contains an escaped dot segment", () => {
     const resolved = BaseUrl.resolve("https://h.example/\\./items/:id", undefined)
     const url = "https://h.example/items/7"
