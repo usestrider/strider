@@ -20,15 +20,17 @@
  *
  * It takes every constructor it calls with `new`, such as `MutationObserver`, and the DOM interfaces whose prototypes'
  * members it takes as it loads (`dom`), such as `Element`, once, and its cooperative part gets them from it, so a page
- * that deletes or replaces one afterward changes nothing. The numbers it compares, such as node types and
- * `NodeFilter.SHOW_ELEMENT`, are its own constants, and it walks a node's children through the `firstChild` and
- * `nextSibling` getters, and a node list by index, never a `NodeList`'s iterator. Globals it calls as it goes, such as `getComputedStyle`, and
- * the members of a value it reads directly, are still the page's where the engine shares its world. Where it shares the page's world, the page may do so before the engine is
- * installed: there it takes first the ones a script kept (`keepConstructors`), which launched stock WebKit runs as
- * each document starts, before the page's own scripts. A popup's opener can still change the popup's window before
- * that, and a browser Strider attached to keeps none. A constructor the engine finds nowhere fails only the requests
- * that come to need it, naming it, even partway through an expectation's round; the engine installs without it. A DOM
- * interface it reads members from is needed to install.
+ * that deletes or replaces one afterward changes nothing. Where it shares the page's world, the page may do so before
+ * the engine is installed: there it takes first the ones a script kept (`keepConstructors`), which launched stock
+ * WebKit runs as each document starts, before the page's own scripts. A popup's opener can still change the popup's
+ * window before that, and a browser Strider attached to keeps none. A constructor the engine finds nowhere fails only
+ * the requests that come to need it, naming it, even partway through an expectation's round; the engine installs
+ * without it. A DOM interface it takes members from is needed to install.
+ *
+ * The numbers it compares, such as node types and `NodeFilter.SHOW_ELEMENT`, are its own constants. It walks a node's
+ * children through the `firstChild` and `nextSibling` getters, and a node list by index, never a `NodeList`'s
+ * iterator. Globals it calls as it goes, such as `getComputedStyle`, and the members of a value it reads directly, are
+ * still the page's where the engine shares its world.
  *
  * - **The tree** is the document's elements and those of every open shadow root, in tree order, a shadow
  *   root's elements right after its host. Closed shadow roots are invisible to scripts, so to the engine too;
