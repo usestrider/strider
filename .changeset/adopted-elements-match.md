@@ -7,7 +7,11 @@ WebKit, where queries reported `NoMatch` for them. The page-side checks behind `
 element), file drops, and drags tell such elements apart the same way. On launched stock WebKit, a page that replaces
 `Element`, `HTMLInputElement`, or another DOM interface before Strider's first query no longer stops locators from
 working, and one that removes `NodeFilter` or replaces `NodeList` iteration no longer breaks screenshots with
-animations disabled or queries through shadow roots. Launched stock WebKit refuses files given by path, through
-`setInputFiles` or a file chooser, for an input adopted from another document with `Unsupported`
-(`upload.adoptedInput`), in place of an adapter error, since its Automation can't take such an element; bytes
-work.
+animations disabled or queries through shadow roots. On launched stock WebKit, files given by path to an input
+that keeps another window's prototypes, such as one created in an iframe's document and adopted, fail `setInputFiles`
+with `Unsupported` (`upload.otherWindowInput`) in place of an adapter error, since its Automation can't take such an
+element; through a file chooser, the refusal is logged, the chooser is canceled, and the next chooser is reported as
+usual. Bytes (`FileInput.bytes`) work, and so does an input adopted from a document of the same window. A frame
+locator through such an iframe fails with `Unsupported` (`frames.contentFrame`), and a page that replaces its global
+`Node` gets `Unsupported` naming it. Locators also no longer break when a page replaces the iteration of
+`HTMLCollection`s such as `children` or a select's `options`.
