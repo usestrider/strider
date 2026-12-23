@@ -2155,19 +2155,26 @@ export const declarations = (
           }))
         }), timeout)
 
-      for (const change of ["status", "redirect status"] as const) {
+      for (const change of ["status", "redirect status", "redirect headers"] as const) {
         it.effect(`preserves the unchanged part of a response with changed ${change}`, () =>
           Effect.gen(function*() {
             const { origin } = yield* site
             const page = yield* SharedContext.newPage
             const path = change === "status" ? "/json" : "/redirect"
-            yield* page.route(`${origin}${path}`, () =>
-              Route.continueWith({ status: change === "status" ? 203 : 307 }), { phase: "response" })
+            yield* page.route(`${origin}${path}`, ({ response }) =>
+              Route.continueWith(
+                change === "redirect headers"
+                  ? { headers: Headers.set(response.headers, "location", "/json") }
+                  : { status: change === "status" ? 203 : 307 }
+              ), { phase: "response" })
             const response = yield* NetworkResponse.next(page, { url: `${origin}${path}` })
             const delivered = yield* run(page, origin, `return fetch('${path}').then(r => [r.status, r.url])`)
+            // Stock WebKit can't send a paused response on changed (interception.responseHeaders): the default
+            // continues it, and the redirect lands where the server sent it
+            const followsRoute = change === "status" || change === "redirect headers" && name !== "WebKit"
             assert.deepStrictEqual(delivered, [
               change === "status" && name !== "WebKit" ? 203 : 200,
-              `${origin}${change === "status" ? "/json" : "/landed"}`
+              `${origin}${followsRoute ? "/json" : "/landed"}`
             ])
             const received = yield* response
             assert.strictEqual(
@@ -2176,11 +2183,13 @@ export const declarations = (
                 ? change === "status" ? 200 : 302
                 : change === "status"
                 ? 203
-                : 307
+                : change === "redirect status"
+                ? 307
+                : 302
             )
             assert.strictEqual(
               received.headers[change === "status" ? "x-test" : "location"],
-              change === "status" ? "yes" : "/landed"
+              change === "status" ? "yes" : change === "redirect headers" && name !== "WebKit" ? "/json" : "/landed"
             )
           }), timeout)
       }
