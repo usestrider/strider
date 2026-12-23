@@ -5529,7 +5529,8 @@ export const declarations = (
         Effect.scoped(Effect.gen(function*() {
           const page = yield* SharedContext.newPage
           yield* page.evaluateInMainWorld(() => {
-            performance.now = () => 42
+            performance.now = () =>
+              42
             Object.defineProperty(performance, "timeOrigin", { configurable: true, value: 17 })
           })
           yield* page.clock.install({ mode: "controlled", at: 1000 })
