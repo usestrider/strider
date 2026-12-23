@@ -84,14 +84,20 @@ export const covering = (resolved: BaseUrl.Resolved | undefined): string => {
   }
 }
 
+/** The schemes whose URLs always have an authority, written after `//`. */
+const specialSchemes: ReadonlySet<string> = new Set(["http", "https", "ws", "wss", "ftp", "file"])
+
 /**
  * A `URLPattern`'s fixed prefix: the scheme through the path up to its first variable part, so every URL it
  * matches starts with it. It is read from the components `URLPattern` splits the constructor string into and
  * canonicalizes, so an escaped `/`, `?` or `#` separates them as it does there, and a dot segment is already gone.
  * An escaped character, such as a base URL's `\/` or an IPv6 host's `\:`, is the literal it stands for. The origin is
- * written as a URL has it (its host in lower case, a default port left out); a host or port that isn't fixed keeps
- * only the scheme, and a path with a character a URL would encode, or one the intercept can't write as itself, such
- * as a base's `*`, is cut before it.
+ * written as a URL has it (its host in lower case, a default port left out). A host or port that isn't fixed, or a
+ * username or password other than `*` or empty, keeps only the scheme. The path is cut before a character a URL would
+ * encode, `%` included, or one the intercept can't write as itself, such as a base's `*`. A special scheme (`http`,
+ * `https`, `ws`, `wss`, `ftp` or `file`) is written with `//`, as its URLs always are. A URL under any other scheme has
+ * `//` only when it has a host, and a pattern with an empty host matches it either way, so without a fixed, non-empty
+ * host such a scheme is written as itself and its colon alone (`resource:`).
  */
 const fixedPrefix = (pattern: string): string => {
   let compiled: UrlPattern.UrlPatternLike
@@ -102,8 +108,11 @@ const fixedPrefix = (pattern: string): string => {
   }
   const protocol = fixedText(compiled.protocol)
   if (protocol === undefined) return ""
-  const scheme = `${protocol.toLowerCase()}://`
+  const lower = protocol.toLowerCase()
   const hostname = fixedText(compiled.hostname)
+  const special = specialSchemes.has(lower)
+  if (!special && (hostname === undefined || hostname === "")) return `${lower}:`
+  const scheme = `${lower}://`
   const port = fixedText(compiled.port)
   const anyone = (component: string) => component === "*" || component === ""
   if (
