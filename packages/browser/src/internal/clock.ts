@@ -87,7 +87,21 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
   }
   const RealDate = Date
   const realNow = () => RealDate.now()
-  const realPerf = performance.now.bind(performance)
+  // A realm can outlive its document: a frame given a same-origin address as it is attached keeps its window when
+  // its own document replaces the blank first one, and the clock started in the blank one carries on, but the new
+  // document has a new `performance`, whose time counts from its own origin. So the clock reads the real time from
+  // whichever `performance` the realm has now, carried onto the first one's origin, and puts its `now` and
+  // `timeOrigin` on `Performance.prototype`, which the realm keeps.
+  const Perf = global.Performance
+  const nativeNow: (this: unknown) => number = Perf.prototype.now
+  const nativeOrigin = Object.getOwnPropertyDescriptor(Perf.prototype, "timeOrigin")!.get as (this: unknown) => number
+  /** The real `performance.timeOrigin` of the document the clock started in. */
+  const realOrigin = nativeOrigin.call(performance)
+  /** The real time since `realOrigin`, also once another document replaces that one in this realm. */
+  const realPerf = (): number => {
+    const current = global.performance
+    return nativeNow.call(current) + nativeOrigin.call(current) - realOrigin
+  }
   const realSetTimeout = global.setTimeout.bind(global)
   const realClearTimeout = global.clearTimeout.bind(global)
   const realClearInterval = global.clearInterval.bind(global)
@@ -162,11 +176,12 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
   let base = initial.mode === "offset" ? Math.round(realNow() + initial.by - realPerf()) : 0
   /** When `skew` last changed, on the timeline: no animation frame of the running clock is earlier. */
   let floor = 0
-  const realOrigin = performance.timeOrigin
   /** A controlled clock's `performance.timeOrigin`: the timeline's wall time where it reached this document. */
   let origin: number | undefined = initial.mode === "controlled" ? initial.wall : undefined
-  Object.defineProperty(performance, "timeOrigin", {
-    get: () => origin === undefined ? realOrigin : origin,
+  Object.defineProperty(Perf.prototype, "timeOrigin", {
+    get: function timeOrigin() {
+      return origin === undefined ? realOrigin : origin
+    },
     configurable: true,
     enumerable: true
   })
@@ -420,7 +435,6 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
   FakeDate.UTC = RealDate.UTC
   Object.defineProperty(FakeDate, "name", { value: "Date" })
   global.Date = FakeDate
-  performance.now = () => perf()
   global.setTimeout = (callback: unknown, delay?: unknown, ...args: Array<unknown>) =>
     schedule(callback, delay, args, false, false)
   global.setInterval = (callback: unknown, delay?: unknown, ...args: Array<unknown>) =>
@@ -439,6 +453,13 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
   }
   /** A method's descriptor, as the platform's own are: writable, configurable, and not enumerable. */
   const method = (value: (...args: Array<any>) => unknown) => ({ value, writable: true, configurable: true })
+  Object.defineProperty(
+    Perf.prototype,
+    "now",
+    method(function now() {
+      return perf()
+    })
+  )
   // `Temporal.Now` reads the clock's wall time, in the page's own time zone unless given one; the rest of
   // `Temporal` stays the browser's
   const RealTemporal = global.Temporal
