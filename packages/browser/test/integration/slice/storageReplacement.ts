@@ -617,8 +617,15 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
         "restores localStorage for a public host's plain HTTP origin",
         () =>
           Effect.scoped(Effect.gen(function*() {
-            const context = yield* Browser.newContext({
-              storageState: new StorageState.StorageState({
+            const context = yield* tracked()
+            const html = () => Route.fulfill(HttpServerResponse.text("<!DOCTYPE html>", { contentType: "text/html" }))
+            yield* context.route("http://example.com/**", html)
+            // Answered before the state is written too, so a navigation upgraded to HTTPS, the restoring page's or
+            // the read's, lands there without the network, and fails on its origin
+            yield* context.route("https://example.com/**", html)
+            yield* replace(
+              context,
+              new StorageState.StorageState({
                 cookies: [],
                 origins: [{
                   origin: Url.Origin.make("http://example.com"),
@@ -627,12 +634,8 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
                   indexedDb: []
                 }]
               })
-            })
+            )
             const page = yield* context.newPage
-            const html = () => Route.fulfill(HttpServerResponse.text("<!DOCTYPE html>", { contentType: "text/html" }))
-            yield* page.route("http://example.com/**", html)
-            // Answered too, so a navigation upgraded to HTTPS lands there without the network, and fails on its origin
-            yield* page.route("https://example.com/**", html)
             yield* page.goto("http://example.com/", { waitUntil: "load" })
             assert.equal(
               yield* page.evaluateInMainWorld(() => location.origin),

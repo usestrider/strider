@@ -16,7 +16,8 @@ import {
   Page,
   Route,
   StorageState,
-  Url
+  Url,
+  type UserContext
 } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import * as Deferred from "effect/Deferred"
@@ -354,12 +355,20 @@ describe("Chromium storage state on a stock profile's upgraded origin", () => {
   layer(stock, { excludeTestServices: true, timeout: 60_000 })((it) => {
     it.effect("fails restoring a plain HTTP origin whose page loads at another origin", () =>
       Effect.scoped(Effect.gen(function*() {
-        const context = yield* Browser.newContext({ storageStateTracking: true })
-        yield* context.route(
-          "https://example.com/**",
-          () => Route.fulfill(HttpServerResponse.text("<!DOCTYPE html>", { contentType: "text/html" }))
-        )
-        const restore = (partition: StorageState.StorageState["origins"][number]["partition"]) =>
+        // Each with the https URL answered; the nested restore gets its own, since a failed restore leaves its
+        // origin in the context's history, and the next restore would fail clearing it before reaching the partition
+        const routed = Effect.gen(function*() {
+          const context = yield* Browser.newContext({ storageStateTracking: true })
+          yield* context.route(
+            "https://example.com/**",
+            () => Route.fulfill(HttpServerResponse.text("<!DOCTYPE html>", { contentType: "text/html" }))
+          )
+          return context
+        })
+        const restore = (
+          context: UserContext.UserContext,
+          partition: StorageState.StorageState["origins"][number]["partition"]
+        ) =>
           context.setStorageState(
             new StorageState.StorageState({
               cookies: [],
@@ -371,7 +380,8 @@ describe("Chromium storage state on a stock profile's upgraded origin", () => {
               }]
             })
           ).pipe(Deadline.within("5 seconds"), Effect.flip)
-        const flat = yield* restore({ _tag: "Unpartitioned" })
+        const context = yield* routed
+        const flat = yield* restore(context, { _tag: "Unpartitioned" })
         assert(flat._tag === "UserContextError" && flat.reason._tag === "PartiallyApplied", String(flat))
         assert.include(flat.reason.hint, "http://example.com/__strider_storage_state__/")
         assert.include(flat.reason.hint, "loaded https://example.com/__strider_storage_state__/")
@@ -380,7 +390,7 @@ describe("Chromium storage state on a stock profile's upgraded origin", () => {
         assert.include(exported.reason.hint, "Reading http://example.com's storage failed")
         assert.include(exported.reason.hint, "loaded https://example.com/__strider_storage_state__/export/")
         // A partition's top frame fails as it loads, not at the deadline its never-loaded leaf would reach
-        const nested = yield* restore({
+        const nested = yield* restore(yield* routed, {
           _tag: "Partitioned",
           topLevelSite: Url.Site.make("http://example.com"),
           crossSiteAncestor: Option.some(true)
