@@ -5259,6 +5259,8 @@ i::before {
 .c { text-transform: capitalize }
 .u { text-transform: uppercase }
 #image::before { content: url(data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=) / "two" }
+#empty-block::before { content: ""; display: block }
+#empty-float::before { content: ""; float: left }
 #generated-block::before { display: block; content: "two" }
 </style>
 <button data-t class="c">one<span style="display:contents"><span style="display:block">two</span></span>three</button>
@@ -5274,6 +5276,9 @@ i::before {
 <button data-t class="c">one<span><i style="display:inline-block">two<!--c--> </i></span>three</button>
 <button data-t class="c">one<span><i style="display:inline-block">first <b style="float:left">two</b> </i></span>three</button>
 <button data-t class="c">one<span><i id="generated-block" style="display:inline-block"> </i></span>three</button>
+<button data-t class="c">one<i id="empty-block" style="position:absolute"> </i>three</button>
+<button data-t class="c">one<i id="empty-float" style="position:absolute"> </i>three</button>
+<button data-t class="c">one<span><b style="display:inline-block">first<!--c--> <b style="float:left">two</b> </b></span>three</button>
 <button data-t class="c" aria-labelledby="end">one<span id="image"></span><span id="end">three</span></button>
 <button data-t><span id="host"></span></button>
 <script>
@@ -5296,6 +5301,9 @@ document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
               "One Two Three",
               "One First Two three",
               "One Two three",
+              "One Three",
+              "One Three",
+              "One First Two three",
               "Three",
               "ABC",
               "İ"
