@@ -90,8 +90,15 @@ export const compileMatcher = (matcher: Matcher): (url: string) => boolean => {
   }
 }
 
-interface UrlPatternLike {
+/** A compiled `URLPattern`: its test, and the components it split its constructor string into, canonicalized. */
+export interface UrlPatternLike {
   test(input: string): boolean
+  readonly protocol: string
+  readonly username: string
+  readonly password: string
+  readonly hostname: string
+  readonly port: string
+  readonly pathname: string
 }
 
 /** Error thrown by `compile` with a static message that never interpolates the caller's pattern. */
@@ -107,7 +114,8 @@ const guardedString = (value: unknown): string => {
   }
 }
 
-const urlPattern = (pattern: string): UrlPatternLike => {
+/** Compiles a `URLPattern` constructor string with the runtime's `URLPattern`. */
+export const urlPattern = (pattern: string): UrlPatternLike => {
   const URLPattern = (globalThis as { URLPattern?: new(pattern: string) => UrlPatternLike }).URLPattern
   if (URLPattern === undefined) throw new CompileError("This runtime has no URLPattern")
   return new URLPattern(pattern)
