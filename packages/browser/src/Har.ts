@@ -454,9 +454,11 @@ export const record = (
           const resources = options.resourcesDir === undefined
             ? undefined
             : yield* Recordings.resolve(runtime, options.resourcesDir)
-          const relative = resources === undefined ? undefined : Paths.within(Paths.dirname(resolved), resources)
+          const rules = Paths.hostRules(runtime.path)
+          const directory = Paths.dirname(resolved, rules)
+          const relative = resources === undefined ? undefined : Paths.within(directory, resources, rules)
           // Checked on the real paths too, so a symbolic link can't lead the bodies out of it
-          const home = yield* Recordings.canonical(runtime, Paths.dirname(resolved))
+          const home = yield* Recordings.canonical(runtime, directory)
           const escapes = (target: string, real: string): Recordings.WriteFailure => ({
             path: resolved,
             hint: `${target} is outside the HAR's directory${
@@ -465,7 +467,7 @@ export const record = (
           })
           if (resources !== undefined) {
             const real = yield* Recordings.canonical(runtime, resources)
-            if (relative === undefined || Paths.within(home, real) === undefined) {
+            if (relative === undefined || Paths.within(home, real, rules) === undefined) {
               return yield* Effect.fail(escapes(`resourcesDir ${resources}`, real))
             }
           }
@@ -495,9 +497,9 @@ export const record = (
           if (resources !== undefined) {
             // A body file that is already there may be a link out of the directory
             const targets = yield* Effect.forEach(files, (file) => {
-              const target = `${Paths.dirname(resolved)}/${file.path}`
+              const target = `${directory}/${file.path}`
               return Effect.flatMap(Recordings.canonical(runtime, target), (real) => {
-                const inside = Paths.within(home, real)
+                const inside = Paths.within(home, real, rules)
                 return inside === undefined || inside === ""
                   ? Effect.fail(escapes(target, real))
                   : Effect.succeed({ path: real as FilePath.Local, content: file.content })
