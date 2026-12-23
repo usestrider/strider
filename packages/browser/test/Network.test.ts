@@ -34,6 +34,13 @@ import type * as PageNavigation from "../src/PageNavigation.ts"
 import type * as Target from "../src/Target.ts"
 
 describe("A URLPattern route's intercept", () => {
+  it("pauses a request when an optional group with a Unicode name is absent", () => {
+    const resolved = BaseUrl.resolve("https://h.example/api/:café?", undefined)
+    const url = "https://h.example/api"
+    assert.isTrue(UrlPattern.compileMatcher(resolved.matcher)(url))
+    assert.isTrue(Declarations.glob(Routes.covering(resolved)).test(url))
+  })
+
   it("pauses a request when the optional final segment and its slash are absent", () => {
     const resolved = BaseUrl.resolve("items/:id?", "https://shop.example/app/")
     const url = "https://shop.example/app/items"
