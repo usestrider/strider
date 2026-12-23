@@ -431,7 +431,8 @@ export const pageEnd = (
 /**
  * Reports a command's failure as `Gone` where its page, or its element's document, went under it. `own` says it was
  * sent to the page's own session, whose end is the page's. A frame's session ending while the page lives takes
- * `document` alone with it. Any other refusal means the page is gone only once it has ended or its close is certain:
+ * `document` alone with it, and so does Chromium knowing no such frame, even on the page's own session, where a frame
+ * in the page's process lives: that is never the page's end by itself. Any other refusal means the page is gone only once it has ended or its close is certain:
  * a close that runs `beforeunload` can still be refused by the page's prompt. A missed deadline stays as it is.
  */
 export const reportingGone = (
@@ -445,10 +446,12 @@ export const reportingGone = (
     if (failure.reason._tag !== "Protocol") return failure
     const error = failure.reason.error
     const gone = (reason: L1Target.CloseReason) => Kit.gone({ _tag: "Page", id: page.id }, reason)
-    if (Kit.isTargetGone(error)) {
+    // A frame Chromium doesn't know says nothing of the page, whichever session refused it
+    const frame = error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame"
+    if (frame || Kit.isTargetGone(error)) {
       const lost = error.reason._tag === "SessionEnded" &&
         (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
-      if (own || lost || state.endedPages.has(page.id) || closingReason(state, page) !== undefined) {
+      if ((own && !frame) || lost || state.endedPages.has(page.id) || closingReason(state, page) !== undefined) {
         return gone(pageEnd(state, page, error))
       }
       return document === undefined

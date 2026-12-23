@@ -789,7 +789,8 @@ export const closingReason = (state: State, page: NavigableEntry): L1Target.Clos
 
 /**
  * Reports a command's failure as `Gone` where its page, or its element's document, went under it. `own` says it was
- * sent to the page's own browsing context, which is the page. A child frame's context going while the page lives
+ * sent to the page's own browsing context, which is the page, so Firefox knowing no such frame there means the page
+ * went. A child frame's context going while the page lives
  * takes `document` alone with it. Any other refusal means the page is gone only once it has ended or its close is
  * certain: a close that runs `beforeunload` can still be refused by the page's prompt. A missed deadline stays as it
  * is.
@@ -805,7 +806,7 @@ export const reportingGone = (
     if (failure.reason._tag !== "Protocol") return failure
     const error = failure.reason.error
     const gone = (reason: L1Target.CloseReason) => Kit.gone({ _tag: "Page", id: page.id }, reason)
-    if (Kit.isTargetGone(error)) {
+    if (Kit.isTargetGone(error) || (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame")) {
       const lost = error.reason._tag === "SessionEnded" &&
         (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
       if (own || lost || state.endedPages.has(page.id) || closingReason(state, page) !== undefined) {
