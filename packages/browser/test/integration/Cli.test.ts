@@ -2977,6 +2977,14 @@ describe("strider", () => {
       Effect.scoped(Effect.gen(function*() {
         const served = yield* site
         const env = environment()
+        // Added before the case's other finalizers, so it runs after them, and after the session has stopped
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            for (const directory of [env.XDG_RUNTIME_DIR, env.XDG_STATE_HOME]) {
+              fs.rmSync(directory, { recursive: true, force: true })
+            }
+          })
+        )
         const run = (...args: ReadonlyArray<string>) => strider(env, "-s", "replayed", ...args)
         const state = path.join(env.XDG_RUNTIME_DIR, "state.json")
         fs.writeFileSync(
@@ -3022,7 +3030,8 @@ describe("strider", () => {
           const exported = yield* run("export", "test", test)
           assert.strictEqual(exported.code, 0, exported.err)
         } finally {
-          yield* run("stop")
+          const stopped = yield* run("stop")
+          assert.strictEqual(stopped.code, 0, stopped.err)
         }
         const root = fileURLToPath(new URL("../../../../", import.meta.url))
         const config = path.join(directory, "vitest.config.mjs")
