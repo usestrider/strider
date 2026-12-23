@@ -448,6 +448,35 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
           }))
         }), timeout)
 
+      it.effect("reports the next chooser after an adopted file input opens its picker", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("fileChooser"))) return
+          const url = yield* fixture(
+            `<iframe></iframe><button>First</button><input type="file" multiple><output></output>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+            const first = yield* FileChooser.next(page)
+            yield* page.evaluateInMainWorld(() => {
+              const input = document.querySelector("iframe")!.contentDocument!.createElement("input")
+              input.type = "file"
+              input.onchange = () => {
+                document.querySelector("output")!.textContent = input.files![0]!.name
+              }
+              document.body.append(document.adoptNode(input))
+              document.querySelector("button")!.onclick = () => input.click()
+            })
+            yield* page.getByRole("button", { name: "First" }).click()
+            assert.strictEqual((yield* first)._tag, "Single")
+            const second = yield* FileChooser.next(page)
+            yield* page.locator("input[multiple]").click()
+            assert.strictEqual((yield* second)._tag, "Multiple")
+            yield* page.locator("output").pipe(Expect.toHaveText("tooling.ts"), Deadline.within("5 seconds"))
+          }))
+        }), timeout)
+
       it.effect("gives files to a chooser an input inside a shadow root opens", () =>
         Effect.gen(function*() {
           if (!(yield* supports("fileChooser"))) return
