@@ -350,7 +350,10 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
     Effect.suspend(() => {
       if (state.bodyMirrors.delete(session)) {
         for (const target of state.targets.values()) {
-          if (target.bodyMirror === session) target.bodyMirror = undefined
+          if (target.bodyMirror === session) {
+            target.bodyMirror = undefined
+            target.mirrorAttach = undefined
+          }
         }
         return Effect.void
       }

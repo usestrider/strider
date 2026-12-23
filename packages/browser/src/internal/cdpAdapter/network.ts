@@ -17,6 +17,7 @@ import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as Declarations from "../declarations.ts"
 import * as HeaderFields from "../headerFields.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Sizes from "../requestSizes.ts"
@@ -34,6 +35,8 @@ import {
   type FrameEntry,
   frameOf,
   type NavigationEntry,
+  type PageEntry,
+  placement,
   placementOf,
   type RequestEntry,
   requestHolders,
@@ -1150,7 +1153,8 @@ export const responseBody = Effect.fnUntraced(function*(state: State, hop: Netwo
     Effect.mapError((error) => Kit.unsupported("body.failed", `The request failed (${error}), so it has no body`))
   )
   const kept = request.workerBody?.read === undefined ? undefined : yield* Deferred.await(request.workerBody.read)
-  if (kept?._tag === "Read") return kept.bytes
+  // Each reader gets its own copy: a stream's consumer may write to its chunk
+  if (kept?._tag === "Read") return kept.bytes.slice()
   if (kept?._tag === "OverLimit") {
     return yield* Effect.fail(
       Kit.unsupported("body.overLimit", `The body is ${kept.bytes} bytes, over the collection's ${kept.limit}`)
@@ -1176,6 +1180,12 @@ const readWorkerBody = (
   request: RequestEntry,
   body: NonNullable<RequestEntry["workerBody"]>
 ) => {
+  const owner = request.frame?.page ?? target.page
+  // Only a body some collection wants, as a trace's doesn't want scripts'
+  if (owner === undefined || !collected(state, owner, request.resourceType)) {
+    request.workerBody = undefined
+    return
+  }
   const read = Deferred.makeUnsafe<WorkerBody>()
   body.read = read
   const mirror = target.bodyMirror
@@ -1184,7 +1194,8 @@ const readWorkerBody = (
   if (body.bytes > limit) {
     return Deferred.doneUnsafe(read, Effect.succeed({ _tag: "OverLimit", bytes: body.bytes, limit }))
   }
-  state.buffer.later(
+  // Sent now, not after the request's facts are delivered: the frame's next commit drops the body from the mirror
+  state.buffer.start(
     Network.getResponseBody({ requestId: request.requestId as Network.RequestId }).pipe(
       Protocol.on(mirror),
       Effect.flatMap(({ base64Encoded, body }) => Kit.bodyBytes(body, base64Encoded, "Network.getResponseBody")),
@@ -1196,6 +1207,16 @@ const readWorkerBody = (
 }
 
 const lost: WorkerBody = { _tag: "Lost" }
+
+/** Whether a collection kept past navigations covers a page's responses of a resource type. */
+const collected = (state: State, page: PageEntry, resourceType: NetworkRequest.ResourceType) => {
+  const where = placement(page)
+  return state.registry.all().some(({ declaration, scope }) =>
+    declaration._tag === "BodyCollection" && declaration.bodies.includes("response") &&
+    declaration.streamed !== true && declaration.skipResponses?.includes(resourceType) !== true &&
+    Declarations.covers(scope, where)
+  )
+}
 
 /** Whether a request's response body is streamed: its frame's page's setting, or else its target's. */
 const bodyStreamed = (state: State, request: RequestEntry) => {

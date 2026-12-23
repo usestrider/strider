@@ -57,6 +57,11 @@ export class ContextEntry {
   declare readonly isDefault: boolean
   /** Focus is emulated for the context's whole life: its pages are tabs, which render only with it. */
   declare focusEmulated?: boolean | undefined
+  /**
+   * A service worker has attached in the context, so its pages that collect bodies get a body mirror
+   * (`TargetEntry.bodyMirror`), until their collection ends: a context with none pays nothing for them.
+   */
+  declare serviceWorker?: true | undefined
   /** The context's pages ignore certificate errors: it accepts them, or its client certificate proxy checks them. */
   declare ignoreCertificateErrors?: boolean | undefined
   /**
@@ -166,6 +171,11 @@ export interface TargetEntry {
    * `declare.ts`). Its events aren't folded.
    */
   bodyMirror?: ProtocolClient.Session | undefined
+  /**
+   * The body mirror's attach, done once it has been attached and its `Network.enable` written, or the attach failed.
+   * Release waits on it, so a mirror whose declaring fiber was interrupted is still detached.
+   */
+  mirrorAttach?: Deferred.Deferred<void> | undefined
   /**
    * For a dedicated worker attached waiting for the debugger: done once its script has loaded, or it has ended.
    * Evaluations in its realm wait on it (`Evaluation.evaluate`).
@@ -939,8 +949,8 @@ export interface State extends Kit.Ending {
   readonly bodyStreams: Set<PageEntry | ContextEntry>
   /** The body mirrors' sessions (`TargetEntry.bodyMirror`), whose events the fold drops. */
   readonly bodyMirrors: Set<ProtocolClient.Session>
-  /** The targets a body mirror is being attached to, until the fold sees its attach. */
-  readonly mirrorsAttaching: Set<string>
+  /** How many body mirror attaches each target has whose attach the fold hasn't seen yet, by target id. */
+  readonly mirrorsAttaching: Map<string, number>
   /**
    * The `Network` ids of request chains credentials were sent for, by `credentialsScope`, each mapped to the target
    * holding interception while the chain can still challenge or redirect, or `undefined` once its response headers
@@ -1141,7 +1151,7 @@ export const make = (options: {
     commits: new Map(),
     bodyStreams: new Set(),
     bodyMirrors: new Set(),
-    mirrorsAttaching: new Set(),
+    mirrorsAttaching: new Map(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
     lostWhilePending: new Set(),

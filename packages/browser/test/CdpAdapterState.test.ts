@@ -278,6 +278,8 @@ describe("CDP durable response collection", () => {
   it.effect("recognizes both mirror attaches when collection reopens before their events fold", () =>
     Effect.gen(function*() {
       const fixture = yield* withBodyTarget("page", session)
+      // Pages get a mirror only in a context where a service worker has attached
+      fixture.page.context.serviceWorker = true
       const mirrors = new Map<Protocol.SessionKey, ProtocolClient.Session>()
       const root = {
         ...session,
@@ -314,6 +316,7 @@ describe("CDP durable response collection", () => {
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
         const fixture = yield* withBodyTarget("page", session)
+        fixture.page.context.serviceWorker = true
         const attached = yield* Deferred.make<void>()
         const reply = yield* Deferred.make<void>()
         const mirror = { ...session, key: "mirror" as Protocol.SessionKey }
