@@ -2794,6 +2794,43 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         timeout
       )
 
+      it.effect(
+        "reports a routed dedicated worker's cross-origin fetch's response to its page",
+        () =>
+          Effect.gen(function*() {
+            const { origin: api } = yield* corsSite
+            const { url } = yield* fixture(() => "<p>worker fetch</p>")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.route("**/*", () => Route.continue)
+              yield* page.goto(url, { waitUntil: "load" })
+              const answered = yield* NetworkResponse.next(page, {
+                method: "GET",
+                url: `${api}/data`,
+                body: (message) => message.text
+              })
+              const fetched = yield* page.evaluateInMainWorld((target: string) => {
+                const source = new Blob([
+                  `fetch(${JSON.stringify(target)}, { headers: { "x-probe": "1" } })` +
+                  ".then((response) => response.text()).then((text) => postMessage(text), (error) => postMessage(String(error)))"
+                ])
+                const worker = new Worker(URL.createObjectURL(source))
+                Object.assign(window, { worker })
+                return new Promise<string>((resolve) => {
+                  worker.onmessage = (event) => resolve(event.data)
+                })
+              }, `${api}/data`)
+              assert.strictEqual(fetched, "{}", "the worker's fetch was answered")
+              const response = yield* answered
+              assert.strictEqual(response.status, 200)
+              assert.strictEqual(response.body, "{}", "its body reads")
+              const responses = (yield* NetworkResponse.history(page, { method: "GET", url: `${api}/data` })).entries
+              assert.include(responses.map((entry) => entry.hop), response.hop, "it is in the page's responses")
+            }))
+          }),
+        timeout
+      )
+
       it.effect("runs call sites 4 and 9: a response body, decoded and filtered", () =>
         Effect.gen(function*() {
           const { origin, url } = yield* fixture(() => button("Add to cart", "fetch('/cart', { method: 'POST' })"))
