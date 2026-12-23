@@ -10106,7 +10106,7 @@ describe("CDP CORS preflight attribution", () => {
 
   it.effect("attributes a worker preflight reported on the page session to the worker", () =>
     Effect.gen(function*() {
-      const { state, target, page, facts } = yield* withPage()
+      const { state, target, page, facts } = yield* withPage(session, true, true)
       // The page's session, whose target names its page, as an attached page's does
       const parent: State.TargetEntry = { ...target, page }
       const worker: State.TargetEntry = {
@@ -10168,6 +10168,11 @@ describe("CDP CORS preflight attribution", () => {
       const response = facts.find((fact) => fact._tag === "ResponseReceived" && fact.response.hop === request.hop)
       assert(response !== undefined && response._tag === "ResponseReceived")
       assert.strictEqual(response.response.status, 204)
+      assert.deepStrictEqual(
+        [page.context.requestTiming?.has(request.hop), page.context.requestSizes?.has(request.hop)],
+        [true, true],
+        "the context collects timing and sizes for the worker's preflight"
+      )
     }).pipe(Effect.scoped))
 
   it.effect("attributes a preflight whose request and response arrive after its fetch finishes and retires", () =>
@@ -14878,13 +14883,22 @@ describe("CDP request sizes opt-in", () => {
   it.effect("does not collect requests arriving after confirmed context disposal", () =>
     Effect.gen(function*() {
       const mock = { ...session, ended: Effect.never } as ProtocolClient.Session
-      const { state, page, target, facts } = yield* withPage(mock, false, true)
+      const { state, page, target, facts } = yield* withPage(mock, true, true)
       const context = { ...page.context, isDefault: false, browserContextId: "disposed" }
       const current = { ...page, context }
       Object.assign(target, { page: current })
       state.pages.set(page.id, current)
       state.contexts.set(context.id, context)
       state.targets.set(mock, target)
+      const worker: State.TargetEntry = {
+        ...target,
+        kind: "service_worker",
+        targetId: "SW1",
+        session: { ...session, key: "worker" as Protocol.SessionKey },
+        page: undefined
+      }
+      state.workerContexts.set(worker, context)
+      state.targets.set(worker.session, worker)
       yield* Contexts.removeUserContext(state, context.id)
       assert.isTrue(context.disposed)
       const handlers = Network.register(Kit.handlers<State.Event>())
@@ -14903,6 +14917,18 @@ describe("CDP request sizes opt-in", () => {
       const observed = facts.flatMap((fact) => fact._tag === "HopSizes" ? [fact.sizes] : [])
       assert.deepStrictEqual(observed, [], "disposed contexts must not report a known zero")
       assert.strictEqual(collectorsAfterRequest, 0, "disposed contexts must not allocate collectors")
+
+      handlers.apply(
+        "Network.requestWillBeSent",
+        { ...sent(`${origin}/worker`), requestId: "W1", frameId: undefined },
+        { state, target: worker, received: 1 }
+      )
+      const workerHop = state.requests.get(State.requestKey(worker, "W1"))!.hop
+      assert.deepStrictEqual(
+        [context.requestTiming?.has(workerHop), context.requestSizes?.has(workerHop)],
+        [false, false],
+        "a queued worker request must not start collecting after disposal"
+      )
     }).pipe(Effect.scoped))
 
   it.effect("bounds active collectors and clears them on frame removal", () =>
