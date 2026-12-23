@@ -439,11 +439,12 @@ export const pdfStream = Effect.fnUntraced(
     const session = page.target.session
     const gone = reportingGone(state, page, true)
     const params = yield* printing(state, page, options)
+    // The reply and its handle's finalizer can't be interrupted, so the handle is never left open. `gone` stays
+    // outside: a refusal has no handle, and explaining it can wait on a close or removal under way, which the caller's
+    // deadline must be able to end
     const handle = yield* Effect.uninterruptible(
       Effect.flatMap(
-        Kit.protocol(Page.printToPDF({ ...params, transferMode: "ReturnAsStream" }).pipe(Protocol.on(session))).pipe(
-          gone
-        ),
+        Kit.protocol(Page.printToPDF({ ...params, transferMode: "ReturnAsStream" }).pipe(Protocol.on(session))),
         ({ stream }) =>
           stream === undefined
             ? Effect.fail(Kit.undecodable("Page.printToPDF", "it returned no stream"))
@@ -454,7 +455,7 @@ export const pdfStream = Effect.fnUntraced(
               stream
             )
       )
-    )
+    ).pipe(gone)
     return Stream.paginate(undefined, () =>
       Kit.protocol(IO.read({ handle }).pipe(Protocol.on(session))).pipe(
         gone,

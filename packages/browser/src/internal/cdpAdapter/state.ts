@@ -506,10 +506,10 @@ export const reportingGone = (
 
 /**
  * Settles a refusal that nothing yet explains, by sending the page one command that runs no script and that Chromium
- * answers while a prompt is up. Its session having ended means the page has: a command sent once Chromium's refusal
- * has arrived is answered after the teardown, so this needs no delay. Otherwise the page may have crashed or begun to
- * close meanwhile, which is read once what the browser had sent is applied. Without a reason there, `refusal` stands,
- * whatever the question's answer.
+ * answers while a prompt is up. Its session having ended means the page has. Chromium 155 was seen to answer a command
+ * sent once its refusal had arrived only after the teardown, which CDP doesn't promise, so this needs no delay.
+ * Otherwise the page may have crashed or begun to close meanwhile, which is read once what the browser had sent is
+ * applied. Without a reason there, `refusal` stands, whatever the question's answer.
  */
 const askingAfter = (
   state: State,
