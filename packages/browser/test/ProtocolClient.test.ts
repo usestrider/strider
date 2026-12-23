@@ -857,6 +857,43 @@ describe("ProtocolClient", () => {
       }))
   }
 
+  it.effect("keeps a queued parent detach's receive number for its children when the connection scope closes", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const folding = yield* Deferred.make<void>()
+      const ends = new Map<string, number>()
+      yield* Effect.scoped(Effect.gen(function*() {
+        const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+          fold: () => ({
+            events: new Map([[Page.loadEventFired.method, Page.loadEventFired]]),
+            apply: () => Deferred.succeed(folding, undefined).pipe(Effect.andThen(Effect.never)),
+            lost: () => Effect.void,
+            ended: (session, _reason, received) =>
+              Effect.sync(() => {
+                if (session.key !== undefined) ends.set(session.key, received)
+              })
+          })
+        })
+        yield* attach(browser, client, "P")
+        yield* browser.receive({
+          sessionId: "P",
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: { targetId: "T-S1", type: "worker", title: "", url: "", attached: true },
+            waitingForDebugger: false
+          }
+        })
+        yield* browser.receive({ method: "Page.loadEventFired", params: { timestamp: 1 } })
+        yield* Deferred.await(folding)
+        // Message four ends both sessions. The reader takes a fifth message before scope cleanup delivers the ends.
+        yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "P", targetId: "T-P" } })
+        yield* browser.receive({ method: "Page.loadEventFired", params: { timestamp: 2 } })
+        yield* browser.delivered
+      }))
+      assert.deepStrictEqual(Object.fromEntries(ends), { P: 4, S1: 4 })
+    }))
+
   for (const outcome of ["succeeds", "fails", "loses integrity again"] as const) {
     it.effect(`settles a detached session when its pending resync ${outcome}`, () =>
       Effect.gen(function*() {
