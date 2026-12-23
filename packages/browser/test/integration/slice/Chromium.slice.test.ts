@@ -23,6 +23,7 @@ import { Chromium } from "@usestrider/browser/chromium"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
+import * as Headers from "effect/http/Headers"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
@@ -306,6 +307,36 @@ describe("Chromium beforeunload shared by a reload and a later request", () => {
         )
         assert.strictEqual(marker, "edited")
         assert.deepStrictEqual(prompts, ["BeforeUnload", "BeforeUnload"])
+      })))
+  })
+})
+
+describe("Chromium response route buffering", () => {
+  layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
+    it.effect("does not apply a route's cookie after its body read exceeds the decision budget", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* Browser.newPage()
+        yield* page.goto(`${origin}/hello`)
+        const entered = yield* Deferred.make<void>()
+        yield* page.route(
+          `${origin}/unended?route-cookie`,
+          ({ response }) =>
+            Deferred.succeed(entered, undefined).pipe(Effect.andThen(Route.continueWith({
+              headers: Headers.set(response.headers, "set-cookie", "routed=1; Path=/")
+            }))),
+          { phase: "response" }
+        ).pipe(Deadline.withDefaultBudget("200 millis"))
+
+        const request = yield* page.evaluateInMainWorld(() =>
+          fetch("/unended?route-cookie").then((r) => r.text(), () => "")
+        ).pipe(Effect.forkChild)
+        yield* Deferred.await(entered)
+        // The server can finish the body only after the registered route's budget has expired.
+        yield* Effect.sleep("400 millis")
+        yield* page.evaluateInMainWorld(() => fetch("/end?route-cookie").then((r) => r.status))
+        yield* Fiber.join(request)
+        assert.strictEqual(yield* page.evaluateInMainWorld(() => document.cookie), "")
       })))
   })
 })
