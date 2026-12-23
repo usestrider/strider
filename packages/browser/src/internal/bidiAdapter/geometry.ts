@@ -4,10 +4,17 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Geometry from "../geometry.ts"
 import * as Evaluation from "./evaluation.ts"
-import { realmOf, sendInRealm, type State } from "./state.ts"
+import { closingOf, documentOf, realmOf, reportingGone, sendInRealm, type State } from "./state.ts"
 
 /** Native node serialization exposes closed shadow roots without changing page preferences or keeping handles. */
 export const read = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding, kind: Geometry.Kind) {
+  const { navigable } = yield* documentOf(state, node.document)
+  return yield* readIn(state, node, kind).pipe(
+    reportingGone(state, navigable.page, navigable === navigable.page, node.document)
+  )
+})
+
+const readIn = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding, kind: Geometry.Kind) {
   const id = yield* Evaluation.realm(state, node.document, { _tag: "Isolated", name: "__strider_utility__" })
   const realm = yield* realmOf(state, id)
   const roots = new Set<Script.SharedId>()
@@ -30,10 +37,10 @@ export const read = Effect.fnUntraced(function*(state: State, node: Adapter.Node
         userActivation: false
       })
     ).pipe(
-      Effect.mapError(Kit.realmFailure(realm)),
+      Effect.mapError(Kit.realmFailure(realm, closingOf(state, realm))),
       Effect.raceFirst(
         state.buffer.waitFor(() => realm.ended ? true : undefined).pipe(
-          Effect.flatMap(() => Effect.fail(Kit.realmGone(realm)))
+          Effect.flatMap(() => Effect.fail(Kit.realmGone(realm, closingOf(state, realm))))
         )
       )
     )

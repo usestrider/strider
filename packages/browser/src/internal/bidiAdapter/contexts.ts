@@ -32,6 +32,7 @@ import {
   closeLock,
   closingReason,
   type ContextEntry,
+  contextLock,
   contextOf,
   type DownloadEntry,
   type Event,
@@ -39,6 +40,7 @@ import {
   type NavigableEntry,
   navigableOf,
   removeCloseRequest,
+  reportingGone,
   type State
 } from "./state.ts"
 import * as SystemAccess from "./systemAccess.ts"
@@ -421,8 +423,9 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
   }
   // A removal under way reports the context's end
   if (context.removing) return
-  context.removing = true
   return yield* Effect.gen(function*() {
+    if (context.removing) return
+    context.removing = true
     // Its observer, which turns scripts off in its new tabs, goes with it
     if (state.systemAccess._tag === "Present") {
       yield* Cleanup.report(
@@ -462,17 +465,21 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
       state.contextsByBidi.delete(context.bidi)
       state.buffer.emit({ _tag: "UserContextRemoved", context: id })
     })
-  }).pipe(Effect.onError((cause) =>
-    Effect.gen(function*() {
-      context.removing = false
-      if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return
-      if (state.contexts.get(id) === context) {
-        const scope: Adapter.DeclarationScope = { _tag: "UserContext", context: id }
-        yield* recoverViewport(state, scope)
-        yield* recoverScripts(state, scope)
-      }
-    })
-  ))
+  }).pipe(
+    // Taken back before the lock is released, for the commands waiting to learn whether the context goes
+    Effect.onError(() => Effect.sync(() => void (context.removing = false))),
+    contextLock(context).withPermits(1),
+    Effect.onError((cause) =>
+      Effect.gen(function*() {
+        if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return
+        if (state.contexts.get(id) === context) {
+          const scope: Adapter.DeclarationScope = { _tag: "UserContext", context: id }
+          yield* recoverViewport(state, scope)
+          yield* recoverScripts(state, scope)
+        }
+      })
+    )
+  )
 })
 
 /**
@@ -762,7 +769,11 @@ export const closePage = Effect.fnUntraced(
 
 export const activatePage = (state: State, id: L1Target.NavigableId) =>
   navigableById(state, id).pipe(
-    Effect.flatMap((navigable) => Kit.protocol(state.send(BrowsingContext.activate({ context: navigable.bidi }))))
+    Effect.flatMap((navigable) =>
+      Kit.protocol(state.send(BrowsingContext.activate({ context: navigable.bidi }))).pipe(
+        reportingGone(state, navigable.page, true)
+      )
+    )
   )
 
 /**
@@ -786,6 +797,7 @@ export const collectGarbage = Effect.fnUntraced(function*(state: State, id: L1Ta
       awaitPromise: true,
       resultOwnership: "none"
     }))).pipe(
+      reportingGone(state, page, frame === page),
       Effect.catch((error) => frame === page || !frame.removed ? Effect.fail(error) : Effect.succeed(undefined))
     )
     // A frame that ended meanwhile has no heap left to collect; every other frame's answer counts

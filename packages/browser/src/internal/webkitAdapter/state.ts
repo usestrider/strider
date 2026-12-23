@@ -216,6 +216,56 @@ export const pageEndReason = (
     ? new L1Target.ModelUnavailable({})
     : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
 
+/**
+ * Why `page` has ended or is closing; `undefined` while it is open. Its end and the browser's closing are reasons at
+ * once, and so is a confirmed close. An unconfirmed one is read under its lock, which is held until the browser
+ * answers: a mark still set then is the reason, and one taken back means reading every mark again. A context's removal,
+ * and the end of its process, are never taken back. Nothing holding the lock may run a command through
+ * `reportingGone`.
+ */
+const known = (state: State, page: PageEntry): Effect.Effect<L1Target.CloseReason | undefined> =>
+  Effect.suspend(() => {
+    const ended = () => state.endedPages.get(page.id) ?? state.browserEnd
+    const over = ended()
+    if (over !== undefined) return Effect.succeed(over)
+    if (page.closing === undefined) return Effect.succeed(closingReason(state, page))
+    if (page.closeConfirmed === true) return Effect.succeed(page.closing)
+    return closeLock(page).withPermits(1)(Effect.sync(() => page.closing && (ended() ?? page.closing))).pipe(
+      Effect.flatMap((reason) => reason === undefined ? known(state, page) : Effect.succeed(reason))
+    )
+  })
+
+/**
+ * Reports a command's failure as `Gone` where its page, or its element's document, went under it. A target's session
+ * ends with its page, or as a navigation replaces its process, which takes `document` alone with it. Any other refusal
+ * means the page is gone only once it has ended or is closing: stock WebKit's pages can't refuse a close, but a close
+ * can fail, so while one is on its way it waits to learn whether it succeeds. A missed deadline stays as it is.
+ */
+export const reportingGone =
+  (state: State, page: PageEntry, document?: L1Target.DocumentId) =>
+  <A, R>(effect: Effect.Effect<A, Adapter.AdapterError, R>): Effect.Effect<A, Adapter.AdapterError, R> =>
+    Effect.catch(effect, (failure) => {
+      if (failure.reason._tag !== "Protocol") return Effect.fail(failure)
+      const error = failure.reason.error
+      const gone = (reason: L1Target.CloseReason) => Kit.gone({ _tag: "Page", id: page.id }, reason)
+      const targetGone = Kit.isTargetGone(error)
+      if (!targetGone && error.reason._tag !== "Rejected") return Effect.fail(failure)
+      if (
+        error.reason._tag === "SessionEnded" &&
+        (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
+      ) {
+        return Effect.fail(gone(state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error)!))
+      }
+      return Effect.flatMap(known(state, page), (reason) =>
+        Effect.fail(
+          reason !== undefined
+            ? gone(reason)
+            : targetGone && document !== undefined
+            ? Kit.gone({ _tag: "Document", id: document }, new L1Target.DocumentReplaced({}))
+            : failure
+        ))
+    })
+
 /** Serializes forced closes of `page` so concurrent calls do not clobber `closing` or send duplicate closes. */
 export const closeLock = (page: PageEntry) => page.closeLock ??= Semaphore.makeUnsafe(1)
 

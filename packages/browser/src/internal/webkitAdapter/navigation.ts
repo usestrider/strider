@@ -18,7 +18,17 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import { realmFor } from "./evaluation.ts"
 import { beforeNavigation } from "./network.ts"
-import { type Event, frameById, frameKey, loaderKey, pageOf, realmOf, type State, targetOf } from "./state.ts"
+import {
+  type Event,
+  frameById,
+  frameKey,
+  loaderKey,
+  pageOf,
+  realmOf,
+  reportingGone,
+  type State,
+  targetOf
+} from "./state.ts"
 import { addFrame, commit, endNavigation, errorPage, removeFrame, startNavigation, withoutFragment } from "./tree.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -101,8 +111,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
 
 /** Collects garbage in the page's web process, which holds every frame of the page. */
 export const collectGarbage = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId) {
-  const target = yield* targetOf(yield* pageOf(state, id))
-  yield* Kit.protocol(Heap.gc().pipe(Protocol.on(target.session)))
+  const page = yield* pageOf(state, id)
+  const target = yield* targetOf(page)
+  yield* Kit.protocol(Heap.gc().pipe(Protocol.on(target.session))).pipe(reportingGone(state, page))
 })
 
 export const reload = Effect.fnUntraced(function*(

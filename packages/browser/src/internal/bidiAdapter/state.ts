@@ -49,6 +49,7 @@ export interface ContextEntry {
   /** BiDi's id: `"default"` for the default context. */
   readonly bidi: BrowserBidi.UserContext
   removing: boolean
+  lifecycleLock?: Semaphore.Semaphore | undefined
 }
 
 export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
@@ -786,6 +787,83 @@ export const closingReason = (state: State, page: NavigableEntry): L1Target.Clos
   page.closing ?? (page.context.removing
     ? new L1Target.PageClosed({ by: "userContextRemoved" })
     : page.closeRequested ?? state.browserEnd)
+
+/**
+ * Why `page` has ended or is certain to close; `undefined` while it is open. Its end and the browser's closing are
+ * reasons at once, and so is a confirmed close or context removal. An unconfirmed one is read under its lock, which is
+ * held until the browser answers: a mark still set then is the reason, and one taken back means reading every mark
+ * again, so one set during the wait is waited for too. A close only asked for, which its prompt can refuse, isn't
+ * certain. Neither lock is held while waiting for the other, and nothing holding either may run a command through
+ * `reportingGone`.
+ */
+const certainEnd = (state: State, page: NavigableEntry): Effect.Effect<L1Target.CloseReason | undefined> =>
+  Effect.suspend(() => {
+    const ended = () => state.endedPages.get(page.id) ?? state.browserEnd
+    const over = ended()
+    if (over !== undefined) return Effect.succeed(over)
+    /** Reads a mark under its lock, and starts over once it has been taken back. */
+    const locked = (lock: Semaphore.Semaphore, mark: () => L1Target.CloseReason | undefined) =>
+      lock.withPermits(1)(Effect.sync(() => mark() && (ended() ?? mark()))).pipe(
+        Effect.flatMap((reason) => reason === undefined ? certainEnd(state, page) : Effect.succeed(reason))
+      )
+    if (page.closing !== undefined) {
+      return page.closeConfirmed === true
+        ? Effect.succeed(page.closing)
+        : locked(closeLock(page), () => page.closing)
+    }
+    if (!page.context.removing) return Effect.succeed(undefined)
+    const removed = new L1Target.PageClosed({ by: "userContextRemoved" })
+    return locked(contextLock(page.context), () => page.context.removing ? removed : undefined)
+  })
+
+/**
+ * Reports a command's failure as `Gone` where its page, or its element's document, went under it. `own` says it was
+ * sent to the page's own browsing context, which is the page, so Firefox knowing no such frame there means the page
+ * went. A child frame's context may go while the page lives. That takes `document` alone with it unless the page has
+ * ended or its close is certain, as any other refusal does: a close that runs `beforeunload` can still be refused by
+ * the page's prompt. While a close or context removal is on its way, it waits to learn whether it succeeds. A missed
+ * deadline stays as it is.
+ */
+export const reportingGone = (
+  state: State,
+  page: NavigableEntry,
+  own: boolean,
+  document?: L1Target.DocumentId
+) =>
+<A, R>(effect: Effect.Effect<A, Adapter.AdapterError, R>): Effect.Effect<A, Adapter.AdapterError, R> =>
+  Effect.catch(effect, (failure) => {
+    if (failure.reason._tag !== "Protocol") return Effect.fail(failure)
+    const error = failure.reason.error
+    const gone = (reason: L1Target.CloseReason) => Kit.gone({ _tag: "Page", id: page.id }, reason)
+    const targetGone = Kit.isTargetGone(error) ||
+      (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame")
+    if (!targetGone && error.reason._tag !== "Rejected") return Effect.fail(failure)
+    if (targetGone) {
+      if (own) {
+        return Effect.fail(gone(
+          state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error) ?? closingReason(state, page) ??
+            new L1Target.PageClosed({ by: "script" })
+        ))
+      }
+      if (
+        error.reason._tag === "SessionEnded" &&
+        (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
+      ) {
+        return Effect.fail(gone(state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error)!))
+      }
+    }
+    return Effect.flatMap(certainEnd(state, page), (certain) =>
+      Effect.fail(
+        certain !== undefined
+          ? gone(certain)
+          : targetGone && document !== undefined
+          ? Kit.gone({ _tag: "Document", id: document }, new L1Target.DocumentReplaced({}))
+          : failure
+      ))
+  })
+
+/** Held while a context's removal is on its way to Firefox. */
+export const contextLock = (context: ContextEntry) => context.lifecycleLock ??= Semaphore.makeUnsafe(1)
 
 /** Serializes forced closes of `navigable` so concurrent calls do not clobber `closing` or send duplicate closes. */
 export const closeLock = (navigable: NavigableEntry) => navigable.closeLock ??= Semaphore.makeUnsafe(1)

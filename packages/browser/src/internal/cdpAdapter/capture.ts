@@ -34,7 +34,15 @@ import * as ProtocolClient from "../protocolClient.ts"
 import * as Video from "../video.ts"
 import * as VideoOptions from "../videoOptions.ts"
 import * as Evaluation from "./evaluation.ts"
-import { type CaptureGuard, downloadDirectory, pageOf, type State, type TargetEntry } from "./state.ts"
+import {
+  type CaptureGuard,
+  downloadDirectory,
+  type PageEntry,
+  pageOf,
+  reportingGone,
+  type State,
+  type TargetEntry
+} from "./state.ts"
 
 interface Guard {
   readonly check: Effect.Effect<void, Adapter.AdapterError>
@@ -162,6 +170,7 @@ export const screenshot = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ScreenshotOptions) {
     const page = yield* pageOf(state, id)
     const on = Protocol.on(page.target.session)
+    const gone = reportingGone(state, page, true)
     let clip = Option.getOrUndefined(options.clip)
     let scale = options.clipScale
     const guard = yield* CurrentGuard
@@ -194,6 +203,7 @@ export const screenshot = Effect.fnUntraced(
         return yield* Effect.gen(function*() {
           const fitsViewport = yield* restore(Effect.gen(function*() {
             const metrics = yield* layoutMetrics(page.target.session).pipe(
+              gone,
               Effect.catch((error) => {
                 const reason = error.reason
                 // A terminal metrics error must not overtake an already observed replacement. Metrics are
@@ -284,7 +294,7 @@ export const screenshot = Effect.fnUntraced(
               overridden = true
               yield* Kit.protocol(
                 Emulation.setDefaultBackgroundColorOverride({ color: { r: 0, g: 0, b: 0, a: 0 } }).pipe(on)
-              )
+              ).pipe(gone)
             }
             yield* page.target.session.drainObserved
             if (guard !== undefined) yield* guard.check
@@ -339,6 +349,7 @@ export const screenshot = Effect.fnUntraced(
       Effect.flatten
     )
     const { data } = yield* Kit.protocol(settled).pipe(
+      gone,
       Effect.catch((error) => {
         const reason = error.reason
         // Only a native terminal reply participates: a lost session or an unanswered command retains its error.
@@ -379,13 +390,14 @@ export const screenshot = Effect.fnUntraced(
 )
 
 /** `Page.printToPDF`'s settings for a print, once the page's fonts have loaded if the options ask for that. */
-const printing = Effect.fnUntraced(function*(session: Protocol.ProtocolSession, options: Adapter.PdfOptions) {
+const printing = Effect.fnUntraced(function*(state: State, page: PageEntry, options: Adapter.PdfOptions) {
+  const session = page.target.session
   if (options.waitForFonts) {
     // A page script that throws from `document.fonts` comes back as `exceptionDetails`, and the page prints without
     // the wait, as `waitForFonts` documents
     yield* Kit.protocol(
       Runtime.evaluate({ expression: Kit.fontsSettled, awaitPromise: true }).pipe(Protocol.on(session))
-    )
+    ).pipe(reportingGone(state, page, true))
   }
   return {
     landscape: options.landscape,
@@ -413,8 +425,10 @@ const printing = Effect.fnUntraced(function*(session: Protocol.ProtocolSession, 
 
 export const pdf = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId, options: Adapter.PdfOptions) {
   const page = yield* pageOf(state, id)
-  const params = yield* printing(page.target.session, options)
-  const { data } = yield* Kit.protocol(Page.printToPDF(params).pipe(Protocol.on(page.target.session)))
+  const params = yield* printing(state, page, options)
+  const { data } = yield* Kit.protocol(Page.printToPDF(params).pipe(Protocol.on(page.target.session))).pipe(
+    reportingGone(state, page, true)
+  )
   return yield* Kit.decodeBase64(data, "Page.printToPDF")
 })
 
@@ -423,10 +437,13 @@ export const pdfStream = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.PdfOptions) {
     const page = yield* pageOf(state, id)
     const session = page.target.session
-    const params = yield* printing(session, options)
+    const gone = reportingGone(state, page, true)
+    const params = yield* printing(state, page, options)
     const handle = yield* Effect.uninterruptible(
       Effect.flatMap(
-        Kit.protocol(Page.printToPDF({ ...params, transferMode: "ReturnAsStream" }).pipe(Protocol.on(session))),
+        Kit.protocol(Page.printToPDF({ ...params, transferMode: "ReturnAsStream" }).pipe(Protocol.on(session))).pipe(
+          gone
+        ),
         ({ stream }) =>
           stream === undefined
             ? Effect.fail(Kit.undecodable("Page.printToPDF", "it returned no stream"))
@@ -440,6 +457,7 @@ export const pdfStream = Effect.fnUntraced(
     )
     return Stream.paginate(undefined, () =>
       Kit.protocol(IO.read({ handle }).pipe(Protocol.on(session))).pipe(
+        gone,
         Effect.flatMap((chunk) =>
           Effect.map(
             chunk.base64Encoded === true
@@ -456,7 +474,10 @@ export const pdfStream = Effect.fnUntraced(
 export const accessibilityTree = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId) {
   const page = yield* pageOf(state, id)
   const main = state.frames.get(page.targetId)
-  const converted = yield* frameTree(state, main?.owner ?? page.target, main?.frameId)
+  // A child frame's failures are swallowed, so what fails is the page's own session
+  const converted = yield* frameTree(state, main?.owner ?? page.target, main?.frameId).pipe(
+    reportingGone(state, page, true)
+  )
   return converted.length === 1
     ? converted[0]!
     : { role: "RootWebArea", name: "", properties: {}, children: converted }

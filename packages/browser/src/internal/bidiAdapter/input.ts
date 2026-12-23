@@ -15,7 +15,15 @@ import * as Keys from "../keys.ts"
 import * as Operation from "../operation.ts"
 import * as WorldNames from "../worldNames.ts"
 import { buttons, keyValue } from "./mapping.ts"
-import { closingReason, documentOf, navigableById, type NavigableEntry, navigableOf, type State } from "./state.ts"
+import {
+  closingReason,
+  documentOf,
+  navigableById,
+  type NavigableEntry,
+  navigableOf,
+  reportingGone,
+  type State
+} from "./state.ts"
 
 /** A context pointer input goes on, the origin of its viewport in the page's coordinates, and its size. */
 export interface PointerTarget {
@@ -527,11 +535,15 @@ const ranUntilRemoved = Effect.fnUntraced(function*(
 export const setInputFiles = Effect.fnUntraced(
   function*(state: State, node: Adapter.NodeBinding, files: ReadonlyArray<string>) {
     const document = yield* documentOf(state, node.document)
+    const { page } = document.navigable
     yield* state.send(Input.setFiles({
       context: document.navigable.bidi,
       element: { sharedId: node.binding as Script.SharedId },
       files: [...files]
-    })).pipe(Effect.mapError(setFilesError(files)))
+    })).pipe(
+      Effect.mapError(setFilesError(files)),
+      reportingGone(state, page, document.navigable === page, node.document)
+    )
   }
 )
 
@@ -590,7 +602,9 @@ export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adap
     arguments: [{ sharedId: node.binding as Script.SharedId }],
     awaitPromise: false,
     resultOwnership: "none"
-  })))
+  }))).pipe(
+    reportingGone(state, document.navigable.page, document.navigable === document.navigable.page, node.document)
+  )
   const context = reply.type === "success" && reply.result.type === "window" ? reply.result.value.context : undefined
   return Option.fromUndefinedOr(navigableOf(state, context)?.id)
 })

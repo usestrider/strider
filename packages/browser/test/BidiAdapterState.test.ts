@@ -37,6 +37,7 @@ import * as Declare from "../src/internal/bidiAdapter/declare.ts"
 import * as Evaluation from "../src/internal/bidiAdapter/evaluation.ts"
 import * as Geometry from "../src/internal/bidiAdapter/geometry.ts"
 import * as HostBridge from "../src/internal/bidiAdapter/hostBridge.ts"
+import * as BidiInput from "../src/internal/bidiAdapter/input.ts"
 import * as Navigation from "../src/internal/bidiAdapter/navigation.ts"
 import * as Network from "../src/internal/bidiAdapter/network.ts"
 import * as Obligations from "../src/internal/bidiAdapter/obligations.ts"
@@ -14810,4 +14811,197 @@ describe("BiDi sandbox realms across cross-process and aborted navigations", () 
         assert.deepStrictEqual(params.serializationOptions, { maxObjectDepth: 64, maxDomDepth: 0 })
       }
     }))
+})
+
+describe("BidiAdapter element commands on a closing page", () => {
+  // Firefox 158.0 answers a command whose context closed with `no such frame`
+  const commands = {
+    contentFrame: { method: "script.callFunction", run: BidiInput.contentFrame },
+    setInputFiles: {
+      method: "input.setFiles",
+      run: (state: State.State, node: Adapter.NodeBinding) => BidiInput.setInputFiles(state, node, [])
+    },
+    geometry: {
+      method: "script.callFunction",
+      run: (state: State.State, node: Adapter.NodeBinding) => Geometry.read(state, node, "frame")
+    }
+  }
+
+  // The command's context goes under it: `arrange` says what else is known of the page by then
+  const goneUnder = Effect.fnUntraced(function*(
+    of: "page" | "frame",
+    name: keyof typeof commands,
+    arrange: (page: State.NavigableEntry) => void
+  ) {
+    const command = commands[name]
+    let close = () => {}
+    const world = yield* withPage({}, {
+      [command.method]: () => {
+        close()
+        return new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: command.method,
+            reason: "NoSuchFrame",
+            code: "no such frame",
+            description: "Browsing Context with id C1 not found"
+          })
+        })
+      }
+    })
+    const { page, state } = world
+    const navigable = of === "page" ? page : Tree.addNavigable(state, {
+      context: "C2" as BrowsingContext.BrowsingContext,
+      parent: "C1",
+      userContext: "default",
+      originalOpener: null,
+      url: "about:blank"
+    }, false)!
+    yield* state.buffer.flush
+    const document = navigable.document!
+    const utility: State.RealmEntry = {
+      ...world.realm,
+      id: state.ids.realm(),
+      bidi: "R2" as State.RealmEntry["bidi"],
+      navigable,
+      aliases: new Set(),
+      aliasIds: new Set(),
+      world: { _tag: "Isolated", name: "__strider_utility__" }
+    }
+    state.realms.set(utility.bidi, utility)
+    state.realmsById.set(utility.id, utility)
+    Tree.addWindowRealm(state, utility, document)
+    close = () => arrange(page)
+    const node = { document: document.id, binding: "node" } as Adapter.NodeBinding
+    const run = command.run(state, node) as Effect.Effect<unknown, Adapter.AdapterError>
+    const error = yield* Effect.flip(run)
+    return { error, document: document.id }
+  })
+
+  for (const name of ["contentFrame", "setInputFiles", "geometry"] as const) {
+    it.effect(`${name} fails as Gone with the page's reason when the page closes under it`, () =>
+      Effect.gen(function*() {
+        const { error } = yield* goneUnder("page", name, (page) => {
+          page.closing = new Target.PageClosed({ by: "command" })
+        })
+        assert(error.reason._tag === "Gone", `${error.reason._tag}: ${JSON.stringify(error.reason)}`)
+        assert.deepStrictEqual(error.reason.reason, new Target.PageClosed({ by: "command" }))
+      }).pipe(Effect.scoped))
+  }
+
+  // A `beforeunload` prompt can still keep the page open, so a frame lost meanwhile says nothing of it
+  it.effect("contentFrame fails as a replaced document when a child context goes on a page only asked to close", () =>
+    Effect.gen(function*() {
+      const { error, document } = yield* goneUnder("frame", "contentFrame", (page) => {
+        page.closeRequested = new Target.PageClosed({ by: "command" })
+      })
+      assert(error.reason._tag === "Gone", `${error.reason._tag}: ${JSON.stringify(error.reason)}`)
+      assert.deepStrictEqual(error.reason.target, { _tag: "Document", id: document })
+      assert.deepStrictEqual(error.reason.reason, new Target.DocumentReplaced({}))
+    }).pipe(Effect.scoped))
+})
+
+describe("BidiAdapter refusals overlapping a close that fails", () => {
+  const refusal = new Protocol.Rejected({
+    method: "browsingContext.activate",
+    reason: "Unrecognized",
+    code: "unknown error",
+    description: "refused"
+  })
+
+  for (const removal of ["close", "context removal"] as const) {
+    it.effect(`activatePage keeps its refusal when the overlapping ${removal} fails`, () =>
+      Effect.gen(function*() {
+        const activating = yield* Deferred.make<void>()
+        const closing = yield* Deferred.make<void>()
+        const refused = yield* Deferred.make<void>()
+        const closeReply = yield* Deferred.make<never, Protocol.ProtocolError>()
+        const method = removal === "close" ? "browsingContext.close" : "browser.removeUserContext"
+        const { root } = session({})
+        const wire = {
+          ...root,
+          send: (command: Protocol.Command<string, unknown, unknown>) => {
+            if (command.method === "browsingContext.activate") {
+              return Deferred.succeed(activating, undefined).pipe(
+                Effect.andThen(Deferred.await(closing)),
+                Effect.andThen(Effect.fail(new Protocol.ProtocolError({ reason: refusal }))),
+                Effect.tapError(() => Deferred.succeed(refused, undefined))
+              )
+            }
+            if (command.method === method) {
+              return Deferred.succeed(closing, undefined).pipe(Effect.andThen(Deferred.await(closeReply)))
+            }
+            return root.send(command)
+          }
+        } as unknown as ProtocolClient.Session
+        const { page, state } = yield* withPage({}, {}, wire)
+        // No spare tab: what the close sends is beside this case
+        Windows.of(state).ending = true
+        const activation = yield* Contexts.activatePage(state, page.id).pipe(Effect.flip, Effect.forkChild)
+        yield* Deferred.await(activating)
+        if (removal === "context removal") Object.assign(page.context, { bidi: "user" })
+        const close = yield* (removal === "close"
+          ? Contexts.closePage(state, page.id, { runBeforeUnload: false })
+          : Contexts.removeUserContext(state, page.context.id)).pipe(Effect.flip, Effect.forkChild)
+        yield* Deferred.await(refused)
+        yield* Deferred.fail(
+          closeReply,
+          new Protocol.ProtocolError({ reason: new Protocol.NoReply({ method, timeout: Duration.seconds(5) }) })
+        )
+        yield* Fiber.join(close)
+        const error = yield* Fiber.join(activation)
+        assert(error.reason._tag === "Protocol", JSON.stringify(error.reason))
+        assert.deepStrictEqual(error.reason.error.reason, refusal)
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("activatePage keeps its refusal when a page close starts during context removal and both fail", () =>
+    Effect.gen(function*() {
+      const removing = yield* Deferred.make<void>()
+      const closing = yield* Deferred.make<void>()
+      const refused = yield* Deferred.make<void>()
+      const removalReply = yield* Deferred.make<never, Protocol.ProtocolError>()
+      const closeReply = yield* Deferred.make<never, Protocol.ProtocolError>()
+      const { root } = session({})
+      const wire = {
+        ...root,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          switch (command.method) {
+            case "browsingContext.activate":
+              return Deferred.await(removing).pipe(
+                Effect.andThen(Effect.fail(new Protocol.ProtocolError({ reason: refusal }))),
+                Effect.tapError(() => Deferred.succeed(refused, undefined))
+              )
+            case "browser.removeUserContext":
+              return Deferred.succeed(removing, undefined).pipe(Effect.andThen(Deferred.await(removalReply)))
+            case "browsingContext.close":
+              return Deferred.succeed(closing, undefined).pipe(Effect.andThen(Deferred.await(closeReply)))
+            default:
+              return root.send(command)
+          }
+        }
+      } as unknown as ProtocolClient.Session
+      const { page, state } = yield* withPage({}, {}, wire)
+      Windows.of(state).ending = true
+      Object.assign(page.context, { bidi: "user" })
+      const activation = yield* Contexts.activatePage(state, page.id).pipe(Effect.flip, Effect.forkChild)
+      const removal = yield* Contexts.removeUserContext(state, page.context.id).pipe(Effect.flip, Effect.forkChild)
+      yield* Deferred.await(refused)
+      const close = yield* Contexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(
+        Effect.flip,
+        Effect.forkChild
+      )
+      yield* Deferred.await(closing)
+      const noReply = (method: string) =>
+        new Protocol.ProtocolError({ reason: new Protocol.NoReply({ method, timeout: Duration.seconds(5) }) })
+      yield* Deferred.fail(removalReply, noReply("browser.removeUserContext"))
+      yield* Fiber.join(removal)
+      yield* Deferred.fail(closeReply, noReply("browsingContext.close"))
+      yield* Fiber.join(close)
+      assert.isFalse(page.context.removing)
+      assert.isUndefined(page.closing)
+      assert.strictEqual(yield* State.navigableById(state, page.id), page)
+      const error = yield* Fiber.join(activation)
+      assert(error.reason._tag === "Protocol", JSON.stringify(error.reason))
+      assert.deepStrictEqual(error.reason.error.reason, refusal)
+    }).pipe(Effect.scoped))
 })
