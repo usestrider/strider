@@ -5270,6 +5270,7 @@ i::before {
 <button data-t class="c">one<span><span>two </span></span>three</button>
 <button data-t class="c">one<span><i style="display:inline-block">two<span> </span></i></span>three</button>
 <button data-t class="c">one<span><i style="display:inline-block"><div>two</div><span></span></i></span>three</button>
+<button data-t class="c">one<span><i style="display:inline-block">two<!--c--> </i></span>three</button>
 <button data-t class="c" aria-labelledby="end">one<span id="image"></span><span id="end">three</span></button>
 <button data-t><span id="host"></span></button>
 <script>
@@ -5287,6 +5288,7 @@ document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
               "One Two three",
               "One Two",
               "Onetwo Three",
+              "One Two Three",
               "One Two Three",
               "One Two Three",
               "Three",
