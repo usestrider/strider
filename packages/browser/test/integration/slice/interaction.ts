@@ -58,15 +58,6 @@ const fixture = Effect.fnUntraced(function*(html: (origin: string) => string) {
   return { url: fixtureUrl(served.origin, html(served.origin)), origin: served.origin }
 })
 
-/**
- * Whether a fill into a target that takes no text by the time of the insertion fails as inserting nothing: where
- * Strider runs the page's editing command, which answers so (Firefox and stock WebKit). CDP's command answers nothing.
- */
-const failsUninserted = (locator: Locator.Locator) => {
-  assert(locator instanceof LocatorImpl)
-  return locator.owner.runtime.model.adapter.textInsertion !== "native"
-}
-
 /** The failure of an input action whose target didn't keep the focus, before anything was sent. */
 const isFocusMiss = (failure: unknown) =>
   Locator.isLocatorError(failure) && failure.reason._tag === "WrongElement" &&
@@ -3771,19 +3762,13 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   assert.strictEqual(yield* page.locator("#before").readText, "old|focus;")
                 } else {
                   // Skipping actionability does not bypass the browser's native typing restrictions: a disabled
-                  // input can't keep the focus, and a read-only one takes no text, which only an editing command
-                  // that answers says
-                  const uninserted = property === "readOnly" && failsUninserted(page.locator("#field"))
-                  assert.deepStrictEqual(state, {
-                    result: property === "disabled" || uninserted ? "Failure" : "Success",
-                    value: "old",
-                    events: "focus;"
-                  })
-                  if (property === "disabled") {
-                    assert(result._tag === "Failure" && isFocusMiss(result.failure), String(result))
-                  } else if (uninserted) {
-                    assert(result._tag === "Failure" && isUninserted(result.failure), String(result))
-                  }
+                  // input can't keep the focus, and a read-only one takes no text
+                  assert.deepStrictEqual(state, { result: "Failure", value: "old", events: "focus;" })
+                  assert(result._tag === "Failure")
+                  assert(
+                    property === "disabled" ? isFocusMiss(result.failure) : isUninserted(result.failure),
+                    String(result)
+                  )
                 }
               }))
             }), timeout)
@@ -3825,19 +3810,15 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                     value: kind === "type checkbox" ? yield* field.readValue : yield* field.readText,
                     events: yield* page.locator("#events").readText
                   }
-                  if (!editable && kind === "contenteditable off") {
-                    // The element is no longer focusable: Chromium has moved the focus off it before the check,
-                    // and Firefox and stock WebKit haven't, whose editing command then answers that it inserted
-                    // nothing
+                  assert(result._tag === "Failure", String(result))
+                  if (!editable) {
+                    // A contenteditable that is off is no longer focusable: Chromium has moved the focus off it
+                    // before the check, and Firefox and stock WebKit haven't
                     assert(
-                      result._tag === "Failure" &&
-                        (failsUninserted(field) ? isUninserted(result.failure) : isFocusMiss(result.failure)),
+                      isUninserted(result.failure) ||
+                        (kind === "contenteditable off" && isFocusMiss(result.failure)),
                       String(result)
                     )
-                  } else {
-                    const uninserted = !editable && failsUninserted(field)
-                    assert.strictEqual(result._tag, editable || uninserted ? "Failure" : "Success")
-                    if (uninserted) assert(result._tag === "Failure" && isUninserted(result.failure), String(result))
                   }
                   assert.deepStrictEqual(
                     state,
@@ -4955,7 +4936,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
 
       it.effect(
         "fill fails when the element stops taking text before the text is inserted",
-        (context) =>
+        () =>
           Effect.scoped(Effect.gen(function*() {
             const { url } = yield* fixture(() =>
               `<button id="away">away</button><div id="edit" contenteditable onbeforeinput="this.contentEditable = 'false'; getSelection().removeAllRanges(); document.getElementById('away').focus()">old</div>`
@@ -4963,19 +4944,80 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const page = yield* newPage
             yield* page.goto(url)
             const edit = page.locator("#edit")
-            assert(edit instanceof LocatorImpl)
-            // Only where Strider dispatches the beforeinput itself does the handler run before the editing command,
-            // which then answers that it inserted nothing; the protocol's own command answers nothing of the kind
-            if (edit.owner.runtime.model.adapter.textInsertion !== "beforeInputAndEditingCommand") {
-              context.skip("The browser's command dispatches beforeinput itself")
-            }
             const error = yield* edit.fill("new").pipe(Effect.flip)
-            assert(Locator.isLocatorError(error) && error.reason._tag === "BackendFailure", String(error))
-            assert.strictEqual(error.reason.method, "insertText")
+            assert(isUninserted(error), String(error))
             assert.strictEqual(yield* edit.readText, "old")
           })),
         timeout
       )
+
+      for (
+        const [change, react] of [
+          ["replaced", "this.replaceWith(this.cloneNode())"],
+          ["made read-only", "this.readOnly = true"]
+        ] as const
+      ) {
+        it.effect(
+          `fill fails when the field is ${change} as it takes focus`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { url } = yield* fixture(() =>
+                `<input id="field" value="old" onfocus="queueMicrotask(() => { ${react} })">`
+              )
+              const page = yield* newPage
+              yield* page.goto(url)
+              const error = yield* page.locator("#field").fill("new").pipe(Effect.flip)
+              assert(isUninserted(error), String(error))
+              assert.strictEqual(yield* page.locator("#field").readValue, "old")
+            })),
+          timeout
+        )
+      }
+
+      it.effect(
+        "fill fails when a field in a cross-site frame is replaced as it takes focus",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const inner = fixtureUrl(
+              crossSite,
+              `<input id="field" value="old" onfocus="queueMicrotask(() => { this.replaceWith(this.cloneNode()) })">`
+            )
+            const page = yield* newPage
+            yield* page.goto(fixtureUrl(origin, `<iframe id="frame" src="${inner}"></iframe>`))
+            const field = page.frame(page.locator("#frame")).locator("#field")
+            const error = yield* field.fill("new").pipe(Effect.flip)
+            assert(isUninserted(error), String(error))
+            assert.strictEqual(yield* field.readValue, "old")
+          })),
+        timeout
+      )
+
+      for (
+        const [when, html, expected] of [
+          [
+            "a canceled beforeinput locks the field and writes the text later",
+            `<input id="field" value="old" onbeforeinput="event.preventDefault(); this.readOnly = true; this.blur(); const data = event.data; setTimeout(() => { this.value = data }, 100)">`,
+            "new"
+          ],
+          [
+            "an input handler locks the field after the text went in",
+            `<input id="field" value="old" oninput="this.readOnly = true; this.blur()">`,
+            "new"
+          ],
+          ["maxlength 0 keeps the text out", `<input id="field" value="" maxlength="0">`, ""]
+        ] as const
+      ) {
+        it.effect(`fill succeeds when ${when}`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => html)
+            const page = yield* newPage
+            yield* page.goto(url)
+            const field = page.locator("#field")
+            yield* field.fill("new")
+            yield* field.pipe(Expect.toHaveValue(expected))
+          })), timeout)
+      }
 
       it.effect(
         "fills safely or reports the blocker when a top-level design-mode blur handler refocuses the input",
