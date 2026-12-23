@@ -48,6 +48,31 @@ describe("A URLPattern route's intercept", () => {
     assert.isTrue(Declarations.glob(Routes.covering(resolved)).test(url))
   })
 
+  it("reads a Unicode group name and a base URL's escaped characters as URLPattern does", () => {
+    for (
+      const [pattern, base, glob, url] of [
+        ["https://h.example/api/:été/:id", undefined, "https://h.example/api/*", "https://h.example/api/x/1"],
+        ["items/:id", "https://h.example/", "https://h.example/items/*", "https://h.example/items/1"],
+        [
+          "items/:id",
+          "http://[2001:db8::1]:8080/",
+          "http://[2001:db8::1]:8080/items/*",
+          "http://[2001:db8::1]:8080/items/1"
+        ],
+        ["items/:id?", "https://shop.example/app/", "https://shop.example/app/items*", "https://shop.example/app/items"],
+        // A base's escaped slash is never a group's prefix
+        [":id?", "https://shop.example/app/", "https://shop.example/app/*", "https://shop.example/app/"],
+        // A base's `*`, which the intercept can't write as itself, ends the prefix
+        ["x/:id", "https://h.example/a*b/", "https://h.example/a*", "https://h.example/a*b/x/1"]
+      ] as const
+    ) {
+      const resolved = BaseUrl.resolve(pattern, base)
+      assert.strictEqual(Routes.covering(resolved), glob, `${pattern} against ${base}`)
+      assert.isTrue(UrlPattern.compileMatcher(resolved.matcher)(url), url)
+      assert.isTrue(Declarations.glob(glob).test(url), url)
+    }
+  })
+
   it("covers the pattern's fixed prefix, written as a URL has it", () => {
     for (
       const [pattern, glob] of [
