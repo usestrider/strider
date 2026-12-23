@@ -2434,6 +2434,30 @@ export const declarations = (
         timeout
       )
 
+      it.effect("stores the cookie a route adds to a response it continues, where the backend can", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          yield* Effect.scoped(Effect.gen(function*() {
+            // A context of its own: the browser stores the cookie
+            const page = yield* Browser.newPage()
+            yield* page.route(
+              `${origin}/json*`,
+              ({ response }) =>
+                Route.continueWith({ headers: Headers.set(response.headers, "set-cookie", "routed=1; Path=/") }),
+              { phase: "response" }
+            )
+            const cookie = yield* run(
+              page,
+              origin,
+              `await fetch('/json').then((r) => r.text())
+              return fetch('/echo').then((r) => r.json()).then((echo) => echo.headers.cookie ?? null)`
+            )
+            // A backend that can't send a paused response on changed continues it as the server sent it
+            assert.strictEqual(cookie, changes ? "routed=1" : null)
+          }))
+        }), timeout)
+
       // A changed status is sent with its own phrase and the response's headers, which Chromium needs both of
       it.effect("continues a response with only an unassigned status where the backend can", () =>
         Effect.gen(function*() {
