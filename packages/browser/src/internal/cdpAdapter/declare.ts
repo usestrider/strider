@@ -979,13 +979,19 @@ export const mirrorForServiceWorker = (state: State, worker: TargetEntry) =>
     const context = state.workerContexts.get(worker)
     if (context === undefined) return Effect.void
     context.serviceWorker = true
-    const collecting = [...state.targets.values()].filter((target) =>
-      !target.ended && mirrored(target) && target.page!.context === context &&
-      typeof target.durableMessages === "number"
-    )
+    // A page whose durable messages are being written ("unknown", as when its setup's reply hasn't come back yet)
+    // gets its mirror at the limit being written, which its declarations give, since the write's own call to
+    // `writeBodyMirror` ran before the context had a service worker
+    const collecting = [...state.targets.values()].flatMap((target): Array<readonly [TargetEntry, number]> => {
+      if (target.ended || !mirrored(target) || target.page!.context !== context) return []
+      if (typeof target.durableMessages === "number") return [[target, target.durableMessages]]
+      if (target.durableMessages !== "unknown") return []
+      const limit = state.registry.heldBodyLimit(placement(target.page!))
+      return Option.isSome(limit) ? [[target, limit.value]] : []
+    })
     return Effect.forEach(
       collecting,
-      (target) => writeBodyMirror(state, target, target.durableMessages as number),
+      ([target, limit]) => writeBodyMirror(state, target, limit),
       { concurrency: "unbounded", discard: true }
     )
   })
