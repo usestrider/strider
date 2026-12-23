@@ -26,6 +26,7 @@ import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Scheduler from "effect/Scheduler"
+import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
@@ -4167,6 +4168,250 @@ describe("Chromium fulfilled redirect bodies", () => {
           assert.strictEqual(continuedFromPaused.headers["x-added"], "yes")
           assert.strictEqual(continuedFromReported.headers["x-added"], "yes")
         }).pipe(onTestClock)
+    )
+  }
+})
+
+describe("Chromium route requests in native reads", () => {
+  // A route handler's request is built from Fetch.requestPaused, apart from the request event's object. When the
+  // pause for a redirect's next hop arrives before its Network.requestWillBeSent, the handler's request carries a
+  // provisional hop id; when an earlier route changes the request with fallthroughWith, the next route sees a
+  // request rebuilt from the change. Either names the same hop as the request event's object.
+  const summary = <A>(exit: Exit.Exit<A, NetworkRequest.RequestError>) =>
+    Exit.isSuccess(exit)
+      ? { value: exit.value }
+      : Exit.findErrorOption(exit).pipe(
+        Option.map((error) => ({ reason: error.reason._tag, why: (error.reason as { why?: string }).why })),
+        Option.getOrElse(() => ({ defect: String(exit) }))
+      )
+  for (const mode of ["provisional", "fallback"] as const) {
+    it.effect(
+      mode === "provisional"
+        ? "accepts a route's request paused before its redirect hop's Network.requestWillBeSent in native reads"
+        : "accepts the request a route sees after an earlier route changed it with fallthroughWith in native reads",
+      () =>
+        Effect.gen(function*() {
+          const { page, send, barrier, obligationsEnded } = yield* sentHeaders(false, false)
+          const origin = "http://127.0.0.1:33957"
+          const redirectUrl = `${origin}/redirect`
+          const finalUrl = `${origin}/final`
+          const frameId = "76F3487A52CF4F79FE4AD28961E44D32"
+          const networkId = "74346.9"
+          const requestHeaders = { Accept: "*/*", Referer: `${origin}/start` }
+          const pausedFinal = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+          const control = yield* page.control
+          yield* control.route(redirectUrl, () =>
+            Route.fulfill(HttpServerResponse.text("redirect body", {
+              status: 302,
+              headers: { location: finalUrl }
+            })))
+          yield* control.route(finalUrl, ({ request }) =>
+            Deferred.succeed(pausedFinal, request).pipe(Effect.andThen(Route.continue)))
+          if (mode === "fallback") {
+            yield* control.route(finalUrl, () =>
+              Route.fallthroughWith((request) =>
+                HttpClientRequest.setHeader(request, "x-chain", "1")
+              ))
+          }
+          const redirectReported = yield* NetworkRequest.next(page, { url: redirectUrl })
+          const finalReported = yield* NetworkRequest.next(page, { url: finalUrl })
+          yield* send({
+            method: "Network.requestWillBeSent",
+            params: {
+              requestId: networkId,
+              loaderId: "initial",
+              documentURL: `${origin}/start`,
+              request: {
+                url: redirectUrl,
+                method: "GET",
+                headers: requestHeaders,
+                mixedContentType: "none",
+                initialPriority: "High",
+                referrerPolicy: "strict-origin-when-cross-origin",
+                isSameSite: true
+              },
+              timestamp: 206.995,
+              wallTime: 1795492805.07,
+              initiator: { type: "script" },
+              redirectHasExtraInfo: false,
+              type: "Fetch",
+              frameId,
+              hasUserGesture: false
+            }
+          } as never)
+          yield* barrier
+          yield* send({
+            method: "Fetch.requestPaused",
+            params: {
+              requestId: "interception-job-9.0",
+              request: {
+                url: redirectUrl,
+                method: "GET",
+                headers: requestHeaders,
+                initialPriority: "High",
+                referrerPolicy: "strict-origin-when-cross-origin"
+              },
+              frameId,
+              resourceType: "Fetch",
+              networkId
+            }
+          } as never)
+          yield* Queue.take(obligationsEnded)
+          const finalPaused = {
+            method: "Fetch.requestPaused",
+            params: {
+              requestId: "interception-job-9.1",
+              request: {
+                url: finalUrl,
+                method: "GET",
+                headers: requestHeaders,
+                initialPriority: "High",
+                referrerPolicy: "strict-origin-when-cross-origin"
+              },
+              frameId,
+              resourceType: "Fetch",
+              networkId,
+              redirectedRequestId: "interception-job-9.0"
+            }
+          } as never
+          const finalWillBeSent = {
+            method: "Network.requestWillBeSent",
+            params: {
+              requestId: networkId,
+              loaderId: "initial",
+              documentURL: `${origin}/start`,
+              request: {
+                url: finalUrl,
+                method: "GET",
+                headers: requestHeaders,
+                mixedContentType: "none",
+                initialPriority: "High",
+                referrerPolicy: "strict-origin-when-cross-origin",
+                isSameSite: true
+              },
+              timestamp: 206.996,
+              wallTime: 1795492805.071,
+              initiator: { type: "script" },
+              redirectHasExtraInfo: false,
+              redirectResponse: {
+                url: redirectUrl,
+                status: 302,
+                statusText: "Found",
+                headers: { location: finalUrl, "content-type": "text/plain; charset=utf-8" },
+                mimeType: "text/plain",
+                charset: "utf-8",
+                connectionReused: false,
+                connectionId: 0,
+                encodedDataLength: 0,
+                securityState: "unknown"
+              },
+              type: "Fetch",
+              frameId,
+              hasUserGesture: false
+            }
+          } as never
+          if (mode === "provisional") {
+            yield* send(finalPaused)
+            yield* Queue.take(obligationsEnded)
+            yield* send(finalWillBeSent)
+          } else {
+            yield* send(finalWillBeSent)
+            yield* barrier
+            yield* send(finalPaused)
+            yield* Queue.take(obligationsEnded)
+          }
+          yield* send({
+            method: "Network.responseReceived",
+            params: {
+              requestId: networkId,
+              loaderId: "initial",
+              timestamp: 206.997,
+              type: "Fetch",
+              response: {
+                url: finalUrl,
+                status: 200,
+                statusText: "OK",
+                headers: { "content-type": "text/plain; charset=utf-8" },
+                mimeType: "text/plain",
+                charset: "utf-8",
+                connectionReused: false,
+                connectionId: 0,
+                encodedDataLength: 2,
+                securityState: "unknown"
+              },
+              hasExtraInfo: false,
+              frameId
+            }
+          } as never)
+          yield* send({
+            method: "Network.loadingFinished",
+            params: { requestId: networkId, timestamp: 206.998, encodedDataLength: 2 }
+          } as never)
+          yield* barrier
+          const first = yield* redirectReported
+          const reported = yield* finalReported
+          const paused = yield* Deferred.await(pausedFinal)
+          assert.strictEqual(paused.url, finalUrl)
+          if (mode === "fallback") {
+            assert.strictEqual(paused.headers["x-chain"], "1")
+          }
+          assert.strictEqual((yield* (yield* NetworkRequest.end(page, reported)))._tag, "Finished")
+          // The page's context has neither option, so both reads give the same refusal once the request is accepted.
+          assert.deepStrictEqual(
+            summary(yield* Effect.exit(NetworkRequest.timing(page, paused))),
+            summary(yield* Effect.exit(NetworkRequest.timing(page, reported))),
+            "timing"
+          )
+          assert.deepStrictEqual(
+            summary(yield* Effect.exit(NetworkRequest.sizes(page, paused))),
+            summary(yield* Effect.exit(NetworkRequest.sizes(page, reported))),
+            "sizes"
+          )
+          assert.deepStrictEqual(
+            summary(yield* Effect.exit(NetworkRequest.failure(page, paused))),
+            { value: Option.none() },
+            "failure"
+          )
+          const links = yield* NetworkRequest.redirects(page)
+          assert.deepStrictEqual(
+            summary(
+              yield* Effect.exit(
+                links.from(paused).pipe(Effect.map(Option.map((hop) =>
+                  hop.hop
+                )))
+              )
+            ),
+            { value: Option.some(first.hop) },
+            "from"
+          )
+          assert.deepStrictEqual(
+            summary(yield* Effect.exit(links.to(paused))),
+            summary(yield* Effect.exit(links.to(reported))),
+            "to"
+          )
+          // A decoded copy of the request event's object holds no live observation, and stays refused.
+          const copy = Schema.decodeUnknownSync(NetworkRequest.NetworkRequest)(
+            Schema.encodeSync(NetworkRequest.NetworkRequest)(reported)
+          )
+          for (
+            const [name, read] of [
+              ["timing", NetworkRequest.timing(page, copy)],
+              ["sizes", NetworkRequest.sizes(page, copy)],
+              ["failure", NetworkRequest.failure(page, copy)]
+            ] as const
+          ) {
+            assert.deepStrictEqual(
+              summary(yield* Effect.exit(read as Effect.Effect<unknown, NetworkRequest.RequestError>)),
+              { reason: "RequestUnavailable", why: "notRetained" },
+              name
+            )
+          }
+          assert.deepStrictEqual(
+            summary(yield* Effect.exit(links.from(copy))),
+            { reason: "RedirectUnavailable", why: "unavailable" },
+            "from copy"
+          )
+        }).pipe(Effect.scoped, onTestClock)
     )
   }
 })
