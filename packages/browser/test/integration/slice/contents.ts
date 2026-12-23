@@ -8137,6 +8137,25 @@ document.getElementById("form").addEventListener("submit", (event) => {
         timeout
       )
 
+      it.effect("setInputFiles finds a file input in a form with a control named previousElementSibling", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(
+            fixtureUrl(origin, "<form><input name=\"previousElementSibling\"><input type=\"file\"></form>"),
+            {
+              waitUntil: "load"
+            }
+          )
+          yield* page.locator("input[type=\"file\"]").setInputFiles(FileInput.local(import.meta.filename))
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              document.querySelector<HTMLInputElement>("input[type=\"file\"]")!.files![0]!.name
+            ),
+            "contents.ts"
+          )
+        }), timeout)
+
       it.effect("setInputFiles does not report a same-document input as adopted when the page replaces Node", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
