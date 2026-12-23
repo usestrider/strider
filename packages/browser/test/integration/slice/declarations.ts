@@ -5323,6 +5323,81 @@ export const declarations = (
           assert.deepStrictEqual(yield* read, [true, false, true])
         })), timeout)
 
+      it.effect("fires a timer at its exact deadline after resume and pauseAt", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__fired", [])
+          })
+          // A round misses only when the page's readings of the wall time and of performance.now() round apart,
+          // so the cycle repeats. Each round's timer marks its own round, so a timer an earlier round left
+          // pending doesn't count against a later one.
+          const misses: Array<string> = []
+          for (let round = 0; round < 20; round++) {
+            const deadline = yield* page.evaluateInMainWorld((round: number) => {
+              const fired = Reflect.get(window, "__fired") as Array<boolean>
+              fired[round] = false
+              setTimeout(() => {
+                fired[round] = true
+              }, 180_000)
+              return Date.now() + 180_000
+            }, round)
+            const fired = page.evaluateInMainWorld((round: number) =>
+              (Reflect.get(window, "__fired") as Array<boolean>)[round]!, round)
+            yield* page.clock.resume
+            yield* page.clock.pauseAt(deadline - 120_000)
+            yield* page.clock.setTime(deadline - 1)
+            const early = yield* fired
+            yield* page.clock.setTime(deadline)
+            const due = yield* fired
+            if (early) {
+              misses.push(`round ${round}: fired at ${deadline - 1}, 1 ms before its deadline`)
+            } else if (!due) {
+              misses.push(`round ${round}: still pending at its deadline ${deadline}`)
+            }
+          }
+          assert.deepStrictEqual(misses, [])
+        })), timeout)
+
+      it.effect("fires a running clock's timer at the first whole millisecond of its delay after pauseAt", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.clock.resume
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__fired", [])
+          })
+          const expected: Array<number> = []
+          for (let i = 0; i < 10; i++) {
+            const kept = yield* page.evaluateInMainWorld(() => {
+              const fired = Reflect.get(window, "__fired") as Array<number>
+              const before = performance.now()
+              const start = Date.now()
+              const timer = setTimeout(() =>
+                fired.push(Date.now() - (start + 180_000)), 180_000)
+              const after = performance.now()
+              // The timer is due 180000 ms past a reading between these two; keep it only when both readings fall
+              // in the same whole millisecond, or both on it, so its rounding is known.
+              if (Math.floor(before) === Math.floor(after) && Math.ceil(before) === Math.ceil(after)) {
+                return Math.ceil(before) - Math.floor(before)
+              }
+              clearTimeout(timer)
+              return undefined
+            })
+            if (kept !== undefined) {
+              expected.push(kept)
+            }
+          }
+          yield* page.clock.pauseAt(121_000)
+          yield* page.clock.adjust(120_000)
+          const fired = yield* page.evaluateInMainWorld(() =>
+            Reflect.get(window, "__fired") as Array<number>
+          )
+          assert(expected.length > 0)
+          assert.deepStrictEqual(fired, expected)
+        })), timeout)
+
       it.effect("moves a running clock by an adjustment, firing its timers, and keeps it running", () =>
         Effect.scoped(Effect.gen(function*() {
           const page = yield* SharedContext.newPage
@@ -5516,6 +5591,148 @@ export const declarations = (
           assert.strictEqual(pending, false)
           const backward = yield* offsets
           assert(Math.abs(backward[0]! - backward[1]!) < 5, `backward offsets: ${backward}`)
+        })), timeout)
+
+      it.effect("keeps the performance prototype's receiver and constructor checks under the clock", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const read = page.evaluateInMainWorld(() => {
+            const getter = Object.getOwnPropertyDescriptor(Performance.prototype, "timeOrigin")!.get!
+            return [Performance.prototype.now, getter].map((member) =>
+              [() =>
+                Reflect.apply(member, {}, []), () =>
+                Reflect.construct(member, [])].map((call) => {
+                  try {
+                    call()
+                    return "accepted"
+                  } catch (error) {
+                    return (error as Error).name
+                  }
+                })
+            )
+          })
+          const native = yield* read
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          assert.deepStrictEqual(yield* read, native)
+        })), timeout)
+
+      it.effect("installs the controlled clock over a page's own performance readings", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.evaluateInMainWorld(() => {
+            performance.now = () =>
+              42
+            Object.defineProperty(performance, "timeOrigin", { configurable: true, value: 17 })
+          })
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.clock.adjust(10)
+          assert.deepStrictEqual(
+            yield* page.evaluateInMainWorld(() => [performance.now(), performance.timeOrigin]),
+            [10, 1000]
+          )
+        })), timeout)
+
+      it.effect("keeps the running clock when the page replaces window.performance", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          const elapsed = yield* page.evaluateInMainWorld(() => {
+            const descriptor = Object.getOwnPropertyDescriptor(window, "performance")!
+            const start = Date.now()
+            Object.defineProperty(window, "performance", {
+              configurable: true,
+              value: {
+                now: () =>
+                  0
+              }
+            })
+            try {
+              return Date.now() - start
+            } finally {
+              Object.defineProperty(window, "performance", descriptor)
+            }
+          })
+          assert(elapsed >= 0)
+        })), timeout)
+
+      it.effect("installs the clock in a page that has removed the Performance constructor", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.deleteProperty(window, "Performance")
+          })
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          assert.deepStrictEqual(
+            yield* page.evaluateInMainWorld(() => [Date.now(), performance.now(), performance.timeOrigin]),
+            [1000, 0, 1000]
+          )
+        })), timeout)
+
+      it.effect("keeps a running clock in a frame whose blank first document is replaced", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const { origin } = yield* site
+          yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__realWall", Date.now.bind(Date))
+            Reflect.set(window, "__realFrame", requestAnimationFrame)
+            Reflect.set(window, "__realPerformanceNow", Performance.prototype.now)
+          })
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          // A frame's first, blank document, whose address Firefox reads as "", lives 20 ms after the clock starts in
+          // it, before the frame's own document, which keeps its window, replaces it
+          yield* page.addInitScript({
+            source:
+              "if (window !== top && !location.href.startsWith('http')) { const end = performance.now() + 20; while (performance.now() < end) {} }"
+          })
+          const [parentWall, frameWall, framePerf] = yield* page.evaluateInMainWorld(async () => {
+            const realWall = Reflect.get(window, "__realWall") as () => number
+            const child = document.createElement("iframe")
+            const loaded = new Promise<void>((resolve) => {
+              child.onload = () =>
+                resolve()
+            })
+            child.src = location.href
+            document.body.appendChild(child)
+            // Chromium and WebKit start the clock in the blank document only once something reads it
+            const blank = child.contentWindow as unknown as { Date: DateConstructor }
+            blank.Date.now()
+            await loaded
+            Reflect.set(window, "__child", child)
+            const frame = child.contentWindow as unknown as { Date: DateConstructor; performance: Performance }
+            return [Date.now() - realWall(), frame.Date.now() - realWall(), frame.performance.now()]
+          })
+          assert(Math.abs(parentWall! - frameWall!) < 5, `parent and frame offsets: ${parentWall}, ${frameWall}`)
+          const [stamp, earliest] = yield* page.evaluateInMainWorld(async () => {
+            const child = Reflect.get(window, "__child") as HTMLIFrameElement
+            const frame = child.contentWindow!
+            const realFrame = Reflect.get(window, "__realFrame") as typeof requestAnimationFrame
+            const realNow = Reflect.get(window, "__realPerformanceNow") as () => number
+            // Sampling the native clock second gives a lower bound for the difference between timelines.
+            const shift = frame.performance.now() - realNow.call(frame.performance)
+            // The two callbacks share a render. The clock can clamp the timestamp to now at delivery.
+            const native = new Promise<number>((resolve) => {
+              realFrame.call(frame, (at) =>
+                resolve(Math.min(at + shift, frame.performance.now())))
+            })
+            const controlled = new Promise<number>((resolve) => {
+              frame.requestAnimationFrame(resolve)
+            })
+            return Promise.all([controlled, native])
+          })
+          assert(
+            stamp !== undefined && earliest !== undefined && stamp + 0.000001 >= earliest,
+            `frame timestamp ${stamp} precedes its time on the performance timeline ${earliest}`
+          )
+          yield* page.clock.adjust(1000)
+          const moved = yield* page.evaluateInMainWorld(() => {
+            const child = Reflect.get(window, "__child") as HTMLIFrameElement
+            return (child.contentWindow as unknown as { performance: Performance }).performance.now()
+          })
+          assert(
+            moved - framePerf! >= 1000 && moved - framePerf! < 1500,
+            `the frame's performance.now() moved by ${moved - framePerf!} ms over a 1000 ms adjust`
+          )
         })), timeout)
 
       it.effect("pauses a running clock at a time, keeping a timer set before the pause controlled", () =>

@@ -11,7 +11,7 @@
  *
  * The clock is a script Strider runs in each document's main world before the page's own. It replaces `Date`,
  * `performance.now`, the timers, animation frames, `AbortSignal.timeout`, and the functions of `Temporal.Now` that
- * read the time, and in controlled mode `performance.timeOrigin`. A signal from `AbortSignal.timeout` aborts when
+ * read the time, and `performance.timeOrigin`. A signal from `AbortSignal.timeout` aborts when
  * the clock reaches its time, as a timer fires. Its controls are on a symbol, which a page that lists the window's
  * symbols can find.
  *
@@ -20,9 +20,16 @@
  * the clock does. After `pauseAt`, `performance.now()` carries on from where it was instead of starting from 0,
  * and `performance.timeOrigin` becomes the time it counts from. After `resume`, `performance.now()` carries on in
  * real time from where it was. Controlled time moves by whole milliseconds. On a fixed or offset clock,
- * `performance.now()` runs in real time, and moves forward with the timers when `adjust` moves the clock, or when
- * `setTime` moves an offset clock forward. Animation frames on a fixed or offset clock follow the browser's
- * rendering: moving the clock doesn't run them sooner.
+ * `performance.timeOrigin` is the browser's own, except in a frame whose own document replaced its blank first one,
+ * where it stays the first document's, and `performance.now()` counts from it. `performance.now()` runs in real time, and moves forward with the timers when `adjust` moves the clock, or when
+ * `setTime` moves an offset clock forward. An offset clock's wall time runs on that same timeline: it reads the
+ * browser's own `Date.now()` only where it starts running, which can drift a millisecond or so from
+ * `performance.now()` after that. A timer set in controlled time fires when `Date.now()` reaches the time it was set
+ * for, across `resume` and `pauseAt`. A timer set while the clock runs is due on `performance.now()`, which can read
+ * a fraction of a millisecond: if it's still pending when the clock is paused, its deadline rounds up to the first
+ * whole millisecond at or after its original one, which can be 1 ms past the wall time it was set at plus its
+ * delay. Animation frames on a fixed or offset clock follow the
+ * browser's rendering: moving the clock doesn't run them sooner.
  *
  * Calls on one clock that run at the same time take turns, in the order they start: each applies to the time the
  * one before it left.
@@ -229,7 +236,9 @@ export interface PageClock {
    *
    * The clock jumps to `at` as `setTime` does, so the timers due on the way fire at most once. A timer set before
    * the pause keeps the delay it had left, in controlled time, and `performance.now()` carries on from where it
-   * was. A time earlier than the clock's own fails with `InvalidInput`, checked against the clock's time when the
+   * was. A running clock stops at the next whole millisecond, so a timer set in controlled time is still due at the
+   * wall time it was due at. A timer set while the clock ran becomes due at the first whole millisecond at or after
+   * its deadline on `performance.now()`, which can be 1 ms past the wall time it was set at plus its delay. A time earlier than the clock's own fails with `InvalidInput`, checked against the clock's time when the
    * call starts: on an offset clock, real time can pass `at` before the pause reaches a document, which then stops
    * at `at` a few milliseconds back.
    *
@@ -251,6 +260,13 @@ export interface PageClock {
   /**
    * Lets the clock run in real time again, from the time it shows now: it becomes an `offset` clock, and the
    * timers waiting on a controlled clock fire in real time, keeping the delay each had left.
+   *
+   * **Details**
+   *
+   * The wall time and `performance.now()` carry on together from where they were, so a timer set in controlled
+   * time fires when the wall time reaches the time it is due at, also across a later `pauseAt`. A timer set after
+   * `resume` is due on `performance.now()`, which can read a fraction of a millisecond, so after a later `pauseAt` it
+   * is due at the next whole millisecond, which can be 1 ms past the wall time it was set at plus its delay.
    *
    * **Example** (Jumping to the next day, then running in real time)
    *

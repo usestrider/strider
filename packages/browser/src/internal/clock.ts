@@ -12,12 +12,23 @@
  *   actionability and expectations run on native rendering. Where it shares the page's world, as on
  *   stock WebKit, the shim leaves the real ones under a symbol the engine takes them from (QUIRKS.md, Q222).
  * - **What it covers**: `Date`, `performance.now`, `setTimeout`, `setInterval`, `requestAnimationFrame` and their
- *   clears, `Temporal.Now`'s readings of the time, `AbortSignal.timeout`, and in controlled mode
- *   `performance.timeOrigin`. Not CSS animations or `document.timeline`.
+ *   clears, `Temporal.Now`'s readings of the time, `AbortSignal.timeout`, and `performance.timeOrigin`: in
+ *   controlled mode the timeline's wall time where the clock reached the document; on a fixed or offset clock the
+ *   real origin of the document the clock started in, which a frame keeps when its own document replaces its blank
+ *   first one. Not CSS animations or `document.timeline`.
  * - **It owns every timer in every mode**, so any clock can be moved or paused. A fixed or offset clock's timers
  *   are due on a running timeline, real time plus a skew that `adjust`, and `setTime` on an offset clock, move, which
  *   `performance.now()` reads, and one real timer drives the earliest; its animation frames wait on one real
- *   frame. `pauseAt` moves them into controlled time, keeping the delay each has left, and `resume` back.
+ *   frame. An offset clock's wall time is on the same timeline, a whole-millisecond base plus `performance.now()`,
+ *   so a timer set in controlled time is due when `Date.now()` reaches the time it was set for. Only its anchor, an
+ *   install or a newer state, reads the real `Date.now()`, which drifts a millisecond either way from the real
+ *   `performance.now()` on Firefox and WebKit; `resume` anchors it to the controlled wall time instead. `pauseAt`
+ *   moves the timers into controlled time, rounding the timeline and the wall time with it up to a whole
+ *   millisecond, so each keeps its place, and `resume` back. A timer set while the clock runs is due at a fractional
+ *   time where `performance.now()` is (Chromium's counts tenths of a millisecond), and controlled time moves by
+ *   whole ones, so if it's still pending when `pauseAt` takes it into controlled time, it's due at the first whole
+ *   millisecond at or after its deadline, never before: `Date.now()`, truncated, can then read 1 ms past the time it
+ *   was set plus its delay.
  * - **The timeline's rules** are Playwright's clock's: controlled time moves by whole milliseconds, and
  *   `performance.now()` counts it from 0 where the clock reaches a document, or where a later install makes a
  *   document's clock controlled; after `pauseAt` it carries on from where it was. An operation runs one due timer at a time, then lets the page's queued tasks run, so the evaluation
@@ -79,7 +90,43 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
   }
   const RealDate = Date
   const realNow = () => RealDate.now()
-  const realPerf = performance.now.bind(performance)
+  // A realm can outlive its document: a frame given a same-origin address as it is attached keeps its window when
+  // its own document replaces the blank first one, and the clock started in the blank one carries on, but the new
+  // document has a new `performance`, whose time counts from its own origin. So the clock reads whichever
+  // `performance` the realm has now through the platform's own accessor, which a page that replaces
+  // `window.performance` leaves in place, carries its time onto the first one's origin, and defines its `now` and
+  // `timeOrigin` on each `performance` it finds, and on their prototype for a document it hasn't read yet.
+  let accessor: (() => unknown) | undefined
+  for (let at: unknown = global; at !== null && accessor === undefined; at = Object.getPrototypeOf(at)) {
+    accessor = Object.getOwnPropertyDescriptor(at, "performance")?.get
+  }
+  const first: object = global.performance
+  const readPerformance = accessor === undefined ? () => first : () => accessor!.call(global) as object
+  const Proto = Object.getPrototypeOf(first)
+  const nativeNow: (this: unknown) => number = Proto.now
+  const nativeOrigin = Object.getOwnPropertyDescriptor(Proto, "timeOrigin")!.get as (this: unknown) => number
+  /** The real `performance.timeOrigin` of the document the clock started in. */
+  const realOrigin = nativeOrigin.call(first)
+  /** The `performance` the clock last read, and its origin's distance from `realOrigin`, exact and 0 in the first. */
+  let known: object | undefined
+  let shift = 0
+  /** Defines the clock's `now` and `timeOrigin` on a `performance`, once the shim has made them. */
+  let adopt = (_target: object) => {}
+  /** The realm's `performance` now, with the clock's readings and `shift` brought up to date for it. */
+  const sync = (): object => {
+    const current = readPerformance()
+    if (current !== known) {
+      known = current
+      shift = nativeOrigin.call(current) - realOrigin
+      adopt(current)
+    }
+    return current
+  }
+  /** The real time since `realOrigin`, also once another document replaces that one in this realm. */
+  const realPerf = (): number => {
+    const current = sync()
+    return nativeNow.call(current) + shift
+  }
   const realSetTimeout = global.setTimeout.bind(global)
   const realClearTimeout = global.clearTimeout.bind(global)
   const realClearInterval = global.clearInterval.bind(global)
@@ -145,16 +192,17 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
    * resumes, when it carries on from `ticks`.
    */
   let skew = 0
+  /**
+   * On a running clock, the wall time where `performance.now()` reads 0, a whole millisecond: its wall time is on the
+   * same timeline as its timers, so a timer set in controlled time is due when `Date.now()` reaches the time it was
+   * set for, and one set while the clock runs at most 1 ms after. Only the clock's anchor, where it starts running,
+   * reads the real `Date.now()`, which can drift a millisecond either way from the real `performance.now()`.
+   */
+  let base = initial.mode === "offset" ? Math.round(realNow() + initial.by - realPerf()) : 0
   /** When `skew` last changed, on the timeline: no animation frame of the running clock is earlier. */
   let floor = 0
-  const realOrigin = performance.timeOrigin
   /** A controlled clock's `performance.timeOrigin`: the timeline's wall time where it reached this document. */
   let origin: number | undefined = initial.mode === "controlled" ? initial.wall : undefined
-  Object.defineProperty(performance, "timeOrigin", {
-    get: () => origin === undefined ? realOrigin : origin,
-    configurable: true,
-    enumerable: true
-  })
   /** Whether a timer is running, or the page's tasks after it: a timer set then waits at least 1 ms. */
   let duringTick = false
   /** Whether a control is running: the real timer that drives a running clock's timers leaves them to it. */
@@ -174,9 +222,12 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
   let frameDriver: number | undefined = undefined
 
   const wall = (): number =>
-    state.mode === "fixed" ? state.wall : state.mode === "offset" ? realNow() + state.by : state.wall + ticks
+    state.mode === "fixed" ? state.wall : state.mode === "offset" ? Math.floor(base + perf()) : state.wall + ticks
   const perf = (): number => state.mode === "controlled" ? ticks : realPerf() + skew
-  /** Moves a running clock forward by `by`: its `performance.now()`, and an offset clock's wall time. */
+  /**
+   * Moves a running clock forward by `by`: its `performance.now()`, and so an offset clock's wall time, which
+   * reads the same timeline.
+   */
   const skip = (by: number) => {
     skew += by
     floor = perf()
@@ -192,7 +243,11 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
    * A real animation frame's time on the timeline `performance.now()` reads: not before the running clock last
    * moved, nor after now, which Firefox's coarser `performance.now()` can otherwise read as earlier than the frame.
    */
-  const frameTime = (at: number): number => Math.min(perf(), Math.max(floor, at + skew))
+  const frameTime = (at: number): number => {
+    // The frame's time is on the current document's timeline, which `shift` carries onto the clock's
+    sync()
+    return Math.min(perf(), Math.max(floor, at + shift + skew))
+  }
   /** Runs a timer, reporting what it throws to the page, and returns that. */
   const run = (timer: Timer, frameAt?: number): { readonly error: unknown } | undefined => {
     try {
@@ -371,11 +426,10 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
     }
   }
   /**
-   * Controlled time from `at`: the timers keep the delay each has left, and the running clock's frames wait for
-   * the next frame of controlled time.
+   * Controlled time from `at`, the timeline moved by `shift`: each timer keeps the delay it has left, rounded up to
+   * a whole millisecond, and the running clock's frames wait for the next frame of controlled time.
    */
-  const toControlled = (at: number) => {
-    const shift = at - perf()
+  const toControlled = (at: number, shift: number) => {
     if (driver !== undefined) realClearTimeout(driver)
     driver = undefined
     armedAt = Infinity
@@ -403,7 +457,6 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
   FakeDate.UTC = RealDate.UTC
   Object.defineProperty(FakeDate, "name", { value: "Date" })
   global.Date = FakeDate
-  performance.now = () => perf()
   global.setTimeout = (callback: unknown, delay?: unknown, ...args: Array<unknown>) =>
     schedule(callback, delay, args, false, false)
   global.setInterval = (callback: unknown, delay?: unknown, ...args: Array<unknown>) =>
@@ -422,6 +475,31 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
   }
   /** A method's descriptor, as the platform's own are: writable, configurable, and not enumerable. */
   const method = (value: (...args: Array<any>) => unknown) => ({ value, writable: true, configurable: true })
+  // Methods and getters, so neither can be constructed; each calls the platform's own first, which refuses a
+  // receiver that isn't a `performance`
+  const readings = {
+    now(this: unknown) {
+      nativeNow.call(this)
+      return perf()
+    },
+    get timeOrigin() {
+      nativeOrigin.call(this)
+      return origin === undefined ? realOrigin : origin
+    }
+  }
+  const descriptors = {
+    now: method(readings.now),
+    timeOrigin: {
+      get: Object.getOwnPropertyDescriptor(readings, "timeOrigin")!.get!,
+      configurable: true,
+      enumerable: true
+    }
+  }
+  // On each `performance` itself, where they win over a page's own readings, as on the prototype a replaced
+  // document's reads before the clock next looks
+  adopt = (target) => Object.defineProperties(target, descriptors)
+  Object.defineProperties(Proto, descriptors)
+  adopt(sync())
   // `Temporal.Now` reads the clock's wall time, in the page's own time zone unless given one; the rest of
   // `Temporal` stays the browser's
   const RealTemporal = global.Temporal
@@ -541,7 +619,11 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
   const jumpTo = async (to: number, by: number | null) => {
     if (state.mode === "offset" && by !== null) {
       if (by > state.by) await jump(by - state.by)
-      else state = { mode: "offset", by }
+      else {
+        // Back moves only the wall time, whole milliseconds both
+        base += by - state.by
+        state = { mode: "offset", by }
+      }
       return
     }
     const delta = to - wall()
@@ -562,11 +644,13 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
         if (state.mode === "controlled" && next.mode !== "controlled") toRunning()
         if (state.mode !== "controlled" && next.mode === "controlled") {
           // A clock that becomes controlled counts its time from 0 here
-          toControlled(0)
+          toControlled(0, -perf())
           origin = next.wall
         }
         // A controlled document keeps the time that passed in it: the timeline's wall time is now `next.wall`
         state = next.mode === "controlled" ? { mode: "controlled", wall: next.wall - ticks } : next
+        // An offset clock's wall time is anchored to the real one here, then runs on its timeline
+        if (next.mode === "offset") base = Math.round(realNow() + next.by - perf())
       }),
     adjust: (by: number, at: number, budget: number) =>
       queue(async () => {
@@ -582,9 +666,12 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
       queue(async () => {
         current = Math.max(current, at)
         if (state.mode !== "controlled") {
-          // `performance.now()` and the timers carry on from where they are, in whole milliseconds
-          const now = wall()
-          toControlled(Math.ceil(perf()))
+          // `performance.now()` and the timers carry on from where they are, the timeline rounded up to a whole
+          // millisecond and the wall time with it, so a timer set in controlled time stays due at the wall time it
+          // was due at, and one set while running at the first whole millisecond at or after its delay
+          const from = Math.ceil(perf())
+          const now = state.mode === "offset" ? base + from : state.wall
+          toControlled(from, 0)
           origin = now - ticks
           state = { mode: "controlled", wall: now - ticks }
         }
@@ -593,9 +680,14 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
     resume: (at: number) =>
       queue(() => {
         current = Math.max(current, at)
-        const by = wall() - realNow()
-        if (state.mode === "controlled") toRunning()
-        state = { mode: "offset", by }
+        const now = wall()
+        // The wall time carries on from the controlled one, on the timeline that carries on from `ticks`; a fixed
+        // clock's runs from its fixed time
+        if (state.mode === "controlled") {
+          base = state.wall
+          toRunning()
+        } else if (state.mode === "fixed") base = Math.ceil(now - perf())
+        state = { mode: "offset", by: now - realNow() }
       })
   }
   Object.defineProperty(global, symbol, { value: controls, enumerable: false })
