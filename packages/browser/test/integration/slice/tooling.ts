@@ -474,7 +474,9 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
                 Object.defineProperty(window, "__saved", { value: saved, configurable: true })
                 ;(Reflect as any).apply = (target: any, self: any, args: any) =>
                   self instanceof WeakSet ? true : saved.apply(target, self, args)
+                // oxlint-disable-next-line eslint/no-extend-native -- Replace what the listener would call, to check it kept its own.
                 WeakSet.prototype.has = () => true
+                // oxlint-disable-next-line eslint/no-extend-native -- Replace what the listener would call, to check it kept its own.
                 WeakSet.prototype.add = function() {
                   return this
                 }
@@ -483,7 +485,9 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
                 page.evaluateInMainWorld(() => {
                   const saved = (window as any).__saved
                   Reflect.apply = saved.apply
+                  // oxlint-disable-next-line eslint/no-extend-native -- Restore the page's original methods.
                   WeakSet.prototype.has = saved.has
+                  // oxlint-disable-next-line eslint/no-extend-native -- Restore the page's original methods.
                   WeakSet.prototype.add = saved.add
                 }).pipe(Effect.ignore)
             )

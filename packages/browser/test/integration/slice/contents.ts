@@ -8142,8 +8142,11 @@ document.getElementById("form").addEventListener("submit", (event) => {
           const { origin } = yield* site
           const page = yield* SharedContext.newPage
           yield* page.goto(
-            fixtureUrl(origin, "<form><input name=\"previousElementSibling\"><input name=\"children\"><input name=\"shadowRoot\">" +
-              "<input type=\"file\"></form>"),
+            fixtureUrl(
+              origin,
+              "<form><input name=\"previousElementSibling\"><input name=\"children\"><input name=\"shadowRoot\">" +
+                "<input type=\"file\"></form>"
+            ),
             {
               waitUntil: "load"
             }
