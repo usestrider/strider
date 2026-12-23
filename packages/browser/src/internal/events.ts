@@ -19,6 +19,9 @@
  * Delivering can take an effect: a response's body loads after the response, and a
  * navigation waited for until `load` ends after it commits. It runs in the subscriber, as `where` does, and its
  * failure fails the wait or the stream. `history` only projects, and never waits.
+ *
+ * A subscription's queue says what ended or overflowed it (`Ended`), not the public error, which describes an
+ * operation: a stream's is the one that reads the failure, and a wait's is the wait's own.
  */
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
@@ -28,7 +31,7 @@ import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
-import * as Deadline from "../Deadline.ts"
+import type * as Deadline from "../Deadline.ts"
 import * as Diagnostics from "../Diagnostics.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import * as Subscription from "../Subscription.ts"
@@ -80,7 +83,34 @@ export interface End {
   readonly overflowed?: boolean | undefined
 }
 
-export type Failure = Subscription.EventOverflow | Target.TargetGone | Cause.Done
+/**
+ * How a subscription failed, as its queue carries it: its target ended, or it overflowed. Whoever ends or feeds the
+ * channel doesn't build the public error, whose diagnostics belong to whoever receives it (`readEnd`).
+ */
+export class Ended {
+  readonly how:
+    | { readonly _tag: "TargetGone"; readonly target: Target.Description; readonly reason: Target.CloseReason }
+    | { readonly _tag: "EventOverflow"; readonly bound: number; readonly at: MonotonicInstant.MonotonicInstant }
+  constructor(how: Ended["how"]) {
+    this.how = how
+  }
+}
+
+export type Failure = Ended | Cause.Done
+
+/** The public error for what ended a subscription, described by the operation that reads it here and now. */
+const read = ({ how }: Ended): Subscription.EventOverflow | Target.TargetGone => {
+  const diagnostics = Operation.diagnosticsNow()
+  return how._tag === "TargetGone"
+    ? new Target.TargetGone({ target: how.target, reason: how.reason, diagnostics })
+    : new Subscription.EventOverflow({ bound: how.bound, at: how.at, diagnostics })
+}
+
+/** A stream with what ended its subscription made the public error as its consumer pulls it. */
+export const readEnd = <A, E, R>(
+  self: Stream.Stream<A, E | Ended, R>
+): Stream.Stream<A, E | Subscription.EventOverflow | Target.TargetGone, R> =>
+  Stream.mapError(self, (error) => error instanceof Ended ? read(error) : error)
 
 interface Subscriber<A> {
   /**
@@ -153,8 +183,8 @@ export const make = <A>(target: Target.Description, cap: () => number): Channel<
   losses: new Map()
 })
 
-const gone = (target: Target.Description, reason: Target.CloseReason) =>
-  new Target.TargetGone({ target, reason, diagnostics: Operation.diagnosticsNow() })
+const overflowFailure = <A>(subscriber: Subscriber<A>) =>
+  Cause.fail(new Ended({ _tag: "EventOverflow", bound: subscriber.bound, at: now() }))
 
 const offer = <A>(channel: Channel<A>, entry: Entry<A>): void => {
   for (const observer of channel.observers) {
@@ -169,16 +199,7 @@ const offer = <A>(channel: Channel<A>, entry: Entry<A>): void => {
     // A full buffer fails its own subscription, and no other
     channel.subscribers.delete(subscriber)
     subscriber.settled?.(entry.value)
-    Queue.failCauseUnsafe(
-      subscriber.queue,
-      Cause.fail(
-        new Subscription.EventOverflow({
-          bound: subscriber.bound,
-          at: now(),
-          diagnostics: Operation.diagnosticsNow()
-        })
-      )
-    )
+    Queue.failCauseUnsafe(subscriber.queue, overflowFailure(subscriber))
   }
 }
 
@@ -190,7 +211,7 @@ const offer = <A>(channel: Channel<A>, entry: Entry<A>): void => {
 export const collect = <A>(
   channel: Channel<A>,
   accepts: (entry: Entry<A>) => boolean
-) => Effect.map(subscribe(channel, accepts, 64), (subscriber) => Queue.clear(subscriber.queue))
+) => Effect.map(subscribe(channel, accepts, 64), (subscriber) => Effect.mapError(Queue.clear(subscriber.queue), read))
 
 const drop = <A>(channel: Channel<A>, entry: Entry<A>): void => {
   channel.dropped++
@@ -240,12 +261,7 @@ export const revise = <A>(channel: Channel<A>, entry: Entry<A>): void => {
 
 const overflowed = <A>(subscriber: Subscriber<A>): void => {
   subscriber.settled?.()
-  Queue.failCauseUnsafe(
-    subscriber.queue,
-    Cause.fail(
-      new Subscription.EventOverflow({ bound: subscriber.bound, at: now(), diagnostics: Operation.diagnosticsNow() })
-    )
-  )
+  Queue.failCauseUnsafe(subscriber.queue, overflowFailure(subscriber))
 }
 
 /** An event its source lost, as though it had been published now. */
@@ -310,7 +326,12 @@ const close = <A>(channel: Channel<A>, subscriber: Subscriber<A>, how: End): voi
   if (subscriber.onEnd !== undefined && subscriber.onEnd(how, Queue.sizeUnsafe(subscriber.queue))) {
     Queue.shutdownUnsafe(subscriber.queue)
   } else if (how.normal) Queue.endUnsafe(subscriber.queue)
-  else Queue.failCauseUnsafe(subscriber.queue, Cause.fail(gone(channel.target, how.reason)))
+  else {
+    Queue.failCauseUnsafe(
+      subscriber.queue,
+      Cause.fail(new Ended({ _tag: "TargetGone", target: channel.target, reason: how.reason }))
+    )
+  }
 }
 
 /**
@@ -356,8 +377,8 @@ const subscribe = <A>(
 
 /**
  * Every entry the filter accepts from now on, with no bound, for a recording that keeps them all:
- * its queue ends when the channel's target ends normally or the scope closes, and fails with `TargetGone` on
- * another end.
+ * its queue ends when the channel's target ends normally or the scope closes, and fails with `Ended` on another
+ * end.
  */
 export const recorded = <A>(
   channel: Channel<A>,
@@ -487,19 +508,22 @@ export const next = <A, B, PE, PR, DE = never>(
     let delivering: Option.Option<A> = Option.none()
     // Whether an entry is being delivered or checked against `where`
     let busy = false
+    // Its failures are the wait's own, whoever ends the channel or reads the wait
+    const gone = (reason: Target.CloseReason) =>
+      new Target.TargetGone({ target: channel.target, reason, diagnostics: record.diagnostics() })
     // Entries queued before the end, with none being delivered, are still the wait's: the queue ends after them,
     // and the worker delivers and checks them first, failing the wait once it is empty. Otherwise the end latches
     // `TargetGone` now, so a delivery or predicate blocked on the ended target can't hold the wait.
     const registered = yield* subscribe(channel, accepts, Number.POSITIVE_INFINITY, (how, pending) => {
       if (pending > 0 && !busy) return false
-      commit(Exit.fail(gone(channel.target, how.reason)))
+      commit(Exit.fail(gone(how.reason)))
       return true
     }).pipe(Effect.provideService(Scope.Scope, lifetime))
     subscriber = registered
     if (outcome !== undefined) {
       release()
     }
-    const take: Effect.Effect<B, PE | DE | Target.TargetGone | Subscription.EventOverflow | Cause.Done> = Effect.gen(
+    const take: Effect.Effect<B, PE | DE | Failure> = Effect.gen(
       function*() {
         while (true) {
           if (outcome !== undefined) {
@@ -553,19 +577,19 @@ export const next = <A, B, PE, PR, DE = never>(
     }
     const work = take.pipe(
       Effect.catch((failure): Effect.Effect<never, PE | DE | Target.TargetGone | Deadline.Timeout> => {
-        if (Deadline.isTimeout(failure) || Target.isTargetGone(failure)) {
-          return Effect.fail(failure)
+        if (failure instanceof Ended) {
+          // A `next` buffer has no bound, so only a source that lost events overflows it
+          return failure.how._tag === "TargetGone"
+            ? Effect.fail(gone(failure.how.reason))
+            : Effect.interrupt
         }
         if (Cause.isDone(failure)) {
           // Its target ended normally, which a wait still fails on; or its scope closed, which interrupts it
           return Option.isSome(channel.end)
-            ? Effect.fail(gone(channel.target, channel.end.value.reason))
+            ? Effect.fail(gone(channel.end.value.reason))
             : Effect.interrupt
         }
-        // A `next` buffer has no bound, so it never overflows
-        return Subscription.isEventOverflow(failure)
-          ? Effect.interrupt
-          : Effect.fail(failure as PE | DE)
+        return Effect.fail(failure)
       })
     )
     const complete = (exit: Exit.Exit<B, PE | DE | Target.TargetGone | Deadline.Timeout>) => {
@@ -596,6 +620,40 @@ export const next = <A, B, PE, PR, DE = never>(
   })
 
 /**
+ * `stream` before its consumer: it fails with `Ended` where `stream` fails with `TargetGone` or `EventOverflow`, for
+ * a module that buffers it again, whose consumer pulls through `readEnd`.
+ */
+export const unreadStream = <A, B, PE, PR, DE = never>(
+  kind: Kind<A, B>,
+  channel: Channel<A>,
+  accepts: (entry: Entry<A>) => boolean,
+  where: Subscription.Where<B, PE, PR> | undefined,
+  delivery?: Delivery<A, B, DE>,
+  /**
+   * Told once that the stream's subscription ended, with the entry that overflowed it, if it did; what it queued
+   * before is still delivered.
+   */
+  ended?: ((overflowed: A | undefined) => void) | undefined
+): Effect.Effect<Stream.Stream<B, PE | DE | Ended>, never, Scope.Scope | PR> =>
+  Effect.gen(function*() {
+    const context = yield* Effect.context<PR>()
+    let told = false
+    const settled = (overflowed?: A) => {
+      if (told) return
+      told = true
+      ended?.(overflowed)
+    }
+    const subscriber = yield* subscribe(channel, accepts, yield* Subscription.Capacity, undefined, settled)
+    const entries = Stream.fromQueue(subscriber.queue)
+    const events: Stream.Stream<B, DE | Ended> = delivery === undefined
+      ? entries.pipe(Stream.map((entry) => kind.deliver(entry.value)))
+      : entries.pipe(Stream.mapEffect((entry) => delivery.deliver(entry.value)))
+    return where === undefined
+      ? events
+      : events.pipe(Stream.filterEffect((event) => Effect.provideContext(where(event), context)))
+  })
+
+/**
  * `stream`: subscribed when it returns; every event the filter and `where` accept, from then on. It ends
  * when its target ends normally or its scope closes, and fails with `TargetGone` on another end and with
  * `EventOverflow` when its consumer falls more than `Subscription.Capacity` events behind.
@@ -615,24 +673,7 @@ export const stream = <A, B, PE, PR, DE = never>(
   Stream.Stream<B, PE | DE | Subscription.EventOverflow | Target.TargetGone>,
   never,
   Scope.Scope | PR
-> =>
-  Effect.gen(function*() {
-    const context = yield* Effect.context<PR>()
-    let told = false
-    const settled = (overflowed?: A) => {
-      if (told) return
-      told = true
-      ended?.(overflowed)
-    }
-    const subscriber = yield* subscribe(channel, accepts, yield* Subscription.Capacity, undefined, settled)
-    const entries = Stream.fromQueue(subscriber.queue)
-    const events: Stream.Stream<B, DE | Subscription.EventOverflow | Target.TargetGone> = delivery === undefined
-      ? entries.pipe(Stream.map((entry) => kind.deliver(entry.value)))
-      : entries.pipe(Stream.mapEffect((entry) => delivery.deliver(entry.value)))
-    return where === undefined
-      ? events
-      : events.pipe(Stream.filterEffect((event) => Effect.provideContext(where(event), context)))
-  })
+> => Effect.map(unreadStream(kind, channel, accepts, where, delivery, ended), readEnd)
 
 /** Whether an entry was folded after its page's main frame last committed a new document; one of no page was. */
 const sinceNavigation = (entry: Entry<unknown>) => entry.navigated === undefined || entry.order >= entry.navigated.at

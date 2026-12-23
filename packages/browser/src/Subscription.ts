@@ -255,7 +255,9 @@ const EventOverflowTypeId = "~@usestrider/browser/Subscription/EventOverflow"
  * **Details**
  *
  * Only that stream fails; other subscriptions to the same events go on. `bound` is its buffer's size
- * (`Capacity`) and `at` is when it overflowed.
+ * (`Capacity`) and `at` is when it overflowed. `diagnostics` describes the operation that reads the failure from the
+ * stream, not the one that subscribed, as for the `TargetGone` a stream fails with; read outside any operation, it
+ * has an `operationId` of its own.
  *
  * @stability unstable
  * @category errors
