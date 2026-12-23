@@ -275,6 +275,62 @@ describe("CDP durable response collection", () => {
       })
     ))
 
+  it.effect("covers a collecting page when a worker starts before the page's staged durable reply", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const writes: Array<string> = []
+        const fixture = yield* withBodyTarget("page", session)
+        const wire = (name: string): ProtocolClient.Session =>
+          ({
+            ...session,
+            key: name as Protocol.SessionKey,
+            send: (command: Protocol.Command<string, unknown, unknown>) =>
+              Effect.sync(() => {
+                writes.push(`${name} ${command.method}`)
+                return {}
+              })
+          }) as ProtocolClient.Session
+        const mirror = wire("mirror")
+        const root = {
+          ...session,
+          send: () => Effect.succeed({ sessionId: "mirror" })
+        } as ProtocolClient.Session
+        const state = { ...fixture.state, root: () => root, control: { ...control, received: () => mirror } }
+        state.registry.add(fixture.where, heldBodies(1024), state.ids.registration())
+        const pageGate = yield* Scope.make()
+        let acknowledge: (() => void) | undefined
+        const setup: Declare.Setup = {
+          send: (command, receive) =>
+            Effect.sync(() => {
+              if (command.method === durableCommand) acknowledge = () => receive?.(undefined as never)
+            }),
+          read: () => Effect.void
+        }
+        yield* Declare.configureTarget(state, fixture.target, fixture.page, setup).pipe(Scope.provide(pageGate))
+        assert.isDefined(acknowledge)
+
+        const { target: worker } = yield* withBodyTarget("service_worker", wire("worker"))
+        state.workerContexts.set(worker, fixture.page.context)
+        state.targets.set(worker.session, worker)
+        const starting = yield* fixture.page.context.workerGate(state, worker, true).pipe(Effect.forkChild)
+        yield* drain
+        acknowledge!()
+        yield* Scope.close(pageGate, Exit.void)
+        yield* Fiber.join(starting)
+        assert.include(writes, "worker Runtime.runIfWaitingForDebugger")
+        assert.strictEqual(fixture.target.durableMessages, 1024)
+        assert.include(
+          writes,
+          "mirror Network.enable",
+          "the page needs a mirror even if its durable reply came during worker startup"
+        )
+        assert.isBelow(
+          writes.indexOf("mirror Network.enable"),
+          writes.indexOf("worker Runtime.runIfWaitingForDebugger")
+        )
+      })
+    ))
+
   it.effect("attaches no body mirror in a context where no service worker has attached", () =>
     Effect.gen(function*() {
       const fixture = yield* withBodyTarget("page", session)
