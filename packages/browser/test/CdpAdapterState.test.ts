@@ -335,7 +335,6 @@ describe("CDP durable response collection", () => {
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
         const writes: Array<string> = []
-        const fixture = yield* withBodyTarget("page", session)
         const wire = (name: string): ProtocolClient.Session =>
           ({
             ...session,
@@ -346,29 +345,49 @@ describe("CDP durable response collection", () => {
                 return command.method === "Target.attachToTarget" ? { sessionId: "mirror" } : {}
               })
           }) as ProtocolClient.Session
+        const fixture = yield* withBodyTarget("page", wire("page"))
         const mirror = wire("mirror")
         const root = wire("root")
         const state = { ...fixture.state, root: () => root, control: { ...control, received: () => mirror } }
-        const id = state.ids.registration()
-        state.registry.add(fixture.where, heldBodies(1024), id)
+        // The collection is declared before the page attaches, so the page's setup writes it
+        state.targets.delete(fixture.target.session)
+        const collection = yield* Scope.make()
+        yield* Declare.declare(state, fixture.where, heldBodies(1024)).pipe(Scope.provide(collection))
+        state.targets.set(fixture.target.session, fixture.target)
+        // The browser refuses the staged durable write: its reply fails, so its success callback never runs
+        const refusals: Array<Effect.Effect<void, Protocol.ProtocolError>> = []
+        const setup: Declare.Setup = {
+          send: (command, receive) =>
+            Effect.sync(() => {
+              if (command.method !== durableCommand) return
+              refusals.push(
+                Effect.fail(
+                  new Protocol.ProtocolError({ reason: new Protocol.Unsupported({ method: durableCommand }) })
+                ).pipe(
+                  Effect.tap(() => Effect.sync(() => receive?.(undefined as never)))
+                )
+              )
+            }),
+          read: () => Effect.void
+        }
         const pageGate = yield* Scope.make()
-        // The durable write is staged and never acknowledged, as when the browser refuses it
-        const setup: Declare.Setup = { send: () => Effect.void, read: () => Effect.void }
         yield* Declare.configureTarget(state, fixture.target, fixture.page, setup).pipe(Scope.provide(pageGate))
+        assert.lengthOf(refusals, 1)
 
         const { target: worker } = yield* withBodyTarget("service_worker", wire("worker"))
         state.workerContexts.set(worker, fixture.page.context)
         state.targets.set(worker.session, worker)
         const starting = yield* fixture.page.context.workerGate(state, worker, true).pipe(Effect.forkChild)
         yield* drain
+        yield* Effect.flip(refusals[0]!)
         yield* Scope.close(pageGate, Exit.void)
         yield* Fiber.join(starting)
         assert.strictEqual(fixture.target.durableMessages, "unknown")
         assert.include(writes, "mirror Network.enable")
+        assert.notInclude(writes, "root Target.detachFromTarget")
 
-        state.registry.remove(id)
-        yield* Declare.reconcileTarget(state, fixture.target, fixture.page)
-        assert.include(writes, "root Target.detachFromTarget", "releasing the collection detaches the mirror")
+        yield* Scope.close(collection, Exit.void)
+        assert.include(writes, "root Target.detachFromTarget", "closing the collection detaches the mirror")
         assert.isUndefined(fixture.target.bodyMirror)
       })
     ))
