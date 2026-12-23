@@ -154,7 +154,9 @@ const feedText = Effect.fn("feedText")(function*(page: Page.Page) {
   `Browser.capabilities` says which (`network.bodyChunks`).
 - A streamed body isn't kept past a navigation on Chromium or WebKit: read after the page navigates away, it fails
   with `why: "evicted"`. Firefox still has it, and a response a route fulfilled reads the route's bytes, as one
-  chunk, on every browser.
+  chunk, on every browser. On Chromium, a response a service worker made, on a page where a decoded subscription or
+  a recording also keeps bodies, is kept as it finishes loading, so it still reads after the page navigates away.
+  A popup's initial document, when a service worker serves it, has no body: reading it fails with `why: "evicted"`.
 - On Chromium, a dedicated worker's script body read from the browser goes with the worker: read after the worker
   ends, it fails with `why: "evicted"`. Firefox and WebKit still have it, and a script a route fulfilled is still
   read from the route's bytes after the worker ends.

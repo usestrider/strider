@@ -2701,6 +2701,25 @@ bytes the route sent, kept with its hop and read as one chunk whatever the brows
 `NetworkResponse.body(target, response)` read of any delivered response, which would need every body kept without a
 subscription asking for it.
 
+## On Chromium, a service worker's response bodies are read through a second session
+
+Where a collection keeps bodies past a navigation, Chromium (durable messages) keeps none for a response a service
+worker makes, so the Chromium adapter attaches a second session, with network events on, no durable messages, and
+buffers sized as the collection's, to each collecting page and out-of-process frame target of a context where a
+service worker has attached, reads each such body from it as the request finishes, and keeps it. The worker's gate
+attaches it before Strider resumes the worker, so its commands reach the browser before the worker can answer a
+request, including on a page whose collection is still being written; a page that collects later gets it with its
+collection. A popup's renderer applies the second session's commands only after its initial document has loaded, so
+that document has no body when a service worker serves it; waiting for the session before resuming the
+popup stalls it, since the renderer answers only once the popup runs. It stays until the collection ends, through the
+worker's restarts, and the adapter drops its events, which repeat the target's. Its renderer buffer goes with the
+frame's next commit, so a navigation that commits before the read reaches the browser still loses the body.
+Rejected: attaching it to every collecting page, which cost every collection an attach and every body a second copy
+where no service worker can answer; streaming the body as it arrives (`Network.streamResourceContent`), which under
+durable messages returns only what comes after the command reaches the renderer, and so lost small bodies and
+worker-answered navigations nearly every time; and turning durable messages off, which would bring these bodies back
+but drop every other body at its document's next navigation.
+
 ## A context's base URL resolves what its pages are given, in one place
 
 `UserContext.Options.baseURL` is the one base a context's relative input resolves against, with no default. `goto`
