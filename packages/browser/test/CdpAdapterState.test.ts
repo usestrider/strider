@@ -19682,8 +19682,15 @@ describe("CDP element and page commands on an ending session", () => {
   })
 
   // The command's session ends under it: the detach is folded, and the command in flight fails with it
+  const noSuchFrame = new Protocol.Rejected({
+    method: "Page.createIsolatedWorld",
+    reason: "NoSuchFrame",
+    code: -32602,
+    description: "No frame for given id found"
+  })
   const endUnder = Effect.fnUntraced(function*(
-    of: "page" | "frame",
+    // "sameProcess": a child frame on the page's own session, whose world Chromium refuses to make for want of it
+    of: "page" | "frame" | "sameProcess",
     name: keyof typeof commands,
     refusal?: (page: State.PageEntry) => void
   ) {
@@ -19696,6 +19703,7 @@ describe("CDP element and page commands on an ending session", () => {
       send: (sent: Protocol.Command<string, unknown, unknown>) =>
         Effect.suspend(() => {
           if (sent.method === command.method) return end
+          if (of === "sameProcess" && sent.method === "Page.createIsolatedWorld") return end
           if (sent.method === "DOM.resolveNode") return Effect.succeed({ object: { objectId: "node-object" } })
           if (sent.method === "Runtime.callFunctionOn") {
             return Effect.succeed({ result: { type: "string", value: geometryData } })
@@ -19703,7 +19711,7 @@ describe("CDP element and page commands on an ending session", () => {
           return Effect.succeed({})
         })
     } as unknown as ProtocolClient.Session
-    const { state, page, target: parent } = yield* withPage(of === "page" ? wire : session)
+    const { state, page, target: parent } = yield* withPage(of === "frame" ? session : wire)
     state.targets.set(parent.session, parent)
     const main = state.frames.get("T1")!
     const commit = (frame: State.FrameEntry, loaderId: string) =>
@@ -19727,17 +19735,27 @@ describe("CDP element and page commands on an ending session", () => {
       state.targetsById.set("child", target)
       commit(frame, "child-doc")
     }
+    if (of === "sameProcess") {
+      frame = Tree.addFrame(state, "child", main, parent)
+      commit(frame, "child-doc")
+    }
     const document = frame.document!
-    document.realms.add(Tree.addRealm(state, {
-      uniqueId: "utility",
-      contextId: 2,
-      target,
-      frame,
-      world: CdpInput.utilityWorld,
-      origin: "https://example.test"
-    }))
+    if (of !== "sameProcess") {
+      document.realms.add(Tree.addRealm(state, {
+        uniqueId: "utility",
+        contextId: 2,
+        target,
+        frame,
+        world: CdpInput.utilityWorld,
+        origin: "https://example.test"
+      }))
+    }
     yield* state.buffer.flush
     end = Effect.suspend(() => {
+      if (of === "sameProcess") {
+        refusal?.(page)
+        return Effect.fail(new Protocol.ProtocolError({ reason: noSuchFrame }))
+      }
       // A refusal leaves the session as it was
       if (refusal !== undefined) {
         refusal(page)
@@ -19787,6 +19805,26 @@ describe("CDP element and page commands on an ending session", () => {
         assert.deepStrictEqual(error.reason.error.reason, printingFailed)
       }).pipe(Effect.scoped))
   }
+
+  for (const name of ["geometry", "setInputFilesWithFile"] as const) {
+    it.effect(`${name} fails as a replaced document when Chromium has lost a live page's frame`, () =>
+      Effect.gen(function*() {
+        const { error, document } = yield* endUnder("sameProcess", name)
+        assert(error.reason._tag === "Gone", `${error.reason._tag}: ${JSON.stringify(error.reason)}`)
+        assert.deepStrictEqual(error.reason.target, { _tag: "Document", id: document })
+        assert.deepStrictEqual(error.reason.reason, new Target.DocumentReplaced({}))
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("geometry keeps the page's reason when a frame is lost as the page closes by command", () =>
+    Effect.gen(function*() {
+      const { error } = yield* endUnder("sameProcess", "geometry", (page) => {
+        page.closing = new Target.PageClosed({ by: "command" })
+      })
+      assert(error.reason._tag === "Gone", `${error.reason._tag}: ${JSON.stringify(error.reason)}`)
+      assert.strictEqual(error.reason.target._tag, "Page")
+      assert.deepStrictEqual(error.reason.reason, new Target.PageClosed({ by: "command" }))
+    }).pipe(Effect.scoped))
 
   it.effect("contentFrame fails as a replaced document when only its frame's session ends", () =>
     Effect.gen(function*() {
