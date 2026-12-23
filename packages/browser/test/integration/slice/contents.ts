@@ -8145,12 +8145,17 @@ document.getElementById("form").addEventListener("submit", (event) => {
           yield* page.evaluateInMainWorld(() => {
             Object.defineProperty(window, "Node", { value: function PageNode() {}, configurable: true })
           })
-          const result = yield* page.locator("input").setInputFiles(FileInput.local(import.meta.filename)).pipe(
-            Effect.result
-          )
-          if (result._tag === "Failure") {
-            assert.deepInclude((result.failure as { readonly reason: unknown }).reason, { _tag: "Unsupported" })
-            assert.notInclude(result.failure.message, "came from another document")
+          const upload = page.locator("input").setInputFiles(FileInput.local(import.meta.filename)).pipe(Effect.result)
+          const replaced = yield* upload
+          yield* page.evaluateInMainWorld(() => {
+            Object.defineProperty(window, "Node", { value: null, configurable: true })
+          })
+          const unavailable = yield* upload
+          for (const result of [replaced, unavailable]) {
+            if (result._tag === "Failure") {
+              assert.deepInclude((result.failure as { readonly reason: unknown }).reason, { _tag: "Unsupported" })
+              assert.notInclude(result.failure.message, "came from another document")
+            }
           }
         }), timeout)
 
