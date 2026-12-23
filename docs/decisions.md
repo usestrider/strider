@@ -2712,7 +2712,9 @@ and query, anything else its path up to the last `/`), and its path's `.` and `.
 5.2.4), `%2e` counting as `.` as the URL parser counts it. The pattern's own text alone decides whether it is a glob, a
 `URLPattern`, or an exact URL, and the part taken from the base matches only as literal text in each: regex-escaped in
 a glob and escaped with `\` in a `URLPattern`, IPv6 colons included; an exact pattern is resolved by the URL parser
-against the base, as `goto` resolves it, so the two always agree. Errors show the joined
+against the base as `goto` resolves it, and used as given when `goto` couldn't resolve it, so the two agree except
+that matching leaves out the base's username and password, which a request's URL never carries, while navigation
+keeps them. Errors show the joined
 text. Escaping the base inside the joined string was rejected: a glob has no escape, and the form would still be read
 from the base's `*` or `:name`. Backslashes in the pattern's own text stay pattern text, since `\` is `URLPattern`'s
 escape; an exact pattern's become `/` as a link's do. A host after `//` takes the URL parser's lowercased, decoded form only when that adds no pattern syntax (none

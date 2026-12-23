@@ -8,5 +8,6 @@ pattern was a glob, a `URLPattern` or an exact URL, and acted as syntax, so `""`
 Now the pattern's own text alone decides its form, in routes, WebSocket routes, HAR recording's `url` and event
 filters, and a route asks the browser to pause the requests that form covers. An empty query the base ends with (`?`)
 is kept, a named pattern joined to an IPv6 base compiles, and a relative pattern with no `*` or `:name` of its own
-matches the URL `goto` resolves the same text to. Percent-encoded dot segments in a relative glob or `URLPattern` (`%2e%2e`, `.%2e`, `%2e.`, `%2e`) resolve as `..` and `.`
+matches the URL `goto` resolves the same text to, leaving out the base's username and password, which a request's
+URL never carries. A route whose `URLPattern` ends in an optional group, such as `/api/:id?`, now pauses `/api` too. Percent-encoded dot segments in a relative glob or `URLPattern` (`%2e%2e`, `.%2e`, `%2e.`, `%2e`) resolve as `..` and `.`
 do, as they do in a link.
