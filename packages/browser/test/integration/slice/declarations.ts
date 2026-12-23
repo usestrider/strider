@@ -5269,39 +5269,42 @@ export const declarations = (
           assert.deepStrictEqual(misses, [])
         })), timeout)
 
-      it.effect("keeps a running clock timer due at its observed wall-time deadline after pauseAt", () =>
+      it.effect("fires a running clock's timer at the first whole millisecond of its delay after pauseAt", () =>
         Effect.scoped(Effect.gen(function*() {
           const page = yield* SharedContext.newPage
           yield* page.clock.install({ mode: "controlled", at: 1000 })
           yield* page.clock.resume
           yield* page.evaluateInMainWorld(() => {
-            Reflect.set(window, "__lateBy", [])
+            Reflect.set(window, "__fired", [])
           })
-          let scheduled = 0
+          const expected: Array<number> = []
           for (let i = 0; i < 10; i++) {
             const kept = yield* page.evaluateInMainWorld(() => {
-              const lateBy = Reflect.get(window, "__lateBy") as Array<number>
+              const fired = Reflect.get(window, "__fired") as Array<number>
+              const before = performance.now()
               const start = Date.now()
               const timer = setTimeout(() =>
-                lateBy.push(Date.now() - (start + 180_000)), 180_000)
-              // Only keep timers whose installation took place in one observed wall millisecond.
-              if (Date.now() === start) {
-                return true
+                fired.push(Date.now() - (start + 180_000)), 180_000)
+              const after = performance.now()
+              // The timer is due 180000 ms past a reading between these two; keep it only when both readings fall
+              // in the same whole millisecond, or both on it, so its rounding is known.
+              if (Math.floor(before) === Math.floor(after) && Math.ceil(before) === Math.ceil(after)) {
+                return Math.ceil(before) - Math.floor(before)
               }
               clearTimeout(timer)
-              return false
+              return undefined
             })
-            if (kept) {
-              scheduled++
+            if (kept !== undefined) {
+              expected.push(kept)
             }
           }
           yield* page.clock.pauseAt(121_000)
           yield* page.clock.adjust(120_000)
-          const offsets = yield* page.evaluateInMainWorld(() =>
-            Reflect.get(window, "__lateBy") as Array<number>
+          const fired = yield* page.evaluateInMainWorld(() =>
+            Reflect.get(window, "__fired") as Array<number>
           )
-          assert(scheduled > 0)
-          assert.deepStrictEqual(offsets, Array(scheduled).fill(0))
+          assert(expected.length > 0)
+          assert.deepStrictEqual(fired, expected)
         })), timeout)
 
       it.effect("moves a running clock by an adjustment, firing its timers, and keeps it running", () =>
