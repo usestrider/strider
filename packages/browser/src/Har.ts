@@ -286,8 +286,7 @@ export interface Recording extends Declaration.Registration {
  *
  * - The recording uses the `NetworkResponse.BodyLimit` in effect when it starts. It keeps the entries for
  *   responses over that limit and leaves their bodies out.
- * - On Chromium, the entry for the first document a service worker serves to a popup has no body. Every other
- *   response a service worker makes has its body. Firefox and WebKit record it.
+ * - On Chromium, the entry for a popup's initial document, when a service worker serves it, has no body.
  * - On WebKit, while response bodies are collected, navigation and reload wait for the responded, committed main
  *   document to finish loading and for document body reads already started on the page to settle. Unresponded
  *   or uncommitted loads and unfinished iframe loads do not delay dispatch. The wait is interruptible within the

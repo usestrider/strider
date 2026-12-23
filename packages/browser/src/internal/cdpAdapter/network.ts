@@ -1172,7 +1172,7 @@ export const responseBody = Effect.fnUntraced(function*(state: State, hop: Netwo
  * Reads a service worker's response body from its target's body mirror as its request finishes, before the frame's
  * next commit drops it there, and keeps it on the request for `responseBody` (`writeBodyMirror` in `declare.ts`). A
  * body over the collection's limit isn't read. Where the mirror has gone, or its read fails, the body is read from
- * the target's own session, as any other. A popup's first document finds no body in either: its renderer applies the
+ * the target's own session, as any other. A popup's initial document finds no body in either: its renderer applies the
  * mirror's `Network.enable` only after that document has loaded.
  */
 const readWorkerBody = (
