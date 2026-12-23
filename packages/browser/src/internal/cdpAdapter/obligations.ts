@@ -426,6 +426,7 @@ const paused = (
     target,
     requestId: params.requestId,
     phase,
+    method: params.request.method,
     attribution,
     body: postData(params.request),
     networkId: params.networkId,
@@ -564,6 +565,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         target,
         requestId: params.requestId,
         phase: "auth",
+        method: params.request.method,
         attribution: undefined,
         body: postData(params.request),
         networkId,
@@ -776,6 +778,29 @@ const locationOf = (headers: Readonly<Record<string, string>>): string | undefin
 const pausedLocation = (headers: ReadonlyArray<Fetch.HeaderEntry>): string | undefined =>
   headers.find((header) => header.name.toLowerCase() === "location")?.value
 
+/** The statuses whose response has no body (1xx, 204, 205 and 304), which Chromium reads as empty. */
+const bodylessStatus = (status: number): boolean => status < 200 || status === 204 || status === 205 || status === 304
+
+/** Each cookie a `set-cookie` value sets: several are one value, a line each. */
+const cookieLines = (entries: Iterable<readonly [string, string]>): Set<string> => {
+  const lines = new Set<string>()
+  for (const [name, value] of entries) {
+    if (name.toLowerCase() !== "set-cookie") continue
+    for (const line of value.split("\n")) if (line.trim() !== "") lines.add(line.trim())
+  }
+  return lines
+}
+
+/** Whether the route's headers set a cookie the paused response's didn't. */
+const addsCookie = (
+  headers: Readonly<Record<string, string>>,
+  paused: ReadonlyArray<Fetch.HeaderEntry>
+): boolean => {
+  const before = cookieLines(paused.map((header) => [header.name, header.value] as const))
+  for (const line of cookieLines(Object.entries(headers))) if (!before.has(line)) return true
+  return false
+}
+
 const decide = (
   state: State,
   obligation: Extract<ObligationEntry, { _tag: "PausedRequest" }>,
@@ -855,31 +880,43 @@ const decide = (
         )
       }
       const headers = Option.getOrUndefined(decision.headers)
-      // Chromium follows the redirect target it worked out from the server's Location when the redirect arrived:
-      // a continue that changes the headers sends that saved target with them, so the page goes where the server
-      // said while its response reports the route's Location. Only a fulfill works the target out again, from the
-      // headers it's given, so a redirect that stays one, whose Location the route changed, is answered with one.
-      // Chromium has already stored the server's cookies by the pause, and a redirect's body is never shown to the
-      // page
-      if (
-        paused !== undefined && headers !== undefined && redirectStatuses.has(paused.status) &&
-        redirectStatuses.has(status ?? paused.status)
-      ) {
-        const location = locationOf(headers)
-        if (location !== undefined && location !== pausedLocation(paused.headers)) {
+      // Chromium's continue only replaces the headers the page sees: the network stack has already stored the
+      // response's cookies and worked out its redirect, if any, from the server's headers, and goes on loading the
+      // server's body. Only a fulfill makes it act on the headers it's given, so a change that needs that is
+      // answered with one, and the network's response it stays: a cookie the route adds or changes, a redirect
+      // whose Location the route changed (Chromium would follow the server's), and a response the route turns into
+      // a redirect (Chromium wouldn't follow it). The fulfill carries the body the server sent, read whole first,
+      // unless the response has none to show: a redirect the browser follows, a response to a HEAD, or a status
+      // without a body
+      if (paused !== undefined && changed) {
+        const outgoing = status ?? paused.status
+        const location = headers === undefined ? pausedLocation(paused.headers) : locationOf(headers)
+        const redirects = redirectStatuses.has(outgoing) && location !== undefined
+        const fulfills =
+          (redirects && (!redirectStatuses.has(paused.status) || location !== pausedLocation(paused.headers))) ||
+          (headers !== undefined && addsCookie(headers, paused.headers))
+        if (fulfills) {
+          const responseHeaders = headers === undefined ? paused.headers : fetchHeaders(headers)
+          const body = redirects || obligation.method === "HEAD" || bodylessStatus(outgoing)
+            ? Effect.succeed("")
+            : Effect.map(
+              Fetch.getResponseBody({ requestId }).pipe(on),
+              (read) => read.base64Encoded ? read.body : Kit.encodeBase64(new TextEncoder().encode(read.body))
+            )
           return answering(
             obligation.attribution,
             { status, headers },
             false,
-            Fetch.fulfillRequest({
-              requestId,
-              responseCode: status ?? paused.status,
-              responsePhrase: status === undefined
-                ? StatusPhrases.orStandard(paused.status, paused.statusText)
-                : StatusPhrases.of(status),
-              responseHeaders: fetchHeaders(headers),
-              body: ""
-            }).pipe(on)
+            Effect.flatMap(body, (body) =>
+              Fetch.fulfillRequest({
+                requestId,
+                responseCode: outgoing,
+                responsePhrase: status === undefined
+                  ? StatusPhrases.orStandard(paused.status, paused.statusText)
+                  : StatusPhrases.of(status),
+                responseHeaders,
+                body
+              }).pipe(on))
           )
         }
       }
