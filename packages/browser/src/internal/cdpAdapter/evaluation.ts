@@ -38,6 +38,7 @@ import {
   documentOf,
   type Event,
   frameById,
+  type FrameEntry,
   frameOf,
   placement,
   placementOf,
@@ -941,13 +942,41 @@ const matchesWorld = (realm: RealmEntry, world: Adapter.World): boolean =>
   realm.world._tag === world._tag &&
   (world._tag === "Main" || (realm.world._tag === "Isolated" && realm.world.name === world.name))
 
+/**
+ * Has Chromium make a child frame's main world, if it hasn't yet, by resolving the frame's document node with no
+ * context, which Chromium does in that frame's main world, and releases the node. A frame its session has no
+ * parent document for is the session's top frame, whose main world is made as it commits. A failure, as of a frame
+ * detached meanwhile, leaves the wait after it to the document's end or the deadline.
+ */
+const createMainWorld = (frame: FrameEntry) => {
+  const parent = frame.parent
+  if (parent === undefined || parent.owner !== frame.owner) return Effect.void
+  const on = Protocol.on(frame.owner.session)
+  return Effect.acquireUseRelease(
+    Effect.gen(function*() {
+      const { backendNodeId } = yield* DOM.getFrameOwner({ frameId: frame.frameId as Page.FrameId }).pipe(on)
+      const { node } = yield* DOM.describeNode({ backendNodeId }).pipe(on)
+      const content = node.contentDocument?.backendNodeId
+      if (content === undefined) return undefined
+      const { object } = yield* DOM.resolveNode({ backendNodeId: content }).pipe(on)
+      return object.objectId
+    }).pipe(Effect.orElseSucceed(() => undefined)),
+    () => Effect.void,
+    (objectId) => objectId === undefined ? Effect.void : Runtime.releaseObject({ objectId }).pipe(on, Effect.ignore)
+  )
+}
+
 /** Finds or creates a document's realm without waiting for held facts to reach the model. */
 export const ensureRealm = Effect.fnUntraced(function*(state: State, id: L1Target.DocumentId, world: Adapter.World) {
   const document = yield* documentOf(state, id)
   const find = () => [...document.realms].find((realm) => !realm.ended && matchesWorld(realm, world))
   const replaced = () => Kit.gone({ _tag: "Document", id }, new L1Target.DocumentReplaced({}))
   if (world._tag === "Main") {
-    // The main world's realm is reported a moment after the document commits: wait for it, or the document's end
+    // Chromium makes a target's top document's main world as it commits, but a child frame's only on its first use:
+    // one whose script ran has it, while one whose `javascript:` source the page's policy blocked never gets it.
+    // Resolving the child's document node with no context makes it there, without running script in the page.
+    if (find() === undefined) yield* createMainWorld(document.frame)
+    // The main world's realm is reported as it's made: wait for it, or the document's end
     const found = yield* state.buffer.waitFor(() =>
       find() ?? (state.documents.has(id) ? undefined : ("ended" as const))
     )
