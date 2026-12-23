@@ -89,19 +89,40 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
   const realNow = () => RealDate.now()
   // A realm can outlive its document: a frame given a same-origin address as it is attached keeps its window when
   // its own document replaces the blank first one, and the clock started in the blank one carries on, but the new
-  // document has a new `performance`, whose time counts from its own origin. So the clock reads the real time from
-  // whichever `performance` the realm has now, carried onto the first one's origin, and puts its `now` and
-  // `timeOrigin` on `Performance.prototype`, which the realm keeps.
-  const Perf = global.Performance
-  const nativeNow: (this: unknown) => number = Perf.prototype.now
-  const nativeOrigin = Object.getOwnPropertyDescriptor(Perf.prototype, "timeOrigin")!.get as (this: unknown) => number
+  // document has a new `performance`, whose time counts from its own origin. So the clock reads whichever
+  // `performance` the realm has now through the platform's own accessor, which a page that replaces
+  // `window.performance` leaves in place, carries its time onto the first one's origin, and defines its `now` and
+  // `timeOrigin` on each `performance` it finds, and on their prototype for a document it hasn't read yet.
+  let accessor: (() => unknown) | undefined
+  for (let at: unknown = global; at !== null && accessor === undefined; at = Object.getPrototypeOf(at)) {
+    accessor = Object.getOwnPropertyDescriptor(at, "performance")?.get
+  }
+  const first: object = global.performance
+  const readPerformance = accessor === undefined ? () => first : () => accessor!.call(global) as object
+  const Proto = Object.getPrototypeOf(first)
+  const nativeNow: (this: unknown) => number = Proto.now
+  const nativeOrigin = Object.getOwnPropertyDescriptor(Proto, "timeOrigin")!.get as (this: unknown) => number
   /** The real `performance.timeOrigin` of the document the clock started in. */
-  const realOrigin = nativeOrigin.call(performance)
+  const realOrigin = nativeOrigin.call(first)
+  /** The `performance` the clock last read, and its origin's distance from `realOrigin`, exact and 0 in the first. */
+  let known: object | undefined
+  let shift = 0
+  /** Defines the clock's `now` and `timeOrigin` on a `performance`, once the shim has made them. */
+  let adopt = (_target: object) => {}
+  /** The realm's `performance` now, with the clock's readings and `shift` brought up to date for it. */
+  const sync = (): object => {
+    const current = readPerformance()
+    if (current !== known) {
+      known = current
+      shift = nativeOrigin.call(current) - realOrigin
+      adopt(current)
+    }
+    return current
+  }
   /** The real time since `realOrigin`, also once another document replaces that one in this realm. */
   const realPerf = (): number => {
-    const current = global.performance
-    // The origins' difference first: exact, and 0 in the first document, where adding an epoch-sized origin would round
-    return nativeNow.call(current) + (nativeOrigin.call(current) - realOrigin)
+    const current = sync()
+    return nativeNow.call(current) + shift
   }
   const realSetTimeout = global.setTimeout.bind(global)
   const realClearTimeout = global.clearTimeout.bind(global)
@@ -179,13 +200,6 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
   let floor = 0
   /** A controlled clock's `performance.timeOrigin`: the timeline's wall time where it reached this document. */
   let origin: number | undefined = initial.mode === "controlled" ? initial.wall : undefined
-  Object.defineProperty(Perf.prototype, "timeOrigin", {
-    get: function timeOrigin() {
-      return origin === undefined ? realOrigin : origin
-    },
-    configurable: true,
-    enumerable: true
-  })
   /** Whether a timer is running, or the page's tasks after it: a timer set then waits at least 1 ms. */
   let duringTick = false
   /** Whether a control is running: the real timer that drives a running clock's timers leaves them to it. */
@@ -226,7 +240,11 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
    * A real animation frame's time on the timeline `performance.now()` reads: not before the running clock last
    * moved, nor after now, which Firefox's coarser `performance.now()` can otherwise read as earlier than the frame.
    */
-  const frameTime = (at: number): number => Math.min(perf(), Math.max(floor, at + skew))
+  const frameTime = (at: number): number => {
+    // The frame's time is on the current document's timeline, which `shift` carries onto the clock's
+    sync()
+    return Math.min(perf(), Math.max(floor, at + shift + skew))
+  }
   /** Runs a timer, reporting what it throws to the page, and returns that. */
   const run = (timer: Timer, frameAt?: number): { readonly error: unknown } | undefined => {
     try {
@@ -454,13 +472,31 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
   }
   /** A method's descriptor, as the platform's own are: writable, configurable, and not enumerable. */
   const method = (value: (...args: Array<any>) => unknown) => ({ value, writable: true, configurable: true })
-  Object.defineProperty(
-    Perf.prototype,
-    "now",
-    method(function now() {
+  // Methods and getters, so neither can be constructed; each calls the platform's own first, which refuses a
+  // receiver that isn't a `performance`
+  const readings = {
+    now(this: unknown) {
+      nativeNow.call(this)
       return perf()
-    })
-  )
+    },
+    get timeOrigin() {
+      nativeOrigin.call(this)
+      return origin === undefined ? realOrigin : origin
+    }
+  }
+  const descriptors = {
+    now: method(readings.now),
+    timeOrigin: {
+      get: Object.getOwnPropertyDescriptor(readings, "timeOrigin")!.get!,
+      configurable: true,
+      enumerable: true
+    }
+  }
+  // On each `performance` itself, where they win over a page's own readings, as on the prototype a replaced
+  // document's reads before the clock next looks
+  adopt = (target) => Object.defineProperties(target, descriptors)
+  Object.defineProperties(Proto, descriptors)
+  adopt(sync())
   // `Temporal.Now` reads the clock's wall time, in the page's own time zone unless given one; the rest of
   // `Temporal` stays the browser's
   const RealTemporal = global.Temporal
