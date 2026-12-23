@@ -22,7 +22,8 @@ export const hostRules = (path: Option.Option<{ readonly sep: string }>): Rules 
 
 /**
  * Whether a path is absolute, on POSIX or Windows: a spelling check of a path handed to a browser or its launcher,
- * such as a browser's executable or a file for an input, which is absolute when either platform would read it so.
+ * such as a browser's executable or a file for an input. It accepts a path that starts at `/`, at a drive's root
+ * (`C:\` or `C:/`), or at `\\`; a Windows path rooted at one `\` (`\work`) isn't.
  * A path the library itself reads or writes on the host, such as a recording's, is read by `absoluteOn` with the
  * host's rules.
  */
@@ -45,17 +46,6 @@ export const absoluteOn = (path: string, rules: Rules): boolean =>
   isSeparator(path[0], rules) || (rules === "win32" && hasDrive(path) && isSeparator(path[2], rules))
 
 /**
- * Whether a path is fully qualified by the given rules, naming one place whatever the current directory and drive:
- * on POSIX, one that starts at `/`; on Windows, one at a drive's root (`C:\`) or a UNC share (`\\server\share`).
- * A Windows path rooted at a separator alone (`\work`) is on the current drive, and a drive without a separator
- * (`C:work`) is relative to that drive's current directory, so neither is.
- */
-export const fullyQualified = (path: string, rules: Rules): boolean =>
-  rules === "posix"
-    ? isSeparator(path[0], rules)
-    : (hasDrive(path) && isSeparator(path[2], rules)) || (isSeparator(path[0], rules) && isSeparator(path[1], rules))
-
-/**
  * Where a path's root ends by the given rules, as Node's `path.win32` reads it, or -1 with none; `undefined` for a
  * path that is all root, a UNC share (`\\server\share`) whose parent is itself.
  */
@@ -74,6 +64,18 @@ const rootEnd = (path: string, rules: Rules): number | undefined => {
   }
   return hasDrive(path) ? (isSeparator(path[2], rules) ? 3 : 2) : -1
 }
+
+/**
+ * Whether a path is fully qualified by the given rules, naming one place whatever the current directory and drive:
+ * on POSIX, one that starts at `/`; on Windows, one at a drive's root (`C:\`) or a UNC share (`\\server\share`),
+ * two separators followed by a server's name, as `rootEnd` reads it. A Windows path rooted at a separator alone
+ * (`\work`), or at more than two (`///work`), is on the current drive, and a drive without a separator (`C:work`) is
+ * relative to that drive's current directory, so neither is.
+ */
+export const fullyQualified = (path: string, rules: Rules): boolean =>
+  rules === "posix"
+    ? isSeparator(path[0], rules)
+    : (hasDrive(path) && isSeparator(path[2], rules)) || (isSeparator(path[0], rules) && rootEnd(path, rules) !== 1)
 
 /**
  * The directory holding a path by the given rules, as Node's `path.posix.dirname` and `path.win32.dirname` give it:
