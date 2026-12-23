@@ -14953,4 +14953,55 @@ describe("BidiAdapter refusals overlapping a close that fails", () => {
         assert.deepStrictEqual(error.reason.error.reason, refusal)
       }).pipe(Effect.scoped))
   }
+
+  it.effect("activatePage keeps its refusal when a page close starts during context removal and both fail", () =>
+    Effect.gen(function*() {
+      const removing = yield* Deferred.make<void>()
+      const closing = yield* Deferred.make<void>()
+      const refused = yield* Deferred.make<void>()
+      const removalReply = yield* Deferred.make<never, Protocol.ProtocolError>()
+      const closeReply = yield* Deferred.make<never, Protocol.ProtocolError>()
+      const { root } = session({})
+      const wire = {
+        ...root,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          switch (command.method) {
+            case "browsingContext.activate":
+              return Deferred.await(removing).pipe(
+                Effect.andThen(Effect.fail(new Protocol.ProtocolError({ reason: refusal }))),
+                Effect.tapError(() => Deferred.succeed(refused, undefined))
+              )
+            case "browser.removeUserContext":
+              return Deferred.succeed(removing, undefined).pipe(Effect.andThen(Deferred.await(removalReply)))
+            case "browsingContext.close":
+              return Deferred.succeed(closing, undefined).pipe(Effect.andThen(Deferred.await(closeReply)))
+            default:
+              return root.send(command)
+          }
+        }
+      } as unknown as ProtocolClient.Session
+      const { page, state } = yield* withPage({}, {}, wire)
+      Windows.of(state).ending = true
+      Object.assign(page.context, { bidi: "user" })
+      const activation = yield* Contexts.activatePage(state, page.id).pipe(Effect.flip, Effect.forkChild)
+      const removal = yield* Contexts.removeUserContext(state, page.context.id).pipe(Effect.flip, Effect.forkChild)
+      yield* Deferred.await(refused)
+      const close = yield* Contexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(
+        Effect.flip,
+        Effect.forkChild
+      )
+      yield* Deferred.await(closing)
+      const noReply = (method: string) =>
+        new Protocol.ProtocolError({ reason: new Protocol.NoReply({ method, timeout: Duration.seconds(5) }) })
+      yield* Deferred.fail(removalReply, noReply("browser.removeUserContext"))
+      yield* Fiber.join(removal)
+      yield* Deferred.fail(closeReply, noReply("browsingContext.close"))
+      yield* Fiber.join(close)
+      assert.isFalse(page.context.removing)
+      assert.isUndefined(page.closing)
+      assert.strictEqual(yield* State.navigableById(state, page.id), page)
+      const error = yield* Fiber.join(activation)
+      assert(error.reason._tag === "Protocol", JSON.stringify(error.reason))
+      assert.deepStrictEqual(error.reason.error.reason, refusal)
+    }).pipe(Effect.scoped))
 })
