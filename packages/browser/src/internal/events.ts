@@ -578,10 +578,11 @@ export const next = <A, B, PE, PR, DE = never>(
     const work = take.pipe(
       Effect.catch((failure): Effect.Effect<never, PE | DE | Target.TargetGone | Deadline.Timeout> => {
         if (failure instanceof Ended) {
-          // A `next` buffer has no bound, so only a source that lost events overflows it
+          // A `next` buffer has no bound, so only a source that lost events overflows it. A wait's errors have no
+          // `EventOverflow`, and nobody interrupted it, so it keeps waiting for its deadline
           return failure.how._tag === "TargetGone"
             ? Effect.fail(gone(failure.how.reason))
-            : Effect.interrupt
+            : Effect.never
         }
         if (Cause.isDone(failure)) {
           // Its target ended normally, which a wait still fails on; or its scope closed, which interrupts it
