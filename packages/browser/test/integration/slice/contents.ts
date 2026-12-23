@@ -3754,6 +3754,8 @@ register(function (self, n) {
             if (
               yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () => true))
             ) return
+            // Keep the first check's setup on the new document out of the timed expectation
+            yield* page.locator("#x").pipe(Expect.toSatisfy(() => true))
             // The callback runs out of a deadline of its own, shorter than the expectation's
             yield* page.addLocatorHandler(
               page.locator("p"),
