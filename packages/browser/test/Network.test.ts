@@ -34,6 +34,14 @@ import type * as PageNavigation from "../src/PageNavigation.ts"
 import type * as Target from "../src/Target.ts"
 
 describe("A URLPattern route's intercept", () => {
+  it("covers a matching URL whose scheme is followed by a path without an authority", () => {
+    const resolved = BaseUrl.resolve("resource:/assets/:id", undefined)
+    const url = "resource:/assets/logo.svg"
+    assert.isTrue(UrlPattern.compileMatcher(resolved.matcher)(url))
+    const intercept = Routes.covering(resolved)
+    assert.isTrue(Declarations.glob(intercept).test(url), intercept)
+  })
+
   it("pauses a request when an escaped query delimiter follows the host", () => {
     const resolved = BaseUrl.resolve("https://h.example\\?items/by/:id", undefined)
     const url = "https://h.example/?items/by/7"
