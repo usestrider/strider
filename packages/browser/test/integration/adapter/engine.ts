@@ -5250,6 +5250,41 @@ i::before {
             ])
           }), timeout)
 
+        it.effect("names follow layout boundaries, nested slot styles, and the rendered language", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<meta http-equiv="content-language" content="tr">
+<style>
+.c { text-transform: capitalize }
+.u { text-transform: uppercase }
+#image::before { content: url(data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=) / "two" }
+</style>
+<button data-t class="c">one<span style="display:contents"><span style="display:block">two</span></span>three</button>
+<button data-t class="c">one<span style="display:inline-block"><div>two</div><!--comment--></span>three</button>
+<button data-t class="c">one<span style="position:absolute">two</span>three</button>
+<button data-t class="c">one<span style="float:left">two</span>three</button>
+<button data-t class="c" aria-labelledby="end">one<span id="image"></span><span id="end">three</span></button>
+<button data-t><span id="host"></span></button>
+<script>
+document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
+  '<slot style="text-transform:lowercase"><slot style="text-transform:uppercase">aBc</slot></slot>'
+</script>
+<button data-t class="u">i</button>
+<button data-t class="u" lang="en" style='-webkit-locale:"tr"'>i</button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [
+              "One Two Three",
+              "One Two three",
+              "One two three",
+              "One Two three",
+              "Three",
+              "ABC",
+              "İ",
+              "İ"
+            ])
+          }), timeout)
+
         it.effect("snapshots and name assertions use the exposed name for editable paragraphs", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
