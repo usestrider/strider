@@ -5552,7 +5552,6 @@ describe("CDP crash session cleanup", () => {
 
 for (
   const [change, status, location] of [
-    ["changes its status to 200", Option.some(200), "/new"],
     ["keeps its Location", Option.none<number>(), "/original"]
   ] as const
 ) {

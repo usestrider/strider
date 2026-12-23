@@ -260,6 +260,8 @@ export const connect: (
       requestBody: (hop) => Network.requestBody(state, hop),
       pausedRequestBody: (obligation) => Obligations.pausedRequestBody(state, obligation),
       pausedResponseBody: (obligation) => Obligations.pausedResponseBody(state, obligation),
+      // A response change is continued, with the body as it arrives
+      continuedResponseBody: () => Effect.succeed(Option.none()),
       setInputFiles: refuse("fileChooser", "stock WebKit's inspector can't set a file input's files"),
       downloadPath: refuse("downloads", "stock WebKit's inspector reports no downloads"),
       cancelDownload: refuse("downloads.cancel", "stock WebKit's inspector reports no downloads"),
