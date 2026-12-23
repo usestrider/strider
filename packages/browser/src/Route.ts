@@ -446,6 +446,8 @@ export interface ResponseChange {
  * What the change leaves alone is kept: adding a header keeps the request's body. At the `response` phase, the
  * change sets the status or headers, and the body, and the status or headers it doesn't set, stay as the server sent
  * them. The response's event, reported once the browser has taken the change, has the changed status and headers.
+ * A browser following a redirect continued with a new `Location` goes to that `Location`. On Chromium, such a
+ * redirect, if its status is still 301, 302, 303, 307 or 308, goes out with no body.
  *
  * A change can't set or remove a request header the browser owns, the ones a page's script can't set either:
  * `Cookie`, `Origin`, `Host`, `Referer`, `Content-Length`, `Trailer`, `Connection`, `Accept-Encoding`, the other

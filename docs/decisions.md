@@ -2313,6 +2313,17 @@ Playwright can count more hits. Stock WebKit pauses only a redirect's first hop,
 a later one, which the capability `interception.redirects` says. Rejected: asking about the first request only, as
 Playwright does, which lets a redirect reach a URL the test meant to mock or block, with nothing to say so.
 
+## A rewritten redirect's target is followed on Chromium
+
+A response-phase route that continues a redirect with a new `Location` sends the page there on every backend that
+can change a response. Chromium follows the target it saved from the server's `Location` when the redirect arrived,
+and `Fetch.continueResponse` replaces only the headers, so the Chromium backend answers a redirect whose paused and
+outgoing statuses are both 301, 302, 303, 307 or 308, and whose `Location` the route changed, with
+`Fetch.fulfillRequest`, which works the target out again. Its response is still reported as the network's. The trade,
+on that hop only: its body is dropped, and Chromium reports no raw headers or blocked-cookie details for it. Rejected:
+refusing the change as `Unsupported`, which leaves a route unable to redirect elsewhere on Chromium, and leaving
+Chromium following the old target while the response reports the route's `Location`.
+
 ## Strider adds no CORS headers and answers no preflight
 
 A fulfilled response is sent without any CORS header the route didn't set, and Strider never answers a CORS preflight
