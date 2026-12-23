@@ -4993,6 +4993,82 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      for (const when of ["during", "after"] as const) {
+        it.effect(
+          `a fill interrupted ${when} the round that watches its field leaves no watch`,
+          (context) =>
+            Effect.scoped(Effect.gen(function*() {
+              const { url } = yield* fixture(() => `<input id="field" value="old">`)
+              const page = yield* newPage
+              yield* page.goto(url)
+              const field = page.locator("#field")
+              assert(field instanceof LocatorImpl)
+              const adapter = field.owner.runtime.model.adapter
+              if (adapter.textInsertion !== "native") context.skip("Only a native insertion is watched")
+              const { dispatchInput, evaluate } = adapter
+              const reached = yield* Deferred.make<void>()
+              const removed = yield* Deferred.make<void>()
+              const arrive = yield* Deferred.make<void>()
+              const armed = yield* Deferred.make<void>()
+              let arming: Parameters<typeof evaluate> | undefined
+              let token = ""
+              const restore = Effect.sync(() => void Object.assign(adapter, { dispatchInput, evaluate }))
+              yield* Effect.addFinalizer(() => restore)
+              const held: typeof evaluate = (realm, call) => {
+                const argument = call.arguments[0]
+                const request = argument?._tag === "Value" && argument.value.type === "string"
+                  ? argument.value.value
+                  : ""
+                const watched = /"watch":\{"token":"([^"]+)"/.exec(request)
+                if (watched !== null) {
+                  token = watched[1]!
+                  arming = [realm, call]
+                  if (when === "during") {
+                    // The round reaches the page only after the fill is gone and its removal has been answered
+                    const late = Deferred.await(arrive).pipe(
+                      Effect.andThen(evaluate(realm, call)),
+                      Effect.ensuring(Deferred.succeed(armed, undefined))
+                    )
+                    return Effect.forkDetach(late).pipe(
+                      Effect.andThen(Deferred.succeed(reached, undefined)),
+                      Effect.andThen(Effect.never)
+                    )
+                  }
+                }
+                const answer = evaluate(realm, call)
+                return request.includes(`"op":"insertionRead"`)
+                  ? answer.pipe(Effect.ensuring(Deferred.succeed(removed, undefined)))
+                  : answer
+              }
+              const unsent: typeof dispatchInput = () =>
+                Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never))
+              Object.assign(adapter, { evaluate: held, dispatchInput: when === "after" ? unsent : dispatchInput })
+              const fill = yield* field.fill("new").pipe(Effect.forkScoped)
+              yield* Deferred.await(reached)
+              yield* Fiber.interrupt(fill)
+              yield* Deferred.await(removed)
+              if (when === "during") {
+                yield* Deferred.succeed(arrive, undefined)
+                yield* Deferred.await(armed)
+              }
+              yield* restore
+              // A watch still on the field would now answer that nothing went in
+              yield* field.evaluate((element) => element.remove())
+              const [realm, call] = arming!
+              const answer = yield* evaluate(realm, {
+                ...call,
+                arguments: [{
+                  _tag: "Value",
+                  value: { type: "string", value: JSON.stringify({ op: "insertionRead", watch: token }) }
+                }]
+              })
+              assert(answer._tag === "Value" && answer.value.type === "string", answer._tag)
+              assert.deepStrictEqual(JSON.parse(answer.value.value), { _tag: "Insertion", nothing: false })
+            })),
+          timeout
+        )
+      }
+
       for (
         const [when, html, expected] of [
           [

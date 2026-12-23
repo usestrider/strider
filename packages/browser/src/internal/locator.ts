@@ -2272,10 +2272,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   }
 
   /**
-   * Sends a native insertion into a watched field, and fails when none of its text went in. A wait goes with it,
-   * which the field's `input` event answers, so a fill that works waits on no further round trip; only one without
-   * that answer asks what became of the text. Where the page can't be asked, as when its document ended, the fill
-   * stands.
+   * Sends a native insertion into a watched field, and fails when none of its text went in. A field that gets
+   * `input` says so through the backend's binding (`decided`), so a fill that works sends nothing more; only one
+   * without that answer once the insertion is answered asks what became of the text. Where the page can't be asked,
+   * as when its document ended, the fill stands.
    */
   private sendWatched(
     operation: string,
@@ -2289,44 +2289,49 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       more: boolean,
       taken: Effect.Effect<boolean, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
     ) => Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>,
+    decided: Deferred.Deferred<string | null> | undefined,
     answered: () => void
   ) {
     const owner = this.owner
-    return Effect.gen({ self: this }, function*() {
-      const ask = (op: "insertionWait" | "insertionRead") =>
-        Runtime.sendToDocument(owner.runtime, owner.page, document, { op, watch }, record.id, false).pipe(
-          Effect.map((response) =>
-            Option.isSome(response) && response.value._tag === "Insertion" && response.value.nothing
+    const taken = Effect.gen({ self: this }, function*() {
+      // The page's call arrives ahead of the insertion's reply, but the model folds it on a fiber of its own, which
+      // the reply doesn't wait for. A few turns let it; falling short costs one message more, never the answer
+      for (let turn = 0; turn < 8; turn++) {
+        if (decided === undefined || Deferred.isDoneUnsafe(decided)) break
+        yield* Effect.yieldNow
+      }
+      const nothing = decided !== undefined && Deferred.isDoneUnsafe(decided)
+        ? false
+        : yield* Effect.raceFirst(
+          Runtime.sendToDocument(
+            owner.runtime,
+            owner.page,
+            document,
+            { op: "insertionRead", watch },
+            record.id,
+            false
+          ).pipe(
+            Effect.map((response) =>
+              Option.isSome(response) && response.value._tag === "Insertion" && response.value.nothing
+            ),
+            Effect.orElseSucceed(() => false)
           ),
-          Effect.orElseSucceed(() => false)
+          Effect.as(Runtime.promptBlocked(owner.page).pipe(Effect.ignore), false)
         )
-      const wait = yield* Effect.forkChild(ask("insertionWait"), { startImmediately: true })
-      const taken = Effect.gen({ self: this }, function*() {
-        // The wait's answer leaves the page before the insertion's own, and its fiber may need a few turns to take
-        // it in. Falling short costs one message more, never the answer
-        for (let turn = 0; turn < 8 && wait.pollUnsafe() === undefined; turn++) yield* Effect.yieldNow
-        const early = wait.pollUnsafe()
-        const nothing = early === undefined
-          ? yield* Effect.raceFirst(
-            ask("insertionRead"),
-            Effect.as(Runtime.promptBlocked(owner.page).pipe(Effect.ignore), false)
-          )
-          : Exit.isSuccess(early) && early.value
-        answered()
-        if (!nothing) return true
-        return yield* Effect.fail(this.error(
-          operation,
-          new Reason.BackendFailure({
-            kind: "Rejected",
-            method: "insertText",
-            hint: "Nothing was inserted: the element stopped taking text before the text reached it"
-          }),
-          record.id,
-          record.dispatch
-        ))
-      })
-      yield* send(events, [], false, taken).pipe(Effect.ensuring(Fiber.interrupt(wait)))
+      answered()
+      if (!nothing) return true
+      return yield* Effect.fail(this.error(
+        operation,
+        new Reason.BackendFailure({
+          kind: "Rejected",
+          method: "insertText",
+          hint: "Nothing was inserted: the element stopped taking text before the text reached it"
+        }),
+        record.id,
+        record.dispatch
+      ))
     })
+    return send(events, [], false, taken)
   }
 
   /** Brackets a design-mode insertion, including interruption while its guard is being installed. */
@@ -2762,19 +2767,26 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   }
 
   /**
-   * Where the verdict of the guard a round arms arrives, for a pointer action that sends input and guards it on a
-   * backend that sends verdicts; `None` otherwise. Allocated under `page.input` with the attempt's monotonic `seq`
+   * Where the verdict of the guard or fill watch a round arms arrives, for an action that sends input on a backend
+   * that sends verdicts, a pointer's when guarded and a fill's when it inserts text; `None` otherwise. Allocated under `page.input` with the attempt's monotonic `seq`
    * so its token matches `${page.id}:${seq}`. The action forgets it once its attempt is over.
    */
   private verdict(action: Engine.Action, apply: boolean, seq: number) {
     const model = this.owner.runtime.model
     const binding = model.adapter.guardVerdicts
-    if (!apply || binding === undefined || action._tag !== "Point" || !action.guard) return Effect.succeedNone
+    const armed = (action._tag === "Point" && action.guard) || this.watches(action)
+    if (!apply || binding === undefined || !armed) return Effect.succeedNone
     const token = `${this.owner.page.id}:${seq}`
     return Effect.map(
       model.guardVerdict(token),
       (decided) => Option.some({ request: { binding, token }, decided, forget: model.forgetGuard(token) })
     )
+  }
+
+  /** Whether an action's field is watched: a native insertion answers nothing of where its text went. */
+  private watches(action: Engine.Action) {
+    return action._tag === "Fill" && action.value !== "" &&
+      this.owner.runtime.model.adapter.textInsertion === "native"
   }
 
   /**
@@ -3192,10 +3204,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               // The guard a round arms takes an id unique to this attempt, so only this attempt's removal takes it down
               action: action._tag === "Point" && action.guard
                 ? { ...action, guardId, ...(verdict === undefined ? {} : { verdict }) }
-                // A native insertion answers nothing of where its text went, so the field is watched for it
-                : action._tag === "Fill" && apply && action.value !== "" &&
-                    owner.runtime.model.adapter.textInsertion === "native"
-                ? { ...action, watch: guardId }
+                : apply && action._tag === "Fill" && this.watches(action)
+                ? {
+                  ...action,
+                  watch: { token: guardId, ...(verdict === undefined ? {} : { binding: verdict.binding }) }
+                }
                 : action,
               apply,
               ...(sample ? { sample: true } : {}),
@@ -3512,24 +3525,37 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 Effect.ignore,
                 Effect.forkIn(owner.runtime.model.scope, { startImmediately: true })
               )
-            // The document whose field is watched for a native fill's text, until the watch is read
+            // The document whose field is watched for a native fill's text, until the watch is read, and whether a
+            // round that may arm one is still to answer, which leaves any of the page's documents holding it
             let watchedDoc: Target.DocumentId | undefined
+            let watchArming = false
             const unwatchDetached = Effect.suspend(() => {
-              const document = watchedDoc
+              const state = owner.page.state.getUnsafe()
+              const documents = watchedDoc !== undefined
+                ? [watchedDoc]
+                : !watchArming
+                ? []
+                : [
+                  ...(state.status._tag === "Open" ? [state.status.document.id] : []),
+                  ...state.frames.flatMap((frame) => Option.toArray(frame.document))
+                ]
               watchedDoc = undefined
-              return document === undefined
-                ? Effect.void
-                : Runtime.releaseInDocument(
-                  owner.runtime,
-                  document,
-                  { op: "insertionRead", watch: guardId },
-                  id
-                ).pipe(
-                  Operation.detached,
-                  Effect.ignore,
-                  Effect.forkIn(owner.runtime.model.scope, { startImmediately: true }),
-                  Effect.asVoid
-                )
+              watchArming = false
+              return Effect.forEach(
+                new Set(documents),
+                (document) =>
+                  Runtime.releaseInDocument(
+                    owner.runtime,
+                    document,
+                    { op: "insertionRead", watch: guardId },
+                    id
+                  ).pipe(
+                    Operation.detached,
+                    Effect.ignore,
+                    Effect.forkIn(owner.runtime.model.scope, { startImmediately: true })
+                  ),
+                { discard: true }
+              )
             })
             const disarmStrayDetached = (
               other: { readonly frame: Target.NavigableId; readonly document: Target.DocumentId }
@@ -3685,6 +3711,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             // it over: a failure in between awaits its removal, as `perform`'s does
             let armedFrame: Target.NavigableId | undefined
             return yield* Effect.gen({ self: this }, function*() {
+              watchArming = apply && this.watches(action)
               const answer = yield* round(
                 Runtime.roundCap(record.left()),
                 apply,
@@ -3711,13 +3738,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 return "again" as const
               }
               armedFrame = sourceFrameOf(answer.routed)
-              if (
-                apply && action._tag === "Fill" && answer.response._tag === "Ready" &&
-                answer.response.fill === "type" &&
-                action.value !== "" && owner.runtime.model.adapter.textInsertion === "native"
-              ) {
+              if (watchArming && answer.response._tag === "Ready" && answer.response.fill === "type") {
                 watchedDoc = answer.routed.document
               }
+              watchArming = false
               const again = yield* settle(answer).pipe(
                 // A guard the round armed comes off when the point outside its frame wasn't ready
                 Effect.tap((ready) =>
@@ -3773,9 +3797,18 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 sendFill: (events) =>
                   watchedDoc === undefined
                     ? send(again.value)(events)
-                    : this.sendWatched(operation, watchedDoc, guardId, record, events, send(again.value), () => {
-                      watchedDoc = undefined
-                    }),
+                    : this.sendWatched(
+                      operation,
+                      watchedDoc,
+                      guardId,
+                      record,
+                      events,
+                      send(again.value),
+                      Option.isSome(verdict) ? verdict.value.decided : undefined,
+                      () => {
+                        watchedDoc = undefined
+                      }
+                    ),
                 disarmSent: this.disarmSent(
                   again.value.routed.document,
                   sourceFrame,

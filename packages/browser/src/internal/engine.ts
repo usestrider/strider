@@ -210,8 +210,11 @@ export type Action =
   | {
     readonly _tag: "Fill"
     readonly value: string
-    /** Names the watch to keep on a field a native insertion fills, which `insertionRead` answers from. */
-    readonly watch?: string
+    /**
+     * The watch to keep on a field a native insertion fills, which `insertionRead` answers from. With `binding`,
+     * the watch also calls that function with its token once the field gets an `input` event.
+     */
+    readonly watch?: { readonly token: string; readonly binding?: string | undefined }
   }
   | { readonly _tag: "Select"; readonly choices: ReadonlyArray<Choice> }
   | { readonly _tag: "Checked" }
@@ -537,10 +540,9 @@ export type Request =
     readonly fill?: boolean
   }
   /**
-   * Answers what the watch of a native fill saw of its insertion: `insertionWait`, sent ahead of the text, once the
-   * page gets an `input` event, and `insertionRead`, sent after it, at once, which removes the watch.
+   * Answers what the watch of a native fill saw of its insertion and removes it. Its token is then over: a round
+   * that arrives after this arms no watch for it.
    */
-  | { readonly op: "insertionWait"; readonly watch: string }
   | { readonly op: "insertionRead"; readonly watch: string }
   | { readonly op: "read"; readonly steps: ReadonlyArray<Step>; readonly read: Read }
   /**
@@ -6171,41 +6173,41 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   // The watch on the field a native insertion is filling, armed by the round that selects its contents, before the
   // page reacts to the focus
-  let insertionWatch: {
-    readonly id: string
-    readonly seen: ReturnType<typeof watchInsertion>
-    answer: ((response: Response) => void) | null
-  } | null = null
-  const endInsertion = (nothing: boolean): Response => {
-    const response: Response = { _tag: "Insertion", nothing }
+  let insertionWatch: { readonly token: string; readonly seen: ReturnType<typeof watchInsertion> } | null = null
+  // The last tokens removed, one of which a round still on its way here must not arm
+  const endedInsertions: Array<string> = []
+  const endInsertion = () => {
     insertionWatch?.seen.remove()
-    insertionWatch?.answer?.(response)
     insertionWatch = null
-    return response
   }
-  const startInsertion = (id: string, target: Element, text: string) => {
-    endInsertion(false)
+  const startInsertion = (
+    { binding, token }: { readonly token: string; readonly binding?: string | undefined },
+    target: Element,
+    text: string
+  ) => {
+    if (endedInsertions.includes(token)) return
+    endInsertion()
+    const send = binding === undefined ? undefined : (globalThis as any)[binding]
     insertionWatch = {
-      id,
+      token,
       seen: watchInsertion(target, text, false, () => {
-        // Kept until it is asked: the wait may not have arrived yet
-        if (insertionWatch?.answer !== null) endInsertion(false)
-      }),
-      answer: null
+        if (typeof send !== "function") return
+        try {
+          send(JSON.stringify({ token, blocked: null }))
+        } catch {
+          // Kept, for `insertionRead` to answer
+          return
+        }
+        endInsertion()
+      })
     }
   }
-  const insertionWait = (id: string): Response | Promise<Response> => {
-    const watch = insertionWatch
-    if (watch?.id !== id) return { _tag: "Insertion", nothing: false }
-    if (watch.seen.taken()) return endInsertion(false)
-    return new Promise((resolve) => {
-      watch.answer = resolve
-    })
+  const insertionRead = (token: string): Response => {
+    const nothing = insertionWatch?.token === token && insertionWatch.seen.nothing()
+    if (insertionWatch?.token === token) endInsertion()
+    if (endedInsertions.push(token) > 100) endedInsertions.shift()
+    return { _tag: "Insertion", nothing }
   }
-  const insertionRead = (id: string): Response =>
-    insertionWatch?.id === id
-      ? endInsertion(insertionWatch.seen.nothing())
-      : { _tag: "Insertion", nothing: false }
 
   /**
    * Inserts text where the focus is, with the document's editing command, which sends no key events: the
@@ -8875,8 +8877,6 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           return JSON.stringify(await watchFill() satisfies Response)
         case "insert":
           return JSON.stringify(insert(request.text, request.beforeInput, request.fill === true) satisfies Response)
-        case "insertionWait":
-          return JSON.stringify(await insertionWait(request.watch) satisfies Response)
         case "insertionRead":
           return JSON.stringify(insertionRead(request.watch) satisfies Response)
         case "disarm": {
