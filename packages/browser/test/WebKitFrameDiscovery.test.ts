@@ -1060,7 +1060,7 @@ describe("WebKit per-target frame discovery", () => {
       const settledTree = yield* Queue.take(h.treeRequests)
 
       const settledDone = yield* Deferred.make<void>()
-      const settledFiber = yield* h.connection.settled(h.pageId).pipe(
+      const settledFiber = yield* h.connection.settled(h.pageId, Option.none()).pipe(
         Effect.andThen(Deferred.succeed(settledDone, undefined)),
         Effect.forkChild
       )

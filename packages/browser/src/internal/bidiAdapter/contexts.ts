@@ -185,14 +185,47 @@ export const register = (handlers: Kit.Handlers<Event>) => {
 }
 
 /**
- * Ends a child frame whose window realm ended with no new one, if Firefox no longer lists it. This stands in for
- * the `browsingContext.contextDestroyed` that Firefox 158 loses when a removed cross-site iframe's process is gone
- * before its discard handler reads the process's type; it comes out once the pinned Firefox has Mozilla's fix.
+ * Ends a child frame that Firefox no longer lists under its parent, asked in an order that sees a removal already made.
+ * Two processes report a frame: its own ends its realms, and its parent's discards it. A tree read is answered without
+ * either, so it can still list a removed frame. The parent's process sends the discard on the same channel as its
+ * reply to a command, so what it discarded before that reply has been received once the reply has.
  *
- * The realm's end and the frame's discard reach the browser's process from two processes, so a tree read on the
- * realm's end alone can still list the frame. The parent frame's process sends the discard right after the message
- * that ends the frame's window, on its one channel: its reply to a command sent once the realm ended comes after
- * the discard, which takes the frame out of the tree at once. A frame the tree still lists is kept.
+ * The round trip through the parent, and applying what came before its reply, is for that order, and stays. The tree
+ * read and the removal it ends in stand in for the `browsingContext.contextDestroyed` that Firefox 158 loses when a
+ * removed cross-site iframe's process is gone before its discard handler reads the process's type; they come out once
+ * the pinned Firefox has Mozilla's fix.
+ *
+ * `asks` says whether the answer still matters. A failure, such as a parent frame that is gone and whose end covers
+ * this one, keeps the frame, as does a tree that still lists it.
+ */
+export const endUnlisted = Effect.fnUntraced(function*(
+  state: State,
+  navigable: NavigableEntry,
+  parent: NavigableEntry,
+  asks: () => boolean
+) {
+  yield* state.send(Script.evaluate({
+    expression: "0",
+    target: { context: parent.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
+    awaitPromise: false,
+    resultOwnership: "none"
+  }))
+  yield* state.root().drainObserved
+  if (!asks()) return
+  const tree = yield* state.send(BrowsingContext.getTree({ root: parent.bidi, maxDepth: 1 }))
+  const listed = tree.contexts.some((info) => (info.children ?? []).some((child) => child.context === navigable.bidi))
+  if (listed) return
+  yield* state.buffer.run(() => {
+    if (asks()) {
+      removeNavigable(state, navigable, new L1Target.FrameDetached({}), "bidi:browsingContext.getTree")
+    }
+  })
+})
+
+/**
+ * Ends a child frame whose window realm ended with no new one, if Firefox no longer lists it: the event that says so
+ * can be lost, and nothing else would end the frame. This whole check is for that lost event, and comes out with it;
+ * what it shares with `settled` (`endUnlisted`) stays.
  */
 export const confirmFrameRemoval = (state: State, navigable: NavigableEntry) => {
   const parent = navigable.parent
@@ -202,25 +235,7 @@ export const confirmFrameRemoval = (state: State, navigable: NavigableEntry) => 
     !Array.from(navigable.document?.realms ?? []).some((realm) => realm.world._tag === "Main" && !realm.ended) &&
     !navigable.pendingRealms.some((realm) => realm.world._tag === "Main" && !realm.ended)
   if (parent === undefined || !awaitsRealm()) return Effect.void
-  return Effect.gen(function*() {
-    // A failure, such as a parent frame that is gone and whose end covers this one, keeps the frame
-    yield* state.send(Script.evaluate({
-      expression: "0",
-      target: { context: parent.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
-      awaitPromise: false,
-      resultOwnership: "none"
-    }))
-    yield* state.root().drainObserved
-    if (!awaitsRealm()) return
-    const tree = yield* state.send(BrowsingContext.getTree({ root: parent.bidi, maxDepth: 1 }))
-    const listed = tree.contexts.some((info) => (info.children ?? []).some((child) => child.context === navigable.bidi))
-    if (listed) return
-    yield* state.buffer.run(() => {
-      if (awaitsRealm()) {
-        removeNavigable(state, navigable, new L1Target.FrameDetached({}), "bidi:browsingContext.getTree")
-      }
-    })
-  })
+  return endUnlisted(state, navigable, parent, awaitsRealm)
 }
 
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────

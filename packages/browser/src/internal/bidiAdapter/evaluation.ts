@@ -22,7 +22,7 @@ import * as EpochTime from "../epochTime.ts"
 import * as Operation from "../operation.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
-import { confirmFrameRemoval } from "./contexts.ts"
+import { confirmFrameRemoval, endUnlisted } from "./contexts.ts"
 import * as HostBridge from "./hostBridge.ts"
 import {
   closingOf,
@@ -32,6 +32,7 @@ import {
   type Event,
   isNullRealmLookup,
   navigableById,
+  type NavigableEntry,
   navigableOf,
   placement,
   type RealmEntry,
@@ -959,13 +960,51 @@ export const releaseHandles = (state: State, list: ReadonlyArray<Adapter.HandleI
   })
 
 /**
- * A round trip on the connection: `browsingContext.getTree` of the navigable alone changes nothing, and once its
- * reply is in, the worker folds every event received before it.
+ * Whether a child frame has navigated past the document whose realm a caller lost, so is still attached: a window
+ * realm is live in it, held for its next document or in a document other than that one. A new document alone doesn't
+ * show it, since one can keep the initial `about:blank`'s realms, which a removal then ends.
  */
-export const settled = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId) {
-  const navigable = yield* Effect.option(navigableById(state, id))
-  if (Option.isSome(navigable)) {
-    yield* Effect.ignore(state.send(BrowsingContext.getTree({ root: navigable.value.bidi, maxDepth: 0 })))
+const navigatedPast = (navigable: NavigableEntry, lost: L1Target.DocumentId) => {
+  const window = (realm: RealmEntry) => realm.world._tag === "Main" && !realm.ended
+  return navigable.pendingRealms.some(window) ||
+    (navigable.document !== undefined && navigable.document.id !== lost &&
+      Array.from(navigable.document.realms).some(window))
+}
+
+/**
+ * Once it returns, what Firefox sent about the navigable before now has been folded into the model, its removal
+ * included.
+ *
+ * A page is asked for its tree, which changes nothing. A child frame's removal is reported by its parent's process,
+ * which a tree read doesn't reach, so each frame from this one up is checked through its parent (`endUnlisted`): an
+ * outer frame's removal ends the frames in it, with no event of their own. A parent running a script answers only
+ * once it's done, so this stops waiting when the frame is removed, or has navigated past the `lost` document.
+ */
+export const settled = Effect.fnUntraced(function*(
+  state: State,
+  id: L1Target.NavigableId,
+  lost: Option.Option<L1Target.DocumentId>
+) {
+  const found = yield* Effect.option(navigableById(state, id))
+  if (Option.isSome(found)) {
+    const navigable = found.value
+    if (navigable.parent === undefined) {
+      yield* Effect.ignore(state.send(BrowsingContext.getTree({ root: navigable.bidi, maxDepth: 0 })))
+    } else {
+      const over = () => navigable.removed || (Option.isSome(lost) && navigatedPast(navigable, lost.value))
+      if (!over()) {
+        const checks: Array<Effect.Effect<void>> = []
+        for (let frame = navigable; frame.parent !== undefined; frame = frame.parent) {
+          const each = frame
+          const asks = () => !each.removed && closingReason(state, each.page) === undefined
+          checks.push(Effect.ignore(endUnlisted(state, each, frame.parent, asks)))
+        }
+        yield* Effect.raceFirst(
+          Effect.all(checks, { concurrency: "unbounded", discard: true }),
+          state.buffer.waitFor(() => over() || undefined)
+        )
+      }
+    }
   }
   yield* state.buffer.run(() => {})
 })
