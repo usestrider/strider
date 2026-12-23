@@ -2486,6 +2486,25 @@ export const declarations = (
           assert.deepStrictEqual(result, [302, "<title>unfollowed</title>", changes ? "routed=1" : ""])
         }), timeout)
 
+      it.effect("preserves the POST body when a route changes a 302 to a 307 at the same Location", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/redirect-to`, () =>
+              Route.continueWith({ status: 307 }), { phase: "response" })
+            const result = yield* run(
+              page,
+              origin,
+              `const response = await fetch('/redirect-to', { method: 'POST', body: 'sent' })
+              const echo = await response.json()
+              return [echo.method, echo.body]`
+            )
+            assert.deepStrictEqual(result, changes ? ["POST", "sent"] : ["GET", ""])
+          }))
+        }), timeout)
+
       it.effect("stores a cookie when a route turns a redirect into a 200, where the backend can", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
