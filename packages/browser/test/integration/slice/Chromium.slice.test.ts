@@ -328,16 +328,18 @@ describe("Chromium response route buffering", () => {
         { phase: "response" }
       ).pipe(Deadline.withDefaultBudget(budget))
 
-      const request = yield* page.evaluateInMainWorld(() =>
-        fetch("/unended?route-cookie").then((r) => r.text(), () => "")
-      ).pipe(Effect.forkChild)
+      const firstChunk = yield* page.evaluateInMainWorld(async () => {
+        const response = await fetch("/unended?route-cookie")
+        const { value } = await response.body!.getReader().read()
+        return value?.byteLength ?? 0
+      }).pipe(Effect.forkChild)
       yield* Deferred.await(entered)
       // The server can finish the body only after the registered route's budget has expired.
       yield* Effect.sleep(held)
       // Chromium has begun reading the body for the route, so the page's request waits for the server to finish it
-      assert.isUndefined(request.pollUnsafe())
+      assert.isUndefined(firstChunk.pollUnsafe())
       yield* page.evaluateInMainWorld(() => fetch("/end?route-cookie").then((r) => r.status))
-      yield* Fiber.join(request)
+      assert.isAbove(yield* Fiber.join(firstChunk), 0)
       assert.strictEqual(yield* page.evaluateInMainWorld(() => document.cookie), "")
     }))
 
