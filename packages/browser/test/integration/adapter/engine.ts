@@ -5262,6 +5262,7 @@ i::before {
 #empty-block::before { content: ""; display: block }
 #empty-float::before { content: ""; float: left }
 #generated-block::before { display: block; content: "two" }
+#counter::after { content: counter(section) / "item" }
 </style>
 <button data-t class="c">one<span style="display:contents"><span style="display:block">two</span></span>three</button>
 <button data-t class="c">one<span style="display:inline-block"><div>two</div><!--comment--></span>three</button>
@@ -5279,6 +5280,7 @@ i::before {
 <button data-t class="c">one<i id="empty-block" style="position:absolute"> </i>three</button>
 <button data-t class="c">one<i id="empty-float" style="position:absolute"> </i>three</button>
 <button data-t class="c">one<span><b style="display:inline-block">first<!--c--> <b style="float:left">two</b> </b></span>three</button>
+<button data-t class="c" style="counter-reset:section 2" aria-labelledby="after-counter"><span id="counter"></span><span id="after-counter">three</span></button>
 <button data-t class="c" aria-labelledby="end">one<span id="image"></span><span id="end">three</span></button>
 <button data-t><span id="host"></span></button>
 <script>
@@ -5304,6 +5306,7 @@ document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
               "One Three",
               "One Three",
               "One First Two three",
+              "three",
               "Three",
               "ABC",
               "İ"
