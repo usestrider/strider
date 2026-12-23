@@ -67,7 +67,8 @@ export interface Owner {
  * glob is passed as its text, since L0's `*` matches more than ours (`/` included), and a literal `*` from a base URL
  * as well; an exact URL as the browser writes it, which is what L0 compares it with, or every request when it isn't
  * an absolute URL; a `URLPattern`, which L0 can't
- * read, as the fixed prefix of its constructor string, which stops before a base's escaped syntax (Q106).
+ * read, as the fixed prefix of its constructor string, which reads a base's escaped characters as literals and stops
+ * before a base's `*` (Q106).
  */
 export const covering = (resolved: BaseUrl.Resolved | undefined): string => {
   if (resolved === undefined) return "*"
@@ -85,34 +86,58 @@ export const covering = (resolved: BaseUrl.Resolved | undefined): string => {
 
 /**
  * A `URLPattern`'s fixed prefix: the scheme through the path up to its first variable part, so every URL it
- * matches starts with it. The origin is written as a URL has it (its host in lower case, a default port left
- * out); a prefix that ends inside the origin keeps only the scheme, and one with a character a URL would encode
- * is cut before it.
+ * matches starts with it. An escaped character, such as a base URL's `\/` or an IPv6 host's `\:`, is the literal it
+ * stands for. The origin is written as a URL has it (its host in lower case, a default port left out); a prefix that
+ * ends inside the origin keeps only the scheme, and a path with a character a URL would encode, or one the intercept
+ * can't write as itself, such as a base's `*`, is cut before it.
  */
 const fixedPrefix = (pattern: string): string => {
-  // The scheme's colon is followed by `//`, never by a group's name
-  const variable = /:[A-Za-z_$]|[(){}?\\+#*]/.exec(pattern)
-  // A `/` just before a named or regexp group is the group's prefix, which an optional (`?`) group leaves out. The
-  // path's first `/` stays, since a URL with a host always has it.
-  const pathStart = /^[a-z][a-z0-9+.-]*:\/\/[^/]*/i.exec(pattern)?.[0].length ?? 0
-  const groupPrefix = variable !== null && /^[:(]/.test(variable[0]) && pattern[variable.index - 1] === "/" &&
-    variable.index - 1 > pathStart && pattern[groupEnd(pattern, variable.index)] === "?"
-  let fixed = variable === null ? pattern : pattern.slice(0, variable.index - (groupPrefix ? 1 : 0))
-  const encoded = /[^A-Za-z0-9\-._~:/@!$&'+,;=%]/.exec(fixed)
-  if (encoded !== null) fixed = fixed.slice(0, encoded.index)
+  let fixed = ""
+  // Where in `fixed` the last unescaped `/` is, the only kind that can be a group's prefix
+  let slash = -1
+  let at = 0
+  while (at < pattern.length) {
+    const char = pattern[at]!
+    if (char === "\\") {
+      fixed += pattern[at + 1] ?? ""
+      at += 2
+      continue
+    }
+    // The scheme's colon is followed by `//`, and a port's by a digit, never by a group's name
+    const named = char === ":" && groupName.test(pattern.slice(at + 1))
+    if (named || "(){}?+#*".includes(char)) {
+      // A `/` just before a named or regexp group is the group's prefix, which an optional (`?`) group leaves out.
+      // The path's first `/` stays, since a URL with a host always has it.
+      const pathStart = /^[a-z][a-z0-9+.-]*:\/\/[^/]*/i.exec(fixed)?.[0].length ?? 0
+      if (
+        (named || char === "(") && slash === fixed.length - 1 && slash > pathStart &&
+        pattern[groupEnd(pattern, at)] === "?"
+      ) fixed = fixed.slice(0, -1)
+      break
+    }
+    if (char === "/") slash = fixed.length
+    fixed += char
+    at++
+  }
   const parts = /^([a-z][a-z0-9+.-]*):\/\/([^/@]*)(\/.*)$/i.exec(fixed)
   if (parts === null) {
     const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(fixed)
     return scheme === null ? "" : scheme[0].toLowerCase()
   }
   const origin = URL.parse(`${parts[1]}://${parts[2]}/`)
-  return origin === null ? `${parts[1]!.toLowerCase()}://` : `${origin.protocol}//${origin.host}${parts[3]}`
+  if (origin === null) return `${parts[1]!.toLowerCase()}://`
+  const path = parts[3]!
+  const encoded = /[^A-Za-z0-9\-._~:/@!$&'+,;=%]/.exec(path)
+  return `${origin.protocol}//${origin.host}${encoded === null ? path : path.slice(0, encoded.index)}`
 }
+
+/** A `URLPattern` group's name, as it reads one: what follows a `:` that starts a named group. */
+const groupName = /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*/u
 
 /** Where a `URLPattern` group that starts at `start` ends: past a `:name`, then past its regexp in `(…)`, if any. */
 const groupEnd = (pattern: string, start: number): number => {
   let at = start
-  if (pattern[at] === ":") at += 1 + (/^[A-Za-z_$][\w$]*/.exec(pattern.slice(at + 1))?.[0].length ?? 0)
+  if (pattern[at] === ":") at += 1 + (groupName.exec(pattern.slice(at + 1))?.[0].length ?? 0)
   if (pattern[at] !== "(") return at
   let depth = 0
   for (; at < pattern.length; at++) {
