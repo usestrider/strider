@@ -62,37 +62,129 @@ export interface Owner {
 }
 
 /**
- * The L0 intercept that covers a filter. A `RegExp` or a `URLPattern` object, which L0 can't read, is every
- * request (`*`), and the route decides which match. A glob is passed as it is, since L0's `*` matches more than ours (`/`
- * included); a URL as the browser writes it, which is what L0 compares it with; a `URLPattern`, which L0 can't read,
- * as its fixed prefix (Q106).
+ * The L0 intercept that covers a string pattern, resolved, read from the form its matcher has; `undefined`, for a
+ * `RegExp` or a `URLPattern` object, which L0 can't read, is every request (`*`), and the route decides which match. A
+ * glob is passed as its text, since L0's `*` matches more than ours (`/` included), and a literal `*` from a base URL
+ * as well; an exact URL as the browser writes it, which is what L0 compares it with, or every request when it isn't
+ * an absolute URL; a `URLPattern`, which L0 can't
+ * read, as the fixed prefix of the components `URLPattern` parses its constructor string into, which reads a base's
+ * escaped characters as literals and stops before a base's `*` (Q106).
  */
-export const covering = (pattern: Url.Filter): string =>
-  typeof pattern !== "string" ?
-    "*" :
-    pattern.includes("*") || !/:[a-zA-Z_]/.test(pattern.replace(/^[a-z][a-z0-9+.-]*:/i, ""))
-    ? UrlPattern.normalize(pattern)
-    : `${fixedPrefix(pattern)}*`
+export const covering = (resolved: BaseUrl.Resolved | undefined): string => {
+  if (resolved === undefined) return "*"
+  const { matcher } = resolved
+  switch (matcher.form) {
+    case "glob":
+      return resolved.text
+    case "exact":
+      // One that isn't an absolute URL matches no request, and L0 may refuse it
+      return URL.canParse(matcher.url) ? matcher.url : "*"
+    case "urlPattern":
+      return `${fixedPrefix(matcher.pattern)}*`
+  }
+}
+
+/** The schemes whose URLs always have an authority, written after `//`. */
+const specialSchemes: ReadonlySet<string> = new Set(["http", "https", "ws", "wss", "ftp", "file"])
 
 /**
  * A `URLPattern`'s fixed prefix: the scheme through the path up to its first variable part, so every URL it
- * matches starts with it. The origin is written as a URL has it (its host in lower case, a default port left
- * out); a prefix that ends inside the origin keeps only the scheme, and one with a character a URL would encode
- * is cut before it.
+ * matches starts with it. It is read from the components `URLPattern` splits the constructor string into and
+ * canonicalizes, so an escaped `/`, `?` or `#` separates them as it does there, and a dot segment is already gone.
+ * An escaped character, such as a base URL's `\/` or an IPv6 host's `\:`, is the literal it stands for. The origin is
+ * written as a URL has it (its host in lower case, a default port left out). A host or port that isn't fixed, or a
+ * username or password other than `*` or empty, keeps only the scheme. The path is cut before a character a URL would
+ * encode, `%` included, or one the intercept can't write as itself, such as a base's `*`. A special scheme (`http`,
+ * `https`, `ws`, `wss`, `ftp` or `file`) is written with `//`, as its URLs always are. A URL under any other scheme has
+ * `//` only when it has a host, and a pattern with an empty host matches it either way, so without a fixed, non-empty
+ * host such a scheme is written as itself and its colon alone (`resource:`).
  */
 const fixedPrefix = (pattern: string): string => {
-  // The scheme's colon is followed by `//`, never by a group's name
-  const variable = /:[A-Za-z_$]|[(){}?\\+#*]/.exec(pattern)
-  let fixed = variable === null ? pattern : pattern.slice(0, variable.index)
-  const encoded = /[^A-Za-z0-9\-._~:/@!$&'+,;=%]/.exec(fixed)
-  if (encoded !== null) fixed = fixed.slice(0, encoded.index)
-  const parts = /^([a-z][a-z0-9+.-]*):\/\/([^/@]*)(\/.*)$/i.exec(fixed)
-  if (parts === null) {
-    const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(fixed)
-    return scheme === null ? "" : scheme[0].toLowerCase()
+  let compiled: UrlPattern.UrlPatternLike
+  try {
+    compiled = UrlPattern.urlPattern(pattern)
+  } catch {
+    return ""
   }
-  const origin = URL.parse(`${parts[1]}://${parts[2]}/`)
-  return origin === null ? `${parts[1]!.toLowerCase()}://` : `${origin.protocol}//${origin.host}${parts[3]}`
+  const protocol = fixedText(compiled.protocol)
+  if (protocol === undefined) return ""
+  const lower = protocol.toLowerCase()
+  const hostname = fixedText(compiled.hostname)
+  const special = specialSchemes.has(lower)
+  if (!special && (hostname === undefined || hostname === "")) return `${lower}:`
+  const scheme = `${lower}://`
+  const port = fixedText(compiled.port)
+  const anyone = (component: string) => component === "*" || component === ""
+  if (
+    hostname === undefined || port === undefined || !anyone(compiled.username) || !anyone(compiled.password)
+  ) return scheme
+  const origin = URL.parse(`${scheme}${hostname}${port === "" ? "" : `:${port}`}/`)
+  if (origin === null) return scheme
+  const path = fixedPath(compiled.pathname)
+  const encoded = /[^A-Za-z0-9\-._~:/@!$&'+,;=]/.exec(path)
+  return `${origin.protocol}//${origin.host}${encoded === null ? path : path.slice(0, encoded.index)}`
+}
+
+/** Whether `char` at `at` in a `URLPattern` component starts a group, a wildcard or a modifier. */
+const variableAt = (component: string, at: number): boolean => {
+  const char = component[at]!
+  return (char === ":" && groupName.test(component.slice(at + 1))) || "(){}?+*".includes(char)
+}
+
+/** A `URLPattern` component's text with its escapes read, when it is all fixed; `undefined` when it isn't. */
+const fixedText = (component: string): string | undefined => {
+  let fixed = ""
+  for (let at = 0; at < component.length; at++) {
+    if (component[at] === "\\") fixed += component[++at] ?? ""
+    else if (variableAt(component, at)) return undefined
+    else fixed += component[at]
+  }
+  return fixed
+}
+
+/**
+ * A `URLPattern` pathname's fixed start, with its escapes read. A `/` just before a named or regexp group is the
+ * group's prefix, which an optional (`?`) group leaves out; the path's first `/` stays, since a URL with a host
+ * always has it.
+ */
+const fixedPath = (pathname: string): string => {
+  let fixed = ""
+  // Where in `fixed` the last unescaped `/` is, the only kind that can be a group's prefix
+  let slash = -1
+  for (let at = 0; at < pathname.length; at++) {
+    const char = pathname[at]!
+    if (char === "\\") {
+      fixed += pathname[++at] ?? ""
+      continue
+    }
+    if (variableAt(pathname, at)) {
+      if (
+        (char === ":" || char === "(") && slash === fixed.length - 1 && slash > 0 &&
+        pathname[groupEnd(pathname, at)] === "?"
+      ) fixed = fixed.slice(0, -1)
+      return fixed
+    }
+    if (char === "/") slash = fixed.length
+    fixed += char
+  }
+  return fixed
+}
+
+/** A `URLPattern` group's name, as it reads one: what follows a `:` that starts a named group. */
+const groupName = /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*/u
+
+/** Where a `URLPattern` group that starts at `start` ends: past a `:name`, then past its regexp in `(…)`, if any. */
+const groupEnd = (pattern: string, start: number): number => {
+  let at = start
+  if (pattern[at] === ":") at += 1 + (groupName.exec(pattern.slice(at + 1))?.[0].length ?? 0)
+  if (pattern[at] !== "(") return at
+  let depth = 0
+  for (; at < pattern.length; at++) {
+    if (pattern[at] === "\\") at++
+    else if (pattern[at] === "(") depth++
+    else if (pattern[at] === ")" && --depth === 0) return at + 1
+  }
+  return at
 }
 
 /** A header's value as the browser sends it: a redacted one unwrapped, since it is going back where it came from. */
@@ -494,11 +586,11 @@ export const register = <E, R, P extends Route.Phase>(
     }
     // A relative pattern resolves against the context's base URL, or the page's context's; a RegExp or a URLPattern
     // object is used as given
-    const filter = typeof given === "string" ? BaseUrl.pattern(given, BaseUrl.of(owner.routes)) : given
-    const filterSnapshot = typeof given === "string" ? UrlPattern.snapshot(filter) : snapshot
+    const resolved = typeof given === "string" ? BaseUrl.resolve(given, BaseUrl.of(owner.routes)) : undefined
+    const filterSnapshot = resolved === undefined ? snapshot : UrlPattern.snapshot(resolved.text)
     const pattern = Redaction.routePattern(filterSnapshot, preset)
     const matches = yield* Effect.try({
-      try: () => typeof given === "string" ? UrlPattern.compileString(filter) : prepared.compile(),
+      try: () => resolved === undefined ? prepared.compile() : UrlPattern.compileMatcher(resolved.matcher),
       catch: (error) => {
         const invalid = (p: Diagnostics.Preset) =>
           new Reason.InvalidInput({
@@ -648,7 +740,7 @@ export const register = <E, R, P extends Route.Phase>(
     )
     // Added before its intercept is declared, so no request the intercept pauses misses it
     yield* owner.runtime.model.route(owner.routes, route).pipe(Scope.provide(scope))
-    yield* adapter.declare(owner.scope, { _tag: "Intercept", patterns: [covering(filter)], phases: [phase] }).pipe(
+    yield* adapter.declare(owner.scope, { _tag: "Intercept", patterns: [covering(resolved)], phases: [phase] }).pipe(
       Scope.provide(scope),
       Effect.mapError((error) => {
         const mapped = Operation.fromAdapter(error, id, owner.runtime.backend)

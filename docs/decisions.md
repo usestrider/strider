@@ -2727,9 +2727,16 @@ on a page or a frame uses an absolute URL as given and resolves any other as a l
 replaces the path, `a` its last segment). A URL pattern that starts with `*` or a scheme is used as given; any other is
 joined as text to the part of the base it replaces (`//host…` the base's scheme, `/…` its scheme and host, `?…` the
 base without its query, `#…` without its fragment, the empty pattern the base without its fragment, keeping its path
-and query, anything else its path up to the last `/`), its path's `.` and
-`..` segments are removed (RFC 3986, 5.2.4), and it is then read as a glob, a `URLPattern`, or an exact URL as
-before. A host after `//` takes the URL parser's lowercased, decoded form only when that adds no pattern syntax (none
+and query, anything else its path up to the last `/`), and its path's `.` and `..` segments are removed (RFC 3986,
+5.2.4), `%2e` counting as `.` as the URL parser counts it. The pattern's own text alone decides whether it is a glob, a
+`URLPattern`, or an exact URL, and the part taken from the base matches only as literal text in each: regex-escaped in
+a glob and escaped with `\` in a `URLPattern`, IPv6 colons included; an exact pattern is resolved by the URL parser
+against the base as `goto` resolves it, and used as given when `goto` couldn't resolve it, so the two agree except
+that matching leaves out the base's username and password, which a request's URL never carries, while navigation
+keeps them. Errors show the joined
+text. Escaping the base inside the joined string was rejected: a glob has no escape, and the form would still be read
+from the base's `*` or `:name`. Backslashes in the pattern's own text stay pattern text, since `\` is `URLPattern`'s
+escape; an exact pattern's become `/` as a link's do. A host after `//` takes the URL parser's lowercased, decoded form only when that adds no pattern syntax (none
 of `*{}()\`, and no `:` before a letter or `_` the written host didn't have), and is kept as written otherwise, so a
 literal host means what it would in an absolute pattern; userinfo before the host, up to its last `@`, and the rest of the pattern's text is kept as written, as an
 absolute pattern's is. Resolving the pattern with the URL parser, its syntax

@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as vm from "node:vm"
+import * as UrlPattern from "../src/internal/urlPattern.ts"
 import { install } from "../src/internal/webSocketShim.ts"
 
 class Closed extends Event {
@@ -53,7 +54,7 @@ describe("WebSocket shim proxy lifecycle", () => {
       }
     })
     const holder = vm.runInContext(`(${install.toString()})()`, context)
-    holder.add("bridge", "token", "ws://example.com/socket", "console", 0)
+    holder.add("bridge", "token", UrlPattern.matcherOf("", "ws://example.com/socket"), "console", 0)
     vm.runInContext(
       `globalThis.seen = []; globalThis.ws = new WebSocket("ws://example.com/socket");
        ws.onmessage = (event) => seen.push("message:" + event.data);

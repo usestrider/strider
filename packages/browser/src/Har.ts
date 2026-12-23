@@ -364,8 +364,9 @@ export const record = (
     let matches: (url: string) => boolean = () => true
     const rawUrl = options.url
     if (rawUrl !== undefined) {
-      const resolved = typeof rawUrl === "string" ? BaseUrl.pattern(rawUrl, BaseUrl.of(found.behind.entry)) : rawUrl
-      const compiled = UrlPattern.tryCompile(resolved)
+      const compiled = typeof rawUrl === "string"
+        ? UrlPattern.tryCompileResolved(BaseUrl.resolve(rawUrl, BaseUrl.of(found.behind.entry)))
+        : UrlPattern.tryCompile(rawUrl)
       if (compiled._tag === "Failure") {
         const preset = yield* Diagnostics.CurrentPreset
         const make = (p: Diagnostics.Preset) =>

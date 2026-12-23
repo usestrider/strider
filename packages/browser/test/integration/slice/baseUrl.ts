@@ -22,7 +22,7 @@ export const baseUrl = (name: string, backend: Layer.Layer<Browser.Browser, unkn
   describe(`${name} base URL`, () => {
     const based = Layer.effect(Based)(Effect.gen(function*() {
       const { origin } = yield* site
-      const context = yield* Browser.newContext({ baseURL: `${origin}/app/index.html` })
+      const context = yield* Browser.newContext({ baseURL: `${origin}/app*/index.html` })
       return { origin, context }
     })).pipe(Layer.provideMerge(backend))
 
@@ -34,16 +34,16 @@ export const baseUrl = (name: string, backend: Layer.Layer<Browser.Browser, unkn
           yield* page.goto("/top")
           assert.strictEqual(yield* page.url, `${origin}/top`)
           yield* page.goto("nested", { waitUntil: "load" })
-          assert.strictEqual(yield* page.evaluateInMainWorld(() => document.title), "/app/nested")
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => document.title), "/app*/nested")
         }).pipe(Effect.scoped), timeout)
 
       it.effect("routes requests by a relative pattern", () =>
         Effect.gen(function*() {
           const { context } = yield* Based
           const page = yield* context.newPage
-          yield* page.route("/api/**", () =>
+          yield* page.route("api/:id", () =>
             Route.fulfill(HttpServerResponse.text("<title>routed</title>", { contentType: "text/html" })))
-          yield* page.goto("/api/items", { waitUntil: "load" })
+          yield* page.goto("api/items", { waitUntil: "load" })
           assert.strictEqual(
             yield* page.evaluateInMainWorld(() =>
               document.title
@@ -60,14 +60,14 @@ export const baseUrl = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             const page = yield* context.newPage
             yield* page.goto("/socket-page", { waitUntil: "load" })
             yield* context.routeWebSocket(
-              "/socket",
+              "socket/:id",
               (connection) =>
                 connection.open({ fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data: "routed" }) }),
               { implementation: "script", timing: "bestEffort" }
             )
             const reply = yield* page.evaluateInMainWorld(() =>
               new Promise<string>((resolve) => {
-                const socket = new WebSocket(`${location.origin.replace("http:", "ws:")}/socket`)
+                const socket = new WebSocket(`${location.origin.replace("http:", "ws:")}/app*/socket/42`)
                 socket.onopen = () => socket.send("ping")
                 socket.onmessage = (event) => {
                   resolve(String(event.data))
@@ -86,9 +86,9 @@ export const baseUrl = (name: string, backend: Layer.Layer<Browser.Browser, unkn
         Effect.gen(function*() {
           const { context, origin } = yield* Based
           const page = yield* context.newPage
-          const request = yield* NetworkRequest.next(page, { url: "/app/:file" })
+          const request = yield* NetworkRequest.next(page, { url: ":file" })
           yield* page.goto("asset")
-          assert.strictEqual((yield* request).url, `${origin}/app/asset`)
+          assert.strictEqual((yield* request).url, `${origin}/app*/asset`)
         }).pipe(Effect.scoped), timeout)
     })
   })

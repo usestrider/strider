@@ -17,12 +17,15 @@ import * as Stream from "effect/Stream"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import * as BaseUrl from "../src/internal/baseUrl.ts"
+import * as Declarations from "../src/internal/declarations.ts"
 import * as Har from "../src/internal/har.ts"
 import * as HarLog from "../src/internal/harLog.ts"
 import * as HeaderFields from "../src/internal/headerFields.ts"
 import type * as Model from "../src/internal/model.ts"
 import * as RouteDecision from "../src/internal/routeDecision.ts"
 import * as Routes from "../src/internal/routes.ts"
+import * as UrlPattern from "../src/internal/urlPattern.ts"
 import * as Version from "../src/internal/version.ts"
 import * as NetworkConnection from "../src/NetworkConnection.ts"
 import * as NetworkRequest from "../src/NetworkRequest.ts"
@@ -31,23 +34,109 @@ import type * as PageNavigation from "../src/PageNavigation.ts"
 import type * as Target from "../src/Target.ts"
 
 describe("A URLPattern route's intercept", () => {
+  it("covers a matching URL whose scheme is followed by a path without an authority", () => {
+    const resolved = BaseUrl.resolve("resource:/assets/:id", undefined)
+    const url = "resource:/assets/logo.svg"
+    assert.isTrue(UrlPattern.compileMatcher(resolved.matcher)(url))
+    const intercept = Routes.covering(resolved)
+    assert.isTrue(Declarations.glob(intercept).test(url), intercept)
+  })
+
+  it("covers a matching URL without an authority when the pattern writes an empty one", () => {
+    const resolved = BaseUrl.resolve("resource:///assets/:id", undefined)
+    const url = "resource:/assets/x"
+    assert.isTrue(UrlPattern.compileMatcher(resolved.matcher)(url))
+    const intercept = Routes.covering(resolved)
+    assert.isTrue(Declarations.glob(intercept).test(url), intercept)
+  })
+
+  it("pauses a request when an escaped query delimiter follows the host", () => {
+    const resolved = BaseUrl.resolve("https://h.example\\?items/by/:id", undefined)
+    const url = "https://h.example/?items/by/7"
+    assert.isTrue(UrlPattern.compileMatcher(resolved.matcher)(url))
+    assert.isTrue(Declarations.glob(Routes.covering(resolved)).test(url))
+  })
+
+  it("pauses the canonical pathname when the pattern contains an escaped dot segment", () => {
+    const resolved = BaseUrl.resolve("https://h.example/\\./items/:id", undefined)
+    const url = "https://h.example/items/7"
+    assert.isTrue(UrlPattern.compileMatcher(resolved.matcher)(url))
+    assert.isTrue(Declarations.glob(Routes.covering(resolved)).test(url))
+  })
+
+  it("pauses a request when an optional group with a Unicode name is absent", () => {
+    const resolved = BaseUrl.resolve("https://h.example/api/:café?", undefined)
+    const url = "https://h.example/api"
+    assert.isTrue(UrlPattern.compileMatcher(resolved.matcher)(url))
+    assert.isTrue(Declarations.glob(Routes.covering(resolved)).test(url))
+  })
+
+  it("pauses a request when the optional final segment and its slash are absent", () => {
+    const resolved = BaseUrl.resolve("items/:id?", "https://shop.example/app/")
+    const url = "https://shop.example/app/items"
+    assert.isTrue(UrlPattern.compileMatcher(resolved.matcher)(url))
+    assert.isTrue(Declarations.glob(Routes.covering(resolved)).test(url))
+  })
+
+  it("reads a Unicode group name and a base URL's escaped characters as URLPattern does", () => {
+    for (
+      const [pattern, base, glob, url] of [
+        ["https://h.example/api/:été/:id", undefined, "https://h.example/api/*", "https://h.example/api/x/1"],
+        ["items/:id", "https://h.example/", "https://h.example/items/*", "https://h.example/items/1"],
+        [
+          "items/:id",
+          "http://[2001:db8::1]:8080/",
+          "http://[2001:db8::1]:8080/items/*",
+          "http://[2001:db8::1]:8080/items/1"
+        ],
+        [
+          "items/:id?",
+          "https://shop.example/app/",
+          "https://shop.example/app/items*",
+          "https://shop.example/app/items"
+        ],
+        // A base's escaped slash is never a group's prefix
+        [":id?", "https://shop.example/app/", "https://shop.example/app/*", "https://shop.example/app/"],
+        // A base's `*`, which the intercept can't write as itself, ends the prefix
+        ["x/:id", "https://h.example/a*b/", "https://h.example/a*", "https://h.example/a*b/x/1"]
+      ] as const
+    ) {
+      const resolved = BaseUrl.resolve(pattern, base)
+      assert.strictEqual(Routes.covering(resolved), glob, `${pattern} against ${base}`)
+      assert.isTrue(UrlPattern.compileMatcher(resolved.matcher)(url), url)
+      assert.isTrue(Declarations.glob(glob).test(url), url)
+    }
+  })
+
   it("covers the pattern's fixed prefix, written as a URL has it", () => {
     for (
       const [pattern, glob] of [
         ["https://shop.example.com/api/:id", "https://shop.example.com/api/*"],
         ["https://Shop.Example.com:443/items/:id(\\d+)", "https://shop.example.com/items/*"],
         ["http://localhost:8080/a/:b", "http://localhost:8080/a/*"],
+        ["https://h.example/:id", "https://h.example/*"],
+        ["https://shop.example.com/api/:id+", "https://shop.example.com/api/*"],
+        // The slash before an optional group is its prefix, which it leaves out; the path's first slash always stays
+        ["https://shop.example.com/api/:id?", "https://shop.example.com/api*"],
+        ["https://shop.example.com/api/:id(\\d+)?", "https://shop.example.com/api*"],
+        ["https://h.example/:id?", "https://h.example/*"],
         ["https://example.com/a{/b}?/:c", "https://example.com/a*"],
         // A prefix that ends inside the origin keeps only the scheme
         ["https://:tenant.example.com/x/:y", "https://*"],
+        // Without a scheme it is an exact string, which no request's URL is
         [":scheme://example.com/:x", "*"],
+        // A special scheme's URLs always have `//`, even with an empty host
+        ["file:///tmp/:id", "file:///tmp/*"],
+        // Another scheme has `//` only with a host, so without a fixed one it keeps only the scheme and its colon
+        ["chrome-extension://abc/:id", "chrome-extension://abc/*"],
+        ["resource:///assets/:id", "resource:*"],
         // One with a character a URL would encode is cut before it
         ["https://example.com/café/:id", "https://example.com/caf*"],
         // Globs and URLs are passed as they are
         ["https://example.com/**", "https://example.com/**"],
         ["https://example.com/exact", "https://example.com/exact"]
       ] as const
-    ) assert.strictEqual(Routes.covering(pattern), glob, pattern)
+    ) assert.strictEqual(Routes.covering(BaseUrl.resolve(pattern, undefined)), glob, pattern)
   })
 })
 
@@ -58,7 +147,7 @@ describe("An exact route's intercept", () => {
         ["http://h", "http://h/"],
         ["HTTP://H:80/a", "http://h/a"]
       ] as const
-    ) assert.strictEqual(Routes.covering(pattern), url, pattern)
+    ) assert.strictEqual(Routes.covering(BaseUrl.resolve(pattern, undefined)), url, pattern)
   })
 })
 

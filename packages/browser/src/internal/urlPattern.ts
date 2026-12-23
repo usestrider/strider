@@ -10,11 +10,95 @@ import type * as Diagnostics from "../Diagnostics.ts"
 import type * as Url from "../Url.ts"
 import * as Redaction from "./redaction.ts"
 
-const glob = (pattern: string): RegExp =>
-  new RegExp(`^${pattern.split("**").map((part) => part.split("*").map(RegExp_.escape).join("[^/]*")).join(".*")}$`)
+/** A glob's regular expression source, without its anchors: `**` matches anything and `*` anything but `/`. */
+const globSource = (pattern: string): string =>
+  pattern.split("**").map((part) => part.split("*").map(RegExp_.escape).join("[^/]*")).join(".*")
 
-interface UrlPatternLike {
+const scheme = /^[a-z][a-z0-9+.-]*:/i
+
+/**
+ * How a string pattern matches, in a form a page's script compiles as well as Node does: a glob as a regular
+ * expression's source, a `URLPattern` as its constructor string, and an exact URL as the browser writes it.
+ */
+export type Matcher =
+  | { readonly form: "glob"; readonly source: string }
+  | { readonly form: "urlPattern"; readonly pattern: string }
+  | { readonly form: "exact"; readonly url: string }
+
+/** `URLPattern` syntax in a pathname, search or opaque host, which a literal escapes with `\`. */
+const urlPatternSyntax = /[*+?:{}()\\]/g
+
+/**
+ * A URL's leading text written as a `URLPattern` constructor string that matches it literally: the syntax in its
+ * scheme, host, path and query escaped, and the delimiters between them (the scheme's and port's `:`, the `//`, and
+ * the query's leading `?`) kept.
+ */
+const literalUrlPattern = (literal: string): string => {
+  const protocol = scheme.exec(literal)?.[0]
+  if (protocol === undefined) return literal.replace(urlPatternSyntax, "\\$&")
+  const escapedScheme = `${protocol.slice(0, -1).replace(urlPatternSyntax, "\\$&")}:`
+  let rest = literal.slice(protocol.length)
+  let authority = ""
+  if (rest.startsWith("//")) {
+    const end = rest.slice(2).search(/[/?#]/)
+    const host = end === -1 ? rest.slice(2) : rest.slice(2, end + 2)
+    rest = end === -1 ? "" : rest.slice(end + 2)
+    // A port keeps its colon; an IPv6 host keeps its brackets, and its colons are escaped like any other syntax
+    const port = host.startsWith("[") ? host.indexOf("]:") + 1 : host.lastIndexOf(":")
+    const name = port > 0 ? host.slice(0, port) : host
+    authority = `//${name.replace(urlPatternSyntax, "\\$&")}${port > 0 ? host.slice(port) : ""}`
+  }
+  const query = rest.indexOf("?")
+  const path = query === -1 ? rest : rest.slice(0, query)
+  const search = query === -1 ? "" : `?${rest.slice(query + 1).replace(urlPatternSyntax, "\\$&")}`
+  return `${escapedScheme}${authority}${path.replace(urlPatternSyntax, "\\$&")}${search}`
+}
+
+/**
+ * The matcher for a pattern whose leading `literal` text, a base URL's, matches only as itself, and whose `own` text
+ * decides the form: a `*` makes a glob, a `:` before a letter or `_` a `URLPattern` (when the whole starts with a
+ * scheme), and anything else the exact URL. With no literal text, this is how a pattern given whole matches.
+ */
+export const matcherOf = (literal: string, own: string): Matcher => {
+  const whole = `${literal}${own}`
+  if (own.includes("*")) return { form: "glob", source: `${RegExp_.escape(literal)}${globSource(own)}` }
+  if (scheme.test(whole) && /:[a-zA-Z_]/.test(literal === "" ? own.replace(scheme, "") : own)) {
+    // A `/` before a group is the group's prefix, which an optional group leaves out, so the base's last one is
+    // escaped: it stays literal text
+    const escaped = literalUrlPattern(literal)
+    return {
+      form: "urlPattern",
+      pattern: `${escaped.endsWith("/") && own !== "" ? `${escaped.slice(0, -1)}\\/` : escaped}${own}`
+    }
+  }
+  return { form: "exact", url: URL.parse(whole)?.href ?? whole }
+}
+
+/** A predicate over URLs for a matcher; a `URLPattern` that doesn't compile throws. */
+export const compileMatcher = (matcher: Matcher): (url: string) => boolean => {
+  switch (matcher.form) {
+    case "glob": {
+      const regex = new RegExp(`^${matcher.source}$`)
+      return (url) => regex.test(url)
+    }
+    case "urlPattern": {
+      const compiled = urlPattern(matcher.pattern)
+      return (url) => compiled.test(url)
+    }
+    case "exact":
+      return (url) => url === matcher.url
+  }
+}
+
+/** A compiled `URLPattern`: its test, and the components it split its constructor string into, canonicalized. */
+export interface UrlPatternLike {
   test(input: string): boolean
+  readonly protocol: string
+  readonly username: string
+  readonly password: string
+  readonly hostname: string
+  readonly port: string
+  readonly pathname: string
 }
 
 /** Error thrown by `compile` with a static message that never interpolates the caller's pattern. */
@@ -30,7 +114,8 @@ const guardedString = (value: unknown): string => {
   }
 }
 
-const urlPattern = (pattern: string): UrlPatternLike => {
+/** Compiles a `URLPattern` constructor string with the runtime's `URLPattern`. */
+export const urlPattern = (pattern: string): UrlPatternLike => {
   const URLPattern = (globalThis as { URLPattern?: new(pattern: string) => UrlPatternLike }).URLPattern
   if (URLPattern === undefined) throw new CompileError("This runtime has no URLPattern")
   return new URLPattern(pattern)
@@ -299,18 +384,13 @@ export const compileHint = (pattern: Redaction.RoutePattern, error: unknown, pre
  * A predicate over URLs for a string-only URL pattern (event URL filters and WebSocket routes); any non-string —
  * including `RegExp`, `URLPattern`, or a revoked proxy — throws `CompileError`.
  */
-export const compileString = (pattern: unknown): (url: string) => boolean => {
+export const compileString = (pattern: unknown): (url: string) => boolean =>
+  compileMatcher(matcherOf("", expectString(pattern)))
+
+/** A string pattern as it is; anything else, such as a `RegExp` or a revoked proxy, throws `CompileError`. */
+export const expectString = (pattern: unknown): string => {
   if (typeof pattern !== "string") throw new CompileError("Expected a string URL pattern")
-  if (pattern.includes("*")) {
-    const regex = glob(pattern)
-    return (url) => regex.test(url)
-  }
-  if (isUrlPattern(pattern)) {
-    const compiled = urlPattern(pattern)
-    return (url) => compiled.test(url)
-  }
-  const exact = normalize(pattern)
-  return (url) => url === exact
+  return pattern
 }
 
 /**
@@ -414,6 +494,21 @@ export const tryCompile = (
         snapshot: unreadableSnapshot(),
         error: classified.error
       }
+  }
+}
+
+/** `tryCompile` for a string pattern resolved against a base URL; a failure's snapshot is its joined text. */
+export const tryCompileResolved = (resolved: {
+  readonly text: string
+  readonly matcher: Matcher
+}):
+  | { readonly _tag: "Success"; readonly matches: (url: string) => boolean }
+  | { readonly _tag: "Failure"; readonly snapshot: Redaction.RoutePattern; readonly error: unknown } =>
+{
+  try {
+    return { _tag: "Success", matches: compileMatcher(resolved.matcher) }
+  } catch (error) {
+    return { _tag: "Failure", snapshot: Redaction.makeRoutePattern({ _tag: "String", value: resolved.text }), error }
   }
 }
 

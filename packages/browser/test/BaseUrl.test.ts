@@ -2,10 +2,13 @@
 import { assert, describe, it } from "@effect/vitest"
 import { Browser } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
 import * as BaseUrl from "../src/internal/baseUrl.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as Fake from "../src/internal/fake.ts"
+import * as Filters from "../src/internal/filters.ts"
 import * as Handles from "../src/internal/handles.ts"
+import * as Routes from "../src/internal/routes.ts"
 import * as UrlPattern from "../src/internal/urlPattern.ts"
 
 const base = "http://127.0.0.1:8080/app/index.html"
@@ -100,7 +103,7 @@ describe("A relative URL pattern", () => {
     const input = "//user@EXAMPLE.com/a"
     const other = "wss://example.com/a"
     assert.isFalse(UrlPattern.compile(`wss:${input}`)(other))
-    const pattern = BaseUrl.webSocketPattern(input, "https://base.example/")
+    const pattern = BaseUrl.webSocketPattern(input, "https://base.example/").text
     assert.isFalse(UrlPattern.compile(pattern)(other))
     assert.strictEqual(pattern, "wss://user@example.com/a")
     assert.isTrue(UrlPattern.compile(pattern)("wss://user@example.com/a"))
@@ -173,9 +176,142 @@ describe("A relative URL pattern", () => {
   })
 
   it("takes a WebSocket scheme from the base's for a WebSocket route", () => {
-    assert.strictEqual(BaseUrl.webSocketPattern("/ws", base), "ws://127.0.0.1:8080/ws")
-    assert.strictEqual(BaseUrl.webSocketPattern("/ws/**", "https://example.com/"), "wss://example.com/ws/**")
-    assert.strictEqual(BaseUrl.webSocketPattern("wss://other/ws", base), "wss://other/ws")
+    assert.strictEqual(BaseUrl.webSocketPattern("/ws", base).text, "ws://127.0.0.1:8080/ws")
+    assert.strictEqual(BaseUrl.webSocketPattern("/ws/**", "https://example.com/").text, "wss://example.com/ws/**")
+    assert.strictEqual(BaseUrl.webSocketPattern("wss://other/ws", base).text, "wss://other/ws")
+  })
+})
+
+/** Whether a pattern, resolved against a base as an event filter's is, matches each URL. */
+const matching = (pattern: string, base: string, urls: ReadonlyArray<string>): ReadonlyArray<boolean> => {
+  const matches = Option.getOrThrow(Effect.runSync(Filters.url("test", pattern, base)))
+  return urls.map((url) => matches(url))
+}
+
+describe("A base URL's own text, joined to a relative pattern", () => {
+  it("matches only as literal text when the base holds a :name", () => {
+    const named = "https://en.wikipedia.org/wiki/Special:Random"
+    // Exact
+    assert.deepStrictEqual(
+      matching("", named, [named, "https://en.wikipedia.org/wiki/Special:Other", `${named}?x=1`]),
+      [true, false, false]
+    )
+    assert.deepStrictEqual(matching("?a=1", named, [`${named}?a=1`, `${named}a=1`]), [true, false])
+    // A glob of its own
+    assert.deepStrictEqual(
+      matching("?a=*", named, [`${named}?a=1`, "https://en.wikipedia.org/wiki/Special:Other?a=1"]),
+      [true, false]
+    )
+    // A URLPattern of its own
+    const inPath = "https://h.example/a:b/index.html"
+    assert.deepStrictEqual(
+      matching(":id", inPath, ["https://h.example/a:b/42", "https://h.example/aZ/42", "https://h.example/a:b/4/2"]),
+      [true, false, false]
+    )
+    assert.deepStrictEqual(
+      matching("?q=:v", named, [`${named}?q=1`, "https://en.wikipedia.org/wiki/Special:Other?q=1"]),
+      [true, false]
+    )
+  })
+
+  it("matches only as literal text when the base holds a *", () => {
+    const starred = "http://h.example/files/a*b/index.html"
+    // Exact
+    assert.deepStrictEqual(
+      matching("?q=1", starred, [`${starred}?q=1`, "http://h.example/files/aXXb/index.html?q=1"]),
+      [true, false]
+    )
+    // A glob of its own
+    assert.deepStrictEqual(
+      matching("img/*.png", starred, ["http://h.example/files/a*b/img/x.png", "http://h.example/files/ab/img/x.png"]),
+      [true, false]
+    )
+    // A URLPattern of its own
+    assert.deepStrictEqual(
+      matching(":id", starred, ["http://h.example/files/a*b/42", "http://h.example/files/aXXb/42"]),
+      [true, false]
+    )
+  })
+
+  it("keeps the IPv6 host and port literal in a named pattern", () => {
+    assert.deepStrictEqual(
+      matching("items/:id", "http://[2001:db8::1]:8080/", [
+        "http://[2001:db8::1]:8080/items/42",
+        "http://[2001:db8::2]:8080/items/42",
+        "http://[2001:db8::1]:8081/items/42"
+      ]),
+      [true, false, false]
+    )
+  })
+
+  it("leaves a base's username and password out of an exact pattern and its intercept", () => {
+    const credentialed = "http://user:pw@h.example/app/index.html"
+    for (const [pattern, url] of [["/api", "http://h.example/api"], ["api", "http://h.example/app/api"]] as const) {
+      const resolved = BaseUrl.resolve(pattern, credentialed)
+      assert.deepStrictEqual(resolved.matcher, { form: "exact", url }, pattern)
+      assert.strictEqual(Routes.covering(resolved), url, pattern)
+      assert.deepStrictEqual(matching(pattern, credentialed, [url]), [true], pattern)
+    }
+  })
+
+  it("preserves an empty query inherited from the base", () => {
+    const withQuery = "https://example.com/a*b?"
+    assert.deepStrictEqual(matching("", withQuery, [withQuery, "https://example.com/a*b"]), [true, false])
+  })
+
+  it("keeps the base directory's slash when the first named segment is optional", () => {
+    const path = "https://example.com/a*b"
+    assert.deepStrictEqual(matching(":id?", `${path}/index.html`, [`${path}/42`, `${path}/`, path]), [
+      true,
+      true,
+      false
+    ])
+  })
+
+  it("is left out of the literal part once a parent segment removes it", () => {
+    const starred = "http://h.example/files/a*b/index.html"
+    assert.deepStrictEqual(
+      matching("../*.png", starred, ["http://h.example/files/x.png", "http://h.example/files/a*b/x.png"]),
+      [true, false]
+    )
+  })
+})
+
+describe("A relative pattern's percent-encoded dot segments", () => {
+  it("resolve as . and .. do", () => {
+    assert.strictEqual(BaseUrl.pattern("%2e%2e/img/*.png", base), "http://127.0.0.1:8080/img/*.png")
+    assert.strictEqual(BaseUrl.pattern(".%2E/img/*.png", base), "http://127.0.0.1:8080/img/*.png")
+    assert.strictEqual(BaseUrl.pattern("%2E./img/*.png", base), "http://127.0.0.1:8080/img/*.png")
+    assert.strictEqual(BaseUrl.pattern("%2e/img/*.png", base), "http://127.0.0.1:8080/app/img/*.png")
+    // The URL a link with the same text resolves to
+    assert.deepStrictEqual(matching("%2e%2e/img/x.png", base, [BaseUrl.url("%2e%2e/img/x.png", base)!.href]), [true])
+  })
+})
+
+describe("An exact URL pattern resolved like a navigation", () => {
+  it("uses a URL that parses on its own before applying the base", () => {
+    const input = " https:/catalog.example/items"
+    const base = "https://shop.example/app/"
+    const target = BaseUrl.url(input, base)!.href
+    assert.strictEqual(target, "https://catalog.example/items")
+    assert.deepStrictEqual(matching(input, base, [target, "https://shop.example/catalog.example/items"]), [true, false])
+  })
+
+  it("does not match a manufactured URL when the base cannot resolve a relative path", () => {
+    assert.isUndefined(BaseUrl.url("api", "about:blank"))
+    const filter = Effect.runSync(Filters.url("test", "api", "about:blank").pipe(Effect.option))
+    assert.isFalse(Option.exists(Option.flatten(filter), (matches) => matches("about://api")))
+  })
+})
+
+describe("A relative exact pattern with a backslash", () => {
+  it("resolves a parent after a backslash-separated path as goto does", () => {
+    const input = "one\\two/%2e%2e/file"
+    assert.deepStrictEqual(matching(input, base, [new URL(input, base).href]), [true])
+  })
+
+  it("matches the URL goto goes to with the same text", () => {
+    assert.deepStrictEqual(matching("a\\b", base, [BaseUrl.url("a\\b", base)!.href]), [true])
   })
 })
 

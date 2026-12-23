@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as vm from "node:vm"
+import * as UrlPattern from "../src/internal/urlPattern.ts"
 import { install } from "../src/internal/webSocketShim.ts"
 
 class Closed extends Event {
@@ -144,7 +145,7 @@ describe("WebSocket shim observation", () => {
   it("leaves a routed socket to its route", () => {
     const { context, holder, reports } = setup()
     holder.observe("bridge", "watch", "console")
-    holder.add("bridge", "route", "ws://example.com/routed", "console", 0)
+    holder.add("bridge", "route", UrlPattern.matcherOf("", "ws://example.com/routed"), "console", 0)
     vm.runInContext(`new WebSocket("ws://example.com/routed")`, context)
     assert.deepStrictEqual(reports().map((envelope) => [envelope.type, envelope.token]), [["create", "route"]])
   })
