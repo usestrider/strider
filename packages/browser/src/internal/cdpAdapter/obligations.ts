@@ -806,9 +806,10 @@ const addsCookie = (
  * and whether that fulfill carries the server's body. A fulfill answers a change that sets a cookie the paused
  * headers didn't, one that changes a redirect's `Location` (Chromium would follow the server's), one that turns a
  * response into a redirect (Chromium wouldn't follow it), and one that turns a redirect into something else
- * (Chromium would still follow it). Its body is empty where there is none to show or none to read: for a redirect,
- * paused or sent, whose body Chromium refuses to read at the pause, a response to a `HEAD`, or a status without a
- * body. `undefined` where the change goes as a continue.
+ * (Chromium would still follow it). A redirect, paused or sent, is a redirect status with a `Location`; a 3xx
+ * without one Chromium delivers as a final response, body and all. The fulfill's body is empty where there is none
+ * to show or none to read: for a redirect, paused or sent, whose body Chromium refuses to read at the pause, a
+ * response to a `HEAD`, or a status without a body. `undefined` where the change goes as a continue.
  */
 const fulfillPlan = (
   obligation: Extract<ObligationEntry, { _tag: "PausedRequest" }>,
@@ -827,10 +828,7 @@ const fulfillPlan = (
     (pausedRedirect && !redirects) ||
     (headers !== undefined && addsCookie(headers, paused.headers))
   if (!fulfills) return undefined
-  return {
-    readsBody: !redirects && !redirectStatuses.has(paused.status) && obligation.method !== "HEAD" &&
-      !bodylessStatus(outgoing)
-  }
+  return { readsBody: !redirects && !pausedRedirect && obligation.method !== "HEAD" && !bodylessStatus(outgoing) }
 }
 
 const decide = (
@@ -916,31 +914,34 @@ const decide = (
       // response's cookies and worked out its redirect, if any, from the server's headers, and goes on loading the
       // server's body. Only a fulfill makes it act on the headers it's given, so a change that needs that is
       // answered with one, and the network's response it stays (`fulfillPlan`). Its body is the server's, read
-      // whole, which a route reads within its budget (`continuedResponseBody`), unless it has none to show
+      // whole by the caller within its deadline (`continuedResponseBody`) and passed in the decision, unless it has
+      // none to show. A decision that needs the body and comes without it is refused: reading it here would wait
+      // on the server outside any deadline
       const plan = fulfillPlan(obligation, decision)
       if (paused !== undefined && plan !== undefined) {
-        const body = !plan.readsBody
-          ? Effect.succeed("")
-          : decision.body !== undefined
-          ? Effect.succeed(Kit.encodeBase64(decision.body))
-          : Effect.map(
-            Fetch.getResponseBody({ requestId }).pipe(on),
-            (read) => read.base64Encoded ? read.body : Kit.encodeBase64(new TextEncoder().encode(read.body))
+        if (plan.readsBody && decision.body === undefined) {
+          return Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.Unsupported({
+                method: "Fetch.fulfillRequest",
+                description: "The response change is sent with the server's body, which wasn't read"
+              })
+            })
           )
+        }
         return answering(
           obligation.attribution,
           { status, headers },
           false,
-          Effect.flatMap(body, (body) =>
-            Fetch.fulfillRequest({
-              requestId,
-              responseCode: status ?? paused.status,
-              responsePhrase: status === undefined
-                ? StatusPhrases.orStandard(paused.status, paused.statusText)
-                : StatusPhrases.of(status),
-              responseHeaders: headers === undefined ? paused.headers : fetchHeaders(headers),
-              body
-            }).pipe(on))
+          Fetch.fulfillRequest({
+            requestId,
+            responseCode: status ?? paused.status,
+            responsePhrase: status === undefined
+              ? StatusPhrases.orStandard(paused.status, paused.statusText)
+              : StatusPhrases.of(status),
+            responseHeaders: headers === undefined ? paused.headers : fetchHeaders(headers),
+            body: decision.body === undefined || !plan.readsBody ? "" : Kit.encodeBase64(decision.body)
+          }).pipe(on)
         )
       }
       const send = Fetch.continueResponse({

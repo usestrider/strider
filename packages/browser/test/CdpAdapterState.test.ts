@@ -5646,6 +5646,14 @@ for (
       { command: "Fetch.fulfillRequest", body: "", read: false }
     ],
     [
+      "adds a cookie to a 301 without Location",
+      "GET",
+      301,
+      Option.none<number>(),
+      { "content-type": "application/json", "set-cookie": "routed=1; Path=/" },
+      { command: "Fetch.fulfillRequest", body: pausedBody, read: true }
+    ],
+    [
       "changes a header but no cookie",
       "GET",
       200,
@@ -5678,11 +5686,16 @@ for (
         responseStatusText: pausedStatus === 200 ? "OK" : pausedStatus === 302 ? "Found" : "No Content",
         responseHeaders: pausedHeaders(pausedStatus)
       }, { state, target, received: 0 })
-      yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
+      const id = [...state.obligations.keys()][0]!
+      const decision = {
         _tag: "ContinueResponse",
         status,
         headers: Option.fromUndefinedOr(headers)
-      })
+      } as const
+      // The body is read before the decision is sent, as a route reads it within its budget
+      const body = yield* Obligations.continuedResponseBody(state, id, decision)
+      assert.strictEqual(Option.isSome(body), expected.read)
+      yield* Obligations.resolve(state, id, { ...decision, body: Option.getOrUndefined(body) })
       assert.deepStrictEqual(
         commands.map((command) => command.method),
         [...(expected.read ? ["Fetch.getResponseBody"] : []), expected.command]
@@ -5698,6 +5711,39 @@ for (
       )
     }))
 }
+
+it.effect("refuses a response change that needs the server's body when the decision comes without it", () =>
+  Effect.gen(function*() {
+    const commands: Array<string> = []
+    const wire = {
+      ...session,
+      send: (command: { method: string }) => {
+        commands.push(command.method)
+        return Effect.succeed(
+          command.method === "Fetch.getResponseBody" ? { body: pausedBody, base64Encoded: true } : {}
+        )
+      }
+    } as unknown as ProtocolClient.Session
+    const { state, target } = yield* withPage(wire)
+    Obligations.register(Kit.handlers<State.Event>()).apply("Fetch.requestPaused", {
+      requestId: "F1",
+      networkId: "R1",
+      frameId: "T1",
+      resourceType: "Fetch",
+      request: sent(`${origin}/json`).request,
+      responseStatusCode: 200,
+      responseStatusText: "OK",
+      responseHeaders: pausedHeaders(200)
+    }, { state, target, received: 0 })
+    const answered = yield* Effect.exit(Obligations.resolve(state, [...state.obligations.keys()][0]!, {
+      _tag: "ContinueResponse",
+      status: Option.none(),
+      headers: Option.some({ "content-type": "application/json", "set-cookie": "routed=1; Path=/" })
+    }))
+    assert.isTrue(Exit.isFailure(answered))
+    // Nothing is read outside the caller's deadline, and nothing is sent
+    assert.deepStrictEqual(commands, [])
+  }))
 
 it.effect("refuses a status-only response change when the response pause has only a network error", () =>
   Effect.gen(function*() {

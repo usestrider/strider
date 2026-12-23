@@ -679,15 +679,21 @@ export const register = <E, R, P extends Route.Phase>(
         Effect.flatMap((encoded) => {
           if (Exit.isFailure(encoded) || encoded.value._tag !== "ContinueResponse") return Effect.succeed(encoded)
           const decision = encoded.value
-          // A read that fails, as for a request that ended, leaves the backend to read it as it sends the
-          // decision, where a refusal or an ended request is told apart as for any decision
+          // The read is part of the decision: one that fails, as for a request that ended, fails the decision,
+          // which is reported and continued by default, as any decision that couldn't be made is
           return adapter.continuedResponseBody(obligation, decision).pipe(
             Effect.map(Option.match({
               onNone: () => decision,
               onSome: (body): Adapter.Decision => ({ ...decision, body })
             })),
-            Effect.orElseSucceed(() => decision),
-            Effect.map(Exit.succeed)
+            Effect.mapError((error) =>
+              new Undecidable({
+                message: preset === "local" && error.message !== ""
+                  ? `the response's body couldn't be read: ${error.message}`
+                  : "the response's body couldn't be read"
+              })
+            ),
+            Effect.exit
           )
         })
       )
@@ -721,8 +727,9 @@ export const register = <E, R, P extends Route.Phase>(
               return Effect.map(encode(data, paused, changed), (decision) => ({ _tag: "Encoded" as const, decision }))
             }
             // A response change the backend sends with the server's body, which it reads whole first, as Chromium
-            // does for one that sets a cookie: the read is part of the decision, within the route's budget, so an
-            // open-ended response continues as the server sent it once the budget runs out
+            // does for one that sets a cookie: the read is part of the decision, within the route's budget. One that
+            // outruns it is reported as a route that took too long and continues unchanged, but the browser has
+            // begun reading the body, so the page still gets it only once the server finishes it
             if (data?._tag === "ContinueResponse" && paused.phase === "response") {
               return Effect.map(withResponseBody(obligation, data, paused, changed), (decision) => ({
                 _tag: "Encoded" as const,
