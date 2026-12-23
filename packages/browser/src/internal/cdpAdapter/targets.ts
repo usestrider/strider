@@ -43,6 +43,7 @@ import {
   configureDedicatedWorker,
   configureTarget,
   configureWorker,
+  mirrorForServiceWorker,
   reconcileTarget,
   type Setup
 } from "./declare.ts"
@@ -165,6 +166,16 @@ const attached = (
   const info = params.targetInfo
   const kind = targetKind(info.type)
   const parentPage = parent?.page
+  // A body mirror the browser session attached to a page or frame already known (`bodyMirror` in `declare.ts`): no
+  // target of its own, and synced at once, so its events, which the fold drops, aren't held
+  const mirrors = parent === undefined ? state.mirrorsAttaching.get(info.targetId) : undefined
+  if (mirrors !== undefined) {
+    if (mirrors > 1) state.mirrorsAttaching.set(info.targetId, mirrors - 1)
+    else state.mirrorsAttaching.delete(info.targetId)
+    state.bodyMirrors.add(session)
+    state.control.sync(session, Effect.succeed({ through: received, apply: Effect.void }))
+    return
+  }
   switch (kind) {
     case "page": {
       const context = contextFor(state, info.browserContextId)
@@ -1155,6 +1166,9 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
   // before Chromium had answered it. A defect still ends the gate, and with it the worker's session.
   const written = Effect.sync(() => interceptsWritten(target))
   const service = target.kind === "service_worker"
+  // Before the worker can answer a request: its context's collecting pages keep its responses' bodies
+  // (`writeBodyMirror` in `declare.ts`)
+  if (service) yield* mirrorForServiceWorker(state, target)
   const commands: ReadonlyArray<Effect.Effect<unknown, unknown>> = [
     Runtime.enable().pipe(on),
     Log.enable().pipe(on),

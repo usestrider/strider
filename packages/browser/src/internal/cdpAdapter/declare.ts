@@ -20,7 +20,7 @@ import * as Fetch from "../../cdp/Fetch.ts"
 import * as Network from "../../cdp/Network.ts"
 import * as Page from "../../cdp/Page.ts"
 import * as Runtime from "../../cdp/Runtime.ts"
-import type * as Target from "../../cdp/Target.ts"
+import * as Target from "../../cdp/Target.ts"
 import type * as Deadline from "../../Deadline.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import type * as Adapter from "../adapter.ts"
@@ -882,7 +882,122 @@ const writeBodyCollection = Effect.fnUntraced(function*(
   yield* send(command, () => {
     target.durableMessages = desired
   })
+  yield* writeBodyMirror(state, target, desired)
 })
+
+// Chromium keeps no body for a response a service worker makes while durable messages are on: `Network.getResponseBody`
+// on the target's session knows the request but finds no data for it (recorded on Chromium 155). Streaming it
+// (`Network.streamResourceContent`) doesn't help, since with durable messages on it returns only what arrives after
+// the command reaches the renderer, which a small body or a document has usually all received by then. Turning
+// durable messages off would bring these bodies back, but every other body would then end with its document. A
+// second session on the target, with `Network.enable` and no durable messages, keeps them as a session without
+// durable messages does, in the renderer, up to the same sizes, so each is read from it as its request finishes and
+// kept (`readWorkerBody` in `network.ts`). The renderer drops them at the frame's next commit, so a navigation that
+// commits before that read reaches the browser still loses the body.
+//
+// Only a page or out-of-process frame that collects bodies in a context where a service worker has attached gets
+// one, since a second session costs every body a second copy and every network event a second report. Strider holds
+// each service worker it attaches before its script runs until its gate is written (`workerGate` in `targets.ts`),
+// which first gives the context's collecting pages their mirrors, a page whose durable-messages write still awaits
+// its reply included, at the limit currently declared for it, so no service worker of the context answers a request
+// before they are there; a page that starts collecting, or is created, in such a context gets one with its
+// collection. A mirror stays until the collection ends, through the worker's stops and restarts.
+//
+// What is waited for is the browser's reply to `Target.attachToTarget` and the write of the mirror's
+// `Network.enable`, never its reply, which a paused page's renderer gives only once the page resumes. Chromium
+// receives that `Network.enable` before the worker's or the page's resume. A popup's renderer applies it only after
+// its initial document has loaded, while it applies the auto-attached session's commands before that document
+// commits (recorded on Chromium 155), so a popup's initial document, when a service worker serves it, has no body.
+// The attach runs in a fiber of its own, so a declaration interrupted in between still leaves `mirrorAttach` for its
+// release to wait on and detach. The browser detaches a mirror when its target ends.
+const mirrored = (target: TargetEntry) =>
+  (target.kind === "page" || target.kind === "iframe") && target.page?.context.serviceWorker === true
+
+const writeBodyMirror = Effect.fnUntraced(function*(state: State, target: TargetEntry, limit: number | undefined) {
+  if (target.kind !== "page" && target.kind !== "iframe") return
+  if (limit === undefined) {
+    if (target.mirrorAttach !== undefined) yield* Deferred.await(target.mirrorAttach)
+    const mirror = target.bodyMirror
+    target.mirrorAttach = undefined
+    target.bodyMirror = undefined
+    if (mirror?.key === undefined) return
+    yield* Target.detachFromTarget({ sessionId: mirror.key as string as Target.SessionID }).pipe(
+      Protocol.on(state.root()),
+      Effect.ignore
+    )
+    return
+  }
+  if (!mirrored(target)) return
+  if (target.mirrorAttach === undefined) {
+    const done = Deferred.makeUnsafe<void>()
+    target.mirrorAttach = done
+    state.buffer.start(attachMirror(state, target, limit).pipe(Effect.ensuring(Deferred.done(done, Exit.void))))
+    return yield* Deferred.await(done)
+  }
+  yield* Deferred.await(target.mirrorAttach)
+  // A changed limit resizes the mirror's buffers
+  if (target.bodyMirror !== undefined) yield* writeMirrorEnable(state, target.bodyMirror, limit)
+})
+
+/** Writes the mirror's `Network.enable`, sized as durable messages are, and returns once it is written. */
+const writeMirrorEnable = (state: State, mirror: ProtocolClient.Session, limit: number) =>
+  Effect.suspend(() => {
+    const written = Deferred.makeUnsafe<void>()
+    state.buffer.start(
+      mirror.sendOrdered(
+        [Network.enable({ maxResourceBufferSize: limit, maxTotalBufferSize: 10 * limit })],
+        () => Deferred.doneUnsafe(written, Effect.void)
+      ).pipe(Effect.ensuring(Deferred.done(written, Exit.void)))
+    )
+    return Deferred.await(written)
+  })
+
+const attachMirror = Effect.fnUntraced(function*(state: State, target: TargetEntry, limit: number) {
+  // The fold recognizes the attach by its target, which it sees before the reply; each attach is counted, so a
+  // collection reopened before the fold sees the first still has both recognized
+  const pending = () => state.mirrorsAttaching.get(target.targetId) ?? 0
+  state.mirrorsAttaching.set(target.targetId, pending() + 1)
+  const attached = yield* Target.attachToTarget({ targetId: target.targetId as Target.TargetID, flatten: true }).pipe(
+    Protocol.on(state.root()),
+    Effect.option
+  )
+  if (Option.isNone(attached)) {
+    if (pending() > 1) state.mirrorsAttaching.set(target.targetId, pending() - 1)
+    else state.mirrorsAttaching.delete(target.targetId)
+    return
+  }
+  const session = state.control.received(attached.value.sessionId as string as Protocol.SessionKey)
+  if (session === undefined || target.ended) return
+  target.bodyMirror = session
+  yield* writeMirrorEnable(state, session, limit)
+})
+
+/**
+ * Gives the collecting pages and frames of a service worker's context their body mirrors, before the worker resumes
+ * (`workerGate` in `targets.ts`), and marks the context so pages that collect later get one too. A popup still
+ * waiting for the debugger gets its mirror here too, but applies it only after its initial document has loaded.
+ */
+export const mirrorForServiceWorker = (state: State, worker: TargetEntry) =>
+  Effect.suspend(() => {
+    const context = state.workerContexts.get(worker)
+    if (context === undefined) return Effect.void
+    context.serviceWorker = true
+    // A page whose durable messages are being written ("unknown", as when its setup's reply hasn't come back yet)
+    // gets its mirror at the limit currently declared for it, since the write's own call to `writeBodyMirror` ran
+    // before the context had a service worker; a later change of the limit resizes the mirror
+    const collecting = [...state.targets.values()].flatMap((target): Array<readonly [TargetEntry, number]> => {
+      if (target.ended || !mirrored(target) || target.page!.context !== context) return []
+      if (typeof target.durableMessages === "number") return [[target, target.durableMessages]]
+      if (target.durableMessages !== "unknown") return []
+      const limit = state.registry.heldBodyLimit(placement(target.page!))
+      return Option.isSome(limit) ? [[target, limit.value]] : []
+    })
+    return Effect.forEach(
+      collecting,
+      ([target, limit]) => writeBodyMirror(state, target, limit),
+      { concurrency: "unbounded", discard: true }
+    )
+  })
 
 const keepBodies = (
   state: State,
