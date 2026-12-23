@@ -579,6 +579,25 @@ describe("Recordings.writeStream", () => {
 })
 
 describe("Recordings.resolve", () => {
+  it.effect("keeps the same Windows drive when a fully qualified path spells its letter in lower case", () =>
+    Effect.gen(function*() {
+      const fs = yield* FileSystem.FileSystem
+      const win32 = yield* Path.Path
+      const path = { ...win32, resolve: (...parts: Array<string>) => win32.resolve("C:\\work", ...parts) }
+      const host = { ...runtime(fs), path: Option.some(path) }
+      const rules = Paths.hostRules(host.path)
+      const relative = []
+      for (const [file, directory] of [
+        ["c:\\work\\cart.har", "\\work\\bodies"],
+        ["\\work\\cart.har", "c:\\work\\bodies"]
+      ] as const) {
+        const har = yield* Recordings.resolve(host, file)
+        const resources = yield* Recordings.resolve(host, directory)
+        relative.push(Paths.within(Paths.dirname(har, rules), resources, rules))
+      }
+      assert.deepStrictEqual(relative, ["bodies", "bodies"])
+    }).pipe(Effect.provide(Layer.merge(NodeFileSystem.layer, NodePath.layerWin32))))
+
   it.effect("keeps a current-drive resourcesDir beside a relative Windows HAR", () =>
     Effect.gen(function*() {
       const fs = yield* FileSystem.FileSystem
