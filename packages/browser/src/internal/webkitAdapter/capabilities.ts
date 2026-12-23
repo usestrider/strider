@@ -187,7 +187,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ]),
       entry("fileChooser", "unsupported", ["stock WebKit's inspector reports no file chooser"]),
       entry("fileChooser.detachedInput", "unsupported", ["stock WebKit's inspector reports no file chooser"]),
-      entry("upload.adoptedInput", "supported", ["files given by path are transferred through the page"]),
+      entry("upload.otherWindowInput", "supported", ["files given by path are transferred through the page"]),
       entry("downloads", "unsupported", [`${noDownloads}: a navigation that becomes one ends as BecameDownload`]),
       entry("downloads.progress", "unsupported", [noDownloads]),
       entry("downloads.cancel", "unsupported", [noDownloads]),
@@ -438,8 +438,8 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
       "the input gets a cancel event as the chooser opens, before any decision, and chosen files arrive after it",
       "the input isn't reported for one inside a closed shadow root unless a script opens it with click or showPicker, and files for its chooser are refused"
     ]],
-    "upload.adoptedInput": ["unsupported", [
-      "files given by path can't be set on an input adopted from another document: stock WebKit's Automation makes no node handle for an element that keeps another document's prototypes"
+    "upload.otherWindowInput": ["unsupported", [
+      "files given by path can't be set on an input that keeps another window's prototypes, such as one created in an iframe's document and adopted: stock WebKit's Automation makes no node handle for it; an input adopted from a document of the same window, and files given as bytes, work"
     ]],
     "fileChooser.detachedInput": ["unsupported", [
       "files given by path can't be set on an input that isn't in the document: stock WebKit's Automation makes no node handle for a disconnected element"
@@ -484,7 +484,7 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     ]],
     "frames.contentFrame": ["partial", [
       "found through Automation, by its document",
-      "an iframe adopted from another document is refused: stock WebKit's Automation makes no node handle for an element that keeps another document's prototypes"
+      "an iframe that keeps another window's prototypes, such as one created in an iframe's document and adopted, is refused: stock WebKit's Automation makes no node handle for it"
     ]]
   }
   const base = attachedCapabilities(info, video).entries

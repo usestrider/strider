@@ -333,11 +333,15 @@ const nodeHandleOf = Effect.fnUntraced(function*(state: State, node: Adapter.Nod
   // marked, and Automation's resolver takes only the element that carries the mark: the path finds it, the mark
   // confirms it is the bound one. The mark is removed once the element is resolved, or not.
   const mark = JSON.stringify(`__strider_node_${crypto.randomUUID().replaceAll("-", "")}`)
-  // Automation makes a node handle only for a value that is an `instanceof Node` in the world it runs in, and an
-  // element adopted from another document keeps that document's prototypes, so it fails the check: Automation would
-  // then copy the element's properties one by one and fail on its `ownerDocument` as a stale element. The resolver
-  // makes the same check and answers this marker for such an element, refused under the caller's capability.
-  const adopted = JSON.stringify("__strider_adopted_element")
+  // Automation makes a node handle only for a value that is an `instanceof` the global `Node` of the page's world, as
+  // it reads it when it runs: otherwise it copies the value's properties one by one, and fails. Two cases fail that
+  // check. An element created in another window's document keeps that window's prototypes, even once adopted here.
+  // And a page that replaces its global `Node` makes the check fail for every element (a function: Automation copies
+  // the element and finds it cyclic), or throw (`null`). The resolver makes the same check, and when it fails answers
+  // which of the two it is: the global `Node` is the page's own when it is the one the engine kept as the document
+  // started, or, with none kept, when the document itself is an instance of it.
+  const otherWindow = JSON.stringify("__strider_other_window_element")
+  const replacedNode = JSON.stringify("__strider_replaced_node")
   const onNode = (functionDeclaration: string) =>
     Runtime.callFunctionOn({
       objectId: node.binding as Runtime.RemoteObjectId,
@@ -352,7 +356,7 @@ const nodeHandleOf = Effect.fnUntraced(function*(state: State, node: Adapter.Nod
       )
     )
   const found = yield* onNode(
-    `function() { Object.defineProperty(this, ${mark}, { value: true, configurable: true }); const trees = []; for (let e = this; e;) { const steps = []; let n = e; for (; n.parentNode && n.parentNode.nodeType === 1; n = n.parentNode) steps.unshift([...n.parentNode.children].indexOf(n)); const root = n.parentNode; if (!root) return null; steps.unshift([...root.children].indexOf(n)); trees.unshift(steps); e = root.nodeType === 11 ? root.host : null } return JSON.stringify(trees) }`
+    `function() { Object.defineProperty(this, ${mark}, { value: true, configurable: true }); const indexOf = (e) => { let i = 0; for (let s = e.previousElementSibling; s; s = s.previousElementSibling) i++; return i }; const trees = []; for (let e = this; e;) { const steps = []; let n = e; for (; n.parentNode && n.parentNode.nodeType === 1; n = n.parentNode) steps.unshift(indexOf(n)); const root = n.parentNode; if (!root) return null; steps.unshift(indexOf(n)); trees.unshift(steps); e = root.nodeType === 11 ? root.host : null } return JSON.stringify(trees) }`
   ).pipe(
     Effect.flatMap(({ result }) =>
       automationOf(
@@ -361,7 +365,7 @@ const nodeHandleOf = Effect.fnUntraced(function*(state: State, node: Adapter.Nod
           browsingContextHandle: handle,
           frameHandle: frameHandle.value,
           function:
-            `function(path) { if (path === null) return null; let root = document, found = null; for (const steps of JSON.parse(path)) { if (!root) return null; for (const index of steps) { found = root.children[index]; if (!found) return null; root = found } root = found.shadowRoot } if (!Object.hasOwn(found, ${mark})) return null; return found instanceof Node ? found : ${adopted} }`,
+            `function(path) { if (path === null) return null; let root = document, found = null; for (const steps of JSON.parse(path)) { if (!root) return null; for (const index of steps) { found = root.children[index]; if (!found) return null; root = found } root = found.shadowRoot } if (!Object.hasOwn(found, ${mark})) return null; try { if (found instanceof Node) return found } catch {} const kept = globalThis[Symbol.for("@usestrider/browser/constructors")]?.Node; let own; try { own = kept === undefined ? document instanceof Node : Node === kept } catch { own = false } return own ? ${otherWindow} : ${replacedNode} }`,
           arguments: [JSON.stringify(result.value)]
         })
       )
@@ -369,10 +373,16 @@ const nodeHandleOf = Effect.fnUntraced(function*(state: State, node: Adapter.Nod
     Effect.ensuring(onNode(`function() { delete this[${mark}] }`).pipe(Effect.ignore))
   )
   const reference = Option.getOrNull(resultOf(found.result)) as Record<string, string> | string | null
-  if (reference === JSON.parse(adopted)) {
+  if (reference === JSON.parse(otherWindow)) {
     return yield* Effect.fail(Kit.unsupported(
       capability,
-      "the element came from another document, and stock WebKit's Automation makes no node handle for an element adopted from another document"
+      "the element keeps the prototypes of another window, as one created in an iframe's document does, and stock WebKit's Automation makes no node handle for it"
+    ))
+  }
+  if (reference === JSON.parse(replacedNode)) {
+    return yield* Effect.fail(Kit.unsupported(
+      capability,
+      "the page replaced its global Node, and stock WebKit's Automation makes a node handle only for an instance of the page's current Node"
     ))
   }
   const nodeHandle = reference === null || typeof reference === "string" ? undefined : Object.values(reference)[0]
@@ -430,7 +440,7 @@ export const setInputFilesLaunched = Effect.fnUntraced(function*(
       }
     }
   }
-  const { frameHandle, handle, nodeHandle, process } = yield* nodeHandleOf(state, node, "upload.adoptedInput")
+  const { frameHandle, handle, nodeHandle, process } = yield* nodeHandleOf(state, node, "upload.otherWindowInput")
   yield* automationOf(
     process,
     Automation.setFilesForInputFileUpload({

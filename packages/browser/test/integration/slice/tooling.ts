@@ -480,7 +480,7 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
               document.body.append(document.adoptNode(input))
               document.querySelector("button")!.onclick = () => input.click()
             })
-            const delivered = yield* supports("upload.adoptedInput")
+            const delivered = yield* supports("upload.otherWindowInput")
             // Where the files are refused, the chooser is canceled and reported
             const resolution = delivered
               ? undefined

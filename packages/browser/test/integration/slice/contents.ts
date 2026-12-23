@@ -1147,11 +1147,11 @@ export const contents = (
           const byPath = page.locator("#adopted").setInputFiles(FileInput.local(import.meta.filename)).pipe(
             Deadline.within("5 seconds")
           )
-          if (!(yield* supports("upload.adoptedInput"))) {
+          if (!(yield* supports("upload.otherWindowInput"))) {
             const error = yield* Effect.flip(byPath)
             assert.deepInclude((error as { readonly reason: unknown }).reason, {
               _tag: "Unsupported",
-              capability: "upload.adoptedInput"
+              capability: "upload.otherWindowInput"
             })
             return
           }
