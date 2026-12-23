@@ -53,14 +53,15 @@ const LikeAUser = Chromium.layer({
   area after the window opens. It leaves `CDPScreenshotNewSurface` off so Chromium uses its default screenshot path;
   captures can still drive rendering and are not guaranteed to be unobservable to the page. It turns off
   `AvoidCorsURLLoaderRestartOnRedirect`: with it on, Chromium 155 and 156 send a cross-origin redirect's hop without
-  the page's `Origin` header while the page has a [route](/docs/events/routes). It turns off `HttpsUpgrades`, so a
-  navigation to `http://` on a public host, such as `http://example.com`, stays on HTTP, as in Firefox and WebKit,
-  instead of loading over HTTPS where a route on the `http:` URL doesn't see it.
+  the page's `Origin` header while the page has a [route](/docs/events/routes). It turns off `HttpsUpgrades`, Chromium's automatic upgrade of a
+  navigation to `http://` on a public host, such as `http://example.com`, into HTTPS, which Firefox and WebKit don't
+  make, so a route on the `http:` URL sees the request.
   [`LaunchProfile.concurrent`](/docs/tools/testing#concurrent-pages) includes those settings and also stops throttling
   background pages, which pages can tell. `LaunchProfile.stock` adds nothing, to run Chromium as a person does,
   first-run pages, sync, and updates included, and leaves those features on, so a routed page's redirected requests
-  can lose their `Origin`, and a public host's `http://` pages load over HTTPS, where restoring or exporting a
-  [storage state](/docs/pages/contexts#logging-in-once)'s plain-HTTP origin fails.
+  can lose their `Origin`, and a public host's `http://` URL can load over HTTPS. Restoring or exporting a
+  [storage state](/docs/pages/contexts#logging-in-once)'s plain-HTTP origin there fails when Strider's hidden page for
+  it loads over HTTPS; it can succeed when the HTTPS attempt fails and Chromium falls back to HTTP, as it may offline.
 - Headless Chromium's user agent says `HeadlessChrome`. Set the context's
   [`emulation: { userAgent }`](/docs/pages/contexts#settings-for-a-contexts-life) to change it.
 - With `userDataDir`, the profile's logins are in the default context, not the new one `Browser.newPage()` makes:

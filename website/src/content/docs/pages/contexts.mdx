@@ -419,9 +419,11 @@ const signedIn = Effect.fn("signedIn")(function*() {
   must qualify too. A state containing origin-private files for any other origin, or any state containing them on stock
   WebKit (`storageState.opfs` is `unsupported`, including on a persistent attach where the page exposes them), is
   refused before a context is made or its storage replaced.
-- Strider writes and reads an origin's storage from a hidden page it opens on that origin. If the browser takes that
-  page to another origin, as Chromium under `LaunchProfile.stock` does when it loads a public host's `http://` URL
-  over HTTPS, restoring or exporting fails, naming both URLs, rather than using the other origin's storage.
+- Restoring writes each origin's storage from a hidden page Strider opens on that origin. Exporting reads the
+  documents the context has open directly, and opens that hidden page only for an origin it visited earlier that no
+  open document is on. If the browser loads the hidden page at another origin, as Chromium under
+  `LaunchProfile.stock` does when it upgrades a public host's `http://` URL to HTTPS, restoring or exporting fails,
+  naming both URLs, rather than using the other origin's storage.
 - Firefox restores a state's partitioned cookies, each in its top-level site's partition, but exports every cookie
   as `Unpartitioned`, since its list doesn't say which partition a cookie is in. A state saved there and restored
   sends a cross-site frame's cookie to top-level pages too. A partition with a cross-site ancestor
