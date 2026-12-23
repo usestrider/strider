@@ -342,6 +342,28 @@ describe("Chromium response route buffering", () => {
   layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
     it.effect("does not apply a route's cookie after its body read exceeds the decision budget", () =>
       heldCookie(200, 400))
+    it.effect("delivers an open event stream after the response route exceeds its budget", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* Browser.newPage()
+        yield* page.goto(`${origin}/hello`)
+        const firstEvent = page.evaluateInMainWorld(() =>
+          new Promise<string>((resolve) => {
+            const events = new EventSource("/events")
+            events.onmessage = (event) => {
+              events.close()
+              resolve(event.data)
+            }
+          })
+        ).pipe(Deadline.within("2 seconds"))
+        assert.strictEqual(yield* firstEvent, "one")
+        yield* page.route(`${origin}/events`, ({ response }) =>
+          Route.continueWith({
+            headers: Headers.set(response.headers, "set-cookie", "routed=1; Path=/")
+          }), { phase: "response" }).pipe(Deadline.withDefaultBudget("200 millis"))
+        assert.strictEqual(yield* firstEvent, "one")
+        assert.strictEqual(yield* page.evaluateInMainWorld(() => document.cookie), "")
+      })))
     it.effect("keeps a timed-out protocol body read inside the route budget", () =>
       // The protocol read expires first, while the same response remains paused with its body unfinished.
       heldCookie(850, 1000).pipe(Effect.provide(Layer.fresh(backend)), Protocol.withCommandTimeout("650 millis")))
