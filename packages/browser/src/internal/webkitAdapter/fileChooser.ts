@@ -32,15 +32,18 @@ const seenKey = `Symbol.for("@usestrider/browser/fileChoosers/seen")`
  * interfaces kept as the document started, so an input adopted from another document counts and a page's replaced
  * globals don't. An input adopted from another document keeps that window's prototype, so its `click` wrapper there
  * listens to it too: every window records an input's `cancel` in the queue of the window whose document holds the
- * input, and only once, with that window's set of events already seen.
+ * input, and only once: each window keeps its set of events already seen to itself, and publishes only a function
+ * that records an event's first sighting, checked through the set's `has` and `add` as the document started.
  *
  * `click` and `showPicker` are replaced where the browser defines them, with their own descriptor's flags, so a page
  * sees the same properties; what it can observe is the replacement itself: its source (`toString`), and its frame on
- * the stack of an error thrown inside it. The queue is a non-enumerable property of the window under a registered
- * symbol.
+ * the stack of an error thrown inside it. The queue and that function are non-enumerable properties of the window
+ * under registered symbols, so a page can read them, call the function, and change the queue, but not the set.
  */
 export const source = `(() => { const key = ${queueKey}; if (Object.hasOwn(window, key)) return; const queue = []; ` +
   `Object.defineProperty(window, key, { value: queue }); const seen = new WeakSet(), watched = new WeakSet(); ` +
+  `const has = WeakSet.prototype.has, add = WeakSet.prototype.add; ` +
+  `const first = (event) => { if (Reflect.apply(has, seen, [event])) return false; Reflect.apply(add, seen, [event]); return true }; ` +
   `const kept = globalThis[Symbol.for("@usestrider/browser/constructors")]; ` +
   `const getterOf = (type, name) => Object.getOwnPropertyDescriptor(type.prototype, name).get; ` +
   `const nodeType = getterOf(kept?.Node ?? Node, "nodeType"), localName = getterOf(kept?.Element ?? Element, "localName"); ` +
@@ -49,11 +52,11 @@ export const source = `(() => { const key = ${queueKey}; if (Object.hasOwn(windo
   `Reflect.apply(namespace, value, []) === "http://www.w3.org/1999/xhtml" && Reflect.apply(localName, value, []) === "input" } catch { return false } }; ` +
   `const isShadowRoot = (value) => { try { return Reflect.apply(nodeType, value, []) === 11 && (Reflect.apply(host, value, []), true) } catch { return false } }; ` +
   `const ownerDocument = getterOf(kept?.Node ?? Node, "ownerDocument"), defaultView = getterOf(kept?.Document ?? Document, "defaultView"); ` +
-  `Object.defineProperty(window, ${seenKey}, { value: seen }); ` +
+  `Object.defineProperty(window, ${seenKey}, { value: first }); ` +
   `const home = (input) => { try { const view = Reflect.apply(defaultView, Reflect.apply(ownerDocument, input, []), []); ` +
-  `if (view !== null && view !== window && Object.hasOwn(view, key)) return [view[key], view[${seenKey}]] } catch {} return [queue, seen] }; ` +
+  `if (view !== null && view !== window && Object.hasOwn(view, key)) return [view[key], view[${seenKey}]] } catch {} return [queue, first] }; ` +
   `const record = (event) => { const input = event.target; if (!event.isTrusted || ` +
-  `!isInput(input) || input.type !== "file") return; const [into, once] = home(input); if (once.has(event)) return; once.add(event); ` +
+  `!isInput(input) || input.type !== "file") return; const [into, once] = home(input); if (!once(event)) return; ` +
   `into.push({ at: performance.timeOrigin + performance.now(), multiple: input.multiple, input }) }; ` +
   `const watch = (input) => { if (!watched.has(input)) { watched.add(input); input.addEventListener("cancel", record, true) } }; ` +
   `window.addEventListener("cancel", record, true); ` +
