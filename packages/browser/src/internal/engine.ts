@@ -3160,22 +3160,76 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return readThrough(boxKind(element, style)) ? undefined : " "
   }
 
-  /** Text of only collapsible white space, which renders nothing at the end of a box or beside a block. */
+  /** Text of only collapsible white space, which renders only where `whiteSpaceRenders` says. */
   const blank = (value: string): boolean => /^[ \t\n\r\f]*$/.test(value)
+
+  /**
+   * Whether a text node of only collapsible white space renders, as Chromium decides whether such a node gets a
+   * layout box: by what comes before it in its parent, not what follows it. It renders after inline content, such as
+   * text, an inline box, even an empty one, or an inline-level box other than a line break, and, with nothing before
+   * it, first in an inline box or after its parent's `::before`. It renders nothing after a block-level box or a line
+   * break, or first in a block container. Comments, boxes out of flow, floats, elements not displayed, and other white
+   * space are passed over, and a `display: contents` box's children stand in its place.
+   */
+  const whiteSpaceRenders = (node: Text): boolean => {
+    for (let current: Node = node;;) {
+      for (let sibling = previousFlatSibling(current); sibling !== null; sibling = previousFlatSibling(sibling)) {
+        const found = inlineBefore(sibling)
+        if (found !== undefined) return found
+      }
+      const parent = nodeParent(current)
+      if (parent === null) return false
+      const style = getComputedStyle(parent)
+      if (generatedString(parent, "::before") !== "") return true
+      if (style.display !== "contents") return boxKind(parent, style) === "inline"
+      current = parent
+    }
+  }
+
+  /**
+   * For a node before white space, `whiteSpaceRenders`'s step back: `true` for inline content, `false` for a
+   * block-level box or a line break, or `undefined` when the node is passed over.
+   */
+  const inlineBefore = (node: Node): boolean | undefined => {
+    if (node instanceof Text) return blank(dom.nodeValue(node) ?? "") ? undefined : true
+    if (!(node instanceof Element) || SKIPPED.has(dom.localName(node))) return undefined
+    const style = getComputedStyle(node)
+    switch (boxKind(node, style)) {
+      case "none":
+      case "outOfFlow":
+        return undefined
+      case "contents": {
+        if (generatedString(node, "::after") !== "") return true
+        const children = renderedChildNodes(node)
+        for (let i = children.length - 1; i >= 0; i--) {
+          const found = inlineBefore(children[i]!)
+          if (found !== undefined) return found
+        }
+        return generatedString(node, "::before") !== "" ? true : undefined
+      }
+      case "block":
+        return false
+      case "atomic":
+        return dom.localName(node) !== "br"
+      default:
+        return style.cssFloat === "none" || style.cssFloat === "" ? true : undefined
+    }
+  }
 
   /**
    * One step of a walk back through rendered text: the last code unit `node` renders, `" "` for a word break, or
    * `undefined` when it renders nothing and the walk goes on before it. `inline` says whether inline content
-   * follows in the same box, which makes a block-level box a word break, and turns white space into one; nodes
-   * that render nothing, such as comments, leave it as it was. An inline box's content is on the same line as what
-   * follows it, so the walk goes on into it as it is: a space at the end of an inline span before more text is a
-   * word break. Every other box's content is read by a walk of its own, which starts with no inline content after
-   * it, since a space at the end of an inline-block's, a float's, or a positioned box's content collapses.
+   * follows in the same box, which makes a block-level box a word break, since that content sits in a block of its
+   * own; an inline box is inline content even when empty, and nodes that render nothing, such as comments, leave it
+   * as it was. White space alone is a word break when it renders, which depends on what precedes it, not on what
+   * follows (`whiteSpaceRenders`). An inline box's content is on the same line as what follows it, so the walk goes
+   * on into it; every other box's content is read by a walk of its own, which starts with no inline content after
+   * it, so a block at the end of an inline-block's, a float's, or a positioned box's content is read into.
    */
   const stepBack = (node: Node, walk: { inline: boolean }): string | undefined => {
     if (node instanceof Text) {
       const value = dom.nodeValue(node) ?? ""
-      if (blank(value)) return walk.inline && value !== "" ? " " : undefined
+      if (blank(value)) return value !== "" && whiteSpaceRenders(node) ? " " : undefined
       walk.inline = true
       return value[value.length - 1]
     }
@@ -3210,6 +3264,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         if (walk.inline) return " "
         return lastRenderedIn(node, true, style)
       case "inline":
+        walk.inline = true
         return lastRenderedIn(node, true, style, walk)
       default:
         walk.inline = true
