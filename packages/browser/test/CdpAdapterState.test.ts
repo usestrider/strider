@@ -19810,6 +19810,21 @@ describe("CDP element and page commands on an ending session", () => {
     pixelRatio: 1,
     hint: null
   })
+  const pdfOptions: Adapter.PdfOptions = {
+    landscape: false,
+    printBackground: false,
+    scale: 1,
+    paperWidth: 8.5,
+    paperHeight: 11,
+    margins: { top: 0, bottom: 0, left: 0, right: 0 },
+    pageRanges: Option.none(),
+    header: Option.none(),
+    footer: Option.none(),
+    preferCssPageSize: false,
+    tagged: false,
+    outline: false,
+    waitForFonts: false
+  }
   const commands = {
     contentFrame: { method: "DOM.describeNode", run: CdpInput.contentFrame },
     setInputFiles: {
@@ -19841,21 +19856,7 @@ describe("CDP element and page commands on an ending session", () => {
     pdf: {
       method: "Page.printToPDF",
       run: (state: State.State, _: Adapter.NodeBinding, page: State.PageEntry) =>
-        Capture.pdf(state, page.id, {
-          landscape: false,
-          printBackground: false,
-          scale: 1,
-          paperWidth: 8.5,
-          paperHeight: 11,
-          margins: { top: 0, bottom: 0, left: 0, right: 0 },
-          pageRanges: Option.none(),
-          header: Option.none(),
-          footer: Option.none(),
-          preferCssPageSize: false,
-          tagged: false,
-          outline: false,
-          waitForFonts: false
-        })
+        Capture.pdf(state, page.id, pdfOptions)
     }
   }
   const printingFailed = new Protocol.Rejected({
@@ -20136,6 +20137,64 @@ describe("CDP element and page commands on an ending session", () => {
       assert.strictEqual(error.reason.target.id, page.id)
       assert.deepStrictEqual(error.reason.reason, new Target.PageClosed({ by: "script" }))
     }).pipe(Effect.scoped))
+
+  it.effect("pdfStream respects its deadline when context removal starts during the check after a refused print", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const asked = yield* Deferred.make<void>()
+        const removing = yield* Deferred.make<void>()
+        const wire = {
+          ...session,
+          drainObserved: Effect.void,
+          send: (command: Protocol.Command<string, unknown, unknown>) => {
+            switch (command.method) {
+              case "Page.printToPDF":
+                return Effect.fail(new Protocol.ProtocolError({ reason: printingFailed }))
+              case "Page.getNavigationHistory":
+                return Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(removing)))
+              case "Target.disposeBrowserContext":
+                return Deferred.succeed(removing, undefined).pipe(
+                  Effect.andThen(Effect.sleep("5 seconds")),
+                  Effect.andThen(Effect.fail(
+                    new Protocol.ProtocolError({
+                      reason: new Protocol.NoReply({
+                        method: "Target.disposeBrowserContext",
+                        timeout: Duration.seconds(5)
+                      })
+                    })
+                  ))
+                )
+              default:
+                return Effect.succeed({})
+            }
+          }
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* withPage(wire)
+        const context = new State.ContextEntry(state.ids.userContext(), "context", false)
+        state.contexts.set(context.id, context)
+        Object.assign(page, { context })
+        const adapter = BoundedAdapter.make({
+          pdfStream: (id, options) => Capture.pdfStream(state, id, options)
+        } as Adapter.AdapterConnection)
+        const print = yield* adapter.pdfStream(page.id, pdfOptions).pipe(
+          Operation.named("Page.pdfStream"),
+          Deadline.within("1 second"),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* Deferred.await(asked)
+        const removal = yield* Contexts.removeUserContext(state, context.id).pipe(Effect.flip, Effect.forkChild)
+        yield* drain
+        assert.isTrue(context.removing)
+        yield* TestClock.adjust("1 second")
+        yield* drain
+        const atDeadline = print.pollUnsafe()
+        yield* TestClock.adjust("4 seconds")
+        yield* Fiber.join(removal)
+        assert.isTrue(Deadline.isTimeout(yield* Fiber.join(print)))
+        assert.isDefined(atDeadline, "the refused print is still waiting for the context removal")
+      })
+    ).pipe(onTestClock, Effect.scoped))
 
   it.effect("pdf keeps its refusal when the overlapping close fails and the page stays open", () =>
     Effect.gen(function*() {
