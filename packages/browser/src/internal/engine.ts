@@ -3166,10 +3166,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /**
    * Whether a text node of only collapsible white space renders, as Chromium decides whether such a node gets a
    * layout box: by what comes before it in its parent, not what follows it. It renders after inline content, such as
-   * text, an inline box, even an empty one, or an inline-level box other than a line break, and, with nothing before
-   * it, first in an inline box or after its parent's `::before`. It renders nothing after a block-level box or a line
-   * break, or first in a block container. Comments, boxes out of flow, floats, elements not displayed, and other white
-   * space are passed over, and a `display: contents` box's children stand in its place.
+   * text that doesn't end in white space, an inline box, even an empty one, an inline-level box other than a line
+   * break, or inline generated content, and, with nothing before it, first in an inline box. It renders nothing after
+   * text ending in white space, a block-level box or generated content, or a line break, or first in a block
+   * container. Comments, boxes and generated content out of flow or floated, elements not displayed, and other white
+   * space are passed over, and a `display: contents` box's children and generated content stand in its place.
    */
   const whiteSpaceRenders = (node: Text): boolean => {
     for (let current: Node = node;;) {
@@ -3180,18 +3181,36 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const parent = nodeParent(current)
       if (parent === null) return false
       const style = getComputedStyle(parent)
-      if (generatedString(parent, "::before") !== "") return true
+      const before = generatedBefore(parent, "::before")
+      if (before !== undefined) return before
       if (style.display !== "contents") return boxKind(parent, style) === "inline"
       current = parent
     }
   }
 
   /**
-   * For a node before white space, `whiteSpaceRenders`'s step back: `true` for inline content, `false` for a
-   * block-level box or a line break, or `undefined` when the node is passed over.
+   * For a pseudo-element before white space, as `inlineBefore` reads a node, by the pseudo-element's own computed
+   * style: `undefined` when it generates no box (no `content`, or `display: none`) or one out of flow or floated,
+   * `false` for a block-level box, and `true` for an inline or inline-level one.
+   */
+  const generatedBefore = (element: Element, pseudo: "::before" | "::after"): boolean | undefined => {
+    const style = getComputedStyle(element, pseudo)
+    const display = style.display
+    if (style.content === "none" || style.content === "normal" || display === "none") return undefined
+    if (style.position === "absolute" || style.position === "fixed") return undefined
+    if (style.cssFloat !== "none" && style.cssFloat !== "") return undefined
+    return display === "contents" || display.startsWith("inline") || display.startsWith("ruby")
+  }
+
+  /**
+   * For a node before white space, `whiteSpaceRenders`'s step back: `true` for inline content, `false` for text
+   * ending in white space, a block-level box, or a line break, or `undefined` when the node is passed over.
    */
   const inlineBefore = (node: Node): boolean | undefined => {
-    if (node instanceof Text) return blank(dom.nodeValue(node) ?? "") ? undefined : true
+    if (node instanceof Text) {
+      const value = dom.nodeValue(node) ?? ""
+      return blank(value) ? undefined : !blank(value[value.length - 1]!)
+    }
     if (!(node instanceof Element) || SKIPPED.has(dom.localName(node))) return undefined
     const style = getComputedStyle(node)
     switch (boxKind(node, style)) {
@@ -3199,13 +3218,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       case "outOfFlow":
         return undefined
       case "contents": {
-        if (generatedString(node, "::after") !== "") return true
+        const after = generatedBefore(node, "::after")
+        if (after !== undefined) return after
         const children = renderedChildNodes(node)
         for (let i = children.length - 1; i >= 0; i--) {
           const found = inlineBefore(children[i]!)
           if (found !== undefined) return found
         }
-        return generatedString(node, "::before") !== "" ? true : undefined
+        return generatedBefore(node, "::before")
       }
       case "block":
         return false
