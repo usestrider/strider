@@ -34,7 +34,8 @@
  * - **`getByText`** matches the smallest element that says it: its text matches and no child element's does.
  *   The document's `head` isn't searched.
  * - **`getByRole`** takes the first role token the engine knows from `role`, or else the implicit role under
- *   HTML-AAM, and computes the accessible name under accname 1.2.
+ *   HTML-AAM, and computes the accessible name under accname 1.2, reading text from content in its CSS
+ *   `text-transform`, as Chromium does, where text matchers and snapshots read it as written.
  * - **Actions** take an initial stability sample immediately, then check at each animation frame until the
  *   checks pass or the round's cap runs out. The checks (CONCEPTS.md §8) are visible, enabled, notInert,
  *   inViewport (scrolling into view once), stable across `frames` rendering updates, and receivesPointer at
@@ -1128,6 +1129,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     createHTMLDocument: method(DOMImplementation.prototype, "createHTMLDocument"),
     importNode: method(Document.prototype, "importNode"),
     assignedSlot: getter(Element.prototype, "assignedSlot"),
+    textAssignedSlot: getter(Text.prototype, "assignedSlot"),
     getAttribute: method(Element.prototype, "getAttribute"),
     hasAttribute: method(Element.prototype, "hasAttribute"),
     hasAttributeNS: method(Element.prototype, "hasAttributeNS"),
@@ -2913,6 +2915,231 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return style.display === "inline" || style.display === "" ? content : ` ${content} `
   }
 
+  /** The parent of a node in the flat tree: an assigned node's slot, a shadow root's host, else its parent element. */
+  const nodeParent = (node: Node): Element | null => {
+    if (node instanceof Element) return flatParent(node)
+    const slot = node instanceof Text ? dom.textAssignedSlot(node) : null
+    if (slot !== null) return slot
+    const parent = dom.parentNode(node)
+    return parent instanceof ShadowRoot ? parent.host : parent instanceof Element ? parent : null
+  }
+
+  /** The language of an element's text: the `lang` of the element or of its nearest flat-tree ancestor with one. */
+  const languageOf = (element: Element): string | undefined => {
+    for (let current: Element | null = element; current !== null; current = flatParent(current)) {
+      const lang = dom.getAttribute(current, "lang")
+      if (lang !== null) return lang.trim() === "" ? undefined : lang.trim()
+    }
+    return undefined
+  }
+
+  /** Whether an element has a layout box, or, with `display: contents`, sits in one. */
+  const laidOut = (element: Element): boolean => {
+    for (let current: Element | null = element; current !== null; current = flatParent(current)) {
+      if (dom.getClientRects(current).length > 0) return true
+      if (getComputedStyle(current).display !== "contents") return false
+    }
+    return false
+  }
+
+  /** Text upper- or lowercased in a language, or by the language-neutral mapping when it has none or an invalid one. */
+  const changeCase = (text: string, upper: boolean, lang: string | undefined): string => {
+    if (lang !== undefined) {
+      try {
+        return upper ? text.toLocaleUpperCase(lang) : text.toLocaleLowerCase(lang)
+      } catch {
+        // An invalid language tag falls through to the neutral mapping
+      }
+    }
+    return upper ? text.toUpperCase() : text.toLowerCase()
+  }
+
+  /** The titlecase forms of the Latin digraphs, whose titlecase differs from their uppercase. */
+  const TITLE_DIGRAPHS: Record<string, string> = {
+    "Ǆ": "ǅ",
+    "ǅ": "ǅ",
+    "ǆ": "ǅ",
+    "Ǉ": "ǈ",
+    "ǈ": "ǈ",
+    "ǉ": "ǈ",
+    "Ǌ": "ǋ",
+    "ǋ": "ǋ",
+    "ǌ": "ǋ",
+    "Ǳ": "ǲ",
+    "ǲ": "ǲ",
+    "ǳ": "ǲ"
+  }
+
+  /**
+   * One UTF-16 code unit in titlecase, by a single-character mapping: a surrogate, as half of a character outside the
+   * Basic Multilingual Plane, and a character whose uppercase is longer, such as `ß`, stay as they are.
+   */
+  const titleUnit = (unit: string): string => {
+    const code = unit.charCodeAt(0)
+    if (code >= 0xd800 && code <= 0xdfff) return unit
+    const digraph = TITLE_DIGRAPHS[unit]
+    if (digraph !== undefined) return digraph
+    const upper = unit.toUpperCase()
+    return upper.length === 1 ? upper : unit
+  }
+
+  const wordSegmenter = new Intl.Segmenter(undefined, { granularity: "word" })
+
+  /**
+   * Text in `capitalize`, as Chromium transforms it: each word break, found with `before`, the last code unit of the
+   * text rendered before it, puts the code unit after it in titlecase. A no-break space separates words as a space.
+   */
+  const capitalize = (text: string, before: string): string => {
+    const joined = (before === "\u00a0" ? " " : before) + text.replace(/\u00a0/g, " ")
+    let out = ""
+    let at = 0
+    for (const { index } of wordSegmenter.segment(joined)) {
+      if (index === 0) continue
+      out += text.slice(at, index - 1) + (text[index - 1] === "\u00a0" ? "\u00a0" : titleUnit(joined[index]!))
+      at = index
+    }
+    return out + text.slice(at)
+  }
+
+  /** The case `text-transform` gives text, of the three a name applies: `full-width` and the others are ignored. */
+  const caseTransform = (style: CSSStyleDeclaration): "uppercase" | "lowercase" | "capitalize" | undefined => {
+    for (const keyword of style.textTransform.split(" ")) {
+      if (keyword === "uppercase" || keyword === "lowercase" || keyword === "capitalize") return keyword
+    }
+    return undefined
+  }
+
+  /** Whether an element's box is an inline that its text flows through, which a walk back through text passes. */
+  const flowsInline = (element: Element): boolean => {
+    const display = getComputedStyle(element).display
+    if (display === "contents") return true
+    if (display !== "inline") return false
+    const name = dom.localName(element)
+    if (element instanceof SVGElement) return name === "tspan" || name === "textPath" || name === "a"
+    return !INLINE_REPLACED.has(name)
+  }
+  const INLINE_REPLACED = new Set([
+    "br",
+    "img",
+    "input",
+    "select",
+    "textarea",
+    "button",
+    "video",
+    "audio",
+    "canvas",
+    "iframe",
+    "embed",
+    "object",
+    "svg",
+    "math"
+  ])
+
+  /** The string a pseudo-element generates, or `""` when it generates none. */
+  const generatedString = (element: Element, pseudo: "::before" | "::after"): string => {
+    const style = getComputedStyle(element, pseudo)
+    const value = style.content
+    if (value === "" || value === "none" || value === "normal" || style.display === "none") return ""
+    return parseCssContent(element, value, true) ?? ""
+  }
+
+  /**
+   * What a walk back through rendered text finds at the start of an element's content: the last code unit of its
+   * `::before`, else nothing, for an inline the walk passes through, else a space, for any other box.
+   */
+  const startOfContent = (element: Element): string | undefined => {
+    const before = generatedString(element, "::before")
+    if (before !== "") return before[before.length - 1]
+    return flowsInline(element) ? undefined : " "
+  }
+
+  /** The last code unit of the text a node renders, walking back from its end, or `undefined` when it renders none. */
+  const lastRendered = (node: Node): string | undefined => {
+    if (node instanceof Text) {
+      const value = dom.nodeValue(node) ?? ""
+      return value === "" ? undefined : value[value.length - 1]
+    }
+    if (!(node instanceof Element) || SKIPPED.has(dom.localName(node))) return undefined
+    if (getComputedStyle(node).display === "none") return undefined
+    if (!flowsInline(node) && INLINE_REPLACED.has(dom.localName(node))) return " "
+    return lastRenderedIn(node, true)
+  }
+
+  /** The last code unit an element's content renders, its `::after` only with `after`, then its start. */
+  const lastRenderedIn = (element: Element, after: boolean): string | undefined => {
+    const generated = after ? generatedString(element, "::after") : ""
+    if (generated !== "") return generated[generated.length - 1]
+    const children = renderedChildNodes(element)
+    for (let i = children.length - 1; i >= 0; i--) {
+      const found = lastRendered(children[i]!)
+      if (found !== undefined) return found
+    }
+    return startOfContent(element)
+  }
+
+  /**
+   * The last UTF-16 code unit of the text rendered before a node, which `capitalize` reads to find whether the node's
+   * text starts a word, as Chromium reads it: back through text, generated content and the inline boxes text flows
+   * through, to the first other box, which reads as a space, as does the start of the document.
+   */
+  const characterBefore = (node: Node): string => {
+    for (let current = node;;) {
+      const parent = nodeParent(current)
+      if (parent === null) return " "
+      const siblings = renderedChildNodes(parent)
+      for (let i = siblings.indexOf(current as ChildNode) - 1; i >= 0; i--) {
+        const found = lastRendered(siblings[i]!)
+        if (found !== undefined) return found
+      }
+      const start = startOfContent(parent)
+      if (start !== undefined) return start
+      current = parent
+    }
+  }
+
+  /**
+   * Rendered text as a name from content reads it: in its computed `text-transform`, `uppercase`, `lowercase` or
+   * `capitalize`, in the language of `element`, the element whose style it renders in, with `before` giving the
+   * code unit rendered before it, for `capitalize`. Only text with a layout box is transformed: text that isn't
+   * rendered, as in a `display: none` subtree, is read as written.
+   */
+  const transformed = (text: string, element: Element, style: CSSStyleDeclaration, before: () => string): string => {
+    if (text === "") return text
+    const transform = caseTransform(style)
+    if (transform === undefined || !laidOut(element)) return text
+    if (transform === "capitalize") return capitalize(text, before())
+    return changeCase(text, transform === "uppercase", languageOf(element))
+  }
+
+  /** A text node's text as a name from content reads it: in its parent's `text-transform` when it's rendered. */
+  const textForName = (node: Text): string => {
+    const value = dom.nodeValue(node) ?? ""
+    const parent = nodeParent(node)
+    if (parent === null) return value
+    return transformed(value, parent, getComputedStyle(parent), () => characterBefore(node))
+  }
+
+  /**
+   * The CSS content an element or one of its pseudo-elements contributes to a name from content: `cssContent`'s, in
+   * the `text-transform` of the pseudo-element, or of the element for its own content.
+   */
+  const cssContentOfName = (
+    element: Element,
+    pseudo?: "::before" | "::after",
+    hidden = false,
+    object = element instanceof HTMLObjectElement ? element : undefined
+  ): string | undefined => {
+    const content = cssContent(element, pseudo, hidden, object)
+    if (content === undefined) return content
+    // Before `::before` is the element's own box; before its own content, its `::before`; before `::after`, its
+    // children too
+    const before = (): string =>
+      pseudo === "::before"
+        ? (flowsInline(element) ? characterBefore(element) : " ")
+        : (pseudo === "::after" ? lastRenderedIn(element, false) : startOfContent(element)) ?? characterBefore(element)
+    return transformed(content, element, getComputedStyle(element, pseudo), before)
+  }
+
   /**
    * A boxless fallback can still contribute generated strings. Apply the normal child and visibility rules below
    * the object. Its own child gate stays closed to ordinary traversal until layout establishes DOM fallback.
@@ -2928,9 +3155,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         ) continue
         const present = presence(child, element)
         if (present === "absent" || present === "inert" || (forName && present === "hidden")) continue
-        if (present === "shown") value += cssContent(child, "::before", false, element) ?? ""
+        const generated = forName ? cssContentOfName : cssContent
+        if (present === "shown") value += generated(child, "::before", false, element) ?? ""
         value += read(renderedChildNodes(child))
-        if (present === "shown") value += cssContent(child, "::after", false, element) ?? ""
+        if (present === "shown") value += generated(child, "::after", false, element) ?? ""
       }
       return value
     }
@@ -2939,7 +3167,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   const nameOfNode = (node: Node, context: NameContext): string => {
     if (dom.nodeType(node) === Node.TEXT_NODE) {
-      const value = dom.nodeValue(node) ?? ""
+      const value = textForName(node as Text)
       if (value !== "" && inField(node)) context.contribution.fieldContent = true
       return value
     }
@@ -2981,8 +3209,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const contentOf = (element: Element, child: NameContext): string => {
     const hidden = child.includeHidden || child.hiddenReference
     const renders = hidden || !skipsContent(element)
-    let content = renders ? cssContent(element, "::before", hidden) ?? "" : ""
-    const own = renders ? cssContent(element) : undefined
+    let content = renders ? cssContentOfName(element, "::before", hidden) ?? "" : ""
+    const own = renders ? cssContentOfName(element) : undefined
     if (own !== undefined) {
       // Content on the element itself replaces its children.
       content += own
@@ -3001,14 +3229,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         content += runsInline(target) ? name : ` ${name} `
       }
     }
-    return content + (renders ? cssContent(element, "::after", hidden) ?? "" : "")
+    return content + (renders ? cssContentOfName(element, "::after", hidden) ?? "" : "")
   }
 
   /**
    * The text an element renders, by the rules an HTML element's `innerText` follows, for an element that has no
-   * `innerText`, such as an SVG or MathML text box: its text content when it isn't rendered itself, else the text, as
-   * written, of its descendants that are rendered and visible, so not what an SVG `title` holds. `aria-hidden`
-   * descendants stay in, as they do in `innerText`.
+   * `innerText`, such as an SVG or MathML text box: its text content when it isn't rendered itself, else the text
+   * of its descendants that are rendered and visible, in their `text-transform`, so not what an SVG `title` holds.
+   * `aria-hidden` descendants stay in, as they do in `innerText`.
    */
   const editorText = (element: Element): string => {
     const rendered = (each: Element): boolean =>
@@ -3020,7 +3248,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       for (const node of Array.from(dom.childNodes(parent))) {
         if (node instanceof Element) {
           if (rendered(node)) walk(node)
-        } else if (node instanceof Text && visible) text += dom.textContent(node) ?? ""
+        } else if (node instanceof Text && visible) text += textForName(node)
       }
     }
     walk(element)
