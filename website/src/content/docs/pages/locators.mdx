@@ -397,7 +397,9 @@ const payByCard = Effect.fn("payByCard")(function*(page: Page.Page) {
 It finds the iframe again on every attempt, so a frame that reloads or arrives late is waited for like any
 element. Cross-site frames work the same, and frames nest: `payment.frame(payment.locator("iframe"))`.
 A frame locator's `locator(other)` runs a page locator, or one built from the same frame locator, in the iframe's
-document, as in `payment.locator(page.getByLabel("Email"))`.
+document, as in `payment.locator(page.getByLabel("Email"))`. On WebKit that Strider launches, an iframe created in
+another window's document and adopted into this one can't be entered
+([WebKit's differences](/docs/browsers/webkit#differences)).
 
 When you don't know which iframe holds an element, `page.anyFrame` searches the page's document and every frame
 under it, and acts in the one frame where the chain matches. A chain that matches in more than one frame fails

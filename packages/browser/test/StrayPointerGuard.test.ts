@@ -779,14 +779,19 @@ describe("multi-document pointer guard", () => {
       getAttribute(name: string) {
         return name === "id" ? this.id : null
       }
+      // The guard tells an element by Node's nodeType getter, which, as a browser's does, refuses what isn't a node
+      get nodeType() {
+        if (!(this instanceof FakeElement)) throw new TypeError("Illegal invocation")
+        return 1
+      }
     }
     const fakeGlobal: Record<PropertyKey, any> = {}
-    const arm = new Function("globalThis", "window", "Element", `return (${Runtime.strayPointerGuardArm})`)(
+    const arm = new Function("globalThis", "window", "Node", `return (${Runtime.strayPointerGuardArm})`)(
       fakeGlobal,
       fakeWindow,
       FakeElement
     ) as (scope: string, seq: number) => void
-    const disarm = new Function("globalThis", "window", "Element", `return (${Runtime.strayPointerGuardDisarm})`)(
+    const disarm = new Function("globalThis", "window", "Node", `return (${Runtime.strayPointerGuardDisarm})`)(
       fakeGlobal,
       fakeWindow,
       FakeElement

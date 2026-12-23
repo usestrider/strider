@@ -13,13 +13,24 @@
  * named images, forms, embeds, objects and iframes do the same. Members of a value already known not to be a form,
  * such as an input's `value` or a shadow root's `activeElement`, are read directly.
  *
- * It takes every constructor it calls with `new`, such as `MutationObserver`, once as it loads, and its cooperative
- * part gets them from it, so a page that deletes or replaces one afterward changes nothing. Where it shares the page's
- * world, the page may do so before the engine is installed: there it takes first the ones a script kept
- * (`keepConstructors`), which launched stock WebKit runs as each document starts, before the page's own scripts. A
- * popup's opener can still change the popup's window before that, and a browser Strider attached to keeps none. A
- * constructor the engine finds nowhere fails only the requests that come to need it, naming it, even partway through
- * an expectation's round; the engine installs without it.
+ * It tells nodes apart by brand, never with `instanceof`: by node type, read through `Node`'s own getter, and an
+ * HTML or SVG element by its namespace, with an HTML element's interface given by its local name. A node keeps the
+ * prototypes of the window that made it, so one adopted from an iframe's document is no instance of this window's
+ * `Element`, and a page can replace the globals `instanceof` would read where the engine shares its world.
+ *
+ * It takes every constructor it calls with `new`, such as `MutationObserver`, and the DOM interfaces whose prototypes'
+ * members it takes as it loads (`dom`), such as `Element`, once, and its cooperative part gets them from it, so a page
+ * that deletes or replaces one afterward changes nothing. Where it shares the page's world, the page may do so before
+ * the engine is installed: there it takes first the ones a script kept (`keepConstructors`), which launched stock
+ * WebKit runs as each document starts, before the page's own scripts. A popup's opener can still change the popup's
+ * window before that, and a browser Strider attached to keeps none. A constructor the engine finds nowhere fails only
+ * the requests that come to need it, naming it, even partway through an expectation's round; the engine installs
+ * without it. A DOM interface it takes members from is needed to install.
+ *
+ * The numbers it compares, such as node types and `NodeFilter.SHOW_ELEMENT`, are its own constants. It walks a node's
+ * children through the `firstChild` and `nextSibling` getters, and a node list by index, never a `NodeList`'s
+ * iterator. Globals it calls as it goes, such as `getComputedStyle`, and the members of a value it reads directly, are
+ * still the page's where the engine shares its world.
  *
  * - **The tree** is the document's elements and those of every open shadow root, in tree order, a shadow
  *   root's elements right after its host. Closed shadow roots are invisible to scripts, so to the engine too;
@@ -963,21 +974,51 @@ export function renderText(root: SnapNode): string {
   return lines.join("\n")
 }
 
-/** Every constructor the engine and its cooperative part call with `new`. */
+/**
+ * Every constructor the engine and its cooperative part call with `new`, and every DOM interface whose prototype's
+ * members the engine takes as it loads.
+ */
 const constructorNames = [
+  "CSSStyleDeclaration",
   "CSSStyleSheet",
+  "DOMImplementation",
+  "DOMRectList",
+  "DOMTokenList",
+  "Document",
+  "Element",
   "Event",
+  "EventTarget",
+  "HTMLButtonElement",
+  "HTMLCollection",
+  "HTMLElement",
+  "HTMLFrameElement",
+  "HTMLIFrameElement",
+  "HTMLInputElement",
+  "HTMLMeterElement",
+  "HTMLOutputElement",
+  "HTMLProgressElement",
+  "HTMLSelectElement",
+  "HTMLTemplateElement",
+  "HTMLTextAreaElement",
   "InputEvent",
   "IntersectionObserver",
   "Map",
   "MutationObserver",
+  "Node",
+  "NodeList",
   "Promise",
+  "Range",
   "RegExp",
+  "SVGElement",
+  "Selection",
   "Set",
+  "ShadowRoot",
+  "Text",
   "TypeError",
   "WeakMap",
   "WeakRef",
-  "XMLSerializer"
+  "XMLSerializer",
+  "XPathResult"
 ] as const
 
 /**
@@ -1059,6 +1100,36 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const WeakMap = constructorOf("WeakMap")
   const WeakRef = constructorOf("WeakRef")
   const XMLSerializer = constructorOf("XMLSerializer")
+  // The DOM interfaces whose members the engine takes from their prototypes as it loads (`dom` below), so a page that
+  // replaced one before the engine was installed changes nothing either where the originals were kept. Unlike the
+  // constructors above, the engine can't install without them.
+  const CSSStyleDeclaration = constructorOf("CSSStyleDeclaration")
+  const DOMImplementation = constructorOf("DOMImplementation")
+  const Document = constructorOf("Document")
+  const Element = constructorOf("Element")
+  const EventTarget = constructorOf("EventTarget")
+  const HTMLButtonElement = constructorOf("HTMLButtonElement")
+  const HTMLElement = constructorOf("HTMLElement")
+  const HTMLFrameElement = constructorOf("HTMLFrameElement")
+  const HTMLIFrameElement = constructorOf("HTMLIFrameElement")
+  const HTMLInputElement = constructorOf("HTMLInputElement")
+  const HTMLMeterElement = constructorOf("HTMLMeterElement")
+  const HTMLOutputElement = constructorOf("HTMLOutputElement")
+  const HTMLProgressElement = constructorOf("HTMLProgressElement")
+  const HTMLSelectElement = constructorOf("HTMLSelectElement")
+  const HTMLTemplateElement = constructorOf("HTMLTemplateElement")
+  const HTMLTextAreaElement = constructorOf("HTMLTextAreaElement")
+  const Node = constructorOf("Node")
+  const NodeList = constructorOf("NodeList")
+  const HTMLCollection = constructorOf("HTMLCollection")
+  const DOMRectList = constructorOf("DOMRectList")
+  const DOMTokenList = constructorOf("DOMTokenList")
+  const Range = constructorOf("Range")
+  const SVGElement = constructorOf("SVGElement")
+  const Selection = constructorOf("Selection")
+  const ShadowRoot = constructorOf("ShadowRoot")
+  const Text = constructorOf("Text")
+  const XPathResult = constructorOf("XPathResult")
 
   // Time
   // The page's own timers and frames, never a page clock's (`clock.ts`): where the engine shares the page's world,
@@ -1104,8 +1175,16 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     observe: method(IntersectionObserver.prototype, "observe"),
     disconnect: method(IntersectionObserver.prototype, "disconnect")
   }
-  // The element node type, read as the engine loads, so a page that replaces `Node` afterward changes nothing
-  const ELEMENT_NODE = Node.ELEMENT_NODE
+  // The node types the engine tells nodes apart by (`nodeTypeOf`), as the DOM standard numbers them
+  const ELEMENT_NODE = 1
+  const TEXT_NODE = 3
+  const CDATA_SECTION_NODE = 4
+  const PROCESSING_INSTRUCTION_NODE = 7
+  const COMMENT_NODE = 8
+  const DOCUMENT_NODE = 9
+  const DOCUMENT_FRAGMENT_NODE = 11
+  // `NodeFilter.SHOW_ELEMENT`, as the DOM standard numbers it, so a page that removes `NodeFilter` changes nothing
+  const SHOW_ELEMENT = 0x1
   const dom = {
     nodeType: getter(Node.prototype, "nodeType"),
     nodeName: getter(Node.prototype, "nodeName"),
@@ -1125,6 +1204,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     classList: getter(Element.prototype, "classList"),
     outerHTML: getter(Element.prototype, "outerHTML"),
     children: getter(Element.prototype, "children"),
+    options: getter(HTMLSelectElement.prototype, "options"),
+    selectedOptions: getter(HTMLSelectElement.prototype, "selectedOptions"),
     firstElementChild: getter(Element.prototype, "firstElementChild"),
     nextElementSibling: getter(Element.prototype, "nextElementSibling"),
     previousElementSibling: getter(Element.prototype, "previousElementSibling"),
@@ -1200,6 +1281,59 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     snapshotItem: method(XPathResult.prototype, "snapshotItem"),
     serializeToString: method(XMLSerializer.prototype, "serializeToString")
   }
+  // Node kinds
+  // Told by brand, through the getters taken above, never with `instanceof`: a node keeps the prototypes of the
+  // window that made it, so one adopted from another document, such as an iframe's, is no instance of this window's
+  // `Element`, and where the engine shares the page's world, the page can replace the global an `instanceof` reads.
+  // An HTML element is an element in the HTML namespace, and its interface is its local name's: the HTML standard
+  // gives each local name one, so `<input>` is always an `HTMLInputElement`.
+  const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml"
+  const SVG_NAMESPACE = "http://www.w3.org/2000/svg"
+  const shadowHost = getter(ShadowRoot.prototype, "host")
+  const nodeListLength = getter(NodeList.prototype, "length")
+  const collectionLength = getter(HTMLCollection.prototype, "length")
+  const rectListLength = getter(DOMRectList.prototype, "length")
+  const tokenListLength = getter(DOMTokenList.prototype, "length")
+  /** A node's type, or 0 for a value that isn't a node. */
+  const nodeTypeOf = (value: unknown): number => {
+    if ((typeof value !== "object" && typeof value !== "function") || value === null) return 0
+    try {
+      return dom.nodeType(value as Node)
+    } catch {
+      return 0
+    }
+  }
+  const isElement = (value: unknown): value is Element => nodeTypeOf(value) === ELEMENT_NODE
+  /** A text node, a CDATA section included, as `instanceof Text` would have it. */
+  const isText = (value: unknown): value is Text => {
+    const type = nodeTypeOf(value)
+    return type === TEXT_NODE || type === CDATA_SECTION_NODE
+  }
+  const isCharacterData = (value: unknown): value is CharacterData => {
+    const type = nodeTypeOf(value)
+    return type === TEXT_NODE || type === CDATA_SECTION_NODE || type === PROCESSING_INSTRUCTION_NODE ||
+      type === COMMENT_NODE
+  }
+  const isDocument = (value: unknown): value is Document => nodeTypeOf(value) === DOCUMENT_NODE
+  /** A shadow root: a document fragment that has a host, which a shadow root's own getter reads. */
+  const isShadowRoot = (value: unknown): value is ShadowRoot => {
+    if (nodeTypeOf(value) !== DOCUMENT_FRAGMENT_NODE) return false
+    try {
+      shadowHost(value as ShadowRoot)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const isHTMLElement = (value: unknown): value is HTMLElement =>
+    isElement(value) && dom.namespaceURI(value) === HTML_NAMESPACE
+  const isSVGElement = (value: unknown): value is SVGElement =>
+    isElement(value) && dom.namespaceURI(value) === SVG_NAMESPACE
+  type HTMLTags = HTMLElementTagNameMap & HTMLElementDeprecatedTagNameMap
+  /** An HTML element of the given local name, so of that name's interface. */
+  const isHTML = <K extends keyof HTMLTags>(value: unknown, localName: K): value is HTMLTags[K] =>
+    isHTMLElement(value) && dom.localName(value) === localName
+  const isMedia = (value: unknown): value is HTMLMediaElement => isHTML(value, "audio") || isHTML(value, "video")
   /** The serializer the doctype is read with, made on first use, so a page without one still gets the engine. */
   let xmlSerializer: XMLSerializer | undefined
   /** `document.evaluate`'s result type, read once, like the methods above, so a replaced `XPathResult` can't change it. */
@@ -1307,15 +1441,18 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
   }
   // The labelable elements, each with its own `labels` getter
-  const nativeLabels = [
-    HTMLButtonElement,
-    HTMLInputElement,
-    HTMLMeterElement,
-    HTMLOutputElement,
-    HTMLProgressElement,
-    HTMLSelectElement,
-    HTMLTextAreaElement
-  ].map((type) => [type, Object.getOwnPropertyDescriptor(type.prototype, "labels")!.get!] as const)
+  /** Each labelable element's `labels` getter, by its local name. */
+  const nativeLabels = new Map<string, () => NodeListOf<HTMLLabelElement> | null>(
+    ([
+      ["button", HTMLButtonElement],
+      ["input", HTMLInputElement],
+      ["meter", HTMLMeterElement],
+      ["output", HTMLOutputElement],
+      ["progress", HTMLProgressElement],
+      ["select", HTMLSelectElement],
+      ["textarea", HTMLTextAreaElement]
+    ] as const).map(([name, type]) => [name, Object.getOwnPropertyDescriptor(type.prototype, "labels")!.get!])
+  )
   const htmlFocus = HTMLElement.prototype.focus
   const svgFocus = SVGElement.prototype.focus
   const htmlBlur = HTMLElement.prototype.blur
@@ -1327,12 +1464,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const textFieldsWithoutSelectionApi: ReadonlySet<string> = new Set(["number", "email"])
   /** Focuses an HTML or SVG element. */
   const focus = (element: HTMLElement | SVGElement): void =>
-    call(element instanceof SVGElement ? svgFocus : htmlFocus, element, [])
+    call(isSVGElement(element) ? svgFocus : htmlFocus, element, [])
   /** An element's own `blur`, or `undefined` for one that has none. */
   const blurOf = (element: Element): (() => void) | undefined => {
-    const blur = element instanceof HTMLElement
+    const blur = isHTMLElement(element)
       ? htmlBlur
-      : element instanceof SVGElement
+      : isSVGElement(element)
       ? svgBlur
       : "blur" in element && typeof element.blur === "function"
       ? element.blur
@@ -1569,7 +1706,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     replaceSync: method(CSSStyleSheet.prototype, "replaceSync"),
     adopted: (root: DocumentOrShadowRoot) =>
       Object.getOwnPropertyDescriptor(
-        root instanceof ShadowRoot ? ShadowRoot.prototype : Document.prototype,
+        isShadowRoot(root) ? ShadowRoot.prototype : Document.prototype,
         "adoptedStyleSheets"
       )!,
     shadowActiveElement: getter(ShadowRoot.prototype, "activeElement"),
@@ -1601,7 +1738,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    */
   const hideFocusedCaret = () => {
     const element = deepActiveElement(followFocusIn)
-    if (!(element instanceof HTMLElement)) return
+    if (!(isHTMLElement(element))) return
     const color = getComputedStyle(element).caretColor
     if (color === "transparent" || color === "rgba(0, 0, 0, 0)") return
     const declaration = styleDom.style(element)
@@ -1684,9 +1821,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const out: Array<Element> = []
     const visit = (node: Document | Element | ShadowRoot) => {
       for (
-        let child = node instanceof Element
+        let child = isElement(node)
           ? dom.firstElementChild(node)
-          : node instanceof Document
+          : isDocument(node)
           ? dom.documentFirstElementChild(node)
           : node.firstElementChild;
         child !== null;
@@ -1700,7 +1837,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         visit(child)
       }
     }
-    const shadow = root instanceof Element ? dom.shadowRoot(root) : null
+    const shadow = isElement(root) ? dom.shadowRoot(root) : null
     if (shadow !== null) visit(shadow)
     visit(root)
     return out
@@ -1711,7 +1848,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const parent = dom.parentElement(element)
     if (parent !== null) return parent
     const root = dom.parentNode(element)
-    return root instanceof ShadowRoot ? root.host : null
+    return isShadowRoot(root) ? root.host : null
   }
 
   /**
@@ -1729,25 +1866,60 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return false
   }
 
+  /**
+   * A node list's nodes, by index through the `length` getter taken as the engine loads, never the list's iterator,
+   * which the page can replace where the engine shares its world.
+   */
+  const nodesOf = <T extends Node>(list: NodeListOf<T>): Array<T> => {
+    const nodes: Array<T> = []
+    for (let index = 0, length = nodeListLength(list); index < length; index++) nodes.push(list[index]!)
+    return nodes
+  }
+  /** A collection's items, by index through its interface's `length` getter, as `nodesOf` reads a node list. */
+  const itemsOf = <L extends object, T>(length: (list: L) => number, list: L): Array<T> => {
+    const items: Array<T> = []
+    for (let index = 0, count = length(list); index < count; index++) {
+      items.push((list as unknown as ArrayLike<T>)[index]!)
+    }
+    return items
+  }
+  /** An `HTMLCollection`'s elements, such as an element's `children` or a select's `options`. */
+  const elementsOf = <T extends Element>(collection: HTMLCollectionOf<T> | HTMLCollection): Array<T> =>
+    itemsOf<HTMLCollection, T>(collectionLength, collection)
+  /** A `DOMRectList`'s rectangles. */
+  const rectsOf = (list: DOMRectList): Array<DOMRect> => itemsOf<DOMRectList, DOMRect>(rectListLength, list)
+  /** A `DOMTokenList`'s tokens. */
+  const tokensOf = (list: DOMTokenList): Array<string> => itemsOf<DOMTokenList, string>(tokenListLength, list)
+
+  /**
+   * A node's children, through the getters taken as the engine loads, never a `NodeList`'s iterator, which the page
+   * can replace where the engine shares its world.
+   */
+  const childNodesOf = (node: Node): Array<Node> => {
+    const children: Array<Node> = []
+    for (let child = dom.firstChild(node); child !== null; child = dom.nextSibling(child)) children.push(child)
+    return children
+  }
+
   /** A node's children in the flat tree: a host's shadow tree, a slot's assigned nodes. */
   const flatChildNodes = (node: Node): Array<Node> => {
-    if (node instanceof HTMLSlotElement) {
+    if (isHTML(node, "slot")) {
       const assigned = node.assignedNodes({ flatten: true })
-      return assigned.length > 0 ? assigned : Array.from(dom.childNodes(node))
+      return assigned.length > 0 ? assigned : childNodesOf(node)
     }
-    const shadow = node instanceof Element ? dom.shadowRoot(node) : null
-    if (shadow !== null) return Array.from(shadow.childNodes)
-    return Array.from(dom.childNodes(node))
+    const shadow = isElement(node) ? dom.shadowRoot(node) : null
+    if (shadow !== null) return childNodesOf(shadow)
+    return childNodesOf(node)
   }
 
   /** Look for fallback boxes, including text distributed through slots and shadow trees. */
   const hasFallbackBox = (node: Node): boolean => {
-    if (node instanceof Text) {
+    if (isText(node)) {
       const range = dom.createRange(document)
       dom.rangeSelectNodeContents(range, node)
       return dom.rangeGetClientRects(range).length > 0
     }
-    if (!(node instanceof Element)) return false
+    if (!(isElement(node))) return false
     return dom.getClientRects(node).length > 0 ||
       (getComputedStyle(node).display === "contents" && flatChildNodes(node).some(hasFallbackBox))
   }
@@ -1775,21 +1947,21 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * `hidden` asks for hidden content too.
    */
   const renderedChildNodes = (node: Node, hidden = false): Array<Node> => {
-    if (node instanceof HTMLTextAreaElement) return []
+    if (isHTML(node, "textarea")) return []
     const children = flatChildNodes(node)
     if (hidden || children.length === 0) return children
-    if (node instanceof HTMLDetailsElement && !node.open) {
-      const summary = children.find((child) => child instanceof Element && dom.localName(child) === "summary")
+    if (isHTML(node, "details") && !node.open) {
+      const summary = children.find((child) => isElement(child) && dom.localName(child) === "summary")
       return summary === undefined ? [] : [summary]
     }
-    if (node instanceof HTMLObjectElement && !rendersObjectFallback(node)) return []
+    if (isHTML(node, "object") && !rendersObjectFallback(node)) return []
     return children
   }
 
   /** Whether `parent`, the flat-tree parent of `child`, renders it: `renderedChildNodes`, asked from the child. */
   const rendersChild = (parent: Element, child: Element): boolean =>
-    !(parent instanceof HTMLTextAreaElement || parent instanceof HTMLDetailsElement ||
-      parent instanceof HTMLObjectElement) ||
+    !(isHTML(parent, "textarea") || isHTML(parent, "details") ||
+      isHTML(parent, "object")) ||
     renderedChildNodes(parent).includes(child)
 
   /**
@@ -1797,7 +1969,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * `display: contents` element has no box, so it adds no boundary of its own and its children decide.
    */
   const runsInline = (node: Node): boolean => {
-    if (!(node instanceof Element)) return true
+    if (!(isElement(node))) return true
     const display = getComputedStyle(node).display
     return display === "contents" || (display === "inline" && dom.localName(node) !== "br")
   }
@@ -1805,8 +1977,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const flatChildElements = (element: Element): Array<Element> => {
     const out: Array<Element> = []
     for (const child of flatChildNodes(element)) {
-      if (!(child instanceof Element)) continue
-      if (child instanceof HTMLSlotElement) out.push(...flatChildElements(child))
+      if (!(isElement(child))) continue
+      if (isHTML(child, "slot")) out.push(...flatChildElements(child))
       else out.push(child)
     }
     return out
@@ -1829,12 +2001,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     text.split("\u00a0").map((chunk) => chunk.replace(/[\u200b\u00ad]/g, "").replace(/\s+/g, " ")).join("\u00a0").trim()
 
   const buttonLikeInput = (element: Element): element is HTMLInputElement =>
-    element instanceof HTMLInputElement && ["button", "submit", "reset"].includes(element.type)
+    isHTML(element, "input") && ["button", "submit", "reset"].includes(element.type)
 
   const rawText = new Map<Node, string>()
   const textOfNode = (node: Node): string => {
-    if (dom.nodeType(node) === Node.TEXT_NODE) return dom.nodeValue(node) ?? ""
-    if (!(node instanceof Element)) return ""
+    if (dom.nodeType(node) === TEXT_NODE) return dom.nodeValue(node) ?? ""
+    if (!(isElement(node))) return ""
     const cached = rawText.get(node)
     if (cached !== undefined) return cached
     let text = ""
@@ -2037,8 +2209,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return (tabindex !== null && HTML_INTEGER_PREFIX.test(tabindex)) ||
       ((tag === "a" || tag === "area") && dom.hasAttribute(element, "href")) ||
       NATIVE_FOCUSABLE_TAGS.has(tag) ||
-      (element instanceof HTMLInputElement && element.type !== "hidden") ||
-      (element instanceof HTMLElement && dom.isContentEditable(element))
+      (isHTML(element, "input") && element.type !== "hidden") ||
+      (isHTMLElement(element) && dom.isContentEditable(element))
   }
 
   // ARIA 1.2 global properties; deprecated globals follow the pinned role-query contract.
@@ -2182,7 +2354,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     const row = dom.parentElement(th)
     if (row === null || dom.localName(row) !== "tr") return "columnheader"
-    const cells = Array.from(dom.children(row)).filter((each) => {
+    const cells = elementsOf(dom.children(row)).filter((each) => {
       const tag = dom.localName(each)
       return tag === "td" || tag === "th"
     })
@@ -2370,7 +2542,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /** A fieldset lays out its first eligible legend as a block, even when its computed display stays inline. */
   const renderedLegend = (element: HTMLLegendElement, style: CSSStyleDeclaration): boolean => {
     const fieldset = dom.parentElement(element)
-    if (!(fieldset instanceof HTMLFieldSetElement) || getComputedStyle(fieldset).display === "contents") return false
+    if (!(isHTML(fieldset, "fieldset")) || getComputedStyle(fieldset).display === "contents") return false
     const eligible = (style: CSSStyleDeclaration): boolean =>
       style.display !== "none" && style.display !== "contents" && style.cssFloat === "none" &&
       style.position !== "absolute" && style.position !== "fixed"
@@ -2380,7 +2552,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       sibling !== null;
       sibling = dom.previousElementSibling(sibling)
     ) {
-      if (sibling instanceof HTMLLegendElement && eligible(getComputedStyle(sibling))) return false
+      if (isHTML(sibling, "legend") && eligible(getComputedStyle(sibling))) return false
     }
     return true
   }
@@ -2390,22 +2562,22 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     // Stock WebKit reports inline-block for native buttons and selects. It keeps the contents of inline
     // fieldsets and of buttons and selects styled inline with appearance: none.
     if (
-      element instanceof HTMLButtonElement || element instanceof HTMLFieldSetElement ||
-      element instanceof HTMLSelectElement
+      isHTML(element, "button") || isHTML(element, "fieldset") ||
+      isHTML(element, "select")
     ) return !webkit
-    if (element instanceof HTMLLegendElement) return renderedLegend(element, style)
+    if (isHTML(element, "legend")) return renderedLegend(element, style)
     if (
-      element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ||
-      element instanceof HTMLMeterElement || element instanceof HTMLProgressElement
+      isHTML(element, "input") || isHTML(element, "textarea") ||
+      isHTML(element, "meter") || isHTML(element, "progress")
     ) return style.appearance !== "none"
     // Replaced content can skip rendering even when the element reports inline. A broken image can fall back
     // to non-replaced phrasing content. Chromium and Firefox render an inline object's fallback when it has
     // no resource. A child window identifies an embedded document; there is no equivalent for an object image.
     // Stock WebKit applies containment to the inline object's fallback too.
-    return element instanceof HTMLCanvasElement || element instanceof HTMLMediaElement ||
-      element instanceof HTMLIFrameElement || element instanceof HTMLEmbedElement ||
-      (element instanceof HTMLImageElement && element.naturalWidth > 0) ||
-      (element instanceof HTMLObjectElement && (webkit || element.contentWindow !== null))
+    return isHTML(element, "canvas") || isMedia(element) ||
+      isHTML(element, "iframe") || isHTML(element, "embed") ||
+      (isHTML(element, "img") && element.naturalWidth > 0) ||
+      (isHTML(element, "object") && (webkit || element.contentWindow !== null))
   }
 
   /**
@@ -2557,7 +2729,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     let modal: HTMLDialogElement | null = null
     for (const element of documentElements()) {
       if (!attribute && dom.hasAttribute(element, "inert")) attribute = true
-      if (element instanceof HTMLDialogElement && dom.matches(element, ":modal")) modal = element
+      if (isHTML(element, "dialog") && dom.matches(element, ":modal")) modal = element
     }
     return inertness = { attribute, modal }
   }
@@ -2639,7 +2811,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if ((dom.nodeValue(node) ?? "").trim() === "") return false
     const range = dom.createRange(document)
     dom.rangeSelectNodeContents(range, node)
-    return Array.from(dom.rangeGetClientRects(range)).some((rect) => rect.width > 0 && rect.height > 0)
+    return rectsOf(dom.rangeGetClientRects(range)).some((rect) => rect.width > 0 && rect.height > 0)
   }
 
   /**
@@ -2651,9 +2823,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (getComputedStyle(element).display === "contents") {
       let text = false
       for (const child of flatChildNodes(element)) {
-        if (child instanceof Element) {
+        if (isElement(child)) {
           if (renderedHere(child, opacityProperty)) return true
-        } else if (child instanceof Text) text ||= renderedText(child)
+        } else if (isText(child)) text ||= renderedText(child)
       }
       return text && contentsShown(element, { contentVisibilityAuto: true, opacityProperty })
     }
@@ -2709,7 +2881,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (dom.getClientRects(element).length > 0) return true
     if (getComputedStyle(element).display !== "contents") return false
     for (const child of flatChildNodes(element)) {
-      if (child instanceof Element ? hasBox(child) : child instanceof Text && renderedText(child)) return true
+      if (isElement(child) ? hasBox(child) : isText(child) && renderedText(child)) return true
     }
     return false
   }
@@ -2743,8 +2915,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   const byId = (element: Element, id: string): Element | null => {
     const root = dom.getRootNode(element)
-    return root instanceof Document || root instanceof ShadowRoot
-      ? (root instanceof Document ? dom.getElementById(root, id) : root.getElementById(id))
+    return isDocument(root) || isShadowRoot(root)
+      ? (isDocument(root) ? dom.getElementById(root, id) : root.getElementById(id))
       : null
   }
 
@@ -2782,26 +2954,26 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   /** The elements an element contains or owns through `aria-owns`, in that order. */
   const ownedDescendants = (element: Element): Array<Element> => {
-    const out = Array.from(dom.querySelectorAll(element, "*"))
+    const out = nodesOf(dom.querySelectorAll(element, "*"))
     for (const owned of referencedElements(element, "aria-owns")) {
-      out.push(owned, ...Array.from(dom.querySelectorAll(owned, "*")))
+      out.push(owned, ...nodesOf(dom.querySelectorAll(owned, "*")))
     }
     return out
   }
 
   /** What an embedded control contributes to another element's name (accname 2E). */
   const embeddedValue = (element: Element, role: string | null, context: NameContext): string => {
-    if (element instanceof HTMLInputElement && element.type === "password") return ""
+    if (isHTML(element, "input") && element.type === "password") return ""
     if (role !== null && RANGE_ROLES.has(role)) {
       return dom.getAttribute(element, "aria-valuetext") ?? dom.getAttribute(element, "aria-valuenow") ??
-        (element instanceof HTMLInputElement ? element.value : dom.getAttribute(element, "value") ?? "")
+        (isHTML(element, "input") ? element.value : dom.getAttribute(element, "value") ?? "")
     }
     if (role === "menu") return ""
     if (role === "combobox" || role === "listbox") {
-      if (element instanceof HTMLSelectElement) {
+      if (isHTML(element, "select")) {
         // A native select gives its chosen options' labels, or its first option's: its own, not a name of theirs
-        let chosen = Array.from(element.selectedOptions)
-        if (chosen.length === 0 && element.options.length > 0) chosen = [element.options[0]!]
+        let chosen = elementsOf(dom.selectedOptions(element))
+        if (chosen.length === 0) chosen = elementsOf(dom.options(element)).slice(0, 1)
         return chosen.map((option) => {
           const label = dom.getAttribute(option, "label") ?? ""
           return label !== "" ? label : textOf(option)
@@ -2815,19 +2987,19 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         ownedDescendants(listbox).filter((each) =>
           roleOf(each) === "option" && (dom.getAttribute(each, "aria-selected") ?? "").toLowerCase() === "true"
         )
-      if (selected.length === 0 && element instanceof HTMLInputElement) return element.value
+      if (selected.length === 0 && isHTML(element, "input")) return element.value
       // An embedded control is never the target itself, so its options keep the traversal they're in: a
       // reference's every descendant counts, and the target's own content keeps the descendant role rule
       return selected.map((option) => nameOfElement(option, context)).join(" ")
     }
-    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) return element.value
+    if (isHTML(element, "input") || isHTML(element, "textarea")) return element.value
     return dom.textContent(element) ?? ""
   }
 
   const labelsOf = (element: Element): Array<HTMLLabelElement> => {
-    const labels = nativeLabels.find(([type]) => element instanceof type)
-    const list = labels === undefined ? null : call(labels[1], element, []) as NodeListOf<HTMLLabelElement> | null
-    return list === null ? [] : Array.from(list)
+    const labels = isHTMLElement(element) ? nativeLabels.get(dom.localName(element)) : undefined
+    const list = labels === undefined ? null : call(labels, element, [])
+    return list === null ? [] : nodesOf(list)
   }
 
   /**
@@ -2931,7 +3103,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     element: Element,
     pseudo?: "::before" | "::after",
     hidden = false,
-    object = element instanceof HTMLObjectElement ? element : undefined,
+    object = isHTML(element, "object") ? element : undefined,
     style = getComputedStyle(element, pseudo)
   ): string | undefined => {
     const value = style.content
@@ -2947,11 +3119,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   /** The parent of a node in the flat tree: an assigned node's slot, a shadow root's host, else its parent element. */
   const nodeParent = (node: Node): Element | null => {
-    if (node instanceof Element) return flatParent(node)
-    const slot = node instanceof Text ? dom.textAssignedSlot(node) : null
+    if (isElement(node)) return flatParent(node)
+    const slot = isText(node) ? dom.textAssignedSlot(node) : null
     if (slot !== null) return slot
     const parent = dom.parentNode(node)
-    return parent instanceof ShadowRoot ? parent.host : parent instanceof Element ? parent : null
+    return isShadowRoot(parent) ? parent.host : isElement(parent) ? parent : null
   }
 
   /**
@@ -2970,7 +3142,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   }
 
   const assignedSlotOf = (node: Node): HTMLSlotElement | null =>
-    node instanceof Element ? dom.assignedSlot(node) : node instanceof Text ? dom.textAssignedSlot(node) : null
+    isElement(node) ? dom.assignedSlot(node) : isText(node) ? dom.textAssignedSlot(node) : null
 
   const XML_NAMESPACE = "http://www.w3.org/XML/1998/namespace"
 
@@ -2997,7 +3169,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const documentLanguage = (): string => {
     if (documentLang !== undefined) return documentLang
     let lang = ""
-    for (const meta of Array.from(dom.documentQuerySelectorAll(document, "meta[http-equiv][content]"))) {
+    for (const meta of nodesOf(dom.documentQuerySelectorAll(document, "meta[http-equiv][content]"))) {
       if ((dom.getAttribute(meta, "http-equiv") ?? "").toLowerCase() === "content-language") {
         lang = dom.getAttribute(meta, "content") ?? ""
       }
@@ -3147,7 +3319,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (display === "contents") return "contents"
     if (style.position === "absolute" || style.position === "fixed") return "outOfFlow"
     const name = dom.localName(element)
-    if (element instanceof SVGElement && name !== "svg") {
+    if (isSVGElement(element) && name !== "svg") {
       return display === "inline" && (name === "tspan" || name === "textPath" || name === "a") ? "inline" : "block"
     }
     if (INLINE_REPLACED.has(name)) return "atomic"
@@ -3282,11 +3454,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * node, such as empty text, is passed over.
    */
   const inlineBefore = (node: Node): boolean | undefined => {
-    if (node instanceof Text) {
+    if (isText(node)) {
       const value = dom.nodeValue(node) ?? ""
       return value === "" ? undefined : !blank(value[value.length - 1]!)
     }
-    if (!(node instanceof Element) || SKIPPED.has(dom.localName(node))) return undefined
+    if (!(isElement(node)) || SKIPPED.has(dom.localName(node))) return undefined
     const style = getComputedStyle(node)
     switch (boxKind(node, style)) {
       case "none":
@@ -3322,13 +3494,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * it, so a block at the end of an inline-block's, a float's, or a positioned box's content is read into.
    */
   const stepBack = (node: Node, walk: { inline: boolean }): string | undefined => {
-    if (node instanceof Text) {
+    if (isText(node)) {
       const value = dom.nodeValue(node) ?? ""
       if (blank(value)) return value !== "" && whiteSpaceRenders(node) ? " " : undefined
       walk.inline = true
       return value[value.length - 1]
     }
-    if (!(node instanceof Element) || SKIPPED.has(dom.localName(node))) return undefined
+    if (!(isElement(node)) || SKIPPED.has(dom.localName(node))) return undefined
     const style = getComputedStyle(node)
     const kind = boxKind(node, style)
     switch (kind) {
@@ -3386,7 +3558,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /** Whether an element has an in-flow block-level child box, which puts its inline content in blocks of its own. */
   const holdsBlock = (element: Element): boolean =>
     renderedChildNodes(element).some((child) => {
-      if (!(child instanceof Element) || SKIPPED.has(dom.localName(child))) return false
+      if (!(isElement(child)) || SKIPPED.has(dom.localName(child))) return false
       const style = getComputedStyle(child)
       const kind = boxKind(child, style)
       return kind === "block" || (kind === "contents" && holdsBlock(child))
@@ -3453,7 +3625,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     element: Element,
     pseudo?: "::before" | "::after",
     hidden = false,
-    object = element instanceof HTMLObjectElement ? element : undefined,
+    object = isHTML(element, "object") ? element : undefined,
     style = getComputedStyle(element, pseudo)
   ): string | undefined => {
     const content = cssContent(element, pseudo, hidden, object, style)
@@ -3473,12 +3645,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * the object. Its own child gate stays closed to ordinary traversal until layout establishes DOM fallback.
    */
   const generatedObjectChildren = (element: Element, forName = false): string => {
-    if (!(element instanceof HTMLObjectElement) || rendersObjectFallback(element)) return ""
+    if (!(isHTML(element, "object")) || rendersObjectFallback(element)) return ""
     const read = (children: ReadonlyArray<Node>): string => {
       let value = ""
       for (const child of children) {
         if (
-          !(child instanceof Element) || SKIPPED.has(dom.localName(child)) || drawn(child) ||
+          !(isElement(child)) || SKIPPED.has(dom.localName(child)) || drawn(child) ||
           getComputedStyle(child).display !== "contents"
         ) continue
         const present = presence(child, element)
@@ -3495,12 +3667,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   /** A node's part of a name. `style` is the computed style of the node's parent, when the caller has it. */
   const nameOfNode = (node: Node, context: NameContext, style?: CSSStyleDeclaration): string => {
-    if (dom.nodeType(node) === Node.TEXT_NODE) {
+    if (dom.nodeType(node) === TEXT_NODE) {
       const value = textForName(node as Text, style)
       if (value !== "" && inField(node)) context.contribution.fieldContent = true
       return value
     }
-    if (!(node instanceof Element)) return ""
+    if (!(isElement(node))) return ""
     return nameOfElement(node, context)
   }
 
@@ -3548,7 +3720,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (renders) {
         if (!hidden) content += generatedObjectChildren(element, true)
         for (const node of renderedChildNodes(element, hidden)) {
-          if (node instanceof Element && SKIPPED.has(dom.localName(node))) continue
+          if (isElement(node) && SKIPPED.has(dom.localName(node))) continue
           // A slot's fallback content can be a nested slot's, whose text renders in that slot's style
           const name = nameOfNode(node, child, nodeParent(node) === element ? style : undefined)
           content += runsInline(node) ? name : ` ${name} `
@@ -3577,10 +3749,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const walk = (parent: Element): void => {
       const style = getComputedStyle(parent)
       const visible = style.visibility === "visible"
-      for (const node of Array.from(dom.childNodes(parent))) {
-        if (node instanceof Element) {
+      for (const node of childNodesOf(parent)) {
+        if (isElement(node)) {
           if (rendered(node)) walk(node)
-        } else if (node instanceof Text && visible) text += textForName(node, style)
+        } else if (isText(node) && visible) text += textForName(node, style)
       }
     }
     walk(element)
@@ -3601,7 +3773,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     // its aria-labelledby names itself.
     if (element !== nameRoot && hintNamesFirst(element)) {
       context.visited.add(element)
-      const value = element instanceof HTMLElement ? dom.innerText(element) : editorText(element)
+      const value = isHTMLElement(element) ? dom.innerText(element) : editorText(element)
       if (value.trim() !== "") context.contribution.fieldContent = true
       return value
     }
@@ -3675,7 +3847,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       return title
     }
     // An image input with nothing else to name it submits, so it's named as a submit input is, never by a placeholder
-    if (element instanceof HTMLInputElement && element.type === "image") {
+    if (isHTML(element, "input") && element.type === "image") {
       nameSource(context, element, "native")
       if (inField(element)) context.contribution.fieldContent = true
       return "Submit"
@@ -3694,7 +3866,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * attribute, whatever its role. An element that only inherits editability from an ancestor isn't one.
    */
   const hintNamesFirst = (element: Element): boolean => {
-    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) return false
+    if (isHTML(element, "input") || isHTML(element, "textarea")) return false
     const explicit = explicitRole(element)
     return explicit === "textbox" || explicit === "searchbox" || ownlyEditable(element)
   }
@@ -3726,7 +3898,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const name = labels.map((label) => nameOfElement(label, reference(context, label))).join(" ")
       if (name.trim() !== "") return name
     }
-    const image = element instanceof HTMLInputElement && element.type === "image"
+    const image = isHTML(element, "input") && element.type === "image"
     if (image || buttonLikeInput(element)) {
       const alt = image ? given(dom.getAttribute(element, "alt") ?? "") : null
       // A value attribute names the input whenever it's present, even blank; the defaults need it absent
@@ -3741,17 +3913,17 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       // An image input with none of these is named by its title, then "Submit", in the tooltip step
       return value
     }
-    if (element instanceof HTMLImageElement || element instanceof HTMLAreaElement) {
+    if (isHTML(element, "img") || isHTML(element, "area")) {
       const alt = dom.getAttribute(element, "alt") ?? ""
       if (alt.trim() !== "" && inField(element)) context.contribution.fieldContent = true
       return given(alt)
     }
-    const first = (selector: string) => Array.from(dom.children(element)).find((child) => dom.matches(child, selector))
-    if (element instanceof HTMLFieldSetElement) {
+    const first = (selector: string) => elementsOf(dom.children(element)).find((child) => dom.matches(child, selector))
+    if (isHTML(element, "fieldset")) {
       const legend = first("legend")
       return legend === undefined ? null : given(nameOfElement(legend, reference(context, legend)))
     }
-    if (element instanceof HTMLTableElement) {
+    if (isHTML(element, "table")) {
       const caption = first("caption")
       // A caption names its table even when it's empty; the obsolete summary attribute only a table without one
       return caption === undefined ?
@@ -3762,7 +3934,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const caption = first("figcaption")
       return caption === undefined ? null : given(nameOfElement(caption, reference(context, caption)))
     }
-    if (element instanceof SVGElement) {
+    if (isSVGElement(element)) {
       const title = first("title")
       if (title !== undefined) {
         if (textContainsField(title)) context.contribution.fieldContent = true
@@ -3876,8 +4048,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const source = (includeHidden ? hiddenNameSources : nameSources).get(element)
       // The host language's source, when the element has one and it didn't give the name, wins even when empty.
       if (source !== "native" && source !== "content") {
-        if (element instanceof HTMLTableElement) {
-          const caption = Array.from(dom.children(element)).find((child) => dom.localName(child) === "caption")
+        if (isHTML(element, "table")) {
+          const caption = elementsOf(dom.children(element)).find((child) => dom.localName(child) === "caption")
           if (caption !== undefined) return nameOfElement(caption, referenceContext(caption, includeHidden))
         } else if (dom.localName(element) === "summary") {
           if (source === "label") {
@@ -3982,10 +4154,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   }
 
   const labelable = (element: Element): boolean =>
-    (element instanceof HTMLInputElement && element.type !== "hidden") || element instanceof HTMLSelectElement ||
-    element instanceof HTMLTextAreaElement || element instanceof HTMLButtonElement ||
-    element instanceof HTMLMeterElement || element instanceof HTMLOutputElement ||
-    element instanceof HTMLProgressElement
+    (isHTML(element, "input") && element.type !== "hidden") || isHTML(element, "select") ||
+    isHTML(element, "textarea") || isHTML(element, "button") ||
+    isHTML(element, "meter") || isHTML(element, "output") ||
+    isHTML(element, "progress")
 
   /** The texts that label an element, as written. */
   const labelTexts = (element: Element): Array<string> => {
@@ -4329,7 +4501,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     switch (step._tag) {
       case "Css": {
         const roots: Array<Document | Element | ShadowRoot> = [scope]
-        const shadow = scope instanceof Element ? dom.shadowRoot(scope) : null
+        const shadow = isElement(scope) ? dom.shadowRoot(scope) : null
         if (shadow !== null) roots.push(shadow)
         for (const element of under) {
           const shadow = dom.shadowRoot(element)
@@ -4338,15 +4510,15 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         const native = (root: Document | Element | ShadowRoot, selector: string): Array<Element> => {
           let all: NodeListOf<Element>
           try {
-            all = root instanceof Document
+            all = isDocument(root)
               ? dom.documentQuerySelectorAll(root, selector)
-              : root instanceof Element
+              : isElement(root)
               ? dom.querySelectorAll(root, selector)
               : root.querySelectorAll(selector)
           } catch (error) {
             throw invalidCss(step.selector, error)
           }
-          return Array.from(all)
+          return nodesOf(all)
         }
         // A member with no combinator matches natively in each root. So does one that names `:scope`, the element
         // a native query runs from, which a compound tested on its own can't say.
@@ -4371,8 +4543,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         // A slot is transparent here as in the flat tree: what it renders, its assigned nodes or its fallback
         // content, is its parent's text, so the slot itself is never the smallest element that says it. An
         // element scope is a candidate itself, ahead of its descendants: the text it says may be its own.
-        const candidates = (scope instanceof Element ? [scope, ...under] : under).filter((element) =>
-          !(element instanceof HTMLSlotElement) && !inHead(element) && !SKIPPED.has(dom.localName(element))
+        const candidates = (isElement(scope) ? [scope, ...under] : under).filter((element) =>
+          !(isHTML(element, "slot")) && !inHead(element) && !SKIPPED.has(dom.localName(element))
         )
         const says = (element: Element) => matches(step.matcher, textOfNode(element))
         return candidates.filter((element) => says(element) && !flatChildElements(element).some(says))
@@ -4398,13 +4570,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         )
       case "Placeholder":
         return under.filter((element) =>
-          (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) &&
+          (isHTML(element, "input") || isHTML(element, "textarea")) &&
           attributeMatches(element, "placeholder", step.matcher)
         )
       case "AltText":
         return under.filter((element) =>
-          (element instanceof HTMLImageElement || element instanceof HTMLAreaElement ||
-            (element instanceof HTMLInputElement && element.type === "image")) &&
+          (isHTML(element, "img") || isHTML(element, "area") ||
+            (isHTML(element, "input") && element.type === "image")) &&
           attributeMatches(element, "alt", step.matcher)
         )
       case "Title":
@@ -4501,7 +4673,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         }
         case "Filter": {
           current = current.filter((scope) => {
-            if (!(scope instanceof Element)) return false
+            if (!(isElement(scope))) return false
             if (step.hasText !== null && !matches(step.hasText, textOfNode(scope))) return false
             if (step.hasNotText !== null && matches(step.hasNotText, textOfNode(scope))) return false
             if (step.has !== null && resolve(step.has, shown, [scope]).length === 0) return false
@@ -4514,12 +4686,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         // Both operands start where this chain started: the document, or the match a `Chain` runs from
         case "And": {
           const other = new Set(resolve(step.other, shown, from))
-          current = current.filter((element) => element instanceof Element && other.has(element))
+          current = current.filter((element) => isElement(element) && other.has(element))
           break
         }
         case "Or":
           current = treeOrder([
-            ...current.filter((scope): scope is Element => scope instanceof Element),
+            ...current.filter((scope): scope is Element => isElement(scope)),
             ...resolve(step.other, shown, from)
           ])
           break
@@ -4539,15 +4711,15 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         }
       }
     }
-    return current.filter((scope): scope is Element => scope instanceof Element)
+    return current.filter((scope): scope is Element => isElement(scope))
   }
 
   // Actionability
   /** An element's text for a description: as `textOf`, but with no field's content, which may be private. */
   const describedText = (node: Node): string =>
-    dom.nodeType(node) === Node.TEXT_NODE
+    dom.nodeType(node) === TEXT_NODE
       ? dom.nodeValue(node) ?? ""
-      : !(node instanceof Element) || SKIPPED.has(dom.localName(node)) || fieldOf(node)
+      : !(isElement(node)) || SKIPPED.has(dom.localName(node)) || fieldOf(node)
       ? ""
       : buttonLikeInput(node)
       ? node.value
@@ -4561,7 +4733,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const describe = (element: Element): string => {
     let out = dom.localName(element)
     if (dom.id(element) !== "") out += `#${dom.id(element)}`
-    for (const name of Array.from(dom.classList(element)).slice(0, 2)) out += `.${name}`
+    for (const name of tokensOf(dom.classList(element)).slice(0, 2)) out += `.${name}`
     const text = withinField(element) ? "" : collapse(describedText(element))
     if (text !== "") out += ` "${text.length > 40 ? `${text.slice(0, 40)}…` : text}"`
     return out
@@ -4626,17 +4798,17 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   const disabledOf = (element: Element): boolean => {
     if (ariaDisabled(element)) return true
-    const native = element instanceof HTMLButtonElement || element instanceof HTMLInputElement ||
-      element instanceof HTMLSelectElement || element instanceof HTMLTextAreaElement ||
-      element instanceof HTMLOptionElement || element instanceof HTMLOptGroupElement ||
-      element instanceof HTMLFieldSetElement
+    const native = isHTML(element, "button") || isHTML(element, "input") ||
+      isHTML(element, "select") || isHTML(element, "textarea") ||
+      isHTML(element, "option") || isHTML(element, "optgroup") ||
+      isHTML(element, "fieldset")
     if (!native) return false
     if (dom.hasAttribute(element, "disabled")) return true
-    if (element instanceof HTMLOptionElement && dom.closest(element, "optgroup[disabled]") !== null) return true
+    if (isHTML(element, "option") && dom.closest(element, "optgroup[disabled]") !== null) return true
     // Role filters use explicit native rules: :disabled differs between browsers for options and optgroups.
     const fieldset = dom.closest(element, "fieldset[disabled]")
     if (fieldset === null) return false
-    const legend = Array.from(dom.children(fieldset)).find((child) => child instanceof HTMLLegendElement)
+    const legend = elementsOf(dom.children(fieldset)).find((child) => isHTML(child, "legend"))
     return legend === undefined || !dom.contains(legend, element)
   }
 
@@ -4645,19 +4817,18 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const TYPED = new Set(TYPED_TYPES)
 
   const typed = (element: Element): element is HTMLInputElement | HTMLTextAreaElement =>
-    element instanceof HTMLTextAreaElement ||
-    (element instanceof HTMLInputElement && TYPED.has(element.type))
+    isHTML(element, "textarea") ||
+    (isHTML(element, "input") && TYPED.has(element.type))
 
   const SET = new Set(["date", "datetime-local", "month", "week", "time", "color", "range"])
 
   /** Input types the readonly attribute applies to; it doesn't stop a color or range input changing. */
   const READONLY_APPLIES = new Set([...TYPED_TYPES, "date", "datetime-local", "month", "week", "time"])
 
-  const settable = (element: Element): element is HTMLInputElement =>
-    element instanceof HTMLInputElement && SET.has(element.type)
+  const settable = (element: Element): element is HTMLInputElement => isHTML(element, "input") && SET.has(element.type)
 
   const invalidNumberFill = (element: Element, value: string): boolean =>
-    element instanceof HTMLInputElement && element.type === "number" && value !== "" &&
+    isHTML(element, "input") && element.type === "number" && value !== "" &&
     (!/^-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/.test(value) ||
       !Number.isFinite(Number(value)))
 
@@ -4677,15 +4848,15 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   }
 
   const contentEditable = (element: Element): element is HTMLElement =>
-    element instanceof HTMLElement && dom.isContentEditable(element)
+    isHTMLElement(element) && dom.isContentEditable(element)
 
   /** Whether an element's kind takes input at all, whatever its state. */
   const editableKind = (element: Element): boolean => typed(element) || settable(element) || contentEditable(element)
 
   /** The Editable predicate: enabled, not read-only, and an editable kind (CONCEPTS.md §8). */
   const readOnly = (element: Element): boolean =>
-    (element instanceof HTMLTextAreaElement && element.readOnly) ||
-    (element instanceof HTMLInputElement && READONLY_APPLIES.has(element.type) && element.readOnly) ||
+    (isHTML(element, "textarea") && element.readOnly) ||
+    (isHTML(element, "input") && READONLY_APPLIES.has(element.type) && element.readOnly) ||
     dom.getAttribute(element, "aria-readonly") === "true"
 
   const CHECKABLE_ROLES = new Set([
@@ -4703,7 +4874,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     readonly state: boolean | "mixed" | null
     readonly checked: boolean | null
   } => {
-    if (element instanceof HTMLInputElement && (element.type === "checkbox" || element.type === "radio")) {
+    if (isHTML(element, "input") && (element.type === "checkbox" || element.type === "radio")) {
       return { state: element.indeterminate ? "mixed" : element.checked, checked: element.checked }
     }
     const role = roleOf(element)
@@ -4760,14 +4931,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   }
 
   const expandedOf = (element: Element): boolean | undefined => {
-    if (element instanceof HTMLDetailsElement) return element.open
+    if (isHTML(element, "details")) return element.open
     if (!EXPANDED_ROLES.has(roleOf(element) ?? "")) return undefined
     const value = dom.getAttribute(element, "aria-expanded")?.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
     return value === undefined ? undefined : value === "true"
   }
 
   const selectedOf = (element: Element): boolean => {
-    if (element instanceof HTMLOptionElement) return element.selected
+    if (isHTML(element, "option")) return element.selected
     return SELECTED_ROLES.has(roleOf(element) ?? "") &&
       dom.getAttribute(element, "aria-selected")?.replace(/[A-Z]/g, (letter) => letter.toLowerCase()) === "true"
   }
@@ -4815,7 +4986,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   const enclosingLabel = (element: Element): HTMLLabelElement | null => {
     let label: Element | null = element
-    while (label !== null && !(label instanceof HTMLLabelElement)) label = dom.parentElement(label)
+    while (label !== null && !(isHTML(label, "label"))) label = dom.parentElement(label)
     return label
   }
 
@@ -4939,7 +5110,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const active = deepActive()
     if (active === null) return "nothing"
     if (flatContains(element, active)) return null
-    if (flatContains(active, element) && active instanceof HTMLElement && dom.isContentEditable(active)) return null
+    if (flatContains(active, element) && isHTMLElement(active) && dom.isContentEditable(active)) return null
     if (
       dom.designMode(document) === "on" && (active === dom.body(document) || active === dom.documentElement(document))
     ) {
@@ -4958,8 +5129,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   })
 
   const valueOf = (element: Element): string | null =>
-    element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ||
-      element instanceof HTMLSelectElement
+    isHTML(element, "input") || isHTML(element, "textarea") ||
+      isHTML(element, "select")
       ? element.value
       : null
 
@@ -4971,7 +5142,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const pointerRecipient = (element: Element): Element => {
     if (
       dom.matches(element, "input, textarea, select") ||
-      (element instanceof HTMLElement && dom.isContentEditable(element))
+      (isHTMLElement(element) && dom.isContentEditable(element))
     ) return element
     for (let current: Element | null = element; current !== null; current = flatParent(current)) {
       if (dom.matches(current, "button, [role=button], a, [role=link]")) return current
@@ -5021,10 +5192,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    */
   const contentsOf = (element: Element, out: Array<Element | Text> = []): Array<Element | Text> => {
     for (const child of flatChildNodes(element)) {
-      if (child instanceof Element) {
+      if (isElement(child)) {
         if (boxless(child)) contentsOf(child, out)
         else out.push(child)
-      } else if (child instanceof Text) out.push(child)
+      } else if (isText(child)) out.push(child)
     }
     return out
   }
@@ -5033,7 +5204,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const textRects = (node: Text): Array<DOMRect> => {
     const range = dom.createRange(document)
     dom.rangeSelectNodeContents(range, node)
-    return Array.from(dom.rangeGetClientRects(range)).filter((rect) => rect.width > 0 && rect.height > 0)
+    return rectsOf(dom.rangeGetClientRects(range)).filter((rect) => rect.width > 0 && rect.height > 0)
   }
 
   /**
@@ -5041,9 +5212,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * an element renders; the bounds read in `geometry.ts` follows the same rule.
    */
   const pieceRects = (piece: Element | Text): Array<DOMRect> =>
-    piece instanceof Text
+    isText(piece)
       ? textRects(piece)
-      : Array.from(dom.getClientRects(piece)).filter((rect) => rect.width > 0 && rect.height > 0)
+      : rectsOf(dom.getClientRects(piece)).filter((rect) => rect.width > 0 && rect.height > 0)
 
   /** The nearest flat-tree ancestor with a box: the element whose box holds a `display: contents` element's text. */
   const holderOf = (element: Element): Element | null => {
@@ -5058,7 +5229,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * rects are those of what it renders: its children's boxes and its text's line boxes.
    */
   const clientRects = (element: Element): Array<DOMRect> =>
-    boxless(element) ? contentsOf(element).flatMap(pieceRects) : Array.from(dom.getClientRects(element))
+    boxless(element) ? contentsOf(element).flatMap(pieceRects) : rectsOf(dom.getClientRects(element))
 
   const union = (rects: ReadonlyArray<Clip>): Clip | null =>
     rects.length === 0 ? null : {
@@ -5121,8 +5292,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const clipsX = style.overflowX !== "visible", clipsY = style.overflowY !== "visible"
     if (!clipsX && !clipsY) return null
     const box = dom.getBoundingClientRect(holder)
-    const width = holder instanceof HTMLElement ? dom.offsetWidth(holder) : 0
-    const height = holder instanceof HTMLElement ? dom.offsetHeight(holder) : 0
+    const width = isHTMLElement(holder) ? dom.offsetWidth(holder) : 0
+    const height = isHTMLElement(holder) ? dom.offsetHeight(holder) : 0
     const scaleX = width > 0 ? box.width / width : 1
     const scaleY = height > 0 ? box.height / height : 1
     const left = box.left + dom.clientLeft(holder) * scaleX
@@ -5155,7 +5326,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const holder = holderOf(element)
     const targets = new Set<Element>()
     for (const piece of pieces) {
-      if (piece instanceof Element) targets.add(piece)
+      if (isElement(piece)) targets.add(piece)
       else if (holder !== null) targets.add(holder)
     }
     const entries = new Map<Element, IntersectionObserverEntry>()
@@ -5165,9 +5336,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       for (const piece of pieces) {
         const rects = pieceRects(piece)
         whole.push(...rects)
-        const entry = entries.get(piece instanceof Element ? piece : holder!)
+        const entry = entries.get(isElement(piece) ? piece : holder!)
         if (entry === undefined || !entry.isIntersecting) continue
-        if (piece instanceof Element) {
+        if (isElement(piece)) {
           const part = entry.intersectionRect
           if (part.width > 0 && part.height > 0) shown.push(part)
           continue
@@ -5187,7 +5358,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           if (kept === null) continue
           if (clipPath) {
             const x = (kept.left + kept.right) / 2, y = (kept.top + kept.bottom) / 2
-            const hits = root instanceof Document
+            const hits = isDocument(root)
               ? dom.elementsFromPoint(root, x, y)
               : dom.shadowElementsFromPoint(root, x, y)
             if (!hits.some((hit) => flatContains(holder!, hit))) continue
@@ -5253,8 +5424,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       // An affine transform keeps the box's centre at its bounding rect's; the scrollport's is off it by the borders
       // and scrollbars
       const box = dom.getBoundingClientRect(ancestor)
-      const outerWidth = ancestor instanceof HTMLElement ? dom.offsetWidth(ancestor) : width
-      const outerHeight = ancestor instanceof HTMLElement ? dom.offsetHeight(ancestor) : height
+      const outerWidth = isHTMLElement(ancestor) ? dom.offsetWidth(ancestor) : width
+      const outerHeight = isHTMLElement(ancestor) ? dom.offsetHeight(ancestor) : height
       const dx = dom.clientLeft(ancestor) + width / 2 - outerWidth / 2
       const dy = dom.clientTop(ancestor) + height / 2 - outerHeight / 2
       const centre = [
@@ -5301,9 +5472,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (!boxless(element)) return dom.scrollIntoView(element, { block, inline, behavior: "instant" })
     const pieces = contentsOf(element)
     const piece = pieces.find((piece) => pieceRects(piece).length > 0) ??
-      pieces.find((piece) => piece instanceof Element && dom.getClientRects(piece).length > 0)
+      pieces.find((piece) => isElement(piece) && dom.getClientRects(piece).length > 0)
     if (piece === undefined) return
-    if (piece instanceof Element) return dom.scrollIntoView(piece, { block, inline, behavior: "instant" })
+    if (isElement(piece)) return dom.scrollIntoView(piece, { block, inline, behavior: "instant" })
     scrollTextIntoView(element, piece, block, inline)
   }
 
@@ -5356,7 +5527,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (seen.has(root)) continue
       seen.add(root)
       for (
-        const hit of root instanceof Document
+        const hit of isDocument(root)
           ? dom.elementsFromPoint(root, x, y)
           : dom.shadowElementsFromPoint(root, x, y)
       ) {
@@ -5670,8 +5841,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (!scrollsX && !scrollsY) continue
       // The client box in viewport pixels, scaled as the browser draws the border box
       const rect = dom.getBoundingClientRect(ancestor)
-      const width = ancestor instanceof HTMLElement ? dom.offsetWidth(ancestor) : 0
-      const height = ancestor instanceof HTMLElement ? dom.offsetHeight(ancestor) : 0
+      const width = isHTMLElement(ancestor) ? dom.offsetWidth(ancestor) : 0
+      const height = isHTMLElement(ancestor) ? dom.offsetHeight(ancestor) : 0
       const scaleX = width > 0 && rect.width > 0 ? rect.width / width : 1
       const scaleY = height > 0 && rect.height > 0 ? rect.height / height : 1
       // The part of an axis's client interval in view, or all of it when none is
@@ -5793,7 +5964,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   /** Focuses an element and selects its contents, so text inserted next replaces them. */
   const selectContents = (element: HTMLElement) => {
-    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+    if (isHTML(element, "input") || isHTML(element, "textarea")) {
       element.focus()
       element.select()
       return
@@ -5804,7 +5975,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       let host = element
       for (
         let parent = dom.parentElement(host);
-        parent instanceof HTMLElement && dom.isContentEditable(parent);
+        isHTMLElement(parent) && dom.isContentEditable(parent);
         parent = dom.parentElement(host)
       ) host = parent
       focus(host)
@@ -5873,8 +6044,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (!current.decided) {
         current.decided = true
         const target = event.composedPath()[0]
-        if (!(target instanceof Element) || !flatContains(element, target)) {
-          current.blocked = target instanceof Element ? describe(target) : "nothing at that point"
+        if (!(isElement(target)) || !flatContains(element, target)) {
+          current.blocked = isElement(target) ? describe(target) : "nothing at that point"
         }
         if (typeof send === "function") {
           try {
@@ -6014,7 +6185,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       // Ancestors should receive no insertion event: correct input reaches the target document instead.
       if (ancestor) return null
       const active = deepActive()
-      if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) return describe(active)
+      if (isHTML(active, "input") || isHTML(active, "textarea")) return describe(active)
       const selection = getSelection()
       if (element === null || !dom.isConnected(element) || selection?.rangeCount !== 1) {
         return "the selection left the target"
@@ -6030,7 +6201,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       // than treating those native representations as different selections.
       const atEdge = (node: Node, offset: number, end: boolean): boolean => {
         while (node !== element) {
-          const length = node instanceof CharacterData ? node.length : dom.childNodes(node).length
+          const length = isCharacterData(node) ? node.length : dom.childNodes(node).length
           const parent = dom.parentNode(node)
           if (offset !== (end ? length : 0) || parent === null) return false
           offset = Array.prototype.indexOf.call(dom.childNodes(parent), node) + (end ? 1 : 0)
@@ -6061,8 +6232,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       }
       const recipient = event.composedPath()[0]
       const elsewhere = ancestor ?
-        (recipient instanceof Element ? describe(recipient) : "another document")
-        : recipient instanceof Element && element !== null &&
+        (isElement(recipient) ? describe(recipient) : "another document")
+        : isElement(recipient) && element !== null &&
             !flatContains(recipient, element) && !flatContains(element, recipient)
         ? describe(recipient) :
         null
@@ -6083,7 +6254,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       settleFill()
     }
     if (ancestor) {
-      if (!(element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement)) {
+      if (!(isHTML(element, "iframe") || isHTML(element, "frame"))) {
         current.blocked = "the frame no longer matches"
       } else {
         const active = deepActive()
@@ -6130,7 +6301,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   }
 
   const fieldContents = (element: Element): string =>
-    element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement
+    isHTML(element, "input") || isHTML(element, "textarea")
       ? element.value
       : dom.textContent(element) ?? ""
 
@@ -6226,7 +6397,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       return guard.blocked !== null
     }
     if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
-    if (active instanceof HTMLIFrameElement || active instanceof HTMLFrameElement) {
+    if (isHTML(active, "iframe") || isHTML(active, "frame")) {
       return {
         _tag: "InFrame",
         index: resolve([{ _tag: "Css", selector: "iframe, frame" }], undefined).indexOf(active)
@@ -6396,10 +6567,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
             }
           }
         }
-        if (action._tag === "Select" && !(control instanceof HTMLSelectElement)) {
+        if (action._tag === "Select" && !(isHTML(control, "select"))) {
           return { _tag: "Final", final: { _tag: "WrongElement", expected: "a <select>", element: describe(element) } }
         }
-        if (action._tag === "FileInput" && !(control instanceof HTMLInputElement && control.type === "file")) {
+        if (action._tag === "FileInput" && !(isHTML(control, "input") && control.type === "file")) {
           return {
             _tag: "Final",
             final: { _tag: "WrongElement", expected: "a file input", element: describe(element) }
@@ -6478,7 +6649,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       }
       if (reason === null && element !== undefined && action._tag === "Select") {
         const select = controlTarget(element)
-        const options = Array.from(select instanceof HTMLSelectElement ? select.options : [])
+        const options = isHTML(select, "select") ? elementsOf(dom.options(select)) : []
         const missing = action.choices.find((choice) =>
           !options.some((option, index) => optionMatches(option, index, choice))
         )
@@ -6498,12 +6669,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         if (request.diagnoseBlockedFrame === true) return
         if (
           request.apply && action._tag === "Fill" && dom.designMode(document) === "on" &&
-          !(controlTarget(element) instanceof HTMLInputElement || controlTarget(element) instanceof HTMLTextAreaElement)
+          !(isHTML(controlTarget(element), "input") || isHTML(controlTarget(element), "textarea"))
         ) {
           const active = deepActive()
           if (
             active !== controlTarget(element) &&
-            (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement)
+            (isHTML(active, "input") || isHTML(active, "textarea"))
           ) {
             noteAction(state, { _tag: "PreparingFocus", from: describe(active) })
             active.blur()
@@ -6735,11 +6906,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     switch (action._tag) {
       case "SelectText": {
         const target = controlTarget(element)
-        if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+        if (isHTML(target, "input") || isHTML(target, "textarea")) {
           target.select()
           target.focus()
         } else {
-          if (target instanceof HTMLElement || target instanceof SVGElement) focus(target)
+          if (isHTMLElement(target) || isSVGElement(target)) focus(target)
           const range = dom.createRange(document)
           dom.rangeSelectNodeContents(range, target)
           const selection = getSelection()
@@ -6751,7 +6922,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         return answer
       }
       case "Focus": {
-        const focusable = element instanceof HTMLElement || element instanceof SVGElement
+        const focusable = isHTMLElement(element) || isSVGElement(element)
         // Whether the page's focus is already on it, read without `document.hasFocus()`, which is false whenever a
         // page's window lacks system focus (for example, when another window took focus under a window manager, or
         // without focus emulation): the caret would otherwise go back to the start on every key
@@ -6763,7 +6934,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         // Keys typed into an input that wasn't focused go at the start of its value, not over a selection it kept
         // from before or the whole value, which stock WebKit selects when an input gains focus
         if (
-          action.forTyping === true && !wasFocused && element instanceof HTMLInputElement &&
+          action.forTyping === true && !wasFocused && isHTML(element, "input") &&
           deepActiveElement() === element
         ) {
           try {
@@ -6841,7 +7012,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         const miss = focusMiss(field, shown)
         if (miss !== null) return focusMissed(field, miss)
         const fill = dom.designMode(document) === "on" &&
-            !(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)
+            !(isHTML(field, "input") || isHTML(field, "textarea"))
           ? "guarded"
           : "type"
         if (fill === "type" && action.watch !== undefined) startInsertion(action.watch, field, action.value)
@@ -6850,7 +7021,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       case "Select": {
         const select = controlTarget(element) as HTMLSelectElement
         const chosen = new Set<HTMLOptionElement>()
-        const options = Array.from(select.options)
+        const options = elementsOf(dom.options(select))
         const matching = (option: HTMLOptionElement, index: number) =>
           action.choices.some((choice) => optionMatches(option, index, choice))
         if (select.multiple) {
@@ -6871,7 +7042,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         fire(select, "change")
         // The chosen options still selected after the events, by their current value: handlers may have changed
         // the values and labels the choices matched, or the selection itself
-        const selected = Array.from(select.options).flatMap((option) =>
+        const selected = elementsOf(dom.options(select)).flatMap((option) =>
           chosen.has(option) && option.selected ? [option.value] : []
         )
         return { ...answer, selected }
@@ -6916,7 +7087,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         const control = request.read.followLabel ? checkableForAction(element) : checkedTarget(element)
         const checked = control === null ? null : checkedOf(control)
         if (
-          request.read.uncheck && checked === true && control instanceof HTMLInputElement && control.type === "radio"
+          request.read.uncheck && checked === true && isHTML(control, "input") && control.type === "radio"
         ) {
           return {
             _tag: "Final",
@@ -6964,7 +7135,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   /** An element's text for `toHaveText` and `toContainText`, as written: its rendered text when asked. */
   const expectedTextOf = (element: Element, useInnerText: boolean): string =>
-    useInnerText && element instanceof HTMLElement ? dom.innerText(element) : textOfNode(element)
+    useInnerText && isHTMLElement(element) ? dom.innerText(element) : textOfNode(element)
 
   /**
    * What a text expectation reports it saw: the text as written when an entry is a regular expression, which tests
@@ -7052,7 +7223,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       }
       case "ContainsClass": {
         const texts = found.map((element) => dom.classList(element).toString())
-        const lists = found.map((element) => Array.from(dom.classList(element)))
+        const lists = found.map((element) => tokensOf(dom.classList(element)))
         const holds = (names: ReadonlyArray<string>, list: ReadonlyArray<string>) =>
           names.every((name) => list.includes(name))
         if (expectation.list) {
@@ -7096,9 +7267,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         // each host whose tree holds focus, open or closed, whether or not the window has system focus; the
         // observation names the deepest active element reachable through open shadow roots
         const root = dom.getRootNode(element)
-        const own = root instanceof ShadowRoot
+        const own = isShadowRoot(root)
           ? root.activeElement
-          : root instanceof Document
+          : isDocument(root)
           ? dom.activeElement(root)
           : null
         const active = deepActive()
@@ -7132,10 +7303,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       }
       case "Values": {
         const control = controlTarget(element)
-        if (!(control instanceof HTMLSelectElement) || !control.multiple) {
+        if (!(isHTML(control, "select")) || !control.multiple) {
           return { passed: false, observed: "not a select element with a multiple attribute" }
         }
-        const values = Array.from(control.selectedOptions, (option) => option.value)
+        const values = elementsOf(dom.selectedOptions(control)).map((option) => option.value)
         return {
           passed: values.length === expectation.expected.length &&
             values.every((value, index) => rawMatches(expectation.expected[index]!, value)),
@@ -7494,8 +7665,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   // Snapshots
 
-  const isFrameElement = (element: Element): boolean =>
-    element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement
+  const isFrameElement = (element: Element): boolean => isHTML(element, "iframe") || isHTML(element, "frame")
 
   interface Walk {
     readonly interactivity: boolean
@@ -7582,9 +7752,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   const validationMessageOf = (element: Element): string | null => {
     if (
-      (element instanceof HTMLInputElement || element instanceof HTMLSelectElement ||
-        element instanceof HTMLTextAreaElement || element instanceof HTMLButtonElement ||
-        element instanceof HTMLFieldSetElement || element instanceof HTMLOutputElement) &&
+      (isHTML(element, "input") || isHTML(element, "select") ||
+        isHTML(element, "textarea") || isHTML(element, "button") ||
+        isHTML(element, "fieldset") || isHTML(element, "output")) &&
       element.willValidate && !element.validity.valid
     ) return element.validationMessage
     return null
@@ -7593,7 +7763,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /** What makes an element with no role look interactive. */
   const evidenceOf = (element: Element): Array<string> => {
     const evidence: Array<string> = []
-    if (element instanceof HTMLInputElement && element.type === "password") evidence.push("password")
+    if (isHTML(element, "input") && element.type === "password") evidence.push("password")
     const parent = composedParent(element)
     // `cursor` is inherited, in the flat tree: only the element that sets it counts
     const inheritsFrom = flatParent(element)
@@ -7601,12 +7771,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       getComputedStyle(element).cursor === "pointer" &&
       (inheritsFrom === null || getComputedStyle(inheritsFrom).cursor !== "pointer")
     ) evidence.push("cursorPointer")
-    if (dom.hasAttribute(element, "tabindex") && element instanceof HTMLElement && dom.tabIndex(element) >= 0) {
+    if (dom.hasAttribute(element, "tabindex") && isHTMLElement(element) && dom.tabIndex(element) >= 0) {
       evidence.push("tabindex")
     }
     if (
-      element instanceof HTMLElement && dom.isContentEditable(element) &&
-      !(parent instanceof HTMLElement && dom.isContentEditable(parent))
+      isHTMLElement(element) && dom.isContentEditable(element) &&
+      !(isHTMLElement(parent) && dom.isContentEditable(parent))
     ) evidence.push("contentEditable")
     if (dom.hasAttribute(element, "onclick")) evidence.push("onclickAttribute")
     return evidence
@@ -7619,7 +7789,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const fieldOf = (element: Element): boolean => {
     const cached = fieldKinds.get(element)
     if (cached !== undefined) return cached
-    const field = FIELD_ROLES.has(roleOf(element) ?? "") || element instanceof HTMLSelectElement ||
+    const field = FIELD_ROLES.has(roleOf(element) ?? "") || isHTML(element, "select") ||
       typed(element) || settable(element) || contentEditable(element)
     fieldKinds.set(element, field)
     return field
@@ -7627,10 +7797,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   // The flat-tree parent of any node, text included, as `flatParent` is an element's: field ancestry follows it.
   const fieldParent = (node: Node): Node | null => {
-    const slot = node instanceof Element ? dom.assignedSlot(node) : node instanceof Text ? node.assignedSlot : null
+    const slot = isElement(node) ? dom.assignedSlot(node) : isText(node) ? node.assignedSlot : null
     if (slot !== null) return slot
     const parent = dom.parentNode(node)
-    return parent instanceof ShadowRoot ? parent.host : parent
+    return isShadowRoot(parent) ? parent.host : parent
   }
 
   const fieldAncestry = new Map<Node, boolean>()
@@ -7647,7 +7817,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         break
       }
       path.push(current)
-      if (current instanceof Element && fieldOf(current)) {
+      if (isElement(current) && fieldOf(current)) {
         field = true
         break
       }
@@ -7667,9 +7837,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (cached !== undefined) return cached
     const field = textOfNode(element).trim() !== "" && (inField(element) ||
       flatChildNodes(element).some((child) =>
-        child instanceof Element
+        isElement(child)
           ? textContainsField(child)
-          : dom.nodeType(child) === Node.TEXT_NODE && (dom.nodeValue(child) ?? "").trim() !== "" && inField(child)
+          : dom.nodeType(child) === TEXT_NODE && (dom.nodeValue(child) ?? "").trim() !== "" && inField(child)
       ))
     fieldText.set(element, field)
     return field
@@ -7784,7 +7954,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         if (textShown) reader.text?.(dom.textContent(node) ?? "", node)
         return
       }
-      if (!(node instanceof Element) || SKIPPED.has(dom.localName(node)) || drawn(node)) return
+      if (!(isElement(node)) || SKIPPED.has(dom.localName(node)) || drawn(node)) return
       if (!reader.enters(node, owned)) return
       const present = presence(node)
       if (present === "absent") return
@@ -7804,7 +7974,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       reader.text?.(separator, node)
     }
     const contents = (parent: Node, shown = true): void => {
-      if (!(parent instanceof Element)) {
+      if (!(isElement(parent))) {
         for (const child of renderedChildNodes(parent)) visit(child, shown)
         return
       }
@@ -7964,7 +8134,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /** Whether a node adds text to its parent's in the snapshot: only rendered children count, as in `childrenOf`. */
   const textIn = (node: Node, textShown: boolean, walk: Walk, owned: boolean): boolean => {
     if (dom.nodeType(node) === 3) return textShown && showsText(dom.textContent(node))
-    if (!(node instanceof Element) || SKIPPED.has(dom.localName(node)) || drawn(node)) return false
+    if (!(isElement(node)) || SKIPPED.has(dom.localName(node)) || drawn(node)) return false
     if (!owned && walk.owned.has(node)) return false
     const present = presence(node)
     if (present === "absent" || present === "inert") return false
@@ -8433,9 +8603,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const iframeWindow = getter(HTMLIFrameElement.prototype, "contentWindow")
   const frameWindow = getter(HTMLFrameElement.prototype, "contentWindow")
   const windowOf = (element: Element): WindowProxy | null =>
-    element instanceof HTMLIFrameElement
+    isHTML(element, "iframe")
       ? iframeWindow(element)
-      : element instanceof HTMLFrameElement
+      : isHTML(element, "frame")
       ? frameWindow(element)
       : null
   const identities = new WeakMap<Element, { readonly window: WindowProxy; readonly id: string }>()
@@ -8487,7 +8657,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (found.length === 0) return JSON.stringify({ _tag: "NoMatch" } satisfies Response)
     if (found.length > 1) return JSON.stringify(strict(found, request.frameShown))
     const one = found[0]!
-    if (request.frame === true && !(one instanceof HTMLIFrameElement || one instanceof HTMLFrameElement)) {
+    if (request.frame === true && !(isHTML(one, "iframe") || isHTML(one, "frame"))) {
       return JSON.stringify(
         {
           _tag: "Final",
@@ -8706,7 +8876,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         })
       }
       if (stopRootAnimations(root, stopped.cancelled)) found = true
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+      const walker = document.createTreeWalker(root, SHOW_ELEMENT)
       for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
         const shadow = (node as Element).shadowRoot
         if (shadow !== null) visit(shadow)
@@ -8718,7 +8888,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /** Whether the root, or an open shadow root under it, has animations. */
   const rootAnimated = (root: Document | ShadowRoot): boolean => {
     if (root.getAnimations().length > 0) return true
-    const walker = (root.ownerDocument ?? root as Document).createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+    const walker = (root.ownerDocument ?? root as Document).createTreeWalker(root, SHOW_ELEMENT)
     for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
       const shadow = (node as Element).shadowRoot
       if (shadow !== null && rootAnimated(shadow)) return true
@@ -8790,7 +8960,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const found = new Map<Element, string>()
     const listener = (event: Event) => {
       const element = event.target
-      if (!(element instanceof Element) || found.has(element)) return
+      if (!(isElement(element)) || found.has(element)) return
       const message = validationMessageOf(element)
       if (message === null) return
       rawText.clear()

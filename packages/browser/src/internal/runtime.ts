@@ -2321,8 +2321,19 @@ export const strayPointerGuardArm = `function(scope, seq) {
   ];
   const STARTS = new Set(["pointerdown", "mousedown", "touchstart"]);
   const safe = (text) => String(text).replace(/[\\u0000-\\u001f\\u007f\\s]+/g, "").slice(0, 64);
+  // An element is told by its node type, read through the kept Node's getter, not with instanceof, which an element
+  // adopted from another window's document would fail
+  const kept = globalThis[Symbol.for("@usestrider/browser/constructors")];
+  const nodeTypeGetter = Object.getOwnPropertyDescriptor((kept?.Node ?? Node).prototype, "nodeType")?.get;
+  const isElement = (value) => {
+    try {
+      return nodeTypeGetter !== undefined && Reflect.apply(nodeTypeGetter, value, []) === 1;
+    } catch {
+      return false;
+    }
+  };
   const describe = (target) => {
-    if (!(target instanceof Element)) return "another document";
+    if (!isElement(target)) return "another document";
     const tag = typeof target.localName === "string" ? safe(target.localName) : "";
     let out = tag !== "" ? tag : "element";
     const idAttr = typeof target.getAttribute === "function" ? target.getAttribute("id") : target.id;

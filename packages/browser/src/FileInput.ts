@@ -87,7 +87,12 @@ export interface FileInput {
  *
  * Launched local paths may be mixed with `remote`; attached local files may be mixed with `bytes`.
  * Native paths and transferred files cannot be combined in one selection. Stock WebKit currently appends native
- * paths to an existing multiple selection instead of replacing it.
+ * paths to an existing multiple selection instead of replacing it. Launched stock WebKit refuses native paths, through
+ * an input or a file chooser, for an input that keeps another window's prototypes, such as one created in an iframe's
+ * document and adopted, with `Unsupported` (`upload.otherWindowInput`); `bytes` work there, and so does an input
+ * adopted from a document of the same window. When the page replaces or removes its global `Node`, stock WebKit
+ * refuses native paths with `Unsupported` (`upload.replacedNode`) for an input that isn't an `instanceof` the page's
+ * current `Node`.
  *
  * A launched browser can take a folder, for an input with `webkitdirectory`, only where the capability
  * `upload.folders` says so (Chromium): Firefox and stock WebKit refuse one, `local` or `remote`, through an input

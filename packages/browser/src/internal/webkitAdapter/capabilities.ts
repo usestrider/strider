@@ -187,6 +187,10 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ]),
       entry("fileChooser", "unsupported", ["stock WebKit's inspector reports no file chooser"]),
       entry("fileChooser.detachedInput", "unsupported", ["stock WebKit's inspector reports no file chooser"]),
+      entry("upload.otherWindowInput", "supported", ["files given by path are transferred through the page"]),
+      entry("upload.replacedNode", "unsupported", [
+        "attached, no DOM constructors are kept as a document starts, so the page-side transfer reads the page's global Node, and fails once the page replaces or removes it"
+      ]),
       entry("downloads", "unsupported", [`${noDownloads}: a navigation that becomes one ends as BecameDownload`]),
       entry("downloads.progress", "unsupported", [noDownloads]),
       entry("downloads.cancel", "unsupported", [noDownloads]),
@@ -437,6 +441,12 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
       "the input gets a cancel event as the chooser opens, before any decision, and chosen files arrive after it",
       "the input isn't reported for one inside a closed shadow root unless a script opens it with click or showPicker, and files for its chooser are refused"
     ]],
+    "upload.otherWindowInput": ["unsupported", [
+      "files given by path can't be set on an input that keeps another window's prototypes, such as one created in an iframe's document and adopted: stock WebKit's Automation makes no node handle for it; an input adopted from a document of the same window, and files given as bytes, work"
+    ]],
+    "upload.replacedNode": ["unsupported", [
+      "files given by path are refused for an input that isn't an instanceof the page's current global Node, as every input is while a page's replacement doesn't recognize elements or Node is removed: stock WebKit's Automation makes a node handle only for an instance of the page's current Node; files given as bytes work"
+    ]],
     "fileChooser.detachedInput": ["unsupported", [
       "files given by path can't be set on an input that isn't in the document: stock WebKit's Automation makes no node handle for a disconnected element"
     ]],
@@ -478,8 +488,10 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "cookies": ["partial", [
       "a context's list is the cookies its open pages' documents and resources are sent, and a host's cookie is set as its domain's"
     ]],
-    "frames.contentFrame": ["supported", [
-      "found through Automation, by its document"
+    "frames.contentFrame": ["partial", [
+      "found through Automation, by its document",
+      "an iframe that keeps another window's prototypes, such as one created in an iframe's document and adopted, is refused: stock WebKit's Automation makes no node handle for it",
+      "an iframe that isn't an instanceof the page's current global Node is refused, as every iframe is while a page's replacement doesn't recognize elements or Node is removed: Automation makes a node handle only for an instance of the page's current Node"
     ]]
   }
   const base = attachedCapabilities(info, video).entries
