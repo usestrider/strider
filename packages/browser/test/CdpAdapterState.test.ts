@@ -14717,6 +14717,54 @@ describe("CdpAdapter evaluation argument transport", () => {
 })
 
 describe("CDP request sizes opt-in", () => {
+  for (
+    const [kind, released] of [["service_worker", false], ["service_worker", true], ["worker", false]] as const
+  ) {
+    it.effect(`drops an ended ${kind}'s timing and sizes, not its context's frames' (released ${released})`, () =>
+      Effect.gen(function*() {
+        const { state, target, page } = yield* withPage(session, true, true)
+        Object.assign(target, { page })
+        const worker: State.TargetEntry = {
+          ...target,
+          page: kind === "worker" ? page : undefined,
+          kind,
+          targetId: "SW1",
+          session: { ...session, key: "worker" as Protocol.SessionKey },
+          ended: false,
+          released
+        }
+        worker.event = State.dispatchContext(state, worker)
+        state.targets.set(worker.session, worker)
+        state.targetsById.set(worker.targetId, worker)
+        if (kind === "service_worker") state.workerContexts.set(worker, page.context)
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        handlers.apply("Network.requestWillBeSent", sent(`${origin}/frame`), { state, target, received: 0 })
+        handlers.apply(
+          "Network.requestWillBeSent",
+          { ...sent(`${origin}/worker`), requestId: "W1", frameId: undefined },
+          { state, target: worker, received: 0 }
+        )
+        const owners = (store: ReadonlyMap<string, { readonly owner: string }> | undefined) =>
+          Array.from(store?.values() ?? [], (collector) => collector.owner).sort()
+        assert.deepStrictEqual(owners(page.context.requestTiming), [page.id, "worker:SW1"])
+        assert.deepStrictEqual(owners(page.context.requestSizes), [page.id, "worker:SW1"])
+        if (released) {
+          Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "detached" }))
+          // A released worker runs on until Chromium destroys it, which ends what it kept
+          assert.strictEqual(page.context.requestSizes?.size, 2)
+          Targets.register(Kit.handlers<State.Event>()).apply(
+            "Target.targetDestroyed",
+            { targetId: worker.targetId },
+            { state, target: undefined, received: 1 }
+          )
+        } else {
+          Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+        }
+        assert.deepStrictEqual(owners(page.context.requestTiming), [page.id])
+        assert.deepStrictEqual(owners(page.context.requestSizes), [page.id])
+        assert.isFalse(state.workerContexts.has(worker))
+      }).pipe(Effect.scoped))
+  }
   for (const enabled of [false, true]) {
     it.effect(`collects bytes only in its opted-in context (${enabled})`, () =>
       Effect.gen(function*() {
