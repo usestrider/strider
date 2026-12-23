@@ -375,6 +375,10 @@ describe("Chromium storage state on a stock profile's upgraded origin", () => {
         assert(flat._tag === "UserContextError" && flat.reason._tag === "PartiallyApplied", String(flat))
         assert.include(flat.reason.hint, "http://example.com/__strider_storage_state__/")
         assert.include(flat.reason.hint, "loaded https://example.com/__strider_storage_state__/")
+        const exported = yield* context.exportStorageState.pipe(Deadline.within("5 seconds"), Effect.flip)
+        assert(exported._tag === "UserContextError" && exported.reason._tag === "BackendFailure", String(exported))
+        assert.include(exported.reason.hint, "Reading http://example.com's storage failed")
+        assert.include(exported.reason.hint, "loaded https://example.com/__strider_storage_state__/export/")
         // A partition's top frame fails as it loads, not at the deadline its never-loaded leaf would reach
         const nested = yield* restore({
           _tag: "Partitioned",
@@ -382,7 +386,11 @@ describe("Chromium storage state on a stock profile's upgraded origin", () => {
           crossSiteAncestor: Option.some(true)
         })
         assert(nested._tag === "UserContextError" && nested.reason._tag === "PartiallyApplied", String(nested))
-        assert.include(nested.reason.hint, "loaded https://example.com/__strider_storage_state__/")
+        assert.match(
+          nested.reason.hint,
+          /loaded https:\/\/example\.com\/__strider_storage_state__\/clear\/\d+\/ancestor\/0,/,
+          nested.reason.hint
+        )
       })))
   })
 })
