@@ -314,12 +314,9 @@ export const frameHandleOf = (
   })
 
 /**
- * An element as Automation's node handle in its frame, found by its path from the inspector's object; one adopted
- * from another document is refused under the caller's capability.
- */
-/**
- * Automation's node handle for a bound element. An element that keeps another window's prototypes is refused under
- * `capability`, and every element, while the page's global `Node` is replaced, under `replacedCapability`.
+ * Automation's node handle for a bound element, found by its path from the inspector's object. An element that keeps
+ * another window's prototypes is refused under `capability`, and, once the page replaces its global `Node`, an element
+ * that isn't an `instanceof` the replacement under `replacedCapability`.
  */
 const nodeHandleOf = Effect.fnUntraced(function*(
   state: State,
@@ -345,11 +342,27 @@ const nodeHandleOf = Effect.fnUntraced(function*(
   // Automation makes a node handle only for a value that is an `instanceof` the global `Node` of the page's world, as
   // it reads it when it runs: otherwise it copies the value's properties one by one, and fails. Two cases fail that
   // check. An element created in another window's document keeps that window's prototypes, even once adopted here.
-  // And a page that replaces its global `Node` makes the check fail for every element (a function: Automation copies
-  // the element and finds it cyclic), or throw (`null`). The resolver makes the same check, and when it fails answers
+  // And a page that replaces its global `Node` makes the check fail for an element the replacement doesn't recognize
+  // (a function: Automation copies the element and finds it cyclic), or throw (`null`); one that still recognizes
+  // elements, such as `Node` bound back to the original, lets them through. The resolver makes the same check, and when it fails answers
   // which of the two it is: the global `Node` is the page's own when it is the one the engine kept as the document
   // started, or, with none kept, when the document itself is an instance of it.
   const otherWindow = JSON.stringify("__strider_other_window_element")
+  // Both sides read the tree through the DOM's own getters, from the constructors kept as the document started, not
+  // off the nodes: a form's named controls shadow its members, so a control named `previousElementSibling` would be
+  // read as the form's sibling. The path counts an element's preceding element siblings, and the resolver walks the
+  // same number of element siblings from its parent's first element child.
+  const treeGetters =
+    `const apply = Reflect.apply, constructors = globalThis[Symbol.for("@usestrider/browser/constructors")], ` +
+    `prototypeOf = (name) => (constructors?.[name] ?? globalThis[name]).prototype, ` +
+    `getter = (prototype, name) => Object.getOwnPropertyDescriptor(prototype, name).get; ` +
+    `const parent = getter(prototypeOf("Node"), "parentNode"), nodeType = getter(prototypeOf("Node"), "nodeType"), ` +
+    `previous = getter(prototypeOf("Element"), "previousElementSibling"), ` +
+    `next = getter(prototypeOf("Element"), "nextElementSibling"), ` +
+    `firstOfElement = getter(prototypeOf("Element"), "firstElementChild"), ` +
+    `firstOfDocument = getter(prototypeOf("Document"), "firstElementChild"), ` +
+    `firstOfFragment = getter(Object.getPrototypeOf(prototypeOf("ShadowRoot")), "firstElementChild"), ` +
+    `shadowRoot = getter(prototypeOf("Element"), "shadowRoot"), host = getter(prototypeOf("ShadowRoot"), "host");`
   const replacedNode = JSON.stringify("__strider_replaced_node")
   const onNode = (functionDeclaration: string) =>
     Runtime.callFunctionOn({
@@ -365,7 +378,7 @@ const nodeHandleOf = Effect.fnUntraced(function*(
       )
     )
   const found = yield* onNode(
-    `function() { Object.defineProperty(this, ${mark}, { value: true, configurable: true }); const indexOf = (e) => { let i = 0; for (let s = e.previousElementSibling; s; s = s.previousElementSibling) i++; return i }; const trees = []; for (let e = this; e;) { const steps = []; let n = e; for (; n.parentNode && n.parentNode.nodeType === 1; n = n.parentNode) steps.unshift(indexOf(n)); const root = n.parentNode; if (!root) return null; steps.unshift(indexOf(n)); trees.unshift(steps); e = root.nodeType === 11 ? root.host : null } return JSON.stringify(trees) }`
+    `function() { Object.defineProperty(this, ${mark}, { value: true, configurable: true }); ${treeGetters} const indexOf = (e) => { let i = 0; for (let s = apply(previous, e, []); s; s = apply(previous, s, [])) i++; return i }; const trees = []; for (let e = this; e;) { const steps = []; let n = e; for (let p = apply(parent, n, []); p && apply(nodeType, p, []) === 1; p = apply(parent, n, [])) { steps.unshift(indexOf(n)); n = p } const root = apply(parent, n, []); if (!root) return null; steps.unshift(indexOf(n)); trees.unshift(steps); e = apply(nodeType, root, []) === 11 ? apply(host, root, []) : null } return JSON.stringify(trees) }`
   ).pipe(
     Effect.flatMap(({ result }) =>
       automationOf(
@@ -374,7 +387,7 @@ const nodeHandleOf = Effect.fnUntraced(function*(
           browsingContextHandle: handle,
           frameHandle: frameHandle.value,
           function:
-            `function(path) { if (path === null) return null; let root = document, found = null; for (const steps of JSON.parse(path)) { if (!root) return null; for (const index of steps) { found = root.children[index]; if (!found) return null; root = found } root = found.shadowRoot } if (!Object.hasOwn(found, ${mark})) return null; try { if (found instanceof Node) return found } catch {} const kept = globalThis[Symbol.for("@usestrider/browser/constructors")]?.Node; let own; try { own = kept === undefined ? document instanceof Node : Node === kept } catch { own = false } return own ? ${otherWindow} : ${replacedNode} }`,
+            `function(path) { if (path === null) return null; ${treeGetters} const child = (root, index) => { let found = apply(nodeType, root, []) === 9 ? apply(firstOfDocument, root, []) : apply(nodeType, root, []) === 11 ? apply(firstOfFragment, root, []) : apply(firstOfElement, root, []); for (let i = 0; found && i < index; i++) found = apply(next, found, []); return found }; let root = document, found = null; for (const steps of JSON.parse(path)) { if (!root) return null; for (const index of steps) { found = child(root, index); if (!found) return null; root = found } root = apply(shadowRoot, found, []) } if (!Object.hasOwn(found, ${mark})) return null; try { if (found instanceof Node) return found } catch {} const kept = globalThis[Symbol.for("@usestrider/browser/constructors")]?.Node; let own; try { own = kept === undefined ? document instanceof Node : Node === kept } catch { own = false } return own ? ${otherWindow} : ${replacedNode} }`,
           arguments: [JSON.stringify(result.value)]
         })
       )
