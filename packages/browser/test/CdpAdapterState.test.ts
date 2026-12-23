@@ -5550,6 +5550,40 @@ describe("CDP crash session cleanup", () => {
     }).pipe(Effect.scoped))
 })
 
+for (const [change, status, location] of [
+  ["changes its status to 200", Option.some(200), "/new"],
+  ["keeps its Location", Option.none<number>(), "/original"]
+] as const) {
+  it.effect(`sends Fetch.continueResponse when a route on a redirect ${change}`, () =>
+    Effect.gen(function*() {
+      const commands: Array<string> = []
+      const wire = {
+        ...session,
+        send: (command: { method: string }) => {
+          commands.push(command.method)
+          return Effect.succeed({})
+        }
+      } as unknown as ProtocolClient.Session
+      const { state, target } = yield* withPage(wire)
+      Obligations.register(Kit.handlers<State.Event>()).apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: "R1",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: sent(`${origin}/redirect`).request,
+        responseStatusCode: 302,
+        responseStatusText: "Found",
+        responseHeaders: [{ name: "Location", value: "/original" }]
+      }, { state, target, received: 0 })
+      yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
+        _tag: "ContinueResponse",
+        status,
+        headers: Option.some({ location, "x-route": "1" })
+      })
+      assert.deepStrictEqual(commands, ["Fetch.continueResponse"])
+    }))
+}
+
 it.effect("refuses a status-only response change when the response pause has only a network error", () =>
   Effect.gen(function*() {
     const { state, target } = yield* withPage()
