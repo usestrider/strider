@@ -486,11 +486,12 @@ export const conformance = (backend: Backend) =>
                 fact.response.url === `${world.site.origin}/json`
             )
             assert.strictEqual(fromRoute.response.servedBy, "route")
+            const collection = yield* Scope.make()
             yield* world.adapter.declare({ _tag: "Page", page }, {
               _tag: "BodyCollection",
               bodies: ["response"],
               maxBytes: 1024 * 1024
-            })
+            }).pipe(Scope.provide(collection))
             yield* gotoLoaded(world, page, `${world.site.origin}/sw`)
             assert.isTrue(yield* evaluate(world, page, "() => window.controlled"), "the page is controlled")
             assert.strictEqual(
@@ -503,11 +504,38 @@ export const conformance = (backend: Backend) =>
                 fact.response.url === `${world.site.origin}/from-sw`
             )
             assert.strictEqual(fromWorker.response.servedBy, precise ? "serviceWorker" : "cacheOrServiceWorker")
-            yield* world.facts.when("RequestFinished", (fact) => fact.hop === fromWorker.response.hop)
+            yield* world.facts.when("RequestFinished", (fact) =>
+              fact.hop === fromWorker.response.hop)
             assert.strictEqual(
               new TextDecoder().decode(yield* world.adapter.responseBody(fromWorker.response.hop)),
               "made by the worker"
             )
+            // A body over the collection's limit is refused as over it, or handed over whole for the caller to refuse
+            yield* Scope.close(collection, Exit.void)
+            yield* world.adapter.declare({ _tag: "Page", page }, {
+              _tag: "BodyCollection",
+              bodies: ["response"],
+              maxBytes: 8
+            })
+            yield* evaluate(world, page, "() => fetch('/from-sw?over').then((r) => r.text())")
+            const over = yield* world.facts.when(
+              "ResponseReceived",
+              (fact) =>
+                fact.response.url === `${world.site.origin}/from-sw?over`
+            )
+            yield* world.facts.when("RequestFinished", (fact) =>
+              fact.hop === over.response.hop)
+            const read = yield* Effect.exit(world.adapter.responseBody(over.response.hop))
+            if (Exit.isSuccess(read)) {
+              assert.strictEqual(read.value.length, 18)
+            } else {
+              const error = Cause.squash(read.cause)
+              assert.deepInclude(
+                (error as Adapter.AdapterError).reason,
+                { capability: "body.overLimit" },
+                String(error)
+              )
+            }
           }), timeout)
 
         it.effect(
@@ -548,11 +576,11 @@ export const conformance = (backend: Backend) =>
               const ends = yield* Effect.forEach(navigables, (navigable, index): Effect.Effect<Adapter.Fact> =>
                 index === 0
                   ? Effect.succeed(replacement)
-                  : world.facts.when("NavigableRemoved", (fact) =>
-                    fact.navigable === navigable))
-              const removals = yield* Effect.forEach(realms, (realm) =>
-                world.facts.when("RealmRemoved", (fact) =>
-                  fact.realm === realm))
+                  : world.facts.when("NavigableRemoved", (fact) => fact.navigable === navigable))
+              const removals = yield* Effect.forEach(
+                realms,
+                (realm) => world.facts.when("RealmRemoved", (fact) => fact.realm === realm)
+              )
               // Whether the model still holds the document when its realm is reported gone: a call in the realm
               // that fails there sees a live document.
               const gap = removals.map((removal, index) =>
@@ -603,9 +631,7 @@ export const conformance = (backend: Backend) =>
                 fact.parent === page),
               world.facts.next((fact): fact is Extract<Adapter.Fact, { _tag: "FrameAdded" }> =>
                 fact._tag === "FrameAdded" && fact.parent === page &&
-                world.facts.all("FrameAdded").filter((other) =>
-                    other.parent === page
-                  ).indexOf(fact) === 1
+                world.facts.all("FrameAdded").filter((other) => other.parent === page).indexOf(fact) === 1
               )
             ])
             for (const frame of frames) {
@@ -661,7 +687,8 @@ export const conformance = (backend: Backend) =>
               fact.origin._tag === "Opened")
             assert.deepStrictEqual(popup.origin, { _tag: "Opened", opener: Option.some(page) })
             assert.strictEqual(popup.kind, "popup")
-            yield* world.facts.when("PageReady", (fact) => fact.page === popup.page)
+            yield* world.facts.when("PageReady", (fact) =>
+              fact.page === popup.page)
             yield* world.facts.when("DocumentCommitted", (fact) =>
               fact.navigable === popup.page && fact.url.endsWith("/init"))
             yield* world.facts.when("DocumentReadiness", (fact) =>
