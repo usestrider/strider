@@ -13,6 +13,7 @@ import {
   Deadline,
   Diagnostics,
   Expect,
+  FileInput,
   JSHandle,
   Locator,
   Page,
@@ -1121,6 +1122,48 @@ export const contents = (
           assert.strictEqual(yield* input.readValue, "old")
           yield* input.fill("new").pipe(Deadline.within("5 seconds"))
           assert.strictEqual(yield* input.readValue, "new")
+        }), timeout)
+
+      it.effect("setInputFiles sets the files of a file input adopted from another document", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<iframe src=\"about:blank\"></iframe>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            const frame = document.querySelector("iframe")!
+            const input = frame.contentDocument!.createElement("input")
+            input.id = "adopted"
+            input.type = "file"
+            document.body.append(document.adoptNode(input))
+          })
+          yield* page.locator("#adopted").setInputFiles(
+            FileInput.bytes("note.txt", "text/plain", new TextEncoder().encode("hello"))
+          ).pipe(Deadline.within("5 seconds"))
+          const names = yield* page.evaluateInMainWorld(() =>
+            Array.from(document.querySelector<HTMLInputElement>("#adopted")!.files ?? [], (file) =>
+              file.name)
+          )
+          assert.deepStrictEqual(names, ["note.txt"])
+        }), timeout)
+
+      it.effect("boundingBox measures a display: contents element adopted from another document", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<iframe src=\"about:blank\"></iframe>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            const frame = document.querySelector("iframe")!
+            const wrapper = frame.contentDocument!.createElement("div")
+            wrapper.id = "adopted"
+            wrapper.style.display = "contents"
+            const child = frame.contentDocument!.createElement("span")
+            child.textContent = "child"
+            wrapper.append(child)
+            document.body.append(document.adoptNode(wrapper))
+          })
+          const box = yield* page.locator("#adopted").boundingBox
+          assert(Option.isSome(box), "no bounding box for an adopted display: contents element")
+          assert.deepStrictEqual(box, yield* page.locator("#adopted span").boundingBox)
         }), timeout)
 
       it.effect("an XPath locator from the page matches the elements of a union in document order", () =>
@@ -3117,7 +3160,9 @@ register(function (self, n) {
             assert.strictEqual(String(secret), `JSHandle(${secret.realm} object)`)
             if (
               yield* isolatedRefused(
-                page.locator("#x").evaluateHandle((element) => element)
+                page.locator("#x").evaluateHandle((element) =>
+                  element
+                )
               )
             ) {
               return
@@ -3126,10 +3171,24 @@ register(function (self, n) {
               (element, suffix: string) => ({ id: element.id + suffix, element }),
               "!"
             )
-            assert.strictEqual(yield* handle.evaluate((value) => value.id), "x!")
-            assert.strictEqual(yield* handle.evaluate((value) => value.element.textContent), "hello")
+            assert.strictEqual(
+              yield* handle.evaluate((value) =>
+                value.id
+              ),
+              "x!"
+            )
+            assert.strictEqual(
+              yield* handle.evaluate((value) =>
+                value.element.textContent
+              ),
+              "hello"
+            )
             const several = reasonOf(
-              yield* Effect.exit(page.locator("p").evaluateHandle((element) => element))
+              yield* Effect.exit(
+                page.locator("p").evaluateHandle((element) =>
+                  element
+                )
+              )
             ) as unknown as Locator.LocatorError
             assert.strictEqual(several.reason._tag, "StrictViolation")
           }))
@@ -3267,9 +3326,7 @@ register(function (self, n) {
                     (window as { flag?: boolean }).flag = true, 300)
                   return false
                 })
-                : page.evaluateInMainWorld(() =>
-                  (window as { flag?: boolean }).flag === true
-                )
+                : page.evaluateInMainWorld(() => (window as { flag?: boolean }).flag === true)
             )
             yield* Expect.that(flag, Condition.make("set", (set: boolean) => set)).pipe(
               Expect.withChecks(Expect.Checks.animationFrame(page)),
@@ -3340,7 +3397,11 @@ register(function (self, n) {
             )
             const started = Date.now()
             // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
-            yield* Expect.that(ready, Condition.make("ready", (value: boolean) => value)).pipe(
+            yield* Expect.that(
+              ready,
+              Condition.make("ready", (value: boolean) =>
+                value)
+            ).pipe(
               Expect.withChecks(Expect.Checks.mutation(page)),
               Deadline.within("1 second"),
               Effect.flip
