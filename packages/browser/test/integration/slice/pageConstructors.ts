@@ -130,6 +130,21 @@ export const pageConstructors = <R>(it: ReturnType<typeof SharedContext.guard<R>
         assert.strictEqual(yield* page.locator("output").readText, "input change")
       }), timeout)
 
+    it.effect(
+      "captures a screenshot with animations disabled after the page removes NodeFilter",
+      () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, `<p>Seen</p>`), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.deleteProperty(globalThis, "NodeFilter")
+          })
+          yield* page.screenshot({ animations: "disabled" }).pipe(Deadline.within("5 seconds"))
+        }),
+      timeout
+    )
+
     it.effect("fills an input after the page replaces Element and HTMLInputElement", () =>
       Effect.gen(function*() {
         const { origin } = yield* site
