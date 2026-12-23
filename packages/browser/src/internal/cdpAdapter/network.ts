@@ -6,6 +6,7 @@
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Stream from "effect/Stream"
@@ -16,6 +17,7 @@ import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as Declarations from "../declarations.ts"
 import * as HeaderFields from "../headerFields.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Sizes from "../requestSizes.ts"
@@ -33,6 +35,8 @@ import {
   type FrameEntry,
   frameOf,
   type NavigationEntry,
+  type PageEntry,
+  placement,
   placementOf,
   type RequestEntry,
   requestHolders,
@@ -45,7 +49,8 @@ import {
   streamOwner,
   takePendingAttribution,
   type TargetEntry,
-  unattributedIn
+  unattributedIn,
+  type WorkerBody
 } from "./state.ts"
 import { endNavigation } from "./tree.ts"
 
@@ -179,6 +184,8 @@ export const eventScopes = (state: State): NonNullable<ProtocolClient.Fold["even
     [Network.dataReceived.method, (session: ProtocolClient.Session) => {
       const target = state.targets.get(session)
       if (target === undefined || target.ended) return false
+      // A service worker's response is counted against the limit its body mirror reads it to
+      if (target.bodyMirror !== undefined) return true
       const page = target.page ?? target.frame?.page
       // A service or shared worker's chunks are counted where its context streams bodies, or a reader streams one
       if (page === undefined) {
@@ -863,6 +870,9 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       if (request.workerScript) unannouncedRedirects(state, request, params.response)
       request.network = servedBy(request, params.response) === "network" && params.response.status !== 304
       request.framing = Sizes.cdpFraming(params.response)
+      request.workerBody = params.response.fromServiceWorker === true && target.bodyMirror !== undefined
+        ? { bytes: 0, read: undefined }
+        : undefined
       if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
         request.navigation.responded = true
         // A held response is reported later, and its load can fail first: a 204's failure ends its navigation by it
@@ -888,6 +898,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       if (target === undefined) return
       if (awaited(Network.dataReceived.method, params.requestId, params, event)) return
       const request = state.requests.get(requestKey(target, params.requestId))
+      if (request?.workerBody !== undefined) request.workerBody.bytes += params.dataLength
       if (request !== undefined && params.data !== undefined) {
         for (const listener of request.chunks ?? []) listener(params.data)
       } else if (request !== undefined && bodyStreamed(state, request)) {
@@ -949,6 +960,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       }
       if (request.held !== undefined) request.held.after.push(finish)
       else finish()
+      if (request.workerBody !== undefined) readWorkerBody(state, target, request, request.workerBody)
       Deferred.doneUnsafe(request.finished, Effect.void)
       // ExtraInfo can still come after this, except where we already have evidence it may have been lost.
       releaseIfExtraInfoMayBeMissing(state, request)
@@ -1140,6 +1152,14 @@ export const responseBody = Effect.fnUntraced(function*(state: State, hop: Netwo
   yield* Deferred.await(request.finished).pipe(
     Effect.mapError((error) => Kit.unsupported("body.failed", `The request failed (${error}), so it has no body`))
   )
+  const kept = request.workerBody?.read === undefined ? undefined : yield* Deferred.await(request.workerBody.read)
+  // Each reader gets its own copy: a stream's consumer may write to its chunk
+  if (kept?._tag === "Read") return kept.bytes.slice()
+  if (kept?._tag === "OverLimit") {
+    return yield* Effect.fail(
+      Kit.unsupported("body.overLimit", `The body is ${kept.bytes} bytes, over the collection's ${kept.limit}`)
+    )
+  }
   const { body, base64Encoded } = yield* Kit.protocol(
     Network.getResponseBody({ requestId: request.requestId as Network.RequestId }).pipe(
       Protocol.on((request.responder ?? request.target).session)
@@ -1147,6 +1167,57 @@ export const responseBody = Effect.fnUntraced(function*(state: State, hop: Netwo
   )
   return yield* Kit.bodyBytes(body, base64Encoded, "Network.getResponseBody")
 })
+
+/**
+ * Reads a service worker's response body from its target's body mirror as its request finishes, before the frame's
+ * next commit drops it there, and keeps it on the request for `responseBody` (`writeBodyMirror` in `declare.ts`). A
+ * body over the collection's limit isn't read. Where the mirror has gone, or its read fails, the body is read from
+ * the target's own session, as any other. A popup's initial document finds no body in either: its renderer applies the
+ * mirror's `Network.enable` only after that document has loaded.
+ */
+const readWorkerBody = (
+  state: State,
+  target: TargetEntry,
+  request: RequestEntry,
+  body: NonNullable<RequestEntry["workerBody"]>
+) => {
+  const owner = request.frame?.page ?? target.page
+  // Only a body some collection wants, as a trace's doesn't want scripts'
+  if (owner === undefined || !collected(state, owner, request.resourceType)) {
+    request.workerBody = undefined
+    return
+  }
+  const read = Deferred.makeUnsafe<WorkerBody>()
+  body.read = read
+  const mirror = target.bodyMirror
+  const limit = target.durableMessages
+  if (mirror === undefined || typeof limit !== "number") return Deferred.doneUnsafe(read, Effect.succeed(lost))
+  if (body.bytes > limit) {
+    return Deferred.doneUnsafe(read, Effect.succeed({ _tag: "OverLimit", bytes: body.bytes, limit }))
+  }
+  // Sent now, not after the request's facts are delivered: the frame's next commit drops the body from the mirror
+  state.buffer.start(
+    Network.getResponseBody({ requestId: request.requestId as Network.RequestId }).pipe(
+      Protocol.on(mirror),
+      Effect.flatMap(({ base64Encoded, body }) => Kit.bodyBytes(body, base64Encoded, "Network.getResponseBody")),
+      Effect.map((bytes): WorkerBody => ({ _tag: "Read", bytes })),
+      Effect.orElseSucceed(() => lost),
+      Effect.onExit((exit) => Deferred.done(read, Exit.isSuccess(exit) ? exit : Exit.succeed(lost)))
+    )
+  )
+}
+
+const lost: WorkerBody = { _tag: "Lost" }
+
+/** Whether a collection kept past navigations covers a page's responses of a resource type. */
+const collected = (state: State, page: PageEntry, resourceType: NetworkRequest.ResourceType) => {
+  const where = placement(page)
+  return state.registry.all().some(({ declaration, scope }) =>
+    declaration._tag === "BodyCollection" && declaration.bodies.includes("response") &&
+    declaration.streamed !== true && declaration.skipResponses?.includes(resourceType) !== true &&
+    Declarations.covers(scope, where)
+  )
+}
 
 /** Whether a request's response body is streamed: its frame's page's setting, or else its target's. */
 const bodyStreamed = (state: State, request: RequestEntry) => {
@@ -1217,7 +1288,11 @@ export const responseBodyChunks = (
       )
     }
     yield* settled(state, request)
-    if (Deferred.isDoneUnsafe(request.finished)) return Stream.fromEffect(responseBody(state, hop))
+    // A service worker's body is read whole from its mirror as it finishes: streaming it on the target's session,
+    // under durable messages, returns only what comes after the command
+    if (Deferred.isDoneUnsafe(request.finished) || request.workerBody !== undefined) {
+      return Stream.fromEffect(responseBody(state, hop))
+    }
     const session = (request.responder ?? request.target).session
     const queue = yield* Queue.unbounded<Uint8Array, Adapter.AdapterError | Cause.Done>()
     // Chunks that come before the command's reply follow what it buffered
