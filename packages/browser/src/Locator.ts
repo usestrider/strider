@@ -2138,6 +2138,10 @@ export interface Locator extends ReadonlyLocator {
    *   moves the focus to another field before the text is inserted, the text goes into that field and the fill
    *   succeeds. On Firefox and stock WebKit, whose text the page's editing command inserts, a fill also fails when
    *   that command reports that it inserted nothing.
+   * - On Chromium, a page's cancelled `beforeinput` goes unseen when an earlier window listener stops it in a
+   *   document where Strider couldn't listen first: one already open when Strider attached, a new page's or popup's
+   *   first blank document, or one `document.open()` rewrote, as `Page.setContent` does. Where that handler also
+   *   leaves the element unable to take text, to write the text itself later, the fill fails.
    * - On stock WebKit, for a guarded fill (a non-input, non-textarea element in a `designMode` document) in an
    *   unbootstrapped initial document (such as an initial `window.open()` popup before navigation) that already has
    *   undo history, if earlier capture listeners hide both `beforeinput` and `input` via a saved or

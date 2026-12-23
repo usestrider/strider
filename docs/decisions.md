@@ -2594,7 +2594,11 @@ a passive watch on the element reports an `input` through the binding a pointer 
 fill that works sends nothing more; only one without that report asks what became of the text. Rejected: documenting
 the difference, which leaves a script carrying on with an unfilled field; filling again, since the page may already
 have handled the input; and failing on an unchanged element alone, which would fail `maxlength="0"` and editors that
-write the text later.
+write the text later. A
+Chromium page's earlier listener can stop `beforeinput` before the watch sees it, so a script of Strider's listens in
+each new document ahead of the page's. Where it didn't run first, as in a document already open at attach or rewritten
+by `document.open()`, an unseen cancellation that also leaves the element unable to take text still fails. Rejected:
+failing only after a seen `beforeinput`, which would pass a field replaced as it takes focus.
 
 ## A headless launch states a fine pointer with hover
 

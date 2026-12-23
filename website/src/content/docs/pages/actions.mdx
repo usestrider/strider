@@ -147,7 +147,8 @@ const closePanel = Effect.fn("closePanel")(function*(page: Page.Page) {
 
 `fill` also fails with `BackendFailure` (`method: "insertText"`) when none of its text went in because the element
 stopped taking it, as when the page replaces the field or makes it read-only as it takes focus. The page canceling
-`beforeinput` to write the text itself isn't a failure. Locate the field the page settles on, or wait for the page
+`beforeinput` to write the text itself isn't a failure; [`Locator.fill`'s reference](/docs/api/browser/Locator#Locator.fill)
+says where Chromium can't see that it did. Locate the field the page settles on, or wait for the page
 to be ready for it, before filling.
 
 An action sends its input at most once. If it fails after the input may have reached the page, the error's

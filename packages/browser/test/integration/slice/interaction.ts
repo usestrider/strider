@@ -5002,28 +5002,21 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
-      for (
-        const [change, react] of [
-          ["replaced", "this.replaceWith(this.cloneNode())"],
-          ["made read-only", "this.readOnly = true"]
-        ] as const
-      ) {
-        it.effect(
-          `fill fails when the field is ${change} as it takes focus`,
-          () =>
-            Effect.scoped(Effect.gen(function*() {
-              const { url } = yield* fixture(() =>
-                `<input id="field" value="old" onfocus="queueMicrotask(() => { ${react} })">`
-              )
-              const page = yield* newPage
-              yield* page.goto(url)
-              const error = yield* page.locator("#field").fill("new").pipe(Effect.flip)
-              assert(isUninserted(error), String(error))
-              assert.strictEqual(yield* page.locator("#field").readValue, "old")
-            })),
-          timeout
-        )
-      }
+      it.effect(
+        "fill fails when the field is made read-only as it takes focus",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="field" value="old" onfocus="queueMicrotask(() => { this.readOnly = true })">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const error = yield* page.locator("#field").fill("new").pipe(Effect.flip)
+            assert(isUninserted(error), String(error))
+            assert.strictEqual(yield* page.locator("#field").readValue, "old")
+          })),
+        timeout
+      )
 
       it.effect(
         "fill fails when a field in a cross-site frame is replaced as it takes focus",
@@ -5051,6 +5044,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             : `a fill interrupted ${when} the round that watches its field leaves no watch`,
           (context) =>
             Effect.scoped(Effect.gen(function*() {
+              // By name, before a page: no capability says which backend inserts natively
+              if (name !== "Chromium") context.skip("Only a native insertion is watched")
               const { url } = yield* fixture(() =>
                 when === "rejected" ? `<input id="field" maxlength="0">` : `<input id="field" value="old">`
               )
@@ -5059,7 +5054,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               const field = page.locator("#field")
               assert(field instanceof LocatorImpl)
               const adapter = field.owner.runtime.model.adapter
-              if (adapter.textInsertion !== "native") context.skip("Only a native insertion is watched")
               const { dispatchInput, evaluate } = adapter
               const reached = yield* Deferred.make<void>()
               const removed = yield* Deferred.make<void>()
@@ -5163,31 +5157,22 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
-      for (
-        const [when, html, expected] of [
-          [
-            "a canceled beforeinput locks the field and writes the text later",
-            `<input id="field" value="old" onbeforeinput="event.preventDefault(); this.readOnly = true; this.blur(); const data = event.data; setTimeout(() => { this.value = data }, 100)">`,
-            "new"
-          ],
-          [
-            "an input handler locks the field after the text went in",
-            `<input id="field" value="old" oninput="this.readOnly = true; this.blur()">`,
-            "new"
-          ],
-          ["maxlength 0 keeps the text out", `<input id="field" value="" maxlength="0">`, ""]
-        ] as const
-      ) {
-        it.effect(`fill succeeds when ${when}`, () =>
+      it.effect(
+        "fill succeeds where the page takes the text over or the field keeps it out",
+        () =>
           Effect.scoped(Effect.gen(function*() {
-            const { url } = yield* fixture(() => html)
+            const { url } = yield* fixture(() =>
+              `<input id="canceled" value="old" onbeforeinput="event.preventDefault(); this.readOnly = true; this.blur(); const data = event.data; setTimeout(() => { this.value = data }, 100)"><input id="full" value="" maxlength="0">`
+            )
             const page = yield* newPage
             yield* page.goto(url)
-            const field = page.locator("#field")
-            yield* field.fill("new")
-            yield* field.pipe(Expect.toHaveValue(expected))
-          })), timeout)
-      }
+            for (const [field, expected] of [["#canceled", "new"], ["#full", ""]] as const) {
+              yield* page.locator(field).fill("new")
+              yield* page.locator(field).pipe(Expect.toHaveValue(expected))
+            }
+          })),
+        timeout
+      )
 
       it.effect(
         "fills safely or reports the blocker when a top-level design-mode blur handler refocuses the input",

@@ -6305,8 +6305,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       ? element.value
       : dom.textContent(element) ?? ""
 
+  // The listeners a script of the adapter's added as the document was created, where it has one (`cdpAdapter/input.ts`)
+  const earlyInsertion = (globalThis as any)[Symbol.for("@usestrider/browser/insertion")] as
+    | ((observer: ((event: Event) => void) | null) => void)
+    | undefined
+
   /**
-   * Watches what an insertion into `target` does, stopping no event. `nothing` says that none of the text went in:
+   * Watches what an insertion into `target` does, stopping no event. Only events for `target`, or for the editing host
+   * it edits in, count: an edit elsewhere says nothing of it. `nothing` says that none of the text went in:
    * the content is as it was and isn't the text already, the focus is nowhere that takes text, and the page didn't
    * cancel `beforeinput`. An `input` event calls `onTaken`: any one for a native insertion, and only one that finds
    * the content changed for the editing command, which WebKit follows with `input` even when nothing went in. The
@@ -6316,9 +6322,19 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const before = fieldContents(target)
     const beforeInputs: Array<Event> = []
     let taken = false
+    let host: Node = target
+    if (!(isHTML(target, "input") || isHTML(target, "textarea"))) {
+      for (let parent = dom.parentNode(host); isHTMLElement(parent) && dom.isContentEditable(parent);) {
+        host = parent
+        parent = dom.parentNode(host)
+      }
+    }
     const canceled = (): boolean => beforeInputs.some((event) => defaultPrevented(event))
     const note = (event: Event) => {
       if (!event.isTrusted) return
+      // Read during dispatch, which lists the nodes of open shadow trees
+      const path = event.composedPath()
+      if (path[0] !== host && !path.includes(target)) return
       if (readEventType(event) === "beforeinput") {
         if (!beforeInputs.includes(event)) beforeInputs.push(event)
       } else if (!canceled() && (!command || fieldContents(target) !== before)) {
@@ -6329,6 +6345,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     listen("beforeinput", note, true)
     listen("input", note, true)
     keptWindow?.observe((_, event) => note(event))
+    earlyInsertion?.(note)
     return {
       taken: () => taken,
       nothing: (): boolean =>
@@ -6336,6 +6353,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         fieldContents(target) === before && !dom.queryCommandEnabled(document, "insertText"),
       remove: () => {
         keptWindow?.observe(null)
+        earlyInsertion?.(null)
         unlisten("beforeinput", note, true)
         unlisten("input", note, true)
       }

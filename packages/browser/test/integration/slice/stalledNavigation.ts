@@ -140,13 +140,13 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
         "a fill accepts a late binding verdict while its input handler's navigation stalls the watch read",
         (context) =>
           Effect.scoped(Effect.gen(function*() {
+            if (name !== "Chromium") context.skip("Requires binding verdicts")
             const served = yield* stallingServer
             const page = yield* Browser.newPage()
             const field = page.locator("#field")
             assert(field instanceof LocatorImpl)
             const model = field.owner.runtime.model
             const { adapter, guardVerdict } = model
-            if (adapter.guardVerdicts === undefined) context.skip("Requires binding verdicts")
             yield* page.goto(
               served.fixture(`<input id="field" oninput="if(this.value==='new') location.href='/never'">`)
             )

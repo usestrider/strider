@@ -2327,8 +2327,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         if (decided === undefined || Deferred.isDoneUnsafe(decided)) break
         yield* Effect.yieldNow
       }
-      const nothing = decided !== undefined && Deferred.isDoneUnsafe(decided)
-        ? false
+      // Whether nothing went in, or none where the page didn't say, which leaves the watch to be removed
+      const answer = decided !== undefined && Deferred.isDoneUnsafe(decided)
+        ? Option.some(false)
         : yield* Effect.raceFirst(
           Runtime.sendToDocument(
             owner.runtime,
@@ -2338,14 +2339,21 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             record.id,
             false
           ).pipe(
-            Effect.map((response) =>
-              Option.isSome(response) && response.value._tag === "Insertion" && response.value.nothing
+            Effect.map(
+              Option.flatMap((response) =>
+                response._tag === "Insertion" ? Option.some(response.nothing) : Option.none()
+              )
             ),
-            Effect.orElseSucceed(() => false)
+            Effect.orElseSucceed(() => Option.none<boolean>())
           ),
-          Effect.as(Runtime.promptBlocked(owner.page).pipe(Effect.ignore), false)
+          // The page's call can still arrive, as where the input navigates and Chromium holds the read
+          Effect.raceFirst(
+            Effect.as(Runtime.promptBlocked(owner.page).pipe(Effect.ignore), Option.none<boolean>()),
+            decided === undefined ? Effect.never : Effect.as(Deferred.await(decided), Option.some(false))
+          )
         )
-      answered()
+      if (Option.isSome(answer)) answered()
+      const nothing = Option.getOrElse(answer, () => false)
       if (!nothing) return true
       return yield* Effect.fail(this.error(
         operation,
