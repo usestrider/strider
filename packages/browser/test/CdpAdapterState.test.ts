@@ -191,6 +191,171 @@ const withBodyTarget = Effect.fnUntraced(function*(
 })
 
 describe("CDP durable response collection", () => {
+  const collectingWorkerBodies = Effect.fnUntraced(function*(skipScripts = false) {
+    const { state, target, page, facts } = yield* withPage()
+    Object.assign(target, { page })
+    state.targets.set(target.session, target)
+    state.registry.add({ _tag: "Page", page: page.id }, {
+      _tag: "BodyCollection",
+      bodies: ["response"],
+      maxBytes: 1024,
+      ...(skipScripts ? { skipResponses: ["script" as const] } : {})
+    }, state.ids.registration())
+    const commands: Array<string> = []
+    target.durableMessages = 1024
+    target.bodyMirror = {
+      ...session,
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.sync(() => {
+          commands.push(command.method)
+          return { body: "made by the worker", base64Encoded: false }
+        })
+    } as ProtocolClient.Session
+    return { state, target, facts, commands }
+  })
+
+  const workerResponse = (state: State.State, target: State.TargetEntry, type = "Fetch") => {
+    const event = { state, target, received: 0 }
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    handlers.apply("Network.requestWillBeSent", { ...sent(landed.response.url), type }, event)
+    handlers.apply("Network.responseReceived", {
+      ...landed,
+      type,
+      hasExtraInfo: false,
+      response: { ...landed.response, fromServiceWorker: true }
+    }, event)
+    handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 0 }, event)
+  }
+
+  it.effect("reads a finished service-worker response while its finish fact is still being delivered", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { commands, state, target } = yield* collectingWorkerBodies()
+        const delivering = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const buffer = yield* Kit.makeFactBuffer((fact) =>
+          fact._tag === "RequestFinished"
+            ? Deferred.succeed(delivering, undefined).pipe(Effect.andThen(Deferred.await(release)))
+            : Effect.void
+        )
+        workerResponse({ ...state, buffer }, target)
+        const flush = yield* buffer.flush.pipe(Effect.forkChild)
+        yield* Deferred.await(delivering)
+        yield* drain
+        const sentDuringDelivery = commands.slice()
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(flush)
+        assert.deepStrictEqual(sentDuringDelivery, ["Network.getResponseBody"])
+      })
+    ))
+
+  it.effect("keeps a streamed service-worker body independent of other reads", () =>
+    Effect.gen(function*() {
+      const { facts, state, target } = yield* collectingWorkerBodies()
+      workerResponse(state, target)
+      yield* state.buffer.flush
+      const response = facts.find((fact) => fact._tag === "ResponseReceived")!.response
+      yield* Network.responseBodyChunks(state, response.hop).pipe(
+        Stream.runForEach((chunk) => Effect.sync(() => chunk.fill(0)))
+      )
+      assert.strictEqual(
+        new TextDecoder().decode(yield* Network.responseBody(state, response.hop)),
+        "made by the worker"
+      )
+    }))
+
+  it.effect("leaves a service-worker script body unread when every collection excludes scripts", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { commands, state, target } = yield* collectingWorkerBodies(true)
+        workerResponse(state, target, "Script")
+        yield* state.buffer.flush
+        yield* drain
+        assert.deepStrictEqual(commands, [])
+      })
+    ))
+
+  it.effect("recognizes both mirror attaches when collection reopens before their events fold", () =>
+    Effect.gen(function*() {
+      const fixture = yield* withBodyTarget("page", session)
+      const mirrors = new Map<Protocol.SessionKey, ProtocolClient.Session>()
+      const root = {
+        ...session,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.sync(() => {
+            if (command.method !== "Target.attachToTarget") return {}
+            const key = `mirror-${mirrors.size}` as Protocol.SessionKey
+            mirrors.set(key, { ...session, key })
+            return { sessionId: key }
+          })
+      } as ProtocolClient.Session
+      const state: State.State = {
+        ...fixture.state,
+        root: () => root,
+        control: { ...control, received: (key) => mirrors.get(key), session: (key) => mirrors.get(key) }
+      }
+      const collect = Declare.declare(state, fixture.where, heldBodies(1024))
+      yield* Effect.scoped(collect)
+      yield* collect
+      assert.strictEqual(mirrors.size, 2)
+      // The reader already received both attach events and command replies while the fold delivered earlier facts.
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      for (const key of mirrors.keys()) {
+        handlers.apply("Target.attachedToTarget", {
+          sessionId: key,
+          waitingForDebugger: false,
+          targetInfo: { targetId: fixture.target.targetId, type: "page", url: "about:blank", attached: true }
+        }, { state, target: undefined, received: 0 })
+      }
+      assert.strictEqual(state.pages.size, 1, "the two sessions belong to the existing page")
+    }))
+
+  it.effect("detaches a mirror when collection is interrupted between its attach event and reply", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const fixture = yield* withBodyTarget("page", session)
+        const attached = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<void>()
+        const mirror = { ...session, key: "mirror" as Protocol.SessionKey }
+        const detached: Array<unknown> = []
+        const handlers = Targets.register(Kit.handlers<State.Event>())
+        const root = {
+          ...session,
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.suspend(() => {
+              if (command.method === "Target.detachFromTarget") detached.push(command.params)
+              if (command.method !== "Target.attachToTarget") return Effect.succeed({})
+              handlers.apply("Target.attachedToTarget", {
+                sessionId: mirror.key,
+                waitingForDebugger: false,
+                targetInfo: { targetId: fixture.target.targetId, type: "page", url: "about:blank", attached: true }
+              }, { state, target: undefined, received: 0 })
+              return Deferred.succeed(attached, undefined).pipe(
+                Effect.andThen(Deferred.await(reply)),
+                Effect.as({ sessionId: mirror.key })
+              )
+            })
+        } as ProtocolClient.Session
+        const state: State.State = {
+          ...fixture.state,
+          root: () => root,
+          control: { ...control, session: () => mirror, received: () => mirror }
+        }
+        const scope = yield* Scope.make()
+        const acquire = yield* Declare.declare(state, fixture.where, heldBodies(1024)).pipe(
+          Scope.provide(scope),
+          Effect.forkChild
+        )
+        yield* Deferred.await(attached)
+        const interrupt = yield* Fiber.interrupt(acquire).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* drain
+        yield* Deferred.succeed(reply, undefined)
+        yield* Fiber.join(interrupt)
+        yield* Scope.close(scope, Exit.void)
+        assert.deepStrictEqual(detached, [{ sessionId: mirror.key }])
+      })
+    ))
+
   for (const kind of ["page", "iframe", "service_worker", "shared_worker"] as const) {
     it.effect(`tracks the largest held response limit and disables it on release for a ${kind}`, () =>
       Effect.gen(function*() {
