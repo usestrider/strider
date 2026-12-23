@@ -11,6 +11,12 @@ const expires = "Expires=Wed, 21 Oct 2037 07:28:00 GMT"
 
 // Node writes a flat list of names and values as it is: each repeat a field of its own, in the case given
 const handler: http.RequestListener = (request, response) => {
+  if (request.url === "/framing") {
+    const port = (request.socket.localPort ?? 0).toString()
+    response.writeHead(200, ["Content-Type", "text/html"])
+    response.end(`<title>framing</title><iframe src="http://localhost:${port}/cookies"></iframe>`)
+    return
+  }
   if (request.url === "/cookies") {
     response.writeHead(200, ["Content-Type", "text/html", "Set-Cookie", `a=b; ${expires}`, "Set-Cookie", "c=d"])
   } else {
@@ -44,6 +50,24 @@ export const repeatedHeaders = (
           const page = yield* Browser.newPage()
           const response = yield* NetworkResponse.next(page, { url: `${origin}/cookies` })
           yield* page.goto(`${origin}/cookies`)
+          const received = yield* response
+          assert.strictEqual(received.headers["set-cookie"], `a=b; ${expires}\nc=d`)
+          assert.deepStrictEqual(
+            received.headerFields.filter((field) => field.name.toLowerCase() === "set-cookie").map((field) =>
+              field.value
+            ),
+            [`a=b; ${expires}`, "c=d"]
+          )
+        }).pipe(Effect.scoped))
+
+      // A cross-site frame runs in a process of its own on Chromium, whose target attaches while its document loads
+      it.effect("reads two Set-Cookie fields of a cross-site frame's document", () =>
+        Effect.gen(function*() {
+          const origin = yield* serve
+          const crossSite = origin.replace("127.0.0.1", "localhost")
+          const page = yield* Browser.newPage()
+          const response = yield* NetworkResponse.next(page, { url: `${crossSite}/cookies` })
+          yield* page.goto(`${origin}/framing`)
           const received = yield* response
           assert.strictEqual(received.headers["set-cookie"], `a=b; ${expires}\nc=d`)
           assert.deepStrictEqual(

@@ -8821,6 +8821,91 @@ describe("CdpAdapter headers of a document response", () => {
       }).pipe(Effect.scoped))
   }
 
+  // A cross-site frame's document as Chromium 155 sent it: the request and response on the parent's session, then the
+  // frame's target attaches, and its ExtraInfo, commit and load's end come on the frame's own session
+  it.effect("gives a document both Set-Cookie fields when its ExtraInfo comes on the frame's new session", () =>
+    Effect.gen(function*() {
+      const expires = "Expires=Wed, 21 Oct 2037 07:28:00 GMT"
+      const { facts, page, state, target: parent } = yield* withPage()
+      const frame = Tree.addFrame(state, "C1", state.frames.get("T1")!, parent)
+      const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
+      const on = (target: State.TargetEntry) => (method: string, params: unknown) =>
+        handlers.apply(method, params, { state, target, received: 0 })
+      const onParent = on(parent)
+      onParent("Page.frameStartedNavigating", {
+        frameId: "C1",
+        url,
+        loaderId: "L1",
+        navigationType: "differentDocument"
+      })
+      onParent("Network.requestWillBeSent", {
+        ...sent(url),
+        frameId: "C1",
+        requestId: "L1",
+        documentURL: url,
+        initiator: { type: "other" },
+        type: "Document"
+      })
+      onParent("Network.responseReceived", {
+        ...landed,
+        frameId: "C1",
+        requestId: "L1",
+        type: "Document",
+        response: { ...landed.response, url, headers: { "Content-Type": "text/html" }, mimeType: "text/html" }
+      })
+      const child: State.TargetEntry = {
+        ...parent,
+        kind: "iframe",
+        targetId: "C1",
+        session: { ...session, key: "S2" as Protocol.SessionKey },
+        page,
+        frame
+      }
+      state.targets.set(child.session, child)
+      state.targetsById.set(child.targetId, child)
+      frame.owner = child
+      Network.handOver(state, frame)
+      const onChild = on(child)
+      onChild("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "L1" })
+      onChild("Network.responseReceivedExtraInfo", {
+        ...received(200, {}),
+        headers: { "Content-Type": "text/html", "Set-Cookie": `a=b; ${expires}\nc=d` },
+        headersText:
+          `HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: a=b; ${expires}\r\nSet-Cookie: c=d\r\n\r\n`,
+        requestId: "L1"
+      })
+      onChild("Page.frameNavigated", {
+        frame: {
+          id: "C1",
+          parentId: "T1",
+          loaderId: "L1",
+          url,
+          domainAndRegistry: "",
+          securityOrigin: origin,
+          mimeType: "text/html",
+          secureContextType: "InsecureScheme",
+          crossOriginIsolatedContextType: "NotIsolated",
+          gatedAPIFeatures: []
+        },
+        type: "Navigation"
+      })
+      onChild("Network.loadingFinished", finished)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), [
+        "ResponseReceived",
+        "DocumentCommitted",
+        "NavigationEnded",
+        "RequestFinished"
+      ])
+      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], `a=b; ${expires}\nc=d`)
+      assert.deepStrictEqual(
+        responses(facts)[0]!.headerFields.filter((field) => field.name.toLowerCase() === "set-cookie").map((field) =>
+          field.value
+        ),
+        [`a=b; ${expires}`, "c=d"]
+      )
+    }).pipe(Effect.scoped))
+
   const redirectedDocument = Effect.fnUntraced(function*() {
     const { facts, state, target } = yield* withPage()
     const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
