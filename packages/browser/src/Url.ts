@@ -165,7 +165,9 @@ export type Pattern = typeof Pattern.Type
  *   that round trip. A string pattern can pause fewer: a glob, an exact URL, or the fixed start of a `URLPattern`
  *   string, up to its first `:name` or other variable part (and the `/` before an optional group, such as
  *   `/:id?`, which it leaves out, unless that `/` starts the path), or up to a `*` in the part of a `baseURL` it was
- *   joined to, so it can still pause some requests it doesn't match.
+ *   joined to, so it can still pause some requests it doesn't match. A pattern whose scheme isn't one of the web's
+ *   own, such as `resource:`, and that has no fixed, non-empty host pauses under the scheme alone:
+ *   `resource:/assets/:id` pauses every `resource:` request, and the route then picks those under `/assets/`.
  *
  * **Example** (Routing with a `RegExp` and a case-insensitive `URLPattern`)
  *

@@ -181,7 +181,9 @@ const blockMedia = Effect.fn("blockMedia")(function*(page: Page.Page) {
   leaves out the `/` before an optional group, such as `/:id?`, unless that `/` starts the path). It also stops
   before a `%`, a character a URL would encode, or a `*` in the part of the
   [`baseURL`](/docs/pages/contexts#a-base-url) it was joined to: `https://example.org/my%20files/:id` pauses the
-  URLs under `https://example.org/my`.
+  URLs under `https://example.org/my`. A URL whose scheme isn't one of the web's own, such as `resource:`, pauses
+  under the scheme alone when its pattern has no fixed, non-empty host: `resource:/assets/:id` pauses every
+  `resource:` request, and the route then picks those under `/assets/`.
 - A `RegExp`'s `g` and `y` flags are dropped, so each URL is tested from its start.
 - Neither is joined to the context's [`baseURL`](/docs/pages/contexts#a-base-url), as a relative string pattern is.
 

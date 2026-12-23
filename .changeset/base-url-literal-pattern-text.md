@@ -10,4 +10,5 @@ filters, and a route asks the browser to pause the requests that form covers. An
 is kept, a named pattern joined to an IPv6 base compiles, and a relative pattern with no `*` or `:name` of its own
 matches the URL `goto` resolves the same text to, leaving out the base's username and password, which a request's
 URL never carries. A route whose `URLPattern` has an optional group after a path segment, such as `/api/:id?`, now pauses `/api` too, also when the group's name has letters outside ASCII, as in `/api/:café?`. Percent-encoded dot segments in a relative glob or `URLPattern` (`%2e%2e`, `.%2e`, `%2e.`, `%2e`) resolve as `..` and `.`
-do, as they do in a link.
+do, as they do in a link. A route on a URL without an authority, such as `resource:/assets/:id`, matches its requests
+again.
