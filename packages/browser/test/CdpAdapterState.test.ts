@@ -40,6 +40,8 @@ import * as Targets from "../src/internal/cdpAdapter/targets.ts"
 import * as Tree from "../src/internal/cdpAdapter/tree.ts"
 import * as CdpWire from "../src/internal/cdpWire.ts"
 import * as Cleanup from "../src/internal/declarationCleanup.ts"
+import * as Fold from "../src/internal/fold.ts"
+import * as Handles from "../src/internal/handles.ts"
 import * as Handoff from "../src/internal/handoff.ts"
 import * as HeaderFields from "../src/internal/headerFields.ts"
 import * as Ingestion from "../src/internal/ingestion.ts"
@@ -48,8 +50,10 @@ import * as Groups from "../src/internal/objectGroups.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Retired from "../src/internal/retired.ts"
+import type * as Runtime from "../src/internal/runtime.ts"
 import * as Serialization from "../src/internal/serialization.ts"
 import * as Request from "../src/NetworkRequest.ts"
+import type * as Page from "../src/Page.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import * as Target from "../src/Target.ts"
 import * as Url from "../src/Url.ts"
@@ -9386,6 +9390,61 @@ describe("CDP request attribution snapshots", () => {
         detach(worker)
         yield* state.buffer.flush
         assert.lengthOf(snapshots(), 1, "later Network events and detach cannot publish the pause again")
+        if (running) {
+          // At connect the pause named the page. The request event identified the worker that then detached.
+          const fold = yield* Fold.make({ release: () => Effect.void })
+          yield* fold.sink({
+            _tag: "UserContextAdded",
+            context: page.context.id,
+            isDefault: true,
+            requestTiming: true,
+            requestSizes: true
+          })
+          yield* fold.sink({
+            _tag: "PageAdded",
+            page: page.id,
+            context: page.context.id,
+            kind: "tab",
+            origin: { _tag: "Created" },
+            url: "about:blank" as Url.Url
+          })
+          yield* fold.sink({
+            _tag: "RealmAdded",
+            realm: realm.id,
+            origin,
+            kind: {
+              _tag: "Worker",
+              worker: { _tag: "Dedicated", owner: Option.none() },
+              url: `${origin}/worker.js` as Url.Url,
+              page: Option.some(page.id),
+              context: Option.some(page.context.id)
+            }
+          })
+          for (const fact of facts) yield* fold.sink(fact)
+          const observed = {} as Page.ObservedPage
+          Handles.registerPage(observed, {
+            runtime: { model: { ...fold, adapter: { info: { protocol: "cdp" } } } } as unknown as Runtime.Runtime,
+            entry: Option.getOrThrow(fold.page(page.id)),
+            grant: Option.none()
+          })
+          const paused = snapshots()[0]!
+          const reported = Option.getOrThrow(fold.hop(paused.hop)).request
+          assert.strictEqual(reported.initiator._tag, "Worker")
+          const reasons = (request: Request.NetworkRequest) =>
+            Effect.all([
+              Request.timing(observed, request).pipe(Effect.result),
+              Request.sizes(observed, request).pipe(Effect.result),
+              Request.failure(observed, request).pipe(Effect.result)
+            ]).pipe(Effect.map((results) =>
+              results.map((result) =>
+                result._tag === "Failure" && result.failure.reason._tag === "RequestUnavailable"
+                  ? result.failure.reason.why :
+                  result._tag
+              )
+            ))
+          assert.deepStrictEqual(yield* reasons(reported), ["ownerLost", "ownerLost", "ownerLost"])
+          assert.deepStrictEqual(yield* reasons(paused), ["ownerLost", "ownerLost", "ownerLost"])
+        }
       }).pipe(onTestClock, Effect.scoped))
   }
 

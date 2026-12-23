@@ -4216,10 +4216,14 @@ describe("Chromium route requests in native reads", () => {
           const redirectReported = yield* NetworkRequest.next(page, { url: redirectUrl })
           const finalReported = yield* NetworkRequest.next(page, { url: finalUrl })
           yield* send({
+            method: "Page.frameStartedNavigating",
+            params: { frameId, url: redirectUrl, loaderId: networkId, navigationType: "differentDocument" }
+          } as never)
+          yield* send({
             method: "Network.requestWillBeSent",
             params: {
               requestId: networkId,
-              loaderId: "initial",
+              loaderId: networkId,
               documentURL: `${origin}/start`,
               request: {
                 url: redirectUrl,
@@ -4232,9 +4236,9 @@ describe("Chromium route requests in native reads", () => {
               },
               timestamp: 206.995,
               wallTime: 1795492805.07,
-              initiator: { type: "script" },
+              initiator: { type: "other" },
               redirectHasExtraInfo: false,
-              type: "Fetch",
+              type: "Document",
               frameId,
               hasUserGesture: false
             }
@@ -4252,7 +4256,7 @@ describe("Chromium route requests in native reads", () => {
                 referrerPolicy: "strict-origin-when-cross-origin"
               },
               frameId,
-              resourceType: "Fetch",
+              resourceType: "Document",
               networkId
             }
           } as never)
@@ -4269,7 +4273,7 @@ describe("Chromium route requests in native reads", () => {
                 referrerPolicy: "strict-origin-when-cross-origin"
               },
               frameId,
-              resourceType: "Fetch",
+              resourceType: "Document",
               networkId,
               redirectedRequestId: "interception-job-9.0"
             }
@@ -4278,7 +4282,7 @@ describe("Chromium route requests in native reads", () => {
             method: "Network.requestWillBeSent",
             params: {
               requestId: networkId,
-              loaderId: "initial",
+              loaderId: networkId,
               documentURL: `${origin}/start`,
               request: {
                 url: finalUrl,
@@ -4291,7 +4295,7 @@ describe("Chromium route requests in native reads", () => {
               },
               timestamp: 206.996,
               wallTime: 1795492805.071,
-              initiator: { type: "script" },
+              initiator: { type: "other" },
               redirectHasExtraInfo: false,
               redirectResponse: {
                 url: redirectUrl,
@@ -4305,7 +4309,7 @@ describe("Chromium route requests in native reads", () => {
                 encodedDataLength: 0,
                 securityState: "unknown"
               },
-              type: "Fetch",
+              type: "Document",
               frameId,
               hasUserGesture: false
             }
@@ -4324,13 +4328,13 @@ describe("Chromium route requests in native reads", () => {
             method: "Network.responseReceived",
             params: {
               requestId: networkId,
-              loaderId: "initial",
+              loaderId: networkId,
               timestamp: 206.997,
-              type: "Fetch",
+              type: "Document",
               response: {
                 url: finalUrl,
-                status: 200,
-                statusText: "OK",
+                status: 302,
+                statusText: "Found",
                 headers: { "content-type": "text/plain; charset=utf-8" },
                 mimeType: "text/plain",
                 charset: "utf-8",
@@ -4343,9 +4347,21 @@ describe("Chromium route requests in native reads", () => {
               frameId
             }
           } as never)
+          // The terminal 302 has no Location. The document commits at its URL.
+          yield* send({
+            method: "Page.frameNavigated",
+            params: {
+              frame: { id: frameId, loaderId: networkId, url: finalUrl, securityOrigin: origin, mimeType: "text/html" },
+              type: "Navigation"
+            }
+          } as never)
           yield* send({
             method: "Network.loadingFinished",
             params: { requestId: networkId, timestamp: 206.998, encodedDataLength: 2 }
+          } as never)
+          yield* send({
+            method: "Page.lifecycleEvent",
+            params: { frameId, loaderId: networkId, name: "load", timestamp: 207 }
           } as never)
           yield* barrier
           const first = yield* redirectReported
@@ -4384,9 +4400,10 @@ describe("Chromium route requests in native reads", () => {
             { value: Option.some(first.hop) },
             "from"
           )
+          assert.deepStrictEqual(yield* links.to(reported), Option.none(), "committed document")
           assert.deepStrictEqual(
             summary(yield* Effect.exit(links.to(paused))),
-            summary(yield* Effect.exit(links.to(reported))),
+            { value: Option.none() },
             "to"
           )
           // A decoded copy of the request event's object holds no live observation, and stays refused.
