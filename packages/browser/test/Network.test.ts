@@ -42,6 +42,14 @@ describe("A URLPattern route's intercept", () => {
     assert.isTrue(Declarations.glob(intercept).test(url), intercept)
   })
 
+  it("covers a matching URL without an authority when the pattern writes an empty one", () => {
+    const resolved = BaseUrl.resolve("resource:///assets/:id", undefined)
+    const url = "resource:/assets/x"
+    assert.isTrue(UrlPattern.compileMatcher(resolved.matcher)(url))
+    const intercept = Routes.covering(resolved)
+    assert.isTrue(Declarations.glob(intercept).test(url), intercept)
+  })
+
   it("pauses a request when an escaped query delimiter follows the host", () => {
     const resolved = BaseUrl.resolve("https://h.example\\?items/by/:id", undefined)
     const url = "https://h.example/?items/by/7"
@@ -117,6 +125,11 @@ describe("A URLPattern route's intercept", () => {
         ["https://:tenant.example.com/x/:y", "https://*"],
         // Without a scheme it is an exact string, which no request's URL is
         [":scheme://example.com/:x", "*"],
+        // A special scheme's URLs always have `//`, even with an empty host
+        ["file:///tmp/:id", "file:///tmp/*"],
+        // Another scheme has `//` only with a host, so without a fixed one it keeps only the scheme and its colon
+        ["chrome-extension://abc/:id", "chrome-extension://abc/*"],
+        ["resource:///assets/:id", "resource:*"],
         // One with a character a URL would encode is cut before it
         ["https://example.com/café/:id", "https://example.com/caf*"],
         // Globs and URLs are passed as they are
