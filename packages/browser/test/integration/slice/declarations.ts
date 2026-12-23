@@ -5502,6 +5502,80 @@ export const declarations = (
           assert(Math.abs(backward[0]! - backward[1]!) < 5, `backward offsets: ${backward}`)
         })), timeout)
 
+      it.effect("keeps the performance prototype's receiver and constructor checks under the clock", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const read = page.evaluateInMainWorld(() => {
+            const getter = Object.getOwnPropertyDescriptor(Performance.prototype, "timeOrigin")!.get!
+            return [Performance.prototype.now, getter].map((member) =>
+              [() =>
+                Reflect.apply(member, {}, []), () =>
+                Reflect.construct(member, [])].map((call) => {
+                  try {
+                    call()
+                    return "accepted"
+                  } catch (error) {
+                    return (error as Error).name
+                  }
+                })
+            )
+          })
+          const native = yield* read
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          assert.deepStrictEqual(yield* read, native)
+        })), timeout)
+
+      it.effect("installs the controlled clock over a page's own performance readings", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.evaluateInMainWorld(() => {
+            performance.now = () => 42
+            Object.defineProperty(performance, "timeOrigin", { configurable: true, value: 17 })
+          })
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.clock.adjust(10)
+          assert.deepStrictEqual(
+            yield* page.evaluateInMainWorld(() => [performance.now(), performance.timeOrigin]),
+            [10, 1000]
+          )
+        })), timeout)
+
+      it.effect("keeps the running clock when the page replaces window.performance", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          const elapsed = yield* page.evaluateInMainWorld(() => {
+            const descriptor = Object.getOwnPropertyDescriptor(window, "performance")!
+            const start = Date.now()
+            Object.defineProperty(window, "performance", {
+              configurable: true,
+              value: {
+                now: () =>
+                  0
+              }
+            })
+            try {
+              return Date.now() - start
+            } finally {
+              Object.defineProperty(window, "performance", descriptor)
+            }
+          })
+          assert(elapsed >= 0)
+        })), timeout)
+
+      it.effect("installs the clock in a page that has removed the Performance constructor", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.deleteProperty(window, "Performance")
+          })
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          assert.deepStrictEqual(
+            yield* page.evaluateInMainWorld(() => [Date.now(), performance.now(), performance.timeOrigin]),
+            [1000, 0, 1000]
+          )
+        })), timeout)
+
       it.effect("keeps a running clock in a frame whose blank first document is replaced", () =>
         Effect.scoped(Effect.gen(function*() {
           const page = yield* SharedContext.newPage
@@ -5509,6 +5583,8 @@ export const declarations = (
           yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
           yield* page.evaluateInMainWorld(() => {
             Reflect.set(window, "__realWall", Date.now.bind(Date))
+            Reflect.set(window, "__realFrame", requestAnimationFrame)
+            Reflect.set(window, "__realPerformanceNow", Performance.prototype.now)
           })
           yield* page.clock.install({ mode: "offset", by: 0 })
           // A frame's first, blank document, whose address Firefox reads as "", lives 20 ms after the clock starts in
@@ -5535,6 +5611,27 @@ export const declarations = (
             return [Date.now() - realWall(), frame.Date.now() - realWall(), frame.performance.now()]
           })
           assert(Math.abs(parentWall! - frameWall!) < 5, `parent and frame offsets: ${parentWall}, ${frameWall}`)
+          const [stamp, earliest] = yield* page.evaluateInMainWorld(async () => {
+            const child = Reflect.get(window, "__child") as HTMLIFrameElement
+            const frame = child.contentWindow!
+            const realFrame = Reflect.get(window, "__realFrame") as typeof requestAnimationFrame
+            const realNow = Reflect.get(window, "__realPerformanceNow") as () => number
+            // Sampling the native clock second gives a lower bound for the difference between timelines.
+            const shift = frame.performance.now() - realNow.call(frame.performance)
+            // The two callbacks share a render. The clock can clamp the timestamp to now at delivery.
+            const native = new Promise<number>((resolve) => {
+              realFrame.call(frame, (at) =>
+                resolve(Math.min(at + shift, frame.performance.now())))
+            })
+            const controlled = new Promise<number>((resolve) => {
+              frame.requestAnimationFrame(resolve)
+            })
+            return Promise.all([controlled, native])
+          })
+          assert(
+            stamp !== undefined && earliest !== undefined && stamp + 0.000001 >= earliest,
+            `frame timestamp ${stamp} precedes its time on the performance timeline ${earliest}`
+          )
           yield* page.clock.adjust(1000)
           const moved = yield* page.evaluateInMainWorld(() => {
             const child = Reflect.get(window, "__child") as HTMLIFrameElement
