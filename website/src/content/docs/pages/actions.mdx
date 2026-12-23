@@ -145,10 +145,10 @@ const closePanel = Effect.fn("closePanel")(function*(page: Page.Page) {
 })
 ```
 
-On Firefox and stock WebKit, `fill` also fails with `BackendFailure` (`method: "insertText"`) when the page's
-editing command reports that it inserted nothing; a canceled `beforeinput` isn't a failure while the page stays open. Chromium's command
-reports nothing, and stock WebKit's can report an insertion into an element that took none, such as one a
-`beforeinput` handler made uneditable, so there such a fill succeeds with the element unchanged.
+`fill` also fails with `BackendFailure` (`method: "insertText"`) when none of its text went in because the element
+stopped taking it, as when the page replaces the field or makes it read-only as it takes focus. The page canceling
+`beforeinput` to write the text itself isn't a failure. Locate the field the page settles on, or wait for the page
+to be ready for it, before filling.
 
 An action sends its input at most once. If it fails after the input may have reached the page, the error's
 [`diagnostics.dispatch`](/docs/errors#diagnostics) says so.

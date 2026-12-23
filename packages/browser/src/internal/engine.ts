@@ -207,7 +207,12 @@ export type Action =
   | { readonly _tag: "SelectText" }
   | { readonly _tag: "Blur" }
   | { readonly _tag: "Scroll" }
-  | { readonly _tag: "Fill"; readonly value: string }
+  | {
+    readonly _tag: "Fill"
+    readonly value: string
+    /** Names the watch to keep on a field a native insertion fills, which `insertionRead` answers from. */
+    readonly watch?: string
+  }
   | { readonly _tag: "Select"; readonly choices: ReadonlyArray<Choice> }
   | { readonly _tag: "Checked" }
   | { readonly _tag: "FileInput" }
@@ -524,7 +529,19 @@ export type Request =
    * Inserts text with the editing command in this document's focused element, after a cancelable `beforeinput`
    * when `beforeInput` is set; answers `InFrame` when the focus is in a frame's document instead.
    */
-  | { readonly op: "insert"; readonly text: string; readonly beforeInput: boolean }
+  | {
+    readonly op: "insert"
+    readonly text: string
+    readonly beforeInput: boolean
+    /** For a fill: answer that nothing was inserted when the element is unchanged and can't take text. */
+    readonly fill?: boolean
+  }
+  /**
+   * Answers what the watch of a native fill saw of its insertion: `insertionWait`, sent ahead of the text, once the
+   * page gets an `input` event, and `insertionRead`, sent after it, at once, which removes the watch.
+   */
+  | { readonly op: "insertionWait"; readonly watch: string }
+  | { readonly op: "insertionRead"; readonly watch: string }
   | { readonly op: "read"; readonly steps: ReadonlyArray<Step>; readonly read: Read }
   /**
    * The one match, named by the first of the queries a person would write that finds only it in this document:
@@ -809,6 +826,7 @@ export const Response = Schema.Union([
    * and otherwise whether the editing command inserted the text.
    */
   Schema.TaggedStruct("Inserted", { inserted: Schema.Boolean, declined: Schema.Boolean }),
+  Schema.TaggedStruct("Insertion", { nothing: Schema.Boolean }),
   /** The focused element is the `index`th of the document's frames, in the order a `"iframe, frame"` query finds them. */
   Schema.TaggedStruct("InFrame", { index: Schema.Number }),
   Schema.TaggedStruct("FillGuard", {
@@ -6109,6 +6127,86 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
   }
 
+  const fieldContents = (element: Element): string =>
+    element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement
+      ? element.value
+      : dom.textContent(element) ?? ""
+
+  /**
+   * Watches what an insertion into `target` does, stopping no event. `nothing` says that none of the text went in:
+   * the content is as it was and isn't the text already, the focus is nowhere that takes text, and the page didn't
+   * cancel `beforeinput`. An `input` event calls `onTaken`: any one for a native insertion, and only one that finds
+   * the content changed for the editing command, which WebKit follows with `input` even when nothing went in. The
+   * command also always dispatches `beforeinput` first, so one that never got here may have been canceled.
+   */
+  const watchInsertion = (target: Element, text: string, command: boolean, onTaken?: () => void) => {
+    const before = fieldContents(target)
+    const beforeInputs: Array<Event> = []
+    let taken = false
+    const canceled = (): boolean => beforeInputs.some((event) => defaultPrevented(event))
+    const note = (event: Event) => {
+      if (!event.isTrusted) return
+      if (readEventType(event) === "beforeinput") {
+        if (!beforeInputs.includes(event)) beforeInputs.push(event)
+      } else if (!canceled() && (!command || fieldContents(target) !== before)) {
+        taken = true
+        onTaken?.()
+      }
+    }
+    listen("beforeinput", note, true)
+    listen("input", note, true)
+    keptWindow?.observe((_, event) => note(event))
+    return {
+      taken: () => taken,
+      nothing: (): boolean =>
+        !taken && !canceled() && (!command || beforeInputs.length > 0) && before !== text &&
+        fieldContents(target) === before && !dom.queryCommandEnabled(document, "insertText"),
+      remove: () => {
+        keptWindow?.observe(null)
+        unlisten("beforeinput", note, true)
+        unlisten("input", note, true)
+      }
+    }
+  }
+
+  // The watch on the field a native insertion is filling, armed by the round that selects its contents, before the
+  // page reacts to the focus
+  let insertionWatch: {
+    readonly id: string
+    readonly seen: ReturnType<typeof watchInsertion>
+    answer: ((response: Response) => void) | null
+  } | null = null
+  const endInsertion = (nothing: boolean): Response => {
+    const response: Response = { _tag: "Insertion", nothing }
+    insertionWatch?.seen.remove()
+    insertionWatch?.answer?.(response)
+    insertionWatch = null
+    return response
+  }
+  const startInsertion = (id: string, target: Element, text: string) => {
+    endInsertion(false)
+    insertionWatch = {
+      id,
+      seen: watchInsertion(target, text, false, () => {
+        // Kept until it is asked: the wait may not have arrived yet
+        if (insertionWatch?.answer !== null) endInsertion(false)
+      }),
+      answer: null
+    }
+  }
+  const insertionWait = (id: string): Response | Promise<Response> => {
+    const watch = insertionWatch
+    if (watch?.id !== id) return { _tag: "Insertion", nothing: false }
+    if (watch.seen.taken()) return endInsertion(false)
+    return new Promise((resolve) => {
+      watch.answer = resolve
+    })
+  }
+  const insertionRead = (id: string): Response =>
+    insertionWatch?.id === id
+      ? endInsertion(insertionWatch.seen.nothing())
+      : { _tag: "Insertion", nothing: false }
+
   /**
    * Inserts text where the focus is, with the document's editing command, which sends no key events: the
    * engine's own `execCommand`, taken from `Document.prototype` at install, so a page's replacement isn't called.
@@ -6116,7 +6214,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * other browsers do, and a page that cancels it gets nothing inserted. An armed fill guard checks the target here,
    * before anything is dispatched.
    */
-  const insert = (text: string, beforeInput: boolean): Response => {
+  const insert = (text: string, beforeInput: boolean, fill: boolean): Response => {
     const active = deepActive()
     const guard = fillGuard
     // An armed guard, in an ancestor document too, decides before anything goes further or is dispatched
@@ -6145,6 +6243,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
     }
     if (guard !== null) guard.begin()
+    // A guarded fill is judged by its guard
+    const seen = fill && guard === null && active !== null
+      ? watchInsertion(active, text, !beforeInput)
+      : undefined
     const undoBefore = guard !== null && !beforeInput && dom.queryCommandEnabled(document, "undo")
     const inserted = guard !== null && !beforeInput && keptWindow?.early !== true
       ? withStopImmediateObservation(
@@ -6155,11 +6257,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         () => dom.execCommand(document, "insertText", false, text)
       )
       : dom.execCommand(document, "insertText", false, text)
+    // The command also answers true where the page's `beforeinput` handler left the text nowhere to go
+    const nothing = inserted && seen !== undefined && seen.nothing()
+    seen?.remove()
     // WebKit's command dispatches `beforeinput` itself, where the guard or the page may stop the text, and answers true
     // all the same
     const stopped = guard !== null &&
       (guard.blocked !== null || (inserted && !beforeInput && guard.canceled(undoBefore)))
-    return { _tag: "Inserted", inserted: inserted && !stopped, declined: stopped }
+    return { _tag: "Inserted", inserted: inserted && !stopped && !nothing, declined: stopped }
   }
 
   // Actions
@@ -6711,7 +6816,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
             const selected = recheckFill()
             if (selected !== undefined) return selected
             const miss = focusMiss(field, shown)
-            return miss === null ? { ...answer, fill: "type" } : focusMissed(field, miss)
+            if (miss !== null) return focusMissed(field, miss)
+            if (action.watch !== undefined) startInsertion(action.watch, field, action.value)
+            return { ...answer, fill: "type" }
           }
           const candidate = fillCandidate(field, action.value)
           if (candidate === undefined) {
@@ -6731,13 +6838,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         if (selected !== undefined) return selected
         const miss = focusMiss(field, shown)
         if (miss !== null) return focusMissed(field, miss)
-        return {
-          ...answer,
-          fill: dom.designMode(document) === "on" &&
-              !(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) ?
-            "guarded" :
-            "type"
-        }
+        const fill = dom.designMode(document) === "on" &&
+            !(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)
+          ? "guarded"
+          : "type"
+        if (fill === "type" && action.watch !== undefined) startInsertion(action.watch, field, action.value)
+        return { ...answer, fill }
       }
       case "Select": {
         const select = controlTarget(element) as HTMLSelectElement
@@ -8768,7 +8874,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         case "fillWatch":
           return JSON.stringify(await watchFill() satisfies Response)
         case "insert":
-          return JSON.stringify(insert(request.text, request.beforeInput) satisfies Response)
+          return JSON.stringify(insert(request.text, request.beforeInput, request.fill === true) satisfies Response)
+        case "insertionWait":
+          return JSON.stringify(await insertionWait(request.watch) satisfies Response)
+        case "insertionRead":
+          return JSON.stringify(insertionRead(request.watch) satisfies Response)
         case "disarm": {
           const guarded = disarm(request.guard)
           return JSON.stringify(

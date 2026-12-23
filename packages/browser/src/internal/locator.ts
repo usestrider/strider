@@ -2111,7 +2111,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         const events: ReadonlyArray<Adapter.InputEvent> = text === ""
           ? Input.press(this.owner.page.inputState, Keys.definition("Delete")!)
           : [{ _tag: "InsertText", text }]
-        return ready.fill === "guarded" ? io.guardFill(events) : Effect.as(io.send(events), "done" as const)
+        return ready.fill === "guarded" ? io.guardFill(events) : Effect.as(io.sendFill(events), "done" as const)
       },
       { redacted: Redacted.isRedacted(value) }
     )
@@ -2269,6 +2269,64 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         ),
       { attributes: extra.attributes, checkAlso }
     )
+  }
+
+  /**
+   * Sends a native insertion into a watched field, and fails when none of its text went in. A wait goes with it,
+   * which the field's `input` event answers, so a fill that works waits on no further round trip; only one without
+   * that answer asks what became of the text. Where the page can't be asked, as when its document ended, the fill
+   * stands.
+   */
+  private sendWatched(
+    operation: string,
+    document: Target.DocumentId,
+    watch: string,
+    record: Operation.Record,
+    events: ReadonlyArray<Adapter.InputEvent>,
+    send: (
+      events: ReadonlyArray<Adapter.InputEvent>,
+      lands: ReadonlyArray<Target.NavigableId>,
+      more: boolean,
+      taken: Effect.Effect<boolean, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
+    ) => Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>,
+    answered: () => void
+  ) {
+    const owner = this.owner
+    return Effect.gen({ self: this }, function*() {
+      const ask = (op: "insertionWait" | "insertionRead") =>
+        Runtime.sendToDocument(owner.runtime, owner.page, document, { op, watch }, record.id, false).pipe(
+          Effect.map((response) =>
+            Option.isSome(response) && response.value._tag === "Insertion" && response.value.nothing
+          ),
+          Effect.orElseSucceed(() => false)
+        )
+      const wait = yield* Effect.forkChild(ask("insertionWait"), { startImmediately: true })
+      const taken = Effect.gen({ self: this }, function*() {
+        // The wait's answer leaves the page before the insertion's own, and its fiber may need a few turns to take
+        // it in. Falling short costs one message more, never the answer
+        for (let turn = 0; turn < 8 && wait.pollUnsafe() === undefined; turn++) yield* Effect.yieldNow
+        const early = wait.pollUnsafe()
+        const nothing = early === undefined
+          ? yield* Effect.raceFirst(
+            ask("insertionRead"),
+            Effect.as(Runtime.promptBlocked(owner.page).pipe(Effect.ignore), false)
+          )
+          : Exit.isSuccess(early) && early.value
+        answered()
+        if (!nothing) return true
+        return yield* Effect.fail(this.error(
+          operation,
+          new Reason.BackendFailure({
+            kind: "Rejected",
+            method: "insertText",
+            hint: "Nothing was inserted: the element stopped taking text before the text reached it"
+          }),
+          record.id,
+          record.dispatch
+        ))
+      })
+      yield* send(events, [], false, taken).pipe(Effect.ensuring(Fiber.interrupt(wait)))
+    })
   }
 
   /** Brackets a design-mode insertion, including interruption while its guard is being installed. */
@@ -3057,6 +3115,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
          * have reached the page, and returns that timeout, for `perform`'s own waits at the deadline to fail with.
          */
         readonly unconfirmed: (hint: string) => () => Deadline.Timeout
+        /** Sends a fill's text, failing when none of it went in, where the round left a watch on the field. */
+        readonly sendFill: (
+          events: ReadonlyArray<Adapter.InputEvent>
+        ) => Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
         /** Sends a fill's input with a guard on its target, which stops it when the focus or selection left. */
         readonly guardFill: (
           events: ReadonlyArray<Adapter.InputEvent>
@@ -3130,6 +3192,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               // The guard a round arms takes an id unique to this attempt, so only this attempt's removal takes it down
               action: action._tag === "Point" && action.guard
                 ? { ...action, guardId, ...(verdict === undefined ? {} : { verdict }) }
+                // A native insertion answers nothing of where its text went, so the field is watched for it
+                : action._tag === "Fill" && apply && action.value !== "" &&
+                    owner.runtime.model.adapter.textInsertion === "native"
+                ? { ...action, watch: guardId }
                 : action,
               apply,
               ...(sample ? { sample: true } : {}),
@@ -3310,7 +3376,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                     owner.page,
                     inserted.value.text,
                     inserted.value.beforeInput,
-                    id
+                    id,
+                    action._tag === "Fill"
                   ).pipe(
                     Effect.mapError((failure) => this.sendFailure(operation, failure, record)),
                     // A fill that left the focus where the text can't go would otherwise succeed with the element
@@ -3323,8 +3390,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                           kind: "Rejected",
                           method: "insertText",
                           hint:
-                            "The page's editing command inserted nothing: the focus wasn't in an editable element " +
-                            "when the text was inserted"
+                            "The page's editing command inserted nothing: the focus wasn't in an editable element, or the " +
+                            "element stopped taking text, when the text was inserted"
                         }),
                         id,
                         record.dispatch
@@ -3445,6 +3512,25 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 Effect.ignore,
                 Effect.forkIn(owner.runtime.model.scope, { startImmediately: true })
               )
+            // The document whose field is watched for a native fill's text, until the watch is read
+            let watchedDoc: Target.DocumentId | undefined
+            const unwatchDetached = Effect.suspend(() => {
+              const document = watchedDoc
+              watchedDoc = undefined
+              return document === undefined
+                ? Effect.void
+                : Runtime.releaseInDocument(
+                  owner.runtime,
+                  document,
+                  { op: "insertionRead", watch: guardId },
+                  id
+                ).pipe(
+                  Operation.detached,
+                  Effect.ignore,
+                  Effect.forkIn(owner.runtime.model.scope, { startImmediately: true }),
+                  Effect.asVoid
+                )
+            })
             const disarmStrayDetached = (
               other: { readonly frame: Target.NavigableId; readonly document: Target.DocumentId }
             ) =>
@@ -3625,6 +3711,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 return "again" as const
               }
               armedFrame = sourceFrameOf(answer.routed)
+              if (
+                apply && action._tag === "Fill" && answer.response._tag === "Ready" &&
+                answer.response.fill === "type" &&
+                action.value !== "" && owner.runtime.model.adapter.textInsertion === "native"
+              ) {
+                watchedDoc = answer.routed.document
+              }
               const again = yield* settle(answer).pipe(
                 // A guard the round armed comes off when the point outside its frame wasn't ready
                 Effect.tap((ready) =>
@@ -3663,6 +3756,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   id
                 )
                 if (focused !== "focused") {
+                  yield* unwatchDetached
                   if (focused !== "moved") navigatingFrame = focused.frame
                   return "again" as const
                 }
@@ -3676,6 +3770,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 local: again.value.local,
                 armOthers: (destinationFrame) => armOthers(again.value.routed.document, sourceFrame, destinationFrame),
                 disarm: disarmBeforeRetry(sourceFrame),
+                sendFill: (events) =>
+                  watchedDoc === undefined
+                    ? send(again.value)(events)
+                    : this.sendWatched(operation, watchedDoc, guardId, record, events, send(again.value), () => {
+                      watchedDoc = undefined
+                    }),
                 disarmSent: this.disarmSent(
                   again.value.routed.document,
                   sourceFrame,
@@ -3733,6 +3833,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 const doc = armedDoc
                 armedDoc = undefined
                 const others = armedOthers.splice(0)
+                yield* unwatchDetached
                 if (doc !== undefined) yield* disarmDetached(doc)
                 for (const other of others) yield* disarmStrayDetached(other)
                 const pending = inFlightStrayRemovals.splice(0)

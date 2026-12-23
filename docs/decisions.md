@@ -2586,6 +2586,15 @@ editor would get nothing from `fill`; typing each character as a key, which send
 not to, loses the text when a page cancels a `keydown`, and runs a `beforeinput` handler once per character; and
 refusing `insertText` on those backends, which breaks callers for a gap Strider can fill.
 
+A `fill` with text checks that it went in, since no backend's answer says: CDP's command answers the same wherever
+the text went, and WebKit's editing command answers `true` when a `beforeinput` handler left it nowhere to go. It
+fails only when the element is unchanged and doesn't already hold the text, the focus is nowhere that takes text,
+and the page didn't cancel `beforeinput` (on Chromium, also with no `input` event, which WebKit fires either way).
+On Chromium the answer comes from a passive watch on the element, whose wait goes with the insertion, so a fill
+that works waits on no further round trip. Rejected: documenting the difference, which leaves a script carrying on
+with an unfilled field; filling again, since the page may already have handled the input; and failing on an
+unchanged element alone, which would fail `maxlength="0"` and editors that write the text later.
+
 ## A headless launch states a fine pointer with hover
 
 A headless launch of Chromium or Firefox tells its pages they have a fine pointer that can hover: Chromium with

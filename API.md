@@ -798,6 +798,9 @@ each page, so a page that never uses one does no XPath work. Errors and traces d
 `locator(Locator.xpath("…"))`.
 
 `fill` requires a string (also inside `Redacted`); other runtime values fail with `InvalidInput` before browser dispatch.
+A `fill` with text that none of went in, because the element stopped taking text first, fails with `BackendFailure`
+(`method: "insertText"`): the element is unchanged, the focus is nowhere that takes text, and the page didn't cancel
+`beforeinput`.
 For number inputs, it accepts empty clearing or a finite HTML floating-point string: optional minus, digits with an
 optional fractional part (or a leading decimal point and digits), and an optional exponent (`1e2`). Whitespace,
 a leading plus, a trailing decimal point, hexadecimal, and non-finite values fail with `InvalidInput` before focus,
