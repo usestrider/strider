@@ -5177,6 +5177,53 @@ i::before {
             })
           }), timeout)
 
+        it.effect(
+          "a name from rendered content takes its text-transform, and attributes and unrendered text don't",
+          () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(
+                backend,
+                `<style>.u{text-transform:uppercase}.c{text-transform:capitalize}
+#before::before{content:"aBc";text-transform:uppercase}</style>
+<button data-t class="u">aBc</button>
+<span id="span" class="u">aBc</span><button data-t aria-labelledby="span"></button>
+<svg><text id="tspan" role="textbox" class="u">aBc<tspan display="none">X</tspan></text></svg>
+<button data-t aria-labelledby="tspan">Fallback</button>
+<svg><text id="turkish" role="textbox" class="u"><tspan lang="tr">i</tspan></text></svg>
+<button data-t aria-labelledby="turkish">Fallback</button>
+<svg><text id="quote" role="textbox" class="c"><tspan>say '</tspan><tspan>hello'</tspan></text></svg>
+<button data-t aria-labelledby="quote">Fallback</button>
+<svg><text id="astral" role="textbox" class="c"><tspan>𐐨</tspan><tspan>ing</tspan></text></svg>
+<button data-t aria-labelledby="astral">Fallback</button>
+<svg><text id="split" role="textbox" class="c"><tspan>hel</tspan><tspan>lo world</tspan></text></svg>
+<button data-t aria-labelledby="split">Fallback</button>
+<div hidden id="unrendered"><span class="u">aBc</span></div><button data-t aria-labelledby="unrendered"></button>
+<div style="visibility:hidden" id="invisible"><span class="u">aBc</span></div>
+<button data-t aria-labelledby="invisible"></button>
+<button data-t id="before"></button>
+<button data-t class="u" aria-label="aBc">x</button>
+<button data-t class="u"><img alt="aBc" src="data:,"></button>
+<button data-t class="u"><input value="aBc"></button>`
+              )
+              assert.deepStrictEqual(namesOf(yield* send(marked)), [
+                "ABC",
+                "ABC",
+                "ABC",
+                "İ",
+                "Say 'Hello'",
+                "𐐨Ing",
+                "Hello World",
+                "aBc",
+                "ABC",
+                "ABC",
+                "aBc",
+                "aBc",
+                "aBc"
+              ])
+            }),
+          timeout
+        )
+
         it.effect("snapshots and name assertions use the exposed name for editable paragraphs", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
