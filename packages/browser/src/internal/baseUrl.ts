@@ -12,7 +12,8 @@
  *   pattern's own text is kept as written, backslashes included, so its `*`, `**` and `URLPattern` syntax mean what
  *   they did. The part of the base that is left matches only as literal text: a `*` or `:name` in the base's path
  *   or query is no syntax, and the pattern's own text alone decides whether it is a glob, a `URLPattern` or an exact
- *   URL. Errors and spans show the joined text. A host after `//` is written as a URL writes it, in lower case and
+ *   URL. An exact pattern is resolved by the URL parser against the base instead, as `goto` resolves its URL. Errors
+ *   and spans show the joined text. A host after `//` is written as a URL writes it, in lower case and
  *   decoded, only when that adds no pattern syntax (userinfo before it, up to its last `@`, is kept as written): none of `*{}()\`, and no `:` before a letter or `_` that the
  *   written host didn't have. Otherwise it is kept as written, so a literal host means what it would in an absolute
  *   pattern: `//%2A.example/a` matches no other host.
@@ -55,7 +56,10 @@ export interface Resolved {
 /** A URL pattern resolved against the base, with the base's part kept apart from the pattern's own. */
 export const resolve = (input: string, base: string | undefined): Resolved => {
   const [literal, own] = split(input, base)
-  return { text: `${literal}${own}`, matcher: UrlPattern.matcherOf(literal, own) }
+  const matcher = UrlPattern.matcherOf(literal, own)
+  // An exact pattern is the URL a link with its text resolves to, as `goto` resolves it
+  const linked = matcher.form === "exact" && literal !== "" ? URL.parse(input, base) : null
+  return { text: `${literal}${own}`, matcher: linked === null ? matcher : { form: "exact", url: linked.href } }
 }
 
 /** A URL pattern resolved against the base, as the text `resolve` gives. */
@@ -78,7 +82,9 @@ const split = (input: string, base: string | undefined): readonly [literal: stri
   if (input.startsWith("/")) return [authority, withoutDotSegments("", input)[1]]
   if (input.startsWith("?")) return [`${authority}${parsed.pathname}`, input]
   // An empty pattern is the base itself, as an empty reference is in a URL
-  if (input === "" || input.startsWith("#")) return [`${authority}${parsed.pathname}${parsed.search}`, input]
+  // `search` is empty for an empty query too, so the `?` that ends `href` without a fragment says it is there
+  const query = parsed.search !== "" || !parsed.href.replace(/#.*$/s, "").endsWith("?") ? parsed.search : "?"
+  if (input === "" || input.startsWith("#")) return [`${authority}${parsed.pathname}${query}`, input]
   const directory = parsed.pathname.slice(0, parsed.pathname.lastIndexOf("/") + 1)
   const [path, own] = withoutDotSegments(directory, input)
   return [`${authority}${path}`, own]

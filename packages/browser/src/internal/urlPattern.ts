@@ -43,12 +43,10 @@ const literalUrlPattern = (literal: string): string => {
     const end = rest.slice(2).search(/[/?#]/)
     const host = end === -1 ? rest.slice(2) : rest.slice(2, end + 2)
     rest = end === -1 ? "" : rest.slice(end + 2)
-    // An IPv6 host keeps its brackets and colons; another's port keeps its colon
+    // A port keeps its colon; an IPv6 host keeps its brackets, and its colons are escaped like any other syntax
     const port = host.startsWith("[") ? host.indexOf("]:") + 1 : host.lastIndexOf(":")
     const name = port > 0 ? host.slice(0, port) : host
-    authority = `//${name.startsWith("[") ? name : name.replace(urlPatternSyntax, "\\$&")}${
-      port > 0 ? host.slice(port) : ""
-    }`
+    authority = `//${name.replace(urlPatternSyntax, "\\$&")}${port > 0 ? host.slice(port) : ""}`
   }
   const query = rest.indexOf("?")
   const path = query === -1 ? rest : rest.slice(0, query)

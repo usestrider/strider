@@ -17,6 +17,7 @@ import * as Stream from "effect/Stream"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import * as BaseUrl from "../src/internal/baseUrl.ts"
 import * as Har from "../src/internal/har.ts"
 import * as HarLog from "../src/internal/harLog.ts"
 import * as HeaderFields from "../src/internal/headerFields.ts"
@@ -40,6 +41,7 @@ describe("A URLPattern route's intercept", () => {
         ["https://example.com/a{/b}?/:c", "https://example.com/a*"],
         // A prefix that ends inside the origin keeps only the scheme
         ["https://:tenant.example.com/x/:y", "https://*"],
+        // Without a scheme it is an exact string, which no request's URL is
         [":scheme://example.com/:x", "*"],
         // One with a character a URL would encode is cut before it
         ["https://example.com/café/:id", "https://example.com/caf*"],
@@ -47,7 +49,7 @@ describe("A URLPattern route's intercept", () => {
         ["https://example.com/**", "https://example.com/**"],
         ["https://example.com/exact", "https://example.com/exact"]
       ] as const
-    ) assert.strictEqual(Routes.covering(pattern), glob, pattern)
+    ) assert.strictEqual(Routes.covering(BaseUrl.resolve(pattern, undefined)), glob, pattern)
   })
 })
 
@@ -58,7 +60,7 @@ describe("An exact route's intercept", () => {
         ["http://h", "http://h/"],
         ["HTTP://H:80/a", "http://h/a"]
       ] as const
-    ) assert.strictEqual(Routes.covering(pattern), url, pattern)
+    ) assert.strictEqual(Routes.covering(BaseUrl.resolve(pattern, undefined)), url, pattern)
   })
 })
 

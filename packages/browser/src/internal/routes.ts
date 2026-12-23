@@ -62,17 +62,26 @@ export interface Owner {
 }
 
 /**
- * The L0 intercept that covers a filter. A `RegExp` or a `URLPattern` object, which L0 can't read, is every
- * request (`*`), and the route decides which match. A glob is passed as it is, since L0's `*` matches more than ours (`/`
- * included); a URL as the browser writes it, which is what L0 compares it with; a `URLPattern`, which L0 can't read,
- * as its fixed prefix (Q106).
+ * The L0 intercept that covers a string pattern, resolved, read from the form its matcher has; `undefined`, for a
+ * `RegExp` or a `URLPattern` object, which L0 can't read, is every request (`*`), and the route decides which match. A
+ * glob is passed as its text, since L0's `*` matches more than ours (`/` included), and a literal `*` from a base URL
+ * as well; an exact URL as the browser writes it, which is what L0 compares it with, or every request when it isn't
+ * an absolute URL; a `URLPattern`, which L0 can't
+ * read, as the fixed prefix of its constructor string, which stops before a base's escaped syntax (Q106).
  */
-export const covering = (pattern: Url.Filter): string =>
-  typeof pattern !== "string" ?
-    "*" :
-    pattern.includes("*") || !/:[a-zA-Z_]/.test(pattern.replace(/^[a-z][a-z0-9+.-]*:/i, ""))
-    ? UrlPattern.normalize(pattern)
-    : `${fixedPrefix(pattern)}*`
+export const covering = (resolved: BaseUrl.Resolved | undefined): string => {
+  if (resolved === undefined) return "*"
+  const { matcher } = resolved
+  switch (matcher.form) {
+    case "glob":
+      return resolved.text
+    case "exact":
+      // One that isn't an absolute URL matches no request, and L0 may refuse it
+      return URL.canParse(matcher.url) ? matcher.url : "*"
+    case "urlPattern":
+      return `${fixedPrefix(matcher.pattern)}*`
+  }
+}
 
 /**
  * A `URLPattern`'s fixed prefix: the scheme through the path up to its first variable part, so every URL it
@@ -495,7 +504,6 @@ export const register = <E, R, P extends Route.Phase>(
     // A relative pattern resolves against the context's base URL, or the page's context's; a RegExp or a URLPattern
     // object is used as given
     const resolved = typeof given === "string" ? BaseUrl.resolve(given, BaseUrl.of(owner.routes)) : undefined
-    const filter = resolved === undefined ? given : resolved.text
     const filterSnapshot = resolved === undefined ? snapshot : UrlPattern.snapshot(resolved.text)
     const pattern = Redaction.routePattern(filterSnapshot, preset)
     const matches = yield* Effect.try({
@@ -649,7 +657,7 @@ export const register = <E, R, P extends Route.Phase>(
     )
     // Added before its intercept is declared, so no request the intercept pauses misses it
     yield* owner.runtime.model.route(owner.routes, route).pipe(Scope.provide(scope))
-    yield* adapter.declare(owner.scope, { _tag: "Intercept", patterns: [covering(filter)], phases: [phase] }).pipe(
+    yield* adapter.declare(owner.scope, { _tag: "Intercept", patterns: [covering(resolved)], phases: [phase] }).pipe(
       Scope.provide(scope),
       Effect.mapError((error) => {
         const mapped = Operation.fromAdapter(error, id, owner.runtime.backend)
