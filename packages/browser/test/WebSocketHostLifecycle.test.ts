@@ -876,6 +876,7 @@ it.effect("returns TargetGone with CloseReason on retired realms while keeping I
           if (uncapturedError.reason._tag === "BackendFailure") {
             assert.strictEqual(uncapturedError.reason.method, "WebSocketRoute.dispatch")
             assert.strictEqual(uncapturedError.reason.hint, "Installation reference is unavailable")
+            assert.deepStrictEqual(uncapturedError.diagnostics.dispatch, { _tag: "NotSent" }, "only the page grant ran")
           }
         }
       }),

@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
+import * as Operation from "../src/internal/operation.ts"
 import { harness } from "./utils/WebSocketHostHarness.ts"
 
 const isSend = (request: Parameters<Adapter.AdapterConnection["evaluate"]>[1]) =>
@@ -113,5 +114,43 @@ it.effect("reports a send to a realm already retired as not sent", () => {
       if (isSend(request)) sends++
       return ok
     }
+  )
+})
+
+it.effect("keeps the acknowledged connect and its operation id when the realm ends before the socket opens", () => {
+  const realm = Target.RealmId.make("R-connect-awaiting-open")
+  const connected = Deferred.makeUnsafe<ReturnType<typeof Operation.idNow>>()
+  return harness(
+    (getBridge) =>
+      Effect.gen(function*() {
+        const incoming = yield* Deferred.make<WebSocketRoute.Connection>()
+        const context = yield* Browser.newContext()
+        yield* context.routeWebSocket("**", (socket) =>
+          Deferred.succeed(incoming, socket).pipe(Effect.andThen(Effect.never)), { implementation: "script" })
+        const bridge = getBridge()
+        assert.isTrue(bridge.receive(
+          realm,
+          Effect.succeed(JSON.stringify({ token: bridge.token, type: "create", id: "1", url: "ws://example.com/" })),
+          { _tag: "Worker", realm },
+          {
+            isAlive: () =>
+              true
+          }
+        ))
+        const socket = yield* Deferred.await(incoming)
+        const connect = yield* socket.connectToServer({}).pipe(Effect.flip, Effect.forkChild)
+        const operationId = yield* Deferred.await(connected)
+        bridge.ended(realm, new Target.DocumentReplaced({}))
+        const error = expectGone(yield* Fiber.join(connect))
+        assert.strictEqual(error.reason._tag, "DocumentReplaced")
+        assert.deepStrictEqual(
+          { operationId: error.diagnostics.operationId, dispatch: error.diagnostics.dispatch },
+          { operationId, dispatch: { _tag: "Acknowledged", result: "ok" } }
+        )
+      }),
+    (_realm, request) =>
+      request.functionDeclaration.includes("\"type\":\"connect\"")
+        ? Effect.sync(() => Deferred.doneUnsafe(connected, Effect.succeed(Operation.idNow()))).pipe(Effect.andThen(ok))
+        : ok
   )
 })
