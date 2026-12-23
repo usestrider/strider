@@ -4951,6 +4951,57 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect(
+        "fill succeeds when an earlier window listener takes over beforeinput and writes later",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="field" value="old"><script>
+              window.addEventListener("beforeinput", event => {
+                event.preventDefault()
+                event.stopImmediatePropagation()
+                const field = event.target
+                field.readOnly = true
+                field.blur()
+                window.addEventListener("commit", () => { field.value = event.data })
+              }, true)
+            </script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const field = page.locator("#field")
+            const result = yield* field.fill("new").pipe(Effect.result)
+            yield* page.evaluateInMainWorld(() => window.dispatchEvent(new Event("commit")))
+            assert.strictEqual(yield* field.readValue, "new")
+            assert(result._tag === "Success", result._tag === "Failure" ? String(result.failure) : "")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fill fails when a focus handler edits a different field and leaves nowhere for the text",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="other"><input id="field" value="old" onfocus="queueMicrotask(() => {
+                other.focus()
+                document.execCommand('insertText', false, 'other')
+                other.readOnly = true; other.blur()
+                this.readOnly = true
+              })">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const field = page.locator("#field")
+            const result = yield* field.fill("new").pipe(Effect.result)
+            assert.strictEqual(yield* field.readValue, "old")
+            assert.strictEqual(yield* page.locator("#other").readValue, "other")
+            assert(result._tag === "Failure")
+            assert(isUninserted(result.failure), String(result.failure))
+          })),
+        timeout
+      )
+
       for (
         const [change, react] of [
           ["replaced", "this.replaceWith(this.cloneNode())"],
@@ -4993,12 +5044,16 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
-      for (const when of ["during", "after"] as const) {
+      for (const when of ["during", "after", "rejected"] as const) {
         it.effect(
-          `a fill interrupted ${when} the round that watches its field leaves no watch`,
+          when === "rejected"
+            ? "a fill whose first watch read is rejected leaves no watch"
+            : `a fill interrupted ${when} the round that watches its field leaves no watch`,
           (context) =>
             Effect.scoped(Effect.gen(function*() {
-              const { url } = yield* fixture(() => `<input id="field" value="old">`)
+              const { url } = yield* fixture(() =>
+                when === "rejected" ? `<input id="field" maxlength="0">` : `<input id="field" value="old">`
+              )
               const page = yield* newPage
               yield* page.goto(url)
               const field = page.locator("#field")
@@ -5010,6 +5065,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               const removed = yield* Deferred.make<void>()
               const arrive = yield* Deferred.make<void>()
               const armed = yield* Deferred.make<void>()
+              let rejected = false
               let arming: Parameters<typeof evaluate> | undefined
               let token = ""
               const restore = Effect.sync(() => void Object.assign(adapter, { dispatchInput, evaluate }))
@@ -5035,6 +5091,18 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                     )
                   }
                 }
+                if (when === "rejected" && request.includes(`"op":"insertionRead"`) && !rejected) {
+                  rejected = true
+                  return Effect.fail(
+                    new Adapter.AdapterError({
+                      reason: new Reason.BackendFailure({
+                        kind: "Rejected",
+                        method: "evaluate",
+                        hint: "test rejection"
+                      })
+                    })
+                  )
+                }
                 const answer = evaluate(realm, call)
                 return request.includes(`"op":"insertionRead"`)
                   ? answer.pipe(Effect.ensuring(Deferred.succeed(removed, undefined)))
@@ -5043,10 +5111,15 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               const unsent: typeof dispatchInput = () =>
                 Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never))
               Object.assign(adapter, { evaluate: held, dispatchInput: when === "after" ? unsent : dispatchInput })
-              const fill = yield* field.fill("new").pipe(Effect.forkScoped)
-              yield* Deferred.await(reached)
-              yield* Fiber.interrupt(fill)
-              yield* Deferred.await(removed)
+              if (when === "rejected") {
+                yield* field.fill("new")
+                assert.isTrue(rejected)
+              } else {
+                const fill = yield* field.fill("new").pipe(Effect.forkScoped)
+                yield* Deferred.await(reached)
+                yield* Fiber.interrupt(fill)
+                yield* Deferred.await(removed)
+              }
               if (when === "during") {
                 yield* Deferred.succeed(arrive, undefined)
                 yield* Deferred.await(armed)
