@@ -331,6 +331,48 @@ describe("CDP durable response collection", () => {
       })
     ))
 
+  it.effect("detaches the mirror a worker gave a page whose staged durable write was refused", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const writes: Array<string> = []
+        const fixture = yield* withBodyTarget("page", session)
+        const wire = (name: string): ProtocolClient.Session =>
+          ({
+            ...session,
+            key: name as Protocol.SessionKey,
+            send: (command: Protocol.Command<string, unknown, unknown>) =>
+              Effect.sync(() => {
+                writes.push(`${name} ${command.method}`)
+                return command.method === "Target.attachToTarget" ? { sessionId: "mirror" } : {}
+              })
+          }) as ProtocolClient.Session
+        const mirror = wire("mirror")
+        const root = wire("root")
+        const state = { ...fixture.state, root: () => root, control: { ...control, received: () => mirror } }
+        const id = state.ids.registration()
+        state.registry.add(fixture.where, heldBodies(1024), id)
+        const pageGate = yield* Scope.make()
+        // The durable write is staged and never acknowledged, as when the browser refuses it
+        const setup: Declare.Setup = { send: () => Effect.void, read: () => Effect.void }
+        yield* Declare.configureTarget(state, fixture.target, fixture.page, setup).pipe(Scope.provide(pageGate))
+
+        const { target: worker } = yield* withBodyTarget("service_worker", wire("worker"))
+        state.workerContexts.set(worker, fixture.page.context)
+        state.targets.set(worker.session, worker)
+        const starting = yield* fixture.page.context.workerGate(state, worker, true).pipe(Effect.forkChild)
+        yield* drain
+        yield* Scope.close(pageGate, Exit.void)
+        yield* Fiber.join(starting)
+        assert.strictEqual(fixture.target.durableMessages, "unknown")
+        assert.include(writes, "mirror Network.enable")
+
+        state.registry.remove(id)
+        yield* Declare.reconcileTarget(state, fixture.target, fixture.page)
+        assert.include(writes, "root Target.detachFromTarget", "releasing the collection detaches the mirror")
+        assert.isUndefined(fixture.target.bodyMirror)
+      })
+    ))
+
   it.effect("attaches no body mirror in a context where no service worker has attached", () =>
     Effect.gen(function*() {
       const fixture = yield* withBodyTarget("page", session)
