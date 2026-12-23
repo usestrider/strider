@@ -864,7 +864,7 @@ export type Decision =
     readonly headers: Option.Option<Readonly<Record<string, string>>>
     /**
      * The server's body, read whole with `continuedResponseBody`, for a backend that sends the change with it;
-     * without it, such a backend reads the body itself.
+     * without it, such a backend refuses a change that needs it.
      */
     readonly body?: Uint8Array | undefined
   }
