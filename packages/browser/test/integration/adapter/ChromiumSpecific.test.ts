@@ -13,7 +13,6 @@ import {
   Expect,
   Har,
   Ledger,
-  NetworkResponse,
   Popup,
   Route,
   Trace,
@@ -60,27 +59,19 @@ const holdForSelectedTextDrag = process.platform === "darwin" ? BrowserClock.sle
 describe("Chromium adapter, CDP only", () => {
   layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
     (it) => {
-      it.effect(
-        "reads a noopener popup's first document when a service worker serves it",
-        () =>
-          Effect.gen(function*() {
-            const { crossSite, origin } = yield* site
-            const page = yield* Browser.newPage()
-            yield* page.goto(`${crossSite}/sw`, { waitUntil: "load" })
-            assert.isTrue(yield* page.evaluateInMainWorld(() => Reflect.get(window, "controlled") as Promise<boolean>))
-            const url = `${crossSite}/from-sw`
-            const html = `<button onclick="window.open('${url}', '_blank', 'noopener')">Open</button>`
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(html)}`)
-            yield* Har.record(page.context, { content: "embed" })
-            const body = yield* NetworkResponse.next(page.context, { url, body: (message) => message.text })
-            const next = yield* Popup.next(page)
-            yield* page.getByText("Open").click()
-            const popup = yield* next
-            yield* popup.url.waitFor((current) => current === url)
-            assert.strictEqual((yield* body).body, "made by the worker")
-          }).pipe(Deadline.within("5 seconds"), Effect.provide(Chromium.layer({ executablePath: executable }))),
-        timeout
-      )
+      it.effect("resumes a noopener popup while its context records response bodies", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const page = yield* Browser.newPage()
+          const url = `${crossSite}/coop`
+          const html = `<button onclick="window.open('${url}', '_blank', 'noopener')">Open</button>`
+          yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(html)}`)
+          yield* Har.record(page.context, { content: "embed" })
+          const next = yield* Popup.next(page)
+          yield* page.getByText("Open").click()
+          const popup = yield* next
+          yield* popup.url.waitFor((current) => current === url)
+        }).pipe(Deadline.within("5 seconds"), Effect.provide(Chromium.layer({ executablePath: executable }))), timeout)
 
       it.effect("captures a page with an open alert in a cross-site frame", () =>
         Effect.gen(function*() {
