@@ -2357,7 +2357,9 @@ export interface Locator extends ReadonlyLocator {
    * event fires. An empty list clears the input. Stock WebKit currently appends native paths on
    * multiple inputs rather than replacing an existing selection. A launched browser's local folder selects the
    * files under it, with their paths from the folder, where the capability `upload.folders` says so (Chromium);
-   * Firefox and stock WebKit fail it, or a `remote` folder, with `Unsupported` before the input changes. It returns
+   * Firefox and stock WebKit fail it, or a `remote` folder, with `Unsupported` before the input changes. Launched
+   * stock WebKit fails native paths for an input adopted from another document, such as an iframe's, with
+   * `Unsupported` (`upload.adoptedInput`) before the input changes; `FileInput.bytes` work there. It returns
    * once the input holds the new files, a folder's included. A launched browser's local path with no file is
    * `FileUnreadable`, naming the path, before the input changes: Strider checks it through the captured
    * `FileSystem` before the browser is asked. Without that service the browser decides: Firefox refuses it the same

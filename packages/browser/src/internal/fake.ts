@@ -151,6 +151,7 @@ export const capabilities: ReadonlyArray<Browser.CapabilityEntry> = [
   entry("requests.cause", "unsupported", ["the timeline's requests have no cause"]),
   entry("fileChooser", "unsupported", [noDom]),
   entry("fileChooser.detachedInput", "unsupported", [noDom]),
+  entry("upload.adoptedInput", "unsupported", [noDom]),
   entry("downloads", "unsupported", ["the timeline has no downloads"]),
   entry("screenshot", "unsupported", ["nothing is painted"]),
   entry("pdf", "unsupported", ["nothing is painted"]),

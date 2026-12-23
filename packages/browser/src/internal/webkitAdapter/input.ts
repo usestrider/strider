@@ -313,8 +313,11 @@ export const frameHandleOf = (
     return Option.none()
   })
 
-/** An element as Automation's node handle in its frame, found by its path from the inspector's object. */
-const nodeHandleOf = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
+/**
+ * An element as Automation's node handle in its frame, found by its path from the inspector's object; one adopted
+ * from another document is refused under the caller's capability.
+ */
+const nodeHandleOf = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding, capability: string) {
   const document = yield* documentOf(state, node.document)
   const frame = document.frame
   const target = yield* targetOf(frame.page)
@@ -330,6 +333,11 @@ const nodeHandleOf = Effect.fnUntraced(function*(state: State, node: Adapter.Nod
   // marked, and Automation's resolver takes only the element that carries the mark: the path finds it, the mark
   // confirms it is the bound one. The mark is removed once the element is resolved, or not.
   const mark = JSON.stringify(`__strider_node_${crypto.randomUUID().replaceAll("-", "")}`)
+  // Automation makes a node handle only for a value that is an `instanceof Node` in the world it runs in, and an
+  // element adopted from another document keeps that document's prototypes, so it fails the check: Automation would
+  // then copy the element's properties one by one and fail on its `ownerDocument` as a stale element. The resolver
+  // makes the same check and answers this marker for such an element, refused under the caller's capability.
+  const adopted = JSON.stringify("__strider_adopted_element")
   const onNode = (functionDeclaration: string) =>
     Runtime.callFunctionOn({
       objectId: node.binding as Runtime.RemoteObjectId,
@@ -353,15 +361,21 @@ const nodeHandleOf = Effect.fnUntraced(function*(state: State, node: Adapter.Nod
           browsingContextHandle: handle,
           frameHandle: frameHandle.value,
           function:
-            `function(path) { if (path === null) return null; let root = document, found = null; for (const steps of JSON.parse(path)) { if (!root) return null; for (const index of steps) { found = root.children[index]; if (!found) return null; root = found } root = found.shadowRoot } return Object.hasOwn(found, ${mark}) ? found : null }`,
+            `function(path) { if (path === null) return null; let root = document, found = null; for (const steps of JSON.parse(path)) { if (!root) return null; for (const index of steps) { found = root.children[index]; if (!found) return null; root = found } root = found.shadowRoot } if (!Object.hasOwn(found, ${mark})) return null; return found instanceof Node ? found : ${adopted} }`,
           arguments: [JSON.stringify(result.value)]
         })
       )
     ),
     Effect.ensuring(onNode(`function() { delete this[${mark}] }`).pipe(Effect.ignore))
   )
-  const reference = Option.getOrNull(resultOf(found.result)) as Record<string, string> | null
-  const nodeHandle = reference === null ? undefined : Object.values(reference)[0]
+  const reference = Option.getOrNull(resultOf(found.result)) as Record<string, string> | string | null
+  if (reference === JSON.parse(adopted)) {
+    return yield* Effect.fail(Kit.unsupported(
+      capability,
+      "the element came from another document, and stock WebKit's Automation makes no node handle for an element adopted from another document"
+    ))
+  }
+  const nodeHandle = reference === null || typeof reference === "string" ? undefined : Object.values(reference)[0]
   // An element its document no longer holds, or no longer at its path
   if (nodeHandle === undefined) {
     return yield* Effect.fail(Kit.gone({ _tag: "Document", id: node.document }, new L1Target.DocumentReplaced({})))
@@ -371,7 +385,7 @@ const nodeHandleOf = Effect.fnUntraced(function*(state: State, node: Adapter.Nod
 
 /** The frame an iframe holds, as Automation resolves it, then the inspector's frame showing the same document. */
 export const contentFrameLaunched = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
-  const { frame, frameHandle, handle, nodeHandle, process } = yield* nodeHandleOf(state, node)
+  const { frame, frameHandle, handle, nodeHandle, process } = yield* nodeHandleOf(state, node, "frames.contentFrame")
   const child = yield* Automation.resolveChildFrameHandle({
     browsingContextHandle: handle,
     frameHandle,
@@ -416,7 +430,7 @@ export const setInputFilesLaunched = Effect.fnUntraced(function*(
       }
     }
   }
-  const { frameHandle, handle, nodeHandle, process } = yield* nodeHandleOf(state, node)
+  const { frameHandle, handle, nodeHandle, process } = yield* nodeHandleOf(state, node, "upload.adoptedInput")
   yield* automationOf(
     process,
     Automation.setFilesForInputFileUpload({
