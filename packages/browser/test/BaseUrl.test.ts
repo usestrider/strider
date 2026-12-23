@@ -8,6 +8,7 @@ import * as BrowserImpl from "../src/internal/browser.ts"
 import * as Fake from "../src/internal/fake.ts"
 import * as Filters from "../src/internal/filters.ts"
 import * as Handles from "../src/internal/handles.ts"
+import * as Routes from "../src/internal/routes.ts"
 import * as UrlPattern from "../src/internal/urlPattern.ts"
 
 const base = "http://127.0.0.1:8080/app/index.html"
@@ -241,6 +242,16 @@ describe("A base URL's own text, joined to a relative pattern", () => {
       ]),
       [true, false, false]
     )
+  })
+
+  it("leaves a base's username and password out of an exact pattern and its intercept", () => {
+    const credentialed = "http://user:pw@h.example/app/index.html"
+    for (const [pattern, url] of [["/api", "http://h.example/api"], ["api", "http://h.example/app/api"]] as const) {
+      const resolved = BaseUrl.resolve(pattern, credentialed)
+      assert.deepStrictEqual(resolved.matcher, { form: "exact", url }, pattern)
+      assert.strictEqual(Routes.covering(resolved), url, pattern)
+      assert.deepStrictEqual(matching(pattern, credentialed, [url]), [true], pattern)
+    }
   })
 
   it("preserves an empty query inherited from the base", () => {
