@@ -129,5 +129,22 @@ export const pageConstructors = <R>(it: ReturnType<typeof SharedContext.guard<R>
         assert.strictEqual(yield* select.readValue, "Two")
         assert.strictEqual(yield* page.locator("output").readText, "input change")
       }), timeout)
+
+    it.effect("fills an input after the page replaces Element and HTMLInputElement", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        yield* page.goto(fixtureUrl(origin, `<input id="name" value="old">`), { waitUntil: "load" })
+        yield* page.evaluateInMainWorld(() => {
+          // oxlint-disable-next-line typescript/no-extraneous-class -- replaces window.Element with a plain class
+          Object.defineProperty(window, "Element", { value: class {}, configurable: true, writable: true })
+          // oxlint-disable-next-line typescript/no-extraneous-class -- replaces window.HTMLInputElement with a plain class
+          Object.defineProperty(window, "HTMLInputElement", { value: class {}, configurable: true, writable: true })
+        })
+        const input = page.locator("#name")
+        assert.strictEqual(yield* input.count.pipe(Deadline.within("5 seconds")), 1)
+        yield* input.fill("new").pipe(Deadline.within("5 seconds"))
+        assert.strictEqual(yield* input.readValue, "new")
+      }), timeout)
   })
 }

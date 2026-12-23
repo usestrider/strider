@@ -1089,6 +1089,40 @@ export const contents = (
           assert.strictEqual(yield* paragraph.readInnerText, "One\nTwo")
         }), timeout)
 
+      it.effect("readInnerText reads an HTML element adopted from another document", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<iframe src=\"about:blank\"></iframe>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            const frame = document.querySelector("iframe")!
+            const paragraph = frame.contentDocument!.createElement("p")
+            paragraph.id = "adopted"
+            paragraph.innerHTML = "One<br>Two"
+            document.body.append(document.adoptNode(paragraph))
+          })
+          assert.strictEqual(yield* page.locator("#adopted").readText, "OneTwo")
+          assert.strictEqual(yield* page.locator("#adopted").readInnerText, "One\nTwo")
+        }), timeout)
+
+      it.effect("fill types into an input adopted from another document", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<iframe src=\"about:blank\"></iframe>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            const frame = document.querySelector("iframe")!
+            const input = frame.contentDocument!.createElement("input")
+            input.id = "adopted"
+            input.value = "old"
+            document.body.append(document.adoptNode(input))
+          })
+          const input = page.locator("#adopted")
+          assert.strictEqual(yield* input.readValue, "old")
+          yield* input.fill("new").pipe(Deadline.within("5 seconds"))
+          assert.strictEqual(yield* input.readValue, "new")
+        }), timeout)
+
       it.effect("an XPath locator from the page matches the elements of a union in document order", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
