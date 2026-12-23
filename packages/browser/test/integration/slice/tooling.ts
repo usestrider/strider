@@ -448,6 +448,101 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
           }))
         }), timeout)
 
+      it.effect("keeps chooser event bookkeeping private to the listener", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("fileChooser"))) return
+          const page = yield* SharedContext.newPage
+          yield* page.goto(yield* fixture("<input type=\"file\">"), { waitUntil: "load" })
+          const exposesEvents = yield* page.evaluateInMainWorld(() => {
+            const key = Symbol.for("@usestrider/browser/fileChoosers/seen")
+            return Object.getOwnPropertyDescriptor(window, key)?.value instanceof WeakSet
+          })
+          assert.isFalse(exposesEvents)
+          // The listener keeps working when the page replaces what it would otherwise call
+          yield* Effect.scoped(Effect.gen(function*() {
+            yield* page.goto(
+              yield* fixture(`<div id="host"></div><input type="file" id="light">`),
+              { waitUntil: "load" }
+            )
+            yield* page.evaluateInMainWorld(() => {
+              document.getElementById("host")!.attachShadow({ mode: "open" }).innerHTML =
+                "<input type=\"file\" multiple aria-label=\"Shadowed\">"
+            })
+            yield* Effect.acquireRelease(
+              page.evaluateInMainWorld(() => {
+                const saved = { apply: Reflect.apply, has: WeakSet.prototype.has, add: WeakSet.prototype.add }
+                Object.defineProperty(window, "__saved", { value: saved, configurable: true })
+                ;(Reflect as any).apply = (target: any, self: any, args: any) =>
+                  self instanceof WeakSet ? true : saved.apply(target, self, args)
+                // oxlint-disable-next-line eslint/no-extend-native -- Replace what the listener would call, to check it kept its own.
+                WeakSet.prototype.has = () => true
+                // oxlint-disable-next-line eslint/no-extend-native -- Replace what the listener would call, to check it kept its own.
+                WeakSet.prototype.add = function() {
+                  return this
+                }
+              }),
+              () =>
+                page.evaluateInMainWorld(() => {
+                  const saved = (window as any).__saved
+                  Reflect.apply = saved.apply
+                  // oxlint-disable-next-line eslint/no-extend-native -- Restore the page's original methods.
+                  WeakSet.prototype.has = saved.has
+                  // oxlint-disable-next-line eslint/no-extend-native -- Restore the page's original methods.
+                  WeakSet.prototype.add = saved.add
+                }).pipe(Effect.ignore)
+            )
+            yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+            const first = yield* FileChooser.next(page)
+            yield* page.getByLabel("Shadowed").click()
+            assert.strictEqual((yield* first)._tag, "Multiple")
+            const second = yield* FileChooser.next(page)
+            yield* page.locator("#light").click()
+            assert.strictEqual((yield* second)._tag, "Single")
+            const third = yield* FileChooser.next(page)
+            yield* page.getByLabel("Shadowed").click()
+            assert.strictEqual((yield* third)._tag, "Multiple")
+          }))
+        }), timeout)
+
+      it.effect("reports the next chooser after an adopted file input opens its picker", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("fileChooser"))) return
+          const url = yield* fixture(
+            `<iframe></iframe><button>First</button><input type="file" multiple><output></output>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+            const first = yield* FileChooser.next(page)
+            yield* page.evaluateInMainWorld(() => {
+              const input = document.querySelector("iframe")!.contentDocument!.createElement("input")
+              input.type = "file"
+              input.onchange = () => {
+                document.querySelector("output")!.textContent = input.files![0]!.name
+              }
+              document.body.append(document.adoptNode(input))
+              document.querySelector("button")!.onclick = () => input.click()
+            })
+            const delivered = yield* supports("upload.otherWindowInput")
+            // Where the files are refused, the chooser is canceled and reported
+            const resolution = delivered
+              ? undefined
+              : yield* AutoResolution.next(page, { subject: "FileChooser" })
+            yield* page.getByRole("button", { name: "First" }).click()
+            assert.strictEqual((yield* first)._tag, "Single")
+            if (resolution !== undefined) assert.strictEqual((yield* resolution).decision, "cancel")
+            const second = yield* FileChooser.next(page)
+            yield* page.locator("input[multiple]").click()
+            assert.strictEqual((yield* second)._tag, "Multiple")
+            if (delivered) {
+              yield* page.locator("output").pipe(Expect.toHaveText("tooling.ts"), Deadline.within("5 seconds"))
+            } else {
+              assert.strictEqual(yield* page.locator("output").readText, "")
+            }
+          }))
+        }), timeout)
+
       it.effect("gives files to a chooser an input inside a shadow root opens", () =>
         Effect.gen(function*() {
           if (!(yield* supports("fileChooser"))) return

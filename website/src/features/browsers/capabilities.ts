@@ -85,6 +85,8 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "prompts.kind": "Which kind a dialog is",
       fileChooser: "File choosers",
       "fileChooser.detachedInput": "Files for a chooser whose input isn't in the document",
+      "upload.otherWindowInput": "Files by path for an input created in another window's document",
+      "upload.replacedNode": "Files by path while the page replaces its global Node",
       downloads: "Downloads",
       "downloads.progress": "A download's progress",
       "downloads.cancel": "Canceling a download",

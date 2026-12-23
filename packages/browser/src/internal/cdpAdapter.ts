@@ -198,6 +198,8 @@ export const capabilities = (
       entry("close.runBeforeUnload", "supported"),
       entry("fileChooser", "supported"),
       entry("fileChooser.detachedInput", "supported"),
+      entry("upload.otherWindowInput", "supported"),
+      entry("upload.replacedNode", "supported"),
       entry("downloads", "supported"),
       entry("downloads.progress", "supported"),
       entry("downloads.cancel", "supported"),

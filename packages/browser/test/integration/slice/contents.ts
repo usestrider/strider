@@ -13,6 +13,7 @@ import {
   Deadline,
   Diagnostics,
   Expect,
+  FileInput,
   JSHandle,
   Locator,
   Page,
@@ -1087,6 +1088,99 @@ export const contents = (
             Object.defineProperty(window, "HTMLElement", { value: class {}, configurable: true })
           })
           assert.strictEqual(yield* paragraph.readInnerText, "One\nTwo")
+        }), timeout)
+
+      it.effect("readInnerText reads an HTML element adopted from another document", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<iframe src=\"about:blank\"></iframe>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            const frame = document.querySelector("iframe")!
+            const paragraph = frame.contentDocument!.createElement("p")
+            paragraph.id = "adopted"
+            paragraph.innerHTML = "One<br>Two"
+            document.body.append(document.adoptNode(paragraph))
+          })
+          assert.strictEqual(yield* page.locator("#adopted").readText, "OneTwo")
+          assert.strictEqual(yield* page.locator("#adopted").readInnerText, "One\nTwo")
+        }), timeout)
+
+      it.effect("fill types into an input adopted from another document", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<iframe src=\"about:blank\"></iframe>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            const frame = document.querySelector("iframe")!
+            const input = frame.contentDocument!.createElement("input")
+            input.id = "adopted"
+            input.value = "old"
+            document.body.append(document.adoptNode(input))
+          })
+          const input = page.locator("#adopted")
+          assert.strictEqual(yield* input.readValue, "old")
+          yield* input.fill("new").pipe(Deadline.within("5 seconds"))
+          assert.strictEqual(yield* input.readValue, "new")
+        }), timeout)
+
+      it.effect("setInputFiles sets bytes and local files on a file input adopted from another document", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<iframe src=\"about:blank\"></iframe>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            const frame = document.querySelector("iframe")!
+            const input = frame.contentDocument!.createElement("input")
+            input.id = "adopted"
+            input.type = "file"
+            document.body.append(document.adoptNode(input))
+          })
+          yield* page.locator("#adopted").setInputFiles(
+            FileInput.bytes("note.txt", "text/plain", new TextEncoder().encode("hello"))
+          ).pipe(Deadline.within("5 seconds"))
+          const names = yield* page.evaluateInMainWorld(() =>
+            Array.from(document.querySelector<HTMLInputElement>("#adopted")!.files ?? [], (file) =>
+              file.name)
+          )
+          assert.deepStrictEqual(names, ["note.txt"])
+          const byPath = page.locator("#adopted").setInputFiles(FileInput.local(import.meta.filename)).pipe(
+            Deadline.within("5 seconds")
+          )
+          if (!(yield* supports("upload.otherWindowInput"))) {
+            const error = yield* Effect.flip(byPath)
+            assert.deepInclude((error as { readonly reason: unknown }).reason, {
+              _tag: "Unsupported",
+              capability: "upload.otherWindowInput"
+            })
+            return
+          }
+          yield* byPath
+          const local = yield* page.evaluateInMainWorld(() =>
+            Array.from(document.querySelector<HTMLInputElement>("#adopted")!.files ?? [], (file) =>
+              file.name)
+          )
+          assert.deepStrictEqual(local, ["contents.ts"])
+        }), timeout)
+
+      it.effect("boundingBox measures a display: contents element adopted from another document", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<iframe src=\"about:blank\"></iframe>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            const frame = document.querySelector("iframe")!
+            const wrapper = frame.contentDocument!.createElement("div")
+            wrapper.id = "adopted"
+            wrapper.style.display = "contents"
+            const child = frame.contentDocument!.createElement("span")
+            child.textContent = "child"
+            wrapper.append(child)
+            document.body.append(document.adoptNode(wrapper))
+          })
+          const box = yield* page.locator("#adopted").boundingBox
+          assert(Option.isSome(box), "no bounding box for an adopted display: contents element")
+          assert.deepStrictEqual(box, yield* page.locator("#adopted span").boundingBox)
         }), timeout)
 
       it.effect("an XPath locator from the page matches the elements of a union in document order", () =>
@@ -3083,7 +3177,9 @@ register(function (self, n) {
             assert.strictEqual(String(secret), `JSHandle(${secret.realm} object)`)
             if (
               yield* isolatedRefused(
-                page.locator("#x").evaluateHandle((element) => element)
+                page.locator("#x").evaluateHandle((element) =>
+                  element
+                )
               )
             ) {
               return
@@ -3092,10 +3188,22 @@ register(function (self, n) {
               (element, suffix: string) => ({ id: element.id + suffix, element }),
               "!"
             )
-            assert.strictEqual(yield* handle.evaluate((value) => value.id), "x!")
-            assert.strictEqual(yield* handle.evaluate((value) => value.element.textContent), "hello")
+            assert.strictEqual(
+              yield* handle.evaluate((value) =>
+                value.id
+              ),
+              "x!"
+            )
+            assert.strictEqual(
+              yield* handle.evaluate((value) =>
+                value.element.textContent
+              ),
+              "hello"
+            )
             const several = reasonOf(
-              yield* Effect.exit(page.locator("p").evaluateHandle((element) => element))
+              yield* Effect.exit(
+                page.locator("p").evaluateHandle((element) => element)
+              )
             ) as unknown as Locator.LocatorError
             assert.strictEqual(several.reason._tag, "StrictViolation")
           }))
@@ -3306,7 +3414,10 @@ register(function (self, n) {
             )
             const started = Date.now()
             // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
-            yield* Expect.that(ready, Condition.make("ready", (value: boolean) => value)).pipe(
+            yield* Expect.that(
+              ready,
+              Condition.make("ready", (value: boolean) => value)
+            ).pipe(
               Expect.withChecks(Expect.Checks.mutation(page)),
               Deadline.within("1 second"),
               Effect.flip
@@ -8027,5 +8138,81 @@ document.getElementById("form").addEventListener("submit", (event) => {
           }),
         timeout
       )
+
+      it.effect("setInputFiles finds a file input in a form with controls named for tree members", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              "<form><input name=\"previousElementSibling\"><input name=\"children\"><input name=\"shadowRoot\">" +
+                "<input type=\"file\"></form>"
+            ),
+            {
+              waitUntil: "load"
+            }
+          )
+          yield* page.locator("input[type=\"file\"]").setInputFiles(FileInput.local(import.meta.filename))
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              document.querySelector<HTMLInputElement>("input[type=\"file\"]")!.files![0]!.name
+            ),
+            "contents.ts"
+          )
+        }), timeout)
+
+      it.effect("setInputFiles does not report a same-document input as adopted when the page replaces Node", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<input type=\"file\">"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            Object.defineProperty(window, "Node", { value: function PageNode() {}, configurable: true })
+          })
+          const upload = page.locator("input").setInputFiles(FileInput.local(import.meta.filename)).pipe(Effect.result)
+          const replaced = yield* upload
+          yield* page.evaluateInMainWorld(() => {
+            Object.defineProperty(window, "Node", { value: null, configurable: true })
+          })
+          const unavailable = yield* upload
+          const supported = yield* fullySupports("upload.replacedNode")
+          for (const result of [replaced, unavailable]) {
+            if (supported) {
+              assert.strictEqual(result._tag, "Success")
+            } else {
+              assert.strictEqual(result._tag, "Failure")
+              if (result._tag === "Failure") {
+                assert.deepInclude((result.failure as { readonly reason: unknown }).reason, {
+                  _tag: "Unsupported",
+                  capability: "upload.replacedNode"
+                })
+              }
+            }
+          }
+        }), timeout)
+
+      it.effect("resolves an adopted iframe or reports the documented contentFrame refusal", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<iframe></iframe>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            const child = document.querySelector("iframe")!.contentDocument!.createElement("iframe")
+            child.id = "child"
+            child.srcdoc = "<p>inside</p>"
+            document.body.append(document.adoptNode(child))
+          })
+          const frame = page.frame(page.locator("#child"))
+          if (yield* fullySupports("frames.contentFrame")) {
+            yield* frame.locator("p").pipe(Expect.toHaveText("inside"))
+          } else {
+            const error = yield* Effect.flip(frame.resolve)
+            assert.deepInclude((error as { readonly reason: unknown }).reason, {
+              _tag: "Unsupported",
+              capability: "frames.contentFrame"
+            })
+          }
+        }), timeout)
     })
   })

@@ -129,5 +129,103 @@ export const pageConstructors = <R>(it: ReturnType<typeof SharedContext.guard<R>
         assert.strictEqual(yield* select.readValue, "Two")
         assert.strictEqual(yield* page.locator("output").readText, "input change")
       }), timeout)
+
+    it.effect(
+      "captures a screenshot with animations disabled after the page removes NodeFilter",
+      () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, `<p>Seen</p>`), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.deleteProperty(globalThis, "NodeFilter")
+          })
+          yield* page.screenshot({ animations: "disabled" }).pipe(Deadline.within("5 seconds"))
+        }),
+      timeout
+    )
+
+    it.effect("reads a shadow host's text after the page replaces NodeList iteration", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        yield* page.goto(fixtureUrl(origin, `<div id="host"></div>`), { waitUntil: "load" })
+        yield* page.evaluateInMainWorld(() => {
+          const root = document.querySelector("#host")!.attachShadow({ mode: "open" })
+          root.innerHTML = "<span>Inside</span>"
+        })
+        // The engine installs with the first query, before the page replaces the iterator
+        assert.strictEqual(yield* page.locator("#host").count, 1)
+        yield* Effect.addFinalizer(() =>
+          page.evaluateInMainWorld(() => {
+            const saved = Symbol.for("strider-test/NodeList-iterator")
+            const original = (globalThis as any)[saved]
+            if (original !== undefined) NodeList.prototype[Symbol.iterator] = original
+          }).pipe(Effect.ignore)
+        )
+        yield* page.evaluateInMainWorld(() => {
+          ;(globalThis as any)[Symbol.for("strider-test/NodeList-iterator")] = NodeList.prototype[Symbol.iterator]
+          NodeList.prototype[Symbol.iterator] = function() {
+            throw new Error("page iterator replacement")
+          }
+        })
+        assert.strictEqual(yield* page.locator("#host").readText.pipe(Deadline.within("5 seconds")), "Inside")
+      }), timeout)
+
+    it.effect("names a fieldset after the page replaces children collection iteration", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        yield* page.goto(fixtureUrl(origin, "<fieldset><legend>Billing</legend></fieldset>"), { waitUntil: "load" })
+        const fieldset = page.getByRole("group", { name: "Billing" })
+        assert.strictEqual(yield* fieldset.count, 1)
+        yield* page.evaluateInMainWorld(() => {
+          Object.defineProperty(HTMLCollection.prototype, Symbol.iterator, {
+            value() {
+              throw new Error("page children iterator")
+            },
+            configurable: true
+          })
+        })
+        assert.strictEqual(yield* fieldset.count, 1)
+      }), timeout)
+
+    it.effect("selects an option after the page replaces options collection iteration", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        yield* page.goto(fixtureUrl(origin, "<select><option>One</option><option>Two</option></select>"), {
+          waitUntil: "load"
+        })
+        const select = page.locator("select")
+        assert.strictEqual(yield* select.readValue, "One")
+        yield* page.evaluateInMainWorld(() => {
+          Object.defineProperty(HTMLOptionsCollection.prototype, Symbol.iterator, {
+            value() {
+              throw new Error("page collection iterator")
+            },
+            configurable: true
+          })
+        })
+        yield* select.selectOption({ label: "Two" })
+        assert.strictEqual(yield* select.readValue, "Two")
+      }), timeout)
+
+    it.effect("fills an input after the page replaces Element and HTMLInputElement", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        yield* page.goto(fixtureUrl(origin, `<input id="name" value="old">`), { waitUntil: "load" })
+        yield* page.evaluateInMainWorld(() => {
+          // oxlint-disable-next-line typescript/no-extraneous-class -- replaces window.Element with a plain class
+          Object.defineProperty(window, "Element", { value: class {}, configurable: true, writable: true })
+          // oxlint-disable-next-line typescript/no-extraneous-class -- replaces window.HTMLInputElement with a plain class
+          Object.defineProperty(window, "HTMLInputElement", { value: class {}, configurable: true, writable: true })
+        })
+        const input = page.locator("#name")
+        assert.strictEqual(yield* input.count.pipe(Deadline.within("5 seconds")), 1)
+        yield* input.fill("new").pipe(Deadline.within("5 seconds"))
+        assert.strictEqual(yield* input.readValue, "new")
+      }), timeout)
   })
 }
