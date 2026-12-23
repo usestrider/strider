@@ -494,6 +494,9 @@ export const withBodyLimit: {
  * memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and WebKit return the body
  * of a response served from their cache.
  *
+ * On Chromium, a popup's initial document, when a service worker serves it, has no body to read: reading it fails
+ * with `BodyUnavailable`, `why: "evicted"`.
+ *
  * On stock WebKit, a 401 response waits for its body before it is delivered. On Firefox, a challenged 401 or 407
  * that Firefox declines without prompting (such as `fetch` with `credentials: "omit"`) is likewise delivered once
  * its body ends, the request fails, or its page closes.
@@ -592,6 +595,9 @@ export const next: {
  * On Firefox, a response served from its cache has no body to read, such as a stylesheet a reload takes from the
  * memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and WebKit return the body
  * of a response served from their cache.
+ *
+ * On Chromium, a popup's initial document, when a service worker serves it, has no body to read: reading it fails
+ * with `BodyUnavailable`, `why: "evicted"`.
  *
  * On stock WebKit, a 401 response waits for its body before it is delivered. On Firefox, a challenged 401 or 407
  * that Firefox declines without prompting (such as `fetch` with `credentials: "omit"`) is likewise delivered once

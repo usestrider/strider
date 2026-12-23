@@ -5177,6 +5177,139 @@ i::before {
             })
           }), timeout)
 
+        it.effect(
+          "a name from rendered content takes its text-transform, and attributes and unrendered text don't",
+          () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(
+                backend,
+                `<style>.u{text-transform:uppercase}.c{text-transform:capitalize}
+#before::before{content:"aBc";text-transform:uppercase}</style>
+<button data-t class="u">aBc</button>
+<span id="span" class="u">aBc</span><button data-t aria-labelledby="span"></button>
+<svg><text id="tspan" role="textbox" class="u">aBc<tspan display="none">X</tspan></text></svg>
+<button data-t aria-labelledby="tspan">Fallback</button>
+<svg><text id="turkish" role="textbox" class="u"><tspan lang="tr">i</tspan></text></svg>
+<button data-t aria-labelledby="turkish">Fallback</button>
+<svg><text id="quote" role="textbox" class="c"><tspan>say '</tspan><tspan>hello'</tspan></text></svg>
+<button data-t aria-labelledby="quote">Fallback</button>
+<svg><text id="astral" role="textbox" class="c"><tspan>𐐨</tspan><tspan>ing</tspan></text></svg>
+<button data-t aria-labelledby="astral">Fallback</button>
+<svg><text id="split" role="textbox" class="c"><tspan>hel</tspan><tspan>lo world</tspan></text></svg>
+<button data-t aria-labelledby="split">Fallback</button>
+<div hidden id="unrendered"><span class="u">aBc</span></div><button data-t aria-labelledby="unrendered"></button>
+<div style="visibility:hidden" id="invisible"><span class="u">aBc</span></div>
+<button data-t aria-labelledby="invisible"></button>
+<button data-t id="before"></button>
+<button data-t class="u" aria-label="aBc">x</button>
+<button data-t class="u"><img alt="aBc" src="data:,"></button>
+<button data-t class="u"><input value="aBc"></button>`
+              )
+              assert.deepStrictEqual(namesOf(yield* send(marked)), [
+                "ABC",
+                "ABC",
+                "ABC",
+                "İ",
+                "Say 'Hello'",
+                "𐐨Ing",
+                "Hello World",
+                "aBc",
+                "ABC",
+                "ABC",
+                "aBc",
+                "aBc",
+                "aBc"
+              ])
+            }),
+          timeout
+        )
+
+        it.effect("names use the case and word boundaries of rendered text runs", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>
+.c { text-transform: capitalize }
+#alternative::before { content: "hel" / "hi " }
+</style>
+<button data-t class="c">one<div>two</div>three</button>
+<button data-t class="c">one<span style="display:inline-block">two</span>three</button>
+<button data-t class="c">ᾀλφα ქართული</button>
+<button data-t class="c"><span id="alternative">lo</span></button>
+<button data-t lang="tr_TR" style="text-transform:uppercase">i</button>
+<svg><text role="textbox" id="editor" xml:lang="tr" style="text-transform:uppercase">istanbul</text></svg>
+<button data-t aria-labelledby="editor"></button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [
+              "One Two Three",
+              "One Two three",
+              "ᾈλφα ქართული",
+              "hi lo",
+              "İ",
+              "İSTANBUL"
+            ])
+          }), timeout)
+
+        it.effect("names follow layout boundaries, nested slot styles, and the rendered language", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<meta http-equiv="content-language" content="tr">
+<style>
+.c { text-transform: capitalize }
+.u { text-transform: uppercase }
+#image::before { content: url(data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=) / "two" }
+#empty-block::before { content: ""; display: block }
+#empty-float::before { content: ""; float: left }
+#generated-block::before { display: block; content: "two" }
+</style>
+<button data-t class="c">one<span style="display:contents"><span style="display:block">two</span></span>three</button>
+<button data-t class="c">one<span style="display:inline-block"><div>two</div><!--comment--></span>three</button>
+<button data-t class="c">one<span style="position:absolute">two</span>three</button>
+<button data-t class="c">one<span style="float:left">two</span>three</button>
+<button data-t class="c">one<span style="position:absolute">two<div>x</div></span>three</button>
+<button data-t class="c">one<span style="display:inline-block"><div>two</div> </span>three</button>
+<button data-t class="c">one<span> </span>two</button>
+<button data-t class="c">one<span><span>two </span></span>three</button>
+<button data-t class="c">one<span><i style="display:inline-block">two<span> </span></i></span>three</button>
+<button data-t class="c">one<span><i style="display:inline-block"><div>two</div><span></span></i></span>three</button>
+<button data-t class="c">one<span><i style="display:inline-block">two<!--c--> </i></span>three</button>
+<button data-t class="c">one<span><i style="display:inline-block">first <b style="float:left">two</b> </i></span>three</button>
+<button data-t class="c">one<span><i id="generated-block" style="display:inline-block"> </i></span>three</button>
+<button data-t class="c">one<i id="empty-block" style="position:absolute"> </i>three</button>
+<button data-t class="c">one<i id="empty-float" style="position:absolute"> </i>three</button>
+<button data-t class="c">one<span><b style="display:inline-block">first<!--c--> <b style="float:left">two</b> </b></span>three</button>
+<button data-t class="c" aria-labelledby="end">one<span id="image"></span><span id="end">three</span></button>
+<button data-t><span id="host"></span></button>
+<script>
+document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
+  '<slot style="text-transform:lowercase"><slot style="text-transform:uppercase">aBc</slot></slot>'
+</script>
+<button data-t class="u">i</button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [
+              "One Two Three",
+              "One Two three",
+              "One two three",
+              "One Two three",
+              "One Two X three",
+              "One Two three",
+              "One Two",
+              "Onetwo Three",
+              "One Two Three",
+              "One Two Three",
+              "One Two Three",
+              "One First Two three",
+              "One Two three",
+              "One Three",
+              "One Three",
+              "One First Two three",
+              "Three",
+              "ABC",
+              "İ"
+            ])
+          }), timeout)
+
         it.effect("snapshots and name assertions use the exposed name for editable paragraphs", () =>
           Effect.gen(function*() {
             const { send } = yield* open(

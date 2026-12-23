@@ -328,6 +328,8 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
   eventScopes: Network.eventScopes(state),
   apply: (session, method, params, received) =>
     Effect.suspend(() => {
+      // A body mirror reports its target's network a second time; only its stored bodies are read
+      if (state.bodyMirrors.has(session)) return Effect.void
       const target = session.key === undefined ? undefined : state.targets.get(session)
       const event = target === undefined ? State.dispatchContext(state, undefined) : target.event
       event.received = received
@@ -340,11 +342,21 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
     }),
   lost: (session) =>
     Effect.suspend(() => {
+      if (state.bodyMirrors.has(session)) return Effect.void
       Targets.lost(state, session)
       return state.buffer.flush
     }),
   ended: (session, reason) =>
     Effect.suspend(() => {
+      if (state.bodyMirrors.delete(session)) {
+        for (const target of state.targets.values()) {
+          if (target.bodyMirror === session) {
+            target.bodyMirror = undefined
+            target.mirrorAttach = undefined
+          }
+        }
+        return Effect.void
+      }
       if (session.key === undefined) {
         // No popup attaches after the connection, so none can name a crashed page
         state.crashedTargets.clear()

@@ -34,7 +34,8 @@
  * - **`getByText`** matches the smallest element that says it: its text matches and no child element's does.
  *   The document's `head` isn't searched.
  * - **`getByRole`** takes the first role token the engine knows from `role`, or else the implicit role under
- *   HTML-AAM, and computes the accessible name under accname 1.2.
+ *   HTML-AAM, and computes the accessible name under accname 1.2, reading text from content in its CSS
+ *   `text-transform`, as Chromium does, where text matchers and snapshots read it as written.
  * - **Actions** take an initial stability sample immediately, then check at each animation frame until the
  *   checks pass or the round's cap runs out. The checks (CONCEPTS.md §8) are visible, enabled, notInert,
  *   inViewport (scrolling into view once), stable across `frames` rendering updates, and receivesPointer at
@@ -1128,7 +1129,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     createHTMLDocument: method(DOMImplementation.prototype, "createHTMLDocument"),
     importNode: method(Document.prototype, "importNode"),
     assignedSlot: getter(Element.prototype, "assignedSlot"),
+    textAssignedSlot: getter(Text.prototype, "assignedSlot"),
+    previousSibling: getter(Node.prototype, "previousSibling"),
     getAttribute: method(Element.prototype, "getAttribute"),
+    getAttributeNS: method(Element.prototype, "getAttributeNS"),
     hasAttribute: method(Element.prototype, "hasAttribute"),
     hasAttributeNS: method(Element.prototype, "hasAttributeNS"),
     getAttributeNames: method(Element.prototype, "getAttributeNames"),
@@ -2809,9 +2813,16 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /**
    * The text a computed CSS `content` value gives: its alternative text after `/` when there is one, otherwise its
    * strings and `attr()` values joined. Anything else, such as `url()` or `counter()`, gives `undefined`, and so
-   * does any value on the element itself without alternative text.
+   * does any value on the element itself without alternative text. `part` asks for one part instead: the
+   * alternative text alone, `undefined` without one, or the visible content before the `/`, where a value
+   * that isn't a string, such as an image, reads as an object replacement character (U+FFFC).
    */
-  const parseCssContent = (element: Element, value: string, pseudo: boolean): string | undefined => {
+  const parseCssContent = (
+    element: Element,
+    value: string,
+    pseudo: boolean,
+    part?: "alternative" | "visible"
+  ): string | undefined => {
     type Token = { readonly kind: "string" | "attr" | "slash" | "other"; readonly value: string }
     const tokens: Array<Token> = []
     // Skips a quoted string from its opening quote, returning its value and the index after it.
@@ -2870,12 +2881,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       }
     }
     const slash = tokens.findIndex((token) => token.kind === "slash")
-    if (slash === -1 && !pseudo) return undefined
-    const parts = slash === -1 ? tokens : tokens.slice(slash + 1)
+    if (slash === -1 && (part === "alternative" || (part === undefined && !pseudo))) return undefined
+    const parts = slash === -1 ? tokens : part === "visible" ? tokens.slice(0, slash) : tokens.slice(slash + 1)
     let out = ""
     for (const token of parts) {
       if (token.kind === "string") out += token.value
       else if (token.kind === "attr") out += dom.getAttribute(element, token.value) ?? ""
+      else if (part === "visible" && token.kind === "other") out += "\ufffc"
       else return undefined
     }
     return out
@@ -2899,9 +2911,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     element: Element,
     pseudo?: "::before" | "::after",
     hidden = false,
-    object = element instanceof HTMLObjectElement ? element : undefined
+    object = element instanceof HTMLObjectElement ? element : undefined,
+    style = getComputedStyle(element, pseudo)
   ): string | undefined => {
-    const style = getComputedStyle(element, pseudo)
     const value = style.content
     if (value === "" || value === "none" || value === "normal") return undefined
     if (style.display === "none" || style.visibility === "hidden") return undefined
@@ -2911,6 +2923,529 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       return undefined
     }
     return style.display === "inline" || style.display === "" ? content : ` ${content} `
+  }
+
+  /** The parent of a node in the flat tree: an assigned node's slot, a shadow root's host, else its parent element. */
+  const nodeParent = (node: Node): Element | null => {
+    if (node instanceof Element) return flatParent(node)
+    const slot = node instanceof Text ? dom.textAssignedSlot(node) : null
+    if (slot !== null) return slot
+    const parent = dom.parentNode(node)
+    return parent instanceof ShadowRoot ? parent.host : parent instanceof Element ? parent : null
+  }
+
+  /**
+   * The node before another in the flat tree, among its parent's children: an assigned node's previous sibling
+   * assigned to the same slot, otherwise its previous sibling. A slot assigned to that slot is one of them, and a walk
+   * reads its own assigned nodes as its children.
+   */
+  const previousFlatSibling = (node: Node): Node | null => {
+    const slot = assignedSlotOf(node)
+    if (slot === null) return dom.previousSibling(node)
+    // Nodes assigned to the same slot are its host's children, in tree order, so the others are skipped
+    for (let sibling = dom.previousSibling(node); sibling !== null; sibling = dom.previousSibling(sibling)) {
+      if (assignedSlotOf(sibling) === slot) return sibling
+    }
+    return null
+  }
+
+  const assignedSlotOf = (node: Node): HTMLSlotElement | null =>
+    node instanceof Element ? dom.assignedSlot(node) : node instanceof Text ? dom.textAssignedSlot(node) : null
+
+  const XML_NAMESPACE = "http://www.w3.org/XML/1998/namespace"
+
+  /**
+   * The language of an element's text: the `xml:lang`, else the `lang`, of the element or of its nearest flat-tree
+   * ancestor with either, else the document's language.
+   */
+  const languageOf = (element: Element): string => {
+    for (let current: Element | null = element; current !== null; current = flatParent(current)) {
+      const lang = dom.getAttributeNS(current, XML_NAMESPACE, "lang") ?? dom.getAttribute(current, "lang")
+      if (lang !== null) return lang
+    }
+    return documentLanguage()
+  }
+
+  /** The document's language as `documentLanguage` read it, kept until the tree caches clear. */
+  let documentLang: string | undefined
+
+  /**
+   * The document's language, as Chromium takes it: the `content` of the last `<meta http-equiv="content-language">`
+   * in the document, as written, so a list such as `tr, en` names no language the case mapping knows. It is read
+   * once a request, and kept until the tree caches clear.
+   */
+  const documentLanguage = (): string => {
+    if (documentLang !== undefined) return documentLang
+    let lang = ""
+    for (const meta of Array.from(dom.documentQuerySelectorAll(document, "meta[http-equiv][content]"))) {
+      if ((dom.getAttribute(meta, "http-equiv") ?? "").toLowerCase() === "content-language") {
+        lang = dom.getAttribute(meta, "content") ?? ""
+      }
+    }
+    documentLang = lang
+    return lang
+  }
+
+  /**
+   * The languages whose case mappings differ from the language-neutral ones, which Chromium applies: Turkish and
+   * Azerbaijani dotted and dotless `i`, Lithuanian's retained dot, and Greek's accents, which uppercase drops.
+   */
+  const CASED_LANGUAGES = new Set(["tr", "az", "lt", "el"])
+
+  /**
+   * Text upper- or lowercased in a language, as Chromium maps it: by the language's own mapping when its tag's
+   * primary subtag, in any case and ended by `-`, `_`, `@` or the tag's end, names one of `CASED_LANGUAGES`, so
+   * `tr_TR` and `TR` are Turkish, else by the language-neutral mapping.
+   */
+  const changeCase = (text: string, upper: boolean, lang: string): string => {
+    const primary = /^([A-Za-z]+)(?:[-_@]|$)/.exec(lang)?.[1]?.toLowerCase()
+    if (primary !== undefined && CASED_LANGUAGES.has(primary)) {
+      return upper ? text.toLocaleUpperCase(primary) : text.toLocaleLowerCase(primary)
+    }
+    return upper ? text.toUpperCase() : text.toLowerCase()
+  }
+
+  /**
+   * The characters of the Basic Multilingual Plane whose Unicode simple titlecase mapping differs from their
+   * uppercase, other than the Greek ranges `titleUnit` computes: the Latin digraphs, whose titlecase is a letter of
+   * its own, and the Greek capitals with prosgegrammeni and lowercase with ypogegrammeni outside U+1F80 to U+1FAF.
+   */
+  const TITLECASE: Record<string, string> = {
+    "Ǆ": "ǅ",
+    "ǅ": "ǅ",
+    "ǆ": "ǅ",
+    "Ǉ": "ǈ",
+    "ǈ": "ǈ",
+    "ǉ": "ǈ",
+    "Ǌ": "ǋ",
+    "ǋ": "ǋ",
+    "ǌ": "ǋ",
+    "Ǳ": "ǲ",
+    "ǲ": "ǲ",
+    "ǳ": "ǲ",
+    "ᾳ": "ᾼ",
+    "ᾼ": "ᾼ",
+    "ῃ": "ῌ",
+    "ῌ": "ῌ",
+    "ῳ": "ῼ",
+    "ῼ": "ῼ"
+  }
+
+  /**
+   * One UTF-16 code unit in its Unicode simple titlecase mapping, as Chromium maps it for `capitalize`:
+   * - a surrogate, half of a character outside the Basic Multilingual Plane, stays as it is;
+   * - Georgian Mkhedruli letters (U+10D0 to U+10FF) titlecase to themselves, though they uppercase to Mtavruli;
+   * - Greek letters with ypogegrammeni and capitals with prosgegrammeni (U+1F80 to U+1FAF) titlecase to the
+   *   capital with prosgegrammeni, as do the other three pairs and the Latin digraphs in `TITLECASE`;
+   * - any other character takes its uppercase when that is one code unit, and stays as it is when it has none,
+   *   as `ß`, `ŉ` and the ligatures, whose uppercase is longer.
+   */
+  const titleUnit = (unit: string): string => {
+    const code = unit.charCodeAt(0)
+    if ((code >= 0xd800 && code <= 0xdfff) || (code >= 0x10d0 && code <= 0x10ff)) return unit
+    if (code >= 0x1f80 && code <= 0x1faf) return String.fromCharCode(code | 0x08)
+    const title = TITLECASE[unit]
+    if (title !== undefined) return title
+    const upper = unit.toUpperCase()
+    return upper.length === 1 ? upper : unit
+  }
+
+  /** The word segmenter `capitalize` breaks text with, made on its first use. */
+  let wordSegmenter: Intl.Segmenter | undefined
+
+  /**
+   * Text in `capitalize`, as Chromium transforms it: each word break, found with `before`, the last code unit of the
+   * text rendered before it, puts the code unit after it in titlecase. A no-break space separates words as a space.
+   */
+  const capitalize = (text: string, before: string): string => {
+    wordSegmenter ??= new Intl.Segmenter(undefined, { granularity: "word" })
+    const joined = (before === " " ? " " : before) + text.replace(/ /g, " ")
+    let out = ""
+    let at = 0
+    for (const { index } of wordSegmenter.segment(joined)) {
+      if (index === 0) continue
+      out += text.slice(at, index - 1) + (text[index - 1] === " " ? " " : titleUnit(joined[index]!))
+      at = index
+    }
+    return out + text.slice(at)
+  }
+
+  /** The case `text-transform` gives text, of the three a name applies: `full-width` and the others are ignored. */
+  const caseTransform = (style: CSSStyleDeclaration): "uppercase" | "lowercase" | "capitalize" | undefined => {
+    const value = style.textTransform
+    if (value === "none") return undefined
+    for (const keyword of value.split(" ")) {
+      if (keyword === "uppercase" || keyword === "lowercase" || keyword === "capitalize") return keyword
+    }
+    return undefined
+  }
+
+  /** Whether an element has a layout box, or, with `display: contents`, sits in one. */
+  const laidOut = (element: Element): boolean => {
+    for (let current: Element | null = element; current !== null; current = flatParent(current)) {
+      if (dom.getClientRects(current).length > 0) return true
+      if (getComputedStyle(current).display !== "contents") return false
+    }
+    return false
+  }
+
+  /** Elements whose box is atomic, never one text flows through, though their `display` is `inline`. */
+  const INLINE_REPLACED = new Set([
+    "br",
+    "img",
+    "input",
+    "select",
+    "textarea",
+    "button",
+    "video",
+    "audio",
+    "canvas",
+    "iframe",
+    "embed",
+    "object",
+    "svg",
+    "math"
+  ])
+
+  /**
+   * How a walk back through rendered text treats an element's box, as Chromium's walk over its layout tree does:
+   * - `none`: no box, nothing to read (`display: none`);
+   * - `contents`: no box of its own, so its children's boxes stand in its place (`display: contents`);
+   * - `inline`: an inline box text flows through, read through to what is before it;
+   * - `outOfFlow`: an absolutely or fixed positioned box, read through as an inline is, though its content isn't
+   *   part of the line around it;
+   * - `atomic`: a replaced element, such as an image, a control, or a line break, which reads as a space;
+   * - `inlineLevel`: an inline-level box with content of its own, such as an `inline-block`, or a float: read into,
+   *   to its last letter, and its content starts a word;
+   * - `block`: an in-flow block-level box: inline content beside it is a block of its own, so a walk back from that
+   *   content ends at it, while a walk that reaches it with no inline content after it reads into it.
+   */
+  type BoxKind = "none" | "contents" | "inline" | "outOfFlow" | "atomic" | "inlineLevel" | "block"
+  const boxKind = (element: Element, style: CSSStyleDeclaration): BoxKind => {
+    const display = style.display
+    if (display === "none") return "none"
+    if (display === "contents") return "contents"
+    if (style.position === "absolute" || style.position === "fixed") return "outOfFlow"
+    const name = dom.localName(element)
+    if (element instanceof SVGElement && name !== "svg") {
+      return display === "inline" && (name === "tspan" || name === "textPath" || name === "a") ? "inline" : "block"
+    }
+    if (INLINE_REPLACED.has(name)) return "atomic"
+    if (style.cssFloat !== "none" && style.cssFloat !== "") return "inlineLevel"
+    if (display === "inline") return "inline"
+    return display.startsWith("inline") || display.startsWith("ruby") ? "inlineLevel" : "block"
+  }
+
+  /** Whether a walk back reads through an element's box to what is before it. */
+  const readThrough = (kind: BoxKind): boolean => kind === "inline" || kind === "contents" || kind === "outOfFlow"
+
+  /**
+   * The visible string a pseudo-element generates, before any alternative text, or `""` when it generates none. An
+   * image or another value that isn't a string reads as an object replacement character, as an `<img>` reads.
+   */
+  const generatedString = (
+    element: Element,
+    pseudo: "::before" | "::after",
+    style = getComputedStyle(element, pseudo)
+  ): string => {
+    const value = style.content
+    if (value === "" || value === "none" || value === "normal" || style.display === "none") return ""
+    return parseCssContent(element, value, true, "visible") ?? ""
+  }
+
+  /**
+   * How a walk back through rendered text treats a pseudo-element's box, by its own computed style, as `BoxKind`
+   * treats an element's: `none` when it generates no box (no `content`, or `display: none`), `outOfFlow` when
+   * absolutely or fixed positioned, `float` when floated, `inline` for an inline box (or `display: contents`),
+   * `inlineLevel` for another inline-level box, such as an `inline-block`, and `block` for a block-level one. The
+   * host's name plays no part, so a button's `::before` is not a replaced element.
+   */
+  type GeneratedKind = "none" | "outOfFlow" | "float" | "inline" | "inlineLevel" | "block"
+  const generatedKind = (style: CSSStyleDeclaration): GeneratedKind => {
+    const display = style.display
+    if (style.content === "none" || style.content === "normal" || display === "none") return "none"
+    if (style.position === "absolute" || style.position === "fixed") return "outOfFlow"
+    if (style.cssFloat !== "none" && style.cssFloat !== "") return "float"
+    if (display === "inline" || display === "contents") return "inline"
+    return display.startsWith("inline") || display.startsWith("ruby") ? "inlineLevel" : "block"
+  }
+
+  /**
+   * One step of a walk back through a pseudo-element's box, as `stepBack` takes one through an element of the same
+   * kind: an inline box gives the last code unit of its string, or nothing when empty, and is inline content; a
+   * positioned box gives its last code unit, or nothing, and the walk goes on past it; a block-level box is a word
+   * break when inline content follows it in the walk, and otherwise, like a float or another inline-level box, gives
+   * its last code unit, or a space when empty.
+   */
+  const stepBackGenerated = (
+    element: Element,
+    pseudo: "::before" | "::after",
+    walk: { inline: boolean }
+  ): string | undefined => {
+    const style = getComputedStyle(element, pseudo)
+    const kind = generatedKind(style)
+    if (kind === "none") return undefined
+    const text = generatedString(element, pseudo, style)
+    const last = text === "" ? undefined : text[text.length - 1]
+    switch (kind) {
+      case "inline":
+        walk.inline = true
+        return last
+      case "outOfFlow":
+        return last
+      case "block":
+        if (walk.inline) return " "
+        return last ?? " "
+      default:
+        walk.inline = true
+        return last ?? " "
+    }
+  }
+
+  /**
+   * What a walk back through rendered text finds at the start of an element's content: a step back through its
+   * `::before` (`stepBackGenerated`), continuing `walk`, else nothing, for a box the walk reads through, else a space.
+   */
+  const startOfContent = (
+    element: Element,
+    style = getComputedStyle(element),
+    walk = { inline: false }
+  ): string | undefined => {
+    const before = stepBackGenerated(element, "::before", walk)
+    if (before !== undefined) return before
+    return readThrough(boxKind(element, style)) ? undefined : " "
+  }
+
+  /** Text of only collapsible white space, which renders only where `whiteSpaceRenders` says. */
+  const blank = (value: string): boolean => /^[ \t\n\r\f]*$/.test(value)
+
+  /**
+   * Whether a text node of only collapsible white space renders, as Chromium decides whether such a node gets a
+   * layout box: by what comes before it in its parent, not what follows it. It renders after inline content, such as
+   * text that doesn't end in white space, an inline box, even an empty one, an inline-level box other than a line
+   * break, or inline generated content, and, with nothing before it, first in an inline box. It renders nothing after
+   * text ending in white space, white space alone included, since either it renders and this node follows it, or it
+   * doesn't for the reason this node doesn't, after a block-level box or generated content, or a line break, or first
+   * in a block container. Comments, empty text, boxes and generated content out of flow or floated, and elements not
+   * displayed are passed over, and a `display: contents` box's children and generated content stand in its place.
+   */
+  const whiteSpaceRenders = (node: Text): boolean => {
+    for (let current: Node = node;;) {
+      for (let sibling = previousFlatSibling(current); sibling !== null; sibling = previousFlatSibling(sibling)) {
+        const found = inlineBefore(sibling)
+        if (found !== undefined) return found
+      }
+      const parent = nodeParent(current)
+      if (parent === null) return false
+      const style = getComputedStyle(parent)
+      const before = generatedBefore(parent, "::before")
+      if (before !== undefined) return before
+      if (style.display !== "contents") return boxKind(parent, style) === "inline"
+      current = parent
+    }
+  }
+
+  /**
+   * For a pseudo-element before white space, as `inlineBefore` reads a node, by the pseudo-element's own computed
+   * style: `undefined` when it generates no box (no `content`, or `display: none`) or one out of flow or floated,
+   * `false` for a block-level box, and `true` for an inline or inline-level one.
+   */
+  const generatedBefore = (element: Element, pseudo: "::before" | "::after"): boolean | undefined => {
+    const kind = generatedKind(getComputedStyle(element, pseudo))
+    if (kind === "none" || kind === "outOfFlow" || kind === "float") return undefined
+    return kind !== "block"
+  }
+
+  /**
+   * For a node before white space, `whiteSpaceRenders`'s step back: `true` for inline content, `false` for text
+   * ending in white space (white space alone included), a block-level box, or a line break, or `undefined` when the
+   * node, such as empty text, is passed over.
+   */
+  const inlineBefore = (node: Node): boolean | undefined => {
+    if (node instanceof Text) {
+      const value = dom.nodeValue(node) ?? ""
+      return value === "" ? undefined : !blank(value[value.length - 1]!)
+    }
+    if (!(node instanceof Element) || SKIPPED.has(dom.localName(node))) return undefined
+    const style = getComputedStyle(node)
+    switch (boxKind(node, style)) {
+      case "none":
+      case "outOfFlow":
+        return undefined
+      case "contents": {
+        const after = generatedBefore(node, "::after")
+        if (after !== undefined) return after
+        const children = renderedChildNodes(node)
+        for (let i = children.length - 1; i >= 0; i--) {
+          const found = inlineBefore(children[i]!)
+          if (found !== undefined) return found
+        }
+        return generatedBefore(node, "::before")
+      }
+      case "block":
+        return false
+      case "atomic":
+        return dom.localName(node) !== "br"
+      default:
+        return style.cssFloat === "none" || style.cssFloat === "" ? true : undefined
+    }
+  }
+
+  /**
+   * One step of a walk back through rendered text: the last code unit `node` renders, `" "` for a word break, or
+   * `undefined` when it renders nothing and the walk goes on before it. `inline` says whether inline content
+   * follows in the same box, which makes a block-level box a word break, since that content sits in a block of its
+   * own; an inline box is inline content even when empty, and nodes that render nothing, such as comments, leave it
+   * as it was. White space alone is a word break when it renders, which depends on what precedes it, not on what
+   * follows (`whiteSpaceRenders`). An inline box's content is on the same line as what follows it, so the walk goes
+   * on into it; every other box's content is read by a walk of its own, which starts with no inline content after
+   * it, so a block at the end of an inline-block's, a float's, or a positioned box's content is read into.
+   */
+  const stepBack = (node: Node, walk: { inline: boolean }): string | undefined => {
+    if (node instanceof Text) {
+      const value = dom.nodeValue(node) ?? ""
+      if (blank(value)) return value !== "" && whiteSpaceRenders(node) ? " " : undefined
+      walk.inline = true
+      return value[value.length - 1]
+    }
+    if (!(node instanceof Element) || SKIPPED.has(dom.localName(node))) return undefined
+    const style = getComputedStyle(node)
+    const kind = boxKind(node, style)
+    switch (kind) {
+      case "none":
+        return undefined
+      case "contents": {
+        const after = stepBackGenerated(node, "::after", walk)
+        if (after !== undefined) return after
+        const children = renderedChildNodes(node)
+        for (let i = children.length - 1; i >= 0; i--) {
+          const found = stepBack(children[i]!, walk)
+          if (found !== undefined) return found
+        }
+        return stepBackGenerated(node, "::before", walk)
+      }
+      case "outOfFlow":
+        return lastRenderedIn(node, true, style)
+      case "atomic":
+        walk.inline = true
+        return " "
+      case "block":
+        if (walk.inline) return " "
+        return lastRenderedIn(node, true, style)
+      case "inline":
+        walk.inline = true
+        return lastRenderedIn(node, true, style, walk)
+      default:
+        walk.inline = true
+        return lastRenderedIn(node, true, style)
+    }
+  }
+
+  /**
+   * The last code unit an element's content renders, a step back through its `::after` only with `after`
+   * (`stepBackGenerated`), then its children, then its start. `walk` is the
+   * walk it continues, for an inline box, whose content shares the line after it; without one, a walk of its own
+   * starts, with no inline content after it.
+   */
+  const lastRenderedIn = (
+    element: Element,
+    after: boolean,
+    style = getComputedStyle(element),
+    walk = { inline: false }
+  ): string | undefined => {
+    const generated = after ? stepBackGenerated(element, "::after", walk) : undefined
+    if (generated !== undefined) return generated
+    const children = renderedChildNodes(element)
+    for (let i = children.length - 1; i >= 0; i--) {
+      const found = stepBack(children[i]!, walk)
+      if (found !== undefined) return found
+    }
+    return startOfContent(element, style, walk)
+  }
+
+  /** Whether an element has an in-flow block-level child box, which puts its inline content in blocks of its own. */
+  const holdsBlock = (element: Element): boolean =>
+    renderedChildNodes(element).some((child) => {
+      if (!(child instanceof Element) || SKIPPED.has(dom.localName(child))) return false
+      const style = getComputedStyle(child)
+      const kind = boxKind(child, style)
+      return kind === "block" || (kind === "contents" && holdsBlock(child))
+    })
+
+  /**
+   * The last UTF-16 code unit of the text rendered before a node, which `capitalize` reads to find whether the node's
+   * text starts a word, as Chromium reads it: back through text, generated content, and the boxes `stepBack` reads
+   * through or into, to a word break, as the start of the document is. Leaving a positioned box, its content is no
+   * longer part of the line after it, so the block before it is read into, unless the box holds a block, which puts
+   * the node's text in a block of its own.
+   */
+  const characterBefore = (node: Node): string => {
+    const walk = { inline: true }
+    for (let current = node;;) {
+      for (let sibling = previousFlatSibling(current); sibling !== null; sibling = previousFlatSibling(sibling)) {
+        const found = stepBack(sibling, walk)
+        if (found !== undefined) return found
+      }
+      const parent = nodeParent(current)
+      if (parent === null) return " "
+      const style = getComputedStyle(parent)
+      const start = startOfContent(parent, style, walk)
+      if (start !== undefined) return start
+      if (boxKind(parent, style) === "outOfFlow") {
+        if (walk.inline && holdsBlock(parent)) return " "
+        walk.inline = false
+      }
+      current = parent
+    }
+  }
+
+  /**
+   * Rendered text as a name from content reads it: in its computed `text-transform`, `uppercase`, `lowercase` or
+   * `capitalize`, read from `style`, the style of `element`, the element or pseudo-element it renders in, with
+   * `before` giving the code unit rendered before it, for `capitalize`. Only text with a layout box is transformed:
+   * text that isn't rendered, as in a `display: none` subtree, is read as written.
+   */
+  const transformed = (text: string, element: Element, style: CSSStyleDeclaration, before: () => string): string => {
+    if (text === "") return text
+    const transform = caseTransform(style)
+    if (transform === undefined || !laidOut(element)) return text
+    if (transform === "capitalize") return capitalize(text, before())
+    return changeCase(text, transform === "uppercase", languageOf(element))
+  }
+
+  /**
+   * A text node's text as a name from content reads it: in its parent's `text-transform` when it's rendered.
+   * `style` is its parent's computed style, when the caller has it.
+   */
+  const textForName = (node: Text, style?: CSSStyleDeclaration): string => {
+    const value = dom.nodeValue(node) ?? ""
+    const parent = nodeParent(node)
+    if (parent === null || value === "") return value
+    return transformed(value, parent, style ?? getComputedStyle(parent), () => characterBefore(node))
+  }
+
+  /**
+   * The CSS content an element or one of its pseudo-elements contributes to a name from content: `cssContent`'s, in
+   * the `text-transform` of the pseudo-element, or of the element for its own content. Alternative text after `/`
+   * is what the author wrote to be read, so it goes in as written.
+   */
+  const cssContentOfName = (
+    element: Element,
+    pseudo?: "::before" | "::after",
+    hidden = false,
+    object = element instanceof HTMLObjectElement ? element : undefined,
+    style = getComputedStyle(element, pseudo)
+  ): string | undefined => {
+    const content = cssContent(element, pseudo, hidden, object, style)
+    if (content === undefined) return content
+    if (parseCssContent(element, style.content, pseudo !== undefined, "alternative") !== undefined) return content
+    // Before `::before` is the element's own box; before its own content, its `::before`; before `::after`, its
+    // children too
+    const before = (): string =>
+      pseudo === "::before"
+        ? (readThrough(boxKind(element, getComputedStyle(element))) ? characterBefore(element) : " ")
+        : (pseudo === "::after" ? lastRenderedIn(element, false) : startOfContent(element)) ?? characterBefore(element)
+    return transformed(content, element, style, before)
   }
 
   /**
@@ -2928,18 +3463,20 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         ) continue
         const present = presence(child, element)
         if (present === "absent" || present === "inert" || (forName && present === "hidden")) continue
-        if (present === "shown") value += cssContent(child, "::before", false, element) ?? ""
+        const generated = forName ? cssContentOfName : cssContent
+        if (present === "shown") value += generated(child, "::before", false, element) ?? ""
         value += read(renderedChildNodes(child))
-        if (present === "shown") value += cssContent(child, "::after", false, element) ?? ""
+        if (present === "shown") value += generated(child, "::after", false, element) ?? ""
       }
       return value
     }
     return read(flatChildNodes(element))
   }
 
-  const nameOfNode = (node: Node, context: NameContext): string => {
+  /** A node's part of a name. `style` is the computed style of the node's parent, when the caller has it. */
+  const nameOfNode = (node: Node, context: NameContext, style?: CSSStyleDeclaration): string => {
     if (dom.nodeType(node) === Node.TEXT_NODE) {
-      const value = dom.nodeValue(node) ?? ""
+      const value = textForName(node as Text, style)
       if (value !== "" && inField(node)) context.contribution.fieldContent = true
       return value
     }
@@ -2980,9 +3517,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    */
   const contentOf = (element: Element, child: NameContext): string => {
     const hidden = child.includeHidden || child.hiddenReference
-    const renders = hidden || !skipsContent(element)
-    let content = renders ? cssContent(element, "::before", hidden) ?? "" : ""
-    const own = renders ? cssContent(element) : undefined
+    const style = hidden ? undefined : getComputedStyle(element)
+    const renders = hidden || !skipsContent(element, style)
+    let content = renders ? cssContentOfName(element, "::before", hidden) ?? "" : ""
+    const own = renders ? cssContentOfName(element, undefined, false, undefined, style) : undefined
     if (own !== undefined) {
       // Content on the element itself replaces its children.
       content += own
@@ -2991,7 +3529,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         if (!hidden) content += generatedObjectChildren(element, true)
         for (const node of renderedChildNodes(element, hidden)) {
           if (node instanceof Element && SKIPPED.has(dom.localName(node))) continue
-          const name = nameOfNode(node, child)
+          // A slot's fallback content can be a nested slot's, whose text renders in that slot's style
+          const name = nameOfNode(node, child, nodeParent(node) === element ? style : undefined)
           content += runsInline(node) ? name : ` ${name} `
         }
       }
@@ -3001,14 +3540,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         content += runsInline(target) ? name : ` ${name} `
       }
     }
-    return content + (renders ? cssContent(element, "::after", hidden) ?? "" : "")
+    return content + (renders ? cssContentOfName(element, "::after", hidden) ?? "" : "")
   }
 
   /**
    * The text an element renders, by the rules an HTML element's `innerText` follows, for an element that has no
-   * `innerText`, such as an SVG or MathML text box: its text content when it isn't rendered itself, else the text, as
-   * written, of its descendants that are rendered and visible, so not what an SVG `title` holds. `aria-hidden`
-   * descendants stay in, as they do in `innerText`.
+   * `innerText`, such as an SVG or MathML text box: its text content when it isn't rendered itself, else the text
+   * of its descendants that are rendered and visible, in their `text-transform`, so not what an SVG `title` holds.
+   * `aria-hidden` descendants stay in, as they do in `innerText`.
    */
   const editorText = (element: Element): string => {
     const rendered = (each: Element): boolean =>
@@ -3016,11 +3555,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (!rendered(element)) return dom.textContent(element) ?? ""
     let text = ""
     const walk = (parent: Element): void => {
-      const visible = getComputedStyle(parent).visibility === "visible"
+      const style = getComputedStyle(parent)
+      const visible = style.visibility === "visible"
       for (const node of Array.from(dom.childNodes(parent))) {
         if (node instanceof Element) {
           if (rendered(node)) walk(node)
-        } else if (node instanceof Text && visible) text += dom.textContent(node) ?? ""
+        } else if (node instanceof Text && visible) text += textForName(node, style)
       }
     }
     walk(element)
@@ -7047,6 +7587,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     namesFromContent.clear()
     namesFromFields.clear()
     provenance = false
+    documentLang = undefined
     fieldKinds.clear()
     fieldAncestry.clear()
     fieldText.clear()
