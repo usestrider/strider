@@ -428,10 +428,37 @@ export const pageEnd = (
 ): L1Target.CloseReason =>
   state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error) ?? closingReason(state, page) ?? unknown
 
-/** Why `page` has ended or is certain to close: a close only asked for, which its prompt can refuse, isn't. */
-const certainEnd = (state: State, page: PageEntry): L1Target.CloseReason | undefined =>
-  state.endedPages.get(page.id) ?? page.closing ??
-    (page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
+/**
+ * Waits for a close or a context removal of `page` still on its way: each holds its lock until the browser answers,
+ * and takes its mark back if it fails. Nothing holding either lock may run a command through `reportingGone`.
+ */
+const settled = (state: State, page: PageEntry): Effect.Effect<void> =>
+  Effect.suspend(() => {
+    if (state.browserEnd !== undefined || state.endedPages.has(page.id)) return Effect.void
+    const close = page.closing !== undefined && page.closeConfirmed !== true
+      ? closeLock(page).withPermits(1)(Effect.void)
+      : Effect.void
+    return Effect.andThen(
+      close,
+      Effect.suspend(() =>
+        page.context.removing && page.context.disposed !== true
+          ? contextLock(page.context).withPermits(1)(Effect.void)
+          : Effect.void
+      )
+    )
+  })
+
+/**
+ * Why `page` has ended or is certain to close, once any close on its way has settled. A close only asked for, which
+ * its prompt can refuse, isn't certain.
+ */
+const certainEnd = (state: State, page: PageEntry): Effect.Effect<L1Target.CloseReason | undefined> =>
+  Effect.map(
+    settled(state, page),
+    () =>
+      state.endedPages.get(page.id) ?? page.closing ??
+        (page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
+  )
 
 /**
  * Reports a command's failure as `Gone` where its page, or its element's document, went under it. `own` says it was
@@ -447,25 +474,32 @@ export const reportingGone = (
   document?: L1Target.DocumentId
 ) =>
 <A, R>(effect: Effect.Effect<A, Adapter.AdapterError, R>): Effect.Effect<A, Adapter.AdapterError, R> =>
-  Effect.mapError(effect, (failure) => {
-    if (failure.reason._tag !== "Protocol") return failure
+  Effect.catch(effect, (failure) => {
+    if (failure.reason._tag !== "Protocol") return Effect.fail(failure)
     const error = failure.reason.error
     const gone = (reason: L1Target.CloseReason) => Kit.gone({ _tag: "Page", id: page.id }, reason)
     // A frame Chromium doesn't know says nothing of the page, whichever session refused it
     const frame = error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame"
-    const certain = certainEnd(state, page)
-    if (frame || Kit.isTargetGone(error)) {
-      if (own && !frame) return gone(pageEnd(state, page, error))
-      const lost = error.reason._tag === "SessionEnded" &&
+    const targetGone = frame || Kit.isTargetGone(error)
+    if (!targetGone && error.reason._tag !== "Rejected") return Effect.fail(failure)
+    if (targetGone) {
+      if (own && !frame) return Effect.fail(gone(pageEnd(state, page, error)))
+      // Only the connection's or the model's loss is the page's too: a frame's crash isn't
+      if (
+        error.reason._tag === "SessionEnded" &&
         (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
-      if (lost || certain !== undefined) {
-        return gone(state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error) ?? certain!)
+      ) {
+        return Effect.fail(gone(state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error)!))
       }
-      return document === undefined
-        ? failure
-        : Kit.gone({ _tag: "Document", id: document }, new L1Target.DocumentReplaced({}))
     }
-    return error.reason._tag !== "Rejected" || certain === undefined ? failure : gone(certain)
+    return Effect.flatMap(certainEnd(state, page), (certain) =>
+      Effect.fail(
+        certain !== undefined
+          ? gone(certain)
+          : targetGone && document !== undefined
+          ? Kit.gone({ _tag: "Document", id: document }, new L1Target.DocumentReplaced({}))
+          : failure
+      ))
   })
 
 /** Serializes forced closes of `page` so concurrent calls do not clobber `closing` or send duplicate closes. */

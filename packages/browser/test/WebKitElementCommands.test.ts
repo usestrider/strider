@@ -83,14 +83,16 @@ describe("stock WebKit refusals overlapping a close that fails", () => {
         code: -32000,
         description: "refused"
       })
-      page.target!.session = {
-        send: () =>
-          Deferred.succeed(reading, undefined).pipe(
-            Effect.andThen(Deferred.await(closing)),
-            Effect.andThen(Effect.fail(new Protocol.ProtocolError({ reason: refusal }))),
-            Effect.tapError(() => Deferred.succeed(refused, undefined))
-          )
-      } as unknown as State.TargetEntry["session"]
+      Object.assign(page.target!, {
+        session: {
+          send: () =>
+            Deferred.succeed(reading, undefined).pipe(
+              Effect.andThen(Deferred.await(closing)),
+              Effect.andThen(Effect.fail(new Protocol.ProtocolError({ reason: refusal }))),
+              Effect.tapError(() => Deferred.succeed(refused, undefined))
+            )
+        }
+      })
       Object.assign(state.automation!, {
         process: () => ({
           automation: {

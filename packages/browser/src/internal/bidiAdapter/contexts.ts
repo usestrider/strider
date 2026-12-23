@@ -32,6 +32,7 @@ import {
   closeLock,
   closingReason,
   type ContextEntry,
+  contextLock,
   contextOf,
   type DownloadEntry,
   type Event,
@@ -422,8 +423,9 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
   }
   // A removal under way reports the context's end
   if (context.removing) return
-  context.removing = true
   return yield* Effect.gen(function*() {
+    if (context.removing) return
+    context.removing = true
     // Its observer, which turns scripts off in its new tabs, goes with it
     if (state.systemAccess._tag === "Present") {
       yield* Cleanup.report(
@@ -463,17 +465,21 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
       state.contextsByBidi.delete(context.bidi)
       state.buffer.emit({ _tag: "UserContextRemoved", context: id })
     })
-  }).pipe(Effect.onError((cause) =>
-    Effect.gen(function*() {
-      context.removing = false
-      if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return
-      if (state.contexts.get(id) === context) {
-        const scope: Adapter.DeclarationScope = { _tag: "UserContext", context: id }
-        yield* recoverViewport(state, scope)
-        yield* recoverScripts(state, scope)
-      }
-    })
-  ))
+  }).pipe(
+    // Taken back before the lock is released, for the commands waiting to learn whether the context goes
+    Effect.onError(() => Effect.sync(() => void (context.removing = false))),
+    contextLock(context).withPermits(1),
+    Effect.onError((cause) =>
+      Effect.gen(function*() {
+        if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return
+        if (state.contexts.get(id) === context) {
+          const scope: Adapter.DeclarationScope = { _tag: "UserContext", context: id }
+          yield* recoverViewport(state, scope)
+          yield* recoverScripts(state, scope)
+        }
+      })
+    )
+  )
 })
 
 /**
