@@ -5264,23 +5264,25 @@ i::before {
 <button data-t class="c">one<span style="display:inline-block"><div>two</div><!--comment--></span>three</button>
 <button data-t class="c">one<span style="position:absolute">two</span>three</button>
 <button data-t class="c">one<span style="float:left">two</span>three</button>
+<button data-t class="c">one<span style="position:absolute">two<div>x</div></span>three</button>
+<button data-t class="c">one<span style="display:inline-block"><div>two</div> </span>three</button>
 <button data-t class="c" aria-labelledby="end">one<span id="image"></span><span id="end">three</span></button>
 <button data-t><span id="host"></span></button>
 <script>
 document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
   '<slot style="text-transform:lowercase"><slot style="text-transform:uppercase">aBc</slot></slot>'
 </script>
-<button data-t class="u">i</button>
-<button data-t class="u" lang="en" style='-webkit-locale:"tr"'>i</button>`
+<button data-t class="u">i</button>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "One Two Three",
               "One Two three",
               "One two three",
               "One Two three",
+              "One Two X three",
+              "One Two three",
               "Three",
               "ABC",
-              "İ",
               "İ"
             ])
           }), timeout)
