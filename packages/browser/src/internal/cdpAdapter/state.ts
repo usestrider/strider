@@ -429,36 +429,34 @@ export const pageEnd = (
   state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error) ?? closingReason(state, page) ?? unknown
 
 /**
- * Waits for a close or a context removal of `page` still on its way: each holds its lock until the browser answers,
- * and takes its mark back if it fails. Nothing holding either lock may run a command through `reportingGone`.
- */
-const settled = (state: State, page: PageEntry): Effect.Effect<void> =>
-  Effect.suspend(() => {
-    if (state.browserEnd !== undefined || state.endedPages.has(page.id)) return Effect.void
-    const close = page.closing !== undefined && page.closeConfirmed !== true
-      ? closeLock(page).withPermits(1)(Effect.void)
-      : Effect.void
-    return Effect.andThen(
-      close,
-      Effect.suspend(() =>
-        page.context.removing && page.context.disposed !== true
-          ? contextLock(page.context).withPermits(1)(Effect.void)
-          : Effect.void
-      )
-    )
-  })
-
-/**
- * Why `page` has ended or is certain to close, once any close on its way has settled. A close only asked for, which
- * its prompt can refuse, isn't certain.
+ * Why `page` has ended or is certain to close; `undefined` while it is open. Its end and the browser's closing are
+ * reasons at once, and so is a confirmed close or context removal. An unconfirmed one is read under its lock, which is
+ * held until the browser answers: a mark still set then is the reason, and one taken back means reading every mark
+ * again, so one set during the wait is waited for too. A close only asked for, which its prompt can refuse, isn't
+ * certain. Neither lock is held while waiting for the other, and nothing holding either may run a command through
+ * `reportingGone`.
  */
 const certainEnd = (state: State, page: PageEntry): Effect.Effect<L1Target.CloseReason | undefined> =>
-  Effect.map(
-    settled(state, page),
-    () =>
-      state.endedPages.get(page.id) ?? page.closing ??
-        (page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
-  )
+  Effect.suspend(() => {
+    const ended = () => state.endedPages.get(page.id) ?? state.browserEnd
+    const over = ended()
+    if (over !== undefined) return Effect.succeed(over)
+    /** Reads a mark under its lock, and starts over once it has been taken back. */
+    const locked = (lock: Semaphore.Semaphore, mark: () => L1Target.CloseReason | undefined) =>
+      lock.withPermits(1)(Effect.sync(() => mark() && (ended() ?? mark()))).pipe(
+        Effect.flatMap((reason) => reason === undefined ? certainEnd(state, page) : Effect.succeed(reason))
+      )
+    if (page.closing !== undefined) {
+      return page.closeConfirmed === true
+        ? Effect.succeed(page.closing)
+        : locked(closeLock(page), () => page.closing)
+    }
+    if (!page.context.removing) return Effect.succeed(undefined)
+    const removed = new L1Target.PageClosed({ by: "userContextRemoved" })
+    return page.context.disposed === true
+      ? Effect.succeed(removed)
+      : locked(contextLock(page.context), () => page.context.removing ? removed : undefined)
+  })
 
 /**
  * Reports a command's failure as `Gone` where its page, or its element's document, went under it. `own` says it was

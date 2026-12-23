@@ -217,17 +217,22 @@ export const pageEndReason = (
     : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
 
 /**
- * Why `page` has ended or is closing, once a close still on its way has settled: it holds its lock until the browser
- * answers, and takes its mark back if it fails. Nothing holding the lock may run a command through `reportingGone`.
- * A context's removal is never taken back.
+ * Why `page` has ended or is closing; `undefined` while it is open. Its end and the browser's closing are reasons at
+ * once, and so is a confirmed close. An unconfirmed one is read under its lock, which is held until the browser
+ * answers: a mark still set then is the reason, and one taken back means reading every mark again. A context's removal,
+ * and the end of its process, are never taken back. Nothing holding the lock may run a command through
+ * `reportingGone`.
  */
 const known = (state: State, page: PageEntry): Effect.Effect<L1Target.CloseReason | undefined> =>
   Effect.suspend(() => {
-    const wait = state.browserEnd === undefined && !state.endedPages.has(page.id) &&
-        page.closing !== undefined && page.closeConfirmed !== true
-      ? closeLock(page).withPermits(1)(Effect.void)
-      : Effect.void
-    return Effect.map(wait, () => state.endedPages.get(page.id) ?? closingReason(state, page))
+    const ended = () => state.endedPages.get(page.id) ?? state.browserEnd
+    const over = ended()
+    if (over !== undefined) return Effect.succeed(over)
+    if (page.closing === undefined) return Effect.succeed(closingReason(state, page))
+    if (page.closeConfirmed === true) return Effect.succeed(page.closing)
+    return closeLock(page).withPermits(1)(Effect.sync(() => page.closing && (ended() ?? page.closing))).pipe(
+      Effect.flatMap((reason) => reason === undefined ? known(state, page) : Effect.succeed(reason))
+    )
   })
 
 /**
