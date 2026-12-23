@@ -11,7 +11,7 @@
  *
  * The clock is a script Strider runs in each document's main world before the page's own. It replaces `Date`,
  * `performance.now`, the timers, animation frames, `AbortSignal.timeout`, and the functions of `Temporal.Now` that
- * read the time, and in controlled mode `performance.timeOrigin`. A signal from `AbortSignal.timeout` aborts when
+ * read the time, and `performance.timeOrigin`. A signal from `AbortSignal.timeout` aborts when
  * the clock reaches its time, as a timer fires. Its controls are on a symbol, which a page that lists the window's
  * symbols can find.
  *
@@ -20,7 +20,8 @@
  * the clock does. After `pauseAt`, `performance.now()` carries on from where it was instead of starting from 0,
  * and `performance.timeOrigin` becomes the time it counts from. After `resume`, `performance.now()` carries on in
  * real time from where it was. Controlled time moves by whole milliseconds. On a fixed or offset clock,
- * `performance.now()` runs in real time, and moves forward with the timers when `adjust` moves the clock, or when
+ * `performance.timeOrigin` is the browser's own, except in a frame whose own document replaced its blank first one,
+ * where it stays the first document's, and `performance.now()` counts from it. `performance.now()` runs in real time, and moves forward with the timers when `adjust` moves the clock, or when
  * `setTime` moves an offset clock forward. An offset clock's wall time runs on that same timeline: it reads the
  * browser's own `Date.now()` only where it starts running, which can drift a millisecond or so from
  * `performance.now()` after that. A timer set in controlled time fires when `Date.now()` reaches the time it was set

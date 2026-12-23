@@ -12,8 +12,10 @@
  *   actionability and expectations run on native rendering. Where it shares the page's world, as on
  *   stock WebKit, the shim leaves the real ones under a symbol the engine takes them from (QUIRKS.md, Q222).
  * - **What it covers**: `Date`, `performance.now`, `setTimeout`, `setInterval`, `requestAnimationFrame` and their
- *   clears, `Temporal.Now`'s readings of the time, `AbortSignal.timeout`, and in controlled mode
- *   `performance.timeOrigin`. Not CSS animations or `document.timeline`.
+ *   clears, `Temporal.Now`'s readings of the time, `AbortSignal.timeout`, and `performance.timeOrigin`: in
+ *   controlled mode the timeline's wall time where the clock reached the document; on a fixed or offset clock the
+ *   real origin of the document the clock started in, which a frame keeps when its own document replaces its blank
+ *   first one. Not CSS animations or `document.timeline`.
  * - **It owns every timer in every mode**, so any clock can be moved or paused. A fixed or offset clock's timers
  *   are due on a running timeline, real time plus a skew that `adjust`, and `setTime` on an offset clock, move, which
  *   `performance.now()` reads, and one real timer drives the earliest; its animation frames wait on one real
@@ -24,8 +26,9 @@
  *   moves the timers into controlled time, rounding the timeline and the wall time with it up to a whole
  *   millisecond, so each keeps its place, and `resume` back. A timer set while the clock runs is due at a fractional
  *   time where `performance.now()` is (Chromium's counts tenths of a millisecond), and controlled time moves by
- *   whole ones, so after `pauseAt` it fires at the first whole millisecond at or after its delay, never before:
- *   `Date.now()`, truncated, can then read 1 ms past the time it was set plus its delay.
+ *   whole ones, so if it's still pending when `pauseAt` takes it into controlled time, it's due at the first whole
+ *   millisecond at or after its deadline, never before: `Date.now()`, truncated, can then read 1 ms past the time it
+ *   was set plus its delay.
  * - **The timeline's rules** are Playwright's clock's: controlled time moves by whole milliseconds, and
  *   `performance.now()` counts it from 0 where the clock reaches a document, or where a later install makes a
  *   document's clock controlled; after `pauseAt` it carries on from where it was. An operation runs one due timer at a time, then lets the page's queued tasks run, so the evaluation
