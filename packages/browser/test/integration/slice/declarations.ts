@@ -5269,6 +5269,41 @@ export const declarations = (
           assert.deepStrictEqual(misses, [])
         })), timeout)
 
+      it.effect("keeps a running clock timer due at its observed wall-time deadline after pauseAt", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.clock.resume
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__lateBy", [])
+          })
+          let scheduled = 0
+          for (let i = 0; i < 10; i++) {
+            const kept = yield* page.evaluateInMainWorld(() => {
+              const lateBy = Reflect.get(window, "__lateBy") as Array<number>
+              const start = Date.now()
+              const timer = setTimeout(() =>
+                lateBy.push(Date.now() - (start + 180_000)), 180_000)
+              // Only keep timers whose installation took place in one observed wall millisecond.
+              if (Date.now() === start) {
+                return true
+              }
+              clearTimeout(timer)
+              return false
+            })
+            if (kept) {
+              scheduled++
+            }
+          }
+          yield* page.clock.pauseAt(121_000)
+          yield* page.clock.adjust(120_000)
+          const offsets = yield* page.evaluateInMainWorld(() =>
+            Reflect.get(window, "__lateBy") as Array<number>
+          )
+          assert(scheduled > 0)
+          assert.deepStrictEqual(offsets, Array(scheduled).fill(0))
+        })), timeout)
+
       it.effect("moves a running clock by an adjustment, firing its timers, and keeps it running", () =>
         Effect.scoped(Effect.gen(function*() {
           const page = yield* SharedContext.newPage
