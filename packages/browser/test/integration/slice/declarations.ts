@@ -5260,8 +5260,11 @@ export const declarations = (
             const early = yield* fired
             yield* page.clock.setTime(deadline)
             const due = yield* fired
-            if (early) misses.push(`round ${round}: fired at ${deadline - 1}, 1 ms before its deadline`)
-            else if (!due) misses.push(`round ${round}: still pending at its deadline ${deadline}`)
+            if (early) {
+              misses.push(`round ${round}: fired at ${deadline - 1}, 1 ms before its deadline`)
+            } else if (!due) {
+              misses.push(`round ${round}: still pending at its deadline ${deadline}`)
+            }
           }
           assert.deepStrictEqual(misses, [])
         })), timeout)
