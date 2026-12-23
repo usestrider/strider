@@ -100,7 +100,8 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
   /** The real time since `realOrigin`, also once another document replaces that one in this realm. */
   const realPerf = (): number => {
     const current = global.performance
-    return nativeNow.call(current) + nativeOrigin.call(current) - realOrigin
+    // The origins' difference first: exact, and 0 in the first document, where adding an epoch-sized origin would round
+    return nativeNow.call(current) + (nativeOrigin.call(current) - realOrigin)
   }
   const realSetTimeout = global.setTimeout.bind(global)
   const realClearTimeout = global.clearTimeout.bind(global)
