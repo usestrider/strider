@@ -450,7 +450,9 @@ different file system needs `FileInput.bytes` instead. When the file-system plat
 browser's [`FileInput.local`](/docs/api/browser/FileInput#local) path with no file is refused as `FileUnreadable`
 naming the path, through `setInputFiles` and a file chooser alike, before the input changes; without it the browser
 decides (Firefox refuses as `FileUnreadable`, while Chromium and stock WebKit put the missing file on the input so the
-page's read fails).
+page's read fails). WebKit that Strider launches refuses local paths as `Unsupported` for an input created in another
+window's document, such as an iframe's, and adopted into the page's; `FileInput.bytes` work there
+([WebKit's differences](/docs/browsers/webkit#differences)).
 
 Attached connections copy local contents using captured file-system and path
 [platform services](/docs/installation#platform-services), including for absolute paths. Local files can combine

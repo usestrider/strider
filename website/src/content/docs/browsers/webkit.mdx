@@ -343,6 +343,16 @@ The capability `console.frame` is `unsupported` here.
 a closed shadow root, other than by a script's `click` or `showPicker`, is reported without its input, and files for it
 are refused. Attached, no chooser is reported.
 
+**Elements from another window, when launched.** An element keeps the prototypes of the window whose document created
+it, even once a page adopts it into its own document. Launched WebKit can't give local paths to a file input that
+keeps another window's prototypes, such as one created in an iframe's document (`upload.otherWindowInput`), or enter
+such an iframe with a frame locator (`frames.contentFrame`); both fail with `Unsupported`, and
+[`FileInput.bytes`](/docs/api/browser/FileInput#bytes) still work. An element adopted from a document of the same
+window, such as one `document.implementation.createHTMLDocument()` made, works. When the page replaces or removes its
+global `Node`, both fail for an element that isn't an `instanceof` the page's current `Node`: local paths under
+`upload.replacedNode`, frames under `frames.contentFrame`. A replacement that still recognizes elements, such as one
+that wraps the original, lets them through.
+
 **Multipart forms with files set by path can crash the web process.** When Strider launches a WebKitGTK or WPE
 2.54.x MiniBrowser, submitting a native `multipart/form-data` form after selecting a file with `FileInput.local`
 or `FileInput.remote` can terminate the web process before the request reaches the server. Both ports include the
