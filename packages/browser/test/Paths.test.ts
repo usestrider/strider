@@ -65,6 +65,12 @@ describe("Paths.absoluteOn", () => {
 })
 
 describe("Paths.fullyQualified", () => {
+  it("keeps repeated leading Windows separators on the current drive when there is no UNC share", () => {
+    const path = "///work/cart.har"
+    assert.strictEqual(NodePath.win32.resolve("C:\\work", path), "C:\\work\\cart.har")
+    assert.isFalse(Paths.fullyQualified(path, "win32"))
+  })
+
   it("reads a POSIX path from / as fully qualified, its .. included", () => {
     assert.isTrue(Paths.fullyQualified("/tmp/latest/../trace.zip", "posix"))
     assert.isFalse(Paths.fullyQualified("trace.zip", "posix"))
