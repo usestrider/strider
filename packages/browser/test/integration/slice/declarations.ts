@@ -2468,6 +2468,24 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("keeps the body of a 302 without Location when a response route adds a cookie", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          const page = yield* Browser.newPage()
+          yield* page.route(`${origin}/redirect-unfollowed`, ({ response }) =>
+            Route.continueWith({
+              headers: Headers.set(response.headers, "set-cookie", "routed=1; Path=/")
+            }), { phase: "response" })
+          const result = yield* run(
+            page,
+            origin,
+            `const r = await fetch('/redirect-unfollowed')
+            return [r.status, await r.text(), document.cookie]`
+          )
+          assert.deepStrictEqual(result, [302, "<title>unfollowed</title>", changes ? "routed=1" : ""])
+        }), timeout)
+
       it.effect("stores a cookie when a route turns a redirect into a 200, where the backend can", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
