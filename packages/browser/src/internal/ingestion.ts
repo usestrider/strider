@@ -343,11 +343,11 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
     }
 
     // The fold hears of the end first, as of any event; then subscribers and waiters do.
-    const finish = Effect.fnUntraced(function*(ingest: Ingest, reason: Protocol.SessionEnded) {
+    const finish = Effect.fnUntraced(function*(ingest: Ingest, reason: Protocol.SessionEnded, received: number) {
       if (ingest.finished) return
       ingest.finished = true
       live.delete(ingest)
-      if (fold !== undefined) yield* fold.ended(ingest.session, reason)
+      if (fold !== undefined) yield* fold.ended(ingest.session, reason, received)
       options.released(ingest.session)
       const ended = new Protocol.ProtocolError({ reason })
       for (const subscribers of ingest.subscribers.values()) {
@@ -375,7 +375,8 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
                 lost === undefined
                   ? { why: "connectionLost" }
                   : { why: "connectionLost", description: lost.description }
-              )
+              ),
+            ingest.pendingEnd?.received ?? queued
           )
         },
         { discard: true }
@@ -450,7 +451,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         current.liveChildren.size === 0
       ) {
         const { received, reason } = current.pendingEnd
-        yield* asOf(received, finish(current, reason))
+        yield* asOf(received, finish(current, reason, received))
         current = current.parent
       }
     })

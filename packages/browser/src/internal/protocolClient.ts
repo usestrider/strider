@@ -274,9 +274,11 @@ export interface Fold {
   readonly lost: (session: Session, failure: IntegrityFailure) => Effect.Effect<void>
   /**
    * The session ended, after every event received before the end was folded and published, except those dropped
-   * when its model became unavailable and couldn't be synced again before the end.
+   * when its model became unavailable and couldn't be synced again before the end. `received` is the receive
+   * sequence of the message that ended it, which can be earlier than events already folded on other sessions: an
+   * end waits for its session's syncs and its children's ends, and a child ended with its parent has the parent's.
    */
-  readonly ended: (session: Session, reason: Protocol.SessionEnded) => Effect.Effect<void>
+  readonly ended: (session: Session, reason: Protocol.SessionEnded, received: number) => Effect.Effect<void>
 }
 
 /** Settings for a client. */

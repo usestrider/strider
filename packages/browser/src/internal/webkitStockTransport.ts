@@ -7,8 +7,10 @@
  * - **Pages are page proxies.** The transport polls the list and connects to each page it hasn't, and presents them
  *   to the WebKit adapter through the envelope's endpoint (`webkitEnvelope.ts`), which the WebKit wire routes
  *   (`webkitWire.ts`): a page's messages carry its `pageProxyId`, and its arrival and end are
- *   `Envelope.pageProxyCreated` and `Envelope.pageProxyDestroyed`, in the default context. It moves a page's text
- *   as it is: the ids in it are its target's own, which the adapter keys by the target (QUIRKS.md, Q195).
+ *   `Envelope.pageProxyCreated` and `Envelope.pageProxyDestroyed`, in the default context. A page is gone when its
+ *   WebSocket closes and the list then answers, whether or not the list still shows it; the endpoint announces
+ *   `Envelope.pageProxyRemoved` before its end. It moves a page's text as it is: the ids in it are its target's own,
+ *   which the adapter keys by the target (QUIRKS.md, Q195).
  * - **There is no browser session.** `Envelope.enable` announces the pages open, then replies, and the list is
  *   read for new ones from then on.
  * - **The connection** lives while the inspector server answers: a list that can't be read ends it.

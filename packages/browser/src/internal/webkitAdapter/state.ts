@@ -90,10 +90,12 @@ export interface PageEntry {
   /** Set once `Automation.closeBrowsingContext` has answered, while the page's end event is still pending. */
   closeConfirmed?: boolean | undefined
   /**
-   * Set once the page proxy has left the browser's list (`Envelope.pageProxyRemoved`): the sessions that end next,
-   * its page target's and workers' and then its own, end with the page.
+   * The receive sequence of `Envelope.pageProxyRemoved`, once the transport has found the page gone: launched, when
+   * the page proxy left the target list; attached, when its socket closed and the page list answered. The sessions
+   * that end at or after it, its page target's and workers' with its own, end with the page; one whose end was
+   * received before it, though folded after, ended on its own.
    */
-  removed?: boolean | undefined
+  removedAt?: number | undefined
   ended: boolean
 }
 
@@ -347,6 +349,8 @@ export interface State extends Kit.Ending {
   /** Why each page that ended did, for an operation that names it after. */
   readonly endedPages: Map<L1Target.NavigableId, L1Target.CloseReason>
   readonly pagesByProxy: Map<string, PageEntry>
+  /** The receive sequence of the event the fold is applying. */
+  applying: number
   readonly targets: Map<ProtocolClient.Session, TargetEntry>
   readonly workers: Map<ProtocolClient.Session, WorkerEntry>
   readonly frames: Map<string, FrameEntry>
@@ -448,6 +452,7 @@ export const make = (options: {
     pages: new Map(),
     endedPages: new Map(),
     pagesByProxy: new Map(),
+    applying: 0,
     targets: new Map(),
     workers: new Map(),
     frames: new Map(),
