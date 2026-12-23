@@ -962,11 +962,14 @@ const constructorNames = [
   "CSSStyleDeclaration",
   "CSSStyleSheet",
   "DOMImplementation",
+  "DOMRectList",
+  "DOMTokenList",
   "Document",
   "Element",
   "Event",
   "EventTarget",
   "HTMLButtonElement",
+  "HTMLCollection",
   "HTMLElement",
   "HTMLFrameElement",
   "HTMLIFrameElement",
@@ -1098,6 +1101,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const HTMLTextAreaElement = constructorOf("HTMLTextAreaElement")
   const Node = constructorOf("Node")
   const NodeList = constructorOf("NodeList")
+  const HTMLCollection = constructorOf("HTMLCollection")
+  const DOMRectList = constructorOf("DOMRectList")
+  const DOMTokenList = constructorOf("DOMTokenList")
   const Range = constructorOf("Range")
   const SVGElement = constructorOf("SVGElement")
   const Selection = constructorOf("Selection")
@@ -1178,6 +1184,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     classList: getter(Element.prototype, "classList"),
     outerHTML: getter(Element.prototype, "outerHTML"),
     children: getter(Element.prototype, "children"),
+    options: getter(HTMLSelectElement.prototype, "options"),
+    selectedOptions: getter(HTMLSelectElement.prototype, "selectedOptions"),
     firstElementChild: getter(Element.prototype, "firstElementChild"),
     nextElementSibling: getter(Element.prototype, "nextElementSibling"),
     previousElementSibling: getter(Element.prototype, "previousElementSibling"),
@@ -1263,6 +1271,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const SVG_NAMESPACE = "http://www.w3.org/2000/svg"
   const shadowHost = getter(ShadowRoot.prototype, "host")
   const nodeListLength = getter(NodeList.prototype, "length")
+  const collectionLength = getter(HTMLCollection.prototype, "length")
+  const rectListLength = getter(DOMRectList.prototype, "length")
+  const tokenListLength = getter(DOMTokenList.prototype, "length")
   /** A node's type, or 0 for a value that isn't a node. */
   const nodeTypeOf = (value: unknown): number => {
     if ((typeof value !== "object" && typeof value !== "function") || value === null) return 0
@@ -1844,6 +1855,21 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     for (let index = 0, length = nodeListLength(list); index < length; index++) nodes.push(list[index]!)
     return nodes
   }
+  /** A collection's items, by index through its interface's `length` getter, as `nodesOf` reads a node list. */
+  const itemsOf = <L extends object, T>(length: (list: L) => number, list: L): Array<T> => {
+    const items: Array<T> = []
+    for (let index = 0, count = length(list); index < count; index++) {
+      items.push((list as unknown as ArrayLike<T>)[index]!)
+    }
+    return items
+  }
+  /** An `HTMLCollection`'s elements, such as an element's `children` or a select's `options`. */
+  const elementsOf = <T extends Element>(collection: HTMLCollectionOf<T> | HTMLCollection): Array<T> =>
+    itemsOf<HTMLCollection, T>(collectionLength, collection)
+  /** A `DOMRectList`'s rectangles. */
+  const rectsOf = (list: DOMRectList): Array<DOMRect> => itemsOf<DOMRectList, DOMRect>(rectListLength, list)
+  /** A `DOMTokenList`'s tokens. */
+  const tokensOf = (list: DOMTokenList): Array<string> => itemsOf<DOMTokenList, string>(tokenListLength, list)
 
   /**
    * A node's children, through the getters taken as the engine loads, never a `NodeList`'s iterator, which the page
@@ -2308,7 +2334,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     const row = dom.parentElement(th)
     if (row === null || dom.localName(row) !== "tr") return "columnheader"
-    const cells = Array.from(dom.children(row)).filter((each) => {
+    const cells = elementsOf(dom.children(row)).filter((each) => {
       const tag = dom.localName(each)
       return tag === "td" || tag === "th"
     })
@@ -2765,7 +2791,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if ((dom.nodeValue(node) ?? "").trim() === "") return false
     const range = dom.createRange(document)
     dom.rangeSelectNodeContents(range, node)
-    return Array.from(dom.rangeGetClientRects(range)).some((rect) => rect.width > 0 && rect.height > 0)
+    return rectsOf(dom.rangeGetClientRects(range)).some((rect) => rect.width > 0 && rect.height > 0)
   }
 
   /**
@@ -2926,8 +2952,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (role === "combobox" || role === "listbox") {
       if (isHTML(element, "select")) {
         // A native select gives its chosen options' labels, or its first option's: its own, not a name of theirs
-        let chosen = Array.from(element.selectedOptions)
-        if (chosen.length === 0 && element.options.length > 0) chosen = [element.options[0]!]
+        let chosen = elementsOf(dom.selectedOptions(element))
+        if (chosen.length === 0) chosen = elementsOf(dom.options(element)).slice(0, 1)
         return chosen.map((option) => {
           const label = dom.getAttribute(option, "label") ?? ""
           return label !== "" ? label : textOf(option)
@@ -3872,7 +3898,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (alt.trim() !== "" && inField(element)) context.contribution.fieldContent = true
       return given(alt)
     }
-    const first = (selector: string) => Array.from(dom.children(element)).find((child) => dom.matches(child, selector))
+    const first = (selector: string) => elementsOf(dom.children(element)).find((child) => dom.matches(child, selector))
     if (isHTML(element, "fieldset")) {
       const legend = first("legend")
       return legend === undefined ? null : given(nameOfElement(legend, reference(context, legend)))
@@ -4003,7 +4029,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       // The host language's source, when the element has one and it didn't give the name, wins even when empty.
       if (source !== "native" && source !== "content") {
         if (isHTML(element, "table")) {
-          const caption = Array.from(dom.children(element)).find((child) => dom.localName(child) === "caption")
+          const caption = elementsOf(dom.children(element)).find((child) => dom.localName(child) === "caption")
           if (caption !== undefined) return nameOfElement(caption, referenceContext(caption, includeHidden))
         } else if (dom.localName(element) === "summary") {
           if (source === "label") {
@@ -4687,7 +4713,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const describe = (element: Element): string => {
     let out = dom.localName(element)
     if (dom.id(element) !== "") out += `#${dom.id(element)}`
-    for (const name of Array.from(dom.classList(element)).slice(0, 2)) out += `.${name}`
+    for (const name of tokensOf(dom.classList(element)).slice(0, 2)) out += `.${name}`
     const text = withinField(element) ? "" : collapse(describedText(element))
     if (text !== "") out += ` "${text.length > 40 ? `${text.slice(0, 40)}…` : text}"`
     return out
@@ -4762,7 +4788,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     // Role filters use explicit native rules: :disabled differs between browsers for options and optgroups.
     const fieldset = dom.closest(element, "fieldset[disabled]")
     if (fieldset === null) return false
-    const legend = Array.from(dom.children(fieldset)).find((child) => isHTML(child, "legend"))
+    const legend = elementsOf(dom.children(fieldset)).find((child) => isHTML(child, "legend"))
     return legend === undefined || !dom.contains(legend, element)
   }
 
@@ -5158,7 +5184,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const textRects = (node: Text): Array<DOMRect> => {
     const range = dom.createRange(document)
     dom.rangeSelectNodeContents(range, node)
-    return Array.from(dom.rangeGetClientRects(range)).filter((rect) => rect.width > 0 && rect.height > 0)
+    return rectsOf(dom.rangeGetClientRects(range)).filter((rect) => rect.width > 0 && rect.height > 0)
   }
 
   /**
@@ -5168,7 +5194,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const pieceRects = (piece: Element | Text): Array<DOMRect> =>
     isText(piece)
       ? textRects(piece)
-      : Array.from(dom.getClientRects(piece)).filter((rect) => rect.width > 0 && rect.height > 0)
+      : rectsOf(dom.getClientRects(piece)).filter((rect) => rect.width > 0 && rect.height > 0)
 
   /** The nearest flat-tree ancestor with a box: the element whose box holds a `display: contents` element's text. */
   const holderOf = (element: Element): Element | null => {
@@ -5183,7 +5209,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * rects are those of what it renders: its children's boxes and its text's line boxes.
    */
   const clientRects = (element: Element): Array<DOMRect> =>
-    boxless(element) ? contentsOf(element).flatMap(pieceRects) : Array.from(dom.getClientRects(element))
+    boxless(element) ? contentsOf(element).flatMap(pieceRects) : rectsOf(dom.getClientRects(element))
 
   const union = (rects: ReadonlyArray<Clip>): Clip | null =>
     rects.length === 0 ? null : {
@@ -6516,7 +6542,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       }
       if (reason === null && element !== undefined && action._tag === "Select") {
         const select = controlTarget(element)
-        const options = Array.from(isHTML(select, "select") ? select.options : [])
+        const options = isHTML(select, "select") ? elementsOf(dom.options(select)) : []
         const missing = action.choices.find((choice) =>
           !options.some((option, index) => optionMatches(option, index, choice))
         )
@@ -6887,7 +6913,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       case "Select": {
         const select = controlTarget(element) as HTMLSelectElement
         const chosen = new Set<HTMLOptionElement>()
-        const options = Array.from(select.options)
+        const options = elementsOf(dom.options(select))
         const matching = (option: HTMLOptionElement, index: number) =>
           action.choices.some((choice) => optionMatches(option, index, choice))
         if (select.multiple) {
@@ -6908,7 +6934,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         fire(select, "change")
         // The chosen options still selected after the events, by their current value: handlers may have changed
         // the values and labels the choices matched, or the selection itself
-        const selected = Array.from(select.options).flatMap((option) =>
+        const selected = elementsOf(dom.options(select)).flatMap((option) =>
           chosen.has(option) && option.selected ? [option.value] : []
         )
         return { ...answer, selected }
@@ -7089,7 +7115,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       }
       case "ContainsClass": {
         const texts = found.map((element) => dom.classList(element).toString())
-        const lists = found.map((element) => Array.from(dom.classList(element)))
+        const lists = found.map((element) => tokensOf(dom.classList(element)))
         const holds = (names: ReadonlyArray<string>, list: ReadonlyArray<string>) =>
           names.every((name) => list.includes(name))
         if (expectation.list) {
@@ -7172,7 +7198,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         if (!(isHTML(control, "select")) || !control.multiple) {
           return { passed: false, observed: "not a select element with a multiple attribute" }
         }
-        const values = Array.from(control.selectedOptions, (option) => option.value)
+        const values = elementsOf(dom.selectedOptions(control)).map((option) => option.value)
         return {
           passed: values.length === expectation.expected.length &&
             values.every((value, index) => rawMatches(expectation.expected[index]!, value)),

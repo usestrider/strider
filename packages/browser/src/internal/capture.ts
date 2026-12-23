@@ -81,6 +81,12 @@ export const capturer = () => {
   // A shadow root, told by brand rather than with instanceof, which a root made in another window, as an element
   // adopted from an iframe's document has, would fail: a document fragment that the kept ShadowRoot's host getter
   // answers, the originals kept as the document started first, where this runs in the page's world
+  // A DOM collection's items by index, never through its iterator, which the page can replace
+  const itemsOf = <T>(list: ArrayLike<T>): Array<T> => {
+    const items: Array<T> = []
+    for (let index = 0; index < list.length; index++) items.push(list[index]!)
+    return items
+  }
   const keptConstructors = (globalThis as any)[Symbol.for("@usestrider/browser/constructors")] as
     | Partial<typeof globalThis>
     | undefined
@@ -108,7 +114,7 @@ export const capturer = () => {
   const frames = (): Array<Element> => {
     const found: Array<Element> = []
     const walk = (root: Document | ShadowRoot) => {
-      for (const element of Array.from(root.querySelectorAll("*"))) {
+      for (const element of itemsOf(root.querySelectorAll("*"))) {
         if (isFrame(element.nodeName) && !frameIds.has(element)) found.push(element)
         const shadow = shadowOf(element)
         if (shadow !== null) walk(shadow)
@@ -120,7 +126,7 @@ export const capturer = () => {
 
   const sheetText = (sheet: CSSStyleSheet): string | null => {
     try {
-      return Array.from(sheet.cssRules, (rule) => rule.cssText).join("\n")
+      return itemsOf(sheet.cssRules).map((rule) => rule.cssText).join("\n")
     } catch {
       return null
     }
@@ -286,7 +292,7 @@ export const capturer = () => {
             name === "PICTURE" ? "" : safeUrl((element as HTMLImageElement).currentSrc)
           )
         }
-        for (const attribute of Array.from(element.attributes)) {
+        for (const attribute of itemsOf(element.attributes)) {
           const key = attribute.name
           if (name === "LINK" && key === "integrity") continue
           if (isFrame(name) && (key === "src" || key === "srcdoc" || key === "sandbox")) continue
@@ -309,7 +315,7 @@ export const capturer = () => {
       ? ["HTML"]
       : visit(document.documentElement)!.node
     const overrides: Array<{ url: string; content: string | number }> = []
-    for (const sheet of Array.from(document.styleSheets)) {
+    for (const sheet of itemsOf(document.styleSheets)) {
       if (sheet.href === null) continue
       const text = sheetText(sheet)
       if (text === null) continue

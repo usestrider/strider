@@ -547,6 +547,12 @@ function dropCollected(
   // Node kinds, told by brand rather than with instanceof: a node keeps the prototypes of the window that made it, so
   // one adopted from an iframe's document is no instance of this window's Element. Where this runs in the page's
   // world, the getters come from the originals kept as the document started, so a page's replaced globals don't count
+  // A DOM collection's items by index, never through its iterator, which the page can replace
+  const itemsOf = <T>(list: ArrayLike<T>): Array<T> => {
+    const items: Array<T> = []
+    for (let index = 0; index < list.length; index++) items.push(list[index]!)
+    return items
+  }
   const keptConstructors = (globalThis as any)[Symbol.for("@usestrider/browser/constructors")] as
     | Partial<typeof globalThis>
     | undefined
@@ -592,14 +598,14 @@ function dropCollected(
       const shadow = isElement(current) ? current.shadowRoot : null
       const assigned = isSlot(current) ? current.assignedNodes({ flatten: true }) : []
       const children = shadow !== null
-        ? Array.from(shadow.childNodes)
+        ? itemsOf(shadow.childNodes)
         : assigned.length > 0
         ? assigned
-        : Array.from(current.childNodes)
+        : itemsOf(current.childNodes)
       for (const child of children) {
         if (isElement(child) && getComputedStyle(child).display === "contents") visit(child)
         else if (isElement(child)) {
-          for (const rect of child.getClientRects()) {
+          for (const rect of itemsOf(child.getClientRects())) {
             if (rect.width > 0 && rect.height > 0) {
               if (rect.left < left) left = rect.left
               if (rect.top < top) top = rect.top
@@ -610,7 +616,7 @@ function dropCollected(
         } else if (isText(child)) {
           const range = node.ownerDocument.createRange()
           range.selectNodeContents(child)
-          for (const rect of range.getClientRects()) {
+          for (const rect of itemsOf(range.getClientRects())) {
             if (rect.width > 0 && rect.height > 0) {
               if (rect.left < left) left = rect.left
               if (rect.top < top) top = rect.top

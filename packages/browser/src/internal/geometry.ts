@@ -94,6 +94,12 @@ export const dom = function(
   // Node kinds, told by brand rather than with instanceof: a node keeps the prototypes of the window that made it, so
   // one adopted from an iframe's document is no instance of this window's Element. Where this runs in the page's
   // world, the getters come from the originals kept as the document started, so a page's replaced globals don't count
+  // A DOM collection's items by index, never through its iterator, which the page can replace
+  const itemsOf = <T>(list: ArrayLike<T>): Array<T> => {
+    const items: Array<T> = []
+    for (let index = 0; index < list.length; index++) items.push(list[index]!)
+    return items
+  }
   const keptConstructors = (globalThis as any)[Symbol.for("@usestrider/browser/constructors")] as
     | Partial<typeof globalThis>
     | undefined
@@ -154,7 +160,7 @@ export const dom = function(
   })
   const parent = (node: Element): Element | null => {
     const slot = node.assignedSlot ??
-      roots.flatMap((root) => Array.from(root.querySelectorAll("slot"))).find((slot) =>
+      roots.flatMap((root) => itemsOf(root.querySelectorAll("slot"))).find((slot) =>
         slot.assignedNodes().includes(node)
       )
     const root = node.getRootNode()
@@ -188,17 +194,17 @@ export const dom = function(
       const shadow = isElement(node) ? node.shadowRoot ?? roots.find((root) => root.host === node) : undefined
       const assigned = isSlot(node) ? node.assignedNodes({ flatten: true }) : []
       const children = shadow !== undefined
-        ? Array.from(shadow.childNodes)
+        ? itemsOf(shadow.childNodes)
         : assigned.length > 0
         ? assigned
-        : Array.from(node.childNodes)
+        : itemsOf(node.childNodes)
       for (const child of children) {
         if (isElement(child) && getComputedStyle(child).display === "contents") visit(child)
         else if (isElement(child) || isText(child)) {
           const range = document.createRange()
           range.selectNodeContents(child)
           const own = isElement(child) ? child.getClientRects() : range.getClientRects()
-          rects.push(...Array.from(own).filter((r) => r.width > 0 && r.height > 0))
+          rects.push(...itemsOf(own).filter((r) => r.width > 0 && r.height > 0))
         }
       }
     }
