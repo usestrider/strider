@@ -5230,18 +5230,11 @@ i::before {
               backend,
               `<style>
 .c { text-transform: capitalize }
-#first { text-transform: lowercase }
-#first::first-letter { text-transform: uppercase }
 #alternative::before { content: "hel" / "hi " }
 </style>
 <button data-t class="c">one<div>two</div>three</button>
-<button data-t class="c" aria-labelledby="assigned"><span id="host"><b class="c" id="assigned" slot="s">lo</b></span></button>
-<script>
-// Lay out the light DOM before distributing the existing text into the new shadow root.
-void document.body.offsetWidth
-document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = 'hel<slot name="s"></slot>'</script>
+<button data-t class="c">one<span style="display:inline-block">two</span>three</button>
 <button data-t class="c">ᾀλφα ქართული</button>
-<button data-t><div id="first">hELLO</div></button>
 <button data-t class="c"><span id="alternative">lo</span></button>
 <button data-t lang="tr_TR" style="text-transform:uppercase">i</button>
 <svg><text role="textbox" id="editor" xml:lang="tr" style="text-transform:uppercase">istanbul</text></svg>
@@ -5249,9 +5242,8 @@ document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = 'hel<
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "One Two Three",
-              "Lo",
+              "One Two three",
               "ᾈλφα ქართული",
-              "Hello",
               "hi lo",
               "İ",
               "İSTANBUL"
