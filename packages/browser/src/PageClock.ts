@@ -24,9 +24,10 @@
  * `setTime` moves an offset clock forward. An offset clock's wall time runs on that same timeline: it reads the
  * browser's own `Date.now()` only where it starts running, which can drift a millisecond or so from
  * `performance.now()` after that. A timer set in controlled time fires when `Date.now()` reaches the time it was set
- * for, across `resume` and `pauseAt`. A timer set while the clock runs fires at the first whole millisecond at or
- * after its delay on `performance.now()`, which can read a fraction of a millisecond, so `Date.now()` in its callback
- * can read 1 ms past the time it was set plus its delay. Animation frames on a fixed or offset clock follow the
+ * for, across `resume` and `pauseAt`. A timer set while the clock runs is due on `performance.now()`, which can read
+ * a fraction of a millisecond: if it's still pending when the clock is paused, its deadline rounds up to the first
+ * whole millisecond at or after its original one, which can be 1 ms past the wall time it was set at plus its
+ * delay. Animation frames on a fixed or offset clock follow the
  * browser's rendering: moving the clock doesn't run them sooner.
  *
  * Calls on one clock that run at the same time take turns, in the order they start: each applies to the time the
@@ -235,9 +236,8 @@ export interface PageClock {
    * The clock jumps to `at` as `setTime` does, so the timers due on the way fire at most once. A timer set before
    * the pause keeps the delay it had left, in controlled time, and `performance.now()` carries on from where it
    * was. A running clock stops at the next whole millisecond, so a timer set in controlled time is still due at the
-   * wall time it was due at. A timer set while the clock ran stays due at the first whole millisecond at or after its
-   * delay on `performance.now()`, so `Date.now()` can read 1 ms past the time it was set plus its delay when it
-   * fires. A time earlier than the clock's own fails with `InvalidInput`, checked against the clock's time when the
+   * wall time it was due at. A timer set while the clock ran becomes due at the first whole millisecond at or after
+   * its deadline on `performance.now()`, which can be 1 ms past the wall time it was set at plus its delay. A time earlier than the clock's own fails with `InvalidInput`, checked against the clock's time when the
    * call starts: on an offset clock, real time can pass `at` before the pause reaches a document, which then stops
    * at `at` a few milliseconds back.
    *
@@ -265,7 +265,7 @@ export interface PageClock {
    * The wall time and `performance.now()` carry on together from where they were, so a timer set in controlled
    * time fires when the wall time reaches the time it is due at, also across a later `pauseAt`. A timer set after
    * `resume` is due on `performance.now()`, which can read a fraction of a millisecond, so after a later `pauseAt` it
-   * fires at the next whole millisecond, and `Date.now()` can read 1 ms past the time it was set plus its delay.
+   * is due at the next whole millisecond, which can be 1 ms past the wall time it was set at plus its delay.
    *
    * **Example** (Jumping to the next day, then running in real time)
    *
