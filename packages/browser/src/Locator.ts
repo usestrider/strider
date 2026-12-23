@@ -2360,7 +2360,8 @@ export interface Locator extends ReadonlyLocator {
    * Firefox and stock WebKit fail it, or a `remote` folder, with `Unsupported` before the input changes. Launched
    * stock WebKit fails native paths for an input that keeps another window's prototypes, such as one created in an
    * iframe's document and adopted, with `Unsupported` (`upload.otherWindowInput`) before the input changes, and for
-   * any input while the page's global `Node` is replaced (`upload.replacedNode`); `FileInput.bytes` work there. It returns
+   * an input that isn't an `instanceof` the page's current `Node` once the page replaces or removes its global `Node`
+   * (`upload.replacedNode`); `FileInput.bytes` work there. It returns
    * once the input holds the new files, a folder's included. A launched browser's local path with no file is
    * `FileUnreadable`, naming the path, before the input changes: Strider checks it through the captured
    * `FileSystem` before the browser is asked. Without that service the browser decides: Firefox refuses it the same
@@ -2688,7 +2689,8 @@ export interface ReadonlyFrameLocator extends Queries<ReadonlyLocator> {
    * iframe matches, or the one that matches holds no document yet, and with the locator's reason, such as
    * `StrictViolation`, when its iframe can't be entered. On launched stock WebKit, it fails with `Unsupported`
    * (`frames.contentFrame`) for an iframe that keeps another window's prototypes, such as one created in an iframe's
-   * document and adopted.
+   * document and adopted, and, once the page replaces or removes its global `Node`, for an iframe that isn't an
+   * `instanceof` the page's current `Node`.
    *
    * **Example** (Holding a frame across its navigations)
    *

@@ -24,6 +24,8 @@
  *   created in an iframe's document and adopted, are refused (`upload.otherWindowInput`): the refusal is logged, the
  *   chooser is canceled and reported as an `AutoResolution`, and the next chooser is reported as usual. Files given
  *   as bytes (`FileInput.bytes`) work.
+ * - On launched stock WebKit, once the page replaces or removes its global `Node`, files given by path to an input
+ *   that isn't an `instanceof` the page's current `Node` are refused the same way (`upload.replacedNode`).
  * - On launched stock WebKit, a chooser whose input wasn't identified, one inside a closed shadow root that no
  *   script opens with `click` or `showPicker`, is reported without its input, and files for it are refused
  *   (`fileChooser`): the chooser is canceled and reported as an `AutoResolution`.

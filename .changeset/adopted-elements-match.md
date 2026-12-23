@@ -12,6 +12,7 @@ that keeps another window's prototypes, such as one created in an iframe's docum
 with `Unsupported` (`upload.otherWindowInput`) in place of an adapter error, since its Automation can't take such an
 element; through a file chooser, the refusal is logged, the chooser is canceled, and the next chooser is reported as
 usual. Bytes (`FileInput.bytes`) work, and so does an input adopted from a document of the same window. A frame
-locator through such an iframe fails with `Unsupported` (`frames.contentFrame`), and while a page's global `Node` is
-replaced, files by path fail with `Unsupported` (`upload.replacedNode`) and frame locators under `frames.contentFrame`. Locators also no longer break when a page replaces the iteration of
+locator through such an iframe fails with `Unsupported` (`frames.contentFrame`), and once a page replaces or removes its
+global `Node`, files by path fail with `Unsupported` (`upload.replacedNode`) and frame locators under
+`frames.contentFrame` for an element that isn't an `instanceof` the page's current `Node`. Locators also no longer break when a page replaces the iteration of
 `HTMLCollection`s such as `children` or a select's `options`.

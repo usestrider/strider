@@ -445,7 +445,7 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
       "files given by path can't be set on an input that keeps another window's prototypes, such as one created in an iframe's document and adopted: stock WebKit's Automation makes no node handle for it; an input adopted from a document of the same window, and files given as bytes, work"
     ]],
     "upload.replacedNode": ["unsupported", [
-      "files given by path are refused for every input while the page's global Node is replaced or removed: stock WebKit's Automation makes a node handle only for an instance of the page's current Node; files given as bytes work"
+      "files given by path are refused for an input that isn't an instanceof the page's current global Node, as every input is while a page's replacement doesn't recognize elements or Node is removed: stock WebKit's Automation makes a node handle only for an instance of the page's current Node; files given as bytes work"
     ]],
     "fileChooser.detachedInput": ["unsupported", [
       "files given by path can't be set on an input that isn't in the document: stock WebKit's Automation makes no node handle for a disconnected element"
@@ -491,7 +491,7 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "frames.contentFrame": ["partial", [
       "found through Automation, by its document",
       "an iframe that keeps another window's prototypes, such as one created in an iframe's document and adopted, is refused: stock WebKit's Automation makes no node handle for it",
-      "every iframe is refused while the page's global Node is replaced or removed: Automation makes a node handle only for an instance of the page's current Node"
+      "an iframe that isn't an instanceof the page's current global Node is refused, as every iframe is while a page's replacement doesn't recognize elements or Node is removed: Automation makes a node handle only for an instance of the page's current Node"
     ]]
   }
   const base = attachedCapabilities(info, video).entries
