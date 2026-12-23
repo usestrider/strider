@@ -45,6 +45,8 @@ export const stock: LaunchProfile = new LaunchProfile({
  *
  * - Chromium hides infobars. Chrome for Testing otherwise adds one to each new window shortly after it opens, which
  *   shrinks the page area.
+ * - Chromium turns off `AvoidCorsURLLoaderRestartOnRedirect`. Chromium 155 and 156 otherwise send a cross-origin
+ *   redirect's hop without the page's `Origin` header while a page has a route. `stock` leaves the feature on.
  * - Firefox's new-tab preloading is off, preventing hidden new-tab browsers from being loaded and announced as pages.
  * - Firefox's JSON viewer is off, which a page can tell: a JSON response's document is the JSON as served, as in
  *   Chromium and WebKit, not the viewer's page.

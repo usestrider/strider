@@ -1936,21 +1936,30 @@ export const declarations = (
             encodeURIComponent(`${crossSite}/echo`)
           }').then((r) => r.json());
              return [echo.url, echo.headers.host, echo.headers['x-set'] ?? null, echo.headers.origin ?? null]`
-          // The hop keeps the Origin the browser sends it where the page has a route, which the route's continue
-          // doesn't change. Chromium leaves the Origin off a cross-origin redirect's hop while its interceptor is
-          // installed on the page, whatever it pauses, so the reference has a route on another URL
-          const unrouted = (yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* SharedContext.newPage
-            yield* page.route(`${origin}/unrelated*`, () =>
-              Route.continue)
-            return yield* run(page, origin, code)
-          }))) as ReadonlyArray<unknown>
           yield* redirected(
             HttpClientRequest.setHeader("x-set", "1"),
             code,
-            ["/echo", new URL(crossSite).host, "1", unrouted[3]],
+            ["/echo", new URL(crossSite).host, "1", origin],
             origin
           )
+        }), timeout)
+
+      it.effect("sends the page's Origin on a cross-origin redirect's hop when a route covers another URL", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/nothing*`, () =>
+              Route.continue)
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/redirect-to?to=${
+                encodeURIComponent(`${crossSite}/echo`)
+              }').then((r) => r.json()).then((r) => r.headers.origin ?? null)`
+            )
+            assert.strictEqual(result, origin)
+          }))
         }), timeout)
 
       it.effect("ends a changed request's chain with a fulfill, an abort, a failure, or the default", () =>
