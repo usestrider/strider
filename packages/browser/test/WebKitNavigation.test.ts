@@ -255,91 +255,94 @@ describe("WebKit worker sessions after document replacement", () => {
       assert.strictEqual(client.children(target).length, 1)
     }))
 
+  const pendingWorkerSetup = Effect.fnUntraced(function*() {
+    const browser = yield* makeBrowser
+    const fromTarget = (message: object) =>
+      browser.receive({
+        pageProxyId: "5",
+        method: "Target.dispatchMessageFromTarget",
+        params: { targetId: "t", message: JSON.stringify(message) }
+      })
+    const frame = (path: string) => ({
+      id: "main",
+      loaderId: path,
+      url: `http://localhost/${path}`,
+      securityOrigin: "http://localhost",
+      mimeType: "text/html"
+    })
+    const workerCreated = (workerId: string) =>
+      fromTarget({
+        method: "Worker.workerCreated",
+        params: { workerId, url: `http://localhost/${workerId}.js`, name: "" }
+      })
+
+    // Every command is answered where it was sent, but for each worker's `Worker.initialized`
+    const initializing = yield* Queue.unbounded<number>()
+    const answer = (sent: Sent, reply: (message: object) => Effect.Effect<void>): Effect.Effect<void> => {
+      const inner = () => JSON.parse(sent.params!.message as string) as Sent
+      switch (sent.method) {
+        case "Target.sendMessageToTarget":
+          return answer(inner(), fromTarget)
+        case "Worker.sendMessageToWorker":
+          return answer(inner(), (message) =>
+            fromTarget({
+              method: "Worker.dispatchMessageFromWorker",
+              params: { workerId: sent.params!.workerId, message: JSON.stringify(message) }
+            }))
+        case "Worker.initialized":
+          return Queue.offer(initializing, sent.id).pipe(Effect.asVoid)
+        case "Page.getResourceTree":
+          return reply({ id: sent.id, result: { frameTree: { frame: frame("first"), resources: [] } } })
+        case "Runtime.evaluate":
+          return reply({ id: sent.id, result: { result: { type: "string", value: "complete" } } })
+        default:
+          return reply({ id: sent.id, result: {} })
+      }
+    }
+    yield* browser.next.pipe(
+      Effect.flatMap((sent) =>
+        answer(
+          sent,
+          (message) => browser.receive("pageProxyId" in sent ? { pageProxyId: sent.pageProxyId, ...message } : message)
+        )
+      ),
+      Effect.forever,
+      Effect.forkScoped
+    )
+
+    const facts = yield* Queue.unbounded<Adapter.Fact>()
+    const seen: Array<Adapter.Fact> = []
+    /** The next fact of a kind, with every fact before it kept in `seen`. */
+    const until = Effect.fnUntraced(function*<Tag extends Adapter.Fact["_tag"]>(tag: Tag) {
+      while (true) {
+        const fact = yield* Queue.take(facts)
+        seen.push(fact)
+        if (fact._tag === tag) return fact as Extract<Adapter.Fact, { _tag: Tag }>
+      }
+    })
+    yield* WebKitAdapter.connect(browser.transport, {
+      ownership: "attached",
+      sink: (fact) => Queue.offer(facts, fact).pipe(Effect.asVoid)
+    })
+    yield* browser.receive({
+      method: "Envelope.pageProxyCreated",
+      params: { browserContextId: "default", pageProxyId: "5" }
+    })
+    yield* browser.receive({
+      pageProxyId: "5",
+      method: "Target.targetCreated",
+      params: { targetInfo: { targetId: "t", type: "page" } }
+    })
+    yield* until("PageReady")
+    return { browser, frame, fromTarget, initializing, seen, until, workerCreated }
+  })
+
   // Captured from WebKitGTK 2.54.1: the old document's worker ends, and the new document commits, while the worker's
   // gate still waits on `Worker.initialized`, which then fails. The worker's session end waits for its gate, so only
   // the commit can end the worker in time for a `goto` that returns on it
   it.effect("ends a worker whose gate is pending no later than the commit that replaces its document", () =>
     Effect.gen(function*() {
-      const browser = yield* makeBrowser
-      const fromTarget = (message: object) =>
-        browser.receive({
-          pageProxyId: "5",
-          method: "Target.dispatchMessageFromTarget",
-          params: { targetId: "t", message: JSON.stringify(message) }
-        })
-      const frame = (path: string) => ({
-        id: "main",
-        loaderId: path,
-        url: `http://localhost/${path}`,
-        securityOrigin: "http://localhost",
-        mimeType: "text/html"
-      })
-      const workerCreated = (workerId: string) =>
-        fromTarget({
-          method: "Worker.workerCreated",
-          params: { workerId, url: `http://localhost/${workerId}.js`, name: "" }
-        })
-
-      // Every command is answered where it was sent, but for each worker's `Worker.initialized`
-      const initializing = yield* Queue.unbounded<number>()
-      const answer = (sent: Sent, reply: (message: object) => Effect.Effect<void>): Effect.Effect<void> => {
-        const inner = () => JSON.parse(sent.params!.message as string) as Sent
-        switch (sent.method) {
-          case "Target.sendMessageToTarget":
-            return answer(inner(), fromTarget)
-          case "Worker.sendMessageToWorker":
-            return answer(inner(), (message) =>
-              fromTarget({
-                method: "Worker.dispatchMessageFromWorker",
-                params: { workerId: sent.params!.workerId, message: JSON.stringify(message) }
-              }))
-          case "Worker.initialized":
-            return Queue.offer(initializing, sent.id).pipe(Effect.asVoid)
-          case "Page.getResourceTree":
-            return reply({ id: sent.id, result: { frameTree: { frame: frame("first"), resources: [] } } })
-          case "Runtime.evaluate":
-            return reply({ id: sent.id, result: { result: { type: "string", value: "complete" } } })
-          default:
-            return reply({ id: sent.id, result: {} })
-        }
-      }
-      yield* browser.next.pipe(
-        Effect.flatMap((sent) =>
-          answer(
-            sent,
-            (message) =>
-              browser.receive("pageProxyId" in sent ? { pageProxyId: sent.pageProxyId, ...message } : message)
-          )
-        ),
-        Effect.forever,
-        Effect.forkScoped
-      )
-
-      const facts = yield* Queue.unbounded<Adapter.Fact>()
-      const seen: Array<Adapter.Fact> = []
-      /** The next fact of a kind, with every fact before it kept in `seen`. */
-      const until = Effect.fnUntraced(function*<Tag extends Adapter.Fact["_tag"]>(tag: Tag) {
-        while (true) {
-          const fact = yield* Queue.take(facts)
-          seen.push(fact)
-          if (fact._tag === tag) return fact as Extract<Adapter.Fact, { _tag: Tag }>
-        }
-      })
-      yield* WebKitAdapter.connect(browser.transport, {
-        ownership: "attached",
-        sink: (fact) => Queue.offer(facts, fact).pipe(Effect.asVoid)
-      })
-      yield* browser.receive({
-        method: "Envelope.pageProxyCreated",
-        params: { browserContextId: "default", pageProxyId: "5" }
-      })
-      yield* browser.receive({
-        pageProxyId: "5",
-        method: "Target.targetCreated",
-        params: { targetInfo: { targetId: "t", type: "page" } }
-      })
-      yield* until("PageReady")
-
+      const { browser, frame, fromTarget, initializing, seen, until, workerCreated } = yield* pendingWorkerSetup()
       yield* workerCreated("old")
       const old = yield* until("RealmAdded")
       const gate = yield* Queue.take(initializing)
@@ -377,6 +380,21 @@ describe("WebKit worker sessions after document replacement", () => {
         seen.map((fact) => fact._tag).filter((tag) => tag === "RealmRemoved" || tag === "ConsoleMessage"),
         ["RealmRemoved"]
       )
+    }))
+
+  it.effect("keeps a terminated worker's own reason when its page closes during worker setup", () =>
+    Effect.gen(function*() {
+      const { browser, fromTarget, initializing, until, workerCreated } = yield* pendingWorkerSetup()
+      yield* workerCreated("old")
+      const worker = yield* until("RealmAdded")
+      // Worker.initialized is still pending on the page target when WebKit terminates the worker.
+      yield* Queue.take(initializing)
+      yield* fromTarget({ method: "Worker.workerTerminated", params: { workerId: "old" } })
+      yield* browser.receive({ method: "Envelope.pageProxyRemoved", params: { pageProxyId: "5" } })
+      yield* browser.receive({ method: "Envelope.pageProxyDestroyed", params: { pageProxyId: "5" } })
+      const ended = yield* until("RealmRemoved")
+      assert.strictEqual(ended.realm, worker.realm)
+      assert.strictEqual(ended.reason._tag, "RealmDestroyed")
     }))
 })
 

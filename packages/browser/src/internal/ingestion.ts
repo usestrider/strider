@@ -48,6 +48,8 @@ export interface Ingest {
   readonly ended: Deferred.Deferred<Protocol.SessionEnded>
   /** Set when the end is queued: nothing is synced after it. */
   ending: Protocol.SessionEnded | undefined
+  /** The receive sequence of the message that ended it, set with `ending`. */
+  endingReceived: number | undefined
   /** Set once the worker has delivered the end: subscribers are done and `ended` is complete. */
   finished: boolean
   queuedEvents: number
@@ -258,6 +260,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         subscribers: new Map(),
         ended: Deferred.makeUnsafe(),
         ending: undefined,
+        endingReceived: undefined,
         finished: false,
         queuedEvents: 0,
         queuedBytes: 0,
@@ -304,6 +307,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
 
     const end = (ingest: Ingest, reason: Protocol.SessionEnded, received: number): void => {
       ingest.ending = reason
+      ingest.endingReceived = received
       // Subscribers end after the events received before the end
       ingest.lastQueued = received
       queued = received
@@ -343,11 +347,11 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
     }
 
     // The fold hears of the end first, as of any event; then subscribers and waiters do.
-    const finish = Effect.fnUntraced(function*(ingest: Ingest, reason: Protocol.SessionEnded) {
+    const finish = Effect.fnUntraced(function*(ingest: Ingest, reason: Protocol.SessionEnded, received: number) {
       if (ingest.finished) return
       ingest.finished = true
       live.delete(ingest)
-      if (fold !== undefined) yield* fold.ended(ingest.session, reason)
+      if (fold !== undefined) yield* fold.ended(ingest.session, reason, received)
       options.released(ingest.session)
       const ended = new Protocol.ProtocolError({ reason })
       for (const subscribers of ingest.subscribers.values()) {
@@ -375,7 +379,9 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
                 lost === undefined
                   ? { why: "connectionLost" }
                   : { why: "connectionLost", description: lost.description }
-              )
+              ),
+            // An end still queued keeps the number it was queued at; one never queued ends now, with the connection
+            ingest.pendingEnd?.received ?? ingest.endingReceived ?? queued
           )
         },
         { discard: true }
@@ -450,7 +456,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         current.liveChildren.size === 0
       ) {
         const { received, reason } = current.pendingEnd
-        yield* asOf(received, finish(current, reason))
+        yield* asOf(received, finish(current, reason, received))
         current = current.parent
       }
     })

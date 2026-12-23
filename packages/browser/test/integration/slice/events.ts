@@ -9,6 +9,7 @@ import { assert, describe, layer } from "@effect/vitest"
 import {
   AutoResolution,
   Browser,
+  BrowserWorker,
   Deadline,
   Dialog,
   DialogClose,
@@ -39,7 +40,8 @@ import { site } from "../adapter/harness.ts"
 import {
   answersAlertInSameProcessPopup,
   confirmsGuardedFillHiddenBySavedEventMethod,
-  supports
+  supports,
+  workerEndsWithSelfClosedPage
 } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -195,6 +197,36 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
             assert.strictEqual(seen.dropped, 0)
           }))
         }), timeout)
+
+      it.effect(
+        "ends a running dedicated worker with the backend's reason when its popup closes itself",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture((origin) =>
+              opener(
+                "Open",
+                fixtureUrl(
+                  origin,
+                  `<button onclick="window.worker = new Worker('/worker.js')">Start</button><button onclick="window.close()">Close</button>`
+                )
+              )
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const popup = yield* openPopup(page)
+            const started = yield* BrowserWorker.next(popup)
+            yield* popup.getByText("Start").click()
+            const worker = yield* started
+            yield* popup.getByText("Close").click()
+            const closed = yield* popup.closed
+            assert.deepInclude(closed, { _tag: "PageClosed", by: "script" })
+            assert.deepStrictEqual(
+              yield* worker.closed,
+              workerEndsWithSelfClosedPage[name as keyof typeof workerEndsWithSelfClosedPage]
+            )
+          })),
+        timeout
+      )
 
       it.effect("completes a click whose release closes its popup", () =>
         Effect.gen(function*() {

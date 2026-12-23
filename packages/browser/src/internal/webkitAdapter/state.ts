@@ -89,6 +89,13 @@ export interface PageEntry {
   closeLock?: Semaphore.Semaphore | undefined
   /** Set once `Automation.closeBrowsingContext` has answered, while the page's end event is still pending. */
   closeConfirmed?: boolean | undefined
+  /**
+   * The receive sequence of `Envelope.pageProxyRemoved`, once the transport has found the page gone: launched, when
+   * the page proxy left the target list; attached, when its socket closed and the page list answered. The sessions
+   * that end at or after it, its page target's and workers' with its own, end with the page; one whose end was
+   * received before it, though folded after, ended on its own.
+   */
+  removedAt?: number | undefined
   ended: boolean
 }
 
@@ -193,6 +200,21 @@ export const closingReason = (state: State, page: PageEntry): L1Target.CloseReas
   page.closing ??
     page.context.processEnd?.() ??
     (page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
+
+/**
+ * Why a session that ends with its page proxy's ends: the connection's loss, the page's lost model, or the page's
+ * closing reason, and otherwise the page closed itself, which is the only close stock WebKit's list reports.
+ */
+export const pageEndReason = (
+  state: State,
+  page: PageEntry,
+  why: Protocol.SessionEnded["why"]
+): L1Target.CloseReason =>
+  why === "connectionLost"
+    ? Kit.closed(state)
+    : why === "modelUnavailable"
+    ? new L1Target.ModelUnavailable({})
+    : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
 
 /** Serializes forced closes of `page` so concurrent calls do not clobber `closing` or send duplicate closes. */
 export const closeLock = (page: PageEntry) => page.closeLock ??= Semaphore.makeUnsafe(1)
@@ -327,6 +349,8 @@ export interface State extends Kit.Ending {
   /** Why each page that ended did, for an operation that names it after. */
   readonly endedPages: Map<L1Target.NavigableId, L1Target.CloseReason>
   readonly pagesByProxy: Map<string, PageEntry>
+  /** The receive sequence of the event the fold is applying. */
+  applying: number
   readonly targets: Map<ProtocolClient.Session, TargetEntry>
   readonly workers: Map<ProtocolClient.Session, WorkerEntry>
   readonly frames: Map<string, FrameEntry>
@@ -428,6 +452,7 @@ export const make = (options: {
     pages: new Map(),
     endedPages: new Map(),
     pagesByProxy: new Map(),
+    applying: 0,
     targets: new Map(),
     workers: new Map(),
     frames: new Map(),

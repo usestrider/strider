@@ -6,7 +6,8 @@
  * - **The browser session** is the connection itself: `{ id, method, params }`, replies `{ id, result }` or
  *   `{ id, error: { code, message, data } }`, events `{ method, params }`. The `Envelope` domain lives here.
  * - **A page proxy** (one page) adds `pageProxyId` to the envelope, in both directions.
- *   `Envelope.pageProxyCreated` announces it and `Envelope.pageProxyDestroyed` ends it.
+ *   `Envelope.pageProxyCreated` announces it and `Envelope.pageProxyDestroyed` ends it, after
+ *   `Envelope.pageProxyRemoved`, which the wire leaves to the adapter.
  * - **An inspector target** (the page's web process, which a cross-site navigation replaces) is reached
  *   through its page proxy: a command is wrapped in `Target.sendMessageToTarget`, and everything it sends
  *   comes back wrapped in `Target.dispatchMessageFromTarget`. `Target.targetCreated` announces it;

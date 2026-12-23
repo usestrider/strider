@@ -5,7 +5,9 @@
  * proxies reach a page (`webkitWire.ts`).
  *
  * - **The domain** is what the transports make up: `enable` announces the pages open, and `pageProxyCreated` and
- *   `pageProxyDestroyed` their coming and going.
+ *   `pageProxyDestroyed` their coming and going. `pageProxyRemoved` comes just before `pageProxyDestroyed`: the wire
+ *   ends a page's sessions as it reads `pageProxyDestroyed`, its page target's and workers' before the proxy's own,
+ *   so the adapter learns from `pageProxyRemoved` that those ends are the page's.
  * - **The framing** (`wrap`, `unwrap`) puts a page proxy's id first in a page's message, and takes it off a command,
  *   on the text: a transport never parses a page's messages.
  * - **The endpoint** (`makeEndpoint`) is the side of the envelope both transports share: it announces pages, routes
@@ -44,7 +46,7 @@ export const PageProxyCreatedParams: Schema.Codec<PageProxyCreatedParams> = Sche
 export const pageProxyCreated: Protocol.EventDef<"Envelope.pageProxyCreated", PageProxyCreatedParams> = Protocol
   .event("Envelope.pageProxyCreated", PageProxyCreatedParams, { status: "stable" })
 
-/** A page gone. */
+/** A page gone: `pageProxyRemoved`, then `pageProxyDestroyed`. */
 export interface PageProxyDestroyedParams {
   readonly pageProxyId: string
 }
@@ -55,6 +57,10 @@ export const PageProxyDestroyedParams: Schema.Codec<PageProxyDestroyedParams> = 
 
 export const pageProxyDestroyed: Protocol.EventDef<"Envelope.pageProxyDestroyed", PageProxyDestroyedParams> = Protocol
   .event("Envelope.pageProxyDestroyed", PageProxyDestroyedParams, { status: "stable" })
+
+/** A page going, announced before `pageProxyDestroyed` ends its sessions. */
+export const pageProxyRemoved: Protocol.EventDef<"Envelope.pageProxyRemoved", PageProxyDestroyedParams> = Protocol
+  .event("Envelope.pageProxyRemoved", PageProxyDestroyedParams, { status: "stable" })
 
 // ── Framing ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -164,6 +170,7 @@ export const makeEndpoint: (enableWith: Effect.Effect<void, Transport.Connection
       destroyed: (pageProxyId) => {
         routes.delete(pageProxyId)
         if (!live.delete(pageProxyId)) return
+        announce(JSON.stringify({ method: pageProxyRemoved.method, params: { pageProxyId } }))
         announce(JSON.stringify({ method: pageProxyDestroyed.method, params: { pageProxyId } }))
       },
       lose: link.lose,
