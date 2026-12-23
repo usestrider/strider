@@ -416,6 +416,51 @@ export const closingReason = (state: State, page: PageEntry): L1Target.CloseReas
     ? new L1Target.PageClosed({ by: "userContextRemoved" })
     : page.closeRequested ?? state.browserEnd)
 
+/**
+ * Why a page whose session ended under a command ends: as its detach ends it (`targets.ts`), if it hasn't yet; else
+ * what the session's end says, what is closing the page, or `unknown`.
+ */
+export const pageEnd = (
+  state: State,
+  page: PageEntry,
+  error?: Protocol.ProtocolError,
+  unknown: L1Target.CloseReason = new L1Target.PageClosed({ by: "script" })
+): L1Target.CloseReason =>
+  state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error) ?? closingReason(state, page) ?? unknown
+
+/**
+ * Reports a command's failure as `Gone` where its page, or its element's document, went under it. `own` says it was
+ * sent to the page's own session, whose end is the page's. A frame's session ending while the page lives takes
+ * `document` alone with it. Any other refusal means the page is gone only once it has ended or its close is certain:
+ * a close that runs `beforeunload` can still be refused by the page's prompt. A missed deadline stays as it is.
+ */
+export const reportingGone = (
+  state: State,
+  page: PageEntry,
+  own: boolean,
+  document?: L1Target.DocumentId
+) =>
+<A, R>(effect: Effect.Effect<A, Adapter.AdapterError, R>): Effect.Effect<A, Adapter.AdapterError, R> =>
+  Effect.mapError(effect, (failure) => {
+    if (failure.reason._tag !== "Protocol") return failure
+    const error = failure.reason.error
+    const gone = (reason: L1Target.CloseReason) => Kit.gone({ _tag: "Page", id: page.id }, reason)
+    if (Kit.isTargetGone(error)) {
+      const lost = error.reason._tag === "SessionEnded" &&
+        (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
+      if (own || lost || state.endedPages.has(page.id) || closingReason(state, page) !== undefined) {
+        return gone(pageEnd(state, page, error))
+      }
+      return document === undefined
+        ? failure
+        : Kit.gone({ _tag: "Document", id: document }, new L1Target.DocumentReplaced({}))
+    }
+    if (error.reason._tag !== "Rejected") return failure
+    const certain = state.endedPages.get(page.id) ?? page.closing ??
+      (page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
+    return certain === undefined ? failure : gone(certain)
+  })
+
 /** Serializes forced closes of `page` so concurrent calls do not clobber `closing` or send duplicate closes. */
 export const closeLock = (page: PageEntry) => page.closeLock ??= Semaphore.makeUnsafe(1)
 

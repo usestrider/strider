@@ -39,6 +39,7 @@ import {
   type NavigableEntry,
   navigableOf,
   removeCloseRequest,
+  reportingGone,
   type State
 } from "./state.ts"
 import * as SystemAccess from "./systemAccess.ts"
@@ -762,7 +763,11 @@ export const closePage = Effect.fnUntraced(
 
 export const activatePage = (state: State, id: L1Target.NavigableId) =>
   navigableById(state, id).pipe(
-    Effect.flatMap((navigable) => Kit.protocol(state.send(BrowsingContext.activate({ context: navigable.bidi }))))
+    Effect.flatMap((navigable) =>
+      Kit.protocol(state.send(BrowsingContext.activate({ context: navigable.bidi }))).pipe(
+        reportingGone(state, navigable.page, true)
+      )
+    )
   )
 
 /**
@@ -786,6 +791,7 @@ export const collectGarbage = Effect.fnUntraced(function*(state: State, id: L1Ta
       awaitPromise: true,
       resultOwnership: "none"
     }))).pipe(
+      reportingGone(state, page, frame === page),
       Effect.catch((error) => frame === page || !frame.removed ? Effect.fail(error) : Effect.succeed(undefined))
     )
     // A frame that ended meanwhile has no heap left to collect; every other frame's answer counts

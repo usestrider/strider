@@ -120,6 +120,15 @@ export const sessionEndReason = (
   }
 }
 
+/**
+ * Whether a command failed because what it was sent to is gone: its session ended, or the browser knows no such
+ * target (CDP) or browsing context (WebDriver BiDi).
+ */
+export const isTargetGone = (error: Protocol.ProtocolError): boolean =>
+  error.reason._tag === "SessionEnded" ||
+  (error.reason._tag === "Rejected" &&
+    (error.reason.reason === "NoSuchTarget" || error.reason.reason === "NoSuchFrame"))
+
 /** Marks the browser closing, for `reason`: what ends from then on, as it shuts down, ends with it. */
 export const closing = (ending: Ending) => (reason: Target.CloseReason): Effect.Effect<void> =>
   Effect.sync(() => {

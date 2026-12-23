@@ -17,7 +17,7 @@ import * as BrowserClock from "../browserClock.ts"
 import * as Video from "../video.ts"
 import type * as WebKitVideo from "../webkitVideo.ts"
 import { encodeImage, realmFor } from "./evaluation.ts"
-import { pageOf, type State, type TargetEntry, targetOf } from "./state.ts"
+import { pageOf, reportingGone, type State, type TargetEntry, targetOf } from "./state.ts"
 
 /** The viewport's or the page's size, from the page itself. */
 const pageSize = (target: TargetEntry, fullPage: boolean) =>
@@ -37,6 +37,16 @@ const pageSize = (target: TargetEntry, fullPage: boolean) =>
  * that PNG re-encoded in the page's main realm by WebKit's own encoder.
  */
 export const screenshot = Effect.fnUntraced(function*(
+  state: State,
+  id: L1Target.NavigableId,
+  options: Adapter.ScreenshotOptions
+) {
+  const page = yield* pageOf(state, id)
+  return yield* snapshot(state, id, options).pipe(reportingGone(state, page))
+})
+
+/** A screenshot whose failures stay the protocol's, which video polling reads to tell a swapped process from an end. */
+const snapshot = Effect.fnUntraced(function*(
   state: State,
   id: L1Target.NavigableId,
   options: Adapter.ScreenshotOptions
@@ -122,7 +132,7 @@ export const video = Effect.fnUntraced(function*(
         while (true) {
           const target = page.target
           if (target?.ended !== true || page.provisional === undefined) {
-            const image = yield* screenshot(state, id, {
+            const image = yield* snapshot(state, id, {
               format: "png",
               quality: Option.none(),
               fullPage: false,

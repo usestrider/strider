@@ -25,6 +25,7 @@ import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as TestClock from "effect/testing/TestClock"
 import * as Adapter from "../src/internal/adapter.ts"
+import * as Kit from "../src/internal/adapterKit.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Engine from "../src/internal/engine.ts"
@@ -893,6 +894,51 @@ describe("PendingNavigation", () => {
         })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
       }))
   }
+
+  it.effect("ends with the page's TargetGone where the frame's document goes before the page's close is known", () =>
+    Effect.gen(function*() {
+      let lookups = 0
+      let close: Effect.Effect<void> = Effect.void
+      const h = yield* makeHarness({
+        // As an adapter answers when a frame's session ends first: the search looks again until the page has ended
+        contentFrame: (node) =>
+          Effect.suspend(() => ++lookups === 3 ? close : Effect.void).pipe(
+            Effect.andThen(Effect.fail(Kit.gone(
+              { _tag: "Document", id: node.document },
+              new Target.DocumentReplaced({})
+            )))
+          ),
+        onEvaluate: (document, _realm, call) =>
+          call.functionDeclaration === Engine.element
+            ? Effect.succeed({
+              _tag: "Value",
+              value: {
+                type: "array",
+                value: [
+                  { type: "node", node: { document, binding: "iframe" } },
+                  { type: "string", value: "iframe-identity" },
+                  { type: "string", value: "visible" }
+                ]
+              }
+            })
+            : undefined
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        close = h.emit({
+          _tag: "NavigableRemoved",
+          navigable: page.id,
+          reason: new Target.PageClosed({ by: "command" }),
+          evidence: "test"
+        })
+        const error = yield* page.frame(page.locator("iframe")).locator("button").click({ trial: true }).pipe(
+          Effect.flip
+        )
+        assert(error._tag === "TargetGone", String(error))
+        assert.deepStrictEqual(error.reason, new Target.PageClosed({ by: "command" }))
+        assert.strictEqual(lookups, 3)
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
 
   it.effect("waits for a pending navigation on a nested frame.anyFrame search root instead of collapsing descendants", () =>
     Effect.gen(function*() {

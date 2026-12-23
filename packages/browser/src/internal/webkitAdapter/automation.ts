@@ -36,6 +36,7 @@ import {
   type PageEntry,
   pageOf,
   placement,
+  reportingGone,
   type State
 } from "./state.ts"
 import { releaseContextRequests, withoutFragment } from "./tree.ts"
@@ -734,10 +735,7 @@ export const createPageLaunched = Effect.fnUntraced(function*(state: State, id: 
 })
 
 const isTargetGone = (error: Adapter.AdapterError): boolean =>
-  error.reason._tag === "Protocol" && (
-    error.reason.error.reason._tag === "SessionEnded" ||
-    (error.reason.error.reason._tag === "Rejected" && error.reason.error.reason.reason === "NoSuchTarget")
-  )
+  error.reason._tag === "Protocol" && Kit.isTargetGone(error.reason.error)
 
 const closeGone = (state: State, page: PageEntry, error?: Adapter.AdapterError): Adapter.AdapterError => {
   const protocol = error?.reason._tag === "Protocol" ? error.reason.error : undefined
@@ -791,7 +789,7 @@ export const activatePageLaunched = Effect.fnUntraced(function*(state: State, id
   const page = yield* pageOf(state, id)
   const handle = yield* pageHandleOf(state, page)
   const process = yield* processOfContext(state, page.context)
-  yield* activateWindow(handle, process)
+  yield* activateWindow(handle, process).pipe(reportingGone(state, page))
 })
 
 /** A navigation the browser starts: Automation's, for a page; a child frame's by script. */

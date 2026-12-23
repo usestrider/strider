@@ -33,6 +33,7 @@ const element = Effect.fnUntraced(function*() {
     pairing,
     documents: new Map([[document, { id: document, frame: { page, parent: undefined, children: new Set() } }]]),
     pages: new Map([[page.id, page]]),
+    endedPages: new Map(),
     pageHandles: new Map([[page, "handle" as Automation.BrowsingContextHandle]]),
     automation: {
       process: () => ({}) as WebKitAutomation.Process,

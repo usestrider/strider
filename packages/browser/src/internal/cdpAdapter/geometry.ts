@@ -5,10 +5,22 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Geometry from "../geometry.ts"
 import * as Evaluation from "./evaluation.ts"
-import { documentOf, type State } from "./state.ts"
+import { type DocumentEntry, documentOf, reportingGone, type State } from "./state.ts"
 
 export const read = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding, kind: Geometry.Kind) {
   const document = yield* documentOf(state, node.document)
+  const { owner, page } = document.frame
+  return yield* readIn(state, document, node, kind).pipe(
+    reportingGone(state, page, owner.session === page.target.session, node.document)
+  )
+})
+
+const readIn = Effect.fnUntraced(function*(
+  state: State,
+  document: DocumentEntry,
+  node: Adapter.NodeBinding,
+  kind: Geometry.Kind
+) {
   const realm = yield* Evaluation.ensureRealm(state, node.document, { _tag: "Isolated", name: "__strider_utility__" })
   const data = yield* Evaluation.evaluateNow(
     state,

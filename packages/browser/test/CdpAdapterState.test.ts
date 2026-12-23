@@ -19615,7 +19615,7 @@ describe("Pending attribution queue and hop adoption", () => {
     }).pipe(Effect.scoped))
 })
 
-describe("CDP element commands on an ending session", () => {
+describe("CDP element and page commands on an ending session", () => {
   const geometryData = JSON.stringify({
     quads: [[{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }]],
     matrix: null,
@@ -19635,16 +19635,64 @@ describe("CDP element commands on an ending session", () => {
     geometry: {
       method: "DOM.getBoxModel",
       run: (state: State.State, node: Adapter.NodeBinding) => Geometry.read(state, node, "frame")
+    },
+    // With a file, the node is resolved for the folder watch before the files are set
+    setInputFilesWithFile: {
+      method: "DOM.resolveNode",
+      run: (state: State.State, node: Adapter.NodeBinding) => CdpInput.setInputFiles(state, node, ["/file"])
+    },
+    screenshot: {
+      method: "Page.captureScreenshot",
+      run: (state: State.State, _: Adapter.NodeBinding, page: State.PageEntry) =>
+        Capture.screenshot(state, page.id, {
+          format: "png",
+          quality: Option.none(),
+          fullPage: false,
+          clip: Option.none(),
+          scale: "device",
+          omitBackground: false,
+          clipScale: 1
+        })
+    },
+    pdf: {
+      method: "Page.printToPDF",
+      run: (state: State.State, _: Adapter.NodeBinding, page: State.PageEntry) =>
+        Capture.pdf(state, page.id, {
+          landscape: false,
+          printBackground: false,
+          scale: 1,
+          paperWidth: 8.5,
+          paperHeight: 11,
+          margins: { top: 0, bottom: 0, left: 0, right: 0 },
+          pageRanges: Option.none(),
+          header: Option.none(),
+          footer: Option.none(),
+          preferCssPageSize: false,
+          tagged: false,
+          outline: false,
+          waitForFonts: false
+        })
     }
   }
+  const printingFailed = new Protocol.Rejected({
+    method: "Page.printToPDF",
+    reason: "Unrecognized",
+    code: -32000,
+    description: "Printing failed"
+  })
 
   // The command's session ends under it: the detach is folded, and the command in flight fails with it
-  const endUnder = Effect.fnUntraced(function*(of: "page" | "frame", name: keyof typeof commands) {
+  const endUnder = Effect.fnUntraced(function*(
+    of: "page" | "frame",
+    name: keyof typeof commands,
+    refusal?: (page: State.PageEntry) => void
+  ) {
     const command = commands[name]
     let end: Effect.Effect<never, Protocol.ProtocolError>
     const wire = {
       ...session,
       key: "ending",
+      drainObserved: Effect.void,
       send: (sent: Protocol.Command<string, unknown, unknown>) =>
         Effect.suspend(() => {
           if (sent.method === command.method) return end
@@ -19690,22 +19738,53 @@ describe("CDP element commands on an ending session", () => {
     }))
     yield* state.buffer.flush
     end = Effect.suspend(() => {
+      // A refusal leaves the session as it was
+      if (refusal !== undefined) {
+        refusal(page)
+        return Effect.fail(new Protocol.ProtocolError({ reason: printingFailed }))
+      }
       if (of === "page") page.closing = new Target.PageClosed({ by: "command" })
       const ended = new Protocol.SessionEnded({ why: "detached" })
       Targets.ended(state, wire, ended)
       return Effect.fail(new Protocol.ProtocolError({ reason: ended }))
     })
     const node = { document: document.id, binding: "7" } as Adapter.NodeBinding
-    const error = yield* Effect.flip(command.run(state, node) as Effect.Effect<unknown, Adapter.AdapterError>)
+    const error = yield* Effect.flip(command.run(state, node, page) as Effect.Effect<unknown, Adapter.AdapterError>)
     return { error, document: document.id }
   })
 
-  for (const name of ["contentFrame", "setInputFiles", "geometry"] as const) {
+  for (const name of Object.keys(commands) as Array<keyof typeof commands>) {
     it.effect(`${name} fails as Gone with the page's reason when the page closes under it`, () =>
       Effect.gen(function*() {
         const { error } = yield* endUnder("page", name)
         assert(error.reason._tag === "Gone", `${error.reason._tag}: ${JSON.stringify(error.reason)}`)
         assert.deepStrictEqual(error.reason.reason, new Target.PageClosed({ by: "command" }))
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("pdf refused while its page is closing by command fails as Gone with that reason", () =>
+    Effect.gen(function*() {
+      const { error } = yield* endUnder("page", "pdf", (page) => {
+        page.closing = new Target.PageClosed({ by: "command" })
+      })
+      assert(error.reason._tag === "Gone", `${error.reason._tag}: ${JSON.stringify(error.reason)}`)
+      assert.deepStrictEqual(error.reason.reason, new Target.PageClosed({ by: "command" }))
+    }).pipe(Effect.scoped))
+
+  for (
+    const [name, arrange] of [
+      ["on a page that isn't closing", () => {}],
+      // A `beforeunload` prompt can still keep the page open
+      ["on a page only asked to close", (page: State.PageEntry) => {
+        page.closeRequested = new Target.PageClosed({ by: "command" })
+      }]
+    ] as const
+  ) {
+    it.effect(`pdf refused ${name} stays the protocol's error`, () =>
+      Effect.gen(function*() {
+        const { error } = yield* endUnder("page", "pdf", arrange)
+        assert(error.reason._tag === "Protocol", `${error.reason._tag}: ${JSON.stringify(error.reason)}`)
+        assert.deepStrictEqual(error.reason.error.reason, printingFailed)
       }).pipe(Effect.scoped))
   }
 
