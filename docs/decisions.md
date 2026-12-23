@@ -2705,7 +2705,10 @@ worker makes, so the Chromium adapter attaches a second session, with network ev
 buffers sized as the collection's, to each collecting page and out-of-process frame target of a context where a
 service worker has attached, reads each such body from it as the request finishes, and keeps it. The worker's gate
 attaches it before Strider resumes the worker, so its commands reach the browser before the worker can answer a
-request; a page that collects later gets it with its collection. It stays until the collection ends, through the
+request, including on a page whose collection is still being written; a page that collects later gets it with its
+collection. A popup's renderer applies the second session's commands only after its first document has loaded, so
+the first document a service worker serves to a popup has no body; waiting for the session before resuming the
+popup stalls it, since the renderer answers only once the popup runs. It stays until the collection ends, through the
 worker's restarts, and the adapter drops its events, which repeat the target's. Its renderer buffer goes with the
 frame's next commit, so a navigation that commits before the read reaches the browser still loses the body.
 Rejected: attaching it to every collecting page, which cost every collection an attach and every body a second copy

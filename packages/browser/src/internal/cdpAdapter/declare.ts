@@ -898,14 +898,15 @@ const writeBodyCollection = Effect.fnUntraced(function*(
 // Only a page or out-of-process frame that collects bodies in a context where a service worker has attached gets
 // one, since a second session costs every body a second copy and every network event a second report. Strider holds
 // each service worker it attaches before its script runs until its gate is written (`workerGate` in `targets.ts`),
-// which first gives the context's collecting pages their mirrors, so no service worker of the context answers a
-// request before they are there; a page that starts collecting, or is created, in such a context gets one with its
+// which first gives the context's collecting pages their mirrors, a page whose durable-messages write still awaits
+// its reply included, so no service worker of the context answers a request before they are there; a page that starts collecting, or is created, in such a context gets one with its
 // collection. A mirror stays until the collection ends, through the worker's stops and restarts.
 //
 // What is waited for is the browser's reply to `Target.attachToTarget` and the write of the mirror's
 // `Network.enable`, never its reply, which a paused page's renderer gives only once the page resumes. Chromium
-// receives that `Network.enable` before the worker's or the page's resume, but nothing confirms the renderer has taken
-// it before the first response arrives. The attach runs in a fiber of its own, so a declaration interrupted in
+// receives that `Network.enable` before the worker's or the page's resume. A popup's renderer applies it only after
+// its first document has loaded, while it applies the auto-attached session's commands before that document commits
+// (recorded on Chromium 155), so the first document a service worker serves to a popup has no body. The attach runs in a fiber of its own, so a declaration interrupted in
 // between still leaves `mirrorAttach` for its release to wait on and detach. The browser detaches a mirror when its
 // target ends.
 const mirrored = (target: TargetEntry) =>
@@ -972,7 +973,8 @@ const attachMirror = Effect.fnUntraced(function*(state: State, target: TargetEnt
 
 /**
  * Gives the collecting pages and frames of a service worker's context their body mirrors, before the worker resumes
- * (`workerGate` in `targets.ts`), and marks the context so pages that collect later get one too.
+ * (`workerGate` in `targets.ts`), and marks the context so pages that collect later get one too. A popup still
+ * waiting for the debugger gets its mirror here too, but applies it only after its first document has loaded.
  */
 export const mirrorForServiceWorker = (state: State, worker: TargetEntry) =>
   Effect.suspend(() => {
