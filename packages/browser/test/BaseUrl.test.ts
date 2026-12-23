@@ -89,6 +89,17 @@ describe("A relative URL pattern", () => {
     assert.isFalse(UrlPattern.compile(BaseUrl.pattern(input, base))(other))
   })
 
+  it("keeps a host as written when decoding it would add a `+`", () => {
+    const shop = "https://shop.example/app/"
+    const url = "https://a+b.example/items/7"
+    const encoded = BaseUrl.resolve("//a%2Bb.example/items/:id", shop)
+    assert.strictEqual(encoded.text, "https://a%2Bb.example/items/:id")
+    assert.isTrue(UrlPattern.compileMatcher(encoded.matcher)(url))
+    const fullWidth = BaseUrl.resolve("//a＋b.example/items/:id", shop)
+    assert.isTrue(UrlPattern.compileMatcher(fullWidth.matcher)(url))
+    assert.strictEqual(BaseUrl.pattern("//a%2Bb.example/**", shop), "https://a%2Bb.example/**")
+  })
+
   it("keeps userinfo when normalising a relative pattern's host", () => {
     const input = "//user@EXAMPLE.com/a"
     const other = "http://example.com/a"
