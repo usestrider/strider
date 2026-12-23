@@ -65,7 +65,19 @@ export const source = String.raw`(() => {
   const isView = ArrayBuffer.isView
   const getTime = Date.prototype.getTime
   const toISOString = Date.prototype.toISOString
-  const NodeType = typeof Node === "function" ? Node : undefined
+  // A node is told by brand, through Node's own nodeType getter, which any node answers whatever window made it, as
+  // one adopted from an iframe's document does; instanceof would read the node's prototypes, which are that window's
+  const NodeType = constructorOf("Node")
+  const nodeTypeOf = typeof NodeType === "function" ? Object.getOwnPropertyDescriptor(NodeType.prototype, "nodeType")?.get : undefined
+  const isNode = (value) => {
+    if (nodeTypeOf === undefined) return false
+    try {
+      apply(nodeTypeOf, value, [])
+      return true
+    } catch {
+      return false
+    }
+  }
   const ErrorType = Error
   const join = Array.prototype.join
   const slice = Array.prototype.slice
@@ -166,7 +178,7 @@ export const source = String.raw`(() => {
 
   const kindOf = (value) => {
     if (isArray(value)) return "array"
-    if (NodeType !== undefined && value instanceof NodeType) return "node"
+    if (isNode(value)) return "node"
     switch (tag(value)) {
       case "Map": return "map"
       case "Set": return "set"
