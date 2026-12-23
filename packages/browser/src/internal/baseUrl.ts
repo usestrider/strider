@@ -18,8 +18,11 @@
  *   only when that adds no pattern syntax (userinfo before it, up to its last `@`, is kept as written): none of
  *   `*+{}()\`, and no `:` before a letter or `_` that the written host didn't have. Otherwise it is kept as written,
  *   so a literal host means what it would in an absolute pattern: `//%2A.example/a` matches no other host, and
- *   `//a%2Bb.example/:id` compiles. A `?`, or a `:` other than a port's, needs no check: the URL parser refuses a
- *   host that holds or decodes to one, and the host is then kept as written.
+ *   `//a%2Bb.example/:id` compiles. A written `\` keeps the host as written too: under a special scheme such as
+ *   `https:` the URL parser reads it as the start of the path, and under any other it refuses the host. A `?`, or a
+ *   `:` other than a port's or an IPv6 address's, needs no check: a written `?` ends the host before it is parsed,
+ *   and the URL parser refuses a host that decodes to either. An IPv6 address's colons are the exception the `:`
+ *   check covers, since `[::abcd]` parses.
  * - A WebSocket route's pattern resolves the same way against the base with its `http:` made `ws:` and its `https:`
  *   made `wss:`.
  *
@@ -33,10 +36,10 @@ const scheme = /^[a-z][a-z0-9+.-]*:/i
 /**
  * The `URLPattern` characters a host must not hold, written or normalised, to be written as a URL writes it: decoding
  * turns `%2A` or a full-width asterisk into `*`, and `%2B`, a full-width or small plus, or a superscript or
- * subscript plus into `+`, the one-or-more modifier. A written `\` is kept as written because the URL parser reads
- * it as the path's start, and never decodes a host to one. `?` and `:` need no entry: the parser refuses a host that
- * holds or decodes to either, other than a port's `:`, so the written host is kept; `named` covers the `:` of an
- * IPv6 address.
+ * subscript plus into `+`, the one-or-more modifier. A written `\` keeps the host as written: under a special
+ * scheme such as `https:` the URL parser reads it as the start of the path, and under any other it refuses the host;
+ * it never decodes a host to one. `?` and `:` need no entry: a written `?` ends the host before it is parsed, the
+ * parser refuses a host that decodes to either, and `named` covers the colons of an IPv6 address.
  */
 const syntax = /[*+{}()\\]/
 
