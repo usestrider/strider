@@ -259,6 +259,26 @@ describe("A base URL's own text, joined to a relative pattern", () => {
     assert.deepStrictEqual(matching("", withQuery, [withQuery, "https://example.com/a*b"]), [true, false])
   })
 
+  it("keeps an inherited empty query when the fragment has a named group", () => {
+    const page = "https://example.com/a*b"
+    assert.deepStrictEqual(
+      matching("#item-:id", `${page}?#old`, [
+        `${page}?#item-42`,
+        `${page}#item-42`
+      ]),
+      [true, false]
+    )
+  })
+
+  it("keeps the base directory's slash when the first named segment is optional", () => {
+    const path = "https://example.com/a*b"
+    assert.deepStrictEqual(matching(":id?", `${path}/index.html`, [`${path}/42`, `${path}/`, path]), [
+      true,
+      true,
+      false
+    ])
+  })
+
   it("is left out of the literal part once a parent segment removes it", () => {
     const starred = "http://h.example/files/a*b/index.html"
     assert.deepStrictEqual(
@@ -276,6 +296,22 @@ describe("A relative pattern's percent-encoded dot segments", () => {
     assert.strictEqual(BaseUrl.pattern("%2e/img/*.png", base), "http://127.0.0.1:8080/app/img/*.png")
     // The URL a link with the same text resolves to
     assert.deepStrictEqual(matching("%2e%2e/img/x.png", base, [BaseUrl.url("%2e%2e/img/x.png", base)!.href]), [true])
+  })
+})
+
+describe("An exact URL pattern resolved like a navigation", () => {
+  it("uses a URL that parses on its own before applying the base", () => {
+    const input = " https:/catalog.example/items"
+    const base = "https://shop.example/app/"
+    const target = BaseUrl.url(input, base)!.href
+    assert.strictEqual(target, "https://catalog.example/items")
+    assert.deepStrictEqual(matching(input, base, [target, "https://shop.example/catalog.example/items"]), [true, false])
+  })
+
+  it("does not match a manufactured URL when the base cannot resolve a relative path", () => {
+    assert.isUndefined(BaseUrl.url("api", "about:blank"))
+    const filter = Effect.runSync(Filters.url("test", "api", "about:blank").pipe(Effect.option))
+    assert.isFalse(Option.exists(Option.flatten(filter), (matches) => matches("about://api")))
   })
 })
 

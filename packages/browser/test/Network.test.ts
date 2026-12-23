@@ -18,12 +18,14 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import * as BaseUrl from "../src/internal/baseUrl.ts"
+import * as Declarations from "../src/internal/declarations.ts"
 import * as Har from "../src/internal/har.ts"
 import * as HarLog from "../src/internal/harLog.ts"
 import * as HeaderFields from "../src/internal/headerFields.ts"
 import type * as Model from "../src/internal/model.ts"
 import * as RouteDecision from "../src/internal/routeDecision.ts"
 import * as Routes from "../src/internal/routes.ts"
+import * as UrlPattern from "../src/internal/urlPattern.ts"
 import * as Version from "../src/internal/version.ts"
 import * as NetworkConnection from "../src/NetworkConnection.ts"
 import * as NetworkRequest from "../src/NetworkRequest.ts"
@@ -32,6 +34,13 @@ import type * as PageNavigation from "../src/PageNavigation.ts"
 import type * as Target from "../src/Target.ts"
 
 describe("A URLPattern route's intercept", () => {
+  it("pauses a request when the optional final segment and its slash are absent", () => {
+    const resolved = BaseUrl.resolve("items/:id?", "https://shop.example/app/")
+    const url = "https://shop.example/app/items"
+    assert.isTrue(UrlPattern.compileMatcher(resolved.matcher)(url))
+    assert.isTrue(Declarations.glob(Routes.covering(resolved)).test(url))
+  })
+
   it("covers the pattern's fixed prefix, written as a URL has it", () => {
     for (
       const [pattern, glob] of [
