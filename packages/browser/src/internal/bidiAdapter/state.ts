@@ -787,13 +787,17 @@ export const closingReason = (state: State, page: NavigableEntry): L1Target.Clos
     ? new L1Target.PageClosed({ by: "userContextRemoved" })
     : page.closeRequested ?? state.browserEnd)
 
+/** Why `page` has ended or is certain to close: a close only asked for, which its prompt can refuse, isn't. */
+const certainEnd = (state: State, page: NavigableEntry): L1Target.CloseReason | undefined =>
+  state.endedPages.get(page.id) ?? page.closing ??
+    (page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
+
 /**
  * Reports a command's failure as `Gone` where its page, or its element's document, went under it. `own` says it was
  * sent to the page's own browsing context, which is the page, so Firefox knowing no such frame there means the page
- * went. A child frame's context going while the page lives
- * takes `document` alone with it. Any other refusal means the page is gone only once it has ended or its close is
- * certain: a close that runs `beforeunload` can still be refused by the page's prompt. A missed deadline stays as it
- * is.
+ * went. A child frame's context may go while the page lives. That takes `document` alone with it unless the page has
+ * ended or its close is certain, as any other refusal does: a close that runs `beforeunload` can still be refused by
+ * the page's prompt. A missed deadline stays as it is.
  */
 export const reportingGone = (
   state: State,
@@ -806,23 +810,24 @@ export const reportingGone = (
     if (failure.reason._tag !== "Protocol") return failure
     const error = failure.reason.error
     const gone = (reason: L1Target.CloseReason) => Kit.gone({ _tag: "Page", id: page.id }, reason)
+    const certain = certainEnd(state, page)
     if (Kit.isTargetGone(error) || (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame")) {
-      const lost = error.reason._tag === "SessionEnded" &&
-        (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
-      if (own || lost || state.endedPages.has(page.id) || closingReason(state, page) !== undefined) {
+      if (own) {
         return gone(
           state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error) ?? closingReason(state, page) ??
             new L1Target.PageClosed({ by: "script" })
         )
       }
+      const lost = error.reason._tag === "SessionEnded" &&
+        (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
+      if (lost || certain !== undefined) {
+        return gone(state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error) ?? certain!)
+      }
       return document === undefined
         ? failure
         : Kit.gone({ _tag: "Document", id: document }, new L1Target.DocumentReplaced({}))
     }
-    if (error.reason._tag !== "Rejected") return failure
-    const certain = state.endedPages.get(page.id) ?? page.closing ??
-      (page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
-    return certain === undefined ? failure : gone(certain)
+    return error.reason._tag !== "Rejected" || certain === undefined ? failure : gone(certain)
   })
 
 /** Serializes forced closes of `navigable` so concurrent calls do not clobber `closing` or send duplicate closes. */

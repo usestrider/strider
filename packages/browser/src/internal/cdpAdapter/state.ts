@@ -428,12 +428,17 @@ export const pageEnd = (
 ): L1Target.CloseReason =>
   state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error) ?? closingReason(state, page) ?? unknown
 
+/** Why `page` has ended or is certain to close: a close only asked for, which its prompt can refuse, isn't. */
+const certainEnd = (state: State, page: PageEntry): L1Target.CloseReason | undefined =>
+  state.endedPages.get(page.id) ?? page.closing ??
+    (page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
+
 /**
  * Reports a command's failure as `Gone` where its page, or its element's document, went under it. `own` says it was
- * sent to the page's own session, whose end is the page's. A frame's session ending while the page lives takes
- * `document` alone with it, and so does Chromium knowing no such frame, even on the page's own session, where a frame
- * in the page's process lives: that is never the page's end by itself. Any other refusal means the page is gone only once it has ended or its close is certain:
- * a close that runs `beforeunload` can still be refused by the page's prompt. A missed deadline stays as it is.
+ * sent to the page's own session, whose end is the page's. A frame may go while the page lives: its session ends, or
+ * Chromium knows no such frame, even on the page's own session, where a frame in the page's process lives. That takes
+ * `document` alone with it unless the page has ended or its close is certain, as any other refusal does: a close that
+ * runs `beforeunload` can still be refused by the page's prompt. A missed deadline stays as it is.
  */
 export const reportingGone = (
   state: State,
@@ -448,20 +453,19 @@ export const reportingGone = (
     const gone = (reason: L1Target.CloseReason) => Kit.gone({ _tag: "Page", id: page.id }, reason)
     // A frame Chromium doesn't know says nothing of the page, whichever session refused it
     const frame = error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame"
+    const certain = certainEnd(state, page)
     if (frame || Kit.isTargetGone(error)) {
+      if (own && !frame) return gone(pageEnd(state, page, error))
       const lost = error.reason._tag === "SessionEnded" &&
         (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
-      if ((own && !frame) || lost || state.endedPages.has(page.id) || closingReason(state, page) !== undefined) {
-        return gone(pageEnd(state, page, error))
+      if (lost || certain !== undefined) {
+        return gone(state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error) ?? certain!)
       }
       return document === undefined
         ? failure
         : Kit.gone({ _tag: "Document", id: document }, new L1Target.DocumentReplaced({}))
     }
-    if (error.reason._tag !== "Rejected") return failure
-    const certain = state.endedPages.get(page.id) ?? page.closing ??
-      (page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
-    return certain === undefined ? failure : gone(certain)
+    return error.reason._tag !== "Rejected" || certain === undefined ? failure : gone(certain)
   })
 
 /** Serializes forced closes of `page` so concurrent calls do not clobber `closing` or send duplicate closes. */
