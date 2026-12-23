@@ -2966,17 +2966,23 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return documentLanguage()
   }
 
+  /** The document's language as `documentLanguage` read it, kept until the tree caches clear. */
+  let documentLang: string | undefined
+
   /**
    * The document's language, as Chromium takes it: the `content` of the last `<meta http-equiv="content-language">`
-   * in the document, as written, so a list such as `tr, en` names no language the case mapping knows.
+   * in the document, as written, so a list such as `tr, en` names no language the case mapping knows. It is read
+   * once a request, and kept until the tree caches clear.
    */
   const documentLanguage = (): string => {
+    if (documentLang !== undefined) return documentLang
     let lang = ""
     for (const meta of Array.from(dom.documentQuerySelectorAll(document, "meta[http-equiv][content]"))) {
       if ((dom.getAttribute(meta, "http-equiv") ?? "").toLowerCase() === "content-language") {
         lang = dom.getAttribute(meta, "content") ?? ""
       }
     }
+    documentLang = lang
     return lang
   }
 
@@ -3161,7 +3167,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * One step of a walk back through rendered text: the last code unit `node` renders, `" "` for a word break, or
    * `undefined` when it renders nothing and the walk goes on before it. `inline` says whether inline content
    * follows in the same box, which makes a block-level box a word break, and turns white space into one; nodes
-   * that render nothing, such as comments, leave it as it was.
+   * that render nothing, such as comments, leave it as it was. An inline box's content is on the same line as what
+   * follows it, so the walk goes on into it as it is: a space at the end of an inline span before more text is a
+   * word break. Every other box's content is read by a walk of its own, which starts with no inline content after
+   * it, since a space at the end of an inline-block's, a float's, or a positioned box's content collapses.
    */
   const stepBack = (node: Node, walk: { inline: boolean }): string | undefined => {
     if (node instanceof Text) {
@@ -3200,17 +3209,27 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       case "block":
         if (walk.inline) return " "
         return lastRenderedIn(node, true, style)
+      case "inline":
+        return lastRenderedIn(node, true, style, walk)
       default:
         walk.inline = true
         return lastRenderedIn(node, true, style)
     }
   }
 
-  /** The last code unit an element's content renders, its `::after` only with `after`, then its start. */
-  const lastRenderedIn = (element: Element, after: boolean, style = getComputedStyle(element)): string | undefined => {
+  /**
+   * The last code unit an element's content renders, its `::after` only with `after`, then its start. `walk` is the
+   * walk it continues, for an inline box, whose content shares the line after it; without one, a walk of its own
+   * starts, with no inline content after it.
+   */
+  const lastRenderedIn = (
+    element: Element,
+    after: boolean,
+    style = getComputedStyle(element),
+    walk = { inline: false }
+  ): string | undefined => {
     const generated = after ? generatedString(element, "::after") : ""
     if (generated !== "") return generated[generated.length - 1]
-    const walk = { inline: false }
     const children = renderedChildNodes(element)
     for (let i = children.length - 1; i >= 0; i--) {
       const found = stepBack(children[i]!, walk)
@@ -7443,6 +7462,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     namesFromContent.clear()
     namesFromFields.clear()
     provenance = false
+    documentLang = undefined
     fieldKinds.clear()
     fieldAncestry.clear()
     fieldText.clear()
