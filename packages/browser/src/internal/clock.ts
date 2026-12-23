@@ -18,11 +18,14 @@
  *   are due on a running timeline, real time plus a skew that `adjust`, and `setTime` on an offset clock, move, which
  *   `performance.now()` reads, and one real timer drives the earliest; its animation frames wait on one real
  *   frame. An offset clock's wall time is on the same timeline, a whole-millisecond base plus `performance.now()`,
- *   so a timer is due when `Date.now()` reaches the time it was set for. Only its anchor, an install or a newer
- *   state, reads the real `Date.now()`, which drifts a millisecond either way from the real `performance.now()` on
- *   Firefox and WebKit; `resume` anchors it to the controlled wall time instead. `pauseAt` moves the timers into
- *   controlled time, rounding the timeline and the wall time with it up to a whole millisecond, so each keeps its
- *   place, and `resume` back.
+ *   so a timer set in controlled time is due when `Date.now()` reaches the time it was set for. Only its anchor, an
+ *   install or a newer state, reads the real `Date.now()`, which drifts a millisecond either way from the real
+ *   `performance.now()` on Firefox and WebKit; `resume` anchors it to the controlled wall time instead. `pauseAt`
+ *   moves the timers into controlled time, rounding the timeline and the wall time with it up to a whole
+ *   millisecond, so each keeps its place, and `resume` back. A timer set while the clock runs is due at a fractional
+ *   time where `performance.now()` is (Chromium's counts tenths of a millisecond), and controlled time moves by
+ *   whole ones, so after `pauseAt` it fires at the first whole millisecond at or after its delay, never before:
+ *   `Date.now()`, truncated, can then read 1 ms past the time it was set plus its delay.
  * - **The timeline's rules** are Playwright's clock's: controlled time moves by whole milliseconds, and
  *   `performance.now()` counts it from 0 where the clock reaches a document, or where a later install makes a
  *   document's clock controlled; after `pauseAt` it carries on from where it was. An operation runs one due timer at a time, then lets the page's queued tasks run, so the evaluation
@@ -152,9 +155,9 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
   let skew = 0
   /**
    * On a running clock, the wall time where `performance.now()` reads 0, a whole millisecond: its wall time is on the
-   * same timeline as its timers, so a timer is due when `Date.now()` reaches the time it was set for. Only the
-   * clock's anchor, where it starts running, reads the real `Date.now()`, which can drift a millisecond either way
-   * from the real `performance.now()`.
+   * same timeline as its timers, so a timer set in controlled time is due when `Date.now()` reaches the time it was
+   * set for, and one set while the clock runs at most 1 ms after. Only the clock's anchor, where it starts running,
+   * reads the real `Date.now()`, which can drift a millisecond either way from the real `performance.now()`.
    */
   let base = initial.mode === "offset" ? Math.round(realNow() + initial.by - realPerf()) : 0
   /** When `skew` last changed, on the timeline: no animation frame of the running clock is earlier. */
@@ -603,7 +606,8 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
         current = Math.max(current, at)
         if (state.mode !== "controlled") {
           // `performance.now()` and the timers carry on from where they are, the timeline rounded up to a whole
-          // millisecond and the wall time with it, so a timer stays due at the wall time it was due at
+          // millisecond and the wall time with it, so a timer set in controlled time stays due at the wall time it
+          // was due at, and one set while running at the first whole millisecond at or after its delay
           const from = Math.ceil(perf())
           const now = state.mode === "offset" ? base + from : state.wall
           toControlled(from, 0)

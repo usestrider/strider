@@ -104,5 +104,9 @@ const lastMinute = Effect.fn("lastMinute")(function*(page: Page.Page) {
 })
 ```
 
+A timer set while the clock runs keeps its full delay on `performance.now()`, which can count fractions of a
+millisecond, so once paused it fires at the next whole millisecond: `Date.now()` in its callback can read 1 ms past
+the time it was set plus its delay. A timer set while the clock is controlled fires exactly at its time.
+
 One timeline spans the page's documents and frames; navigating doesn't reset it. The page clock doesn't touch
 Strider's deadlines, and `TestClock` doesn't touch the page.
