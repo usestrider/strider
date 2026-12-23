@@ -5502,6 +5502,50 @@ export const declarations = (
           assert(Math.abs(backward[0]! - backward[1]!) < 5, `backward offsets: ${backward}`)
         })), timeout)
 
+      it.effect("keeps a running clock in a frame whose blank first document is replaced", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const { origin } = yield* site
+          yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__realWall", Date.now.bind(Date))
+          })
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          // A frame's first, blank document, whose address Firefox reads as "", lives 20 ms after the clock starts in
+          // it, before the frame's own document, which keeps its window, replaces it
+          yield* page.addInitScript({
+            source:
+              "if (window !== top && !location.href.startsWith('http')) { const end = performance.now() + 20; while (performance.now() < end) {} }"
+          })
+          const [parentWall, frameWall, framePerf] = yield* page.evaluateInMainWorld(async () => {
+            const realWall = Reflect.get(window, "__realWall") as () => number
+            const child = document.createElement("iframe")
+            const loaded = new Promise<void>((resolve) => {
+              child.onload = () =>
+                resolve()
+            })
+            child.src = location.href
+            document.body.appendChild(child)
+            // Chromium and WebKit start the clock in the blank document only once something reads it
+            const blank = child.contentWindow as unknown as { Date: DateConstructor }
+            blank.Date.now()
+            await loaded
+            Reflect.set(window, "__child", child)
+            const frame = child.contentWindow as unknown as { Date: DateConstructor; performance: Performance }
+            return [Date.now() - realWall(), frame.Date.now() - realWall(), frame.performance.now()]
+          })
+          assert(Math.abs(parentWall! - frameWall!) < 5, `parent and frame offsets: ${parentWall}, ${frameWall}`)
+          yield* page.clock.adjust(1000)
+          const moved = yield* page.evaluateInMainWorld(() => {
+            const child = Reflect.get(window, "__child") as HTMLIFrameElement
+            return (child.contentWindow as unknown as { performance: Performance }).performance.now()
+          })
+          assert(
+            moved - framePerf! >= 1000 && moved - framePerf! < 1500,
+            `the frame's performance.now() moved by ${moved - framePerf!} ms over a 1000 ms adjust`
+          )
+        })), timeout)
+
       it.effect("pauses a running clock at a time, keeping a timer set before the pause controlled", () =>
         Effect.scoped(Effect.gen(function*() {
           const page = yield* SharedContext.newPage
