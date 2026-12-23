@@ -461,12 +461,12 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
           // The listener keeps working when the page replaces what it would otherwise call
           yield* Effect.scoped(Effect.gen(function*() {
             yield* page.goto(
-              yield* fixture(`<div id="host"></div><input type="file" multiple>`),
+              yield* fixture(`<div id="host"></div><input type="file" id="light">`),
               { waitUntil: "load" }
             )
             yield* page.evaluateInMainWorld(() => {
               document.getElementById("host")!.attachShadow({ mode: "open" }).innerHTML =
-                "<input type=\"file\" aria-label=\"Shadowed\">"
+                "<input type=\"file\" multiple aria-label=\"Shadowed\">"
             })
             yield* Effect.acquireRelease(
               page.evaluateInMainWorld(() => {
@@ -494,13 +494,13 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
             const first = yield* FileChooser.next(page)
             yield* page.getByLabel("Shadowed").click()
-            assert.strictEqual((yield* first)._tag, "Single")
+            assert.strictEqual((yield* first)._tag, "Multiple")
             const second = yield* FileChooser.next(page)
-            yield* page.locator("input[multiple]").click()
-            assert.strictEqual((yield* second)._tag, "Multiple")
+            yield* page.locator("#light").click()
+            assert.strictEqual((yield* second)._tag, "Single")
             const third = yield* FileChooser.next(page)
             yield* page.getByLabel("Shadowed").click()
-            assert.strictEqual((yield* third)._tag, "Single")
+            assert.strictEqual((yield* third)._tag, "Multiple")
           }))
         }), timeout)
 
