@@ -20,7 +20,7 @@ import * as Fetch from "../../cdp/Fetch.ts"
 import * as Network from "../../cdp/Network.ts"
 import * as Page from "../../cdp/Page.ts"
 import * as Runtime from "../../cdp/Runtime.ts"
-import type * as Target from "../../cdp/Target.ts"
+import * as Target from "../../cdp/Target.ts"
 import type * as Deadline from "../../Deadline.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import type * as Adapter from "../adapter.ts"
@@ -882,6 +882,48 @@ const writeBodyCollection = Effect.fnUntraced(function*(
   yield* send(command, () => {
     target.durableMessages = desired
   })
+  yield* writeBodyMirror(state, target, desired)
+})
+
+// Chromium keeps no body for a response a service worker makes while durable messages are on: `Network.getResponseBody`
+// on the target's session knows the request but finds no data for it (recorded on Chromium 155). Streaming it
+// (`Network.streamResourceContent`) doesn't help, since with durable messages on it returns only what arrives after
+// the command reaches the renderer, which a small body or a document has usually all received by then. Turning
+// durable messages off would bring these bodies back, but every other body would then end with its document. A
+// second session on the target, with `Network.enable` and no durable messages, keeps them as a session without
+// durable messages does, in the renderer, up to the same sizes, so each is read from it as its request finishes and
+// kept (`readWorkerBody` in `network.ts`). The renderer drops them at the frame's next commit, so a navigation that
+// commits before that read reaches the browser still loses the body. Only pages and out-of-process frames get one:
+// a worker's own requests aren't made by a service worker. The mirror is the browser session's, and is detached
+// when durable messages go off; the browser detaches it when its target ends.
+const writeBodyMirror = Effect.fnUntraced(function*(state: State, target: TargetEntry, limit: number | undefined) {
+  if (target.kind !== "page" && target.kind !== "iframe") return
+  const mirror = target.bodyMirror
+  if (limit === undefined) {
+    if (mirror === undefined || mirror.key === undefined) return
+    target.bodyMirror = undefined
+    yield* Target.detachFromTarget({ sessionId: mirror.key as string as Target.SessionID }).pipe(
+      Protocol.on(state.root()),
+      Effect.ignore
+    )
+    return
+  }
+  const enable = Network.enable({ maxResourceBufferSize: limit, maxTotalBufferSize: 10 * limit })
+  if (mirror !== undefined) return yield* enable.pipe(Protocol.on(mirror), Effect.ignore)
+  // The fold recognizes the attach by its target, which it sees before the reply
+  state.mirrorsAttaching.add(target.targetId)
+  const attached = yield* Target.attachToTarget({ targetId: target.targetId as Target.TargetID, flatten: true }).pipe(
+    Protocol.on(state.root()),
+    Effect.option
+  )
+  if (Option.isNone(attached)) {
+    state.mirrorsAttaching.delete(target.targetId)
+    return
+  }
+  const session = state.control.received(attached.value.sessionId as string as Protocol.SessionKey)
+  if (session === undefined || target.ended) return
+  target.bodyMirror = session
+  yield* enable.pipe(Protocol.on(session), Effect.ignore)
 })
 
 const keepBodies = (

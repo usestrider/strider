@@ -163,6 +163,13 @@ const attached = (
   const info = params.targetInfo
   const kind = targetKind(info.type)
   const parentPage = parent?.page
+  // A body mirror the browser session attached to a page or frame already known (`bodyMirror` in `declare.ts`): no
+  // target of its own, and synced at once, so its events, which the fold drops, aren't held
+  if (parent === undefined && state.mirrorsAttaching.delete(info.targetId)) {
+    state.bodyMirrors.add(session)
+    state.control.sync(session, Effect.succeed({ through: received, apply: Effect.void }))
+    return
+  }
   switch (kind) {
     case "page": {
       const context = contextFor(state, info.browserContextId)

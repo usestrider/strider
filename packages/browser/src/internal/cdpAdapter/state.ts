@@ -161,6 +161,12 @@ export interface TargetEntry {
   /** Serializes durable configuration through its reply, including commands staged before a target resumes. */
   bodyCollectionLock?: Semaphore.Semaphore | undefined
   /**
+   * A second session on a page's or out-of-process frame's target, attached while durable messages are on, that
+   * keeps the bodies of responses a service worker makes, which durable messages don't keep (`bodyMirror` in
+   * `declare.ts`). Its events aren't folded.
+   */
+  bodyMirror?: ProtocolClient.Session | undefined
+  /**
    * For a dedicated worker attached waiting for the debugger: done once its script has loaded, or it has ended.
    * Evaluations in its realm wait on it (`Evaluation.evaluate`).
    */
@@ -633,6 +639,12 @@ export interface AwaitingInitiator {
   readonly events: Array<() => void>
 }
 
+/** A service worker's response body, as read from a body mirror as its request finished. */
+export type WorkerBody =
+  | { readonly _tag: "Read"; readonly bytes: Uint8Array }
+  | { readonly _tag: "OverLimit"; readonly bytes: number; readonly limit: number }
+  | { readonly _tag: "Lost" }
+
 export interface RequestEntry {
   readonly id: NetworkRequest.Id
   /**
@@ -673,6 +685,11 @@ export interface RequestEntry {
   chunks?: Set<(data: string) => void> | undefined
   /** Bytes `Network.dataReceived` reported without them, on a page whose bodies are streamed. */
   receivedBytes?: number | undefined
+  /**
+   * For a response a service worker made on a target with a body mirror (`TargetEntry.bodyMirror`): the bytes
+   * `Network.dataReceived` reported, and, from the request's end, the body as read from the mirror.
+   */
+  workerBody?: { bytes: number; read: Deferred.Deferred<WorkerBody> | undefined } | undefined
   /** `Network.requestServedFromCache` came for the current hop: `responseReceived` doesn't say so. */
   servedFromCache: boolean
   /**
@@ -920,6 +937,10 @@ export interface State extends Kit.Ending {
    * does, whose `Network.dataReceived` events are counted (`streamOwner`).
    */
   readonly bodyStreams: Set<PageEntry | ContextEntry>
+  /** The body mirrors' sessions (`TargetEntry.bodyMirror`), whose events the fold drops. */
+  readonly bodyMirrors: Set<ProtocolClient.Session>
+  /** The targets a body mirror is being attached to, until the fold sees its attach. */
+  readonly mirrorsAttaching: Set<string>
   /**
    * The `Network` ids of request chains credentials were sent for, by `credentialsScope`, each mapped to the target
    * holding interception while the chain can still challenge or redirect, or `undefined` once its response headers
@@ -1119,6 +1140,8 @@ export const make = (options: {
     streaming: new Map(),
     commits: new Map(),
     bodyStreams: new Set(),
+    bodyMirrors: new Set(),
+    mirrorsAttaching: new Set(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
     lostWhilePending: new Set(),
