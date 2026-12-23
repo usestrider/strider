@@ -683,6 +683,8 @@ export const connect: (
       resolve: (obligation, decision) => Obligations.resolve(state, obligation, decision),
       pausedRequestBody: (obligation) => Obligations.pausedRequestBody(state, obligation),
       pausedResponseBody: (obligation) => Obligations.pausedResponseBody(state, obligation),
+      // A response change is continued, with the body as it arrives
+      continuedResponseBody: () => Effect.succeed(Option.none()),
       declare: (scope, declaration) => Declare.declare(state, scope, declaration),
       captureGuard: { run: (page, effect) => CaptureGuard.guard(state, page, effect) },
       screenshot: (page, options) => Capture.screenshot(state, page, options),

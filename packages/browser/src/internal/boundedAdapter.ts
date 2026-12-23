@@ -110,6 +110,7 @@ const methods: { readonly [K in Method]: K extends Release ? typeof release : Ki
   requestBody: read("the request body"),
   pausedRequestBody: read("the paused request's body"),
   pausedResponseBody: read("the paused response's body"),
+  continuedResponseBody: read("the paused response's body"),
   setInputFiles: write("setting the files"),
   downloadPath: read("the download's path"),
   cancelDownload: write("cancelling the download")

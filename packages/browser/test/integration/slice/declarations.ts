@@ -2155,19 +2155,26 @@ export const declarations = (
           }))
         }), timeout)
 
-      for (const change of ["status", "redirect status"] as const) {
+      for (const change of ["status", "redirect status", "redirect headers"] as const) {
         it.effect(`preserves the unchanged part of a response with changed ${change}`, () =>
           Effect.gen(function*() {
             const { origin } = yield* site
             const page = yield* SharedContext.newPage
             const path = change === "status" ? "/json" : "/redirect"
-            yield* page.route(`${origin}${path}`, () =>
-              Route.continueWith({ status: change === "status" ? 203 : 307 }), { phase: "response" })
+            yield* page.route(`${origin}${path}`, ({ response }) =>
+              Route.continueWith(
+                change === "redirect headers"
+                  ? { headers: Headers.set(response.headers, "location", "/json") }
+                  : { status: change === "status" ? 203 : 307 }
+              ), { phase: "response" })
             const response = yield* NetworkResponse.next(page, { url: `${origin}${path}` })
             const delivered = yield* run(page, origin, `return fetch('${path}').then(r => [r.status, r.url])`)
+            // Stock WebKit can't send a paused response on changed (interception.responseHeaders): the default
+            // continues it, and the redirect lands where the server sent it
+            const followsRoute = change === "status" || change === "redirect headers" && name !== "WebKit"
             assert.deepStrictEqual(delivered, [
               change === "status" && name !== "WebKit" ? 203 : 200,
-              `${origin}${change === "status" ? "/json" : "/landed"}`
+              `${origin}${followsRoute ? "/json" : "/landed"}`
             ])
             const received = yield* response
             assert.strictEqual(
@@ -2176,14 +2183,98 @@ export const declarations = (
                 ? change === "status" ? 200 : 302
                 : change === "status"
                 ? 203
-                : 307
+                : change === "redirect status"
+                ? 307
+                : 302
             )
             assert.strictEqual(
               received.headers[change === "status" ? "x-test" : "location"],
-              change === "status" ? "yes" : "/landed"
+              change === "status" ? "yes" : change === "redirect headers" && name !== "WebKit" ? "/json" : "/landed"
             )
           }), timeout)
       }
+
+      // A route's new Location on a redirect is where the page goes; stock WebKit can't send a paused response on
+      // changed (interception.responseHeaders), so there the redirect lands where the server sent it
+      const redirectChanges = [
+        { change: "a relative Location", location: "echo?moved=relative", lands: "/echo?moved=relative" },
+        { change: "an absolute Location", location: "absolute", lands: "/echo?moved=absolute" },
+        {
+          change: "a Location and status together",
+          location: "/echo?moved=307",
+          status: 307,
+          lands: "/echo?moved=307"
+        },
+        { change: "other headers but not the Location", location: undefined, lands: "/echo?from=server" }
+      ] as const
+      for (const { change, location, lands, ...rest } of redirectChanges) {
+        it.effect(`follows a redirect a response route continues with ${change}`, () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            const status = "status" in rest ? rest.status : undefined
+            yield* page.route(`${origin}/redirect-to**`, ({ response }) => {
+              const headers = Headers.set(response.headers, "x-route", "1")
+              return Route.continueWith({
+                headers: location === undefined
+                  ? headers
+                  : Headers.set(
+                    headers,
+                    "location",
+                    location === "absolute" ? `${origin}/echo?moved=absolute` : location
+                  ),
+                ...(status === undefined ? {} : { status })
+              })
+            }, { phase: "response" })
+            const response = yield* NetworkResponse.next(page, { url: `${origin}/redirect-to**` })
+            // A 302 turns a POST into a GET; the route's 307 keeps its method and body
+            const seen = yield* run(
+              page,
+              origin,
+              `const r = await fetch('/redirect-to?to=${
+                encodeURIComponent("/echo?from=server")
+              }', { method: 'POST', body: 'hello' })
+              const echo = await r.json()
+              return [echo.url, echo.method, echo.body]`
+            )
+            const followsRoute = location !== undefined && name !== "WebKit"
+            const kept = status !== undefined && name !== "WebKit"
+            assert.deepStrictEqual(seen, [
+              followsRoute ? lands : "/echo?from=server",
+              kept ? "POST" : "GET",
+              kept ? "hello" : ""
+            ])
+            const received = yield* response
+            assert.strictEqual(received.status, kept ? 307 : 302)
+            assert.strictEqual(received.headers["x-route"], name === "WebKit" ? undefined : "1")
+          }), timeout)
+      }
+
+      it.effect("stores a redirect's cookie and the cookie a route adds beside it once each", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            // A context of its own: the browser stores the cookies
+            const page = yield* Browser.newPage()
+            yield* page.route(`${origin}/redirect-to**`, ({ response }) =>
+              Route.continueWith({
+                headers: Headers.append(
+                  Headers.set(response.headers, "location", "/echo?moved=1"),
+                  "set-cookie",
+                  "routed=1; Path=/"
+                )
+              }), { phase: "response" })
+            const seen = yield* run(
+              page,
+              origin,
+              `const echo = await fetch('/redirect-to?cookie=server%3D1&to=/echo').then((r) => r.json())
+              const again = await fetch('/echo').then((r) => r.json())
+              return [echo.url, echo.headers.cookie ?? null, again.headers.cookie ?? null]`
+            )
+            const cookies = name === "WebKit" ? "server=1" : "server=1; routed=1"
+            assert.deepStrictEqual(seen, [name === "WebKit" ? "/echo" : "/echo?moved=1", cookies, cookies])
+          }))
+        }), timeout)
 
       for (const ending of ["route's scope closed", "page closed", "context closed", "aborted"] as const) {
         it.effect(`settles a held response when ${ending}`, () =>
@@ -2342,6 +2433,137 @@ export const declarations = (
           }),
         timeout
       )
+
+      it.effect("stores the cookie a route adds to a response it continues, where the backend can", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          yield* Effect.scoped(Effect.gen(function*() {
+            // A context of its own: the browser stores the cookie
+            const page = yield* Browser.newPage()
+            // Each response's cookie is named for its request: a compressed GET's, whose body reaches the page
+            // whole, and a HEAD's, which has no body
+            yield* page.route(
+              `${origin}/echo?cookie=*`,
+              ({ request, response }) =>
+                Route.continueWith({
+                  headers: Headers.set(
+                    response.headers,
+                    "set-cookie",
+                    `${new URL(request.url).searchParams.get("cookie")}=1; Path=/`
+                  )
+                }),
+              { phase: "response" }
+            )
+            const result = yield* run(
+              page,
+              origin,
+              `const got = await fetch('/echo?cookie=get&encoding=gzip').then((r) => r.json())
+              const head = await fetch('/echo?cookie=head', { method: 'HEAD' }).then((r) => r.status)
+              const echo = await fetch('/echo').then((r) => r.json())
+              return [got.url, head, echo.headers.cookie ?? null]`
+            )
+            // A backend that can't send a paused response on changed continues it as the server sent it
+            assert.deepStrictEqual(result, ["/echo?cookie=get&encoding=gzip", 200, changes ? "get=1; head=1" : null])
+          }))
+        }), timeout)
+
+      it.effect("keeps the body of a 302 without Location when a response route adds a cookie", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          const page = yield* Browser.newPage()
+          yield* page.route(`${origin}/redirect-unfollowed`, ({ response }) =>
+            Route.continueWith({
+              headers: Headers.set(response.headers, "set-cookie", "routed=1; Path=/")
+            }), { phase: "response" })
+          const result = yield* run(
+            page,
+            origin,
+            `const r = await fetch('/redirect-unfollowed')
+            return [r.status, await r.text(), document.cookie]`
+          )
+          assert.deepStrictEqual(result, [302, "<title>unfollowed</title>", changes ? "routed=1" : ""])
+        }), timeout)
+
+      it.effect("preserves the POST body when a route changes a 302 to a 307 at the same Location", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/redirect-to`, () =>
+              Route.continueWith({ status: 307 }), { phase: "response" })
+            const result = yield* run(
+              page,
+              origin,
+              `const response = await fetch('/redirect-to', { method: 'POST', body: 'sent' })
+              const echo = await response.json()
+              return [echo.method, echo.body]`
+            )
+            assert.deepStrictEqual(result, changes ? ["POST", "sent"] : ["GET", ""])
+          }))
+        }), timeout)
+
+      it.effect("stores a cookie when a route turns a redirect into a 200, where the backend can", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          const page = yield* Browser.newPage()
+          yield* page.route(`${origin}/redirect`, ({ response }) =>
+            Route.continueWith({
+              status: 200,
+              headers: Headers.set(response.headers, "set-cookie", "routed=1; Path=/")
+            }), { phase: "response" })
+          const result = yield* run(
+            page,
+            origin,
+            `const response = await fetch('/redirect')
+            const echo = await fetch('/echo').then((r) => r.json())
+            return [response.status, new URL(response.url).pathname, echo.headers.cookie ?? null]`
+          )
+          assert.deepStrictEqual(result, changes ? [200, "/redirect", "routed=1"] : [200, "/landed", null])
+        }), timeout)
+
+      it.effect("stays on a redirect a route turns into a 200, where the backend can", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/redirect`, () =>
+              Route.continueWith({ status: 200 }), { phase: "response" })
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/redirect').then(async (r) => [r.status, new URL(r.url).pathname, (await r.text()) === ''])`
+            )
+            // A backend that can't send a paused response on changed continues it as the server sent it
+            assert.deepStrictEqual(result, changes ? [200, "/redirect", true] : [200, "/landed", false])
+          }))
+        }), timeout)
+
+      it.effect("follows a response a route turns into a redirect, where the backend can", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(
+              `${origin}/json*`,
+              ({ response }) =>
+                Route.continueWith({ status: 302, headers: Headers.set(response.headers, "location", "/echo?x=1") }),
+              { phase: "response" }
+            )
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/json').then((r) => [r.status, r.url.slice(location.origin.length)])`
+            )
+            // A backend that can't send a paused response on changed continues it as the server sent it
+            assert.deepStrictEqual(result, changes ? [200, "/echo?x=1"] : [200, "/json"])
+          }))
+        }), timeout)
 
       // A changed status is sent with its own phrase and the response's headers, which Chromium needs both of
       it.effect("continues a response with only an unassigned status where the backend can", () =>
@@ -5232,6 +5454,81 @@ export const declarations = (
           assert.deepStrictEqual(yield* read, [true, false, true])
         })), timeout)
 
+      it.effect("fires a timer at its exact deadline after resume and pauseAt", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__fired", [])
+          })
+          // A round misses only when the page's readings of the wall time and of performance.now() round apart,
+          // so the cycle repeats. Each round's timer marks its own round, so a timer an earlier round left
+          // pending doesn't count against a later one.
+          const misses: Array<string> = []
+          for (let round = 0; round < 20; round++) {
+            const deadline = yield* page.evaluateInMainWorld((round: number) => {
+              const fired = Reflect.get(window, "__fired") as Array<boolean>
+              fired[round] = false
+              setTimeout(() => {
+                fired[round] = true
+              }, 180_000)
+              return Date.now() + 180_000
+            }, round)
+            const fired = page.evaluateInMainWorld((round: number) =>
+              (Reflect.get(window, "__fired") as Array<boolean>)[round]!, round)
+            yield* page.clock.resume
+            yield* page.clock.pauseAt(deadline - 120_000)
+            yield* page.clock.setTime(deadline - 1)
+            const early = yield* fired
+            yield* page.clock.setTime(deadline)
+            const due = yield* fired
+            if (early) {
+              misses.push(`round ${round}: fired at ${deadline - 1}, 1 ms before its deadline`)
+            } else if (!due) {
+              misses.push(`round ${round}: still pending at its deadline ${deadline}`)
+            }
+          }
+          assert.deepStrictEqual(misses, [])
+        })), timeout)
+
+      it.effect("fires a running clock's timer at the first whole millisecond of its delay after pauseAt", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.clock.resume
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__fired", [])
+          })
+          const expected: Array<number> = []
+          for (let i = 0; i < 10; i++) {
+            const kept = yield* page.evaluateInMainWorld(() => {
+              const fired = Reflect.get(window, "__fired") as Array<number>
+              const before = performance.now()
+              const start = Date.now()
+              const timer = setTimeout(() =>
+                fired.push(Date.now() - (start + 180_000)), 180_000)
+              const after = performance.now()
+              // The timer is due 180000 ms past a reading between these two; keep it only when both readings fall
+              // in the same whole millisecond, or both on it, so its rounding is known.
+              if (Math.floor(before) === Math.floor(after) && Math.ceil(before) === Math.ceil(after)) {
+                return Math.ceil(before) - Math.floor(before)
+              }
+              clearTimeout(timer)
+              return undefined
+            })
+            if (kept !== undefined) {
+              expected.push(kept)
+            }
+          }
+          yield* page.clock.pauseAt(121_000)
+          yield* page.clock.adjust(120_000)
+          const fired = yield* page.evaluateInMainWorld(() =>
+            Reflect.get(window, "__fired") as Array<number>
+          )
+          assert(expected.length > 0)
+          assert.deepStrictEqual(fired, expected)
+        })), timeout)
+
       it.effect("moves a running clock by an adjustment, firing its timers, and keeps it running", () =>
         Effect.scoped(Effect.gen(function*() {
           const page = yield* SharedContext.newPage
@@ -5425,6 +5722,148 @@ export const declarations = (
           assert.strictEqual(pending, false)
           const backward = yield* offsets
           assert(Math.abs(backward[0]! - backward[1]!) < 5, `backward offsets: ${backward}`)
+        })), timeout)
+
+      it.effect("keeps the performance prototype's receiver and constructor checks under the clock", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const read = page.evaluateInMainWorld(() => {
+            const getter = Object.getOwnPropertyDescriptor(Performance.prototype, "timeOrigin")!.get!
+            return [Performance.prototype.now, getter].map((member) =>
+              [() =>
+                Reflect.apply(member, {}, []), () =>
+                Reflect.construct(member, [])].map((call) => {
+                  try {
+                    call()
+                    return "accepted"
+                  } catch (error) {
+                    return (error as Error).name
+                  }
+                })
+            )
+          })
+          const native = yield* read
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          assert.deepStrictEqual(yield* read, native)
+        })), timeout)
+
+      it.effect("installs the controlled clock over a page's own performance readings", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.evaluateInMainWorld(() => {
+            performance.now = () =>
+              42
+            Object.defineProperty(performance, "timeOrigin", { configurable: true, value: 17 })
+          })
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.clock.adjust(10)
+          assert.deepStrictEqual(
+            yield* page.evaluateInMainWorld(() => [performance.now(), performance.timeOrigin]),
+            [10, 1000]
+          )
+        })), timeout)
+
+      it.effect("keeps the running clock when the page replaces window.performance", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          const elapsed = yield* page.evaluateInMainWorld(() => {
+            const descriptor = Object.getOwnPropertyDescriptor(window, "performance")!
+            const start = Date.now()
+            Object.defineProperty(window, "performance", {
+              configurable: true,
+              value: {
+                now: () =>
+                  0
+              }
+            })
+            try {
+              return Date.now() - start
+            } finally {
+              Object.defineProperty(window, "performance", descriptor)
+            }
+          })
+          assert(elapsed >= 0)
+        })), timeout)
+
+      it.effect("installs the clock in a page that has removed the Performance constructor", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.deleteProperty(window, "Performance")
+          })
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          assert.deepStrictEqual(
+            yield* page.evaluateInMainWorld(() => [Date.now(), performance.now(), performance.timeOrigin]),
+            [1000, 0, 1000]
+          )
+        })), timeout)
+
+      it.effect("keeps a running clock in a frame whose blank first document is replaced", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const { origin } = yield* site
+          yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__realWall", Date.now.bind(Date))
+            Reflect.set(window, "__realFrame", requestAnimationFrame)
+            Reflect.set(window, "__realPerformanceNow", Performance.prototype.now)
+          })
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          // A frame's first, blank document, whose address Firefox reads as "", lives 20 ms after the clock starts in
+          // it, before the frame's own document, which keeps its window, replaces it
+          yield* page.addInitScript({
+            source:
+              "if (window !== top && !location.href.startsWith('http')) { const end = performance.now() + 20; while (performance.now() < end) {} }"
+          })
+          const [parentWall, frameWall, framePerf] = yield* page.evaluateInMainWorld(async () => {
+            const realWall = Reflect.get(window, "__realWall") as () => number
+            const child = document.createElement("iframe")
+            const loaded = new Promise<void>((resolve) => {
+              child.onload = () =>
+                resolve()
+            })
+            child.src = location.href
+            document.body.appendChild(child)
+            // Chromium and WebKit start the clock in the blank document only once something reads it
+            const blank = child.contentWindow as unknown as { Date: DateConstructor }
+            blank.Date.now()
+            await loaded
+            Reflect.set(window, "__child", child)
+            const frame = child.contentWindow as unknown as { Date: DateConstructor; performance: Performance }
+            return [Date.now() - realWall(), frame.Date.now() - realWall(), frame.performance.now()]
+          })
+          assert(Math.abs(parentWall! - frameWall!) < 5, `parent and frame offsets: ${parentWall}, ${frameWall}`)
+          const [stamp, earliest] = yield* page.evaluateInMainWorld(async () => {
+            const child = Reflect.get(window, "__child") as HTMLIFrameElement
+            const frame = child.contentWindow!
+            const realFrame = Reflect.get(window, "__realFrame") as typeof requestAnimationFrame
+            const realNow = Reflect.get(window, "__realPerformanceNow") as () => number
+            // Sampling the native clock second gives a lower bound for the difference between timelines.
+            const shift = frame.performance.now() - realNow.call(frame.performance)
+            // The two callbacks share a render. The clock can clamp the timestamp to now at delivery.
+            const native = new Promise<number>((resolve) => {
+              realFrame.call(frame, (at) =>
+                resolve(Math.min(at + shift, frame.performance.now())))
+            })
+            const controlled = new Promise<number>((resolve) => {
+              frame.requestAnimationFrame(resolve)
+            })
+            return Promise.all([controlled, native])
+          })
+          assert(
+            stamp !== undefined && earliest !== undefined && stamp + 0.000001 >= earliest,
+            `frame timestamp ${stamp} precedes its time on the performance timeline ${earliest}`
+          )
+          yield* page.clock.adjust(1000)
+          const moved = yield* page.evaluateInMainWorld(() => {
+            const child = Reflect.get(window, "__child") as HTMLIFrameElement
+            return (child.contentWindow as unknown as { performance: Performance }).performance.now()
+          })
+          assert(
+            moved - framePerf! >= 1000 && moved - framePerf! < 1500,
+            `the frame's performance.now() moved by ${moved - framePerf!} ms over a 1000 ms adjust`
+          )
         })), timeout)
 
       it.effect("pauses a running clock at a time, keeping a timer set before the pause controlled", () =>

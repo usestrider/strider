@@ -253,7 +253,9 @@ export interface Writable {
   /**
    * Sends a message to this side. Text stays text and binary keeps its exact bytes. It fails with `TargetGone` once
    * the connection's realm has retired, with `InvalidState` while the connection is not open on a live realm, and with
-   * `Overflow` past the limits.
+   * `Overflow` past the limits. When the realm ends while the message is on its way, the `TargetGone`'s
+   * `diagnostics.dispatch` is `MayHaveBeenSent`, since the page may have received it; a send refused before the
+   * message left reports `NotSent`.
    *
    * **Example** (Greeting the page)
    *
