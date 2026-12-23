@@ -1953,6 +1953,24 @@ export const declarations = (
           )
         }), timeout)
 
+      it.effect("sends the page's Origin on a cross-origin redirect's hop when a route covers another URL", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/nothing*`, () =>
+              Route.continue)
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/redirect-to?to=${
+                encodeURIComponent(`${crossSite}/echo`)
+              }').then((r) => r.json()).then((r) => r.headers.origin ?? null)`
+            )
+            assert.strictEqual(result, origin)
+          }))
+        }), timeout)
+
       it.effect("ends a changed request's chain with a fulfill, an abort, a failure, or the default", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
