@@ -232,6 +232,22 @@ describe("A base URL's own text, joined to a relative pattern", () => {
     )
   })
 
+  it("keeps the IPv6 host and port literal in a named pattern", () => {
+    assert.deepStrictEqual(
+      matching("items/:id", "http://[2001:db8::1]:8080/", [
+        "http://[2001:db8::1]:8080/items/42",
+        "http://[2001:db8::2]:8080/items/42",
+        "http://[2001:db8::1]:8081/items/42"
+      ]),
+      [true, false, false]
+    )
+  })
+
+  it("preserves an empty query inherited from the base", () => {
+    const withQuery = "https://example.com/a*b?"
+    assert.deepStrictEqual(matching("", withQuery, [withQuery, "https://example.com/a*b"]), [true, false])
+  })
+
   it("is left out of the literal part once a parent segment removes it", () => {
     const starred = "http://h.example/files/a*b/index.html"
     assert.deepStrictEqual(
@@ -253,6 +269,11 @@ describe("A relative pattern's percent-encoded dot segments", () => {
 })
 
 describe("A relative exact pattern with a backslash", () => {
+  it("resolves a parent after a backslash-separated path as goto does", () => {
+    const input = "one\\two/%2e%2e/file"
+    assert.deepStrictEqual(matching(input, base, [new URL(input, base).href]), [true])
+  })
+
   it("matches the URL goto goes to with the same text", () => {
     assert.deepStrictEqual(matching("a\\b", base, [BaseUrl.url("a\\b", base)!.href]), [true])
   })
