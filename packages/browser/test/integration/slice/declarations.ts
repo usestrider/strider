@@ -2434,6 +2434,137 @@ export const declarations = (
         timeout
       )
 
+      it.effect("stores the cookie a route adds to a response it continues, where the backend can", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          yield* Effect.scoped(Effect.gen(function*() {
+            // A context of its own: the browser stores the cookie
+            const page = yield* Browser.newPage()
+            // Each response's cookie is named for its request: a compressed GET's, whose body reaches the page
+            // whole, and a HEAD's, which has no body
+            yield* page.route(
+              `${origin}/echo?cookie=*`,
+              ({ request, response }) =>
+                Route.continueWith({
+                  headers: Headers.set(
+                    response.headers,
+                    "set-cookie",
+                    `${new URL(request.url).searchParams.get("cookie")}=1; Path=/`
+                  )
+                }),
+              { phase: "response" }
+            )
+            const result = yield* run(
+              page,
+              origin,
+              `const got = await fetch('/echo?cookie=get&encoding=gzip').then((r) => r.json())
+              const head = await fetch('/echo?cookie=head', { method: 'HEAD' }).then((r) => r.status)
+              const echo = await fetch('/echo').then((r) => r.json())
+              return [got.url, head, echo.headers.cookie ?? null]`
+            )
+            // A backend that can't send a paused response on changed continues it as the server sent it
+            assert.deepStrictEqual(result, ["/echo?cookie=get&encoding=gzip", 200, changes ? "get=1; head=1" : null])
+          }))
+        }), timeout)
+
+      it.effect("keeps the body of a 302 without Location when a response route adds a cookie", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          const page = yield* Browser.newPage()
+          yield* page.route(`${origin}/redirect-unfollowed`, ({ response }) =>
+            Route.continueWith({
+              headers: Headers.set(response.headers, "set-cookie", "routed=1; Path=/")
+            }), { phase: "response" })
+          const result = yield* run(
+            page,
+            origin,
+            `const r = await fetch('/redirect-unfollowed')
+            return [r.status, await r.text(), document.cookie]`
+          )
+          assert.deepStrictEqual(result, [302, "<title>unfollowed</title>", changes ? "routed=1" : ""])
+        }), timeout)
+
+      it.effect("preserves the POST body when a route changes a 302 to a 307 at the same Location", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/redirect-to`, () =>
+              Route.continueWith({ status: 307 }), { phase: "response" })
+            const result = yield* run(
+              page,
+              origin,
+              `const response = await fetch('/redirect-to', { method: 'POST', body: 'sent' })
+              const echo = await response.json()
+              return [echo.method, echo.body]`
+            )
+            assert.deepStrictEqual(result, changes ? ["POST", "sent"] : ["GET", ""])
+          }))
+        }), timeout)
+
+      it.effect("stores a cookie when a route turns a redirect into a 200, where the backend can", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          const page = yield* Browser.newPage()
+          yield* page.route(`${origin}/redirect`, ({ response }) =>
+            Route.continueWith({
+              status: 200,
+              headers: Headers.set(response.headers, "set-cookie", "routed=1; Path=/")
+            }), { phase: "response" })
+          const result = yield* run(
+            page,
+            origin,
+            `const response = await fetch('/redirect')
+            const echo = await fetch('/echo').then((r) => r.json())
+            return [response.status, new URL(response.url).pathname, echo.headers.cookie ?? null]`
+          )
+          assert.deepStrictEqual(result, changes ? [200, "/redirect", "routed=1"] : [200, "/landed", null])
+        }), timeout)
+
+      it.effect("stays on a redirect a route turns into a 200, where the backend can", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/redirect`, () =>
+              Route.continueWith({ status: 200 }), { phase: "response" })
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/redirect').then(async (r) => [r.status, new URL(r.url).pathname, (await r.text()) === ''])`
+            )
+            // A backend that can't send a paused response on changed continues it as the server sent it
+            assert.deepStrictEqual(result, changes ? [200, "/redirect", true] : [200, "/landed", false])
+          }))
+        }), timeout)
+
+      it.effect("follows a response a route turns into a redirect, where the backend can", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(
+              `${origin}/json*`,
+              ({ response }) =>
+                Route.continueWith({ status: 302, headers: Headers.set(response.headers, "location", "/echo?x=1") }),
+              { phase: "response" }
+            )
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/json').then((r) => [r.status, r.url.slice(location.origin.length)])`
+            )
+            // A backend that can't send a paused response on changed continues it as the server sent it
+            assert.deepStrictEqual(result, changes ? [200, "/echo?x=1"] : [200, "/json"])
+          }))
+        }), timeout)
+
       // A changed status is sent with its own phrase and the response's headers, which Chromium needs both of
       it.effect("continues a response with only an unassigned status where the backend can", () =>
         Effect.gen(function*() {

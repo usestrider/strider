@@ -824,6 +824,8 @@ export type ObligationEntry =
     readonly target: TargetEntry
     readonly requestId: string
     readonly phase: "request" | "response" | "auth"
+    /** The request's method: a response to a `HEAD` has no body to read. */
+    readonly method: string
     /** Whether a `resolve` decision is currently in flight for this obligation. */
     resolving?: boolean | undefined
     /**

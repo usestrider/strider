@@ -513,6 +513,7 @@ export const connect = (
       requestBody: () => Effect.succeedNone,
       pausedRequestBody: () => Effect.succeedNone,
       pausedResponseBody: () => unsupported("interception.responseBody", "the timeline's requests are never paused"),
+      continuedResponseBody: () => Effect.succeed(Option.none()),
       setInputFiles: () => unsupported("fileChooser"),
       downloadPath: () => Effect.succeedNone,
       cancelDownload: () => unsupported("downloads.cancel", "the timeline has no downloads")

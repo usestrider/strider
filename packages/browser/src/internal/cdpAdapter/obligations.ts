@@ -426,6 +426,7 @@ const paused = (
     target,
     requestId: params.requestId,
     phase,
+    method: params.request.method,
     attribution,
     body: postData(params.request),
     networkId: params.networkId,
@@ -564,6 +565,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         target,
         requestId: params.requestId,
         phase: "auth",
+        method: params.request.method,
         attribution: undefined,
         body: postData(params.request),
         networkId,
@@ -776,6 +778,61 @@ const locationOf = (headers: Readonly<Record<string, string>>): string | undefin
 const pausedLocation = (headers: ReadonlyArray<Fetch.HeaderEntry>): string | undefined =>
   headers.find((header) => header.name.toLowerCase() === "location")?.value
 
+/** The statuses whose response has no body (1xx, 204, 205 and 304), which Chromium reads as empty. */
+const bodylessStatus = (status: number): boolean => status < 200 || status === 204 || status === 205 || status === 304
+
+/** Each cookie a `set-cookie` value sets: several are one value, a line each. */
+const cookieLines = (entries: Iterable<readonly [string, string]>): Set<string> => {
+  const lines = new Set<string>()
+  for (const [name, value] of entries) {
+    if (name.toLowerCase() !== "set-cookie") continue
+    for (const line of value.split("\n")) if (line.trim() !== "") lines.add(line.trim())
+  }
+  return lines
+}
+
+/** Whether the route's headers set a cookie the paused response's didn't. */
+const addsCookie = (
+  headers: Readonly<Record<string, string>>,
+  paused: ReadonlyArray<Fetch.HeaderEntry>
+): boolean => {
+  const before = cookieLines(paused.map((header) => [header.name, header.value] as const))
+  for (const line of cookieLines(Object.entries(headers))) if (!before.has(line)) return true
+  return false
+}
+
+/**
+ * Whether Chromium gets a response change as a fulfill, which makes its network stack act on the headers it's given,
+ * and whether that fulfill carries the server's body. A fulfill answers a change that sets a cookie the paused
+ * headers didn't, one that changes a redirect's `Location` (Chromium would follow the server's), one that changes a
+ * redirect's status to another redirect status (Chromium would keep the method and body the server's status called
+ * for, where the new status may call for others), one that turns a response into a redirect (Chromium wouldn't follow
+ * it), and one that turns a redirect into something else (Chromium would still follow it). A redirect, paused or
+ * sent, is a redirect status with a `Location`; a 3xx without one Chromium delivers as a final response, body and
+ * all. The fulfill's body is empty where there is none to show or none to read: for a redirect, paused or sent, whose
+ * body Chromium refuses to read at the pause, a response to a `HEAD`, or a status without a body. `undefined` where
+ * the change goes as a continue.
+ */
+const fulfillPlan = (
+  obligation: Extract<ObligationEntry, { _tag: "PausedRequest" }>,
+  decision: Extract<Adapter.Decision, { _tag: "ContinueResponse" }>
+): { readonly readsBody: boolean } | undefined => {
+  const paused = obligation.response
+  const status = Option.getOrUndefined(decision.status)
+  const headers = Option.getOrUndefined(decision.headers)
+  if (paused === undefined || (status === undefined && headers === undefined)) return undefined
+  const outgoing = status ?? paused.status
+  const pausedTarget = pausedLocation(paused.headers)
+  const location = headers === undefined ? pausedTarget : locationOf(headers)
+  const redirects = redirectStatuses.has(outgoing) && location !== undefined
+  const pausedRedirect = redirectStatuses.has(paused.status) && pausedTarget !== undefined
+  const fulfills = (redirects && (!pausedRedirect || location !== pausedTarget || outgoing !== paused.status)) ||
+    (pausedRedirect && !redirects) ||
+    (headers !== undefined && addsCookie(headers, paused.headers))
+  if (!fulfills) return undefined
+  return { readsBody: !redirects && !pausedRedirect && obligation.method !== "HEAD" && !bodylessStatus(outgoing) }
+}
+
 const decide = (
   state: State,
   obligation: Extract<ObligationEntry, { _tag: "PausedRequest" }>,
@@ -855,33 +912,39 @@ const decide = (
         )
       }
       const headers = Option.getOrUndefined(decision.headers)
-      // Chromium follows the redirect target it worked out from the server's Location when the redirect arrived:
-      // a continue that changes the headers sends that saved target with them, so the page goes where the server
-      // said while its response reports the route's Location. Only a fulfill works the target out again, from the
-      // headers it's given, so a redirect that stays one, whose Location the route changed, is answered with one.
-      // Chromium has already stored the server's cookies by the pause, and a redirect's body is never shown to the
-      // page
-      if (
-        paused !== undefined && headers !== undefined && redirectStatuses.has(paused.status) &&
-        redirectStatuses.has(status ?? paused.status)
-      ) {
-        const location = locationOf(headers)
-        if (location !== undefined && location !== pausedLocation(paused.headers)) {
-          return answering(
-            obligation.attribution,
-            { status, headers },
-            false,
-            Fetch.fulfillRequest({
-              requestId,
-              responseCode: status ?? paused.status,
-              responsePhrase: status === undefined
-                ? StatusPhrases.orStandard(paused.status, paused.statusText)
-                : StatusPhrases.of(status),
-              responseHeaders: fetchHeaders(headers),
-              body: ""
-            }).pipe(on)
+      // Chromium's continue only replaces the headers the page sees: the network stack has already stored the
+      // response's cookies and worked out its redirect, if any, from the server's headers, and goes on loading the
+      // server's body. Only a fulfill makes it act on the headers it's given, so a change that needs that is
+      // answered with one, and the network's response it stays (`fulfillPlan`). Its body is the server's, read
+      // whole by the caller within its deadline (`continuedResponseBody`) and passed in the decision, unless it has
+      // none to show. A decision that needs the body and comes without it is refused: reading it here would wait
+      // on the server outside any deadline
+      const plan = fulfillPlan(obligation, decision)
+      if (paused !== undefined && plan !== undefined) {
+        if (plan.readsBody && decision.body === undefined) {
+          return Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.Unsupported({
+                method: "Fetch.fulfillRequest",
+                description: "The response change is sent with the server's body, which wasn't read"
+              })
+            })
           )
         }
+        return answering(
+          obligation.attribution,
+          { status, headers },
+          false,
+          Fetch.fulfillRequest({
+            requestId,
+            responseCode: status ?? paused.status,
+            responsePhrase: status === undefined
+              ? StatusPhrases.orStandard(paused.status, paused.statusText)
+              : StatusPhrases.of(status),
+            responseHeaders: headers === undefined ? paused.headers : fetchHeaders(headers),
+            body: decision.body === undefined || !plan.readsBody ? "" : Kit.encodeBase64(decision.body)
+          }).pipe(on)
+        )
       }
       const send = Fetch.continueResponse({
         requestId,
@@ -1078,6 +1141,25 @@ export const pausedRequestBody = Effect.fnUntraced(function*(state: State, id: A
     )
   )
   return Option.some(yield* Kit.bodyBytes(postData, base64Encoded === true, "Network.getRequestPostData"))
+})
+
+/**
+ * The server's body a response change is sent with, read whole, where Chromium gets the change as a fulfill that
+ * carries it; `None` where it doesn't.
+ */
+export const continuedResponseBody = Effect.fnUntraced(function*(
+  state: State,
+  id: Adapter.ObligationId,
+  decision: Extract<Adapter.Decision, { _tag: "ContinueResponse" }>
+) {
+  const obligation = yield* pausedOf(state, id)
+  if (fulfillPlan(obligation, decision)?.readsBody !== true) return Option.none<Uint8Array>()
+  const { body, base64Encoded } = yield* Kit.protocol(
+    Fetch.getResponseBody({ requestId: obligation.requestId as Fetch.RequestId }).pipe(
+      Protocol.on(obligation.target.session)
+    )
+  )
+  return Option.some(yield* Kit.bodyBytes(body, base64Encoded, "Fetch.getResponseBody"))
 })
 
 export const pausedResponseBody = Effect.fnUntraced(function*(state: State, id: Adapter.ObligationId) {
