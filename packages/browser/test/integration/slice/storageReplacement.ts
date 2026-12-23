@@ -613,5 +613,34 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
           })),
         60000
       )
+      it.effect(
+        "restores localStorage for a public host's plain HTTP origin",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({
+              storageState: new StorageState.StorageState({
+                cookies: [],
+                origins: [{
+                  origin: Url.Origin.make("http://example.com"),
+                  partition: { _tag: "Unpartitioned" },
+                  localStorage: [["restored", Redacted.make("yes")]],
+                  indexedDb: []
+                }]
+              })
+            })
+            const page = yield* context.newPage
+            yield* page.route("http://example.com/**", () =>
+              Route.fulfill(HttpServerResponse.text("<!DOCTYPE html>", { contentType: "text/html" })))
+            yield* page.goto("http://example.com/", { waitUntil: "load" })
+            assert.equal(
+              yield* page.evaluateInMainWorld(() =>
+                location.origin
+              ),
+              "http://example.com"
+            )
+            assert.equal(yield* page.evaluateInMainWorld(() => localStorage.getItem("restored")), "yes")
+          })),
+        60000
+      )
     })
   })
