@@ -5586,6 +5586,95 @@ for (
     }))
 }
 
+// The body Fetch.getResponseBody gives: `{"hello":"world"}`
+const pausedBody = "eyJoZWxsbyI6IndvcmxkIn0="
+
+for (
+  const [change, method, pausedStatus, status, headers, expected] of [
+    [
+      "adds a cookie to a 200",
+      "GET",
+      200,
+      Option.none<number>(),
+      { "content-type": "application/json", "Set-Cookie": "routed=1; Path=/" },
+      { command: "Fetch.fulfillRequest", body: pausedBody, read: true }
+    ],
+    [
+      "adds a cookie to a HEAD response",
+      "HEAD",
+      200,
+      Option.none<number>(),
+      { "content-type": "application/json", "set-cookie": "routed=1; Path=/" },
+      { command: "Fetch.fulfillRequest", body: "", read: false }
+    ],
+    [
+      "adds a cookie to a 204",
+      "GET",
+      204,
+      Option.none<number>(),
+      { "content-type": "application/json", "set-cookie": "routed=1; Path=/" },
+      { command: "Fetch.fulfillRequest", body: "", read: false }
+    ],
+    [
+      "turns a 200 into a 302",
+      "GET",
+      200,
+      Option.some(302),
+      { "content-type": "application/json", location: "/echo?x=1" },
+      { command: "Fetch.fulfillRequest", body: "", read: false }
+    ],
+    [
+      "changes a header but no cookie",
+      "GET",
+      200,
+      Option.none<number>(),
+      { "content-type": "application/json", "set-cookie": "kept=1", "x-route": "1" },
+      { command: "Fetch.continueResponse", body: undefined, read: false }
+    ]
+  ] as const
+) {
+  it.effect(`answers a route that ${change} with ${expected.command}`, () =>
+    Effect.gen(function*() {
+      const commands: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = []
+      const wire = {
+        ...session,
+        send: (command: { method: string; params: Record<string, unknown> }) => {
+          commands.push(command)
+          return Effect.succeed(
+            command.method === "Fetch.getResponseBody" ? { body: pausedBody, base64Encoded: true } : {}
+          )
+        }
+      } as unknown as ProtocolClient.Session
+      const { state, target } = yield* withPage(wire)
+      Obligations.register(Kit.handlers<State.Event>()).apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: "R1",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: { ...sent(`${origin}/json`).request, method },
+        responseStatusCode: pausedStatus,
+        responseStatusText: pausedStatus === 200 ? "OK" : "No Content",
+        responseHeaders: [{ name: "content-type", value: "application/json" }, { name: "Set-Cookie", value: "kept=1" }]
+      }, { state, target, received: 0 })
+      yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
+        _tag: "ContinueResponse",
+        status,
+        headers: Option.some(headers)
+      })
+      assert.deepStrictEqual(
+        commands.map((command) => command.method),
+        [...(expected.read ? ["Fetch.getResponseBody"] : []), expected.command]
+      )
+      const answer = commands.at(-1)!.params
+      assert.strictEqual(answer.body, expected.body)
+      assert.strictEqual(answer.responseCode, Option.getOrElse(status, () => pausedStatus))
+      assert.deepStrictEqual(
+        answer.responseHeaders,
+        Object.entries(headers).map(([name, value]) => ({ name, value }))
+      )
+    }))
+}
+
 it.effect("refuses a status-only response change when the response pause has only a network error", () =>
   Effect.gen(function*() {
     const { state, target } = yield* withPage()

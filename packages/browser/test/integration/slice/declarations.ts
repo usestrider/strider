@@ -2441,20 +2441,52 @@ export const declarations = (
           yield* Effect.scoped(Effect.gen(function*() {
             // A context of its own: the browser stores the cookie
             const page = yield* Browser.newPage()
+            // Each response's cookie is named for its request: a compressed GET's, whose body reaches the page
+            // whole, and a HEAD's, which has no body
+            yield* page.route(
+              `${origin}/echo?cookie=*`,
+              ({ request, response }) =>
+                Route.continueWith({
+                  headers: Headers.set(
+                    response.headers,
+                    "set-cookie",
+                    `${new URL(request.url).searchParams.get("cookie")}=1; Path=/`
+                  )
+                }),
+              { phase: "response" }
+            )
+            const result = yield* run(
+              page,
+              origin,
+              `const got = await fetch('/echo?cookie=get&encoding=gzip').then((r) => r.json())
+              const head = await fetch('/echo?cookie=head', { method: 'HEAD' }).then((r) => r.status)
+              const echo = await fetch('/echo').then((r) => r.json())
+              return [got.url, head, echo.headers.cookie ?? null]`
+            )
+            // A backend that can't send a paused response on changed continues it as the server sent it
+            assert.deepStrictEqual(result, ["/echo?cookie=get&encoding=gzip", 200, changes ? "get=1; head=1" : null])
+          }))
+        }), timeout)
+
+      it.effect("follows a response a route turns into a redirect, where the backend can", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
             yield* page.route(
               `${origin}/json*`,
               ({ response }) =>
-                Route.continueWith({ headers: Headers.set(response.headers, "set-cookie", "routed=1; Path=/") }),
+                Route.continueWith({ status: 302, headers: Headers.set(response.headers, "location", "/echo?x=1") }),
               { phase: "response" }
             )
-            const cookie = yield* run(
+            const result = yield* run(
               page,
               origin,
-              `await fetch('/json').then((r) => r.text())
-              return fetch('/echo').then((r) => r.json()).then((echo) => echo.headers.cookie ?? null)`
+              `return fetch('/json').then((r) => [r.status, r.url.slice(location.origin.length)])`
             )
             // A backend that can't send a paused response on changed continues it as the server sent it
-            assert.strictEqual(cookie, changes ? "routed=1" : null)
+            assert.deepStrictEqual(result, changes ? [200, "/echo?x=1"] : [200, "/json"])
           }))
         }), timeout)
 
