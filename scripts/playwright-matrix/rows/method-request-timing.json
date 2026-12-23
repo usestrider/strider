@@ -16,7 +16,7 @@
       "url": "/docs/api/browser/NetworkRequest#Timing"
     }
   ],
-  "notes": "Context-creation requestTiming opt-in; immediate immutable snapshot with Option epoch-millisecond origin and Option millisecond offsets. Original retained instance and live owners required. Successful-only responseEnd; backend header boundaries differ. Missing origins/phases, TLS and uncollected worker timings stay unavailable; stock WebKit redirects lack native origins. No terminal wait or retroactive collection.",
+  "notes": "Context-creation requestTiming opt-in; immediate immutable snapshot with Option epoch-millisecond origin and Option millisecond offsets. Original retained instance, or the request a route handler was given for the hop, and live owners required. Successful-only responseEnd; backend header boundaries differ. Missing origins/phases, TLS and uncollected worker timings stay unavailable; stock WebKit redirects lack native origins. No terminal wait or retroactive collection.",
   "capabilities": [
     "network.timing"
   ],
