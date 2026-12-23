@@ -19681,13 +19681,13 @@ describe("CDP element and page commands on an ending session", () => {
     description: "Printing failed"
   })
 
-  // The command's session ends under it: the detach is folded, and the command in flight fails with it
   const noSuchFrame = new Protocol.Rejected({
     method: "Page.createIsolatedWorld",
     reason: "NoSuchFrame",
     code: -32602,
     description: "No frame for given id found"
   })
+  // The command's session ends under it: the detach is folded, and the command in flight fails with it
   const endUnder = Effect.fnUntraced(function*(
     // "sameProcess": a child frame on the page's own session, whose world Chromium refuses to make for want of it
     of: "page" | "frame" | "sameProcess",
@@ -19756,8 +19756,10 @@ describe("CDP element and page commands on an ending session", () => {
         refusal?.(page)
         return Effect.fail(new Protocol.ProtocolError({ reason: noSuchFrame }))
       }
+      // With a frame's session ending, `refusal` only arranges the page before it
+      if (of === "frame") refusal?.(page)
       // A refusal leaves the session as it was
-      if (refusal !== undefined) {
+      else if (refusal !== undefined) {
         refusal(page)
         return Effect.fail(new Protocol.ProtocolError({ reason: printingFailed }))
       }
@@ -19825,6 +19827,24 @@ describe("CDP element and page commands on an ending session", () => {
       assert.strictEqual(error.reason.target._tag, "Page")
       assert.deepStrictEqual(error.reason.reason, new Target.PageClosed({ by: "command" }))
     }).pipe(Effect.scoped))
+
+  // A `beforeunload` prompt can still keep the page open, so a frame lost meanwhile says nothing of it
+  for (
+    const [of, name, lost] of [
+      ["frame", "contentFrame", "a child frame's session ends"],
+      ["sameProcess", "geometry", "Chromium has lost a child frame"]
+    ] as const
+  ) {
+    it.effect(`${name} fails as a replaced document when ${lost} on a page only asked to close`, () =>
+      Effect.gen(function*() {
+        const { error, document } = yield* endUnder(of, name, (page) => {
+          page.closeRequested = new Target.PageClosed({ by: "command" })
+        })
+        assert(error.reason._tag === "Gone", `${error.reason._tag}: ${JSON.stringify(error.reason)}`)
+        assert.deepStrictEqual(error.reason.target, { _tag: "Document", id: document })
+        assert.deepStrictEqual(error.reason.reason, new Target.DocumentReplaced({}))
+      }).pipe(Effect.scoped))
+  }
 
   it.effect("contentFrame fails as a replaced document when only its frame's session ends", () =>
     Effect.gen(function*() {

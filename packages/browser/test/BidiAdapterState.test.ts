@@ -14827,44 +14827,75 @@ describe("BidiAdapter element commands on a closing page", () => {
     }
   }
 
+  // The command's context goes under it: `arrange` says what else is known of the page by then
+  const goneUnder = Effect.fnUntraced(function*(
+    of: "page" | "frame",
+    name: keyof typeof commands,
+    arrange: (page: State.NavigableEntry) => void
+  ) {
+    const command = commands[name]
+    let close = () => {}
+    const world = yield* withPage({}, {
+      [command.method]: () => {
+        close()
+        return new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: command.method,
+            reason: "NoSuchFrame",
+            code: "no such frame",
+            description: "Browsing Context with id C1 not found"
+          })
+        })
+      }
+    })
+    const { page, state } = world
+    const navigable = of === "page" ? page : Tree.addNavigable(state, {
+      context: "C2" as BrowsingContext.BrowsingContext,
+      parent: "C1",
+      userContext: "default",
+      originalOpener: null,
+      url: "about:blank"
+    }, false)!
+    yield* state.buffer.flush
+    const document = navigable.document!
+    const utility: State.RealmEntry = {
+      ...world.realm,
+      id: state.ids.realm(),
+      bidi: "R2" as State.RealmEntry["bidi"],
+      navigable,
+      aliases: new Set(),
+      aliasIds: new Set(),
+      world: { _tag: "Isolated", name: "__strider_utility__" }
+    }
+    state.realms.set(utility.bidi, utility)
+    state.realmsById.set(utility.id, utility)
+    Tree.addWindowRealm(state, utility, document)
+    close = () => arrange(page)
+    const node = { document: document.id, binding: "node" } as Adapter.NodeBinding
+    const run = command.run(state, node) as Effect.Effect<unknown, Adapter.AdapterError>
+    const error = yield* Effect.flip(run)
+    return { error, document: document.id }
+  })
+
   for (const name of ["contentFrame", "setInputFiles", "geometry"] as const) {
     it.effect(`${name} fails as Gone with the page's reason when the page closes under it`, () =>
       Effect.gen(function*() {
-        const command = commands[name]
-        let close = () => {}
-        const world = yield* withPage({}, {
-          [command.method]: () => {
-            close()
-            return new Protocol.ProtocolError({
-              reason: new Protocol.Rejected({
-                method: command.method,
-                reason: "NoSuchFrame",
-                code: "no such frame",
-                description: "Browsing Context with id C1 not found"
-              })
-            })
-          }
-        })
-        const { document, page, state } = world
-        const utility: State.RealmEntry = {
-          ...world.realm,
-          id: state.ids.realm(),
-          bidi: "R2" as State.RealmEntry["bidi"],
-          aliases: new Set(),
-          aliasIds: new Set(),
-          world: { _tag: "Isolated", name: "__strider_utility__" }
-        }
-        state.realms.set(utility.bidi, utility)
-        state.realmsById.set(utility.id, utility)
-        Tree.addWindowRealm(state, utility, document)
-        close = () => {
+        const { error } = yield* goneUnder("page", name, (page) => {
           page.closing = new Target.PageClosed({ by: "command" })
-        }
-        const node = { document: document.id, binding: "node" } as Adapter.NodeBinding
-        const run = command.run(state, node) as Effect.Effect<unknown, Adapter.AdapterError>
-        const error = yield* Effect.flip(run)
+        })
         assert(error.reason._tag === "Gone", `${error.reason._tag}: ${JSON.stringify(error.reason)}`)
         assert.deepStrictEqual(error.reason.reason, new Target.PageClosed({ by: "command" }))
       }).pipe(Effect.scoped))
   }
+
+  // A `beforeunload` prompt can still keep the page open, so a frame lost meanwhile says nothing of it
+  it.effect("contentFrame fails as a replaced document when a child context goes on a page only asked to close", () =>
+    Effect.gen(function*() {
+      const { error, document } = yield* goneUnder("frame", "contentFrame", (page) => {
+        page.closeRequested = new Target.PageClosed({ by: "command" })
+      })
+      assert(error.reason._tag === "Gone", `${error.reason._tag}: ${JSON.stringify(error.reason)}`)
+      assert.deepStrictEqual(error.reason.target, { _tag: "Document", id: document })
+      assert.deepStrictEqual(error.reason.reason, new Target.DocumentReplaced({}))
+    }).pipe(Effect.scoped))
 })
