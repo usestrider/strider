@@ -16,7 +16,9 @@ import {
 import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
+import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { now } from "../src/internal/adapter.ts"
@@ -257,7 +259,15 @@ describe("an observation whose source lost events", () => {
       )
       yield* produce(() => lose(page))
       const failed = yield* read(connections)
-      assert.strictEqual(overflow(failed.value).diagnostics.operationId, failed.id)
+      const error = overflow(failed.value)
+      assert.strictEqual(error.diagnostics.operationId, failed.id)
+      assert.strictEqual(error.bound, Number.POSITIVE_INFINITY)
+      assert.strictEqual(error.message, "The source of a stream's events stopped reporting them")
+      const codec = Schema.toCodecJson(Subscription.EventOverflow)
+      const json = JSON.stringify(yield* Schema.encodeEffect(codec)(error))
+      assert.include(json, `"bound":"Infinity"`)
+      const decoded = yield* Schema.decodeEffect(codec)(JSON.parse(json))
+      assert.strictEqual(decoded.bound, Number.POSITIVE_INFINITY)
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 
   it.live("still interrupts a wait whose scope closes", () =>
@@ -265,11 +275,13 @@ describe("an observation whose source lost events", () => {
       const page = yield* Browser.newPage()
       const scope = yield* Scope.make()
       const wait = yield* NetworkConnection.next(page).pipe(Scope.provide(scope))
+      const reader = yield* Effect.forkChild(wait)
       yield* produce(() => lose(page))
       // Long enough for the wait's worker to take the loss from its queue
       yield* Effect.sleep("10 millis")
+      assert.isUndefined(reader.pollUnsafe(), "the loss must not end the wait")
       yield* Scope.close(scope, Exit.void)
-      const result = yield* Effect.exit(wait)
+      const result = yield* Fiber.await(reader)
       assert(Exit.isFailure(result) && Cause.hasInterruptsOnly(result.cause), String(result))
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 })
