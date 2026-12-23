@@ -257,12 +257,12 @@ const EventOverflowTypeId = "~@usestrider/browser/Subscription/EventOverflow"
  *
  * **Details**
  *
- * A consumer that falls behind fails only its own stream; other subscriptions to the same events go on. A source
- * that loses events, as a page script watching WebSockets does past its limits, fails every stream that could have
- * taken them, even one with an empty or unbounded buffer. `bound` is the buffer's size (`Capacity`), which is
- * `Infinity` for an unbounded one, and `at` is when the stream overflowed. `diagnostics` describes the operation that reads the failure from the
- * stream, not the one that subscribed, as for the `TargetGone` a stream fails with; read outside any operation, it
- * has an `operationId` of its own.
+ * A consumer that falls behind fails only its own stream; other subscriptions to the same events go on. A source that
+ * loses events, as a page script watching WebSockets does past its limits, fails every stream that could have taken
+ * them, even one with an empty or unbounded buffer. `bound` is the buffer's size (`Capacity`), which is `Infinity` for
+ * an unbounded one, and `at` is when the stream overflowed. `diagnostics` describes the operation that reads the
+ * failure from the stream, not the one that subscribed, as for the `TargetGone` a stream fails with; read outside any
+ * operation, it has an `operationId` of its own.
  *
  * @stability unstable
  * @category errors
