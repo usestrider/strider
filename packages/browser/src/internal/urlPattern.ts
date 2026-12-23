@@ -63,7 +63,13 @@ export const matcherOf = (literal: string, own: string): Matcher => {
   const whole = `${literal}${own}`
   if (own.includes("*")) return { form: "glob", source: `${RegExp_.escape(literal)}${globSource(own)}` }
   if (scheme.test(whole) && /:[a-zA-Z_]/.test(literal === "" ? own.replace(scheme, "") : own)) {
-    return { form: "urlPattern", pattern: `${literalUrlPattern(literal)}${own}` }
+    // A `/` before a group is the group's prefix, which an optional group leaves out, so the base's last one is
+    // escaped: it stays literal text
+    const escaped = literalUrlPattern(literal)
+    return {
+      form: "urlPattern",
+      pattern: `${escaped.endsWith("/") && own !== "" ? `${escaped.slice(0, -1)}\\/` : escaped}${own}`
+    }
   }
   return { form: "exact", url: URL.parse(whole)?.href ?? whole }
 }

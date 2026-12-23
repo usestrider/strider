@@ -92,7 +92,12 @@ export const covering = (resolved: BaseUrl.Resolved | undefined): string => {
 const fixedPrefix = (pattern: string): string => {
   // The scheme's colon is followed by `//`, never by a group's name
   const variable = /:[A-Za-z_$]|[(){}?\\+#*]/.exec(pattern)
-  let fixed = variable === null ? pattern : pattern.slice(0, variable.index)
+  // A `/` just before a named or regexp group is the group's prefix, which an optional or repeated group leaves out
+  // in the path, after the scheme and the authority
+  const pathStart = /^[a-z][a-z0-9+.-]*:\/\/[^/]*/i.exec(pattern)?.[0].length ?? 0
+  const groupPrefix = variable !== null && /^[:(]/.test(variable[0]) && pattern[variable.index - 1] === "/" &&
+    variable.index - 1 >= pathStart
+  let fixed = variable === null ? pattern : pattern.slice(0, variable.index - (groupPrefix ? 1 : 0))
   const encoded = /[^A-Za-z0-9\-._~:/@!$&'+,;=%]/.exec(fixed)
   if (encoded !== null) fixed = fixed.slice(0, encoded.index)
   const parts = /^([a-z][a-z0-9+.-]*):\/\/([^/@]*)(\/.*)$/i.exec(fixed)

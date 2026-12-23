@@ -12,7 +12,8 @@
  *   pattern's own text is kept as written, backslashes included, so its `*`, `**` and `URLPattern` syntax mean what
  *   they did. The part of the base that is left matches only as literal text: a `*` or `:name` in the base's path
  *   or query is no syntax, and the pattern's own text alone decides whether it is a glob, a `URLPattern` or an exact
- *   URL. An exact pattern is resolved by the URL parser against the base instead, as `goto` resolves its URL. Errors
+ *   URL. An exact pattern is resolved as `goto` resolves its URL instead (`url`), against the base without its
+ *   username and password, which no pattern takes from the base, and used as given when that doesn't parse. Errors
  *   and spans show the joined text. A host after `//` is written as a URL writes it, in lower case and
  *   decoded, only when that adds no pattern syntax (userinfo before it, up to its last `@`, is kept as written): none of `*{}()\`, and no `:` before a letter or `_` that the
  *   written host didn't have. Otherwise it is kept as written, so a literal host means what it would in an absolute
@@ -57,10 +58,13 @@ export interface Resolved {
 export const resolve = (input: string, base: string | undefined): Resolved => {
   const [literal, own] = split(input, base)
   const matcher = UrlPattern.matcherOf(literal, own)
-  // An exact pattern is the URL a link with its text resolves to, as `goto` resolves it, against the base without its
-  // username and password, which the other forms leave out too and a request's URL never carries
-  const linked = matcher.form === "exact" && literal !== "" ? URL.parse(input, withoutCredentials(base)) : null
-  return { text: `${literal}${own}`, matcher: linked === null ? matcher : { form: "exact", url: linked.href } }
+  const text = `${literal}${own}`
+  if (matcher.form !== "exact" || literal === "") return { text, matcher }
+  // An exact pattern is the URL `goto` navigates to with its text, against the base without its username and
+  // password, which the other forms leave out too and a request's URL never carries; when that doesn't parse, the
+  // pattern is used as given, as without a base
+  const linked = url(input, withoutCredentials(base))
+  return { text, matcher: linked === undefined ? UrlPattern.matcherOf("", input) : { form: "exact", url: linked.href } }
 }
 
 /** A base URL without its username and password. */
