@@ -24,6 +24,7 @@ import * as http from "node:http"
 import * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
+import { fileURLToPath } from "node:url"
 import * as Daemon from "../../src/internal/cli/daemon.ts"
 import * as WebKitStockTransport from "../../src/internal/webkitStockTransport.ts"
 import { site } from "./adapter/harness.ts"
@@ -2969,6 +2970,81 @@ describe("strider", () => {
         }
       }).pipe(Effect.provide(NodeServices.layer))
     ), timeout)
+
+  it.live(
+    "writes a test that runs, from a Firefox session started from a state file",
+    () =>
+      Effect.scoped(Effect.gen(function*() {
+        const served = yield* site
+        const env = environment()
+        const run = (...args: ReadonlyArray<string>) => strider(env, "-s", "replayed", ...args)
+        const state = path.join(env.XDG_RUNTIME_DIR, "state.json")
+        fs.writeFileSync(
+          state,
+          JSON.stringify({
+            cookies: [{
+              name: "flavor",
+              value: "oat",
+              domain: new URL(served.origin).hostname,
+              path: "/",
+              expires: { _tag: "None" },
+              httpOnly: false,
+              secure: false,
+              sameSite: { _tag: "Some", value: "lax" },
+              partitionKey: { _tag: "Unpartitioned" },
+              priority: { _tag: "None" }
+            }],
+            origins: []
+          })
+        )
+        // Inside the package, so the exported file resolves its imports as a project's own test does
+        const data = fileURLToPath(new URL("../../.data/", import.meta.url))
+        fs.mkdirSync(data, { recursive: true })
+        const directory = fs.mkdtempSync(path.join(data, "exported-"))
+        yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true })))
+        const test = path.join(directory, "exported.test.ts")
+        const started = yield* strider(
+          env,
+          "start",
+          "--name",
+          "replayed",
+          "--firefox",
+          firefox.executable,
+          "--state",
+          state
+        )
+        assert.strictEqual(started.code, 0, started.err)
+        try {
+          const url = `${served.origin}/fixture?html=${encodeURIComponent(app)}`
+          assert.strictEqual((yield* run("page", "new", "--name", "home", url)).code, 0)
+          const shown = yield* run("-p", "home", "expect", "css=#cookies", "visible", "--text", "flavor=oat")
+          assert.strictEqual(shown.code, 0, shown.err)
+          const exported = yield* run("export", "test", test)
+          assert.strictEqual(exported.code, 0, exported.err)
+        } finally {
+          yield* run("stop")
+        }
+        const root = fileURLToPath(new URL("../../../../", import.meta.url))
+        const config = path.join(directory, "vitest.config.mjs")
+        fs.writeFileSync(
+          config,
+          `import { resolve } from ${JSON.stringify(path.join(root, "vitest.config.ts"))}
+export default { resolve, test: { root: ${JSON.stringify(directory)}, include: ["exported.test.ts"] } }
+`
+        )
+        const result = yield* Effect.callback<{ readonly code: number; readonly output: string }>((resume) => {
+          execFile(
+            process.execPath,
+            [path.join(root, "node_modules/vitest/vitest.mjs"), "--run", "--config", config],
+            { cwd: root, timeout: 90_000 },
+            (error, out, err) => resume(Effect.succeed({ code: error === null ? 0 : 1, output: out + err }))
+          )
+        })
+        assert.strictEqual(result.code, 0, result.output)
+        assert.include(result.output, "1 passed")
+      })),
+    timeout
+  )
 
   it.live("attaches to Firefox's remote agent by an endpoint with no path", () =>
     Effect.scoped(
