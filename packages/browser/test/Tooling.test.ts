@@ -20,6 +20,7 @@ import {
   PageNavigation,
   Popup,
   Reason,
+  type Snapshot,
   Target,
   Trace
 } from "@usestrider/browser"
@@ -1351,5 +1352,93 @@ describe("strider", () => {
     assert.strictEqual(ExportTest.locatorOf("shop", "label=Email", undefined), `shop.getByLabel("Email")`)
     assert.strictEqual(ExportTest.locatorOf("shop", "testid=cart", undefined), `shop.getByTestId("cart")`)
     assert.strictEqual(ExportTest.locatorOf("shop", "css=#out", undefined), `shop.locator("#out")`)
+  })
+
+  it("exports a framed ref in the frame of the iframe a fresh snapshot has at its recorded place", () => {
+    const node = (
+      role: string,
+      ref: string | undefined,
+      name: string | undefined,
+      children: ReadonlyArray<Snapshot.Node> = []
+    ): Snapshot.Node => ({
+      ref: ref === undefined ? Option.none() : Option.some(ref as Snapshot.RefId),
+      role: { _tag: "Aria", role },
+      name: name === undefined ? { _tag: "None" } : { _tag: "Accessible", value: name },
+      states: new Set(),
+      validationMessage: Option.none(),
+      children
+    })
+    // The page holds two iframes; the second holds a button and two iframes of its own, the second of them a button
+    // too. The first iframe's own iframe comes before them in the walk but isn't in the second iframe's document.
+    const root = node("document", undefined, "Shop", [
+      node("iframe", "e1", undefined, [node("document", undefined, undefined, [node("iframe", "f1e1", undefined)])]),
+      node("iframe", "e2", undefined, [
+        node("document", undefined, undefined, [
+          node("button", "f3e1", "Pay"),
+          node("iframe", "f3e2", undefined),
+          node("iframe", "f3e3", undefined, [node("button", "f4e1", "Confirm")])
+        ])
+      ])
+    ])
+    const refs = new Map<string, Snapshot.Node>()
+    const collect = (at: Snapshot.Node) => {
+      if (at.ref._tag === "Some") refs.set(at.ref.value, at)
+      at.children.forEach(collect)
+    }
+    collect(root)
+    const snapshot = { root, refs } as unknown as Snapshot.Snapshot
+    // The snapshot's iframes, depth-first: e1, f1e1, e2, f3e2, f3e3
+    const framed = (target: string, place: number, query: string | undefined) => {
+      const locator = ExportTest.locatorOf("shop", target, snapshot)
+      assert.isTrue(locator.startsWith("(yield* shop.pipe((page) => Effect.gen(function*() {"), locator)
+      assert.include(locator, `const found = frames[${place}]`)
+      assert.include(locator, `"an iframe at place ${place + 1} among the snapshot's iframes"`)
+      assert.isTrue(locator.endsWith(`return ${query ?? "iframe"}\n        })))`), locator)
+    }
+    framed("f3e1", 2, `page.frame(iframe).getByRole("button", { name: "Pay", exact: true })`)
+    framed("f4e1", 4, `page.frame(iframe).getByRole("button", { name: "Confirm", exact: true })`)
+    // An iframe's own ref, at the page or in a frame, is that iframe's snapshot ref
+    framed("e2", 2, undefined)
+    framed("f3e3", 4, undefined)
+    const { text } = ExportTest.render({
+      name: "framed click",
+      browser: { _tag: "Launch", backend: "chromium", executablePath: "/usr/bin/chromium" },
+      secrets: {},
+      state: undefined,
+      steps: [
+        { _tag: "NewPage", page: "shop", id: "shop", url: undefined },
+        {
+          _tag: "Tool",
+          tool: "click",
+          params: { page: "shop", target: "f4e1" },
+          pageId: "shop",
+          target: ExportTest.queryOf("f4e1", snapshot),
+          result: undefined,
+          resultId: undefined
+        }
+      ]
+    })
+    assert.include(text, `import { Browser, Condition, Expect } from "@usestrider/browser"`)
+    // Class names in a CSS selector are data, even when they look like module references.
+    const selector = "css=button.Expect.Condition.primary"
+    const unframed = ExportTest.render({
+      name: "click",
+      browser: { _tag: "Launch", backend: "chromium", executablePath: "/usr/bin/chromium" },
+      secrets: {},
+      state: undefined,
+      steps: [
+        { _tag: "NewPage", page: "shop", id: "shop", url: undefined },
+        {
+          _tag: "Tool",
+          tool: "click",
+          params: { page: "shop", target: selector },
+          pageId: "shop",
+          target: ExportTest.queryOf(selector, snapshot),
+          result: undefined,
+          resultId: undefined
+        }
+      ]
+    })
+    assert.include(unframed.text, `import { Browser } from "@usestrider/browser"`)
   })
 })

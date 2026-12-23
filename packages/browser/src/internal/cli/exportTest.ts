@@ -221,10 +221,47 @@ const ownRefs = (iframe: Snapshot.Node): ReadonlyArray<string> => {
   return refs
 }
 
+/** Whether a ref names an element of the page's own document, with no frame prefix (`e12`, not `f2e12`). */
+const isTopLevel = (ref: string): boolean => /^e\d+$/.test(ref)
+
+/**
+ * A query run in the frame of the snapshot's iframe at a place, or that iframe's own locator when `query` is
+ * `undefined`. The place counts the snapshot's iframe nodes depth-first, as `framesOf` does, so the replay finds the
+ * iframe in a fresh snapshot of its page, which counts as the recording's did: hidden iframes left out, slotted ones
+ * where they render, and `<frame>` elements included. It waits for a snapshot with an iframe at that place, so its pipe
+ * expression returns an effect of the locator.
+ */
+const atFrame = (place: number, query: string | undefined): string =>
+  `pipe((page) => Effect.gen(function*() {
+          let iframe = page.locator(":not(*)")
+          yield* Expect.that(page.snapshot().pipe(Effect.map((snapshot) => {
+            // The snapshot's iframes, depth-first
+            const frames = []
+            const walk = [snapshot.root]
+            for (let node = walk.pop(); node !== undefined; node = walk.pop()) {
+              if (node.role._tag === "Aria" && node.role.role === "iframe") frames.push(node)
+              walk.push(...[...node.children].reverse())
+            }
+            const found = frames[${place}]
+            if (found === undefined || found.ref._tag !== "Some") return false
+            iframe = snapshot.ref(found.ref.value)
+            return true
+          })), Condition.make(${
+    quote(`an iframe at place ${place + 1} among the snapshot's iframes`)
+  }, (found) => found))
+          return ${query === undefined ? "iframe" : `page.frame(iframe).${query}`}
+        }))`
+
+/** A query scoped to the frame of the snapshot's iframe at a place, or the query itself for no place (`-1`). */
+const inFrame = (place: number, query: string): string => place < 0 ? query : atFrame(place, query)
+
 /**
  * A target as a query on its page, such as `getByRole("button")`; a ref as its snapshot named it. The test puts the
- * page's variable before it, which a page renamed later changes. A framed unnamed or named password query waits for a matching
- * snapshot, so its pipe expression returns an effect of the locator.
+ * page's variable before it, which a page renamed later changes. A ref inside a frame is scoped to the frame of the
+ * iframe whose document holds its element, and an iframe's own ref is that iframe: either is found in a fresh snapshot
+ * by the iframe's place among the snapshot's iframes, since the ref's frame prefix is the recording page's. These, and
+ * a framed unnamed or named password query, wait for a matching snapshot, so their pipe expressions return an effect
+ * of the locator.
  */
 export const queryOf = (
   target: string,
@@ -239,13 +276,24 @@ export const queryOf = (
   ) {
     if (node === undefined) return `locator("*") /* ${target}: no snapshot named it */`
     const name = node.name._tag === "None" ? undefined : node.name.value
+    const frames = snapshot === undefined ? [] : framesOf(snapshot.root)
+    // An iframe's own ref, at the page or in a frame, is the iframe a fresh snapshot has at its place
+    if (isFrame(node)) {
+      const place = frames.findIndex((iframe) => iframe.ref._tag === "Some" && iframe.ref.value === target)
+      if (place >= 0) return atFrame(place, undefined)
+    }
+    // A framed ref's element is in the document of the iframe whose own refs include it
+    const place = isTopLevel(target) ? -1 : frames.findIndex((iframe) => ownRefs(iframe).includes(target))
     if (node.role._tag === "Aria") {
-      return name === undefined
-        ? `getByRole(${quote(node.role.role)})`
-        : `getByRole(${quote(node.role.role)}, { name: ${quote(name)}, exact: true })`
+      return inFrame(
+        place,
+        name === undefined
+          ? `getByRole(${quote(node.role.role)})`
+          : `getByRole(${quote(node.role.role)}, { name: ${quote(name)}, exact: true })`
+      )
     }
     if (node.role.evidence.includes("password")) {
-      if (name === undefined && isRef(target)) return "locator(\"input[type=password]\")"
+      if (name === undefined && isTopLevel(target)) return "locator(\"input[type=password]\")"
       // A frame's ref prefix is the recording page's, which a replay page doesn't give again: the frame is found by
       // its iframe's place among the snapshot's iframes, in the order the snapshot walks them
       const frame = snapshot === undefined
@@ -305,9 +353,12 @@ export const queryOf = (
           return matches
         }))`
     }
-    return name === undefined
-      ? `locator("*") /* ${target}: a ${node.role.role} element with no name */`
-      : `getByText(${quote(name)}, { exact: true })`
+    return inFrame(
+      place,
+      name === undefined
+        ? `locator("*") /* ${target}: a ${node.role.role} element with no name */`
+        : `getByText(${quote(name)}, { exact: true })`
+    )
   }
   const [kind, ...rest] = target.split("=")
   const value = rest.join("=")
@@ -334,9 +385,15 @@ export const queryOf = (
   }
 }
 
-/** Snapshot-based password queries wait for matching controls before returning their ref locators. */
+/**
+ * Whether a query waits for a snapshot: a framed ref's, an iframe's own, or a snapshot-based password query, which
+ * all start so. Any other query starts with a locator method's name, so a selector's text can't produce this.
+ */
+const waitsForSnapshot = (query: string): boolean => query.startsWith("pipe((page) => Effect.gen(")
+
+/** A query on a page's variable. Snapshot-based queries wait for a matching snapshot first, so they're yielded. */
 const queryOn = (page: string, query: string): string =>
-  query.startsWith("pipe(") ? `(yield* ${page}.${query})` : `${page}.${query}`
+  waitsForSnapshot(query) ? `(yield* ${page}.${query})` : `${page}.${query}`
 
 /** A locator expression for a target, on the page variable `page`. */
 export const locatorOf = (page: string, target: string, snapshot: Snapshot.Snapshot | undefined): string =>
@@ -674,7 +731,8 @@ export const render = (options: {
     const pageName = pageOf(step)
     // A recorded call that names a page took its id as it started
     const page = pageName === undefined ? "page" : use(step.pageId ?? pageName, pageName)
-    if (step.target?.startsWith("pipe(")) {
+    // Snapshot-based queries wait with Expect.that and a Condition; any other query uses neither
+    if (step.target !== undefined && waitsForSnapshot(step.target)) {
       used.add("Condition")
       used.add("Expect")
     }
