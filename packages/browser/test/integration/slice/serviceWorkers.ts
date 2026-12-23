@@ -517,6 +517,27 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
           assert.deepStrictEqual((yield* posted).body, Option.some("from the worker"))
         }), timeout)
 
+      it.effect(
+        "collects timing and sizes for a service worker's fetch in a context that collects them",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* reachesWorkers)) return
+            const { context, origin, page } = yield* open({ requestTiming: true, requestSizes: true })
+            yield* page.goto(`${origin}/`, { waitUntil: "load" })
+            yield* register(page)
+            const sent = yield* NetworkRequest.next(context, { url: `${origin}/data` })
+            assert.strictEqual(yield* fromServiceWorker(page, "/data"), "ok:network")
+            const request = yield* sent
+            assert.strictEqual((yield* (yield* NetworkRequest.end(context, request)))._tag, "Finished")
+            const timing = yield* NetworkRequest.timing(context, request)
+            assert.isTrue(Option.isSome(timing.startTime), "startTime")
+            assert.isTrue(Option.isSome(timing.responseEnd), "responseEnd")
+            const sizes = yield* NetworkRequest.sizes(context, request)
+            assert.isTrue(Option.isSome(sizes.responseBodySize), "responseBodySize")
+          }),
+        timeout
+      )
+
       it.effect("keeps a service worker's console arguments for a context subscription", () =>
         Effect.gen(function*() {
           if (!(yield* reachesWorkers)) return
