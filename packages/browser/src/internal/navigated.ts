@@ -154,7 +154,7 @@ export const left = Effect.fnUntraced(function*(
   if (outcome._tag === "FrameRemoved") return true
   if (frame === page.id || gotSomewhere(outcome)) return false
   if (!(yield* attached(page, frame))) return true
-  yield* model.adapter.settled(frame)
+  yield* model.adapter.settled(frame, Option.none())
   return !(yield* attached(page, frame))
 })
 

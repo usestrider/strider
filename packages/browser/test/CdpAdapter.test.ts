@@ -10616,7 +10616,7 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
         yield* drain
 
         const creating = yield* adapter.createPage(adapter.defaultContext).pipe(Effect.forkScoped)
-        const settling = yield* adapter.settled(pageId).pipe(Effect.forkScoped)
+        const settling = yield* adapter.settled(pageId, Option.none()).pipe(Effect.forkScoped)
         const framing = yield* adapter.contentFrame({ document: topDocId, binding: "42" }).pipe(Effect.forkScoped)
         const realming = yield* adapter.realm(topDocId, { _tag: "Isolated", name: "iso" }).pipe(Effect.forkScoped)
         yield* browser.delivered

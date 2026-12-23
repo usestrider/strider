@@ -1374,8 +1374,17 @@ export interface AdapterConnection {
   /**
    * A round trip on a navigable's connection: one command that changes nothing, then a wait until every event the
    * browser sent before its reply has been folded into the model. A navigable already gone needs no command.
+   *
+   * `lost` is the document whose realm the caller lost, if that's why it asks. On Firefox a child frame's removal is
+   * ordered by its parent's process alone, so the command goes through each parent above the frame, and the wait ends
+   * as soon as the frame is removed or has a window past `lost`, which a busy parent then can't delay. That order
+   * stays. Ending a frame the tree no longer lists stands in for an event Firefox 158 can lose, and comes out with
+   * the pinned Firefox's fix.
    */
-  readonly settled: (navigable: Target.NavigableId) => Effect.Effect<void>
+  readonly settled: (
+    navigable: Target.NavigableId,
+    lost: Option.Option<Target.DocumentId>
+  ) => Effect.Effect<void>
   /**
    * Calls a function in a realm. `Gone` when the realm had ended, in which case nothing is sent, or when it ends
    * under the call. An answer to a call by value stands though its page closed before the adapter read it, whichever
