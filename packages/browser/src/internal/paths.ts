@@ -67,10 +67,11 @@ const rootEnd = (path: string, rules: Rules): number | undefined => {
 
 /**
  * Whether a path is fully qualified by the given rules, naming one place whatever the current directory and drive:
- * on POSIX, one that starts at `/`; on Windows, one at a drive's root (`C:\`) or a UNC share (`\\server\share`),
- * two separators followed by a server's name, as `rootEnd` reads it. A Windows path rooted at a separator alone
- * (`\work`), or at more than two (`///work`), is on the current drive, and a drive without a separator (`C:work`) is
- * relative to that drive's current directory, so neither is.
+ * on POSIX, one that starts at `/`; on Windows, one at a drive's root (`C:\`) or a UNC share (`\\server\share`):
+ * two separators, a server's name, one or more separators, and a share's name, as `rootEnd` reads it. A Windows path
+ * rooted at a separator alone (`\work`), at more than two (`///work`), or at a server with no share (`\\server`) is
+ * on the current drive, and a drive without a separator (`C:work`) is relative to that drive's current directory, so
+ * none of them is.
  */
 export const fullyQualified = (path: string, rules: Rules): boolean =>
   rules === "posix"
