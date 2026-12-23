@@ -15448,6 +15448,54 @@ for (const outcome of ["success", "failure"] as const) {
     }).pipe(Effect.scoped))
 }
 
+describe("CDP child main-world acquisition", () => {
+  const lookup = Effect.fnUntraced(function*() {
+    const browser = yield* makeBrowser
+    const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire)
+    const { state, target } = yield* withPage(client.root)
+    const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, target)
+    const document = Tree.commit(
+      state,
+      frame,
+      { loaderId: "initial", url: "about:blank", origin: "null" },
+      () => ({ _tag: "InitialBlank" }),
+      undefined,
+      "test"
+    )
+    const finding = yield* Evaluation.realm(state, document.id, { _tag: "Main" }).pipe(Effect.forkChild)
+    const command = yield* browser.next
+    assert.strictEqual(command.method, "DOM.getFrameOwner")
+    return { browser, finding, command }
+  })
+
+  it.effect("can interrupt the lookup while the browser is finding the frame owner", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { browser, finding } = yield* lookup()
+        const interrupting = yield* Fiber.interrupt(finding).pipe(Effect.forkChild)
+        yield* drain
+        const interrupted = interrupting.pollUnsafe()
+        yield* browser.lose("test cleanup")
+        yield* Fiber.join(interrupting)
+        assert.isDefined(interrupted, "canceling a read must finish while the command is pending")
+      })
+    ).pipe(Effect.scoped))
+
+  it.effect("reports a rejected frame owner command for a live document", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { browser, command, finding } = yield* lookup()
+        yield* browser.receive({ id: command.id, error: { code: -32601, message: "Method not found" } })
+        yield* browser.delivered
+        yield* drain
+        const result = finding.pollUnsafe()
+        assert.isDefined(result, "a command failure must settle the lookup on a live document")
+        const error = yield* Fiber.join(finding).pipe(Effect.flip)
+        assert.strictEqual(error.reason._tag, "Unsupported")
+      })
+    ).pipe(Effect.scoped))
+})
+
 it.effect("rejects an isolated realm created in a replacement document while acquisition is pending", () =>
   Effect.gen(function*() {
     let create: Effect.Effect<unknown> = Effect.void
