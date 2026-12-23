@@ -19986,6 +19986,35 @@ describe("CDP element and page commands on an ending session", () => {
       assert.deepStrictEqual(error.reason.reason, closing)
     }).pipe(Effect.scoped))
 
+  // Recorded from Chromium 155 where a page calls `window.close()` during a print: the refusal comes first, and a
+  // command sent once it has arrived is answered only after the session's end
+  it.effect("pdf fails as Gone when the print is refused just before a page that closes itself detaches", () =>
+    Effect.gen(function*() {
+      let refused = false
+      let end = () => {}
+      const wire = {
+        ...session,
+        key: "ending",
+        drainObserved: Effect.void,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.suspend(() => {
+            if (command.method === "Page.printToPDF") {
+              refused = true
+              return Effect.fail(new Protocol.ProtocolError({ reason: printingFailed }))
+            }
+            if (!refused) return Effect.succeed({})
+            end()
+            return Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) }))
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page, target } = yield* withPage(wire)
+      state.targets.set(target.session, target)
+      end = () => Targets.ended(state, wire, new Protocol.SessionEnded({ why: "detached" }))
+      const error = yield* Effect.flip(commands.pdf.run(state, {} as Adapter.NodeBinding, page))
+      assert(error.reason._tag === "Gone", `${error.reason._tag}: ${JSON.stringify(error.reason)}`)
+      assert.deepStrictEqual(error.reason.reason, new Target.PageClosed({ by: "script" }))
+    }).pipe(Effect.scoped))
+
   it.effect("pdf keeps its refusal when the overlapping close fails and the page stays open", () =>
     Effect.gen(function*() {
       const printing = yield* Deferred.make<void>()
