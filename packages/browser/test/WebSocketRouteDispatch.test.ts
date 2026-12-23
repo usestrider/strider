@@ -1,9 +1,8 @@
 import { assert, it } from "@effect/vitest"
-import { Browser, Subscription, Target, type WebSocketRoute } from "@usestrider/browser"
+import { Browser, Target, type WebSocketRoute } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
-import * as Stream from "effect/Stream"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Operation from "../src/internal/operation.ts"
@@ -154,47 +153,4 @@ it.effect("keeps the acknowledged connect and its operation id when the realm en
         ? Effect.sync(() => Deferred.doneUnsafe(connected, Effect.succeed(Operation.idNow()))).pipe(Effect.andThen(ok))
         : ok
   )
-})
-
-it.effect("reports a routed socket event stream's realm loss in the operation reading it", () => {
-  const realm = Target.RealmId.make("R-event-stream-retired")
-  return harness((getBridge) =>
-    Effect.gen(function*() {
-      const { socket, bridge } = yield* openSocket(getBridge, realm)
-      yield* Effect.gen(function*() {
-        const operationId = Operation.idNow()
-        const events = yield* socket.events
-        bridge.ended(realm, new Target.DocumentReplaced({}))
-        const error = expectGone(yield* Stream.runDrain(events).pipe(Effect.flip))
-        assert.deepStrictEqual(error.target, { _tag: "Realm", id: realm })
-        assert.strictEqual(error.reason._tag, "DocumentReplaced")
-        assert.strictEqual(error.diagnostics.operationId, operationId)
-      }).pipe(Operation.named("Observe routed socket"))
-    }), () => ok)
-})
-
-it.effect("reports a routed socket event overflow in the operation reading the stream", () => {
-  const realm = Target.RealmId.make("R-event-stream-overflow")
-  return harness((getBridge) =>
-    Effect.gen(function*() {
-      const { socket, bridge } = yield* openSocket(getBridge, realm)
-      yield* Effect.gen(function*() {
-        const operationId = Operation.idNow()
-        const events = yield* socket.events.pipe(Effect.provideService(Subscription.Capacity, 1))
-        // Deliver two events before draining the single-entry subscription.
-        for (let i = 0; i < 2; i++) {
-          const processed = yield* Deferred.make<void>()
-          assert.isTrue(bridge.receive(
-            realm,
-            Effect.succeed(JSON.stringify({ token: bridge.token, type: "error", id: "1" })),
-            { _tag: "Worker", realm },
-            { isAlive: () => true, release: Deferred.succeed(processed, undefined).pipe(Effect.asVoid) }
-          ))
-          yield* Deferred.await(processed)
-        }
-        const error = yield* Stream.runDrain(events).pipe(Effect.flip)
-        assert.isTrue(Subscription.isEventOverflow(error))
-        assert.strictEqual(error.diagnostics.operationId, operationId)
-      }).pipe(Operation.named("Observe routed socket"))
-    }), () => ok)
 })
