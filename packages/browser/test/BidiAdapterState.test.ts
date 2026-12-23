@@ -11680,6 +11680,40 @@ describe("BiDi frame removal without contextDestroyed", () => {
       assert.isTrue(frame.removed)
     }))
 
+  // Firefox answers `browsingContext.getTree` from the browser's process, so its reply can list a removed frame and
+  // still come before the frame's `contextDestroyed`. The parent frame's reply comes after it
+  it.effect("has ended a removed frame once settled returns, when a tree read answers before contextDestroyed", () =>
+    Effect.gen(function*() {
+      const parentReply = yield* Deferred.make<unknown>()
+      const { destroyRealms, frame, handlers, removed, state } = yield* withFrame({
+        "script.evaluate": Deferred.await(parentReply),
+        "browsingContext.getTree": tree(["F1"])
+      })
+      yield* destroyRealms()
+      const settling = yield* Evaluation.settled(state, frame.id).pipe(
+        Effect.andThen(Effect.sync(() => ({ removed: frame.removed, ends: removed().length }))),
+        Effect.forkChild
+      )
+      // Any tree read has its reply by now
+      yield* settle
+      handlers.apply("browsingContext.contextDestroyed", {
+        context: "F1",
+        url: "http://localhost/child",
+        userContext: "default",
+        originalOpener: null,
+        clientWindow: "W1",
+        parent: "C1",
+        children: null
+      }, { state })
+      yield* state.buffer.flush
+      yield* Deferred.succeed(parentReply, evaluated)
+      assert.deepStrictEqual(yield* Fiber.join(settling), { removed: true, ends: 1 })
+      assert.instanceOf(
+        (removed()[0] as Extract<Adapter.Fact, { _tag: "NavigableRemoved" }>).reason,
+        Target.FrameDetached
+      )
+    }))
+
   for (const method of ["script.evaluate", "browsingContext.getTree"] as const) {
     it.effect(`keeps the frame without logging when ${method} fails`, () => {
       const messages: Array<unknown> = []
