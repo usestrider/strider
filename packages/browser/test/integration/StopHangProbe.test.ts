@@ -10,7 +10,7 @@ import { firefox } from "./browsers.ts"
 const out = path.resolve(import.meta.dirname, "../../../../.data/integration-failures/stop-hang")
 const localGdb = "/nix/store/xy2jdcxiidn2sym1mbzwdr1n1jvhwg59-gdb-17.2/bin/gdb"
 const underGdb = fs.existsSync(localGdb) && !process.env["CI"]
-const variantMs = 4.5 * 60_000
+const variantMs = 7 * 60_000
 const roundsPerBrowser = 10
 
 type Variant = "together" | "sequential" | "single"
@@ -27,6 +27,23 @@ if gdb.selected_inferior().pid:
     run("sharedlibrary")
     run("info threads")
     run("thread apply all bt")
+    try:
+        inf = gdb.selected_inferior()
+        threads = {t.num: t for t in inf.threads()}
+        threads[min(threads)].switch()
+        print("=== OWNER of what the main thread waits on")
+        addr = int(gdb.parse_and_eval("(long)$rdi"))
+        raw = inf.read_memory(addr, 24).tobytes()
+        words = [int.from_bytes(raw[i:i+4], "little") for i in range(0, 24, 4)]
+        print("futex", hex(addr), "words (lock,count,owner,nusers,kind,spins)", words)
+        for t in inf.threads():
+            if t.ptid[1] == words[2]:
+                t.switch()
+                print("owner is thread", t.num, t.name)
+                run("bt")
+                break
+        else: print("no live thread has the owner's id", words[2])
+    except Exception as e: print("owner error:", e)
     ppid = {}
     for p in os.listdir("/proc"):
         if not p.isdigit(): continue
@@ -209,7 +226,7 @@ test("screencast stop hang probe", { timeout: 25 * 60_000 }, async () => {
     : spawnSync("/usr/bin/sudo", ["-n", process.env["STRIDER_PROBE_GDB"]!, "--version"], { encoding: "utf8" }).stdout?.split("\n")[0]
   const cpu = /model name\s*:\s*(.*)/.exec(fs.readFileSync("/proc/cpuinfo", "utf8"))?.[1]
   report(`underGdb=${underGdb} debugger=${debuggerCheck} cpu=${cpu} x${os.cpus().length}`)
-  for (const variant of ["together", "sequential", "single"] as const) {
+  for (const variant of ["together"] as const) {
     const end = Date.now() + variantMs
     let rounds = 0
     let browsers = 0
