@@ -6427,7 +6427,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * calls `onTaken`. For `command`, which WebKit follows with `input` even when nothing went in, only one that finds
    * the content changed counts. WebKit also always dispatches `beforeinput` first, so a command whose `beforeinput`
    * never got here may have been canceled, unless its `input`, of type `insertText`, did: WebKit sends none for a
-   * canceled one. A canceled insertion has no `input`: for the browser's, a task after its `beforeinput`,
+   * canceled one. The command's `input` arrives on `target` or an editable element around it, as the `body` in design
+   * mode: one elsewhere is the page's own edit of another field. A canceled insertion has no `input`: for the browser's, a task after its `beforeinput`,
    * when every listener has run, calls `onTaken` unless nothing went in.
    */
   const watchInsertion = (
@@ -6446,7 +6447,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const own: Array<Event> = []
     let ownTarget: EventTarget | undefined
     let taken = false
-    // The command's own `input` arrived, so its `beforeinput` wasn't canceled, whether or not that one got here
+    // The command's own `input` arrived, on the target or around it, so its `beforeinput` wasn't canceled, whether or
+    // not that one got here
     let commanded = false
     let removed = false
     const canceled = (): boolean =>
@@ -6509,7 +6511,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           (inputType === "insertLineBreak" || inputType === "insertParagraph")
         if (!enter && inputType !== (own[0] as InputEvent).inputType) return
       }
-      if (by === "command" && (event as InputEvent).inputType === "insertText") commanded = true
+      if (by === "command" && (event as InputEvent).inputType === "insertText") {
+        const on = event.composedPath()[0]
+        if (isElement(on) && flatContains(on, target)) commanded = true
+      }
       if (canceled() || inert()) return
       taken = true
       onTaken?.()
