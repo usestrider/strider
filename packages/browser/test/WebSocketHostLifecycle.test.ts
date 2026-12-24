@@ -1736,3 +1736,50 @@ it.effect("keeps the page's close reason when a message handler loses another co
     () =>
       Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
   ))
+
+it.effect("keeps the closed browser's reason when a message handler fails about the browser", () =>
+  harness(
+    (getBridge, emit) =>
+      Effect.gen(function*() {
+        const realm = Target.RealmId.make("R-handler-browser")
+        const browser = yield* Browser.Browser
+        const started = yield* Deferred.make<void>()
+        const closed = yield* Deferred.make<void>()
+        const { bridge, events, page } = yield* openPageSocket(getBridge, emit, realm, () =>
+          Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Deferred.await(closed)),
+            Effect.andThen(Effect.fail(
+              new Target.TargetGone({
+                target: { _tag: "Browser" },
+                // Unlike the owner's, so the events show which was kept
+                reason: new Target.ConnectionLost({}),
+                diagnostics: Operation.diagnosticsNow()
+              })
+            ))
+          ))
+        assert.isTrue(bridge.receive(
+          realm,
+          Effect.succeed(JSON.stringify({
+            token: bridge.token,
+            type: "message",
+            id: "1",
+            direction: "page",
+            sequence: 1,
+            bytes: 4,
+            message: { _tag: "Text", data: "ping" }
+          })),
+          { _tag: "Frame", page: page.id, frame: page.id },
+          { isAlive: () => true }
+        ))
+        yield* Deferred.await(started)
+        yield* browser.close
+        const reason = yield* page.closed
+        assert.strictEqual(reason._tag, "BrowserClosed")
+        yield* Deferred.succeed(closed, undefined)
+        const end = yield* events.pipe(Stream.runDrain, Effect.flip)
+        assert(Target.isTargetGone(end))
+        assert.deepStrictEqual(end.reason, reason)
+      }),
+    () =>
+      Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+  ))

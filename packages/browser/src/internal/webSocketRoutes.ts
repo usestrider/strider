@@ -501,11 +501,9 @@ export const register = <E, R>(
           if (Cause.hasInterruptsOnly(cause)) return Effect.void
           const gone = Option.filter(Cause.findErrorOption(cause), Target.isTargetGone)
           if (Option.isSome(gone)) {
-            const { reason, target } = gone.value
-            // Another page's, frame's or document's end is the handler's failure, not this connection's
-            const ends = retireIfGone(connection, gone.value) || target._tag === "UserContext" ||
-              target._tag === "Browser"
-            if (!connection.alive()) return forget(connection, true, false, ends ? reason : undefined)
+            // Only a failure naming its own realm or page says why the connection ended
+            const own = retireIfGone(connection, gone.value)
+            if (!connection.alive()) return forget(connection, true, false, own ? gone.value.reason : undefined)
           }
           return Handlers.report("WebSocket routing handler failed; closing the connection", cause).pipe(
             Effect.andThen(terminate(connection, "routing handler failed"))
