@@ -505,7 +505,10 @@ const heldClock = () => {
       Deferred.doneUnsafe(wake, Effect.void)
     }
   }
-  return { clock, end }
+  const advance = (millis: number) => {
+    time += millis * 1e6
+  }
+  return { clock, end, advance }
 }
 
 /** An operation of the handler's that sends something the browser confirms. */
@@ -585,6 +588,37 @@ describe("a chooser's timeout, whichever timer ends it", () => {
         ).pipe(Effect.scoped))
     }
   }
+
+  it.live("drops an interrupted step's phase before the enclosing decision's later deadline", () =>
+    traced((spans) =>
+      Effect.gen(function*() {
+        const { clock, advance, end } = heldClock()
+        const reached = yield* Deferred.make<void>()
+        const decide = inputChooser(() => Effect.andThen(Deferred.succeed(reached, undefined), Effect.never), clock)
+        const span = yield* decide(
+          (chooser) =>
+            Effect.gen(function*() {
+              const check = yield* select(chooser).pipe(
+                Operation.named("Probe.choose"),
+                Deadline.within("100 millis"),
+                Effect.forkChild
+              )
+              yield* Deferred.await(reached)
+              // Cancellation wins at the step's deadline, before its own timer wakes.
+              advance(100)
+              yield* Fiber.interrupt(check)
+              yield* acted
+              end("decision")
+              return yield* Effect.never
+            }),
+          spans
+        )
+        const error = failureOf(span)
+        assert(Deadline.isTimeout(error))
+        assert.deepStrictEqual(error.diagnostics.dispatch, { _tag: "Acknowledged", result: "ok" })
+        assert.strictEqual(error.phase, "postcondition")
+      })
+    ).pipe(Effect.provideService(Deadline.DefaultBudget, Duration.seconds(2)), Effect.scoped))
 
   it.live("takes no phase from a selection the handler interrupted", () =>
     traced((spans) =>
