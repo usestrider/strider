@@ -15,6 +15,7 @@ import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as http from "node:http"
 import type * as net from "node:net"
+import { LocatorImpl } from "../../../src/internal/locator.ts"
 
 const timeout = 60_000
 
@@ -135,6 +136,80 @@ const timedOut = Effect.fnUntraced(function*(page: Page.Page, url: string) {
 export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.Browser, E>) =>
   describe(`${name} stalled navigation`, () => {
     layer(backend, { excludeTestServices: true, timeout })((it) => {
+      it.effect(
+        "returns when a canceled beforeinput writes the text and navigates to a server that never answers",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name !== "Chromium") context.skip("Requires native insertion")
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            yield* page.goto(
+              served.fixture(
+                `<input onbeforeinput="event.preventDefault(); this.value = event.data;
+                  if (this.value === '123456') location.href = '/never'">`
+              )
+            )
+            const result = yield* page.locator("input").fill("123456").pipe(Effect.timeout("1 second"), Effect.result)
+            yield* served.requested("/never")
+            assert(result._tag === "Success", result._tag === "Failure" ? String(result.failure) : "")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "a fill accepts a late binding verdict while its input handler's navigation stalls the watch read",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name !== "Chromium") context.skip("Requires binding verdicts")
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            const field = page.locator("#field")
+            assert(field instanceof LocatorImpl)
+            const model = field.owner.runtime.model
+            const { adapter, guardVerdict } = model
+            yield* page.goto(
+              served.fixture(`<input id="field" oninput="if(this.value==='new') location.href='/never'">`)
+            )
+            const { evaluate } = adapter
+            const scope = yield* Effect.scope
+            const reading = yield* Deferred.make<void>()
+            const delivered = yield* Deferred.make<string | null>()
+            // Deliver the actual binding answer only once the fallback read starts.
+            const delayed: typeof guardVerdict = Effect.fnUntraced(function*(token) {
+              const verdict = yield* guardVerdict(token)
+              yield* Deferred.await(reading).pipe(
+                Effect.andThen(Deferred.await(verdict)),
+                Effect.flatMap((value) => Deferred.succeed(delivered, value)),
+                Effect.forkIn(scope)
+              )
+              return delivered
+            })
+            const observed: typeof evaluate = (realm, call) => {
+              const arg = call.arguments[0]
+              if (
+                arg?._tag === "Value" && arg.value.type === "string" &&
+                arg.value.value.includes("\"op\":\"insertionRead\"")
+              ) {
+                return Deferred.succeed(reading, undefined).pipe(Effect.andThen(evaluate(realm, call)))
+              }
+              return evaluate(realm, call)
+            }
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                Object.assign(model, { guardVerdict })
+                Object.assign(adapter, { evaluate })
+              })
+            )
+            Object.assign(model, { guardVerdict: delayed })
+            Object.assign(adapter, { evaluate: observed })
+            const result = yield* field.fill("new").pipe(Deadline.within("1 second"), Effect.result)
+            assert.isTrue(Deferred.isDoneUnsafe(delivered))
+            yield* served.requested("/never")
+            assert(result._tag === "Success", result._tag === "Failure" ? String(result.failure) : "")
+          })),
+        timeout
+      )
+
       it.effect(
         "returns from a click on a link whose server never answers once its input is sent",
         () =>
