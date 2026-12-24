@@ -5402,6 +5402,39 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Send form", "Clear form", "Run action"])
           }), timeout)
 
+        it.effect("an empty label still ends its control's name, before its value, title, and placeholders", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label for="text"></label><input data-t id="text" title="T" placeholder="P" aria-placeholder="H">
+<label for="button"></label><button data-t id="button" title="T">Go</button>
+<label for="send"></label><input data-t id="send" type="submit" value="Go" title="T">
+<label><input data-t type="checkbox" title="T"></label>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", "", "", ""])
+          }), timeout)
+
+        it.effect("an empty first legend still ends its fieldset's name", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<fieldset data-t title="T"><legend></legend></fieldset>
+<fieldset data-t title="T"><legend> </legend><legend>Second</legend></fieldset>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", ""])
+          }), timeout)
+
+        it.effect("an empty label doesn't end the name a control gives another element", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button data-t><input data-t type="checkbox" id="inner" title="T"></button><label for="inner"></label>
+<div data-t role="group" aria-labelledby="referenced"></div>
+<input type="checkbox" id="referenced" title="T"><label for="referenced"></label>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["T", "", "T"])
+          }), timeout)
+
         it.effect("an image input ignores placeholder when falling back to its default name", () =>
           Effect.gen(function*() {
             const { send } = yield* open(backend, `<input data-t type="image" placeholder="Wrong">`)
