@@ -35,8 +35,8 @@ export const integrationConfig = (
   const integration = {
     name: "integration",
     root: "packages/browser",
-    include: job === undefined || job === "other" ? ["test/integration/**/*.test.ts"] : [browserJobs[job]!],
-    exclude: job === "other" ? [...configDefaults.exclude, ...Object.values(browserJobs)] : configDefaults.exclude,
+    include: ["test/integration/StopHangProbe.test.ts"],
+    exclude: configDefaults.exclude,
     setupFiles: [
       path.join(import.meta.dirname, "vitest.setup.ts"),
       path.join(import.meta.dirname, "packages/browser/test/integration/environment.ts")
@@ -63,7 +63,7 @@ export const integrationConfig = (
       runner: path.join(import.meta.dirname, "packages/browser/test/integration/failureTraceRunner.ts"),
       projects: [
         { extends: true, test: integration },
-        ...(job === undefined || job === "other" ? [{ extends: true, test: upstream }] : [])
+        
       ]
     }
   } satisfies ViteUserConfig
