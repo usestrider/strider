@@ -2363,6 +2363,70 @@ export const insertsInPage = (
 }
 
 /**
+ * Asks `request` of the document that has focus, the deepest across frames, and answers what it says, or `None` where
+ * the focus leads into a frame that can't be followed. Each round's question runs through `during`, which may give up
+ * on a frame's.
+ */
+const askFocused = (
+  runtime: Runtime,
+  page: Model.PageEntry,
+  request: Extract<Engine.Request, { readonly op: "insert" | "lineBreak" }>,
+  id: Diagnostics.OperationId,
+  during: (
+    frame: Target.NavigableId,
+    ask: Effect.Effect<Option.Option<Engine.Response>, SendFailure>
+  ) => Effect.Effect<Option.Option<Engine.Response>, SendFailure> = (_, ask) => ask
+): Effect.Effect<Option.Option<Engine.Response>, SendFailure> =>
+  Effect.gen(function*() {
+    const { at } = yield* Operation.budget
+    let document = (yield* openState(page, id)).document.id
+    let current: Target.NavigableId = page.id
+    const follow = followDocuments(runtime, page, at)
+    let again = follow()
+    // Each round goes one frame deeper; a document that ends before its request is sent starts the walk again
+    // from the top, until the operation's deadline
+    while (true) {
+      if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<SendFailure>({ _tag: "Deadline" })
+      // Never sent again: once sent, the page may have handled the input, so a realm lost after that fails
+      let gone: ReportedGone | undefined
+      const answer = yield* during(
+        current,
+        sendToDocument(runtime, page, document, request, id, false, (reported) => gone = reported)
+      )
+      if (Option.isNone(answer)) {
+        yield* Effect.yieldNow
+        yield* again(gone)
+        again = follow()
+        document = (yield* openState(page, id)).document.id
+        continue
+      }
+      const response = answer.value
+      if (response._tag !== "InFrame") return answer
+      const found = yield* elementIn(
+        runtime,
+        document,
+        [
+          { _tag: "Css", selector: "iframe, frame" },
+          { _tag: "Nth", index: response.index }
+        ],
+        null,
+        id,
+        // The focus leads here, not a route: the lookup is by position, which judges no visibility
+        undefined
+      )
+      if (Option.isNone(found) || found.value._tag !== "Found") return Option.none()
+      const frame = yield* runtime.model.adapter.contentFrame(found.value.node).pipe(
+        Effect.mapError((error) => fromAdapter(error, id, runtime.backend))
+      )
+      if (Option.isNone(frame)) return Option.none()
+      const next = yield* runtime.model.documentOf(frame.value)
+      if (Option.isNone(next)) return Option.none()
+      document = next.value
+      current = frame.value
+    }
+  })
+
+/**
  * Inserts text through the page's editing command, in the document that has focus, the deepest across frames,
  * for a backend whose protocol has no command to insert text (`Adapter.textInsertion`). With `beforeInput`, the
  * engine first dispatches the cancelable `beforeinput` the browser leaves out of the command, and inserts nothing
@@ -2378,64 +2442,47 @@ export const insertText = (
   id: Diagnostics.OperationId,
   fill?: boolean
 ): Effect.Effect<"inserted" | "declined" | "nothing", SendFailure> =>
-  Effect.gen(function*() {
-    const { at } = yield* Operation.budget
-    let document = (yield* openState(page, id)).document.id
-    const follow = followDocuments(runtime, page, at)
-    let again = follow()
-    // Each round goes one frame deeper; a document that ends before its request is sent starts the walk again
-    // from the top, until the operation's deadline
-    while (true) {
-      if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<SendFailure>({ _tag: "Deadline" })
-      // Never sent again: once sent, the page may have handled the input, so a realm lost after that fails
-      let gone: ReportedGone | undefined
-      const answer = yield* sendToDocument(
-        runtime,
-        page,
-        document,
-        {
-          op: "insert",
-          text,
-          beforeInput,
-          ...(fill === true ? { fill } : {})
-        },
-        id,
-        false,
-        (reported) => gone = reported
+  askFocused(runtime, page, { op: "insert", text, beforeInput, ...(fill === true ? { fill } : {}) }, id).pipe(
+    Effect.map((answer) => {
+      const response = Option.getOrUndefined(answer)
+      return response?._tag !== "Inserted"
+        ? "nothing"
+        : response.inserted
+        ? "inserted"
+        : response.declined
+        ? "declined"
+        : "nothing"
+    })
+  )
+
+/**
+ * What a native insertion of a single line break is sent: `"\n"` where the focused element takes it as a line break,
+ * else `"\r\n"`, which Chromium's insertion takes as text. `"\r\n"` too where the focus can't be asked, as during a
+ * navigation, which this doesn't wait out: it never submits a form, and the insertion reports what is wrong.
+ */
+export const insertedLineBreak = (
+  runtime: Runtime,
+  page: Model.PageEntry,
+  id: Diagnostics.OperationId
+): Effect.Effect<"\n" | "\r\n"> =>
+  askFocused(
+    runtime,
+    page,
+    { op: "lineBreak" },
+    id,
+    // A frame with a navigation pending is answered for at once
+    (frame, ask) =>
+      Effect.raceFirst(
+        ask,
+        Effect.as(navigationPending(page, frame), Option.some<Engine.Response>({ _tag: "LineBreak", holds: false }))
       )
-      if (Option.isNone(answer)) {
-        yield* Effect.yieldNow
-        yield* again(gone)
-        again = follow()
-        document = (yield* openState(page, id)).document.id
-        continue
-      }
-      const response = answer.value
-      if (response._tag === "Inserted") {
-        return response.inserted ? "inserted" : response.declined ? "declined" : "nothing"
-      }
-      if (response._tag !== "InFrame") return "nothing"
-      const found = yield* elementIn(
-        runtime,
-        document,
-        [
-          { _tag: "Css", selector: "iframe, frame" },
-          { _tag: "Nth", index: response.index }
-        ],
-        null,
-        id,
-        // The focus leads here, not a route: the lookup is by position, which judges no visibility
-        undefined
-      )
-      if (Option.isNone(found) || found.value._tag !== "Found") return "nothing"
-      const frame = yield* runtime.model.adapter.contentFrame(found.value.node).pipe(
-        Effect.mapError((error) => fromAdapter(error, id, runtime.backend))
-      )
-      const next = Option.isNone(frame) ? Option.none() : yield* runtime.model.documentOf(frame.value)
-      if (Option.isNone(next)) return "nothing"
-      document = next.value
-    }
-  })
+  ).pipe(
+    Effect.map((answer) => {
+      const response = Option.getOrUndefined(answer)
+      return response?._tag === "LineBreak" && response.holds ? "\n" as const : "\r\n" as const
+    }),
+    Effect.orElseSucceed(() => "\r\n" as const)
+  )
 
 /**
  * Lightweight stray-document pointer guard arm script. Runs in the document's utility world (or main world where the

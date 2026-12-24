@@ -2597,6 +2597,14 @@ editor would get nothing from `fill`; typing each character as a key, which send
 not to, loses the text when a page cancels a `keydown`, and runs a `beforeinput` handler once per character; and
 refusing `insertText` on those backends, which breaks callers for a gap Strider can fill.
 
+CDP's `Input.insertText` takes text that is exactly `"\n"` as pressing Enter, which submits an input's form and leaves
+its value as it was. So Chromium is sent `"\n"` only where the focus is seen to hold line breaks (a `textarea`, editable
+content, a design-mode document, or an element with an `EditContext`), and `"\r\n"`, the same line break taken as text,
+everywhere else, including where the focus can't be seen or asked: that never submits a form. Rejected: `"\r\n"`
+everywhere, since editors read `beforeinput`'s `data` and some handle `"\n"` specially, and a `plaintext-only` element's
+content changes; and pressing Delete, as an empty fill does, which sends the page key events that only an empty value
+should.
+
 A `fill` checks that it went in, since no backend's answer says: CDP's command answers the same wherever the text went,
 WebKit's editing command answers `true` when a `beforeinput` handler left it nowhere to go, and no backend says whether
 the Delete key of an empty fill deleted anything. A fill with text fails only when the element is unchanged and doesn't
