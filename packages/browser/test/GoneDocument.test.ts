@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest"
-import { Browser, Deadline, Target } from "@usestrider/browser"
+import { Browser, Deadline, type Dialog, Target } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
@@ -24,6 +24,8 @@ const harness = Effect.fnUntraced(function*() {
     /** Calls to the adapter's `realm`, `evaluate` and `contentFrame` for the operation under test. */
     calls: 0,
     reported: (_document: Target.DocumentId): Reported => undefined,
+    beforeGone: Effect.void as Effect.Effect<void>,
+    focusChild: false,
     contentFrameGone: false,
     realm: undefined as string | undefined
   }
@@ -60,7 +62,7 @@ const harness = Effect.fnUntraced(function*() {
               return Effect.sleep("1 millis").pipe(
                 Effect.andThen(
                   state.reported(document) === "document"
-                    ? gone({ _tag: "Document", id: document })
+                    ? Effect.andThen(state.beforeGone, gone({ _tag: "Document", id: document }))
                     : Effect.succeed(id)
                 )
               )
@@ -74,6 +76,22 @@ const harness = Effect.fnUntraced(function*() {
               const document = documents.get(realm)!
               if (state.reported(document) === "sameRealm") {
                 return Effect.andThen(Effect.sleep("1 millis"), gone({ _tag: "Realm", id: realm }))
+              }
+              if (state.focusChild && document !== childDocument) {
+                if (call.functionDeclaration === Engine.element) {
+                  return Effect.succeed(
+                    {
+                      _tag: "Value",
+                      value: { type: "node", node: { document, binding: "iframe" as never } }
+                    } as const
+                  )
+                }
+                return Effect.succeed(
+                  {
+                    _tag: "Value",
+                    value: { type: "string", value: JSON.stringify({ _tag: "InFrame", index: 0 }) }
+                  } as const
+                )
               }
               if (call.functionDeclaration === Engine.element) {
                 const inner = document === childDocument
@@ -115,7 +133,7 @@ const harness = Effect.fnUntraced(function*() {
     )
   })
   const context = yield* Layer.build(layer)
-  const page = yield* Effect.provide(Browser.newPage(), context)
+  const page = yield* Effect.provide(Browser.newPage({ dialogs: "leaveOpen" }), context)
   const { entry, runtime } = Handles.page(page)
   const current = (navigable: Target.NavigableId) => Effect.map(runtime.model.documentOf(navigable), Option.getOrThrow)
 
@@ -189,7 +207,7 @@ const harness = Effect.fnUntraced(function*() {
     })
   })
   state.calls = 0
-  return { state, page, entry, runtime, childFrame, current, replace, close, addRealm, download, context }
+  return { sink, state, page, entry, runtime, childFrame, current, replace, close, addRealm, download, context }
 })
 
 const capabilities = () =>
@@ -301,7 +319,12 @@ for (const loop of loops) {
       yield* goneNow(h, loop)
       yield* h.close.pipe(Effect.delay("50 millis"), Effect.forkScoped)
       const failure = failureOf(yield* run(loop, h))
-      assert.strictEqual(failure._tag === "Gone" ? failure.error._tag : failure._tag, "TargetGone")
+      const error = failure._tag === "Gone" ? failure.error : failure
+      assert.strictEqual(error._tag, "TargetGone")
+      if (loop.name === "frame.evaluate") {
+        assert.deepStrictEqual(error.target, { _tag: "Frame", id: h.childFrame })
+        assert.deepStrictEqual(error.reason, new Target.PageClosed({ by: "command" }))
+      }
     }))
 }
 
@@ -350,4 +373,58 @@ test("a locator waits while the iframe's content frame is reported gone", (h) =>
   Effect.gen(function*() {
     h.state.contentFrameGone = true
     assertBounded(h, yield* run(loops[4]!, h))
+  }))
+
+test("a realm added before the adapter returns Gone is already a change", (h) =>
+  Effect.gen(function*() {
+    h.state.reported = () => "document"
+    h.state.beforeGone = Effect.andThen(
+      h.addRealm(h.page.id),
+      Effect.sync(() => {
+        h.state.reported = () => undefined
+      })
+    )
+    assert.strictEqual((yield* run(loops[0]!, h))._tag, "Success")
+    assert.strictEqual(h.state.calls, 5)
+  }))
+
+test("insertText follows focus again after the child gains a realm during lookup", (h) =>
+  Effect.gen(function*() {
+    h.state.focusChild = true
+    const child = yield* h.current(h.childFrame)
+    h.state.reported = (document) => document === child ? "document" : undefined
+    let refused = false
+    h.state.beforeGone = Effect.andThen(
+      h.addRealm(h.childFrame),
+      Effect.sync(() => {
+        refused = true
+        h.state.reported = () => undefined
+      })
+    )
+    assert.strictEqual(yield* loops[2]!.run(h).pipe(Deadline.within("400 millis")), "inserted")
+    assert.isTrue(refused)
+  }))
+
+test("an undecided dialog ends the wait for a replacement document", (h) =>
+  Effect.gen(function*() {
+    const loop = loops[1]!
+    yield* goneNow(h, loop)
+    const prompt = h.sink({
+      _tag: "ObligationOpened",
+      obligation: "ob-1" as Adapter.ObligationId,
+      subject: {
+        _tag: "Prompt",
+        page: h.page.id,
+        prompt: "prompt-1" as Dialog.PromptId,
+        kind: "beforeunload",
+        message: "Leave?",
+        defaultValue: ""
+      }
+    })
+    const scope = yield* Effect.scope
+    h.state.beforeGone = prompt.pipe(Effect.delay("30 millis"), Effect.forkIn(scope), Effect.asVoid)
+    const error = failureOf(yield* run(loop, h))
+    assert.strictEqual(error._tag, "PageError")
+    assert.strictEqual(error.reason._tag, "PromptBlocking")
+    assert.strictEqual(h.state.calls, 1)
   }))
