@@ -1,9 +1,9 @@
-import { spawnSync } from "node:child_process"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import * as Recordings from "../src/recordings.ts"
+import { spawnBin } from "./spawnBin.ts"
 
 let directory: string
 beforeEach(() => {
@@ -93,24 +93,14 @@ it("skips an unpinned recording without credentials before the first manifest up
 it("does not preserve bucket credentials in scenario output artifacts", () => {
   const output = path.join(directory, "output")
   // An unknown scenario exits after writing startup metadata, before launching any browser or fetching recordings.
-  const child = spawnSync(process.execPath, [
-    path.join(import.meta.dirname, "../src/bin.ts"),
-    "--only",
-    "no-such-scenario",
-    "--output",
-    output
-  ], {
-    env: {
-      STRIDER_ENVIRONMENT: "nix-integration",
-      STRIDER_CHROMIUM: process.execPath,
-      STRIDER_FFMPEG: process.execPath,
-      STRIDER_RECORDINGS_ACCOUNT_ID: "test-account",
-      STRIDER_RECORDINGS_BUCKET: "test-bucket",
-      STRIDER_RECORDINGS_ACCESS_KEY_ID: "test-access-key",
-      STRIDER_RECORDINGS_SECRET_ACCESS_KEY: "test-secret-key"
-    },
-    encoding: "utf8",
-    timeout: 15_000
+  const child = spawnBin(["--only", "no-such-scenario", "--output", output], {
+    STRIDER_ENVIRONMENT: "nix-integration",
+    STRIDER_CHROMIUM: process.execPath,
+    STRIDER_FFMPEG: process.execPath,
+    STRIDER_RECORDINGS_ACCOUNT_ID: "test-account",
+    STRIDER_RECORDINGS_BUCKET: "test-bucket",
+    STRIDER_RECORDINGS_ACCESS_KEY_ID: "test-access-key",
+    STRIDER_RECORDINGS_SECRET_ACCESS_KEY: "test-secret-key"
   })
   expect(child.stderr).toContain("Unknown scenarios: no-such-scenario")
   const metadata = fs.readFileSync(path.join(output, "start.json"), "utf8")

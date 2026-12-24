@@ -662,6 +662,8 @@ export interface DocumentState {
   readonly url: Url.Url
   readonly readiness: "loading" | "interactive" | "complete"
   readonly generation: number
+  /** The model's `realmStamp` when a window realm of the document was last added or removed; 0 while none was. */
+  readonly realms: number
 }
 
 export interface DocumentEntry {
@@ -759,6 +761,8 @@ export interface Model {
   readonly document: (id: Target.DocumentId) => Option.Option<DocumentEntry>
   /** A page's or a frame's current document; `None` until one commits, and once it is gone. */
   readonly documentOf: (navigable: Target.NavigableId) => Effect.Effect<Option.Option<Target.DocumentId>>
+  /** Counts the window realms added and removed, so a reader can tell which documents' realms changed since. */
+  readonly realmStamp: () => number
   /** The response of a navigation request, by hop. */
   readonly response: (hop: NetworkRequest.HopId) => Option.Option<NetworkResponse.NetworkResponse>
   /** A hop the model still keeps, by id: its request, its response so far, and its end. */
@@ -887,6 +891,8 @@ export interface Model {
    */
   readonly remove: (context: ContextEntry) => Effect.Effect<void>
   readonly removedWith: (context: ContextEntry, scope: Scope.Scope, removes: () => boolean) => void
+  /** Runs a page's cleanup, waiting for it unless the page is closing and may hold its answer (`ownership.ts`). */
+  readonly inPage: Ownership.Ownership["inPage"]
   /** Moves a page's ownership to `to`, which then releases it (CONCEPTS.md §3, transfers). */
   readonly transfer: (page: Target.NavigableId, to: Scope.Scope) => Effect.Effect<void>
 }
@@ -933,6 +939,10 @@ export const make = Effect.fnUntraced(function*() {
             Effect.onError(() => fold.sink({ _tag: "UserContextReleased", context: id }))
           )
       })
+      connected.closingPages?.((id) => {
+        const page = fold.page(id)
+        return Option.isSome(page) && ownership.isClosing(page.value)
+      })
       yield* ownership.attach(connected, bounded.claims)
       yield* connected.closed.pipe(
         // An explicit close keeps its reason. A launched adapter classifies its process before reporting the loss.
@@ -970,6 +980,7 @@ export const make = Effect.fnUntraced(function*() {
         page: fold.page,
         document: fold.document,
         documentOf: fold.documentOf,
+        realmStamp: fold.realmStamp,
         response: fold.response,
         hop: fold.hop,
         issuedHop: fold.issuedHop,
@@ -1000,6 +1011,7 @@ export const make = Effect.fnUntraced(function*() {
         closeApart: ownership.closeApart,
         remove: ownership.remove,
         removedWith: ownership.removedWith,
+        inPage: ownership.inPage,
         transfer: (page, to) =>
           Effect.suspend(() => {
             const entry = fold.page(page)

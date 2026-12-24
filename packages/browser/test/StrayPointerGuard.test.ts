@@ -785,11 +785,30 @@ describe("multi-document pointer guard", () => {
         return 1
       }
     }
+    const observers = new Set<() => void>()
+    class FakeMutationObserver {
+      constructor(readonly callback: () => void) {}
+      observe() {
+        observers.add(this.callback)
+      }
+      disconnect() {
+        observers.delete(this.callback)
+      }
+    }
     const fakeGlobal: Record<PropertyKey, any> = {}
-    const arm = new Function("globalThis", "window", "Node", `return (${Runtime.strayPointerGuardArm})`)(
+    const arm = new Function(
+      "globalThis",
+      "window",
+      "Node",
+      "MutationObserver",
+      "document",
+      `return (${Runtime.strayPointerGuardArm})`
+    )(
       fakeGlobal,
       fakeWindow,
-      FakeElement
+      FakeElement,
+      FakeMutationObserver,
+      {}
     ) as (scope: string, seq: number) => void
     const disarm = new Function("globalThis", "window", "Node", `return (${Runtime.strayPointerGuardDisarm})`)(
       fakeGlobal,
@@ -862,6 +881,16 @@ describe("multi-document pointer guard", () => {
     assert.deepStrictEqual(dispatch("touchstart", true, {}), { prevented: true, stopped: true })
     assert.strictEqual(disarm(scopeA, 85), "another document")
     assert.strictEqual(countListeners(), 0)
+
+    // 7. A replaced document, which `document.open()` does along with removing the window's listeners, gets the guard
+    // back, and disarming stops watching it.
+    arm(scopeA, 86)
+    listeners.clear()
+    for (const changed of observers) changed()
+    assert.strictEqual(countListeners(), 10)
+    assert.isNull(disarm(scopeA, 86))
+    assert.strictEqual(countListeners(), 0)
+    assert.strictEqual(observers.size, 0)
 
     // A call still in flight can arrive after other interrupted actions have also requested cleanup.
     arm(scopeA, 2)

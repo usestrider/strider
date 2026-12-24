@@ -12,7 +12,8 @@ const invoke = (...args: ReadonlyArray<string>) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "strider-help-"))
   try {
     const started = performance.now()
-    const result = spawnSync(process.execPath, [bin, ...args], {
+    // A failed command ends by process.exit(), which can deadlock on Node's background threads (nodejs/node#64274)
+    const result = spawnSync(process.execPath, ["--single-threaded", bin, ...args], {
       encoding: "utf8",
       timeout: 10_000,
       env: {

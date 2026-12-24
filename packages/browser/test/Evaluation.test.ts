@@ -330,7 +330,7 @@ describe("evaluateIn unsent realm retry", () => {
 })
 
 describe("Evaluation argument reconstruction", () => {
-  for (const builtin of ["Uint8Array", "Blob"] as const) {
+  for (const builtin of ["Uint8Array", "Blob", "Date"] as const) {
     it(`keeps ordinary evaluation working when reading ${builtin} throws an unprintable value`, () => {
       const result = runInNewContext(`(() => {
         Object.defineProperty(globalThis, ${JSON.stringify(builtin)}, {
@@ -342,6 +342,81 @@ describe("Evaluation argument reconstruction", () => {
       assert.include(result, "\"value\":42")
     })
   }
+
+  it("reads Date once when installing the WebKit helper on an attached page", () => {
+    const reads = runInNewContext(`(() => {
+      const original = Date
+      let reads = 0
+      Object.defineProperty(globalThis, "Date", {
+        get() {
+          reads++
+          return original
+        }
+      })
+      const helper = ${Utility.source}
+      const date = { type: "date", value: "2030-01-02T03:04:05.000Z" }
+      helper.run((value) => value, ["v"], [date], "value", false)
+      return reads
+    })()`)
+    assert.strictEqual(reads, 1)
+  })
+
+  for (const builtin of ["Date", "BigInt", "ArrayBuffer", "Map"] as const) {
+    it(`keeps the other constructors when reading ${builtin} throws`, () => {
+      const kept = runInNewContext(`
+        Object.defineProperty(globalThis, ${JSON.stringify(builtin)}, {
+          get() { throw new Error("no") }
+        });
+        ${Engine.keepConstructors}
+        const kept = globalThis[Symbol.for("@usestrider/browser/constructors")]
+        ;[${JSON.stringify(builtin)} in kept, typeof kept.Set, typeof kept.Promise]
+      `)
+      assert.deepStrictEqual([...kept], [false, "function", "function"])
+    })
+  }
+
+  it("passes dates to a page that subclasses Date before the WebKit helper is installed", () => {
+    const instance = runInNewContext(`(() => {
+      ${Engine.keepConstructors}
+      globalThis.Date = class extends Date {}
+      const helper = ${Utility.source}
+      const date = { type: "date", value: "2030-01-02T03:04:05.000Z" }
+      return helper.run((value) => value instanceof Date, ["v"], [date], "handle", false)
+    })()`)
+    assert.isTrue(instance)
+  })
+
+  it("names Date when the helper cannot serialize a date from another window without it", () => {
+    const helper = runInNewContext(Utility.source, { Date: undefined })
+    assert.strictEqual(helper.run(() => 42, [], [], "handle", false), 42)
+    assert.throws(() => helper.run(() => new Date(1234), [], [], "value", false), /Date/)
+  })
+
+  for (
+    const { name, argument } of [
+      { name: "Date", argument: { type: "date", value: "2030-01-02T03:04:05.000Z" } },
+      { name: "BigInt", argument: { type: "bigint", value: "42" } }
+    ]
+  ) {
+    it(`names ${name} when the helper cannot decode an argument without it`, () => {
+      const helper = runInNewContext(Utility.source, { [name]: undefined })
+      assert.throws(
+        () => helper.run((value: unknown) => value, ["v"], [argument], "value", false),
+        new RegExp(`The page has no ${name}`)
+      )
+    })
+  }
+
+  it("passes dates to a page whose Date can't be read as the WebKit helper is installed", () => {
+    const year = runInNewContext(`(() => {
+      ${Engine.keepConstructors}
+      Object.defineProperty(globalThis, "Date", { get() { throw new Error("no") } })
+      const helper = ${Utility.source}
+      const date = { type: "date", value: "2030-01-02T03:04:05.000Z" }
+      return helper.run((value) => value.getUTCFullYear(), ["v"], [date], "handle", false)
+    })()`)
+    assert.strictEqual(year, 2030)
+  })
 
   it("runs, serializes and compiles staged functions where the page has no Map, Set or Promise", async () => {
     const [encoded, compiled, awaited] = runInNewContext(`(() => {

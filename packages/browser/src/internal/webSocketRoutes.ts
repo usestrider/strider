@@ -250,7 +250,9 @@ export const register = <E, R>(
       holder.users.delete(token)
       if (holder.users.size > 0) return Effect.void
       shared.delete(realm)
-      return adapter.releaseHandles([holder.handle])
+      const releasing = adapter.releaseHandles([holder.handle])
+      const owner = ownerPage(realm)
+      return owner === undefined ? releasing : Effect.asVoid(runtime.model.inPage(owner, releasing))
     }
     const unconfirmed = new Map<Target.RealmId, Array<Admission.Lease>>()
     type Incoming = {
@@ -1123,9 +1125,15 @@ export const register = <E, R>(
       const goneRealms = new Map<Target.RealmId, Target.CloseReason>()
       for (const realm of realms) {
         const state = realmStates.get(realm)
-        const result = yield* evaluate(realm, Shim.command(token, { type: "remove" }), state).pipe(Effect.exit)
-        if (Exit.isSuccess(result)) acknowledged.add(realm)
-        else if (Cause.hasInterruptsOnly(result.cause)) return yield* Effect.interrupt
+        const removal = evaluate(realm, Shim.command(token, { type: "remove" }), state)
+        const owner = state?.page ?? ownerPage(realm)
+        const result = yield* (owner === undefined
+          ? Effect.as(removal, false)
+          : runtime.model.inPage(owner, removal)).pipe(Effect.exit)
+        // Held by a closing page, the removal stays unconfirmed
+        if (Exit.isSuccess(result)) {
+          if (!result.value) acknowledged.add(realm)
+        } else if (Cause.hasInterruptsOnly(result.cause)) return yield* Effect.interrupt
         else {
           const error = Option.getOrUndefined(Exit.findErrorOption(result))
           if (Target.isTargetGone(error)) {

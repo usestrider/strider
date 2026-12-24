@@ -293,6 +293,95 @@ export const awaitNavigations = (
     })
   })
 
+/** A document, or its realm, that the browser answered is gone. */
+export interface ReportedGone {
+  readonly document: Target.DocumentId
+  readonly target: Target.Description
+}
+
+/**
+ * A followed step's answer that its loop goes again, with what the browser reported gone where that is why. It
+ * travels with the answer it came from, so a call that lost its race, or a cleanup, can't make the loop wait.
+ */
+export class Again {
+  readonly _tag = "Again"
+  readonly gone: ReportedGone | undefined
+  constructor(gone?: ReportedGone | undefined) {
+    this.gone = gone
+  }
+}
+
+/** What an adapter's failure says is gone, of a call about `document`. */
+export const reportedGone = (
+  document: Target.DocumentId,
+  error: Adapter.AdapterError | Deadline.Timeout
+): ReportedGone | undefined =>
+  !Deadline.isTimeout(error) && error.reason._tag === "Gone" ? { document, target: error.reason.target } : undefined
+
+const replacedHint = "The browser reported the document gone, and nothing replaced it"
+
+/**
+ * For a loop that follows a page to its next document. A browser can answer that a document is gone before the model
+ * hears of what replaced it, or where nothing does, so going again at once would only ask the same thing. Each call
+ * of the result begins a round, before its first call to the browser, and returns what the loop runs to go again,
+ * given what was reported gone. It returns once going again can
+ * differ: at once where nothing was reported gone, or a realm was reported for the first time, as a cached one may be
+ * old; else once, since the round began, the document stopped being its frame's, the page closed, a navigation
+ * started or ended, or a window realm of the document came or went. It waits until `at`, and a dialog nothing will
+ * decide fails it.
+ */
+export const followDocuments = (
+  runtime: Runtime,
+  page: Model.PageEntry,
+  at: MonotonicInstant.MonotonicInstant
+) => {
+  const realms = new Set<Target.RealmId>()
+  return () => {
+    const { navigating } = page.state.getUnsafe()
+    const stamp = runtime.model.realmStamp()
+    return (gone: ReportedGone | undefined): Effect.Effect<void, SendFailure> =>
+      Effect.suspend(() => {
+        if (gone === undefined) return Effect.void
+        const { document, target } = gone
+        if (target._tag === "Realm" && !realms.has(target.id)) {
+          realms.add(target.id)
+          return Effect.void
+        }
+        const entry = runtime.model.document(document)
+        if (Option.isNone(entry)) return Effect.void
+        const { navigable } = entry.value
+        const moved = (state: Model.PageState) =>
+          state.status._tag !== "Open" || state.navigating !== navigating ||
+          (navigable === page.id
+            ? state.status.document.id !== document
+            : !state.frames.some((frame) =>
+              frame.id === navigable && Option.getOrUndefined(frame.document) === document
+            ))
+        const changed = Effect.raceFirst(
+          page.state.changes.pipe(Stream.filter(moved), Stream.runHead),
+          entry.value.state.changes.pipe(Stream.filter((state) => state.realms > stamp), Stream.runHead)
+        )
+        return Effect.flatMap(Operation.current, (record) => {
+          const note = () => {
+            if (Option.isSome(record)) record.value.noteUnanswered(Option.some(replacedHint))
+          }
+          return Effect.raceFirst(changed.pipe(BrowserClock.until(at)), promptBlocked(page)).pipe(
+            Effect.onInterrupt(() =>
+              Effect.sync(() => {
+                if (Option.isSome(record) && record.value.left() <= 0) note()
+              })
+            ),
+            Effect.flatMap((woke) => {
+              if (Option.isSome(woke)) return Effect.void
+              note()
+              return Effect.fail<SendFailure>({ _tag: "Deadline", hint: replacedHint })
+            })
+          )
+        })
+      })
+  }
+}
+
 /** A page's open state, waiting while it is still opening; a closed page is gone. */
 export const openState = (page: Model.PageEntry, id: Diagnostics.OperationId) =>
   page.state.changes.pipe(
@@ -520,7 +609,7 @@ const callInDocument = Effect.fnUntraced(function*(
   replay = true,
   prepareRealm: Effect.Effect<Target.RealmId, Adapter.AdapterError | Deadline.Timeout> = engineRealm(runtime, document),
   // Called when the realm or document was gone, so `None` is not the engine's own `missing`
-  onGone?: () => void,
+  onGone?: (gone: ReportedGone) => void,
   // Whether this call applies an action's input, which a trace captures the action phase of just before it is sent
   input = false,
   // Whether the call runs as a user gesture, as an action's round that moves the focus does
@@ -550,7 +639,7 @@ const callInDocument = Effect.fnUntraced(function*(
     Effect.map(Option.some),
     Effect.catch((error: Adapter.AdapterError | Deadline.Timeout) => {
       if (isMoved(error)) {
-        onGone?.()
+        onGone?.(reportedGone(document, error)!)
         const unsent = !Deadline.isTimeout(error) && error.unsent === true
         return Cache.invalidate(runtime.engineRealms, document).pipe(
           Effect.andThen(
@@ -690,7 +779,8 @@ export const elementIn = (
   /** The iframes entered on the way to `document`, whose visibility its lookup judges by. */
   hops: ReadonlyArray<Hop> | undefined,
   /** Answer the control the element stands for, as a form action acts on: a label's control. */
-  control = false
+  control = false,
+  onGone?: (gone: ReportedGone) => void
 ): Effect.Effect<Option.Option<Element>, SendFailure> =>
   callInDocument(
     runtime,
@@ -709,7 +799,7 @@ export const elementIn = (
     frame?.identify === true ? true : undefined,
     true,
     engineRealm(runtime, document),
-    undefined,
+    onGone,
     false,
     false,
     false
@@ -897,7 +987,7 @@ const route = (
   at: MonotonicInstant.MonotonicInstant,
   validationSteps: ReadonlyArray<Engine.Step>,
   waitForNavigation = true
-): Effect.Effect<Option.Option<Route | Navigating>, SendFailure> =>
+): Effect.Effect<Route | Navigating | Again, SendFailure> =>
   Effect.gen(function*() {
     let document = top
     const hops: Array<Hop> = []
@@ -910,7 +1000,7 @@ const route = (
       const currentFrame = hops.at(-1)?.frame ?? page.id
       if (part[0]?._tag === "AnyFrame") {
         steps = part.slice(1)
-        if (navigatingNow(currentFrame)) return Option.some<Navigating>({ _tag: "Navigating", frame: currentFrame })
+        if (navigatingNow(currentFrame)) return { _tag: "Navigating", frame: currentFrame }
         const found = yield* Effect.raceFirst(
           Effect.map(
             search(runtime, page, document, steps, id, [...hops]),
@@ -920,31 +1010,30 @@ const route = (
         )
         if (found._tag === "Navigating") {
           return waitForNavigation
-            ? Option.none()
-            : Option.some<Navigating>({ _tag: "Navigating", frame: currentFrame })
+            ? new Again()
+            : { _tag: "Navigating", frame: currentFrame }
         }
-        if (navigatingNow(currentFrame)) return Option.some<Navigating>({ _tag: "Navigating", frame: currentFrame })
+        if (navigatingNow(currentFrame)) return { _tag: "Navigating", frame: currentFrame }
         if (found.value._tag !== "One") {
           const routed = { document, hops }
-          return Option.some<Route>(
-            found.value._tag === "None"
-              ? { _tag: "Missing", routed }
-              : { _tag: "Answer", routed, response: found.value.response }
-          )
+          return found.value._tag === "None"
+            ? { _tag: "Missing", routed }
+            : { _tag: "Answer", routed, response: found.value.response }
         }
         // The search's hops begin with those entered already
         hops.splice(0, hops.length, ...found.value.hops)
         document = found.value.document
         const enteredFrame = hops.at(-1)?.frame ?? page.id
-        if (navigatingNow(enteredFrame)) return Option.some<Navigating>({ _tag: "Navigating", frame: enteredFrame })
+        if (navigatingNow(enteredFrame)) return { _tag: "Navigating", frame: enteredFrame }
       }
       if (index === frames.length) break
       const frameHere = hops.at(-1)?.frame ?? page.id
       const stale = replaced(document, steps)
       if (Option.isSome(stale)) {
-        return Option.some<Route>({ _tag: "Answer", routed: { document, hops }, response: stale.value })
+        return { _tag: "Answer", routed: { document, hops }, response: stale.value }
       }
-      if (navigatingNow(frameHere)) return Option.some<Navigating>({ _tag: "Navigating", frame: frameHere })
+      if (navigatingNow(frameHere)) return { _tag: "Navigating", frame: frameHere }
+      let elementGone: ReportedGone | undefined
       const found = yield* Effect.raceFirst(
         Effect.map(
           elementIn(
@@ -957,49 +1046,49 @@ const route = (
               ...(hops.length === 0 ? { validationSteps } : {})
             },
             id,
-            hops
+            hops,
+            false,
+            (gone) => elementGone = gone
           ),
-          (value) => ({ _tag: "Element" as const, value })
+          (value) => ({ _tag: "Element" as const, value, gone: elementGone })
         ),
         Effect.as(navigationPending(page, frameHere), { _tag: "Navigating" as const })
       )
       if (found._tag === "Navigating") {
-        return waitForNavigation ? Option.none() : Option.some<Navigating>({ _tag: "Navigating", frame: frameHere })
+        return waitForNavigation ? new Again() : { _tag: "Navigating", frame: frameHere }
       }
-      if (navigatingNow(frameHere)) return Option.some<Navigating>({ _tag: "Navigating", frame: frameHere })
+      if (navigatingNow(frameHere)) return { _tag: "Navigating", frame: frameHere }
       if (Option.isNone(found.value)) {
-        return Option.none()
+        return new Again(found.gone)
       }
       const routed = { document, hops }
       const element = found.value.value
       if (element._tag === "Response") {
         const response = element.response
-        return Option.some<Route>(
-          response._tag === "NoMatch" ? { _tag: "Missing", routed } : { _tag: "Answer", routed, response }
-        )
+        return response._tag === "NoMatch" ? { _tag: "Missing", routed } : { _tag: "Answer", routed, response }
       }
       const frame = yield* Effect.raceFirst(
         runtime.model.adapter.contentFrame(element.node).pipe(
           Effect.map((value) => ({ _tag: "Frame" as const, value })),
           Effect.catch((error) =>
             isMoved(error)
-              ? Effect.succeed({ _tag: "Moved" as const })
+              ? Effect.succeed(new Again(reportedGone(document, error)))
               : Effect.fail(fromAdapter(error, id, runtime.backend))
           )
         ),
         Effect.as(navigationPending(page, frameHere), { _tag: "Navigating" as const })
       )
       if (frame._tag === "Navigating") {
-        return waitForNavigation ? Option.none() : Option.some<Navigating>({ _tag: "Navigating", frame: frameHere })
+        return waitForNavigation ? new Again() : { _tag: "Navigating", frame: frameHere }
       }
-      if (navigatingNow(frameHere)) return Option.some<Navigating>({ _tag: "Navigating", frame: frameHere })
-      if (frame._tag === "Moved") return Option.none()
-      if (Option.isNone(frame.value)) return Option.some<Route>({ _tag: "Missing", routed })
+      if (navigatingNow(frameHere)) return { _tag: "Navigating", frame: frameHere }
+      if (frame._tag === "Again") return frame
+      if (Option.isNone(frame.value)) return { _tag: "Missing", routed }
       const childFrame = frame.value.value
       if (waitForNavigation) {
         yield* awaitNavigations(page, childFrame, id, at)
       } else if (pendingNavigation(page.state.getUnsafe(), page.id, childFrame) !== undefined) {
-        return Option.some<Navigating>({ _tag: "Navigating", frame: childFrame })
+        return { _tag: "Navigating", frame: childFrame }
       }
       const currentTop = page.state.getUnsafe()
       if (
@@ -1008,31 +1097,31 @@ const route = (
         Option.isNone(runtime.model.document(document))
       ) {
         return !waitForNavigation && pendingNavigation(currentTop, page.id, childFrame) !== undefined
-          ? Option.some<Navigating>({ _tag: "Navigating", frame: childFrame })
-          : Option.none()
+          ? { _tag: "Navigating", frame: childFrame }
+          : new Again()
       }
       const next = yield* runtime.model.documentOf(childFrame)
       if (Option.isNone(next)) {
         return navigatingNow(childFrame)
-          ? Option.some<Navigating>({ _tag: "Navigating", frame: childFrame })
-          : Option.some<Route>({ _tag: "Missing", routed })
+          ? { _tag: "Navigating", frame: childFrame }
+          : { _tag: "Missing", routed }
       }
       const identity = element.identity
       const shown = element.shown
       if (identity === undefined || identity === null || shown === undefined) {
-        return Option.some<Route>({ _tag: "Missing", routed })
+        return { _tag: "Missing", routed }
       }
       hops.push({ document, steps, frame: childFrame, identity, shown })
       document = next.value
     }
     const targetFrame = hops.at(-1)?.frame ?? page.id
-    if (navigatingNow(targetFrame)) return Option.some<Navigating>({ _tag: "Navigating", frame: targetFrame })
-    return Option.some<Route>({ _tag: "Entered", routed: { document, hops } })
+    if (navigatingNow(targetFrame)) return { _tag: "Navigating", frame: targetFrame }
+    return { _tag: "Entered", routed: { document, hops } }
   })
 
 /**
  * Goes where a locator's steps lead, again whenever a document on the way ends, until `at`: `answer` is given
- * the route and returns `None` to go again. When `waitForNavigation` is `false`, returns `Navigating` immediately
+ * the route and returns `Again` to go again. When `waitForNavigation` is `false`, returns `Navigating` immediately
  * instead of entering `awaitNavigations`.
  */
 const routingOrNavigating = <A, E = never, R = never>(
@@ -1045,11 +1134,12 @@ const routingOrNavigating = <A, E = never, R = never>(
   answer: (
     route: Route,
     last: ReadonlyArray<Engine.Step>
-  ) => Effect.Effect<Option.Option<A | Navigating>, SendFailure | E, R>,
+  ) => Effect.Effect<A | Navigating | Again, SendFailure | E, R>,
   waitForNavigation: boolean
 ): Effect.Effect<A | Navigating, SendFailure | E, R> =>
   Effect.gen(function*() {
     const { frames, last } = split(steps)
+    const follow = followDocuments(runtime, page, at)
     while (true) {
       if (waitForNavigation) {
         yield* awaitNavigations(page, page.id, id, at)
@@ -1079,6 +1169,7 @@ const routingOrNavigating = <A, E = never, R = never>(
       if (!waitForNavigation && pendingNavigation(page.state.getUnsafe(), page.id, page.id) !== undefined) {
         return { _tag: "Navigating", frame: page.id } as const
       }
+      const again = follow()
       const routed = yield* route(
         runtime,
         page,
@@ -1090,16 +1181,20 @@ const routingOrNavigating = <A, E = never, R = never>(
         steps,
         waitForNavigation
       )
-      if (Option.isNone(routed)) continue
-      if (routed.value._tag === "Navigating") return routed.value
-      const answered = yield* answer(routed.value, last)
-      if (Option.isSome(answered)) return answered.value
+      if (routed._tag === "Again") {
+        yield* again(routed.gone)
+        continue
+      }
+      if (routed._tag === "Navigating") return routed
+      const answered = yield* answer(routed, last)
+      if (!(answered instanceof Again)) return answered
+      yield* again(answered.gone)
     }
   })
 
 /**
  * Goes where a locator's steps lead, again whenever a document on the way ends, until `at`: `answer` is given
- * the route and returns `None` to go again.
+ * the route and returns `Again` to go again.
  */
 const routing = <A, E = never, R = never>(
   runtime: Runtime,
@@ -1108,7 +1203,7 @@ const routing = <A, E = never, R = never>(
   scroll: boolean,
   id: Diagnostics.OperationId,
   at: MonotonicInstant.MonotonicInstant,
-  answer: (route: Route, last: ReadonlyArray<Engine.Step>) => Effect.Effect<Option.Option<A>, SendFailure | E, R>
+  answer: (route: Route, last: ReadonlyArray<Engine.Step>) => Effect.Effect<A | Again, SendFailure | E, R>
 ): Effect.Effect<A, SendFailure | E, R> =>
   Effect.flatMap(
     routingOrNavigating(
@@ -1118,7 +1213,11 @@ const routing = <A, E = never, R = never>(
       scroll,
       id,
       at,
-      (routed, last) => Effect.map(answer(routed, last), Option.map((value) => ({ _tag: "Value" as const, value }))),
+      (routed, last) =>
+        Effect.map(
+          answer(routed, last),
+          (value) => value instanceof Again ? value : { _tag: "Value" as const, value }
+        ),
       true
     ),
     (result) =>
@@ -1145,13 +1244,13 @@ export const frameAt = (
 > =>
   routing(runtime, page, steps, false, id, at, (route) => {
     const last = route.routed.hops.at(-1)
-    return Effect.succeed(Option.some(
+    return Effect.succeed(
       route._tag === "Answer"
         ? { _tag: "Answer" as const, response: route.response }
         : route._tag === "Entered" && last !== undefined
         ? { _tag: "Entered" as const, frame: last.frame }
         : { _tag: "Missing" as const }
-    ))
+    )
   })
 
 /** What the engine answered, and where. */
@@ -1187,30 +1286,39 @@ const prepareRound = Effect.fnUntraced(function*(
       if (!waitForNavigation && pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
         return { _tag: "Navigating", frame: targetFrame } as const
       }
+      let hopGone: ReportedGone | undefined
       const answer = yield* Effect.raceFirst(
         Effect.map(
-          sendToDocument(runtime, page, hop.document, {
-            op: "frame",
-            steps: hop.steps,
-            scroll: request.checks.inViewport,
-            visible: request.checks.visible,
-            cap: request.cap,
-            point: null,
-            identity: hop.identity,
-            ...(clip === undefined ? {} : { clip }),
-            ...shownAt(routed.hops, index)
-          }, id),
-          (value) => ({ _tag: "Answer" as const, value })
+          sendToDocument(
+            runtime,
+            page,
+            hop.document,
+            {
+              op: "frame",
+              steps: hop.steps,
+              scroll: request.checks.inViewport,
+              visible: request.checks.visible,
+              cap: request.cap,
+              point: null,
+              identity: hop.identity,
+              ...(clip === undefined ? {} : { clip }),
+              ...shownAt(routed.hops, index)
+            },
+            id,
+            true,
+            (gone) => hopGone = gone
+          ),
+          (value) => ({ _tag: "Answer" as const, value, gone: hopGone })
         ),
         Effect.as(navigationPending(page, targetFrame), { _tag: "Navigating" as const })
       )
       if (answer._tag === "Navigating") {
-        return waitForNavigation ? { _tag: "Moved" } as const : { _tag: "Navigating", frame: targetFrame } as const
+        return waitForNavigation ? new Again() : { _tag: "Navigating", frame: targetFrame } as const
       }
       if (Option.isNone(answer.value)) {
         return !waitForNavigation && pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined
           ? { _tag: "Navigating", frame: targetFrame } as const
-          : { _tag: "Moved" } as const
+          : new Again(answer.gone)
       }
       if (answer.value.value._tag === "NoMatch") {
         return {
@@ -1231,8 +1339,8 @@ const prepareRound = Effect.fnUntraced(function*(
         return { _tag: "Answer", answer: { response: answer.value.value, routed } } as const
       }
       // Steps that find another iframe than the route's would read another frame's geometry: route again
-      if (answer.value.value.held !== true) return { _tag: "Moved" } as const
-      if (unavailable(answer.value.value.shown)) return { _tag: "Moved" } as const
+      if (answer.value.value.held !== true) return new Again()
+      if (unavailable(answer.value.value.shown)) return new Again()
       if (answer.value.value.scrolled) {
         return {
           _tag: "Answer",
@@ -1271,7 +1379,7 @@ const prepareApplyingRealm = Effect.fnUntraced(function*(
 ): Effect.fn.Return<
   | { readonly _tag: "Realm"; readonly realm: Target.RealmId }
   | { readonly _tag: "Navigating"; readonly frame: Target.NavigableId }
-  | { readonly _tag: "Moved" },
+  | Again,
   SendFailure
 > {
   if (pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
@@ -1283,7 +1391,7 @@ const prepareApplyingRealm = Effect.fnUntraced(function*(
       Effect.catch((error: Adapter.AdapterError | Deadline.Timeout) => {
         if (isMoved(error)) {
           return Cache.invalidate(runtime.engineRealms, document).pipe(
-            Effect.as({ _tag: "Moved" as const })
+            Effect.as(new Again(reportedGone(document, error)))
           )
         }
         return Effect.fail(fromAdapter(error, id, runtime.backend))
@@ -1420,26 +1528,35 @@ const embeddingChanged = (
   cap: number,
   id: Diagnostics.OperationId
 ) =>
-  Effect.raceAllFirst(hops.map((hop, index) =>
-    sendToDocument(runtime, page, hop.document, {
-      op: "frameVisibility",
-      steps: hop.steps,
-      identity: hop.identity,
-      current: hop.shown,
-      cap,
-      token,
-      ...shownAt(hops, index)
-    }, id).pipe(
+  Effect.raceAllFirst(hops.map((hop, index) => {
+    let gone: ReportedGone | undefined
+    return sendToDocument(
+      runtime,
+      page,
+      hop.document,
+      {
+        op: "frameVisibility",
+        steps: hop.steps,
+        identity: hop.identity,
+        current: hop.shown,
+        cap,
+        token,
+        ...shownAt(hops, index)
+      },
+      id,
+      true,
+      (reported) => gone = reported
+    ).pipe(
       Effect.onExit((exit) =>
         Exit.isSuccess(exit) ? Effect.void : stopExpectationRound(runtime, hop.document, token, id)
       ),
       Effect.flatMap((answer) =>
         Option.isNone(answer) || (answer.value._tag === "FrameVisibility" && answer.value.changed)
-          ? Effect.succeed({ _tag: "EmbeddingChanged" as const })
+          ? Effect.succeed({ _tag: "EmbeddingChanged" as const, gone })
           : Effect.never
       )
     )
-  ))
+  }))
 
 /** Re-read the route after a passing child round, including the frame-selection steps and their filters. */
 const expectationRouteStillCurrent = Effect.fnUntraced(function*(
@@ -1449,19 +1566,19 @@ const expectationRouteStillCurrent = Effect.fnUntraced(function*(
   routed: Routed,
   id: Diagnostics.OperationId,
   at: MonotonicInstant.MonotonicInstant
-): Effect.fn.Return<boolean, SendFailure> {
-  if ((yield* BrowserClock.left(at)) <= 0) return false
+): Effect.fn.Return<true | Again, SendFailure> {
+  if ((yield* BrowserClock.left(at)) <= 0) return new Again()
   const top = page.state.getUnsafe().status
-  if (top._tag !== "Open") return false
+  if (top._tag !== "Open") return new Again()
   const again = yield* route(runtime, page, top.document.id, split(steps).frames, false, id, at, steps, false).pipe(
-    BrowserClock.until(at),
-    Effect.map(Option.flatten)
+    BrowserClock.until(at)
   )
-  if (Option.isNone(again) || again.value._tag !== "Entered") return false
+  if (Option.isSome(again) && again.value._tag === "Again") return again.value
+  if (Option.isNone(again) || again.value._tag !== "Entered") return new Again()
   const current = again.value.routed
   const state = page.state.getUnsafe()
   const target = state.frames.find((frame) => frame.id === routed.hops.at(-1)?.frame)
-  return state.status._tag === "Open" && state.status.document.id === top.document.id &&
+  const same = state.status._tag === "Open" && state.status.document.id === top.document.id &&
     target !== undefined && Option.contains(target.document, routed.document) &&
     pendingNavigation(state, page.id, target.id) === undefined &&
     current.document === routed.document && current.hops.length === routed.hops.length &&
@@ -1470,6 +1587,7 @@ const expectationRouteStillCurrent = Effect.fnUntraced(function*(
       return hop.document === prior.document && hop.frame === prior.frame && hop.identity === prior.identity &&
         hop.shown === prior.shown
     })
+  return same ? true : new Again()
 })
 
 const sendRoutedImpl = (
@@ -1491,19 +1609,23 @@ const sendRoutedImpl = (
       request.op === "act" && request.action._tag !== "Measure",
       id,
       at,
-      Effect.fnUntraced(function*(route: Route, last: ReadonlyArray<Engine.Step>) {
-        if (route._tag === "Answer") return Option.some({ response: route.response, routed: route.routed })
+      Effect.fnUntraced(function*(
+        route: Route,
+        last: ReadonlyArray<Engine.Step>
+      ): Effect.fn.Return<Answer | Navigating | Again, SendFailure> {
+        if (route._tag === "Answer") return { response: route.response, routed: route.routed }
         const routed = route.routed
         const stale = replaced(routed.document, last)
-        if (route._tag === "Entered" && Option.isSome(stale)) return Option.some({ response: stale.value, routed })
+        if (route._tag === "Entered" && Option.isSome(stale)) return { response: stale.value, routed }
         const prepared = yield* prepareRound(runtime, page, request, route, id, waitForNavigation)
-        if (prepared._tag === "Navigating") return Option.some(prepared)
-        if (prepared._tag === "Moved") return Option.none()
-        if (prepared._tag === "Answer") return Option.some(prepared.answer)
+        if (prepared._tag === "Navigating") return prepared
+        if (prepared._tag === "Again") return prepared
+        if (prepared._tag === "Answer") return prepared.answer
         const targetFrame = routed.hops.at(-1)?.frame ?? page.id
         if (!waitForNavigation && pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
-          return Option.some<Navigating>({ _tag: "Navigating", frame: targetFrame })
+          return { _tag: "Navigating", frame: targetFrame }
         }
+        let roundGone: ReportedGone | undefined
         const clip = prepared.clip
         const frameOrigin = prepared.frameOrigin
         const shown = frameShown(routed.hops)
@@ -1530,8 +1652,8 @@ const sendRoutedImpl = (
         let applyingRealm: Target.RealmId | undefined
         if (!directTitle && applying && !waitForNavigation) {
           const readyRealm = yield* prepareApplyingRealm(runtime, page, routed.document, targetFrame, id)
-          if (readyRealm._tag === "Navigating") return Option.some<Navigating>(readyRealm)
-          if (readyRealm._tag === "Moved") return Option.none()
+          if (readyRealm._tag === "Navigating") return readyRealm
+          if (readyRealm._tag === "Again") return readyRealm
           applyingRealm = readyRealm.realm
         }
         const guardedPoint = request.op === "act" && request.apply && !diagnosingBlockedFrame &&
@@ -1550,7 +1672,7 @@ const sendRoutedImpl = (
             undefined,
             true,
             runtime.model.adapter.realm(routed.document, utilityWorld),
-            undefined,
+            (gone) => roundGone = gone,
             false,
             false,
             false
@@ -1597,7 +1719,7 @@ const sendRoutedImpl = (
             undefined,
             !applying,
             applyingRealm !== undefined ? Effect.succeed(applyingRealm) : engineRealm(runtime, routed.document),
-            undefined,
+            (gone) => roundGone = gone,
             // A round that applies an action checks and applies it in one call
             applying,
             applying && Engine.focusesInRound(request.action)
@@ -1621,7 +1743,7 @@ const sendRoutedImpl = (
             )
           )
           : pending
-        const child = Effect.map(owned, (value) => ({ _tag: "Value" as const, value }))
+        const child = Effect.map(owned, (value) => ({ _tag: "Value" as const, value, gone: roundGone }))
         const round = watchEmbedding !== undefined && token !== undefined
           ? Effect.raceFirst(
             child,
@@ -1639,18 +1761,18 @@ const sendRoutedImpl = (
           )
           : round
         return yield* settled.pipe(
-          Effect.flatMap((outcome) => {
-            if (outcome._tag === "EmbeddingChanged") return Effect.succeedNone
+          Effect.flatMap((outcome): Effect.Effect<Answer | Navigating | Again, SendFailure> => {
+            if (outcome._tag === "EmbeddingChanged") return Effect.succeed(new Again(outcome.gone))
             if (outcome._tag === "Navigating") {
               return waitForNavigation
-                ? Effect.succeedNone
-                : Effect.succeedSome<Answer | Navigating>({ _tag: "Navigating", frame: targetFrame })
+                ? Effect.succeed(new Again())
+                : Effect.succeed<Answer | Navigating>({ _tag: "Navigating", frame: targetFrame })
             }
             return Option.match(outcome.value, {
               onNone: () =>
                 !waitForNavigation && pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined
-                  ? Effect.succeedSome<Answer | Navigating>({ _tag: "Navigating", frame: targetFrame })
-                  : Effect.succeedNone,
+                  ? Effect.succeed<Answer | Navigating>({ _tag: "Navigating", frame: targetFrame })
+                  : Effect.succeed(new Again(outcome.gone)),
               onSome: (value) =>
                 value.type === "string"
                   ? Effect.flatMap(
@@ -1659,10 +1781,17 @@ const sendRoutedImpl = (
                       // A child reply can win the race before an ancestor watch reports the same change.
                       if (
                         pendingChild && (filteredByVisibility || matcherUsesVisibility) &&
-                        response._tag === "Expected" && response.passed &&
-                        !(yield* expectationRouteStillCurrent(runtime, page, stepsOf(request), routed, id, at))
+                        response._tag === "Expected" && response.passed
                       ) {
-                        return Option.none<Answer | Navigating>()
+                        const still = yield* expectationRouteStillCurrent(
+                          runtime,
+                          page,
+                          stepsOf(request),
+                          routed,
+                          id,
+                          at
+                        )
+                        if (still !== true) return still
                       }
                       if (
                         blockingIndex !== undefined &&
@@ -1670,14 +1799,15 @@ const sendRoutedImpl = (
                         ((response._tag === "Expected" && !response.passed) || response._tag === "NotReady")
                       ) {
                         if (!waitForNavigation) {
-                          return Option.some<Answer | Navigating>({ response, routed })
+                          return { response, routed }
                         }
                         const leftCap = Math.min(waitCap, Math.max(0, yield* BrowserClock.left(at)))
                         if (leftCap <= 0) {
-                          return Option.some<Answer | Navigating>({ response, routed })
+                          return { response, routed }
                         }
                         const hop = routed.hops[blockingIndex]!
                         const hopFrame = blockingIndex === 0 ? page.id : routed.hops[blockingIndex - 1]!.frame
+                        let watchGone: ReportedGone | undefined
                         const watched = yield* Effect.raceFirst(
                           Effect.map(
                             sendToDocument(
@@ -1692,9 +1822,11 @@ const sendRoutedImpl = (
                                 cap: leftCap,
                                 ...shownAt(routed.hops, blockingIndex)
                               },
-                              id
+                              id,
+                              true,
+                              (gone) => watchGone = gone
                             ),
-                            (watchedValue) => ({ _tag: "Value" as const, value: watchedValue })
+                            (watchedValue) => ({ _tag: "Value" as const, value: watchedValue, gone: watchGone })
                           ),
                           Effect.as(
                             Effect.raceFirst(navigationPending(page, hopFrame), navigationPending(page, targetFrame)),
@@ -1706,10 +1838,10 @@ const sendRoutedImpl = (
                           Option.isNone(watched.value) ||
                           (watched.value.value._tag === "FrameVisibility" && watched.value.value.changed)
                         ) {
-                          return Option.none<Answer | Navigating>()
+                          return new Again(watched._tag === "Value" ? watched.gone : undefined)
                         }
                       }
-                      return Option.some<Answer | Navigating>({ response, routed })
+                      return { response, routed }
                     })
                   )
                   : Effect.die(new Error("The engine answered with something other than text"))
@@ -1784,25 +1916,31 @@ export const sendCooperative = <E, R>(
     id,
     at,
     (routed, last) =>
-      Effect.gen(function*() {
-        if (routed._tag === "Answer") return Option.some({ response: routed.response, routed: routed.routed })
+      Effect.gen(function*(): Effect.fn.Return<
+        Answer | { readonly _tag: "Restart" } | Navigating | Again,
+        SendFailure | E,
+        R
+      > {
+        if (routed._tag === "Answer") return { response: routed.response, routed: routed.routed }
         const destination = routed.routed
         const stale = replaced(destination.document, last)
         if (routed._tag === "Entered" && Option.isSome(stale)) {
-          return Option.some({ response: stale.value, routed: destination })
+          return { response: stale.value, routed: destination }
         }
         let prepared = yield* prepareRound(runtime, page, request, routed, id, waitForNavigation)
-        if (prepared._tag === "Navigating") return Option.some(prepared)
-        if (prepared._tag === "Moved") return Option.none()
-        if (prepared._tag === "Answer") return Option.some(prepared.answer)
+        if (prepared._tag === "Navigating") return prepared
+        if (prepared._tag === "Again") return prepared
+        if (prepared._tag === "Answer") return prepared.answer
         const targetFrame = destination.hops.at(-1)?.frame ?? page.id
         if (!waitForNavigation && pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
-          return Option.some<Navigating>({ _tag: "Navigating", frame: targetFrame })
+          return { _tag: "Navigating", frame: targetFrame }
         }
         const session = `cooperative-${++cooperativeSessions}-${Math.random().toString(36).slice(2)}`
         let started = false
         let completed = false
         type Payload<T> = T extends unknown ? Omit<T, "document" | "operation" | "session"> : never
+        // What the latest round's own command heard was gone, never a cleanup's
+        let commandGone: ReportedGone | undefined
         const applying = request.op === "act" && request.apply && Engine.appliesInRound(request.action)
         const guardedPoint = request.op === "act" && request.apply &&
             request.action._tag === "Point" && request.action.guard && request.action.guardId !== undefined
@@ -1810,7 +1948,8 @@ export const sendCooperative = <E, R>(
           : undefined
         const command = (
           value: Payload<Engine.CooperativeCommand>,
-          preparedRealm?: Target.RealmId
+          preparedRealm?: Target.RealmId,
+          onGone?: (gone: ReportedGone) => void
         ): Effect.Effect<Option.Option<Engine.CooperativeResponse>, SendFailure> => {
           // Only an authorized non-restart resume can check and apply; `start`, `restart`, and cleanup never mutate.
           const commandApplies = applying && value.command === "resume" && value.decision !== "restart"
@@ -1840,7 +1979,7 @@ export const sendCooperative = <E, R>(
               undefined,
               !commandApplies,
               preparedRealm !== undefined ? Effect.succeed(preparedRealm) : engineRealm(runtime, destination.document),
-              undefined,
+              onGone,
               commandApplies,
               commandApplies && Engine.focusesInRound(request.action)
             ),
@@ -1871,14 +2010,14 @@ export const sendCooperative = <E, R>(
             Deadline.within("250 millis"),
             Effect.catch(() => Effect.succeed(Option.none<Engine.CooperativeResponse>()))
           )
-        const timedOut = Effect.fnUntraced(function*(): Effect.fn.Return<Option.Option<Answer>, SendFailure> {
+        const timedOut = Effect.fnUntraced(function*(): Effect.fn.Return<Answer, SendFailure> {
           const answer = yield* cleanupCommand({ command: "finish" })
           if (Option.isSome(answer) && answer.value._tag === "Done") {
             const response = answer.value.response
             // An interrupted hook must never turn the triggering operation into a success.
             if (response._tag === "NotReady" || response._tag === "Expected" && !response.passed) {
               completed = true
-              return Option.some({ response, routed: destination })
+              return { response, routed: destination }
             }
           }
           return yield* Effect.fail<SendFailure>({
@@ -1914,33 +2053,38 @@ export const sendCooperative = <E, R>(
             request.steps ?? [],
             waitForNavigation
           )
-          if (Option.isSome(again) && again.value._tag === "Navigating") return again.value
+          if (again._tag === "Navigating") return again
+          if (again._tag === "Again") return { _tag: "Changed" as const, gone: again.gone }
           if (
-            Option.isNone(again) || again.value._tag === "Answer" || again.value._tag !== routed._tag ||
-            again.value.routed.document !== destination.document ||
-            again.value.routed.hops.length !== destination.hops.length ||
-            again.value.routed.hops.some((hop, index) =>
+            again._tag === "Answer" || again._tag !== routed._tag ||
+            again.routed.document !== destination.document ||
+            again.routed.hops.length !== destination.hops.length ||
+            again.routed.hops.some((hop, index) =>
               hop.document !== destination.hops[index]!.document ||
               hop.frame !== destination.hops[index]!.frame
             )
           ) return { _tag: "Changed" as const }
-          return { _tag: "Same" as const, route: again.value }
+          return { _tag: "Same" as const, route: again }
         })
         let currentShown = frameShown(destination.hops).frameShown
         let navigated = false
-        const navigationResult = () =>
+        const navigationResult = (): Again | Navigating =>
           waitForNavigation
-            ? Option.none<Answer | { readonly _tag: "Restart" } | Navigating>()
-            : Option.some<Answer | { readonly _tag: "Restart" } | Navigating>({
+            ? new Again()
+            : {
               _tag: "Navigating",
               frame: targetFrame
-            })
+            }
         const raceNavigation = <A, E2, R2>(effect: Effect.Effect<A, E2, R2>) =>
           Effect.raceFirst(
             Effect.map(effect, (value) => ({ _tag: "Value" as const, value })),
             Effect.as(navigationPending(page, targetFrame), { _tag: "Navigating" as const })
           )
-        const drive = Effect.gen(function*() {
+        const drive = Effect.gen(function*(): Effect.fn.Return<
+          Answer | { readonly _tag: "Restart" } | Navigating | Again | "Expired",
+          SendFailure | E,
+          R
+        > {
           const budget = yield* BrowserClock.left(at)
           const current = {
             ...retarget(
@@ -1959,7 +2103,11 @@ export const sendCooperative = <E, R>(
           } as Engine.CooperativeRequest
           started = true
           const initial = yield* raceNavigation(
-            command({ command: "start", request: current, budget, final: options?.final === true })
+            command(
+              { command: "start", request: current, budget, final: options?.final === true },
+              undefined,
+              (gone) => commandGone = gone
+            )
           )
           if (initial._tag === "Navigating") {
             navigated = true
@@ -1985,13 +2133,13 @@ export const sendCooperative = <E, R>(
                 }
               }
               completed = true
-              return Option.some({ response: response.response, routed: destination })
+              return { response: response.response, routed: destination }
             }
             if (response._tag === "Restart") {
               completed = true
-              return Option.some({ _tag: "Restart" } as const)
+              return { _tag: "Restart" } as const
             }
-            if (response._tag === "Departed") return Option.none()
+            if (response._tag === "Departed") return new Again()
             if (response._tag === "Disposed") {
               const checked = yield* raceNavigation(unchangedRoute)
               if (checked._tag === "Navigating") {
@@ -2001,9 +2149,9 @@ export const sendCooperative = <E, R>(
               }
               if (checked.value._tag === "Navigating") {
                 completed = true
-                return Option.some(checked.value)
+                return checked.value
               }
-              if (checked.value._tag === "Changed") return Option.none()
+              if (checked.value._tag === "Changed") return new Again(checked.value.gone)
 
               return yield* Effect.fail<SendFailure>({
                 _tag: "Reason",
@@ -2025,7 +2173,11 @@ export const sendCooperative = <E, R>(
             if (left <= 0) return "Expired" as const
             if (decision === "restart") {
               const restarted = yield* raceNavigation(
-                command({ command: "resume", token: response.token, left, decision })
+                command(
+                  { command: "resume", token: response.token, left, decision },
+                  undefined,
+                  (gone) => commandGone = gone
+                )
               )
               if (restarted._tag === "Navigating") {
                 navigated = true
@@ -2041,9 +2193,9 @@ export const sendCooperative = <E, R>(
             }
             if (again.value._tag === "Navigating") {
               navigated = true
-              return Option.some(again.value)
+              return again.value
             }
-            if (again.value._tag === "Changed") return Option.none()
+            if (again.value._tag === "Changed") return new Again(again.value.gone)
             const nextShown = frameShown(again.value.route.routed.hops).frameShown
             if (request.op === "act" && nextShown !== currentShown) {
               currentShown = nextShown
@@ -2061,10 +2213,10 @@ export const sendCooperative = <E, R>(
               prepared = reprepared.value
               if (prepared._tag === "Navigating") {
                 navigated = true
-                return Option.some(prepared)
+                return prepared
               }
-              if (prepared._tag === "Moved") return Option.none()
-              if (prepared._tag === "Answer") return Option.some(prepared.answer)
+              if (prepared._tag === "Again") return prepared
+              if (prepared._tag === "Answer") return prepared.answer
             }
             const resumePayload = {
               command: "resume" as const,
@@ -2078,7 +2230,7 @@ export const sendCooperative = <E, R>(
               ...frameShown(again.value.route.routed.hops)
             }
             if (!applying) {
-              const resumed = yield* raceNavigation(command(resumePayload))
+              const resumed = yield* raceNavigation(command(resumePayload, undefined, (gone) => commandGone = gone))
               if (resumed._tag === "Navigating") {
                 navigated = true
                 return navigationResult()
@@ -2096,17 +2248,17 @@ export const sendCooperative = <E, R>(
                   navigated = true
                   return navigationResult()
                 }
-                if (readyRealm._tag === "Moved") return Option.none()
+                if (readyRealm._tag === "Again") return readyRealm
                 applyingRealm = readyRealm.realm
               }
-              reply = yield* command(resumePayload, applyingRealm)
+              reply = yield* command(resumePayload, applyingRealm, (gone) => commandGone = gone)
             }
           }
           if (!waitForNavigation && pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
             navigated = true
-            return Option.some<Navigating>({ _tag: "Navigating", frame: targetFrame })
+            return { _tag: "Navigating", frame: targetFrame }
           }
-          return Option.none()
+          return new Again(commandGone)
         })
         return yield* drive.pipe(
           BrowserClock.until(at),
@@ -2164,8 +2316,9 @@ export const sendToDocument = (
    * changed the page, such as an insertion, isn't: it fails instead.
    */
   replay = true,
-  // Called when the document or its realm was gone, so `None` is not a live document's missing engine or malformed answer
-  onGone?: () => void
+  // Called when the document or its realm was gone, so `None` is not a live document's missing engine or malformed
+  // answer; with nothing where the model no longer has the document
+  onGone?: (gone?: ReportedGone) => void
 ): Effect.Effect<Option.Option<Engine.Response>, SendFailure> =>
   Effect.raceFirst(
     Effect.suspend(() =>
@@ -2228,11 +2381,14 @@ export const insertText = (
   Effect.gen(function*() {
     const { at } = yield* Operation.budget
     let document = (yield* openState(page, id)).document.id
+    const follow = followDocuments(runtime, page, at)
+    let again = follow()
     // Each round goes one frame deeper; a document that ends before its request is sent starts the walk again
     // from the top, until the operation's deadline
     while (true) {
       if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<SendFailure>({ _tag: "Deadline" })
       // Never sent again: once sent, the page may have handled the input, so a realm lost after that fails
+      let gone: ReportedGone | undefined
       const answer = yield* sendToDocument(
         runtime,
         page,
@@ -2244,10 +2400,13 @@ export const insertText = (
           ...(fill === true ? { fill } : {})
         },
         id,
-        false
+        false,
+        (reported) => gone = reported
       )
       if (Option.isNone(answer)) {
         yield* Effect.yieldNow
+        yield* again(gone)
+        again = follow()
         document = (yield* openState(page, id)).document.id
         continue
       }
@@ -2355,9 +2514,16 @@ export const strayPointerGuardArm = `function(scope, seq) {
     if (out.length > 180) out = out.slice(0, 180);
     return out + " (in another document)";
   };
+  const listenAll = () => {
+    for (const type of GUARDED) window.addEventListener(type, handler, true);
+  };
+  // document.open() removes the window's listeners. It replaces the document's children too, so this runs before the
+  // browser can deliver another event; adding a listener that is still there does nothing
+  const replaced = new (kept?.MutationObserver ?? MutationObserver)(listenAll);
   const entry = {
     blocked: null,
     remove: () => {
+      replaced.disconnect();
       for (const type of GUARDED) window.removeEventListener(type, handler, true);
     }
   };
@@ -2371,7 +2537,8 @@ export const strayPointerGuardArm = `function(scope, seq) {
     event.preventDefault();
     event.stopImmediatePropagation();
   };
-  for (const type of GUARDED) window.addEventListener(type, handler, true);
+  listenAll();
+  replaced.observe(document, { childList: true });
   state.active.set(seq, entry);
 }`
 
@@ -2597,44 +2764,54 @@ const elementImpl = (
       false,
       id,
       at,
-      (route, last): Effect.Effect<Option.Option<Found | Navigating>, SendFailure> => {
+      (route, last): Effect.Effect<Found | Navigating | Again, SendFailure> => {
         if (route._tag === "Answer") {
-          return Effect.succeedSome({ _tag: "Response", response: route.response, routed: route.routed })
+          return Effect.succeed({ _tag: "Response", response: route.response, routed: route.routed })
         }
         if (route._tag === "Missing") {
-          return Effect.succeedSome({ _tag: "Response", response: { _tag: "NoMatch" }, routed: route.routed })
+          return Effect.succeed({ _tag: "Response", response: { _tag: "NoMatch" }, routed: route.routed })
         }
         const stale = replaced(route.routed.document, last)
         if (Option.isSome(stale)) {
-          return Effect.succeedSome({ _tag: "Response", response: stale.value, routed: route.routed })
+          return Effect.succeed({ _tag: "Response", response: stale.value, routed: route.routed })
         }
         const targetFrame = route.routed.hops.at(-1)?.frame ?? page.id
         if (!waitForNavigation && pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
-          return Effect.succeedSome({ _tag: "Navigating", frame: targetFrame })
+          return Effect.succeed({ _tag: "Navigating" as const, frame: targetFrame })
         }
+        let gone: ReportedGone | undefined
         return Effect.raceFirst(
           Effect.map(
-            elementIn(runtime, route.routed.document, last, null, id, route.routed.hops, control),
-            (value) => ({ _tag: "Element" as const, value })
+            elementIn(
+              runtime,
+              route.routed.document,
+              last,
+              null,
+              id,
+              route.routed.hops,
+              control,
+              (reported) => gone = reported
+            ),
+            (value) => ({ _tag: "Element" as const, value, gone })
           ),
           Effect.as(navigationPending(page, targetFrame), { _tag: "Navigating" as const })
         ).pipe(
-          Effect.flatMap((outcome) => {
+          Effect.flatMap((outcome): Effect.Effect<Found | Navigating | Again, SendFailure> => {
             if (outcome._tag === "Navigating") {
               return waitForNavigation
-                ? Effect.succeedNone
-                : Effect.succeedSome<Found | Navigating>({ _tag: "Navigating", frame: targetFrame })
+                ? Effect.succeed(new Again())
+                : Effect.succeed<Found | Navigating>({ _tag: "Navigating", frame: targetFrame })
             }
             return Option.match(outcome.value, {
               onNone: () =>
                 !waitForNavigation && pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined
-                  ? Effect.succeedSome<Found | Navigating>({ _tag: "Navigating", frame: targetFrame })
-                  : Effect.succeedNone,
+                  ? Effect.succeed<Found | Navigating>({ _tag: "Navigating", frame: targetFrame })
+                  : Effect.succeed(new Again(outcome.gone)),
               onSome: (found) =>
                 found._tag === "Found"
                   // A child document can commit while the utility realm is installed: the binding then names the
                   // new document, which is the one the node lives in. The frames' parent hops still hold.
-                  ? Effect.succeedSome<Found>({
+                  ? Effect.succeed<Found>({
                     ...found,
                     routed: found.node.document === route.routed.document
                       ? route.routed
@@ -2642,7 +2819,7 @@ const elementImpl = (
                   })
                   // No binding names a document, so the one routed to is the one whose realm ran the lookup: a realm
                   // acquired for a document is that document's, or fails and the lookup routes again.
-                  : Effect.succeedSome<Found>({ ...found, routed: route.routed })
+                  : Effect.succeed<Found>({ ...found, routed: route.routed })
             })
           })
         )
@@ -2713,17 +2890,18 @@ export const elements = (
         function*(
           route: Route,
           last: ReadonlyArray<Engine.Step>
-        ): Effect.fn.Return<Option.Option<FoundElements>, SendFailure> {
+        ): Effect.fn.Return<FoundElements | Again, SendFailure> {
           const routed = route.routed
           if (route._tag === "Answer") {
-            return Option.some({ _tag: "Response" as const, response: route.response, routed })
+            return { _tag: "Response" as const, response: route.response, routed }
           }
           if (route._tag === "Missing") {
-            return Option.some({ _tag: "Found" as const, nodes: [], routed })
+            return { _tag: "Found" as const, nodes: [], routed }
           }
           const stale = replaced(routed.document, last)
-          if (Option.isSome(stale)) return Option.some({ _tag: "Response" as const, response: stale.value, routed })
+          if (Option.isSome(stale)) return { _tag: "Response" as const, response: stale.value, routed }
           const targetFrame = routed.hops.at(-1)?.frame ?? page.id
+          let gone: ReportedGone | undefined
           const result = yield* Effect.raceFirst(
             callInDocument(
               runtime,
@@ -2734,17 +2912,17 @@ export const elements = (
               true,
               true,
               engineRealm(runtime, routed.document),
-              undefined,
+              (reported) => gone = reported,
               false,
               false,
               false
-            ),
-            navigationPending(page, targetFrame)
+            ).pipe(Effect.map(Option.match({ onNone: () => new Again(gone), onSome: (value) => value }))),
+            Effect.as(navigationPending(page, targetFrame), new Again())
           )
-          if (Option.isNone(result)) return Option.none()
-          const value = result.value
+          if (result instanceof Again) return result
+          const value = result
           if (value.type === "string") {
-            return Option.some({ _tag: "Response" as const, response: yield* decode(value.value), routed })
+            return { _tag: "Response" as const, response: yield* decode(value.value), routed }
           }
           if (value.type !== "array" || value.value === undefined) {
             return yield* Effect.die(new Error("The engine's matches came back without an array"))
@@ -2758,13 +2936,13 @@ export const elements = (
           }
           // As in `element`: the bindings' document is authoritative when a commit straddled the lookup.
           const first = nodes[0]
-          return Option.some({
+          return {
             _tag: "Found" as const,
             nodes,
             routed: first === undefined || first.document === routed.document
               ? routed
               : { ...routed, document: first.document }
-          })
+          }
         }
       )
     ),

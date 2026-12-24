@@ -28,8 +28,11 @@
  *
  * The helper captures the intrinsics it uses when it is installed, so a page that later replaces
  * `JSON.stringify` or `Array.prototype` doesn't change what it returns; a page that replaced them before can.
- * `Map`, `Set`, `Promise`, `RegExp` and `TypeError` are the ones kept as the document started, where a launched
- * browser kept them.
+ * `ArrayBuffer`, `BigInt`, `Date`, `Map`, `Set`, `Promise`, `RegExp` and `TypeError` are the ones kept as the document
+ * started, where a launched browser kept them. Of the two `Date`s a page can have, the kept one reads a returned date,
+ * and the page's own, as it was when the helper was installed, builds a date passed to the page, or the kept one
+ * where the page has none. A constructor that throws when read counts as one the page has none of. Where there is no
+ * `Date` or `BigInt` at all, a value that needs it fails, naming it.
  * It lives in a closure, never on a global, so a page can't reach it.
  */
 
@@ -48,12 +51,25 @@ export const source = String.raw`(() => {
   // the language's own syntax where the page has none.
   // Each shadows the global of its name, for the arguments' decoder too
   const kept = globalThis[Symbol.for("@usestrider/browser/constructors")]
-  const constructorOf = (name) => kept?.[name] ?? globalThis[name]
+  // One the page has that throws when read counts as one it has none of
+  const own = (name) => {
+    try {
+      return globalThis[name]
+    } catch {
+      return undefined
+    }
+  }
+  const constructorOf = (name) => kept?.[name] ?? own(name)
   const Map = constructorOf("Map")
   const Set = constructorOf("Set")
   const Promise = constructorOf("Promise") ?? Object.getPrototypeOf((async () => {})()).constructor
   const RegExp = constructorOf("RegExp") ?? /./.constructor
   const TypeError = constructorOf("TypeError") ?? Error
+  // A page that has none of these still gets the helper, which then refuses only the values that need one
+  const BigInt = constructorOf("BigInt")
+  const currentDate = own("Date")
+  const Date = kept?.Date ?? currentDate
+  const ArrayBuffer = constructorOf("ArrayBuffer")
   const resolve = Promise.resolve.bind(Promise)
   const then = Promise.prototype.then
   const apply = Reflect.apply
@@ -62,9 +78,14 @@ export const source = String.raw`(() => {
   const iteratorNext = Object.getPrototypeOf([][Symbol.iterator]()).next
   const mapIteratorNext = Map && Object.getPrototypeOf(new Map()[Symbol.iterator]()).next
   const setIteratorNext = Set && Object.getPrototypeOf(new Set()[Symbol.iterator]()).next
-  const isView = ArrayBuffer.isView
-  const getTime = Date.prototype.getTime
-  const toISOString = Date.prototype.toISOString
+  const isView = ArrayBuffer?.isView ?? (() => false)
+  // Date does two jobs. Reading a returned date takes the original's methods, which the page can't hide; a date
+  // passed to the page is built by the page's own, so that instanceof holds there, as read once, above
+  const pageDate = typeof currentDate === "function" ? currentDate : Date
+  // What stands in for a constructor the page has none of: building a value with it says which
+  const missing = (name) => function() { throw new TypeError("The page has no " + name) }
+  const getTime = Date?.prototype.getTime
+  const toISOString = Date?.prototype.toISOString
   // A node is told by brand, through Node's own nodeType getter, which any node answers whatever window made it, as
   // one adopted from an iframe's document does; instanceof would read the node's prototypes, which are that window's
   const NodeType = constructorOf("Node")
@@ -237,6 +258,7 @@ export const source = String.raw`(() => {
     const type = kindOf(value)
     switch (type) {
       case "date": {
+        if (getTime === undefined) throw new TypeError("The page has no Date")
         const time = apply(getTime, value, [])
         return { type, value: time !== time ? "Invalid Date" : apply(toISOString, value, []) }
       }
@@ -286,7 +308,8 @@ export const source = String.raw`(() => {
     }
   }
 
-  const deserialize = ${Argument.decoder}
+  // The decoder reads its constructors by name: these two shadow the ones above for it
+  const deserialize = ((BigInt, Date) => ${Argument.decoder})(BigInt ?? missing("BigInt"), pageDate ?? missing("Date"))
 
   const bytesOf = (base64) => {
     if (encoder.fromBase64 !== undefined) return apply(encoder.fromBase64, encoder.Uint8Array, [base64])

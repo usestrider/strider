@@ -1731,6 +1731,25 @@ describe("ProtocolClient", () => {
       }))
   }
 
+  it.effect("waits in drainObserved again as an earlier wait ends, with events still to fold", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const gate = yield* Deferred.make<void>()
+      const { fold, recorder } = makeFold({ apply: () => Deferred.await(gate) })
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, { fold })
+      const page = yield* attach(browser, client, "S1")
+      yield* load(browser, 1)
+      yield* browser.delivered
+      const waiting = yield* page.drainObserved.pipe(Effect.andThen(page.drainObserved), Effect.forkChild)
+      yield* Effect.yieldNow
+      yield* load(browser, 2)
+      yield* browser.delivered
+      yield* Deferred.succeed(gate, undefined)
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+      assert.deepStrictEqual(recorder.folded, ["1", "2"])
+      assert.isDefined(waiting.pollUnsafe(), "the second wait must not wait forever")
+    }).pipe(Effect.scoped))
+
   it.effect("waits in drainObserved until the fold has processed what was received", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
@@ -1937,6 +1956,30 @@ describe("ProtocolClient", () => {
       yield* Fiber.join(fiber)
       assert.deepStrictEqual(recorder.folded, ["1"])
     }))
+
+  it.effect("returns a reply awaited as an earlier one returns, with events still to fold between them", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const gate = yield* Deferred.make<void>()
+      const { fold, recorder } = makeFold({ apply: () => Deferred.await(gate) })
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, { fold })
+      const page = yield* attach(browser, client, "S1")
+      const scope = yield* Effect.scope
+      const first = yield* page.start(Page.enable(), scope)
+      const second = yield* page.start(Page.setLifecycleEventsEnabled({ enabled: true }), scope)
+      const sent = [yield* browser.next, yield* browser.next]
+      const waiting = yield* first.pipe(Effect.andThen(second), Effect.forkChild)
+      yield* load(browser, 1)
+      yield* browser.receive({ id: sent[0]!.id, result: {}, sessionId: "S1" })
+      yield* load(browser, 2)
+      yield* browser.receive({ id: sent[1]!.id, result: {}, sessionId: "S1" })
+      yield* browser.delivered
+      yield* Deferred.succeed(gate, undefined)
+      yield* page.drainObserved
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+      assert.deepStrictEqual(recorder.folded, ["1", "2"])
+      assert.isDefined(waiting.pollUnsafe(), "the second reply must not wait forever")
+    }).pipe(Effect.scoped))
 
   it.effect("bounds the wait for earlier events by the command timeout", () =>
     Effect.gen(function*() {

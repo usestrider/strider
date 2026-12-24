@@ -5,14 +5,18 @@
  * navigation to end and names it (redacted) if the deadline passes first.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, NetworkRequest, type Page, PageNavigation } from "@usestrider/browser"
+import { Browser, Deadline, NetworkRequest, type Page, PageNavigation, type WebSocketRoute } from "@usestrider/browser"
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
+import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
+import * as Schema from "effect/Schema"
+import * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import * as http from "node:http"
 import type * as net from "node:net"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
@@ -323,6 +327,110 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
             const { elapsed, exit } = yield* timed(frame.getByRole("link").click().pipe(Deadline.within("1 second")))
             assert.isTrue(exit._tag === "Success", `iframe click: ${String(exit)} after ${elapsed} ms`)
             yield* served.requested("/frame-never")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "closes a page with a controlled clock promptly while its navigation is pending",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const closing = yield* Scope.fork(yield* Effect.scope)
+            const page = yield* Browser.newPage().pipe(Scope.provide(closing))
+            yield* page.clock.install({ mode: "controlled", at: "2026-01-01T09:00:00Z" }).pipe(Scope.provide(closing))
+            yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              location.href = "/never"
+            })
+            yield* served.requested("/never")
+            const { elapsed, exit } = yield* timed(Scope.close(closing, Exit.void))
+            assert(Exit.isSuccess(exit), `close: ${String(exit)} after ${elapsed} ms`)
+            assert.isBelow(elapsed, 5_000, `the close took ${elapsed} ms`)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "closes a page holding a binding and a WebSocket route promptly while its navigation is pending",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const closing = yield* Scope.fork(yield* Effect.scope)
+            const context = yield* Browser.newContext().pipe(Scope.provide(closing))
+            const page = yield* context.newPage.pipe(Scope.provide(closing))
+            yield* page.exposeBinding("answer", { arguments: Schema.Tuple([]), result: Schema.Int }, () =>
+              Effect.succeed(1)).pipe(Scope.provide(closing))
+            const messages: Array<string> = []
+            const loggers = new Set(yield* Logger.CurrentLoggers)
+            loggers.add(Logger.make((entry) => {
+              messages.push(String(entry.message))
+            }))
+            const opened = yield* Deferred.make<WebSocketRoute.Connection>()
+            yield* page.routeWebSocket(
+              "ws://example.invalid/socket",
+              (connection) =>
+                connection.open({
+                  fromPage: (message, reply) =>
+                    reply.send(message)
+                }).pipe(Effect.tap(() =>
+                  Deferred.succeed(opened, connection)
+                )),
+              { implementation: "script" }
+            ).pipe(Scope.provide(closing), Effect.provideService(Logger.CurrentLoggers, loggers))
+            yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
+            const echoed = yield* page.evaluateInMainWorld(() =>
+              new Promise<string>((resolve) => {
+                const socket = new WebSocket("ws://example.invalid/socket")
+                socket.onopen = () => socket.send("hello")
+                socket.onmessage = (event) => resolve(event.data)
+              })
+            )
+            assert.strictEqual(echoed, "hello")
+            const connection = yield* Deferred.await(opened)
+            const events = yield* connection.events
+            yield* page.evaluateInMainWorld(() => {
+              location.href = "/never"
+            })
+            yield* served.requested("/never")
+            const { elapsed, exit } = yield* timed(
+              Scope.close(closing, Exit.void).pipe(Effect.provideService(Logger.CurrentLoggers, loggers))
+            )
+            assert(Exit.isSuccess(exit), `close: ${String(exit)} after ${elapsed} ms`)
+            assert.isBelow(elapsed, 5_000, `the close took ${elapsed} ms`)
+            assert.deepStrictEqual(messages.filter((message) => message.includes("could not confirm draining")), [])
+            // The scope that routed the socket closed, so its events end without a failure
+            yield* events.pipe(Stream.runDrain)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "goes on writing init scripts after one is removed while a navigation is pending",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            yield* page.clock.install({ mode: "controlled", at: "2026-01-01T09:00:00Z" })
+            const registered = yield* Scope.fork(yield* Effect.scope)
+            yield* page.addInitScript({ source: "window.removed = true" }).pipe(Scope.provide(registered))
+            yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              location.href = "/slow"
+            })
+            yield* served.requested("/slow")
+            const removing = yield* Effect.forkChild(Scope.close(registered, Exit.void), { startImmediately: true })
+            // Long enough for the removal to reach the browser while the navigation is still pending
+            yield* Effect.sleep("250 millis")
+            yield* served.respond("/slow", 200, "<p>slow</p>")
+            yield* Fiber.join(removing)
+            yield* page.addInitScript({ source: "window.added = true" })
+            yield* page.clock.adjust("1 second")
+            yield* page.goto(served.fixture("<p>next</p>"), { waitUntil: "load" })
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() => [(window as any).removed ?? false, (window as any).added]),
+              [false, true]
+            )
           })),
         timeout
       )

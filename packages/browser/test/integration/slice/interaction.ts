@@ -5360,8 +5360,12 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         Effect.scoped(Effect.gen(function*() {
           // By name, before a page: no capability says which backend inserts natively
           if (name !== "Chromium") context.skip("Only a native insertion is watched")
+          // A field that turns read-only as it takes focus gets no `beforeinput`, so the page never reports
+          // and the read that "rejected" fails is always sent
           const { url } = yield* fixture(() =>
-            when === "rejected" ? `<input id="field" maxlength="0">` : `<input id="field" value="old">`
+            when === "rejected"
+              ? `<input id="field" value="old" onfocus="queueMicrotask(() => { this.readOnly = true })">`
+              : `<input id="field" value="old">`
           )
           const page = yield* newPage
           yield* page.goto(url)
@@ -6491,6 +6495,144 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               assert.strictEqual(yield* page.evaluateInMainWorld(() => (window as { changes?: number }).changes), 1)
             }))
           }),
+        timeout
+      )
+
+      it.effect(
+        "stops the press on what document.open put in the target's place before it",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="target" style="position:fixed;left:0;top:0;width:200px;height:100px">old</button>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              const state = window as unknown as { overlayEvents: Array<string>; clicks: number }
+              state.overlayEvents = []
+              state.clicks = 0
+              document.getElementById("target")!.addEventListener("mousemove", () => {
+                const style = "position:fixed;left:0;top:0;width:200px;height:100px"
+                document.open()
+                document.write(
+                  `<button id="target" style="${style}">new</button><div id="overlay" style="${style}"></div>`
+                )
+                document.close()
+                const overlay = document.getElementById("overlay")!
+                for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+                  overlay.addEventListener(type, () => state.overlayEvents.push(type))
+                }
+                document.getElementById("target")!.addEventListener("click", () => state.clicks++)
+                setTimeout(() => overlay.remove(), 500)
+              }, { once: true })
+            })
+            yield* page.locator("#target").click()
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() => {
+                const state = window as unknown as { overlayEvents: Array<string>; clicks: number }
+                return [state.overlayEvents, state.clicks]
+              }),
+              [[], 1]
+            )
+          })),
+        timeout
+      )
+
+      it.effect(
+        "stops the press on another frame that document.open rewrote and moved over the target",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="target" style="position:fixed;left:0;top:0;width:200px;height:100px">target</button>` +
+              `<iframe id="other" srcdoc="<p>other</p>" style="position:fixed;left:0;top:200px;width:200px;height:100px;border:0"></iframe>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              const state = window as unknown as { frameEvents: Array<string>; clicks: number }
+              state.frameEvents = []
+              state.clicks = 0
+              const target = document.getElementById("target")!
+              const frame = document.getElementById("other") as HTMLIFrameElement
+              target.addEventListener("click", () => state.clicks++)
+              target.addEventListener("mousemove", () => {
+                const other = frame.contentDocument!
+                other.open()
+                other.write(`<div id="cover" style="position:fixed;inset:0">cover</div>`)
+                other.close()
+                for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+                  other.getElementById("cover")!.addEventListener(type, () => state.frameEvents.push(type))
+                }
+                frame.style.top = "0px"
+                setTimeout(() => frame.style.top = "200px", 500)
+              }, { once: true })
+            })
+            yield* page.locator("#target").click()
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() => {
+                const state = window as unknown as { frameEvents: Array<string>; clicks: number }
+                return [state.frameEvents, state.clicks]
+              }),
+              [[], 1]
+            )
+          })),
+        timeout
+      )
+
+      it.effect(
+        "does not replay a click whose pointerdown rewrites the document",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="target" style="position:fixed;left:0;top:0;width:200px;height:100px">old</button>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              const state = window as unknown as { presses: number }
+              state.presses = 0
+              document.getElementById("target")!.addEventListener("pointerdown", () => {
+                state.presses++
+                document.open()
+                document.write(
+                  `<button id="target" style="position:fixed;left:0;top:0;width:200px;height:100px">new</button>`
+                )
+                document.close()
+                document.getElementById("target")!.addEventListener("pointerdown", () => state.presses++)
+              })
+            })
+            yield* page.locator("#target").click()
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => (window as unknown as { presses: number }).presses),
+              1
+            )
+          })),
+        timeout
+      )
+
+      it.effect(
+        "completes a click whose events the page stops at the window before the guard",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<script>
+              window.seen = []
+              for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+                window.addEventListener(type, event => {
+                  window.seen.push(type)
+                  event.stopImmediatePropagation()
+                }, true)
+              }
+              </script><button id="target">target</button>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#target").click()
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() => (window as unknown as { seen: Array<string> }).seen),
+              ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]
+            )
+          })),
         timeout
       )
 

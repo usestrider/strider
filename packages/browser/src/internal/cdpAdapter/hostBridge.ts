@@ -20,6 +20,7 @@ import type * as Adapter from "../adapter.ts"
 import type * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
+import { releaseOn } from "./release.ts"
 import {
   closingReason,
   contextKey,
@@ -331,7 +332,7 @@ export const prepare = Effect.fnUntraced(
           const parkedCaptures = holder.captures.splice(0)
           holder.events.length = 0
           holder.failed.clear()
-          return Runtime.removeBinding({ name: bridge.name }).pipe(
+          const removal = Runtime.removeBinding({ name: bridge.name }).pipe(
             Protocol.on(target.session),
             Effect.ignore,
             Effect.andThen(
@@ -357,6 +358,7 @@ export const prepare = Effect.fnUntraced(
               }
             }))
           )
+          return releaseOn(state, target, removal)
         })
       )
     }

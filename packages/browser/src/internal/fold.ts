@@ -103,6 +103,7 @@ export interface Fold {
   readonly page: (id: Target.NavigableId) => Option.Option<Model.PageEntry>
   readonly document: (id: Target.DocumentId) => Option.Option<Model.DocumentEntry>
   readonly documentOf: (navigable: Target.NavigableId) => Effect.Effect<Option.Option<Target.DocumentId>>
+  readonly realmStamp: () => number
   readonly response: (hop: NetworkRequest.HopId) => Option.Option<NetworkResponse.NetworkResponse>
   readonly hop: (hop: NetworkRequest.HopId) => Option.Option<Model.HopEntry>
   /** See `Model.Model["issuedHop"]`. */
@@ -331,6 +332,15 @@ export const make = Effect.fnUntraced(function*(options: {
   // crashed page whose context lives
   const openerOf = (id: Target.NavigableId) => pages.get(id) ?? frames.get(id) ?? crashed.get(id)
   const documents = new Map<Target.DocumentId, Model.DocumentEntry>()
+  let realmStamp = 0
+  /** Says a window realm of `id` came or went, to who waits on a document that was reported gone. */
+  const stampRealms = (id: Target.DocumentId | undefined) =>
+    Effect.suspend(() => {
+      const document = id === undefined ? undefined : documents.get(id)
+      if (document === undefined) return Effect.void
+      const realms = ++realmStamp
+      return update(document.state, (state) => ({ ...state, realms }))
+    })
   const navigations = NetworkIndex.bounded<PageNavigation.Id, Model.NavigationEntry>(maxNavigations)
   // A page's navigations and its frames', from their start to their end: where they went, for the event
   const started = NetworkIndex.bounded<
@@ -1384,7 +1394,7 @@ export const make = Effect.fnUntraced(function*(options: {
           documents.set(fact.document, {
             id: fact.document,
             navigable: fact.navigable,
-            state: yield* cell<Model.DocumentState>({ url: fact.url, readiness: "loading", generation: 0 }),
+            state: yield* cell<Model.DocumentState>({ url: fact.url, readiness: "loading", generation: 0, realms: 0 }),
             ended: yield* Deferred.make<Target.CloseReason>()
           })
           if (page === undefined) {
@@ -1488,6 +1498,7 @@ export const make = Effect.fnUntraced(function*(options: {
             realmDocuments.set(fact.realm, fact.kind.document)
             realmFrames.set(fact.realm, fact.kind.navigable)
             realmOwners.set(fact.realm, ownerOfPage(pageOf(fact.kind.navigable)))
+            yield* stampRealms(fact.kind.document)
             return
           }
           // A worker: a dedicated one belongs to its page, a shared or service one to its context
@@ -1515,6 +1526,7 @@ export const make = Effect.fnUntraced(function*(options: {
           return
         }
         case "RealmRemoved": {
+          yield* stampRealms(realmDocuments.get(fact.realm))
           realmDocuments.delete(fact.realm)
           realmFrames.delete(fact.realm)
           const worker = workers.get(fact.realm)
@@ -2033,6 +2045,7 @@ export const make = Effect.fnUntraced(function*(options: {
     page: (id) => Option.fromNullishOr(pages.get(id)),
     document: (id) => Option.fromNullishOr(documents.get(id)),
     documentOf,
+    realmStamp: () => realmStamp,
     response: (hop) => responses.get(canonicalHop(hop)),
     hop: (hop) => hops.get(canonicalHop(hop)),
     issuedHop: (hop) => Option.fromUndefinedOr(issued.get(hop)),
