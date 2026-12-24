@@ -3429,6 +3429,43 @@ describe("Chromium PDF printing", () => {
       assert.strictEqual(sentPrints(h.commands), 2)
     }).pipe(onTestClock))
 
+  // Sent from a fiber that outlives its caller, with the caller's settings all the same
+  for (
+    const [operation, method] of [
+      ["Page.pdf", "Page.printToPDF"],
+      ["Page.pdfStream", "Page.printToPDF"],
+      ["Page.screenshot", "Page.captureScreenshot"]
+    ] as const
+  ) {
+    it.effect(`traces the ${method} that ${operation} sends under its span`, () =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders()
+        const page = yield* h.page.control
+        const spans: Array<Tracer.NativeSpan> = []
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options)
+            spans.push(span)
+            return span
+          }
+        })
+        const call = operation === "Page.pdf"
+          ? prints.pdf(page)
+          : operation === "Page.pdfStream"
+          ? prints.pdfStream(page)
+          : Effect.asVoid(page.screenshot({ caret: "initial" }))
+        const fiber = yield* Effect.forkScoped(
+          call.pipe(Effect.provideService(Browser.TraceProtocolCommands, true), Effect.withTracer(tracer))
+        )
+        if (operation === "Page.screenshot") yield* replyCapture(h.browser, yield* Queue.take(h.captures))
+        yield* Fiber.join(fiber)
+        const parents = spans.filter((span) => span.name === method).map((span) =>
+          Option.getOrUndefined(Option.map(span.parent, (parent) => parent._tag === "Span" ? parent.name : undefined))
+        )
+        assert.deepStrictEqual(parents, [operation])
+      }).pipe(onTestClock))
+  }
+
   for (const ending of ["failure", "interruption"] as const) {
     it.effect(`closes a PDF handle after a read ${ending}`, () =>
       Effect.gen(function*() {
