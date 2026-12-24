@@ -31,8 +31,8 @@ interface Owner {
 }
 
 /**
- * The events as the backend is sent them: a native insertion of a single line break asks the page what has the focus
- * first (`Runtime.insertedLineBreak`), under the input permit, so it asks after the input before it.
+ * The events as the backend is sent them: a native insertion of a single line break asks the browser what has the
+ * focus first (`Runtime.insertedLineBreak`), under the input permit, so it asks after the input before it.
  */
 const asInserted = (
   owner: Owner,
