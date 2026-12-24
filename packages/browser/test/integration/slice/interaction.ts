@@ -4965,6 +4965,89 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         return { page, target: page.locator("#target") }
       })
 
+      // Move focus after preparation, just before the browser gets Delete. The span is part of the
+      // paragraph. The input is a separate field, and the wrapper no longer contains the paragraph.
+      const clearAfterFocusMoves = Effect.fnUntraced(function*(recipient: "input" | "span" | "div") {
+        const { page, target } = yield* designModePage(`
+          const target = document.getElementById("target")
+          const other = document.createElement("${recipient}")
+          other.tabIndex = 0
+          other.id = "other"
+          if (other.tagName === "SPAN") {
+            other.contentEditable = "true"
+            other.textContent = "child"
+          }
+          if (other.tagName === "DIV") {
+            target.replaceWith(other)
+            other.append(target)
+          } else {
+            target.append(other)
+          }
+          window.addEventListener("keydown", event => {
+            if (event.target !== other) return
+            document.body.dataset.canceled = "yes"
+            event.preventDefault()
+            if (other.tagName === "SPAN") target.textContent = "written"
+          }, true)
+        `)
+        assert(target instanceof LocatorImpl)
+        const adapter = target.owner.runtime.model.adapter
+        const original = adapter.dispatchInput
+        let moved = false
+        const dispatchInput: typeof original = Effect.fnUntraced(function*(...args: Parameters<typeof original>) {
+          if (!moved) {
+            moved = true
+            yield* page.evaluateInMainWorld(() => {
+              const target = document.getElementById("target")!
+              const other = document.getElementById("other")!
+              if (other.tagName === "DIV") {
+                other.after(target)
+                other.textContent = "another editor"
+              }
+              other.focus()
+            }).pipe(Effect.orDie)
+          }
+          return yield* original(...args)
+        })
+        yield* Effect.acquireUseRelease(
+          Effect.sync(() => Object.assign(adapter, { dispatchInput })),
+          () => target.clear().pipe(Deadline.within("2 seconds")),
+          () => Effect.sync(() => Object.assign(adapter, { dispatchInput: original }))
+        )
+        assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.dataset.canceled), "yes")
+        assert.strictEqual(yield* target.readText, recipient === "span" ? "written" : "")
+      })
+
+      it.effect(
+        "keeps the text a design-mode editor writes when canceling Delete and removing its focused child",
+        (context) =>
+          Effect.gen(function*() {
+            if (!(yield* supports("input.topLevelDesignMode"))) context.skip()
+            yield* clearAfterFocusMoves("span")
+          }),
+        timeout
+      )
+
+      it.effect(
+        "retries a design-mode clear when a nested input cancels its own Delete",
+        (context) =>
+          Effect.gen(function*() {
+            if (!(yield* supports("input.topLevelDesignMode"))) context.skip()
+            yield* clearAfterFocusMoves("input")
+          }),
+        timeout
+      )
+
+      it.effect(
+        "retries a design-mode clear when a former ancestor cancels its own Delete",
+        (context) =>
+          Effect.gen(function*() {
+            if (!(yield* supports("input.topLevelDesignMode"))) context.skip()
+            yield* clearAfterFocusMoves("div")
+          }),
+        timeout
+      )
+
       const offInBeforeInput =
         `document.addEventListener("beforeinput", () => { document.designMode = "off" }, { capture: true, once: true })`
 
