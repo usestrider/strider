@@ -636,7 +636,7 @@ Declarations are init scripts, HTTP and WebSocket routes, overrides, emulation, 
   saved native constructor in the originating realm. Directional handlers are fixed before open: absent proxy
   handlers forward, installed handlers send explicitly or drop. Passive event streams never change forwarding.
   Every connection has a registration-owned child scope; handler failure closes rather than contacting a server,
-  including a failure because some other target is gone. A realm ends when the browser reports it or a command finds
+  including a failure because an unrelated target is gone. A realm ends when the browser reports it or a command finds
   it gone, whichever comes first, and its connections' events then fail with `TargetGone`.
   Admission includes unused issued credit, queued payload, and pending Blob conversions, across realms. The
   registration keeps a counted 2 MiB host-send pool, leaving 14 MiB for 1 MiB page credits and an additional

@@ -287,7 +287,19 @@ export const register = <E, R>(
       const current = state ?? realmStates.get(realm)
       return Boolean(current?.retired) || destroying.has(realm) || ownerEnded(current)
     }
-    const retiredReason = (state?: RealmState | undefined) => state?.reason ?? ownerClosedReason(state)
+    /**
+     * Why a realm ended: the reason already announced for it, then a reply's where it says more than that the realm was
+     * destroyed, then its closed page's or context's.
+     */
+    const endReason = (
+      state?: RealmState | undefined,
+      reply?: Target.CloseReason | undefined
+    ): Target.CloseReason => {
+      const announced = state?.retired ? state.reason : undefined
+      const specific = reply?._tag === "RealmDestroyed" ? undefined : reply
+      if (announced !== undefined && (announced._tag !== "RealmDestroyed" || specific === undefined)) return announced
+      return specific ?? ownerClosedReason(state) ?? new Target.RealmDestroyed({})
+    }
     const faults = yield* Queue.unbounded<
       { realm: Target.RealmId; destroyed: boolean; reason?: Target.CloseReason | undefined }
     >()
@@ -339,7 +351,7 @@ export const register = <E, R>(
       Effect.suspend(() => {
         const current = state ?? realmStates.get(realm)
         if (isRealmRetired(realm, current)) {
-          return Effect.fail(realmGone(realm, retiredReason(current)))
+          return Effect.fail(realmGone(realm, endReason(current)))
         }
         const holder = shared.get(realm)
         return holder === undefined || !holder.users.has(token)
@@ -367,17 +379,11 @@ export const register = <E, R>(
             Effect.mapError((error) => {
               const failure = mapped(error)
               if (Target.isTargetGone(failure) && failure.target._tag === "Realm" && failure.target.id === realm) {
-                const latest = current ?? realmStates.get(realm)
-                if (
-                  latest?.retired && latest.reason !== undefined &&
-                  (latest.reason._tag !== "RealmDestroyed" || failure.reason._tag === "RealmDestroyed")
-                ) {
-                  return new Target.TargetGone({
-                    target: failure.target,
-                    reason: latest.reason,
-                    diagnostics: failure.diagnostics
-                  })
-                }
+                return new Target.TargetGone({
+                  target: failure.target,
+                  reason: endReason(current ?? realmStates.get(realm), failure.reason),
+                  diagnostics: failure.diagnostics
+                })
               }
               return failure
             })
@@ -394,13 +400,18 @@ export const register = <E, R>(
         )
       )
     /**
-     * A failure naming the realm it ran in says that realm ended, which the browser may report only later: retire it
-     * now, so what reads the realm's state next finds it gone. A failure naming another target says nothing of it.
+     * A failure naming a connection's own realm or page says its realm ended, which the browser may report only later:
+     * retire it now, so what reads the realm's state next finds it gone. Returns whether it named either. A failure
+     * naming another target says nothing of the realm.
      */
-    const retireIfGone = (realm: Target.RealmId, error: unknown) => {
-      if (Target.isTargetGone(error) && error.target._tag === "Realm" && error.target.id === realm) {
-        retire(realm, error.reason)
-      }
+    const retireIfGone = (connection: Pick<Connection, "realm" | "realmState">, error: Target.TargetGone) => {
+      const { target } = error
+      // A released access says nothing of the page, which may well be open
+      const own = (target._tag === "Realm" && target.id === connection.realm) ||
+        (target._tag === "Page" && target.id === connection.realmState.page?.id &&
+          error.reason._tag !== "AccessReleased")
+      if (own) retire(connection.realm, endReason(connection.realmState, error.reason))
+      return own
     }
     const command = (
       connection: Pick<Connection, "id" | "realm" | "realmState">,
@@ -415,12 +426,12 @@ export const register = <E, R>(
       ).pipe(
         Effect.tapError((error) =>
           Effect.suspend(() => {
-            retireIfGone(connection.realm, error)
+            if (Target.isTargetGone(error)) retireIfGone(connection, error)
             const current = connections.get(`${connection.realm}:${connection.id}`)
             if (current !== undefined && !current.alive()) {
               bridge.ended(
                 current.realm,
-                Target.isTargetGone(error) ? error.reason : current.realmState.reason
+                endReason(current.realmState, Target.isTargetGone(error) ? error.reason : undefined)
               )
             }
             return Effect.void
@@ -435,9 +446,10 @@ export const register = <E, R>(
     ) {
       if (connection.released) return
       connection.released = true
+      const reason = endReason(connection.realmState, ended)
       if (destroyed) {
         connection.realmState.retired = true
-        connection.realmState.reason ??= ended
+        connection.realmState.reason ??= reason
       }
       yield* SubscriptionRef.set(connection.status, "closed")
       connections.delete(`${connection.realm}:${connection.id}`)
@@ -447,7 +459,6 @@ export const register = <E, R>(
         unconfirmed.set(connection.realm, held)
       } else if (destroyed) accounting.destroy(connection.lease.owner, connection.lease.generation)
       else accounting.leave(connection.lease)
-      const reason = ended ?? new Target.RealmDestroyed({})
       yield* Deferred.fail(
         connection.opened,
         new Target.TargetGone({
@@ -468,7 +479,7 @@ export const register = <E, R>(
       if (Exit.isSuccess(drained)) yield* forget(connection, false)
       else {
         const gone = Option.filter(Exit.findErrorOption(drained), Target.isTargetGone)
-        const ended = connection.realmState.reason ?? (Option.isSome(gone) ? gone.value.reason : undefined)
+        const ended = Option.isSome(gone) ? gone.value.reason : undefined
         if (!connection.alive()) yield* forget(connection, true, false, ended)
         else yield* forget(connection, false, true, ended)
       }
@@ -490,11 +501,11 @@ export const register = <E, R>(
           if (Cause.hasInterruptsOnly(cause)) return Effect.void
           const gone = Option.filter(Cause.findErrorOption(cause), Target.isTargetGone)
           if (Option.isSome(gone)) {
-            retireIfGone(connection.realm, gone.value)
-            // Another target's end is the handler's failure, not this connection's
-            if (!connection.alive()) {
-              return forget(connection, true, false, connection.realmState.reason ?? gone.value.reason)
-            }
+            const { reason, target } = gone.value
+            // Another page's, frame's or document's end is the handler's failure, not this connection's
+            const ends = retireIfGone(connection, gone.value) || target._tag === "UserContext" ||
+              target._tag === "Browser"
+            if (!connection.alive()) return forget(connection, true, false, ends ? reason : undefined)
           }
           return Handlers.report("WebSocket routing handler failed; closing the connection", cause).pipe(
             Effect.andThen(terminate(connection, "routing handler failed"))
@@ -510,7 +521,7 @@ export const register = <E, R>(
     const writable = (connection: Connection, direction: "page" | "server"): WebSocketRoute.Writable => ({
       send: Effect.fnUntraced(function*(message: WebSocketRoute.Message) {
         if (isRealmRetired(connection.realm, connection.realmState)) {
-          return yield* Effect.fail(realmGone(connection.realm, retiredReason(connection.realmState)))
+          return yield* Effect.fail(realmGone(connection.realm, endReason(connection.realmState)))
         }
         if (SubscriptionRef.getUnsafe(connection.status) !== "open") {
           return yield* Effect.fail(
@@ -552,7 +563,7 @@ export const register = <E, R>(
             )
           }
           if (isRealmRetired(connection.realm, connection.realmState)) {
-            return yield* Effect.fail(realmGone(connection.realm, retiredReason(connection.realmState)))
+            return yield* Effect.fail(realmGone(connection.realm, endReason(connection.realmState)))
           }
           if (SubscriptionRef.getUnsafe(connection.status) === "closed") return
           yield* command(connection, { type: "close", direction, code, reason }, true)
@@ -616,7 +627,7 @@ export const register = <E, R>(
             protocol?: string
           ) {
             if (isRealmRetired(connection.realm, connection.realmState)) {
-              return yield* Effect.fail(realmGone(connection.realm, retiredReason(connection.realmState)))
+              return yield* Effect.fail(realmGone(connection.realm, endReason(connection.realmState)))
             }
             if (SubscriptionRef.getUnsafe(status) === "closed") {
               return yield* Effect.fail(fail(invalidState("closed")))
@@ -704,7 +715,7 @@ export const register = <E, R>(
         const refuse = Effect.suspend(
           (): Effect.Effect<WebSocketRoute.Decision, WebSocketRoute.WebSocketRouteError | Target.TargetGone> => {
             if (isRealmRetired(connection.realm, connection.realmState)) {
-              return Effect.fail(realmGone(connection.realm, retiredReason(connection.realmState)))
+              return Effect.fail(realmGone(connection.realm, endReason(connection.realmState)))
             }
             if (SubscriptionRef.getUnsafe(status) === "closed") {
               return Effect.fail(fail(invalidState("closed")))
@@ -1030,7 +1041,9 @@ export const register = <E, R>(
           Effect.catchCause((cause) => {
             if (!incoming.alive() || !live) return Effect.void
             const gone = goneRealm(cause, incoming.realm)
-            if (Option.isSome(gone)) return Effect.sync(() => retire(incoming.realm, gone.value))
+            if (Option.isSome(gone)) {
+              return Effect.sync(() => retire(incoming.realm, endReason(incoming.realmState, gone.value)))
+            }
             return Handlers.report("WebSocket bridge failed", cause).pipe(
               Effect.andThen(Effect.sync(() => fault(incoming.realm)))
             )
@@ -1097,7 +1110,7 @@ export const register = <E, R>(
             Effect.gen(function*() {
               if (retireOnTeardown || ownerEnded()) retireTrackedRealms()
               for (const connection of connections.values()) {
-                yield* forget(connection, true, false, retiredReason(connection.realmState))
+                yield* forget(connection, true, false, endReason(connection.realmState))
               }
               yield* Queue.clear(incoming)
             })
@@ -1149,8 +1162,8 @@ export const register = <E, R>(
             if (error.target._tag === "Realm" && error.target.id === realm) {
               goneRealms.set(realm, error.reason)
               if (state !== undefined) {
+                state.reason ??= endReason(state, error.reason)
                 state.retired = true
-                state.reason ??= error.reason
               }
             }
           } else yield* Handlers.report("WebSocket routing cleanup could not confirm draining", result.cause)
@@ -1159,12 +1172,7 @@ export const register = <E, R>(
       for (const connection of connections.values()) {
         const gone = goneRealms.get(connection.realm)
         if (isRealmRetired(connection.realm, connection.realmState) || gone !== undefined) {
-          yield* forget(
-            connection,
-            true,
-            false,
-            connection.realmState.reason ?? gone ?? ownerClosedReason(connection.realmState)
-          )
+          yield* forget(connection, true, false, gone)
         } else if (acknowledged.has(connection.realm)) yield* forget(connection, false)
         else yield* forget(connection, false, true)
       }

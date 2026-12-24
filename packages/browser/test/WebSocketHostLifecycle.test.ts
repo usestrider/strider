@@ -1651,3 +1651,45 @@ it.effect("ends a socket quietly when its handler finds the originating page clo
     )
   )
 })
+
+it.effect("closes a connection whose handler finds its own access to the open page released", () => {
+  const realm = Target.RealmId.make("R-handler-released-page")
+  const errors: Array<unknown> = []
+  return harness(
+    (getBridge, emit) =>
+      Effect.gen(function*() {
+        const { bridge, events } = yield* openPageSocket(getBridge, emit, realm, (id) =>
+          Effect.fail(
+            new Target.TargetGone({
+              target: { _tag: "Page", id },
+              reason: new Target.AccessReleased({}),
+              diagnostics: Operation.diagnosticsNow()
+            })
+          ))
+        assert.isTrue(bridge.receive(
+          realm,
+          Effect.succeed(JSON.stringify({
+            token: bridge.token,
+            type: "message",
+            id: "1",
+            direction: "page",
+            sequence: 1,
+            bytes: 4,
+            message: { _tag: "Text", data: "ping" }
+          })),
+          { _tag: "Worker", realm },
+          { isAlive: () => true }
+        ))
+        yield* events.pipe(Stream.runDrain)
+        assert.deepStrictEqual(errors, ["WebSocket routing handler failed; closing the connection"])
+      }),
+    () => Effect.succeed({ _tag: "Value" as const, value: { type: "undefined" as const } })
+  ).pipe(
+    Effect.provideService(
+      Logger.CurrentLoggers,
+      new Set([Logger.make((entry) => {
+        if (entry.logLevel === "Error") errors.push([entry.message].flat()[0])
+      })])
+    )
+  )
+})
