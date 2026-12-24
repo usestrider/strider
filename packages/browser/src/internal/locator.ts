@@ -3655,7 +3655,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             const armOthers = (
               targetDoc: Target.DocumentId,
               sourceFrame: Target.NavigableId,
-              destinationFrame?: Target.NavigableId
+              destinationFrame?: Target.NavigableId,
+              /** The point in `targetDoc` the gesture starts at, when the target shows a document there. */
+              shownPoint?: { readonly x: number; readonly y: number }
             ): Effect.Effect<
               "armed" | { readonly navigating: Target.NavigableId },
               Locator.LocatorError | Target.TargetGone | Deadline.Timeout
@@ -3694,26 +3696,56 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   }
                 }
                 if (others.length === 0) return "armed" as const
-                const batch = Effect.forEach(
-                  others,
-                  (other) =>
-                    Effect.suspend(() => {
-                      const required = requiredSet.has(other.frame)
-                      if (
-                        !required &&
-                        Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, other.frame) !==
-                          undefined
-                      ) {
-                        return Effect.void
+                // The frames the target shows where the gesture starts, and those nested in them, are meant to take it
+                const meant = shownPoint === undefined
+                  ? Effect.succeed(new Set<Target.NavigableId>())
+                  : Runtime.framesShownAt(owner.runtime, owner.page, targetDoc, sourceFrame, shownPoint, id).pipe(
+                    Effect.map((shown) => {
+                      const within = new Set(shown)
+                      const { frames } = owner.page.state.getUnsafe()
+                      for (let added = true; added;) {
+                        added = false
+                        for (const frame of frames) {
+                          if (!within.has(frame.id) && within.has(frame.parent)) {
+                            within.add(frame.id)
+                            added = true
+                          }
+                        }
                       }
-                      armedOthers.push(other)
-                      const arm = Runtime.armStrayPointerGuard(owner.runtime, other.document, guardScope, guardSeq, id)
-                      return required
-                        ? arm
-                        : Effect.raceFirst(arm, Runtime.navigationPending(owner.page, other.frame).pipe(Effect.asVoid))
-                    }),
-                  { concurrency: "unbounded", discard: true }
-                ).pipe(Effect.as("armed" as const))
+                      return within
+                    })
+                  )
+                const armEach = (within: ReadonlySet<Target.NavigableId>) =>
+                  Effect.forEach(
+                    others.filter((other) => !within.has(other.frame)),
+                    (other) =>
+                      Effect.suspend(() => {
+                        const required = requiredSet.has(other.frame)
+                        if (
+                          !required &&
+                          Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, other.frame) !==
+                            undefined
+                        ) {
+                          return Effect.void
+                        }
+                        armedOthers.push(other)
+                        const arm = Runtime.armStrayPointerGuard(
+                          owner.runtime,
+                          other.document,
+                          guardScope,
+                          guardSeq,
+                          id
+                        )
+                        return required
+                          ? arm
+                          : Effect.raceFirst(
+                            arm,
+                            Runtime.navigationPending(owner.page, other.frame).pipe(Effect.asVoid)
+                          )
+                      }),
+                    { concurrency: "unbounded", discard: true }
+                  )
+                const batch = meant.pipe(Effect.flatMap(armEach), Effect.as("armed" as const))
                 const requiredNavigating = requiredFrames.length === 1
                   ? Effect.as(Runtime.navigationPending(owner.page, sourceFrame), { navigating: sourceFrame } as const)
                   : Effect.raceFirst(
@@ -3827,7 +3859,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 send: send(again.value),
                 sourceFrame,
                 local: again.value.local,
-                armOthers: (destinationFrame) => armOthers(again.value.routed.document, sourceFrame, destinationFrame),
+                armOthers: (destinationFrame) =>
+                  armOthers(
+                    again.value.routed.document,
+                    sourceFrame,
+                    destinationFrame,
+                    again.value.response.shows === true ? again.value.local ?? undefined : undefined
+                  ),
                 disarm: disarmBeforeRetry(sourceFrame),
                 sendFill: (events) =>
                   watchedDoc === undefined

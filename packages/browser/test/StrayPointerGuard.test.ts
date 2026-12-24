@@ -270,6 +270,83 @@ describe("multi-document pointer guard", () => {
       })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
     }))
 
+  const shownHarness = Effect.fnUntraced(function*(options: {
+    readonly shows: boolean
+    readonly lookup?: Effect.Effect<Option.Option<Target.NavigableId>, Adapter.AdapterError>
+  }) {
+    const calls = { contentFrame: 0, elementAt: 0 }
+    const childDoc = Target.DocumentId.make("child-doc-1")
+    const h = yield* makeHarness({
+      contentFrame: () =>
+        Effect.suspend(() => {
+          calls.contentFrame++
+          return options.lookup ?? Effect.succeedNone
+        }),
+      onEngine: (_document, request) =>
+        request.op === "act"
+          ? {
+            _tag: "Ready",
+            element: "<iframe>",
+            scrolled: false,
+            point: { x: 10, y: 10 },
+            ...(options.shows ? { shows: true } : {}),
+            draggable: false,
+            checked: null,
+            fill: null,
+            selected: null
+          }
+          : undefined,
+      onEvaluate: (_document, _realm, call) => {
+        if (call.functionDeclaration === Engine.element) {
+          const raw = call.arguments[0]
+          if (raw?._tag === "Value" && raw.value.type === "string" && raw.value.value.includes(`"at"`)) {
+            calls.elementAt++
+          }
+        }
+        return undefined
+      }
+    })
+    const click = Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* h.commitFrame(page.id, Target.NavigableId.make("child-1"), childDoc, "https://example.com/child")
+      yield* page.locator("#target").click()
+    })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    yield* click
+    return { calls, h, childDoc }
+  })
+
+  it.effect("looks up no frame for a target that isn't over one", () =>
+    Effect.gen(function*() {
+      const { calls, childDoc, h } = yield* shownHarness({ shows: false })
+      assert.deepStrictEqual(calls, { contentFrame: 0, elementAt: 0 })
+      assert.deepStrictEqual(h.strayArms.map((entry) => entry.document), [childDoc])
+    }))
+
+  it.effect("clicks when the frame lookup finds its document gone", () =>
+    Effect.gen(function*() {
+      const gone = new Adapter.AdapterError({
+        reason: {
+          _tag: "Gone",
+          target: { _tag: "Document", id: Target.DocumentId.make("gone") },
+          reason: new Target.DocumentReplaced({})
+        }
+      })
+      const { calls, childDoc, h } = yield* shownHarness({ shows: true, lookup: Effect.fail(gone) })
+      assert.deepStrictEqual(calls, { contentFrame: 1, elementAt: 1 })
+      assert.strictEqual(h.inputDispatches, 1)
+      assert.deepStrictEqual(h.strayArms.map((entry) => entry.document), [childDoc])
+    }))
+
+  it.effect("guards no child frame when the backend can't say which one the target shows", () =>
+    Effect.gen(function*() {
+      const unsupported = new Adapter.AdapterError({
+        reason: { _tag: "Unsupported", capability: "frames.contentFrame", hint: "" }
+      })
+      const { h } = yield* shownHarness({ shows: true, lookup: Effect.fail(unsupported) })
+      assert.strictEqual(h.inputDispatches, 1)
+      assert.deepStrictEqual(h.strayArms, [])
+    }))
+
   it.effect("never retries dblclick once the target guard already decided (accepted click 1)", () =>
     Effect.gen(function*() {
       const targetFrame = Target.NavigableId.make("frame-target")

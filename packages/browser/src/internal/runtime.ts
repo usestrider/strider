@@ -774,6 +774,8 @@ export const elementIn = (
     readonly validationSteps?: ReadonlyArray<Engine.Step>
     /** Answer the iframe with its identity, as a frame hop keeps it. */
     readonly identify?: boolean
+    /** In place of `steps`: the element showing a document at this point of a guarded action's target. */
+    readonly at?: { readonly x: number; readonly y: number }
   } | null,
   id: Diagnostics.OperationId,
   /** The iframes entered on the way to `document`, whose visibility its lookup judges by. */
@@ -792,6 +794,7 @@ export const elementIn = (
       scroll: frame?.scroll ?? false,
       ...(frame?.validationSteps === undefined ? {} : { validationSteps: frame.validationSteps }),
       ...(frame?.identify === true ? { identify: true } : {}),
+      ...(frame?.at === undefined ? {} : { at: frame.at }),
       ...frameShown(hops),
       ...(control ? { control: true } : {})
     }),
@@ -835,6 +838,48 @@ export const elementIn = (
       }
     }))
   )
+
+/**
+ * The frames that a gesture at `point` of `document`, the frame `parent`'s, is meant for: the one the element there
+ * shows. Where the element shows a document but the backend can't say which frame holds it, every child frame of
+ * `parent`. The frames nested in these are meant for it too, which the caller adds.
+ */
+export const framesShownAt = (
+  runtime: Runtime,
+  page: Model.PageEntry,
+  document: Target.DocumentId,
+  parent: Target.NavigableId,
+  point: { readonly x: number; readonly y: number },
+  id: Diagnostics.OperationId
+): Effect.Effect<ReadonlyArray<Target.NavigableId>, SendFailure> => {
+  const children = () =>
+    page.state.getUnsafe().frames.filter((frame) => frame.parent === parent).map((frame) => frame.id)
+  return Effect.acquireUseRelease(
+    elementIn(runtime, document, [], { scroll: false, identify: true, at: point }, id, undefined),
+    (found) => {
+      if (Option.isNone(found) || found.value._tag !== "Found") return Effect.succeed([])
+      const { identity, node } = found.value
+      const unnamed = identity === "object" || identity === "embed"
+      return runtime.model.adapter.contentFrame(node).pipe(
+        Effect.map(Option.match({
+          onNone: () => unnamed ? children() : [],
+          onSome: (frame) => [frame]
+        })),
+        Effect.catch((error) =>
+          isMoved(error)
+            ? Effect.succeed([])
+            : !Deadline.isTimeout(error) && error.reason._tag === "Unsupported"
+            ? Effect.succeed(children())
+            : Effect.fail(fromAdapter(error, id, runtime.backend))
+        )
+      )
+    },
+    (found) =>
+      Option.isSome(found) && found.value._tag === "Found"
+        ? Operation.detached(runtime.model.adapter.releaseNodes([found.value.node])).pipe(Effect.ignore)
+        : Effect.void
+  )
+}
 
 /** Sends `request` to the engine in `document`: `None` when its realm has gone. */
 const askIn = (

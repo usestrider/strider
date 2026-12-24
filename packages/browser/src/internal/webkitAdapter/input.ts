@@ -437,12 +437,16 @@ const childFrameOf = Effect.fnUntraced(function*(state: State, node: Adapter.Nod
     "frames.contentFrame",
     "frames.contentFrame"
   )
-  const child = yield* Automation.resolveChildFrameHandle({
-    browsingContextHandle: handle,
-    frameHandle,
-    nodeHandle
-  })
-    .pipe(Protocol.on(process.automation), Effect.map(({ result }) => result), answered)
+  const resolveChild = (by: { readonly nodeHandle: Automation.NodeHandle } | { readonly ordinal: number }) =>
+    Automation.resolveChildFrameHandle({ browsingContextHandle: handle, frameHandle, ...by })
+      .pipe(Protocol.on(process.automation), Effect.map(({ result }) => result), answered)
+  let child = yield* resolveChild({ nodeHandle })
+  // Automation finds an iframe's or a frame's frame by its element, and an object's only by its place among the
+  // window's frames
+  if (Option.isNone(child) || child.value === mainFrameHandle) {
+    const ordinal = yield* objectFrameOrdinal(state, node)
+    if (ordinal !== undefined) child = yield* resolveChild({ ordinal })
+  }
   // An element that holds no frame, or one whose document hasn't loaded yet; the main frame's handle is
   // Automation's answer for no frame at all (QUIRKS.md, Q227)
   if (Option.isNone(child) || child.value === mainFrameHandle) return Option.none<L1Target.NavigableId>()
@@ -451,6 +455,20 @@ const childFrameOf = Effect.fnUntraced(function*(state: State, node: Adapter.Nod
   if (Option.isNone(matched)) return Option.none<L1Target.NavigableId>()
   state.frameHandles.set(matched.value, child.value)
   return Option.some(matched.value.id)
+})
+
+/** Where an `object`'s window is among its window's frames: `undefined` for another element, or one not there. */
+const objectFrameOrdinal = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
+  const document = yield* documentOf(state, node.document)
+  const target = yield* targetOf(document.frame.page)
+  const { result } = yield* Runtime.callFunctionOn({
+    objectId: node.binding as Runtime.RemoteObjectId,
+    functionDeclaration: "function() { const held = this instanceof HTMLObjectElement ? this.contentWindow : null; " +
+      "for (let i = 0; held !== null && i < window.length && i < 1000; i++) if (window[i] === held) return i; " +
+      "return -1 }",
+    returnByValue: true
+  }).pipe(Protocol.on(target.session), Effect.mapError(Kit.protocolError))
+  return typeof result.value === "number" && result.value >= 0 ? result.value : undefined
 })
 
 /** Whether a node is in its document, where Automation can find it. */
