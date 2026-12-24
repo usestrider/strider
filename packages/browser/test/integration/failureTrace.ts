@@ -138,8 +138,8 @@
  * start and `schedstat` from its main thread's, so subtract the sample before. `state` and `wchan` are that instant's.
  * `state`, `schedstat` and `wchan` are a process's main thread's alone. A process whose parent has exited, such as the
  * `strider` command's daemon, is no longer a descendant and isn't seen. A file that can't be read, unless its process
- * has exited, is counted in the sample's `unreadable`; a process whose `stat` is one of them is missing from the
- * sample, with any descendants it has.
+ * has exited, is counted in the sample's `unreadable`. A process whose `stat` can't be read is missing from the
+ * sample. So are its descendants, unless it is the test process, whose pid is already known.
  *
  * These are clues, not causes:
  *
