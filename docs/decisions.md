@@ -3018,8 +3018,12 @@ target enables `Fetch` only while a route, an `auth` route, proxy credentials, o
 disables it once none does. Chromium answers `Fetch.enable` before the page has the interceptor's loaders, so a
 declaration that enables it from disabled waits for one `Runtime.evaluate` round trip, which reaches the page behind
 them; a request the page starts after the declaration returns is intercepted. Chromium holds that answer while a
-cross-document navigation is under way in the target and while a dialog is open on it, so the wait also ends when
-the model has either. A navigation in flight still gets the loaders before its old document's next request. The
+cross-document navigation is under way in the target, and nothing orders `Fetch.enable`'s reply alone ahead of the
+old document's next request. So the declaration then waits for a `Target.setAutoAttach` that attaches nothing: the
+browser process handles it, and answers once the page has, over the same pipe. It goes on a second session attached
+for that one command, since sending it again on the target's own session has Chromium remove that session's
+auto-attach and add it back, and a worker started in between would not be held. Returning on `Fetch.enable`'s reply
+was rejected for that gap, and waiting for the navigation to commit for making a route wait on the server. The
 browser process gives the loaders only to the documents it has taken in, so a document the renderer committed just
 before the enable keeps the loaders its commit carried; the browser reports each document it takes in with
 `Network.policyUpdated`, ordered with replies on the session, so when one comes after `Fetch.enable`'s reply and

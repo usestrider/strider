@@ -271,6 +271,11 @@ export interface TargetEntry {
    */
   windowSize?: WindowSize | undefined
   overrideLock?: Semaphore.Semaphore | undefined
+  /**
+   * Keeps one `Target.setAutoAttach` at a time in flight on the target while an interception write waits for one:
+   * Chromium answers an earlier one as soon as another arrives, on any of the target's sessions.
+   */
+  autoAttachLock?: Semaphore.Semaphore | undefined
   viewportLock?: Semaphore.Semaphore | undefined
   scriptLock?: Semaphore.Semaphore | undefined
 }
@@ -1068,10 +1073,13 @@ export interface State extends Kit.Ending {
    * does, whose `Network.dataReceived` events are counted (`streamOwner`).
    */
   readonly bodyStreams: Set<PageEntry | ContextEntry>
-  /** The body mirrors' sessions (`TargetEntry.bodyMirror`), whose events the fold drops. */
-  readonly bodyMirrors: Set<ProtocolClient.Session>
-  /** How many body mirror attaches each target has whose attach the fold hasn't seen yet, by target id. */
-  readonly mirrorsAttaching: Map<string, number>
+  /**
+   * The second sessions Strider attaches to a target it already has, whose events the fold drops: body mirrors
+   * (`TargetEntry.bodyMirror`), and those an interception write waits through while a navigation is held.
+   */
+  readonly sideSessions: Set<ProtocolClient.Session>
+  /** How many side session attaches each target has whose attach the fold hasn't seen yet, by target id. */
+  readonly sidesAttaching: Map<string, number>
   /**
    * The `Network` ids of request chains credentials were sent for, by `credentialsScope`, each mapped to the target
    * holding interception while the chain can still challenge or redirect, or `undefined` once its response headers
@@ -1271,8 +1279,8 @@ export const make = (options: {
     streaming: new Map(),
     commits: new Map(),
     bodyStreams: new Set(),
-    bodyMirrors: new Set(),
-    mirrorsAttaching: new Map(),
+    sideSessions: new Set(),
+    sidesAttaching: new Map(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
     lostWhilePending: new Set(),
@@ -1827,6 +1835,8 @@ export const realmOf = (state: State, id: L1Target.RealmId): Effect.Effect<Realm
     () => Kit.gone({ _tag: "Realm", id }, new L1Target.RealmDestroyed({})),
     (realm) => !realm.ended
   )
+
+export const autoAttachLock = (target: TargetEntry) => target.autoAttachLock ??= Semaphore.makeUnsafe(1)
 
 /** Whether the browser has reported a page or frame target's renderer gone, and not yet back. */
 export const rendererGone = (target: TargetEntry): boolean =>

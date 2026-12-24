@@ -2292,6 +2292,85 @@ describe("CDP crash session cleanup", () => {
       }).pipe(Effect.scoped)
   )
 
+  for (const ending of ["reply", "interrupt"] as const) {
+    it.effect(`waits past a navigation that starts during the evaluate on a second session (${ending})`, () =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        const evaluating = yield* Deferred.make<void>()
+        const waiting = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<void>()
+        const pageSession = {
+          ...session,
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.suspend(() => {
+              sent.push(command.method)
+              return command.method === "Runtime.evaluate"
+                ? Deferred.succeed(evaluating, undefined).pipe(Effect.andThen(Effect.never))
+                : Effect.succeed({})
+            }),
+          // What the navigation's own handling reads once the declaration has gone on
+          start: () => Effect.succeed(Effect.never)
+        } as unknown as ProtocolClient.Session
+        const side = {
+          ...session,
+          key: "side",
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.suspend(() => {
+              sent.push(`side ${command.method}`)
+              return Deferred.succeed(waiting, undefined).pipe(
+                Effect.andThen(Deferred.await(reply)),
+                Effect.as({})
+              )
+            })
+        } as unknown as ProtocolClient.Session
+        const root = {
+          ...session,
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.sync(() => {
+              sent.push(command.method)
+              return command.method === "Target.attachToTarget" ? { sessionId: "side" } : {}
+            })
+        } as ProtocolClient.Session
+        const fixture = yield* withPage(pageSession)
+        const state: State.State = {
+          ...fixture.state,
+          root: () => root,
+          control: { ...control, received: () => side }
+        }
+        Object.assign(fixture.target, { page: fixture.page })
+        state.targets.set(pageSession, fixture.target)
+        const handlers = Navigation.register(Kit.handlers<State.Event>())
+        const declaring = yield* Declare.declare(state, { _tag: "Page", page: fixture.page.id }, {
+          _tag: "Intercept",
+          patterns: ["https://page.test/*"],
+          phases: ["request"]
+        }).pipe(Effect.forkScoped)
+        yield* Deferred.await(evaluating)
+        handlers.apply("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "next",
+          url: "https://page.test/next",
+          navigationType: "differentDocument"
+        }, { state, target: fixture.target, received: 1 })
+        yield* state.buffer.flush
+        yield* Deferred.await(waiting)
+        assert.isUndefined(declaring.pollUnsafe(), "returns only once the second session's command is answered")
+        if (ending === "reply") {
+          yield* Deferred.succeed(reply, undefined)
+          yield* Fiber.join(declaring)
+        } else {
+          yield* Fiber.interrupt(declaring)
+        }
+        assert.deepStrictEqual(sent.slice(0, 5), [
+          "Fetch.enable",
+          "Runtime.evaluate",
+          "Target.attachToTarget",
+          "side Target.setAutoAttach",
+          "Target.detachFromTarget"
+        ])
+      }).pipe(Effect.scoped))
+  }
+
   it.effect("skips Runtime.evaluate and Network.setCacheDisabled when an iframe crashes after Fetch.enable replies", () =>
     Effect.gen(function*() {
       const childSent: Array<string> = []
