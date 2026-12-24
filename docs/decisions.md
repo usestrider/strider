@@ -1281,9 +1281,9 @@ when requested rather than introducing separate name strings or speculative opti
 An event being published is not a completed match: delivery can load and decode a response body or wait for a
 navigation, and a caller predicate can reject it or still be running. A one-shot wait commits exactly one outcome:
 completed delivery accepted by its predicate, delivery/predicate failure, its registration-time deadline, target
-end, or acquiring-scope cancellation. Entries queued before target end, while none is being delivered, are still the
-wait's: the queue ends after them, so the worker delivers and checks them first and fails the wait with
-`TargetGone` only once it is empty. A delivery or predicate already running when the target ends may be blocked on
+end, loss of events by its source, or acquiring-scope cancellation. Entries queued before target end, while none is
+being delivered, are still the wait's: the queue ends after them, so the worker delivers and checks them first and
+fails the wait with `TargetGone` only once it is empty. A delivery or predicate already running when the target ends may be blocked on
 it, so then target end commits `TargetGone` in the channel's end path.
 A channel that already ended commits that failure at registration.
 Scope cancellation commits before stopping workers; completed results, errors, and timeouts remain latched.
@@ -2412,11 +2412,6 @@ handler with its run-time failure, which reports the mistake only when a page co
 
 ## Explicit script WebSocket observation
 
-When the script loses reports, a `NetworkConnection.next` that could have taken one fails at once with
-`EventOverflow`, as a stream does, since a later connection might not be the first match; waiting out the deadline
-for a `Timeout` with a hint was rejected, because nothing can complete the wait and the caller loses the whole
-budget to learn less.
-
 Where the protocol reports no WebSocket frames or close (WebDriver BiDi), `observeWebSockets({ implementation:
 "script" })` on a page or a context installs the routing script to report sockets without changing their traffic,
 and its reports become ordinary `NetworkConnection`s, on every backend. It is a declaration of its own because the
@@ -2431,6 +2426,11 @@ page opens more than one same-URL socket whose handshakes can't be told apart by
 frames and keeps the handshake entries with no messages. Rejected: matching ambiguous same-URL script sockets by
 arrival order, which can silently attribute one socket's messages to another handshake when connections and handshakes
 interleave or an earlier socket was missed.
+
+When the script loses reports, a `NetworkConnection.next` that could have taken one fails at once with
+`EventOverflow`, as a stream does, since a later connection might not be the first match; waiting out the deadline
+for a `Timeout` with a hint was rejected, because nothing can complete the wait and the caller loses the whole
+budget to learn less.
 
 ## Existing-context storage replacement
 

@@ -260,7 +260,8 @@ const EventOverflowTypeId = "~@usestrider/browser/Subscription/EventOverflow"
  * `lostBy` says which happened. With `"consumer"`, the stream's own consumer fell behind, and only that stream
  * fails; other subscriptions to the same events go on. With `"source"`, the source lost events, as a page script
  * watching WebSockets does past its limits: that fails every stream and `next` wait that could have taken them, even
- * a stream with an empty or unbounded buffer, since a later event might not be the first match.
+ * a stream with an empty or unbounded buffer. A wait doesn't go on to later events, since one of those might not be
+ * the first match.
  *
  * `bound` is the buffer's size: `Capacity` for a stream, and `Infinity` for an unbounded one or a `next`, which has
  * no bound. `at` is when the subscription overflowed. `diagnostics` describes the operation that reads the failure
