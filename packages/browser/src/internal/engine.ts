@@ -474,6 +474,11 @@ interface ElementRequest extends Embedded {
   readonly identify?: boolean
   /** Answer the control the element stands for, as a form action acts on: a label's control. */
   readonly control?: boolean
+  /**
+   * In place of `steps`: the element showing a document that the last guarded action's target has at this point,
+   * answered as `identify` does, with its tag name for an identity.
+   */
+  readonly at?: { readonly x: number; readonly y: number }
 }
 
 /** What a `change` wait counts as a change: every signal, only animation frames, or only DOM mutations. */
@@ -790,6 +795,8 @@ export const Response = Schema.Union([
     candidates: Schema.optionalKey(Schema.Array(Point)),
     /** The action point, for `Point`. */
     point: Schema.NullOr(Point),
+    /** For a guarded `Point`: the point, or a candidate, is over an element of the target that shows a document. */
+    shows: Schema.optionalKey(Schema.Boolean),
     /** Whether an HTML drag would start from it: it or an ancestor is `draggable`. */
     draggable: Schema.Boolean,
     /** For `Checked`: whether it is checked. */
@@ -6850,6 +6857,16 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           ) {
             response = { ...response, candidates: points }
           }
+          // Only a round that goes on to send input is followed by the lookup
+          if (
+            response._tag === "Ready" && request.apply && action._tag === "Point" && action.guard && point !== null
+          ) {
+            const recipient = pointerRecipient(element)
+            if ((response.candidates ?? [point]).some((each) => shownAt(recipient, each) !== null)) {
+              shownRecipient = new WeakRef(recipient)
+              response = { ...response, shows: true }
+            }
+          }
           if (request.stability === "capture" && checks.stable > 0 && !request.apply && response._tag === "Ready") {
             const captured = {
               token: `${generation}:${++stabilitySequence}`,
@@ -8786,10 +8803,34 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const request = JSON.parse(text) as ElementRequest
     return elementOf(request)
   }
+  /**
+   * Whether an element may show a document of its own, which input over it goes to. Firefox answers no window for an
+   * `object` showing another origin's document, so an `object` or `embed` is taken to show one.
+   */
+  const showsDocument = (element: Element): boolean =>
+    isHTML(element, "iframe") || isHTML(element, "frame") || isHTML(element, "object") || isHTML(element, "embed")
+
+  /** The element showing a document that `recipient` has under a point, if the pointer would hit one there. */
+  const shownAt = (recipient: Element, point: { readonly x: number; readonly y: number }): Element | null => {
+    const hit = hitTarget(point.x, point.y)
+    return hit !== null && showsDocument(hit) && flatContains(recipient, hit) ? hit : null
+  }
+
+  /** What the last guarded action whose point was over a document receives its pointer events on. */
+  let shownRecipient: WeakRef<Element> | null = null
+
   const elementOf = (
     request: ElementRequest
   ): Element | Array<Element> | readonly [Element, string | null, FrameShown] | string => {
     clearTreeCaches()
+    if (request.at !== undefined) {
+      const recipient = shownRecipient?.deref()
+      shownRecipient = null
+      const held = recipient === undefined ? null : shownAt(recipient, request.at)
+      return held === null
+        ? JSON.stringify({ _tag: "NoMatch" } satisfies Response)
+        : [held, held.localName, frameShown(held)]
+    }
     let found: Array<Element>
     try {
       if (request.validationSteps !== undefined) validateSteps(request.validationSteps)

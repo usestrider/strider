@@ -407,6 +407,7 @@ export const openState = (page: Model.PageEntry, id: Diagnostics.OperationId) =>
 
 const string = (value: string): Adapter.LocalValue => ({ _tag: "Value", value: { type: "string", value } })
 const number = (value: number): Adapter.LocalValue => ({ _tag: "Value", value: { type: "number", value } })
+const boolean = (value: boolean): Adapter.LocalValue => ({ _tag: "Value", value: { type: "boolean", value } })
 
 const call = (
   runtime: Runtime,
@@ -774,6 +775,8 @@ export const elementIn = (
     readonly validationSteps?: ReadonlyArray<Engine.Step>
     /** Answer the iframe with its identity, as a frame hop keeps it. */
     readonly identify?: boolean
+    /** In place of `steps`: the element showing a document at this point of a guarded action's target. */
+    readonly at?: { readonly x: number; readonly y: number }
   } | null,
   id: Diagnostics.OperationId,
   /** The iframes entered on the way to `document`, whose visibility its lookup judges by. */
@@ -792,6 +795,7 @@ export const elementIn = (
       scroll: frame?.scroll ?? false,
       ...(frame?.validationSteps === undefined ? {} : { validationSteps: frame.validationSteps }),
       ...(frame?.identify === true ? { identify: true } : {}),
+      ...(frame?.at === undefined ? {} : { at: frame.at }),
       ...frameShown(hops),
       ...(control ? { control: true } : {})
     }),
@@ -835,6 +839,52 @@ export const elementIn = (
       }
     }))
   )
+
+/**
+ * The frames that a gesture at `point` of `document`, the frame `parent`'s, is meant for: the one the element there
+ * shows. Where the element shows a document but the backend can't say which frame holds it, every child frame of
+ * `parent`. The frames nested in these are meant for it too, which the caller adds.
+ *
+ * The lookup runs in a fiber of its own, so the caller can stop waiting while it is out: it releases the node it
+ * read, whenever the read answers, and no one waits for the release.
+ */
+export const framesShownAt = (
+  runtime: Runtime,
+  page: Model.PageEntry,
+  document: Target.DocumentId,
+  parent: Target.NavigableId,
+  point: { readonly x: number; readonly y: number },
+  id: Diagnostics.OperationId
+): Effect.Effect<ReadonlyArray<Target.NavigableId>, SendFailure> => {
+  const children = () =>
+    page.state.getUnsafe().frames.filter((frame) => frame.parent === parent).map((frame) => frame.id)
+  const lookup = Effect.gen(function*() {
+    const found = yield* elementIn(runtime, document, [], { scroll: false, identify: true, at: point }, id, undefined)
+    if (Option.isNone(found) || found.value._tag !== "Found") return []
+    const { identity, node } = found.value
+    const unnamed = identity === "object" || identity === "embed"
+    return yield* runtime.model.adapter.contentFrame(node).pipe(
+      Effect.map(Option.match({
+        onNone: () => unnamed ? children() : [],
+        onSome: (frame) => [frame]
+      })),
+      Effect.catch((error) =>
+        isMoved(error)
+          ? Effect.succeed([])
+          : !Deadline.isTimeout(error) && error.reason._tag === "Unsupported"
+          ? Effect.succeed(children())
+          : Effect.fail(fromAdapter(error, id, runtime.backend))
+      ),
+      Effect.ensuring(
+        Operation.detached(runtime.model.adapter.releaseNodes([node])).pipe(
+          Effect.ignore,
+          Effect.forkIn(runtime.model.scope, { startImmediately: true })
+        )
+      )
+    )
+  })
+  return Effect.flatMap(Effect.forkIn(lookup, runtime.model.scope, { startImmediately: true }), Fiber.join)
+}
 
 /** Sends `request` to the engine in `document`: `None` when its realm has gone. */
 const askIn = (
@@ -2445,9 +2495,10 @@ export const insertText = (
  * zero eviction) so any out-of-order or delayed `arm(scope, seq)` with `seq <= maxDisarmed` is a no-op and never
  * leaks listeners. Only trusted gesture-start events (`pointerdown`, `mousedown`, `touchstart`) trigger `blocked`,
  * so a cross-frame `dragTo` drop (`pointerup`/`mouseup` in the destination document) is not blocked; once blocked,
- * that event and every remaining guarded event are stopped.
+ * that event and every remaining guarded event are stopped. As a `witness` it stops nothing, and only notes such an
+ * event.
  */
-export const strayPointerGuardArm = `function(scope, seq) {
+export const strayPointerGuardArm = `function(scope, seq, witness) {
   if (typeof scope !== "string" || typeof seq !== "number" || !Number.isFinite(seq)) return;
   const key = Symbol.for("@usestrider/browser/strayPointerGuard");
   let root = globalThis[key];
@@ -2522,6 +2573,7 @@ export const strayPointerGuardArm = `function(scope, seq) {
   const replaced = new (kept?.MutationObserver ?? MutationObserver)(listenAll);
   const entry = {
     blocked: null,
+    landed: false,
     remove: () => {
       replaced.disconnect();
       for (const type of GUARDED) window.removeEventListener(type, handler, true);
@@ -2529,6 +2581,11 @@ export const strayPointerGuardArm = `function(scope, seq) {
   };
   const handler = (event) => {
     if (!event.isTrusted) return;
+    // A witness, in a document the gesture is meant for, only notes that a press landed
+    if (witness === true) {
+      if (STARTS.has(event.type)) entry.landed = true;
+      return;
+    }
     if (entry.blocked === null) {
       if (!STARTS.has(event.type)) return;
       const target = typeof event.composedPath === "function" ? event.composedPath()[0] : event.target;
@@ -2545,7 +2602,7 @@ export const strayPointerGuardArm = `function(scope, seq) {
 /**
  * Lightweight stray-document pointer guard disarm script. Advances `maxDisarmed` for `scope` to at least `seq`,
  * removes capture listeners for `seq` and any active entry with `activeSeq <= maxDisarmed`, and returns `seq`'s
- * intercepted element description (or `null`).
+ * intercepted element description, `true` where it was a witness that saw a press, or `null`.
  */
 export const strayPointerGuardDisarm = `function(scope, seq) {
   if (typeof scope !== "string" || typeof seq !== "number" || !Number.isFinite(seq)) return null;
@@ -2567,6 +2624,7 @@ export const strayPointerGuardDisarm = `function(scope, seq) {
       state.active.delete(activeSeq);
       entry.remove();
       if (activeSeq === seq && typeof entry.blocked === "string") blocked = entry.blocked;
+      else if (activeSeq === seq && entry.landed === true) blocked = true;
     }
   }
   return blocked;
@@ -2596,7 +2654,8 @@ const runStrayPointerGuard = (
   functionDeclaration: string,
   scope: string,
   seq: number,
-  id: Diagnostics.OperationId
+  id: Diagnostics.OperationId,
+  witness = false
 ): Effect.Effect<Option.Option<Adapter.RemoteValue>, SendFailure> =>
   Effect.suspend(() => {
     const entry = runtime.model.document(document)
@@ -2604,7 +2663,11 @@ const runStrayPointerGuard = (
     const run = Effect.gen(function*() {
       const world = yield* ownWorld(runtime, utilityWorld)
       const realm = yield* runtime.model.adapter.realm(document, world)
-      return yield* call(runtime, realm, functionDeclaration, [string(scope), number(seq)])
+      return yield* call(runtime, realm, functionDeclaration, [
+        string(scope),
+        number(seq),
+        ...(witness ? [boolean(true)] : [])
+      ])
     })
     return Effect.raceFirst(
       Effect.map(run, (result) => ({ _tag: "Result" as const, result })),
@@ -2635,13 +2698,20 @@ export const armStrayPointerGuard = (
   document: Target.DocumentId,
   scope: string,
   seq: number,
-  id: Diagnostics.OperationId
+  id: Diagnostics.OperationId,
+  /** For a document the gesture is meant for: stop nothing, and note a press that lands. */
+  witness = false
 ): Effect.Effect<void, SendFailure> =>
-  Effect.asVoid(runStrayPointerGuard(runtime, document, strayPointerGuardArm, scope, seq, id))
+  Effect.asVoid(runStrayPointerGuard(runtime, document, strayPointerGuardArm, scope, seq, id, witness))
+
+/** What a stray guard saw: a press it stopped, or, as a witness, one that landed where it was meant to. */
+export type StrayVerdict =
+  | { readonly _tag: "Blocked"; readonly by: string }
+  | { readonly _tag: "Landed" }
 
 /**
- * Removes the lightweight stray-document pointer guard `(scope, seq)` from `document` and returns a validated
- * description of the intercepted element if it stopped a trusted gesture start, or `None`.
+ * Removes the lightweight stray-document pointer guard `(scope, seq)` from `document` and returns what it saw, with
+ * a validated description of the intercepted element, or `None` when it saw no press.
  */
 export const disarmStrayPointerGuard = (
   runtime: Runtime,
@@ -2649,13 +2719,16 @@ export const disarmStrayPointerGuard = (
   scope: string,
   seq: number,
   id: Diagnostics.OperationId
-): Effect.Effect<Option.Option<string>, SendFailure> =>
+): Effect.Effect<Option.Option<StrayVerdict>, SendFailure> =>
   Effect.map(
     runStrayPointerGuard(runtime, document, strayPointerGuardDisarm, scope, seq, id),
-    (value) =>
-      Option.isSome(value) && value.value.type === "string"
-        ? validateStrayBlocked(value.value.value)
+    (value): Option.Option<StrayVerdict> => {
+      if (Option.isNone(value)) return Option.none()
+      if (value.value.type === "boolean" && value.value.value === true) return Option.some({ _tag: "Landed" })
+      return value.value.type === "string"
+        ? Option.map(validateStrayBlocked(value.value.value), (by) => ({ _tag: "Blocked", by }))
         : Option.none()
+    }
   )
 
 /**

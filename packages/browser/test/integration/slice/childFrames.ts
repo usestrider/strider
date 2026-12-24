@@ -4,7 +4,7 @@
  * means, without waiting on either: the child is at the iframe's URL, and its navigation is logged once.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { type Browser, type Page, PageNavigation } from "@usestrider/browser"
+import { type Browser, Deadline, type Page, PageNavigation } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import type * as Layer from "effect/Layer"
 import { site } from "../adapter/harness.ts"
@@ -24,10 +24,61 @@ const attachFrame = (page: Page.Page, id: string, url: string) =>
     await new Promise((resolve) => frame.onload = resolve)
   }, { id, url })
 
+/**
+ * A page's own count of the trusted clicks on the button filling a document, reported to the top page, and the
+ * `srcdoc` of an iframe filling one.
+ */
+const counting = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
+  "<script>onclick=(e)=>{if(e.isTrusted)top.postMessage('click','*')}</script>"
+const escaped = (html: string) => html.replaceAll("&", "&amp;").replaceAll("\"", "&quot;")
+const filling = (html: string) =>
+  `<iframe style="position:fixed;inset:0;width:100%;height:100%;border:0" srcdoc="${escaped(html)}"></iframe>`
+const listening = "<script>window.clicks=0;onmessage=(e)=>{if(e.data==='click')window.clicks++}</script>"
+
+/** Waits for the top page to hear `clicks` clicks, then long enough that a further one would have arrived. */
+const assertClicks = Effect.fnUntraced(function*(page: Page.Page, clicks: number) {
+  const heard = yield* page.evaluateInMainWorld(async (clicks) => {
+    const state = window as unknown as { clicks: number }
+    for (let i = 0; i < 100 && state.clicks < clicks; i++) await new Promise((resolve) => setTimeout(resolve, 10))
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    return state.clicks
+  }, clicks)
+  assert.strictEqual(heard, clicks)
+})
+
+/** Opens `body` on the fixture's origin and returns once it and everything it shows has loaded. */
+const show = Effect.fnUntraced(function*(body: string) {
+  const { origin } = yield* site
+  const page = yield* SharedContext.newPage
+  yield* page.goto(fixtureUrl(origin, listening + body), { waitUntil: "load" })
+  return page
+})
+
 export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} child frames`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
       const it = SharedContext.guard(suite)
+      it.effect(
+        "does not replay a dblclick when the first click inside the target iframe brings a sibling over it",
+        () =>
+          Effect.gen(function*() {
+            const page = yield* show(
+              `<iframe id="target" style="position:absolute;left:0;top:0" srcdoc="${escaped(counting)}"></iframe>` +
+                "<iframe id=\"cover\" style=\"position:absolute;left:400px;top:0\" srcdoc=\"cover\"></iframe>"
+            )
+            yield* page.evaluateInMainWorld(() => {
+              const target = document.querySelector<HTMLIFrameElement>("#target")!
+              const sibling = document.querySelector<HTMLIFrameElement>("#cover")!
+              target.contentWindow!.addEventListener("click", () => {
+                sibling.style.left = "0px"
+                setTimeout(() => sibling.style.left = "400px", 200)
+              }, { once: true })
+            })
+            yield* page.locator("#target").dblclick().pipe(Deadline.within("3 seconds"))
+            yield* assertClicks(page, 1)
+          }),
+        timeout
+      )
 
       it.effect("holds a child frame's URL once the page has awaited its load", () =>
         Effect.gen(function*() {
@@ -108,6 +159,84 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
               assert.deepStrictEqual(reads.slice(0, 4), ["safe", "safe", "safe", "safe"])
               assert.deepStrictEqual(reads.slice(4), ["complete", "complete"])
             }
+          }),
+        timeout
+      )
+
+      it.effect(
+        "clicks the content of an iframe that is the target, however deep it fills it",
+        () =>
+          Effect.gen(function*() {
+            const page = yield* show(`<iframe id="plain" srcdoc="${escaped(counting)}"></iframe>`)
+            yield* page.locator("#plain").click().pipe(Deadline.within("2 seconds"))
+            yield* assertClicks(page, 1)
+            const nested = `<iframe id="outer" srcdoc="${escaped(filling(counting))}"></iframe>`
+            const second = yield* show(nested)
+            yield* second.locator("#outer").click().pipe(Deadline.within("2 seconds"))
+            yield* assertClicks(second, 1)
+          }),
+        timeout
+      )
+
+      it.effect(
+        "clicks the content of a cross-origin iframe a target element wraps",
+        () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            // Firefox doesn't deliver page coordinates into a cross-site frame, so there the frame comes from a second
+            // server, another origin of the same site
+            const source = fixtureUrl(name === "Firefox" ? origin : crossSite, counting)
+            const page = yield* show(`<div id="wrap" style="width:300px"><iframe src="${source}"></iframe></div>`)
+            yield* page.locator("#wrap").click().pipe(Deadline.within("2 seconds"))
+            yield* assertClicks(page, 1)
+          }),
+        timeout
+      )
+
+      it.effect(
+        "clicks the content of an object or embed that shows a document",
+        () =>
+          Effect.gen(function*() {
+            // Relative, so the document is of the page's own origin
+            const data = fixtureUrl("", counting)
+            const page = yield* show(`<object id="object" type="text/html" data="${escaped(data)}"></object>`)
+            yield* page.locator("#object").click().pipe(Deadline.within("2 seconds"))
+            yield* assertClicks(page, 1)
+            const embedded = yield* show(`<embed id="embed" type="text/html" src="${escaped(data)}">`)
+            yield* embedded.locator("#embed").click().pipe(Deadline.within("2 seconds"))
+            yield* assertClicks(embedded, 1)
+          }),
+        timeout
+      )
+
+      it.effect(
+        "guards a sibling iframe that moves over a target iframe",
+        () =>
+          Effect.gen(function*() {
+            const cover = "<script>for(const t of ['pointerdown','mousedown','click'])" +
+              "addEventListener(t,()=>top.postMessage('covered','*'))</script>"
+            const page = yield* show(
+              `<script>window.covered=0;addEventListener('message',(e)=>{if(e.data==='covered')window.covered++})</script>` +
+                `<iframe id="target" style="position:absolute;left:0;top:0" srcdoc="${escaped(counting)}"></iframe>` +
+                `<iframe id="cover" style="position:absolute;left:400px;top:0" srcdoc="${escaped(cover)}"></iframe>`
+            )
+            yield* page.evaluateInMainWorld(() => {
+              const target = document.querySelector<HTMLIFrameElement>("#target")!
+              const sibling = document.querySelector<HTMLIFrameElement>("#cover")!
+              let moved = false
+              const move = () => {
+                if (moved) return
+                moved = true
+                sibling.style.left = "0px"
+                setTimeout(() => sibling.style.left = "400px", 200)
+              }
+              target.addEventListener("mouseenter", move)
+              target.contentWindow!.addEventListener("mousemove", move)
+            })
+            yield* page.locator("#target").click().pipe(Deadline.within("3 seconds"))
+            yield* assertClicks(page, 1)
+            const covered = yield* page.evaluateInMainWorld(() => (window as unknown as { covered: number }).covered)
+            assert.strictEqual(covered, 0)
           }),
         timeout
       )

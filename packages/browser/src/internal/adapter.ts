@@ -1448,7 +1448,10 @@ export interface AdapterConnection {
     frame?: InputFrame,
     lands?: ReadonlyArray<Target.NavigableId>
   ) => Effect.Effect<void, AdapterError>
-  /** The frame an iframe element holds, by the element's binding; `None` while it holds none. */
+  /**
+   * The frame an element that shows a document holds, such as an iframe or an object, by the element's binding; `None`
+   * while it holds none, or where the backend can't name an object's or embed's.
+   */
   readonly contentFrame: (node: NodeBinding) => Effect.Effect<Option.Option<Target.NavigableId>, AdapterError>
   /** Geometry includes its coordinate document; native queries can cross same-process frame boundaries. */
   readonly geometry: (node: NodeBinding, kind: Geometry.Kind) => Effect.Effect<Geometry.Result, AdapterError>
