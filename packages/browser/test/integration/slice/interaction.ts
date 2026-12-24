@@ -10454,12 +10454,15 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
         }
 
-        it.effect(
-          "a single line break submits no form from an input in a closed shadow root",
-          () =>
-            Effect.scoped(Effect.gen(function*() {
-              const { url } = yield* fixture(() =>
-                `<div id="host"></div>${out}<script>
+        for (const mode of name === "Chromium" ? ["plain", "contenteditable", "designMode"] : ["plain"]) {
+          it.effect(
+            `a single line break submits no form from an input in a closed shadow root (${mode})`,
+            () =>
+              Effect.scoped(Effect.gen(function*() {
+                const { url } = yield* fixture(() =>
+                  `<div id="host"></div>${out}<script>
+                if ("${mode}" === "contenteditable") host.contentEditable = "true"
+                if ("${mode}" === "designMode") document.designMode = "on"
                 const root = host.attachShadow({ mode: "closed" })
                 root.innerHTML = '<form><input value="old"></form>'
                 root.querySelector("form").addEventListener("submit", (event) => {
@@ -10471,15 +10474,17 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 input.select()
                 window.value = () => input.value
               </script>`
-              )
-              const page = yield* newPage
-              yield* page.goto(url, { waitUntil: "load" })
-              yield* page.keyboard.insertText("\n")
-              assert.strictEqual(yield* page.evaluateInMainWorld(() => (window as any).value() as string), "")
-              assert.strictEqual(yield* page.locator("#out").readText, "nothing yet")
-            })),
-          timeout
-        )
+                )
+                const page = yield* newPage
+                yield* page.goto(url, { waitUntil: "load" })
+                yield* page.keyboard.insertText("\n")
+                const value = yield* page.evaluateInMainWorld(() => (window as any).value() as string)
+                const status = yield* page.locator("#out").readText
+                assert.deepStrictEqual({ value, status }, { value: "", status: "nothing yet" })
+              })),
+            timeout
+          )
+        }
 
         it.effect(
           "a textarea and editable content take a single line break as itself",
