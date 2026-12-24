@@ -5142,6 +5142,30 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "clear succeeds when an earlier window listener sees the deletion and restores and locks the field",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.setContent(`<input id="field" value="old">${out}<script>
+              window.addEventListener("input", event => {
+                const input = event.target
+                if (input.value === "") {
+                  ${say("'deleted'")}
+                  input.value = "old"
+                  input.readOnly = true
+                }
+              }, true)
+            </script>`)
+            const field = page.locator("#field")
+            const result = yield* field.clear().pipe(Effect.result)
+            assert.strictEqual(yield* page.locator("#out").readText, "deleted")
+            assert.strictEqual(yield* field.readValue, "old")
+            assert(result._tag === "Success", result._tag === "Failure" ? String(result.failure) : "")
+          })),
+        timeout
+      )
+
+      it.effect(
         "clear and an empty fill fail when the field stops taking input before anything is deleted",
         () =>
           Effect.scoped(Effect.gen(function*() {
