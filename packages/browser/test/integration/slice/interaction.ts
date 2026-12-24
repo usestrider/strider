@@ -4991,6 +4991,37 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "accepts a design-mode fill a listener hides and cancels after setContent, to write the text itself later",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name === "Chromium") {
+              context.skip("Chromium can't see a canceled beforeinput that's hidden after document.open")
+            }
+            const page = yield* newPage
+            yield* page.setContent(`<p id="target">old</p><script>
+              document.designMode = "on"
+              window.written = new Promise((resolve) => {
+                window.addEventListener("beforeinput", (event) => {
+                  event.stopImmediatePropagation()
+                  event.preventDefault()
+                  document.designMode = "off"
+                  setTimeout(() => {
+                    document.getElementById("target").textContent = "new"
+                    resolve()
+                  }, 100)
+                }, { capture: true, once: true })
+              })
+            </script>`)
+            yield* page.activate
+            const target = page.locator("#target")
+            yield* target.fill("new")
+            yield* page.evaluateInMainWorld(() => (window as unknown as { written: Promise<void> }).written)
+            assert.strictEqual(yield* target.readText, "new")
+          })),
+        timeout
+      )
+
+      it.effect(
         "fails a design-mode fill when document.open leaves nowhere for the text to go",
         () =>
           Effect.scoped(Effect.gen(function*() {

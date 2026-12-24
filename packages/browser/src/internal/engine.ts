@@ -6423,8 +6423,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * `nothing` says that none of the text went in, or that nothing was deleted: the content is as it was and isn't the
    * text already, the focus is nowhere that takes text, and the page didn't cancel the input. An `input` that counts
    * calls `onTaken`. For `command`, which WebKit follows with `input` even when nothing went in, only one that finds
-   * the content changed counts. WebKit also always dispatches `beforeinput` first, so a command that never got here
-   * may have been canceled. A canceled insertion has no `input`: for the browser's, a task after its `beforeinput`,
+   * the content changed counts. WebKit also always dispatches `beforeinput` first, so a command whose `beforeinput`
+   * never got here may have been canceled, unless its `input`, of type `insertText`, did: WebKit sends none for a
+   * canceled one. A canceled insertion has no `input`: for the browser's, a task after its `beforeinput`,
    * when every listener has run, calls `onTaken` unless nothing went in.
    */
   const watchInsertion = (
@@ -6443,6 +6444,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const own: Array<Event> = []
     let ownTarget: EventTarget | undefined
     let taken = false
+    // The command's own `input` arrived, so its `beforeinput` wasn't canceled, whether or not that one got here
+    let commanded = false
     let removed = false
     const canceled = (): boolean =>
       keys.some((event) => defaultPrevented(event)) ||
@@ -6462,7 +6465,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         fieldContents(target) === before && !unselected()
     }
     const nothing = (): boolean =>
-      !taken && !canceled() && (by !== "command" || beforeInputs.length > 0) && before !== text &&
+      !taken && !canceled() && (by !== "command" || beforeInputs.length > 0 || commanded) && before !== text &&
       fieldContents(target) === before && !dom.queryCommandEnabled(document, "insertText")
     const note = (event: Event) => {
       if (!event.isTrusted) return
@@ -6504,6 +6507,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           (inputType === "insertLineBreak" || inputType === "insertParagraph")
         if (!enter && inputType !== (own[0] as InputEvent).inputType) return
       }
+      if (by === "command" && (event as InputEvent).inputType === "insertText") commanded = true
       if (canceled() || inert()) return
       taken = true
       onTaken?.()
