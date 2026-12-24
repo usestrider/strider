@@ -160,7 +160,11 @@ export const NotReady = Schema.Union([
    */
   Schema.TaggedStruct("Inert", { by: Schema.String, dialog: Schema.optional(Schema.String) }),
   Schema.TaggedStruct("BlockedByModal", { dialog: Schema.String }),
-  Schema.TaggedStruct("OutsideViewport", {}),
+  /**
+   * `unscrolled` when the inViewport check is off, so the element wasn't scrolled toward the viewport, though an iframe
+   * on the way to it may have been.
+   */
+  Schema.TaggedStruct("OutsideViewport", { unscrolled: Schema.optional(Schema.Boolean) }),
   Schema.TaggedStruct("NotStable", {}),
   Schema.TaggedStruct("NoRenderingOpportunity", {}),
   Schema.TaggedStruct("Covered", { by: Schema.String }),
@@ -929,7 +933,10 @@ export const Response = Schema.Union([
     viewport: Clip,
     /** Whether it was scrolled into view. */
     scrolled: Schema.Boolean,
-    /** Why the iframe isn't hit at the point given (`Covered` or `NoPointerEvents`), or `null` when it is. */
+    /**
+     * Why the iframe isn't hit at the point given (`Covered`, `NoPointerEvents`, or with `scroll` off an unscrolled
+     * `OutsideViewport`), or `null` when it is.
+     */
     covered: Schema.NullOr(NotReady),
     /** This document's scroll offset. */
     scroll: Point,
@@ -5205,6 +5212,24 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       ? { _tag: "NoPointerEvents", element: describe(element) }
       : { _tag: "Covered", by: hit === null ? "nothing at that point" : describe(hit) }
 
+  /**
+   * Why the pointer check missed at a point. With the inViewport check off, the element wasn't scrolled to put the
+   * point in view, though an iframe on the way may have been, and a hit test finds nothing outside the viewport, so
+   * such a point is reported as outside it rather than covered.
+   */
+  const missedAt = (
+    element: Element,
+    hit: Element | null,
+    point: { readonly x: number; readonly y: number },
+    clip: Clip | undefined,
+    checksViewport: boolean
+  ): NotReady => {
+    const reason = missed(element, hit)
+    return reason._tag === "Covered" && !checksViewport && !insideBounds(point, viewportBounds(clip))
+      ? { _tag: "OutsideViewport", unscrolled: true }
+      : reason
+  }
+
   const inertReason = (element: Element, shown: FrameShown | undefined): NotReady | null => {
     const by = inertAncestor(element)
     const modal = blockingModal(element)
@@ -6854,11 +6879,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         : []
       const point = points[0] ?? null
       if (reason === null && element !== undefined && (action._tag === "Point" || checks.receivesPointer)) {
-        if (point === null) reason = { _tag: "OutsideViewport" }
-        else if (checks.receivesPointer) {
+        if (point === null) {
+          reason = checks.inViewport ? { _tag: "OutsideViewport" } : { _tag: "OutsideViewport", unscrolled: true }
+        } else if (checks.receivesPointer) {
           const hit = hitTarget(point.x, point.y)
           if (hit === null || !flatContains(pointerRecipient(element), hit)) {
-            reason = missed(element, hit)
+            reason = missedAt(element, hit, point, request.clip, checks.inViewport)
             if (request.diagnoseBlockedFrame !== true && reason._tag === "Covered" && checks.inViewport) {
               scrollAside(element, position, request.clip, request.frameOrigin, state)
             }
@@ -8964,8 +8990,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     let covered: NotReady | null = null
     if (request.point !== null && canUseGeometry()) {
-      const hit = hitTarget(origin.x + request.point.x, origin.y + request.point.y)
-      if (hit !== iframe) covered = missed(iframe, hit)
+      const point = { x: origin.x + request.point.x, y: origin.y + request.point.y }
+      const hit = hitTarget(point.x, point.y)
+      // `scroll` is the inViewport check
+      if (hit !== iframe) covered = missedAt(iframe, hit, point, request.clip, request.scroll)
     }
     const bounds = viewportBounds(request.clip)
     const viewport = {

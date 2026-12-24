@@ -157,7 +157,9 @@ export const explain = (reason: Engine.NotReady, frames: number, emulatesFocus: 
     case "BlockedByModal":
       return `A modal dialog, ${reason.dialog}, blocks the element`
     case "OutsideViewport":
-      return "The element is outside the viewport, even after it was scrolled into view"
+      return reason.unscrolled === true
+        ? "The element has no action point in the viewport, and the inViewport check is off, so it wasn't scrolled into view"
+        : "The element is outside the viewport, even after it was scrolled into view"
     case "NotStable":
       return `The element kept moving: its box changed within ${frames} frames`
     case "NoRenderingOpportunity":
@@ -3402,8 +3404,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   return Option.none<Ready>()
                 }
                 if (translated._tag === "NotReady") {
-                  if (translated.reason._tag !== "Covered") return notReady(translated.reason)
-                  covered ??= translated.reason
+                  const { reason } = translated
+                  // A parent's miss, covered or out of view with the inViewport check off, leaves the next candidate
+                  if (reason._tag !== "Covered" && !(reason._tag === "OutsideViewport" && reason.unscrolled === true)) {
+                    return notReady(reason)
+                  }
+                  covered ??= reason
                   continue
                 }
                 return Option.some<Ready>({
