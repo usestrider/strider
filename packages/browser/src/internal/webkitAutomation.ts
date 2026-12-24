@@ -824,8 +824,8 @@ export const start: (
   yield* Launch.checkArgs([{ input: "args", args: settings.args }], commandLine)
   const scope = yield* Effect.scope
   // What the layer runs in, such as its ledger, tracer and protocol settings, for every process started later, without
-  // the launch's operation, its id, deadlines, span or frame: a later process starts under the operation that starts it, such
-  // as `newContext`, never the launch's, whose deadline has passed by then
+  // the launch's operation, its id, deadlines, span or frame: a later process starts under the operation that starts
+  // it, such as `newContext`, never the launch's, whose deadline has passed by then
   const context = Context.omit(
     Context.Service<never, unknown>(OperationKey.CurrentKey),
     Deadline.CurrentDeadline,

@@ -68,7 +68,6 @@ const fits = Effect.fnUntraced(function*(
   const { at, budget } = yield* Operation.budget
   yield* record.during(
     "resolving",
-    at,
     FileInputImpl.checkSelection(runtime, chooser.element.value, selected, {
       page: Option.some(page),
       at,
@@ -216,7 +215,6 @@ const prepareMade = Effect.fnUntraced(function*(
       )
   const apply = yield* record.during(
     "resolving",
-    at,
     FileInputImpl.prepareMade(runtime, node, files, {
       dispatch: record,
       page: Option.some(page),

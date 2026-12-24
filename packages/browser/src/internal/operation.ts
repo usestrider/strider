@@ -356,15 +356,10 @@ export class Record implements Operation.Operation {
 
   /**
    * Runs `self`, a stage of the operation whose `Timeout` is in `phase` whatever was sent before it, such as a check
-   * ahead of a write. This operation's and its enclosing operations' `Timeout`s take the phase while `self` runs, and
-   * afterwards only where it was interrupted once `at`, the deadline it runs under, had passed: an operation's own
-   * timer interrupts before it makes the `Timeout`.
+   * ahead of a write. This operation's and its enclosing operations' `Timeout`s take the phase while `self` runs. A
+   * timer that ends an operation reads it as it fires (`timer`), before it interrupts `self`.
    */
-  during<A, E, R>(
-    phase: Phase,
-    at: MonotonicInstant.MonotonicInstant,
-    self: Effect.Effect<A, E, R>
-  ): Effect.Effect<A, E, R> {
+  during<A, E, R>(phase: Phase, self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
     return Effect.acquireUseRelease(
       Effect.sync(() => {
         const stage = {}
@@ -373,12 +368,27 @@ export class Record implements Operation.Operation {
         return { stage, records }
       }),
       () => self,
-      ({ records, stage }, exit) =>
+      ({ records, stage }) =>
         Effect.sync(() => {
-          if (Exit.hasInterrupts(exit) && this.clock.now() >= at) return
           for (const record of records) record.stages.delete(stage)
         })
     )
+  }
+
+  /** The phase of the stage it is in (`during`), if it is in one. */
+  private stage(): Phase | undefined {
+    return Array.from(this.stages.values()).at(-1)
+  }
+
+  /**
+   * A timer of `millis` on `clock` that ends this operation. As it fires, before what it races is interrupted, it reads
+   * the stage, and gives what makes the `Timeout` afterwards, with the steps the interrupted work has added by then.
+   */
+  timer(clock: BrowserClock.BrowserClock, millis: number) {
+    return Effect.map(clock.sleep(millis), () => {
+      const stage = this.stage()
+      return (hint: TimeoutHint, phase?: Phase) => this.timeout(hint, phase ?? stage)
+    })
   }
 
   /** Milliseconds left before the deadline, at least 0. */
@@ -534,7 +544,7 @@ export class Record implements Operation.Operation {
     const last = Option.fromNullishOr(this.history.at(-1))
     const timeout = new Deadline.Timeout({
       operation: this.name,
-      phase: phase ?? Array.from(this.stages.values()).at(-1) ?? this.phase(),
+      phase: phase ?? this.stage() ?? this.phase(),
       budget,
       last,
       history: [...this.history],
@@ -579,12 +589,14 @@ export class Record implements Operation.Operation {
     // Not `Effect.timeoutOption`, which sleeps on the fiber's `Clock`: the deadline is on the browser's clock, which
     // `TestClock` doesn't move for a real browser (`browserClock.ts`)
     return Effect.suspend(() =>
-      Effect.raceFirst(Effect.asSome(self), Effect.as(this.clock.sleep(this.left()), Option.none<A>()))
+      Effect.raceFirst(
+        Effect.map(self, (value) => ({ _tag: "Done" as const, value })),
+        Effect.map(this.timer(this.clock, this.left()), (timeout) => ({ _tag: "Expired" as const, timeout }))
+      )
     ).pipe(
-      Effect.flatMap(Option.match({
-        onNone: () => Effect.fail(this.timeout(hint(), phase)),
-        onSome: Effect.succeed
-      }))
+      Effect.flatMap((outcome) =>
+        outcome._tag === "Done" ? Effect.succeed(outcome.value) : Effect.fail(outcome.timeout(hint(), phase))
+      )
     )
   }
 }
