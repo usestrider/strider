@@ -5,16 +5,26 @@
  * navigation to end and names it (redacted) if the deadline passes first.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, NetworkRequest, type Page, PageNavigation } from "@usestrider/browser"
+import {
+  Browser,
+  Deadline,
+  NetworkRequest,
+  type Page,
+  PageNavigation,
+  Target,
+  type WebSocketRoute
+} from "@usestrider/browser"
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
+import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import * as http from "node:http"
 import type * as net from "node:net"
 
@@ -238,42 +248,70 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
         timeout
       )
 
+      const closeWithSocket = (nested: boolean) =>
+        Effect.scoped(Effect.gen(function*() {
+          const served = yield* stallingServer
+          const closing = yield* Scope.fork(yield* Effect.scope)
+          const context = yield* Browser.newContext().pipe(Scope.provide(closing))
+          const owner = nested ? yield* Scope.fork(closing) : closing
+          const page = yield* context.newPage.pipe(Scope.provide(owner))
+          yield* page.exposeBinding("answer", { arguments: Schema.Tuple([]), result: Schema.Int }, () =>
+            Effect.succeed(1)).pipe(Scope.provide(owner))
+          const messages: Array<string> = []
+          const loggers = new Set(yield* Logger.CurrentLoggers)
+          loggers.add(Logger.make((entry) => {
+            messages.push(String(entry.message))
+          }))
+          const opened = yield* Deferred.make<WebSocketRoute.Connection>()
+          yield* page.routeWebSocket(
+            "ws://example.invalid/socket",
+            (connection) =>
+              connection.open({
+                fromPage: (message, reply) =>
+                  reply.send(message)
+              }).pipe(Effect.tap(() =>
+                Deferred.succeed(opened, connection)
+              )),
+            { implementation: "script" }
+          ).pipe(Scope.provide(owner), Effect.provideService(Logger.CurrentLoggers, loggers))
+          yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
+          const echoed = yield* page.evaluateInMainWorld(() =>
+            new Promise<string>((resolve) => {
+              const socket = new WebSocket("ws://example.invalid/socket")
+              socket.onopen = () => socket.send("hello")
+              socket.onmessage = (event) => resolve(event.data)
+            })
+          )
+          assert.strictEqual(echoed, "hello")
+          const connection = yield* Deferred.await(opened)
+          const events = yield* connection.events
+          yield* page.evaluateInMainWorld(() => {
+            location.href = "/never"
+          })
+          yield* served.requested("/never")
+          const { elapsed, exit } = yield* timed(
+            Scope.close(closing, Exit.void).pipe(Effect.provideService(Logger.CurrentLoggers, loggers))
+          )
+          assert(Exit.isSuccess(exit), `close: ${String(exit)} after ${elapsed} ms`)
+          assert.isBelow(elapsed, 5_000, `the close took ${elapsed} ms`)
+          assert.deepStrictEqual(messages.filter((message) => message.includes("could not confirm draining")), [])
+          const error = yield* events.pipe(Stream.runDrain, Effect.flip)
+          assert(Target.isTargetGone(error), String(error))
+          const reason = yield* page.closed
+          assert(reason._tag === "PageClosed" && error.reason._tag === "PageClosed")
+          assert.strictEqual(error.reason.by, reason.by)
+          assert.strictEqual(error.reason.reason, reason.reason)
+        }))
+
       it.effect(
         "closes a page holding a binding and a WebSocket route promptly while its navigation is pending",
-        () =>
-          Effect.scoped(Effect.gen(function*() {
-            const served = yield* stallingServer
-            const closing = yield* Scope.fork(yield* Effect.scope)
-            const page = yield* Browser.newPage().pipe(Scope.provide(closing))
-            yield* page.exposeBinding("answer", { arguments: Schema.Tuple([]), result: Schema.Int }, () =>
-              Effect.succeed(1)).pipe(Scope.provide(closing))
-            yield* page.routeWebSocket(
-              "ws://example.invalid/socket",
-              (connection) =>
-                connection.open({
-                  fromPage: (message, reply) =>
-                    reply.send(message)
-                }),
-              { implementation: "script" }
-            ).pipe(Scope.provide(closing))
-            yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
-            const echoed = yield* page.evaluateInMainWorld(() =>
-              new Promise<string>((resolve) => {
-                const socket = new WebSocket("ws://example.invalid/socket")
-                socket.onopen = () =>
-                  socket.send("hello")
-                socket.onmessage = (event) => resolve(event.data)
-              })
-            )
-            assert.strictEqual(echoed, "hello")
-            yield* page.evaluateInMainWorld(() => {
-              location.href = "/never"
-            })
-            yield* served.requested("/never")
-            const { elapsed, exit } = yield* timed(Scope.close(closing, Exit.void))
-            assert(Exit.isSuccess(exit), `close: ${String(exit)} after ${elapsed} ms`)
-            assert.isBelow(elapsed, 5_000, `the close took ${elapsed} ms`)
-          })),
+        () => closeWithSocket(false),
+        timeout
+      )
+
+      it.effect(
+        "keeps the WebSocket's page close reason when the context closes its child scope first",
+        () => closeWithSocket(true),
         timeout
       )
 
