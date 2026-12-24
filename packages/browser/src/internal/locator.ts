@@ -2323,6 +2323,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     const taken = Effect.gen({ self: this }, function*() {
       // `dispatchInput` returns once the model holds every fact received before the insertion's reply, the page's call
       // among them. A call that comes after the reply, as it may from a cross-site frame, races the read
+      const countedAt = performance.now()
+      const countedRead = !(decided !== undefined && Deferred.isDoneUnsafe(decided))
       // Whether nothing went in, or none where the page didn't say, which leaves the watch to be removed
       const answer = decided !== undefined && Deferred.isDoneUnsafe(decided)
         ? Option.some(false)
@@ -2348,6 +2350,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             decided === undefined ? Effect.never : Effect.as(Deferred.await(decided), Option.some(false))
           )
         )
+      process.stderr.write(
+        `insertion-wait read=${countedRead ? 1 : 0} verdict=${
+          decided !== undefined && Deferred.isDoneUnsafe(decided) ? 1 : 0
+        } ms=${(performance.now() - countedAt).toFixed(3)}\n`
+      )
       if (Option.isSome(answer)) answered()
       const nothing = Option.getOrElse(answer, () => false)
       if (!nothing) return true
