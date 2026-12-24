@@ -30,31 +30,29 @@ const attachFrame = (page: Page.Page, id: string, url: string) =>
  */
 const counting = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
   "<script>onclick=(e)=>{if(e.isTrusted)top.postMessage('click','*')}</script>"
-const escaped = (html: string) => html.replaceAll("&", "&amp;").replaceAll('"', "&quot;")
+const escaped = (html: string) => html.replaceAll("&", "&amp;").replaceAll("\"", "&quot;")
 const filling = (html: string) =>
   `<iframe style="position:fixed;inset:0;width:100%;height:100%;border:0" srcdoc="${escaped(html)}"></iframe>`
 const listening = "<script>window.clicks=0;onmessage=(e)=>{if(e.data==='click')window.clicks++}</script>"
 
 /** Waits for the top page to hear `clicks` clicks, then long enough that a further one would have arrived. */
-const assertClicks = (page: Page.Page, clicks: number) =>
-  Effect.gen(function*() {
-    const heard = yield* page.evaluateInMainWorld(async (clicks) => {
-      const state = window as unknown as { clicks: number }
-      for (let i = 0; i < 100 && state.clicks < clicks; i++) await new Promise((resolve) => setTimeout(resolve, 10))
-      await new Promise((resolve) => setTimeout(resolve, 100))
-      return state.clicks
-    }, clicks)
-    assert.strictEqual(heard, clicks)
-  })
+const assertClicks = Effect.fnUntraced(function*(page: Page.Page, clicks: number) {
+  const heard = yield* page.evaluateInMainWorld(async (clicks) => {
+    const state = window as unknown as { clicks: number }
+    for (let i = 0; i < 100 && state.clicks < clicks; i++) await new Promise((resolve) => setTimeout(resolve, 10))
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    return state.clicks
+  }, clicks)
+  assert.strictEqual(heard, clicks)
+})
 
 /** Opens `body` on the fixture's origin and returns once it and everything it shows has loaded. */
-const show = (body: string) =>
-  Effect.gen(function*() {
-    const { origin } = yield* site
-    const page = yield* SharedContext.newPage
-    yield* page.goto(fixtureUrl(origin, listening + body), { waitUntil: "load" })
-    return page
-  })
+const show = Effect.fnUntraced(function*(body: string) {
+  const { origin } = yield* site
+  const page = yield* SharedContext.newPage
+  yield* page.goto(fixtureUrl(origin, listening + body), { waitUntil: "load" })
+  return page
+})
 
 export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} child frames`, () => {
@@ -163,8 +161,9 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
         "clicks the content of a cross-origin iframe a target element wraps",
         () =>
           Effect.gen(function*() {
-            const { alternate } = yield* site
-            const source = fixtureUrl(alternate, counting)
+            // A second server is another origin of the same site, so every browser keeps the frame in the page's process
+            const { origin } = yield* site
+            const source = fixtureUrl(origin, counting)
             const page = yield* show(`<div id="wrap" style="width:300px"><iframe src="${source}"></iframe></div>`)
             yield* page.locator("#wrap").click().pipe(Deadline.within("2 seconds"))
             yield* assertClicks(page, 1)
@@ -176,8 +175,8 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
         "clicks the content of an object that shows a document",
         () =>
           Effect.gen(function*() {
-            const { origin } = yield* site
-            const data = fixtureUrl(origin, counting)
+            // Relative, so the object's document is of the page's own origin
+            const data = fixtureUrl("", counting)
             const page = yield* show(`<object id="object" type="text/html" data="${escaped(data)}"></object>`)
             yield* page.locator("#object").click().pipe(Deadline.within("2 seconds"))
             yield* assertClicks(page, 1)
