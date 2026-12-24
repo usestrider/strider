@@ -5499,14 +5499,19 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
 <button data-t aria-labelledby="fields"></button>
 <fieldset id="fields"><legend>Read <table><caption></caption><tr><td>Two</td></tr></table></legend></fieldset>
 <button data-t aria-labelledby="outer"></button>
-<table id="outer"><caption>Read <table title="Tip"><caption></caption><tr><td>Two</td></tr></table></caption></table>`
+<table id="outer"><caption>Read <table title="Tip"><caption></caption><tr><td>Two</td></tr></table></caption></table>
+<table aria-label="Sales"><caption>Read <table title="Tip"><caption></caption><tr><td>Two</td></tr></table></caption></table>`
             )
             const names = namesOf(yield* send(marked))
             // Only the tables named by their caption or summary are described by their title
             const described = count(
               yield* send({ op: "count", steps: [{ ...role("table"), description: text("Tip", true) }] })
             )
-            assert.deepStrictEqual({ names, described }, {
+            // A caption that didn't name its table describes it, and is read as a native caption there too
+            const describedByCaption = count(
+              yield* send({ op: "count", steps: [{ ...role("table"), description: text("Read Tip", true) }] })
+            )
+            assert.deepStrictEqual({ names, described, describedByCaption }, {
               names: [
                 "Sales",
                 "Tip",
@@ -5526,7 +5531,8 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
                 "Read",
                 "Read Tip"
               ],
-              described: 2
+              described: 2,
+              describedByCaption: 1
             })
           }), timeout)
 

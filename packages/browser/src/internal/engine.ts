@@ -2882,10 +2882,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     /** The element a reference or label traversal started from was hidden, so its hidden descendants count. */
     readonly hiddenReference: boolean
     /**
-     * Where the node is: the target itself, a descendant in the target's own content, or inside a reference
-     * (`aria-labelledby`, a label, a legend or a caption), where every descendant counts.
+     * Where the node is: the target itself, a descendant in the target's own content, or inside the innermost
+     * traversal that started elsewhere, where every descendant counts: an ARIA reference (`aria-labelledby`,
+     * `aria-describedby` or `aria-errormessage`), or a native label, legend or caption. Only inside an ARIA reference
+     * does a table with a caption give its cells.
      */
-    readonly embedded: "self" | "descendant" | "reference"
+    readonly embedded: "self" | "descendant" | "reference" | "native"
     /** The element the innermost reference or label traversal started from, or `null` outside one. */
     readonly referent: Element | null
     readonly includeHidden: boolean
@@ -3807,11 +3809,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const hint = dom.getAttribute(element, "aria-placeholder") ?? ""
     if (hint !== "" && element === nameRoot && hintNamesFirst(element)) return hint
     // 2F: name from content. In the target's own content, only a descendant whose role allows it.
-    // A table with a caption element, even an empty one, gives its cells to another element only through
-    // aria-labelledby or aria-describedby, not through that element's content, label or legend, as Chromium gives it
-    const captioned = !context.labelledBy && element !== nameRoot && isHTML(element, "table") && role !== "none" &&
+    // A table with a caption element, even an empty one, gives its cells to another element only when the innermost
+    // traversal is an ARIA reference, not through that element's content or a native label, legend or caption, even
+    // one reached through an ARIA reference, as Chromium gives it
+    const captioned = context.embedded !== "reference" && element !== nameRoot && isHTML(element, "table") &&
+      role !== "none" &&
       role !== "presentation" && elementsOf(dom.children(element)).some((child) => dom.localName(child) === "caption")
-    const fromContent = !captioned && (context.embedded === "reference" ||
+    const fromContent = !captioned && (context.embedded === "reference" || context.embedded === "native" ||
       (role !== null && NAME_FROM_CONTENT.has(role)) ||
       // A summary without a role is named by its content too, before its title, as Chromium names it
       (role === null && dom.localName(element) === "summary") ||
@@ -3870,11 +3874,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return value !== null && EDITABLE_VALUES.has(asciiLowercase(value)) && contentEditable(element)
   }
 
-  /** The context for a native label, legend or caption: a reference, hidden if it or an enclosing one is. */
+  /** The context for a native label, legend or caption, hidden if it or an enclosing traversal is. */
   const reference = (context: NameContext, element: Element): NameContext => ({
     ...context,
     hiddenReference: context.hiddenReference || hiddenFromAccessibility(element),
-    embedded: "reference",
+    embedded: "native",
     referent: element
   })
 
@@ -4045,7 +4049,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (source !== "native" && source !== "content") {
         if (isHTML(element, "table")) {
           const caption = elementsOf(dom.children(element)).find((child) => dom.localName(child) === "caption")
-          if (caption !== undefined) return nameOfElement(caption, referenceContext(caption, includeHidden))
+          if (caption !== undefined) {
+            return nameOfElement(caption, reference(referenceContext(caption, includeHidden), caption))
+          }
         } else if (dom.localName(element) === "summary") {
           if (source === "label") {
             const context = referenceContext(element, includeHidden)

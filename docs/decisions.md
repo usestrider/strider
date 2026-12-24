@@ -2513,9 +2513,10 @@ the page declares with `<link rel="icon">` at another URL stays a request.
 
 When an element is named from its content, a descendant in that content contributes only if its role allows it: the
 roles always named from content, no role, and the structural roles w3c/aria#1821 lists, such as `generic`, `list`,
-`paragraph`, and `table`. Inside an `aria-labelledby` target or a native label, every descendant counts. A `table` with
-a `caption` element is the exception, as in Chromium: it gives its content only through `aria-labelledby` or
-`aria-describedby`. Chromium, Firefox, and Playwright compute names this way, so a nested tree item's group or a
+`paragraph`, and `table`. Inside an `aria-labelledby` or `aria-describedby` target or a native label, legend, or caption,
+every descendant counts. A `table` with a `caption` element is the exception, as in Chromium: it gives its content only
+when the innermost of those traversals is an ARIA reference, so not through a native label inside one, unless its role
+is `none` or `presentation`. Chromium, Firefox, and Playwright compute names this way, so a nested tree item's group or a
 heading's `alert` adds nothing. Names keep U+00A0 as accname's flat string does, while name matching collapses
 whitespace on both sides and folds it into a space, as Playwright's role selector does. Snapshot names fold it too, as
 Playwright's aria snapshot does: a snapshot is text to read and diff, where a non-breaking space can't be seen.
