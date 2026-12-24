@@ -77,7 +77,7 @@ import * as ToolkitImpl from "../toolkit.ts"
 import * as Tools from "../tools.ts"
 import * as Attach from "./attach.ts"
 import * as Client from "./client.ts"
-import { closeSession, type Overrun } from "./closeSession.ts"
+import { closeSession, type Overrun, stopOutcome } from "./closeSession.ts"
 import * as ExportTest from "./exportTest.ts"
 import * as Node from "./node.ts"
 import * as Protocol from "./protocol.ts"
@@ -1030,10 +1030,7 @@ ${expressionSource}
               : `stopping ${daemon.name}`
           )
         }
-        const failures = Result.isFailure(stopped) ? [stopped.failure.message] : []
-        // An ended browser leaves nothing behind, so that stop succeeds; one disconnected from may
-        if (overrun?.owned === "launched") yield* Console.error(overrun.message)
-        else if (overrun !== undefined) failures.push(overrun.message)
+        const videos: Array<string> = []
         // What the stop finished, or a closed page left: a file in the session's directory went with it
         for (const { exit, name, path } of daemon.videos.finished) {
           const deleted = path.startsWith(`${daemon.realDir}/`) && (Result.isSuccess(stopped)
@@ -1048,23 +1045,14 @@ ${expressionSource}
               : undefined
             const gone = unmoved !== undefined &&
               !(yield* fs.exists(unmoved.file).pipe(Effect.orElseSucceed(() => false)))
-            failures.push(`the video of ${name} failed: ${gone ? unmoved.hint : failedWith(error).message}`)
+            videos.push(`the video of ${name} failed: ${gone ? unmoved.hint : failedWith(error).message}`)
           } else if (deleted) {
             yield* Console.error(`the video of ${name} was deleted with the session's directory`)
           } else yield* Console.log(`recorded ${name}\n  ${path}`)
         }
-        if (failures.length > 0) {
-          return yield* Effect.fail(
-            new CommandFailed({
-              error: Result.isFailure(stopped)
-                ? stopped.failure.error
-                : overrun?.owned === "attached"
-                ? "SessionFailed"
-                : "VideoFailed",
-              message: failures.join("\n")
-            })
-          )
-        }
+        const outcome = stopOutcome(Result.isFailure(stopped) ? stopped.failure : undefined, overrun, videos)
+        if (outcome.warning !== undefined) yield* Console.error(outcome.warning)
+        if (outcome.failure !== undefined) return yield* Effect.fail(new CommandFailed(outcome.failure))
       })
   )
 

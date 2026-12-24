@@ -8,7 +8,7 @@ import * as Fiber from "effect/Fiber"
 import * as Scope from "effect/Scope"
 import * as TestClock from "effect/testing/TestClock"
 import * as BrowserClock from "../src/internal/browserClock.ts"
-import { closeSession } from "../src/internal/cli/closeSession.ts"
+import { closeSession, type Overrun, stopOutcome } from "../src/internal/cli/closeSession.ts"
 
 /** A session and a browser whose closes are logged; the session's waits, if `silent`, for the browser to close. */
 const scopes = Effect.fnUntraced(function*(silent: boolean) {
@@ -73,5 +73,33 @@ describe("closing a session", () => {
         assert.strictEqual(session.state._tag, "Closed")
         yield* Scope.close(browser, Exit.void)
       }).pipe(onTestClock))
+  }
+})
+
+describe("what stop answers past the limit", () => {
+  const attached: Overrun = { owned: "attached", message: "left open" }
+  const launched: Overrun = { owned: "launched", message: "ended" }
+  const video = "the video of main failed: no reply"
+  for (
+    const [name, overrun, videos, warning, failure] of [
+      ["fails for an attached browser", attached, [], undefined, { error: "SessionFailed", message: "left open" }],
+      ["succeeds, saying so, for a launched one", launched, [], "ended", undefined],
+      [
+        "says both of an attached browser and a failed video",
+        attached,
+        [video],
+        undefined,
+        { error: "SessionFailed", message: `left open\n${video}` }
+      ],
+      [
+        "says both of a launched browser and a failed video",
+        launched,
+        [video],
+        "ended",
+        { error: "VideoFailed", message: video }
+      ]
+    ] as const
+  ) {
+    it(name, () => assert.deepStrictEqual(stopOutcome(undefined, overrun, videos), { warning, failure }))
   }
 })

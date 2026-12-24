@@ -52,3 +52,24 @@ const overrun = (owned: "launched" | "attached") => {
 }
 
 export type Overrun = ReturnType<typeof overrun>
+
+/**
+ * What `strider stop` answers with: a line for standard error, and the error it exits with, or none where it
+ * succeeds. `failed` is a cleanup that failed, and `videos` says which recordings did. An ended browser leaves nothing
+ * behind, so passing the limit alone fails only a stop that disconnected from its browser.
+ */
+export const stopOutcome = (
+  failed: { readonly error: string; readonly message: string } | undefined,
+  overrun: Overrun | undefined,
+  videos: ReadonlyArray<string>
+) => {
+  const open = overrun?.owned === "attached" ? overrun.message : undefined
+  const failures = [failed?.message, open, ...videos].filter((message) => message !== undefined)
+  return {
+    warning: overrun?.owned === "launched" ? overrun.message : undefined,
+    failure: failures.length === 0 ? undefined : {
+      error: failed?.error ?? (open === undefined ? "VideoFailed" : "SessionFailed"),
+      message: failures.join("\n")
+    }
+  }
+}
