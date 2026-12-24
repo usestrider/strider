@@ -7,12 +7,14 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Logger from "effect/Logger"
+import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Handles from "../src/internal/handles.ts"
+import * as Operation from "../src/internal/operation.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import { harness } from "./utils/WebSocketHostHarness.ts"
 
@@ -1421,3 +1423,363 @@ it.effect("keeps the page close reason on a context-routed retained socket after
         }
       }
     }), () => Effect.succeed({ _tag: "Value", value: { type: "undefined" } })))
+
+/** A connection opened on a realm of its own, and the envelopes its shim would send. */
+const routedRealm = (bridge: Adapter.HostBridge, name: string) => {
+  const realm = Target.RealmId.make(name)
+  return {
+    realm,
+    send: (envelope: Record<string, unknown>) =>
+      bridge.receive(
+        realm,
+        Effect.succeed(JSON.stringify({ token: bridge.token, id: "1", ...envelope })),
+        { _tag: "Worker", realm },
+        { isAlive: () => true }
+      )
+  }
+}
+
+// The command's failure arrives before the browser reports that the realm ended
+for (const command of ["ack", "drain"] as const) {
+  it.effect(`ends a connection's events with TargetGone when its ${command} finds its realm gone`, () => {
+    const reason = new Target.PageClosed({ by: "userContextRemoved" })
+    const realmName = `R-gone-${command}`
+    return harness(
+      (getBridge) =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const opened = yield* Deferred.make<WebSocketRoute.Connection>()
+          yield* context.routeWebSocket("**", (socket) =>
+            socket.open({ fromPage: () => Effect.void }).pipe(
+              Effect.tap(() => Deferred.succeed(opened, socket))
+            ), { implementation: "script" })
+          const page = routedRealm(getBridge(), realmName)
+          assert.isTrue(page.send({ type: "create", url: "ws://example.com/", protocols: [] }))
+          const events = yield* (yield* Deferred.await(opened)).events
+          assert.isTrue(page.send(
+            command === "ack"
+              ? {
+                type: "message",
+                direction: "page",
+                sequence: 1,
+                bytes: 4,
+                message: { _tag: "Text", data: "ping" }
+              }
+              : { type: "fault", reason: "routing failed" }
+          ))
+          const exit = yield* events.pipe(Stream.runDrain, Effect.exit)
+          assert(Exit.isFailure(exit), "the events ended normally")
+          const error = Option.getOrUndefined(Exit.findErrorOption(exit))
+          assert(Target.isTargetGone(error), String(exit))
+          assert.deepStrictEqual(error.reason, reason)
+        }),
+      (realm, request) =>
+        request.functionDeclaration.includes(`"type":"${command}"`)
+          ? Effect.fail(Kit.gone({ _tag: "Realm", id: realm }, reason))
+          : Effect.succeed({ _tag: "Value" as const, value: { type: "undefined" as const } })
+    )
+  })
+}
+
+it.effect("closes a connection whose handler fails because another page is gone", () => {
+  const errors: Array<unknown> = []
+  const commands: Array<string> = []
+  return harness(
+    (getBridge) =>
+      Effect.gen(function*() {
+        const context = yield* Browser.newContext()
+        const opened = yield* Deferred.make<WebSocketRoute.Connection>()
+        const gone = new Target.TargetGone({
+          target: { _tag: "Page", id: Target.NavigableId.make("P-other") },
+          reason: new Target.PageClosed({ by: "command" }),
+          diagnostics: Operation.diagnosticsNow()
+        })
+        yield* context.routeWebSocket("**", (socket) =>
+          socket.open({ fromPage: () => Effect.fail(gone) }).pipe(
+            Effect.tap(() => Deferred.succeed(opened, socket))
+          ), { implementation: "script" })
+        const page = routedRealm(getBridge(), "R-live")
+        assert.isTrue(page.send({ type: "create", url: "ws://example.com/", protocols: [] }))
+        const events = yield* (yield* Deferred.await(opened)).events
+        assert.isTrue(page.send({
+          type: "message",
+          direction: "page",
+          sequence: 1,
+          bytes: 4,
+          message: { _tag: "Text", data: "ping" }
+        }))
+        yield* events.pipe(Stream.runDrain)
+        assert.isTrue(commands.some((command) => command.includes("\"type\":\"fail\"")), "the page was not told")
+        assert.deepStrictEqual(errors, ["WebSocket routing handler failed; closing the connection"])
+      }),
+    (_realm, request) =>
+      Effect.sync(() => {
+        commands.push(request.functionDeclaration)
+        return { _tag: "Value" as const, value: { type: "undefined" as const } }
+      })
+  ).pipe(
+    Effect.provideService(
+      Logger.CurrentLoggers,
+      new Set([Logger.make((entry) => {
+        if (entry.logLevel === "Error") errors.push([entry.message].flat()[0])
+      })])
+    )
+  )
+})
+
+const openPageSocket = Effect.fnUntraced(function*<E>(
+  getBridge: () => Adapter.HostBridge,
+  emit: Adapter.Sink,
+  realm: Target.RealmId,
+  fromPage: (id: Target.NavigableId) => Effect.Effect<void, E>
+) {
+  const opened = Deferred.makeUnsafe<WebSocketRoute.Connection>()
+  const context = yield* Browser.newContext()
+  yield* context.routeWebSocket(
+    "**",
+    (socket) =>
+      socket.open({ fromPage: () => fromPage(page.id) }).pipe(Effect.tap(() => Deferred.succeed(opened, socket))),
+    { implementation: "script" }
+  )
+  const page = yield* context.newPage
+  const pageState = yield* Handles.page(page).entry.state.get
+  assert.strictEqual(pageState.status._tag, "Open")
+  if (pageState.status._tag !== "Open") {
+    return yield* Effect.die("expected open page")
+  }
+  yield* emit({
+    _tag: "RealmAdded",
+    realm,
+    origin: "null",
+    kind: {
+      _tag: "Window",
+      navigable: page.id,
+      document: pageState.status.document.id,
+      world: { _tag: "Main" }
+    }
+  })
+  const bridge = getBridge()
+  assert.isTrue(bridge.receive(
+    realm,
+    Effect.succeed(JSON.stringify({ token: bridge.token, type: "create", id: "1", url: "ws://example.com/" })),
+    { _tag: "Frame", page: page.id, frame: page.id },
+    { isAlive: () => true }
+  ))
+  const socket = yield* Deferred.await(opened)
+  const events = yield* socket.events
+  return { bridge, page, socket, events }
+})
+
+it.effect("keeps the closed page's reason when an in-flight send gets a later missing-realm reply", () => {
+  const realm = Target.RealmId.make("R-closed-page-send")
+  const sending = Deferred.makeUnsafe<void>()
+  const reply = Deferred.makeUnsafe<void>()
+  return harness(
+    (getBridge, emit) =>
+      Effect.gen(function*() {
+        const { page, socket, events } = yield* openPageSocket(getBridge, emit, realm, () => Effect.void)
+        const send = yield* socket.page.send({ _tag: "Text", data: "ping" }).pipe(Effect.flip, Effect.forkChild)
+        yield* Deferred.await(sending)
+        yield* page.close({ reason: "finished routing" })
+        const reason = yield* page.closed
+        // The page has closed, but the bridge has yet to announce the end of its realm.
+        yield* Deferred.succeed(reply, undefined)
+        const error = yield* Fiber.join(send)
+        const end = yield* events.pipe(Stream.runDrain, Effect.flip)
+        assert(Target.isTargetGone(end))
+        assert.deepStrictEqual(end.reason, reason)
+        assert(Target.isTargetGone(error))
+        assert.deepStrictEqual(error.reason, reason)
+      }),
+    (_realm, request) =>
+      request.functionDeclaration.includes("\"type\":\"send\"")
+        ? Deferred.succeed(sending, undefined).pipe(
+          Effect.andThen(Deferred.await(reply)),
+          Effect.andThen(Effect.fail(Kit.gone({ _tag: "Realm", id: realm }, new Target.RealmDestroyed({}))))
+        )
+        : Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+  )
+})
+
+it.effect("ends a socket quietly when its handler finds the originating page closed before the realm ends", () => {
+  const realm = Target.RealmId.make("R-handler-page-close")
+  const reason = new Target.PageClosed({ by: "userContextRemoved" })
+  const errors: Array<unknown> = []
+  return harness(
+    (getBridge, emit) =>
+      Effect.gen(function*() {
+        // A screenshot in the message handler can see the page close before the bridge hears about it.
+        const { bridge, events, page } = yield* openPageSocket(getBridge, emit, realm, (id) =>
+          Effect.fail(
+            new Target.TargetGone({
+              target: { _tag: "Page", id },
+              reason,
+              diagnostics: Operation.diagnosticsNow()
+            })
+          ))
+        assert.isTrue(bridge.receive(
+          realm,
+          Effect.succeed(JSON.stringify({
+            token: bridge.token,
+            type: "message",
+            id: "1",
+            direction: "page",
+            sequence: 1,
+            bytes: 4,
+            message: { _tag: "Text", data: "ping" }
+          })),
+          { _tag: "Frame", page: page.id, frame: page.id },
+          {
+            isAlive: () => true
+          }
+        ))
+        const end = yield* events.pipe(Stream.runDrain, Effect.flip)
+        assert(Target.isTargetGone(end))
+        assert.deepStrictEqual(end.reason, reason)
+        assert.deepStrictEqual(errors, [])
+      }),
+    (_realm, request) =>
+      request.functionDeclaration.includes("\"type\":\"fail\"")
+        ? Effect.fail(Kit.gone({ _tag: "Realm", id: realm }, reason))
+        : Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+  ).pipe(
+    Effect.provideService(
+      Logger.CurrentLoggers,
+      new Set([Logger.make((entry) => {
+        if (entry.logLevel === "Error") errors.push([entry.message].flat()[0])
+      })])
+    )
+  )
+})
+
+it.effect("closes a connection whose handler finds its own access to the open page released", () => {
+  const realm = Target.RealmId.make("R-handler-released-page")
+  const errors: Array<unknown> = []
+  return harness(
+    (getBridge, emit) =>
+      Effect.gen(function*() {
+        const { bridge, events } = yield* openPageSocket(getBridge, emit, realm, (id) =>
+          Effect.fail(
+            new Target.TargetGone({
+              target: { _tag: "Page", id },
+              reason: new Target.AccessReleased({}),
+              diagnostics: Operation.diagnosticsNow()
+            })
+          ))
+        assert.isTrue(bridge.receive(
+          realm,
+          Effect.succeed(JSON.stringify({
+            token: bridge.token,
+            type: "message",
+            id: "1",
+            direction: "page",
+            sequence: 1,
+            bytes: 4,
+            message: { _tag: "Text", data: "ping" }
+          })),
+          { _tag: "Worker", realm },
+          { isAlive: () => true }
+        ))
+        yield* events.pipe(Stream.runDrain)
+        assert.deepStrictEqual(errors, ["WebSocket routing handler failed; closing the connection"])
+      }),
+    () => Effect.succeed({ _tag: "Value" as const, value: { type: "undefined" as const } })
+  ).pipe(
+    Effect.provideService(
+      Logger.CurrentLoggers,
+      new Set([Logger.make((entry) => {
+        if (entry.logLevel === "Error") errors.push([entry.message].flat()[0])
+      })])
+    )
+  )
+})
+
+it.effect("keeps the page's close reason when a message handler loses another context", () =>
+  harness(
+    (getBridge, emit) =>
+      Effect.gen(function*() {
+        const realm = Target.RealmId.make("R-handler-context")
+        const otherScope = yield* Scope.fork(yield* Effect.scope)
+        const other = yield* Browser.newContext().pipe(Scope.provide(otherScope))
+        const started = yield* Deferred.make<void>()
+        const { bridge, events, page } = yield* openPageSocket(getBridge, emit, realm, () =>
+          Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(other.pages.waitFor((pages) => pages.length > 0)),
+            Effect.asVoid
+          ))
+        assert.isTrue(bridge.receive(
+          realm,
+          Effect.succeed(JSON.stringify({
+            token: bridge.token,
+            type: "message",
+            id: "1",
+            direction: "page",
+            sequence: 1,
+            bytes: 4,
+            message: { _tag: "Text", data: "ping" }
+          })),
+          { _tag: "Frame", page: page.id, frame: page.id },
+          {
+            isAlive: () =>
+              true
+          }
+        ))
+        yield* Deferred.await(started)
+        yield* page.close({ reason: "finished routing" })
+        const reason = yield* page.closed
+        // The bridge has yet to announce the realm's end when the handler's wait fails.
+        yield* Scope.close(otherScope, Exit.void)
+        const end = yield* events.pipe(Stream.runDrain, Effect.flip)
+        assert(Target.isTargetGone(end))
+        assert.deepStrictEqual(end.reason, reason)
+      }),
+    () =>
+      Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+  ))
+
+it.effect("keeps the closed browser's reason when a message handler fails about the browser", () =>
+  harness(
+    (getBridge, emit) =>
+      Effect.gen(function*() {
+        const realm = Target.RealmId.make("R-handler-browser")
+        const browser = yield* Browser.Browser
+        const started = yield* Deferred.make<void>()
+        const closed = yield* Deferred.make<void>()
+        const { bridge, events, page } = yield* openPageSocket(getBridge, emit, realm, () =>
+          Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Deferred.await(closed)),
+            Effect.andThen(Effect.fail(
+              new Target.TargetGone({
+                target: { _tag: "Browser" },
+                // Unlike the owner's, so the events show which was kept
+                reason: new Target.ConnectionLost({}),
+                diagnostics: Operation.diagnosticsNow()
+              })
+            ))
+          ))
+        assert.isTrue(bridge.receive(
+          realm,
+          Effect.succeed(JSON.stringify({
+            token: bridge.token,
+            type: "message",
+            id: "1",
+            direction: "page",
+            sequence: 1,
+            bytes: 4,
+            message: { _tag: "Text", data: "ping" }
+          })),
+          { _tag: "Frame", page: page.id, frame: page.id },
+          { isAlive: () => true }
+        ))
+        yield* Deferred.await(started)
+        yield* browser.close
+        const reason = yield* page.closed
+        assert.strictEqual(reason._tag, "BrowserClosed")
+        yield* Deferred.succeed(closed, undefined)
+        const end = yield* events.pipe(Stream.runDrain, Effect.flip)
+        assert(Target.isTargetGone(end))
+        assert.deepStrictEqual(end.reason, reason)
+      }),
+    () =>
+      Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+  ))

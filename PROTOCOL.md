@@ -506,21 +506,27 @@ Adapter responsibilities:
   deliberate drops; only one native error and close may wait, in native order. Removal/drain cancels those waits
   independently of conversion chains. Native close metadata is copied unchanged and emitted once with native
   provenance; the page close does not add a duplicate synthetic observation.
-  Accepted payloads carry a separate idempotent discard even before extraction starts. Fetch and discard waits
-  use the captured route budget on the browser clock; a stalled fetch faults its realm, releases its payload, and
-  allows the serial consumer to proceed to other realms. A BiDi call rejected for a missing target realm retires
-  that exact realm through the fact buffer. Routing records per-realm retirement and its close reason synchronously on
-  the realm state shared by its connections and queued payloads, skips queued connection-lock waiters so they exit
-  quietly after release or retirement, and fails commands and operations (including `close`) on a retired realm or once
-  the owning browser, context, or page has closed with `TargetGone` carrying the recorded realm reason or the narrowest
-  closed owner's reason (page before context)—preserving an announced realm reason over a late generic `RealmDestroyed`
-  reply—even after its holder is
-  released and its active map entry is removed, so ordinary realm destruction reclaims leases without reporting a
-  user-handler or bridge failure. During registration removal, a `TargetGone` reply for that exact realm retires its
-  connections with that close reason instead of treating removal as a normal drain; browser-shutdown teardown during
-  (including while bridge or consumer scopes close) or before removal retires tracked realm states and settles
-  remaining connections before clearing the registration's active realm maps, while ordinary removal on a live browser
-  clears those maps without retiring live realms.
+  Accepted payloads carry a separate idempotent discard even before extraction starts. Fetch and discard waits use the
+  captured route budget on the browser clock; a stalled fetch faults its realm, releases its payload, and allows the
+  serial consumer to proceed to other realms. A BiDi call rejected for a missing target realm retires that exact realm
+  through the fact buffer. Routing records per-realm retirement and its close reason synchronously on the realm state
+  shared by its connections and queued payloads, skips queued connection-lock waiters so they exit quietly after
+  release or retirement, and fails commands and operations (including `close`) on a retired realm or once the owning
+  browser, context, or page has closed with `TargetGone` carrying the recorded realm reason or the narrowest closed
+  owner's reason (page before context)—preserving an announced realm reason over a late generic `RealmDestroyed`
+  reply—even after its holder is released and its active map entry is removed, so ordinary realm destruction reclaims
+  leases without reporting a user-handler or bridge failure. A payload fetch or a connection's command answered with
+  `TargetGone` naming its own realm retires the realm at once, before the browser reports its end. So does a handler or
+  command that finds the connection's own page gone, quietly, unless only the caller's access to the page was released.
+  A `TargetGone` naming an unrelated target (another page, a frame, a document, a user context, or the browser) says
+  nothing of the realm: a handler that fails with one while the connection's owner lives has failed as with any other
+  error. The reason a realm ended is the one already announced for it, then a reply's, then its closed page's or
+  context's. Only a reply about the realm or the connection's own page counts, and only where it says more than
+  `RealmDestroyed`; such a reply also replaces an announced `RealmDestroyed`. During registration removal, a
+  `TargetGone` reply for that exact realm retires its connections with that close reason instead of treating removal as
+  a normal drain; browser-shutdown teardown during (including while bridge or consumer scopes close) or before removal
+  retires tracked realm states and settles remaining connections before clearing the registration's active realm maps,
+  while ordinary removal on a live browser clears those maps without retiring live realms.
 - **The adapter kit** (`src/internal/adapterKit.ts`, 2026-10-30) holds what every adapter does alike, so an adapter keeps its state in one object its per-domain modules take, rather than one closure over every table:
   - ids that remember what the connection minted, as ranges of each kind's counter, and lookups that fail an ended one as `Gone` and another connection's as `Foreign`;
   - a fact buffer: facts delivered at the fold's flush, in order, a realm reported ahead of its document held with what it logs until it is announced, and synchronous `onDelivered` hooks running right after preceding facts finish in the sink (honoring `hold()` and running before later facts in the same flush); waits on the model (a document's main realm) checked after every flush; and commands the fold can't wait for, run after the flush, or once every fact before them is delivered where a held place keeps some back, in a `FiberSet` in the connection's scope, so they end with it;

@@ -529,7 +529,8 @@ export interface Connection {
   readonly status: Watchable.Watchable<"connecting" | "open" | "closed">
   /**
    * A stream of what happens on the connection: messages in either direction, closes, and errors. It only watches;
-   * it never changes what is forwarded. It fails with `EventOverflow` if the reader falls too far behind.
+   * it never changes what is forwarded. It fails with `EventOverflow` if the reader falls too far behind, and with
+   * `TargetGone` if the connection's realm retires.
    *
    * **Example** (Logging the messages)
    *
