@@ -4864,6 +4864,26 @@ describe("Chromium capture document replacement", () => {
       })
     ).pipe(onTestClock))
 
+  // Inside an operation its deadline takes the command timeout's place, and the capture keeps the connection's
+  it.effect("waits for a capture past a short command timeout set around the screenshot", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const page = yield* h.page.control
+      const first = yield* Effect.forkScoped(
+        page.screenshot({ caret: "initial" }).pipe(Protocol.withCommandTimeout("100 millis"))
+      )
+      const command = yield* Queue.take(h.captures)
+      const second = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
+      // The protocol client times its replies on the live clock
+      yield* BrowserClock.onLive(Effect.sleep("400 millis"))
+      yield* h.barrier
+      assert.strictEqual(yield* Queue.size(h.captures), 0, "the first capture has not replied")
+      yield* replyCapture(h.browser, command)
+      assert.deepStrictEqual(Array.from(yield* Fiber.join(first)), [0])
+      yield* replyCapture(h.browser, yield* Queue.take(h.captures))
+      assert.deepStrictEqual(Array.from(yield* Fiber.join(second)), [0])
+    }).pipe(onTestClock))
+
   for (const preparation of ["native", "layout", "element"] as const) {
     it.effect(`fails promptly during ${preparation} capture preparation or dispatch`, () =>
       Effect.gen(function*() {
