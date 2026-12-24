@@ -2833,7 +2833,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * trusted event, e.g. click 1 of `dblclick` or a `tap` whose handler removed its iframe), return `None`; else retry
    * if any stray document reported a block (without waiting on the target's disarm if `sourceFrame` has or starts a
    * pending navigation). No decision and no block returns `None`: the guards survive `document.open()`, and the events
-   * they still don't see, on the browser's own media controls or behind a page's earlier listener, did arrive.
+   * they still don't see, on the browser's own media controls or behind a page's earlier listener, may have arrived.
    */
   private disarmSent(
     document: Target.DocumentId,

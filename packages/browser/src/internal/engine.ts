@@ -6052,12 +6052,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   /**
    * Arms a guard on `element`, the pointer's recipient: the gesture's first trusted event must land in it, or the
-   * gesture is stopped. Also tracks whether any trusted event reached this document (`decided`), so the host can tell
-   * an accepted gesture apart from one that landed in another document. The guard survives `document.open()`. One that
-   * saw nothing doesn't fail the action: the browser's own media controls and a page's earlier listeners can hide the
-   * events. With `verdict`, the guard also sends its
-   * verdict as it decides, through the function the adapter installed in this world, which reaches the host while a
-   * reply into the frame is held.
+   * gesture is stopped. Also tracks whether this guard observed a trusted event (`decided`), so the host can tell an
+   * accepted gesture apart from one the guard never saw. The guard survives `document.open()`. One that saw nothing
+   * doesn't fail the action: the browser's own media controls and a page's earlier listeners can hide the events. With
+   * `verdict`, the guard also sends its verdict as it decides, through the function the adapter installed in this
+   * world, which reaches the host while a reply into the frame is held.
    */
   const arm = (element: Element, id: string, verdict?: { readonly binding: string; readonly token: string }) => {
     guard?.remove()
