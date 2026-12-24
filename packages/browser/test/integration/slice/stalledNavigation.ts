@@ -215,7 +215,7 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
         timeout
       )
 
-      for (const step of ["elementIn", "contentFrame"]) {
+      for (const step of ["focusedElement", "contentFrame"]) {
         it.effect(
           `returns from inserting a line break when navigation starts during the focused frame lookup at ${step}`,
           (context) =>
@@ -228,7 +228,7 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
               yield* page.frame(frame).locator("input").focus()
               assert(frame instanceof LocatorImpl)
               const { adapter } = frame.owner.runtime.model
-              const { contentFrame, evaluate } = adapter
+              const { contentFrame, focusedElement } = adapter
               const lookup = yield* Deferred.make<void>()
               const navigating = yield* Deferred.make<void>()
               yield* Effect.gen(function*() {
@@ -242,19 +242,18 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
               // Let the parent start navigating before the selected lookup goes to Chromium. Both calls
               // still run against the browser, which can hold their replies until the navigation ends.
               const start = Deferred.succeed(lookup, undefined).pipe(Effect.andThen(Deferred.await(navigating)))
-              const observed: typeof evaluate = (realm, call) => {
-                const arg = call.arguments[0]
-                return arg?._tag === "Value" && arg.value.type === "string" && arg.value.value.includes("\"steps\"")
-                  ? Effect.andThen(start, evaluate(realm, call))
-                  : evaluate(realm, call)
-              }
+              const observed: typeof focusedElement = (document, world) =>
+                Effect.andThen(start, focusedElement(document, world))
               const entering: typeof contentFrame = (node) => Effect.andThen(start, contentFrame(node))
               yield* Effect.addFinalizer(() =>
                 Effect.sync(() => {
-                  Object.assign(adapter, { contentFrame, evaluate })
+                  Object.assign(adapter, { contentFrame, focusedElement })
                 })
               )
-              Object.assign(adapter, step === "elementIn" ? { evaluate: observed } : { contentFrame: entering })
+              Object.assign(
+                adapter,
+                step === "focusedElement" ? { focusedElement: observed } : { contentFrame: entering }
+              )
               const result = yield* page.keyboard.insertText("\n").pipe(Effect.timeout("1 second"), Effect.result)
               assert.isTrue(Deferred.isDoneUnsafe(lookup))
               yield* Deferred.await(navigating).pipe(Effect.timeout("1 second"))

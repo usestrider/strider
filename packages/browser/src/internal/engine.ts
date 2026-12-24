@@ -543,11 +543,6 @@ export type Request =
    */
   | { readonly op: "fillWatch" }
   /**
-   * Whether this document's focused element takes a line break inserted as `"\n"`; answers `InFrame` when the focus
-   * is in a frame's document instead.
-   */
-  | { readonly op: "lineBreak" }
-  /**
    * Inserts text with the editing command in this document's focused element, after a cancelable `beforeinput`
    * when `beforeInput` is set; answers `InFrame` when the focus is in a frame's document instead.
    */
@@ -803,7 +798,7 @@ export const Response = Schema.Union([
     fill: Schema.NullOr(Schema.Literals(["type", "set", "guarded"])),
     /** For a fill: the field is watched, and `insertionRead` answers what became of its input. */
     watched: Schema.optional(Schema.Boolean),
-    /** For a fill with `"\n"`: the field holds no line break, so a native insertion is sent `"\r\n"`. */
+    /** For a fill with `"\n"`: the field is an `input`, so a native insertion is sent `"\r\n"`. */
     crlf: Schema.optional(Schema.Boolean),
     /** For `Select`, once applied: the values of the options it selected, in document order. */
     selected: Schema.NullOr(Schema.Array(Schema.String)),
@@ -854,7 +849,6 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Insertion", { nothing: Schema.Boolean }),
   /** The focused element is the `index`th of the document's frames, in the order a `"iframe, frame"` query finds them. */
   Schema.TaggedStruct("InFrame", { index: Schema.Number }),
-  Schema.TaggedStruct("LineBreak", { holds: Schema.Boolean }),
   Schema.TaggedStruct("FillGuard", {
     blocked: Schema.NullOr(Schema.String),
     unsafe: Schema.Boolean,
@@ -4892,29 +4886,6 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /** Whether an element's kind takes input at all, whatever its state. */
   const editableKind = (element: Element): boolean => typed(element) || settable(element) || contentEditable(element)
 
-  /**
-   * Whether a line break inserted into `element` goes into it: a `textarea`, editable content, a design-mode
-   * document's, or an element with an `EditContext`. Never an `input`. For an element the focus was only seen to
-   * reach, see `focusHoldsLines`. Chromium's insertion takes text that is exactly `"\n"` as pressing Enter, which
-   * elsewhere replaces nothing and submits an input's form, so there `"\r\n"` is inserted: the same line break, taken
-   * as text.
-   */
-  const holdsLines = (element: Element): boolean =>
-    isHTML(element, "textarea") || (!isHTML(element, "input") &&
-      (contentEditable(element) || dom.designMode(document) === "on" || (element as any).editContext != null))
-
-  /**
-   * `holdsLines` of the focused element, which may only be the host of a closed shadow root with a text field in it.
-   * The `bold` command follows the selection into that root, and is off in an `input` or a `textarea`. It is off in
-   * `plaintext-only` content too, which is taken at its word: a field in a closed shadow root under a `plaintext-only`
-   * host therefore can't be told from the host, and is answered as if it held lines.
-   */
-  const focusHoldsLines = (element: Element): boolean =>
-    holdsLines(element) &&
-    (isHTML(element, "textarea") || (element as any).editContext != null ||
-      dom.queryCommandEnabled(document, "bold") ||
-      getComputedStyle(element).getPropertyValue("-webkit-user-modify") === "read-write-plaintext-only")
-
   /** The Editable predicate: enabled, not read-only, and an editable kind (CONCEPTS.md §8). */
   const readOnly = (element: Element): boolean =>
     (isHTML(element, "textarea") && element.readOnly) ||
@@ -6535,7 +6506,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     endInsertion()
     // What the browser's insertion is sent, whose lone surrogates Chromium replaces before the page sees the text.
     // ES2024, which `lib` leaves out
-    const wanted = text === "\n" && !holdsLines(target)
+    const wanted = text === "\n" && isHTML(target, "input")
       ? "\r\n"
       : (text as string & { toWellFormed(): string }).toWellFormed()
     // A field that already holds it can't be found to have taken nothing, and asking can wait on a navigation
@@ -6568,17 +6539,6 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return { _tag: "Insertion", nothing }
   }
 
-  // The answer that sends a request on into the focused frame's document
-  const inFrame = (active: Element | null): Response | undefined =>
-    isHTML(active, "iframe") || isHTML(active, "frame")
-      ? { _tag: "InFrame", index: resolve([{ _tag: "Css", selector: "iframe, frame" }], undefined).indexOf(active) }
-      : undefined
-
-  const lineBreak = (): Response => {
-    const active = deepActive()
-    return inFrame(active) ?? { _tag: "LineBreak", holds: active !== null && focusHoldsLines(active) }
-  }
-
   /**
    * Inserts text where the focus is, with the document's editing command, which sends no key events: the
    * engine's own `execCommand`, taken from `Document.prototype` at install, so a page's replacement isn't called.
@@ -6596,8 +6556,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       return guard.blocked !== null
     }
     if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
-    const framed = inFrame(active)
-    if (framed !== undefined) return framed
+    if (isHTML(active, "iframe") || isHTML(active, "frame")) {
+      return {
+        _tag: "InFrame",
+        index: resolve([{ _tag: "Css", selector: "iframe, frame" }], undefined).indexOf(active)
+      }
+    }
     if (beforeInput && active !== null) {
       const event = new InputEvent("beforeinput", {
         inputType: "insertText",
@@ -7186,7 +7150,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
             const miss = focusMiss(field, shown)
             if (miss !== null) return focusMissed(field, miss)
             const watched = action.watch !== undefined && startInsertion(action.watch, field, action.value)
-            return { ...answer, fill: "type", watched, crlf: action.value === "\n" && !holdsLines(field) }
+            return { ...answer, fill: "type", watched, crlf: action.value === "\n" && isHTML(field, "input") }
           }
           const candidate = fillCandidate(field, action.value)
           if (candidate === undefined) {
@@ -7212,7 +7176,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           : "type"
         const watched = fill === "type" && action.watch !== undefined &&
           startInsertion(action.watch, field, action.value)
-        return { ...answer, fill, watched, crlf: action.value === "\n" && !holdsLines(field) }
+        return { ...answer, fill, watched, crlf: action.value === "\n" && isHTML(field, "input") }
       }
       case "Select": {
         const select = controlTarget(element) as HTMLSelectElement
@@ -9241,8 +9205,6 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           return JSON.stringify(fillDisarm(request.guard) satisfies Response)
         case "fillWatch":
           return JSON.stringify(await watchFill() satisfies Response)
-        case "lineBreak":
-          return JSON.stringify(lineBreak() satisfies Response)
         case "insert":
           return JSON.stringify(insert(request.text, request.beforeInput, request.fill === true) satisfies Response)
         case "insertionRead":

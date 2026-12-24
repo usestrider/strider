@@ -262,19 +262,16 @@ export interface Keyboard {
    * that text. Chromium inserts the text with its own command. Firefox and stock WebKit insert it with the page's
    * editing command (`execCommand("insertText")`).
    *
-   * Chromium's command takes text that is exactly `"\n"` as pressing Enter. There, unless the focus is on a
-   * textarea, editable content, a design-mode document, or an element with an `EditContext`, Strider inserts
-   * `"\r\n"`, the same line break, and the page's `beforeinput` carries that.
+   * Chromium's command takes text that is exactly `"\n"` as pressing Enter. There, where the focus is on an input,
+   * in a frame or a shadow root as anywhere, Strider inserts `"\r\n"`, the same line break, and the page's
+   * `beforeinput` carries that.
    *
    * **Gotchas**
    *
    * - Firefox's editing command fires no `beforeinput`, so on Firefox Strider dispatches it itself, and it is
    *   untrusted: its `isTrusted` is `false`.
-   * - On Chromium, `"\n"` alone is also inserted as `"\r\n"` where Strider can't tell what has the focus: in a
-   *   closed shadow root whose host takes no line break itself or holds an input or textarea, or while a navigation
-   *   is pending.
-   * - On Chromium, an input in a closed shadow root under a `contenteditable="plaintext-only"` element can't be told
-   *   from that element, so `"\n"` alone presses Enter there: the input keeps its value and its form is submitted.
+   * - On Chromium, `"\n"` alone is also inserted as `"\r\n"` where Strider can't tell what has the focus, as while a
+   *   navigation is pending.
    *
    * **Example** (Entering text an input method composes)
    *

@@ -2137,7 +2137,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         if (ready.fill === "set") return Effect.succeed("done" as const)
         const events: ReadonlyArray<Adapter.InputEvent> = text === ""
           ? Input.press(this.owner.page.inputState, Keys.definition("Delete")!)
-          // A field that holds no line break is sent one Chromium's insertion takes as text (`holdsLines`, engine.ts)
+          // An input is sent a line break that Chromium's insertion takes as text
           : [{
             _tag: "InsertText",
             text: ready.crlf === true && this.owner.runtime.model.adapter.textInsertion === "native" ? "\r\n" : text
