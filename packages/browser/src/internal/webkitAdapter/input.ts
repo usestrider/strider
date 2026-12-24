@@ -424,7 +424,10 @@ const nodeHandleOf = Effect.fnUntraced(function*(
   return { frame, handle, process, frameHandle: frameHandle.value, nodeHandle: nodeHandle as Automation.NodeHandle }
 })
 
-/** The frame an iframe holds, as Automation resolves it, then the inspector's frame showing the same document. */
+/**
+ * The frame an iframe, a frame or an object holds, as Automation resolves it (an object's by its place among the
+ * window's frames), then the inspector's frame showing the same document.
+ */
 export const contentFrameLaunched = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
   const { frame: held } = yield* documentOf(state, node.document)
   return yield* childFrameOf(state, node).pipe(reportingGone(state, held.page, node.document))

@@ -14,7 +14,8 @@
  * document's guard requires the first trusted event to land in the element that must receive the pointer (the
  * element's nearest enclosing button or link in the flat tree, or else the element, which a form field or editable
  * element always is), and every other live, non-navigating document on the page carries a lightweight stray-document
- * guard that stops any trusted gesture-start event (`pointerdown`, `mousedown`, `touchstart`) landing there instead.
+ * guard that stops any trusted gesture-start event (`pointerdown`, `mousedown`, `touchstart`) landing there instead,
+ * except the frames the target itself shows where the gesture starts, which carry a witness that only notes it.
  * If either guard stops the gesture before the target document accepts it, the page never sees it and the action
  * checks again. With `receivesPointer` off, nothing is armed, and the input lands on whatever is at the point.
  */
@@ -3141,7 +3142,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         /**
          * Arms lightweight stray-document guards in every other live, non-navigating document on the page right before
          * sending a guarded pointer gesture, aborting and retrying if the source frame or `destinationFrame` (for
-         * `dragTo`) has or starts a pending navigation; no-op on single-document pages.
+         * `dragTo`) has or starts a pending navigation; no-op on single-document pages. The frames the target shows
+         * where the gesture starts get a witness instead, which stops nothing.
          */
         readonly armOthers: (
           destinationFrame?: Target.NavigableId

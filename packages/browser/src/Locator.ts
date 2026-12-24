@@ -1772,9 +1772,10 @@ export interface Locator extends ReadonlyLocator {
    *   editable element always is. On pages with frames, other live, non-navigating documents on the page also carry
    *   a lightweight stray-document guard so a gesture diverted into a sibling, parent, or child document when the page
    *   shifts or covers an iframe after the last check is stopped before that document's handlers see it, and the
-   *   action checks again. If the page covered the element in its own document between the checks and the input, the
-   *   gesture is stopped there too, and the action checks again. With `receivesPointer` disabled the gesture isn't
-   *   guarded, and lands on whatever covers the element.
+   *   action checks again. The frames the target itself shows where the click starts, such as the one an `iframe`
+   *   target holds, carry no guard, since the click is meant for them. If the page covered the element in its own
+   *   document between the checks and the input, the gesture is stopped there too, and the action checks again. With
+   *   `receivesPointer` disabled the gesture isn't guarded, and lands on whatever covers the element.
    * - After the input, the click waits for the target guard and any non-navigating stray-document guards to report
    *   whether they stopped the gesture (on Chromium, the target guard's utility-world verdict event takes precedence
    *   once resolved over an inconclusive detached removal reply; stray removals still in flight on interruption hold
