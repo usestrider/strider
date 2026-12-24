@@ -2323,6 +2323,21 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     const taken = Effect.gen({ self: this }, function*() {
       // `dispatchInput` returns once the model holds every fact received before the insertion's reply, the page's call
       // among them. A call that comes after the reply, as it may from a cross-site frame, races the read
+      // Variant: arm the watch, but neither wait for its verdict nor read it
+      const atReply = decided !== undefined && Deferred.isDoneUnsafe(decided)
+      for (let turn = 0; turn < 8; turn++) {
+        if (decided !== undefined && Deferred.isDoneUnsafe(decided)) break
+        yield* Effect.yieldNow
+      }
+      process.stderr.write(
+        `insertion-turns reply=${atReply ? 1 : 0} turns=${
+          decided !== undefined && Deferred.isDoneUnsafe(decided) ? 1 : 0
+        }\n`
+      )
+      if (performance.now() >= 0) {
+        answered()
+        return true
+      }
       const countedAt = performance.now()
       const countedRead = !(decided !== undefined && Deferred.isDoneUnsafe(decided))
       // Whether nothing went in, or none where the page didn't say, which leaves the watch to be removed
