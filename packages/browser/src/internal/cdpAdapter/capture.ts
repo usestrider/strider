@@ -169,8 +169,9 @@ const captureClip = (clip: DOM.Rect, area: DOM.Rect, pixelsPerCssPixel: number):
 /**
  * Sends `command` from a fiber of the connection's, which runs `free` once the command settles or `superseded` ends,
  * so the caller's interruption or deadline can't end the wait that holds a permit. The command keeps the caller's
- * settings, such as `Protocol.CommandTimeout` and `TraceProtocolCommands`, but not its operation's record or deadline
- * (`Operation.detached`). Call it uninterruptibly, with the region's `restore`. Returns the command's outcome, for the
+ * settings, such as `TraceProtocolCommands`, but not its operation's record or deadline (`Operation.detached`), nor
+ * its `Protocol.CommandTimeout`, which the operation's deadline replaces: a command with no deadline of its own waits
+ * under the connection's. Call it uninterruptibly, with the region's `restore`. Returns the command's outcome, for the
  * caller to await.
  */
 const sendHolding = Effect.fnUntraced(function*<A>(
@@ -183,7 +184,7 @@ const sendHolding = Effect.fnUntraced(function*<A>(
 ) {
   const settled = yield* Deferred.make<A, Protocol.ProtocolError>()
   // The connection's fibers have the connection's context, so the command takes the caller's with it
-  const context = yield* Effect.context<never>()
+  const context = Context.omit(Protocol.CommandTimeout)(yield* Effect.context<never>())
   const detached = command.pipe(Operation.detached, Effect.provideContext(context))
   // A connection already tearing down runs no more fibers: its caller waits for the reply itself
   if (state.cleanupScope.state._tag === "Closed") {
