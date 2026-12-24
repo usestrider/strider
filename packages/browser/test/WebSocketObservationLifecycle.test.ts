@@ -225,12 +225,14 @@ it.effect("fails a connection wait, waiting or made later, when its script stops
       yield* context.observeWebSockets({ implementation: "script" })
       const live = yield* NetworkConnection.next(context).pipe(Deadline.within("5 seconds"))
       const realm = Target.RealmId.make("observation-realm")
-      assert.isTrue(getBridge().receive(
-        realm,
-        Effect.succeed(JSON.stringify({ type: "observerOverflow", id: "observed-1025" })),
-        { _tag: "Worker", realm },
-        { isAlive: () => true }
-      ))
+      assert.isTrue(
+        getBridge().receive(
+          realm,
+          Effect.succeed(JSON.stringify({ type: "observerOverflow", id: "observed-1025" })),
+          { _tag: "Worker", realm },
+          { isAlive: () => true }
+        )
+      )
       const lost = (error: unknown) => {
         assert(Subscription.isEventOverflow(error), `expected EventOverflow, got ${String(error)}`)
         assert.strictEqual(error.lostBy, "source")

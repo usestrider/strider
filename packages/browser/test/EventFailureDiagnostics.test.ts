@@ -277,8 +277,11 @@ describe("an observation whose source lost events", () => {
       { kind: "webSocket", observedBy: "script" } as unknown as Model.ConnectionEntry
     )
   /** A connection as the fold publishes one, for a wait to deliver. */
-  const connection = (kind: NetworkConnection.Kind, observedBy: NetworkConnection.ObservedBy, url: string) =>
-    ({ kind, observedBy, url } as unknown as Model.ConnectionEntry)
+  const connection = (
+    kind: NetworkConnection.Kind,
+    observedBy: NetworkConnection.ObservedBy,
+    url: string
+  ) => ({ kind, observedBy, url } as unknown as Model.ConnectionEntry)
   const lostBySource = (error: unknown) => {
     const found = overflow(error)
     assert.strictEqual(found.lostBy, "source")

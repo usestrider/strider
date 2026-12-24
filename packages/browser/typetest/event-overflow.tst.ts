@@ -1,7 +1,14 @@
 /**
  * A `next` wait fails with `EventOverflow` only where its events' source can lose some.
  */
-import { Deadline, NetworkConnection, type Page, Popup, Subscription, Target } from "@usestrider/browser"
+import {
+  type Deadline,
+  type NetworkConnection,
+  type Page,
+  Popup,
+  type Subscription,
+  type Target
+} from "@usestrider/browser"
 import type { Effect } from "effect"
 import { describe, expect, it } from "tstyche"
 
