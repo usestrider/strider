@@ -4888,6 +4888,41 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "says nothing scrolled the element when clicking below the fold with the inViewport check off",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0;height:3000px}</style><button id="below" style="position:absolute;top:2000px">Below</button><button id="source">Source</button><button id="off" style="position:fixed;left:-300px;top:10px;width:80px;height:30px">Off</button>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+
+            const hintOf = <A, E>(action: Effect.Effect<A, E>) =>
+              action.pipe(
+                Deadline.within("300 millis"),
+                Effect.match({
+                  onFailure: (error) => Deadline.isTimeout(error) ? Option.getOrNull(error.hint) : String(error),
+                  onSuccess: () => "succeeded"
+                })
+              )
+
+            const click = yield* hintOf(page.locator("#below").click({ checks: { inViewport: false } }))
+            const scrollY = yield* page.evaluateInMainWorld(() => window.scrollY)
+            // A drag scrolls its target whatever its own checks say, so the target's hint stays
+            const drag = yield* hintOf(
+              page.locator("#source").dragTo(page.locator("#off"), { checks: { inViewport: false } })
+            )
+            assert.deepStrictEqual({ click, scrollY, drag }, {
+              click:
+                "No part of the element is in the viewport, and the inViewport check is off, so nothing scrolled it there",
+              scrollY: 0,
+              drag: "The element is outside the viewport, even after it was scrolled into view"
+            })
+          })),
+        timeout
+      )
+
+      it.effect(
         "presses on an element that cannot take focus while nothing else has it",
         () =>
           Effect.scoped(Effect.gen(function*() {
