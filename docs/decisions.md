@@ -3022,7 +3022,9 @@ cross-document navigation is under way in the target, and nothing orders `Fetch.
 old document's next request. So the declaration then waits for a `Target.setAutoAttach` that attaches nothing: the
 browser process handles it, and answers once the page has, over the same pipe. It goes on a second session attached
 for that one command, since sending it again on the target's own session has Chromium remove that session's
-auto-attach and add it back, and a worker started in between would not be held. Returning on `Fetch.enable`'s reply
+auto-attach and add it back, and a worker started in between would not be held. The connection owns that session
+from attach to detach, since an attach can answer after the declaration has stopped waiting, and the declaration
+waits only for the command's answer. Returning on `Fetch.enable`'s reply
 was rejected for that gap, and waiting for the navigation to commit for making a route wait on the server. The
 browser process gives the loaders only to the documents it has taken in, so a document the renderer committed just
 before the enable keeps the loaders its commit carried; the browser reports each document it takes in with

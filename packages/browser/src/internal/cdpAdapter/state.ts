@@ -272,8 +272,10 @@ export interface TargetEntry {
   windowSize?: WindowSize | undefined
   overrideLock?: Semaphore.Semaphore | undefined
   /**
-   * Keeps one `Target.setAutoAttach` at a time in flight on the target while an interception write waits for one:
-   * Chromium answers an earlier one as soon as another arrives, on any of the target's sessions.
+   * Keeps one awaited `Target.setAutoAttach` at a time on the target: Chromium answers an earlier one as soon as
+   * another arrives, on any of the target's sessions. It is held until the answer arrives or its wait is given up,
+   * after which an early answer harms nothing. Waiting for it has no bound of its own: what a holder waits on is the
+   * renderer's answer, which the next command needs too.
    */
   autoAttachLock?: Semaphore.Semaphore | undefined
   viewportLock?: Semaphore.Semaphore | undefined

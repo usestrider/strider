@@ -28,7 +28,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Cleanup from "../declarationCleanup.ts"
 import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
-import type * as ProtocolClient from "../protocolClient.ts"
+import * as ProtocolClient from "../protocolClient.ts"
 import * as TimeZone from "../timeZone.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
@@ -596,22 +596,23 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
 
 /**
  * Attaches a second session to a page or frame Strider already has, from the browser's session, or `undefined` when
- * the target is gone. The fold recognizes the attach by its target, which it sees before the reply; each attach is
- * counted, so one begun before the fold sees an earlier one still has both recognized.
+ * it has ended again. The fold recognizes the attach by its target, which it sees before the reply; each attach is
+ * counted, so one begun before the fold sees an earlier one still has both recognized. The count is taken back only
+ * when no session is coming: Chromium refuses the attach, or the browser's session ends. A command that timed out
+ * can still attach, and its event must be recognized then, or the fold would take the session for a new page.
  */
 const attachSide = Effect.fnUntraced(function*(state: State, target: TargetEntry) {
   const pending = () => state.sidesAttaching.get(target.targetId) ?? 0
   state.sidesAttaching.set(target.targetId, pending() + 1)
   const attached = yield* Target.attachToTarget({ targetId: target.targetId as Target.TargetID, flatten: true }).pipe(
     Protocol.on(state.root()),
-    Effect.option
+    Effect.provideService(ProtocolClient.ReplyOutcome, (outcome) => {
+      if (outcome === "success") return
+      if (pending() > 1) state.sidesAttaching.set(target.targetId, pending() - 1)
+      else state.sidesAttaching.delete(target.targetId)
+    })
   )
-  if (Option.isNone(attached)) {
-    if (pending() > 1) state.sidesAttaching.set(target.targetId, pending() - 1)
-    else state.sidesAttaching.delete(target.targetId)
-    return undefined
-  }
-  return state.control.received(attached.value.sessionId as string as Protocol.SessionKey)
+  return state.control.received(attached.sessionId as string as Protocol.SessionKey)
 })
 
 const detachSide = (state: State, side: ProtocolClient.Session) =>
@@ -620,31 +621,73 @@ const detachSide = (state: State, side: ProtocolClient.Session) =>
     Effect.ignore
   )
 
+/** A command's failure on the way to a target that is gone, as one sent on the target's own session fails then. */
+const sideFailure = (target: TargetEntry, error: Protocol.ProtocolError) =>
+  error.reason._tag !== "SessionEnded" && (target.ended || Kit.isTargetGone(error))
+    ? new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
+    : error
+
+const sessionGone = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
+
 /**
  * A round trip to the target's renderer that a navigation doesn't hold back. Chromium's browser process handles
  * `Target.setAutoAttach`, and answers it once the renderer has, over the pipe a `Runtime.evaluate` would have
  * travelled; a navigation that commits meanwhile has it answer at the commit. It goes on a second session: sent again
  * on the target's own, it would have Chromium remove that session's auto-attach and add it back, and a worker started
  * in between wouldn't be held for its gate. The filter attaches nothing.
+ *
+ * The connection owns the second session, from its attach to its detach: an attach can answer after the caller has
+ * stopped waiting, and the detach is cleanup, so neither runs under the caller's deadline. The caller waits only for
+ * the `setAutoAttach` answer, holding the target's `autoAttachLock`, and fails as that command or the attach did.
  */
 const roundTripPastNavigation = (state: State, target: TargetEntry) =>
-  autoAttachLock(target).withPermits(1)(
-    Effect.acquireUseRelease(
-      attachSide(state, target),
-      (side) =>
-        side === undefined
-          ? Effect.void
-          : side.sendSequenced(
-            Target.setAutoAttach({
-              autoAttach: true,
-              waitForDebuggerOnStart: false,
-              flatten: true,
-              filter: [{ exclude: true }]
-            })
-          ).pipe(Effect.ignore),
-      (side) => side === undefined ? Effect.void : detachSide(state, side)
+  autoAttachLock(target).withPermits(1)(Effect.suspend(() => {
+    // A connection already tearing down cannot own a new fiber, and answers nothing more
+    if (state.cleanupScope.state._tag === "Closed") return Effect.fail(sessionGone)
+    const answered = Deferred.makeUnsafe<void, Protocol.ProtocolError>()
+    const givenUp = Deferred.makeUnsafe<void>()
+    let side: ProtocolClient.Session | undefined
+    let detached = false
+    // Starts the detach, once, without waiting for it: it is written before this returns
+    const detach = Effect.suspend(() => {
+      if (side === undefined || detached) return Effect.void
+      detached = true
+      return detachSide(state, side).pipe(
+        Operation.detached,
+        Effect.interruptible,
+        Effect.forkIn(state.cleanupScope, { startImmediately: true })
+      )
+    })
+    const roundTrip = Effect.gen(function*() {
+      side = yield* attachSide(state, target)
+      if (side === undefined) return yield* Effect.fail(sessionGone)
+      // The caller stopped waiting while the session was being attached
+      if (Deferred.isDoneUnsafe(givenUp)) return
+      yield* Effect.raceFirst(
+        side.sendSequenced(
+          Target.setAutoAttach({
+            autoAttach: true,
+            waitForDebuggerOnStart: false,
+            flatten: true,
+            filter: [{ exclude: true }]
+          })
+        ).pipe(Effect.andThen(Deferred.succeed(answered, undefined))),
+        Deferred.await(givenUp)
+      )
+    }).pipe(
+      Effect.catch((error) => Deferred.fail(answered, sideFailure(target, error))),
+      // Only the connection's close interrupts it
+      Effect.onInterrupt(() => Deferred.fail(answered, sessionGone)),
+      // The caller detaches too: whichever comes first once the session is known
+      Effect.ensuring(Effect.suspend(() => Deferred.isDoneUnsafe(givenUp) ? detach : Effect.void)),
+      Operation.detached
     )
-  )
+    return roundTrip.pipe(
+      Effect.forkIn(state.cleanupScope),
+      Effect.andThen(Deferred.await(answered)),
+      Effect.ensuring(Deferred.succeed(givenUp, undefined).pipe(Effect.andThen(detach)))
+    )
+  }))
 
 /**
  * Enables the interceptor on a page or frame target that had none, and waits until the target's documents have it:
@@ -683,7 +726,13 @@ const interceptorInstalled = Effect.fnUntraced(function*(
       )
       if (answered) return
     }
-    yield* roundTripPastNavigation(state, target)
+    // A crashed page fails the commands on its own session, not those on a second one
+    yield* Effect.raceFirst(
+      roundTripPastNavigation(state, target),
+      state.buffer.waitFor(() => (target.kind === "page" && rendererGone(target)) || undefined).pipe(
+        Effect.andThen(Effect.fail(crashedError))
+      )
+    )
   })
   while (true) {
     const { received } = yield* target.session.sendSequenced(enable)
@@ -1031,7 +1080,8 @@ const writeMirrorEnable = (state: State, mirror: ProtocolClient.Session, limit: 
   })
 
 const attachMirror = Effect.fnUntraced(function*(state: State, target: TargetEntry, limit: number) {
-  const session = yield* attachSide(state, target)
+  // Best effort: a page whose mirror couldn't be attached keeps its bodies as one with none does
+  const session = Option.getOrUndefined(yield* Effect.option(attachSide(state, target)))
   if (session === undefined || target.ended) return
   target.bodyMirror = session
   yield* writeMirrorEnable(state, session, limit)
