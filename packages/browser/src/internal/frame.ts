@@ -194,20 +194,20 @@ export const make = (owner: Owner): Frame.Frame => {
             Effect.flatMap((error) => Effect.fail<Evaluation.Failure>({ _tag: "Gone", error }))
           )
         }
-        const round = follow()
-        const found = yield* round.hearing(Effect.raceFirst(
+        const again = follow()
+        const found = yield* Effect.raceFirst(
           runtime.model.adapter.realm(document.value, world).pipe(
-            Effect.map(Option.some),
+            Effect.map((realm) => ({ _tag: "Realm" as const, realm })),
             Effect.catch((error) =>
               !Deadline.isTimeout(error) && error.reason._tag === "Gone"
-                ? Effect.as(Runtime.reportGone(document.value, error), Option.none<Target.RealmId>())
+                ? Effect.succeed(new Runtime.Again(Runtime.reportedGone(document.value, error)))
                 : Effect.fail(Evaluation.fromAdapter(error, id, runtime.backend))
             )
           ),
-          Runtime.navigationPending(entry, frame)
-        ))
-        if (Option.isSome(found)) return { realm: found.value, document }
-        yield* round.again.pipe(Effect.mapError(Evaluation.fromSend))
+          Effect.as(Runtime.navigationPending(entry, frame), new Runtime.Again())
+        )
+        if (found._tag === "Realm") return { realm: found.realm, document }
+        yield* again(found.gone).pipe(Effect.mapError(Evaluation.fromSend))
       }
     })
 

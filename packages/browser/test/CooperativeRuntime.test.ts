@@ -1048,7 +1048,8 @@ describe("cooperative runtime", () => {
       "outer iframe hides during a visible count",
       "outer iframe shows during a count with a composed hidden filter",
       "outer iframe hides during a count in a visibility-filtered frame",
-      "child changes during a visibility-independent count"
+      "child changes during a visibility-independent count",
+      "outer document is reported gone to its visibility watch"
     ] as const
   ) {
     it.effect(`scopes embedding visibility watches when ${scenario}`, () =>
@@ -1071,6 +1072,7 @@ describe("cooperative runtime", () => {
           scenario === "outer iframe hides during a count in a visibility-filtered frame"
         const plainCount = scenario === "child changes during a visibility-independent count"
         const count = visibleCount || hiddenCount || filteredFrame || plainCount
+        const goneWatch = scenario === "outer document is reported gone to its visibility watch"
         const initialShown = scenario === "already hidden" || hiddenCount ? "hidden" : "visible"
         const outer = { shown: initialShown, changed: outerChanged }
         const inner = { shown: "visible", changed: innerChanged }
@@ -1182,6 +1184,15 @@ describe("cooperative runtime", () => {
                 assert.strictEqual(request.current, realm === mainRealm ? initialShown : "visible")
                 assert.strictEqual(request.frameShown, realm === mainRealm ? undefined : initialShown)
                 assert.isString(request.token)
+                if (goneWatch && realm === mainRealm) {
+                  watches.push({ realm, cap: request.cap })
+                  // A real answer takes a turn, which lets the test's clock move
+                  yield* Effect.yieldNow
+                  return yield* Effect.fail(Kit.gone(
+                    { _tag: "Document", id: Target.DocumentId.make(mainRealm) },
+                    new Target.DocumentReplaced({})
+                  ))
+                }
                 active.set(realm, request.token!)
                 watches.push({ realm, cap: request.cap })
                 if (watches.length === 2) yield* Deferred.succeed(watchesReady, undefined)
@@ -1246,6 +1257,13 @@ describe("cooperative runtime", () => {
             Deferred.await(waiting),
             Fiber.join(expectation).pipe(Effect.map(() => assert.fail("assertion passed before anything hid")))
           )
+          if (goneWatch) {
+            yield* TestClock.adjust("3 seconds")
+            const exit = yield* Fiber.await(expectation)
+            assert.isTrue(exit._tag === "Failure", "the outer document was never replaced")
+            assert.isAtMost(watches.filter((watch) => watch.realm === mainRealm).length, 2, "asked again at once")
+            return
+          }
           yield* TestClock.adjust("20 millis")
           const embeddingChanged = visibleCount || hiddenCount || filteredFrame || scenario === "outer iframe hides" ||
             scenario === "inner iframe hides"

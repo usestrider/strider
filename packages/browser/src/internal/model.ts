@@ -761,7 +761,7 @@ export interface Model {
   readonly document: (id: Target.DocumentId) => Option.Option<DocumentEntry>
   /** A page's or a frame's current document; `None` until one commits, and once it is gone. */
   readonly documentOf: (navigable: Target.NavigableId) => Effect.Effect<Option.Option<Target.DocumentId>>
-  /** Counts the window realms added and removed, so a reader can tell which documents\' realms changed since. */
+  /** Counts the window realms added and removed, so a reader can tell which documents' realms changed since. */
   readonly realmStamp: () => number
   /** The response of a navigation request, by hop. */
   readonly response: (hop: NetworkRequest.HopId) => Option.Option<NetworkResponse.NetworkResponse>

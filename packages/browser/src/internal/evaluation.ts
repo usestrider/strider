@@ -355,25 +355,22 @@ export const pageRealm = (
         )
       )
       if (open._tag === "Navigating") continue
-      const round = follow()
-      const realm = yield* round.hearing(Effect.raceFirst(
+      const again = follow()
+      const realm = yield* Effect.raceFirst(
         runtime.model.adapter.realm(open.state.document.id, world).pipe(
-          Effect.map(Option.some),
+          Effect.map((id) => ({ _tag: "Realm" as const, id })),
           Effect.catch((error) => {
             const reason = Deadline.isTimeout(error) ? undefined : error.reason
             if (reason?._tag === "Gone" && (reason.target._tag === "Document" || reason.target._tag === "Realm")) {
-              return Effect.as(
-                Runtime.reportGone(open.state.document.id, error),
-                Option.none<Target.RealmId>()
-              )
+              return Effect.succeed(new Runtime.Again(Runtime.reportedGone(open.state.document.id, error)))
             }
             return Effect.fail(fromAdapter(error, id, runtime.backend))
           })
         ),
-        Runtime.navigationPending(page, page.id)
-      ))
-      if (Option.isSome(realm)) return realm.value
-      yield* round.again.pipe(Effect.mapError(fromSend))
+        Effect.as(Runtime.navigationPending(page, page.id), new Runtime.Again())
+      )
+      if (realm._tag === "Realm") return realm.id
+      yield* again(realm.gone).pipe(Effect.mapError(fromSend))
     }
   })
 
