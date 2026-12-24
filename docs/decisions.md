@@ -2608,8 +2608,8 @@ earlier listener can stop `beforeinput` before the watch sees it, so a script of
 ahead of the page's. Where it didn't run first, as in a document already open at attach or rewritten by
 `document.open()`, an unseen cancellation that also leaves the element unable to take text still fails. Rejected:
 failing only after a seen `beforeinput`, which would pass a field replaced as it takes focus. An empty fill, and
-`clear`, follow the same rule on every backend, where the content should become empty: its `input` counts only where
-the content changed, and a `keydown` the page cancels on the field counts as a canceled `beforeinput` does. One
+`clear`, follow the same rule on every backend, where the content should become empty: stock WebKit's `input`, which
+fires where nothing was deleted too, counts only where the content changed or is no longer selected, and a `keydown` the page cancels on the field counts as a canceled `beforeinput` does. One
 canceled elsewhere doesn't, since a replaced field's key lands on the `body`, where an application's own shortcut may
 cancel it. Rejected: reading the value back, which fails a page that restores or rewrites it.
 

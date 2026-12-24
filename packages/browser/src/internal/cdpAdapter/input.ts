@@ -1283,10 +1283,10 @@ const folderWatch = "{const g=globalThis;let s=g.__striderFolderWatch;if(s===und
   "for(const t of types)r.addEventListener(t,settle,true)}})};on()}}"
 
 // A fill's watch needs to see a `beforeinput`, or an empty fill's `keydown`, that the page cancels even when an
-// earlier listener of the page's stops it, so the window listens from the document's creation, ahead of the page's scripts, and hands the events to
-// the watch while there is one. `document.open()` drops the listeners, so each watch adds them again, then behind any
-// the page added since. In a document that was already open they come behind the page's from the start: the watch
-// then sees less, and nothing claims otherwise.
+// earlier listener of the page's stops it, so the window listens from the document's creation, ahead of the page's
+// scripts, and hands the events to the watch while there is one. `document.open()` drops the listeners, so each watch
+// adds them again, then behind any the page added since. In a document that was already open they come behind the
+// page's from the start: the watch then sees less, and nothing claims otherwise.
 const insertionObserver = "{const g=globalThis;const k=Symbol.for('@usestrider/browser/insertion');" +
   "if(g[k]===undefined){let f=null;const h=(e)=>{if(f!==null)f(e)};" +
   "const on=()=>{for(const t of ['keydown','beforeinput','input'])addEventListener(t,h,true)};" +
