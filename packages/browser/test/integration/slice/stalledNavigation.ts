@@ -5,7 +5,15 @@
  * navigation to end and names it (redacted) if the deadline passes first.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, NetworkRequest, type Page, PageNavigation, type WebSocketRoute } from "@usestrider/browser"
+import {
+  Browser,
+  Deadline,
+  NetworkRequest,
+  type Page,
+  PageNavigation,
+  Target,
+  type WebSocketRoute
+} from "@usestrider/browser"
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -468,6 +476,51 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
             assert.deepStrictEqual(messages.filter((message) => message.includes("could not confirm draining")), [])
             // The scope that routed the socket closed, so its events end without a failure
             yield* events.pipe(Stream.runDrain)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fails a routed connection's events with its page's reason when the page closes before its route",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const closing = yield* Scope.fork(yield* Effect.scope)
+            // Forked before the context, so the route closes after the context is removed
+            const owner = yield* Scope.fork(closing)
+            const context = yield* Browser.newContext().pipe(Scope.provide(closing))
+            const page = yield* context.newPage.pipe(Scope.provide(owner))
+            const opened = yield* Deferred.make<WebSocketRoute.Connection>()
+            const navigating = yield* Deferred.make<void>()
+            yield* page.routeWebSocket(
+              "ws://example.invalid/socket",
+              (connection) =>
+                connection.open({
+                  // The handler's turn ends, and the page is told, only once the page is about to close
+                  fromPage: (message, reply) => reply.send(message).pipe(Effect.andThen(Deferred.await(navigating)))
+                }).pipe(Effect.tap(() => Deferred.succeed(opened, connection))),
+              { implementation: "script" }
+            ).pipe(Scope.provide(owner))
+            yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() =>
+              new Promise<void>((resolve) => {
+                const socket = new WebSocket("ws://example.invalid/socket")
+                socket.onopen = () => socket.send("hello")
+                socket.onmessage = () => resolve()
+              })
+            )
+            const events = yield* (yield* Deferred.await(opened)).events
+            yield* page.evaluateInMainWorld(() => {
+              location.href = "/never"
+            })
+            yield* served.requested("/never")
+            yield* Deferred.succeed(navigating, undefined)
+            yield* Scope.close(closing, Exit.void)
+            const exit = yield* events.pipe(Stream.runDrain, Effect.exit)
+            assert(Exit.isFailure(exit), "the events ended normally")
+            const error = Option.getOrUndefined(Exit.findErrorOption(exit))
+            assert(Target.isTargetGone(error), String(exit))
+            assert.deepStrictEqual(error.reason, yield* page.closed)
           })),
         timeout
       )

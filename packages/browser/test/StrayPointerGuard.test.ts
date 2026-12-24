@@ -37,11 +37,14 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     events: ReadonlyArray<Adapter.InputEvent>
   ) => Effect.Effect<void, Adapter.AdapterError>
   readonly contentFrame?: Adapter.AdapterConnection["contentFrame"]
+  readonly releaseNodes?: Adapter.AdapterConnection["releaseNodes"]
   readonly guardVerdicts?: string
 } = {}) {
   let emitFact!: (fact: Adapter.Fact) => Effect.Effect<void>
   const engineInstalls: Array<Target.DocumentId> = []
-  const strayArms: Array<{ readonly document: Target.DocumentId; readonly guardId: string }> = []
+  const strayArms: Array<
+    { readonly document: Target.DocumentId; readonly guardId: string; readonly witness: boolean }
+  > = []
   const strayDisarms: Array<{ readonly document: Target.DocumentId; readonly guardId: string }> = []
   let inputDispatches = 0
   const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
@@ -67,6 +70,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
           )
         },
         contentFrame: options.contentFrame ?? (() => Effect.succeedNone),
+        releaseNodes: options.releaseNodes ?? fake.releaseNodes,
         dispatchInput: (_page, events) => {
           inputDispatches++
           return options.onInput ? options.onInput(events) : Effect.void
@@ -86,7 +90,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
             return `${pagePart}:${seq}`
           }
           if (call.functionDeclaration === Runtime.strayPointerGuardArm) {
-            strayArms.push({ document, guardId: readStrayGuardId() })
+            strayArms.push({ document, guardId: readStrayGuardId(), witness: call.arguments.length === 3 })
           }
           if (call.functionDeclaration === Runtime.strayPointerGuardDisarm) {
             strayDisarms.push({ document, guardId: readStrayGuardId() })
@@ -182,9 +186,10 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     page: Target.NavigableId,
     frame: Target.NavigableId,
     document: Target.DocumentId,
-    url: string
+    url: string,
+    parent: Target.NavigableId = page
   ) {
-    yield* emitFact({ _tag: "FrameAdded", frame, parent: page, page })
+    yield* emitFact({ _tag: "FrameAdded", frame, parent, page })
     yield* emitFact({
       _tag: "NavigationStarted",
       navigation: `init:${frame}` as PageNavigation.Id,
@@ -268,6 +273,231 @@ describe("multi-document pointer guard", () => {
         assert.strictEqual(h.strayArms.length, 2) // main doc + sibling doc
         assert.strictEqual(h.strayDisarms.length, 2)
       })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
+  for (const interruption of ["dialog", "navigation", "deadline"] as const) {
+    it.effect(`handles a ${interruption} during the frame lookup for a click`, () =>
+      Effect.gen(function*() {
+        const held = Deferred.makeUnsafe<void>()
+        const release = Deferred.makeUnsafe<void>()
+        let disarms = 0
+        const h = yield* makeHarness({
+          releaseNodes: () =>
+            interruption === "deadline"
+              ? Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release)))
+              : Effect.void,
+          onEngine: (_document, request) => {
+            if (request.op === "disarm") disarms++
+            if (request.op !== "act") return undefined
+            return {
+              _tag: "Ready",
+              element: "<iframe>",
+              scrolled: false,
+              point: { x: 10, y: 10 },
+              shows: true,
+              draggable: false,
+              checked: null,
+              fill: null,
+              selected: null
+            }
+          },
+          onEvaluate: (_document, _realm, call) =>
+            interruption !== "deadline" && call.functionDeclaration === Engine.element
+              ? Deferred.succeed(held, undefined).pipe(Effect.andThen(Effect.never))
+              : undefined
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage({ dialogs: "leaveOpen" })
+          yield* h.commitFrame(
+            page.id,
+            Target.NavigableId.make("child"),
+            Target.DocumentId.make("doc"),
+            "https://example.com/child"
+          )
+          const clicking = yield* page.locator("#target").click().pipe(
+            Deadline.within("5 seconds"),
+            Effect.flip,
+            Effect.forkScoped
+          )
+          yield* Deferred.await(held)
+          if (interruption === "deadline") {
+            // The browser has answered both lookups but has not yet acknowledged releasing the node.
+            yield* TestClock.adjust("6 seconds")
+            const answered = clicking.pollUnsafe() !== undefined
+            yield* Deferred.succeed(release, undefined)
+            assert.isTrue(answered, "node cleanup held the caller past its deadline")
+            return
+          }
+          if (interruption === "dialog") {
+            yield* h.emit({
+              _tag: "ObligationOpened",
+              obligation: "prompt-1" as Adapter.ObligationId,
+              subject: {
+                _tag: "Prompt",
+                page: page.id,
+                prompt: "prompt-1" as Dialog.PromptId,
+                kind: "alert",
+                message: "Hold on",
+                defaultValue: ""
+              }
+            })
+          } else {
+            yield* h.emit({
+              _tag: "NavigationStarted",
+              navigation: "next" as PageNavigation.Id,
+              navigable: page.id,
+              url: "https://example.com/next" as Url.Url,
+              initiatedAs: "crossDocument",
+              sameDocument: false
+            })
+          }
+          yield* TestClock.adjust("10 millis")
+          const earlyDisarms = disarms
+          const answered = clicking.pollUnsafe() !== undefined
+          // Let a held call reach its deadline so the scope can close even on failure.
+          yield* TestClock.adjust("5 seconds")
+          assert.strictEqual(h.inputDispatches, 0)
+          assert.strictEqual(earlyDisarms, 1)
+          if (interruption === "dialog") {
+            assert.isTrue(answered)
+            const error = yield* Fiber.join(clicking)
+            assert.isTrue(Locator.isLocatorError(error))
+            if (Locator.isLocatorError(error)) assert.strictEqual(error.reason._tag, "PromptBlocking")
+          }
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      }))
+  }
+
+  it.effect("never replays a gesture a witness in a frame nested in the target's saw land", () =>
+    Effect.gen(function*() {
+      const targetFrame = Target.NavigableId.make("frame-target")
+      const nestedDoc = Target.DocumentId.make("doc-nested")
+      const siblingDoc = Target.DocumentId.make("doc-sibling")
+      const h = yield* makeHarness({
+        contentFrame: () => Effect.succeedSome(targetFrame),
+        onEngine: (_document, request) =>
+          request.op === "act"
+            ? {
+              _tag: "Ready",
+              element: "<iframe>",
+              scrolled: false,
+              point: { x: 10, y: 10 },
+              shows: true,
+              draggable: false,
+              checked: null,
+              fill: null,
+              selected: null
+            }
+            : request.op === "disarm"
+            ? { _tag: "Guarded", blocked: null, decided: false }
+            : undefined,
+        onEvaluate: (document, _realm, call) => {
+          if (call.functionDeclaration !== Runtime.strayPointerGuardDisarm) return undefined
+          return document === nestedDoc
+            ? Effect.succeed({ _tag: "Value" as const, value: { type: "boolean" as const, value: true } })
+            : document === siblingDoc
+            ? Effect.succeed({
+              _tag: "Value" as const,
+              value: { type: "string" as const, value: "div#cover (in another document)" }
+            })
+            : undefined
+        }
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.commitFrame(page.id, targetFrame, Target.DocumentId.make("doc-target"), "https://example.com/target")
+        yield* h.commitFrame(
+          page.id,
+          Target.NavigableId.make("frame-nested"),
+          nestedDoc,
+          "https://example.com/nested",
+          targetFrame
+        )
+        yield* h.commitFrame(page.id, Target.NavigableId.make("frame-sibling"), siblingDoc, "https://example.com/other")
+        yield* page.locator("#target").dblclick()
+        assert.strictEqual(h.inputDispatches, 1)
+        assert.sameMembers(
+          h.strayArms.filter((entry) => entry.witness).map((entry) => entry.document),
+          [Target.DocumentId.make("doc-target"), nestedDoc]
+        )
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
+  const shownHarness = Effect.fnUntraced(function*(options: {
+    readonly shows: boolean
+    readonly lookup?: Effect.Effect<Option.Option<Target.NavigableId>, Adapter.AdapterError>
+  }) {
+    const calls = { contentFrame: 0, elementAt: 0 }
+    const childDoc = Target.DocumentId.make("child-doc-1")
+    const h = yield* makeHarness({
+      contentFrame: () =>
+        Effect.suspend(() => {
+          calls.contentFrame++
+          return options.lookup ?? Effect.succeedNone
+        }),
+      onEngine: (_document, request) =>
+        request.op === "act"
+          ? {
+            _tag: "Ready",
+            element: "<iframe>",
+            scrolled: false,
+            point: { x: 10, y: 10 },
+            ...(options.shows ? { shows: true } : {}),
+            draggable: false,
+            checked: null,
+            fill: null,
+            selected: null
+          }
+          : undefined,
+      onEvaluate: (_document, _realm, call) => {
+        if (call.functionDeclaration === Engine.element) {
+          const raw = call.arguments[0]
+          if (raw?._tag === "Value" && raw.value.type === "string" && raw.value.value.includes(`"at"`)) {
+            calls.elementAt++
+          }
+        }
+        return undefined
+      }
+    })
+    const click = Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* h.commitFrame(page.id, Target.NavigableId.make("child-1"), childDoc, "https://example.com/child")
+      yield* page.locator("#target").click()
+    })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    yield* click
+    return { calls, h, childDoc }
+  })
+
+  it.effect("looks up no frame for a target that isn't over one", () =>
+    Effect.gen(function*() {
+      const { calls, childDoc, h } = yield* shownHarness({ shows: false })
+      assert.deepStrictEqual(calls, { contentFrame: 0, elementAt: 0 })
+      assert.deepStrictEqual(h.strayArms.map((entry) => entry.document), [childDoc])
+    }))
+
+  it.effect("clicks when the frame lookup finds its document gone", () =>
+    Effect.gen(function*() {
+      const gone = new Adapter.AdapterError({
+        reason: {
+          _tag: "Gone",
+          target: { _tag: "Document", id: Target.DocumentId.make("gone") },
+          reason: new Target.DocumentReplaced({})
+        }
+      })
+      const { calls, childDoc, h } = yield* shownHarness({ shows: true, lookup: Effect.fail(gone) })
+      assert.deepStrictEqual(calls, { contentFrame: 1, elementAt: 1 })
+      assert.strictEqual(h.inputDispatches, 1)
+      assert.deepStrictEqual(h.strayArms.map((entry) => entry.document), [childDoc])
+    }))
+
+  it.effect("arms a witness in each child frame when the backend can't say which one the target shows", () =>
+    Effect.gen(function*() {
+      const unsupported = new Adapter.AdapterError({
+        reason: { _tag: "Unsupported", capability: "frames.contentFrame", hint: "" }
+      })
+      const { h } = yield* shownHarness({ shows: true, lookup: Effect.fail(unsupported) })
+      assert.strictEqual(h.inputDispatches, 1)
+      assert.deepStrictEqual(h.strayArms.map((entry) => entry.witness), [true])
     }))
 
   it.effect("never retries dblclick once the target guard already decided (accepted click 1)", () =>

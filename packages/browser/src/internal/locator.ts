@@ -14,9 +14,11 @@
  * document's guard requires the first trusted event to land in the element that must receive the pointer (the
  * element's nearest enclosing button or link in the flat tree, or else the element, which a form field or editable
  * element always is), and every other live, non-navigating document on the page carries a lightweight stray-document
- * guard that stops any trusted gesture-start event (`pointerdown`, `mousedown`, `touchstart`) landing there instead.
- * If either guard stops the gesture before the target document accepts it, the page never sees it and the action
- * checks again. With `receivesPointer` off, nothing is armed, and the input lands on whatever is at the point.
+ * guard that stops any trusted gesture-start event (`pointerdown`, `mousedown`, `touchstart`) landing there instead,
+ * except the frames the target itself shows where the gesture starts, which carry a witness that only notes it.
+ * If a guard stops the gesture, and neither the target document nor a witness saw a press first, the page never sees
+ * it and the action checks again. With `receivesPointer` off, nothing is armed, and the input lands on whatever is at
+ * the point.
  */
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
@@ -2846,11 +2848,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * `None`. Target disarm (with Chromium's `GuardDecided` binding authoritative once resolved) and stray disarms run
    * in parallel; every non-navigating stray document's disarm settles before releasing `page.input` (and any still in
    * flight on interruption are held via `page.inputGuard`), while navigating ones finish detached in `model.scope`.
-   * Verdict precedence: if the target guard blocked, retry; else if the target guard decided (accepted the first
-   * trusted event, e.g. click 1 of `dblclick` or a `tap` whose handler removed its iframe), return `None`; else retry
-   * if any stray document reported a block (without waiting on the target's disarm if `sourceFrame` has or starts a
-   * pending navigation). No decision and no block returns `None`: the guards survive `document.open()`, and the events
-   * they still don't see, on the browser's own media controls or behind a page's earlier listener, may have arrived.
+   * Verdict precedence: if a witness saw a press, return `None`, whatever any guard stopped; else if the target guard
+   * blocked, retry; else if the target guard decided (accepted the first trusted event, e.g. click 1 of `dblclick` or
+   * a `tap` whose handler removed its iframe), return `None`; else retry if any stray document reported a block
+   * (without waiting on the target's disarm if `sourceFrame` has or starts a pending navigation). No decision and no
+   * block returns `None`: the guards survive `document.open()`, and the events they still don't see, on the browser's
+   * own media controls or behind a page's earlier listener, may have arrived.
    */
   private disarmSent(
     document: Target.DocumentId,
@@ -2864,7 +2867,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     },
     startStrayDisarm: (
       other: { readonly frame: Target.NavigableId; readonly document: Target.DocumentId }
-    ) => Effect.Effect<Fiber.Fiber<Option.Option<string>>>,
+    ) => Effect.Effect<Fiber.Fiber<Option.Option<Runtime.StrayVerdict>>>,
     onTargetDisarmed?: () => void
   ): Effect.Effect<Option.Option<string>> {
     return Effect.gen({ self: this }, function*() {
@@ -2932,33 +2935,36 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             }
             return Effect.raceFirst(
               Fiber.join(removal),
-              Runtime.navigationPending(this.owner.page, other.frame).pipe(Effect.as(Option.none<string>()))
+              Runtime.navigationPending(this.owner.page, other.frame).pipe(
+                Effect.as(Option.none<Runtime.StrayVerdict>())
+              )
             )
           },
           { concurrency: "unbounded" }
         ),
         Runtime.promptBlocked(this.owner.page).pipe(
-          Effect.catch(() => Effect.succeed([] as ReadonlyArray<Option.Option<string>>))
+          Effect.catch(() => Effect.succeed([] as ReadonlyArray<Option.Option<Runtime.StrayVerdict>>))
         )
       )
       let strayBlocked: string | undefined
+      // A press a witness saw is one the target accepted: it isn't sent again, whatever stopped another
+      let landed = false
       for (const result of strayResults) {
-        if (Option.isSome(result)) {
-          strayBlocked = result.value
-          break
-        }
+        if (Option.isNone(result)) continue
+        if (result.value._tag === "Landed") landed = true
+        else strayBlocked ??= result.value.by
       }
       if (strayBlocked === undefined) {
         const immediate = yield* settledDecided()
         if (immediate !== undefined) {
           if (targetFiber.pollUnsafe() === undefined) yield* Fiber.interrupt(targetFiber)
-          return Option.fromNullishOr(immediate.blocked)
+          return landed ? Option.none() : Option.fromNullishOr(immediate.blocked)
         }
         const joined = yield* Fiber.join(targetFiber)
         const target = joined.blocked !== null || joined.decided
           ? joined
           : (yield* settledDecided()) ?? joined
-        return Option.fromNullishOr(target.blocked)
+        return landed ? Option.none() : Option.fromNullishOr(target.blocked)
       }
       // A stray document stopped a gesture start. Still check the target verdict when available (so an accepted
       // tap whose handler removed its iframe, or click 1 of dblclick, never retries), unless sourceFrame has or
@@ -2985,6 +2991,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         }
       }
       if (targetFiber.pollUnsafe() === undefined) yield* Fiber.interrupt(targetFiber)
+      if (landed) return Option.none()
       if (target === undefined) return Option.some(strayBlocked)
       if (target.blocked !== null) return Option.some(target.blocked)
       if (target.decided) return Option.none()
@@ -3154,7 +3161,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         /**
          * Arms lightweight stray-document guards in every other live, non-navigating document on the page right before
          * sending a guarded pointer gesture, aborting and retrying if the source frame or `destinationFrame` (for
-         * `dragTo`) has or starts a pending navigation; no-op on single-document pages.
+         * `dragTo`) has or starts a pending navigation; no-op on single-document pages. The frames the target shows
+         * where the gesture starts get a witness instead, which stops nothing.
          */
         readonly armOthers: (
           destinationFrame?: Target.NavigableId
@@ -3572,7 +3580,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             const armedOthers: Array<{ readonly frame: Target.NavigableId; readonly document: Target.DocumentId }> = []
             const inFlightStrayRemovals: Array<{
               readonly other: { readonly frame: Target.NavigableId; readonly document: Target.DocumentId }
-              readonly removal: Fiber.Fiber<Option.Option<string>>
+              readonly removal: Fiber.Fiber<Option.Option<Runtime.StrayVerdict>>
             }> = []
             const disarmDetached = (document: Target.DocumentId) =>
               Runtime.releaseInDocument(owner.runtime, document, { op: "disarm", guard: guardId }, id).pipe(
@@ -3675,7 +3683,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             const armOthers = (
               targetDoc: Target.DocumentId,
               sourceFrame: Target.NavigableId,
-              destinationFrame?: Target.NavigableId
+              destinationFrame?: Target.NavigableId,
+              /** The point in `targetDoc` the gesture starts at, when the target shows a document there. */
+              shownPoint?: { readonly x: number; readonly y: number }
             ): Effect.Effect<
               "armed" | { readonly navigating: Target.NavigableId },
               Locator.LocatorError | Target.TargetGone | Deadline.Timeout
@@ -3714,26 +3724,58 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   }
                 }
                 if (others.length === 0) return "armed" as const
-                const batch = Effect.forEach(
-                  others,
-                  (other) =>
-                    Effect.suspend(() => {
-                      const required = requiredSet.has(other.frame)
-                      if (
-                        !required &&
-                        Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, other.frame) !==
-                          undefined
-                      ) {
-                        return Effect.void
+                // The frames the target shows where the gesture starts, and those nested in them, are meant to take it
+                const meant = shownPoint === undefined
+                  ? Effect.succeed(new Set<Target.NavigableId>())
+                  : Runtime.framesShownAt(owner.runtime, owner.page, targetDoc, sourceFrame, shownPoint, id).pipe(
+                    Effect.map((shown) => {
+                      const within = new Set(shown)
+                      const { frames } = owner.page.state.getUnsafe()
+                      for (let added = true; added;) {
+                        added = false
+                        for (const frame of frames) {
+                          if (!within.has(frame.id) && within.has(frame.parent)) {
+                            within.add(frame.id)
+                            added = true
+                          }
+                        }
                       }
-                      armedOthers.push(other)
-                      const arm = Runtime.armStrayPointerGuard(owner.runtime, other.document, guardScope, guardSeq, id)
-                      return required
-                        ? arm
-                        : Effect.raceFirst(arm, Runtime.navigationPending(owner.page, other.frame).pipe(Effect.asVoid))
-                    }),
-                  { concurrency: "unbounded", discard: true }
-                ).pipe(Effect.as("armed" as const))
+                      return within
+                    })
+                  )
+                const armEach = (within: ReadonlySet<Target.NavigableId>) =>
+                  Effect.forEach(
+                    others,
+                    (other) =>
+                      Effect.suspend(() => {
+                        const required = requiredSet.has(other.frame)
+                        if (
+                          !required &&
+                          Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, other.frame) !==
+                            undefined
+                        ) {
+                          return Effect.void
+                        }
+                        armedOthers.push(other)
+                        const arm = Runtime.armStrayPointerGuard(
+                          owner.runtime,
+                          other.document,
+                          guardScope,
+                          guardSeq,
+                          id,
+                          // A frame the gesture is meant for gets a witness in place of a guard
+                          within.has(other.frame)
+                        )
+                        return required
+                          ? arm
+                          : Effect.raceFirst(
+                            arm,
+                            Runtime.navigationPending(owner.page, other.frame).pipe(Effect.asVoid)
+                          )
+                      }),
+                    { concurrency: "unbounded", discard: true }
+                  )
+                const batch = meant.pipe(Effect.flatMap(armEach), Effect.as("armed" as const))
                 const requiredNavigating = requiredFrames.length === 1
                   ? Effect.as(Runtime.navigationPending(owner.page, sourceFrame), { navigating: sourceFrame } as const)
                   : Effect.raceFirst(
@@ -3847,7 +3889,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 send: send(again.value),
                 sourceFrame,
                 local: again.value.local,
-                armOthers: (destinationFrame) => armOthers(again.value.routed.document, sourceFrame, destinationFrame),
+                armOthers: (destinationFrame) =>
+                  armOthers(
+                    again.value.routed.document,
+                    sourceFrame,
+                    destinationFrame,
+                    again.value.response.shows === true ? again.value.local ?? undefined : undefined
+                  ),
                 disarm: disarmBeforeRetry(sourceFrame),
                 sendFill: (events) =>
                   watchedDoc === undefined
