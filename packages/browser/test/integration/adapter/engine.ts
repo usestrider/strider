@@ -5495,7 +5495,11 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
 <label>Read <table title="Tip"><caption></caption><tr><td>Two</td></tr></table><input data-t type="checkbox"></label>
 <div data-t role="button">Read <table role="none" title="Tip"><caption></caption><tr><td>Two</td></tr></table></div>
 <div data-t role="group" aria-labelledby="wrapper"></div>
-<div id="wrapper">Read <table><caption></caption><tr><td>Two</td></tr></table></div>`
+<div id="wrapper">Read <table><caption></caption><tr><td>Two</td></tr></table></div>
+<button data-t aria-labelledby="fields"></button>
+<fieldset id="fields"><legend>Read <table><caption></caption><tr><td>Two</td></tr></table></legend></fieldset>
+<button data-t aria-labelledby="outer"></button>
+<table id="outer"><caption>Read <table title="Tip"><caption></caption><tr><td>Two</td></tr></table></caption></table>`
             )
             const names = namesOf(yield* send(marked))
             // Only the tables named by their caption or summary are described by their title
@@ -5518,7 +5522,9 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
                 "Read Two",
                 "Read Tip",
                 "Read Two",
-                "Read Two"
+                "Read Two",
+                "Read",
+                "Read Tip"
               ],
               described: 2
             })
