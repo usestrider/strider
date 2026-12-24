@@ -5,9 +5,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline, Dialog, FileChooser, FileInput, Trace } from "@usestrider/browser"
+import { Browser, Deadline, Dialog, FileChooser, FileInput, Target, Trace } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import * as Cause from "effect/Cause"
+import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Zip from "effect/encoding/Zip"
@@ -17,7 +18,7 @@ import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import * as Tracer from "effect/Tracer"
-import type * as Adapter from "../src/internal/adapter.ts"
+import * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as ChromiumLauncher from "../src/internal/chromiumLauncher.ts"
 import * as Fake from "../src/internal/fake.ts"
@@ -292,4 +293,159 @@ describe("a handler decision's operationId", () => {
         assert.strictEqual(span.attributes.get(attribute), idOf(failureOf(span)))
       })
     ).pipe(Effect.provideService(Deadline.DefaultBudget, Duration.millis(20)), Effect.scoped))
+})
+
+/** The fake, with a file chooser on an input, whose page answers evaluations as `evaluate` says. */
+const inputChooser = (evaluate: Adapter.AdapterConnection["evaluate"]) => {
+  let send!: Adapter.Sink
+  const layer = BrowserImpl.layer((sink) => {
+    send = sink
+    return Fake.connect([], {
+      info: new Browser.Info(Fake.info),
+      capabilities: new Browser.CapabilitySet({
+        entries: Fake.capabilities.map((entry) =>
+          entry.name === "fileChooser" ? { ...entry, status: "supported", limitations: [] } : entry
+        )
+      })
+    })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+      ...adapter,
+      realm: () => Effect.succeed("upload-realm" as Target.RealmId),
+      evaluate,
+      resolve: () => Effect.void
+    })))
+  })
+  const node: Adapter.NodeBinding = { document: "upload-document" as Target.DocumentId, binding: "upload-input" }
+  /** Registers `handler`, opens a chooser for it, and gives the decision's ended span. */
+  const decide = Effect.fnUntraced(function*(
+    handler: (chooser: FileChooser.Pending) => Effect.Effect<FileChooser.Decision, unknown>,
+    spans: ReadonlyArray<Tracer.NativeSpan>
+  ) {
+    const page = yield* Browser.newPage()
+    yield* FileChooser.handle(page, handler)
+    yield* send({
+      _tag: "ObligationOpened",
+      obligation: "input-chooser" as Adapter.ObligationId,
+      subject: {
+        _tag: "FileChooser",
+        navigable: Handles.page(page).entry.id,
+        multiple: true,
+        element: Option.some(node)
+      }
+    })
+    return yield* ended(spans, "FileChooser.handle")
+  }, Effect.provide(layer))
+  return decide
+}
+
+/** A page that answers until the made files are assigned to the input, where `assign` answers. */
+const assigning =
+  (assign: ReturnType<Adapter.AdapterConnection["evaluate"]>): Adapter.AdapterConnection["evaluate"] =>
+  (_realm, call) =>
+    /function (uploadAll|beginUpload)\b/.test(call.functionDeclaration)
+      ? assign
+      : Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+
+const files = [FileInput.local("/tmp/a"), FileInput.local("/tmp/b")]
+
+interface Failed {
+  readonly operation?: string
+  readonly phase?: string
+  readonly budget?: Duration.Duration
+  readonly diagnostics: { readonly operationId: string }
+}
+
+describe("a file chooser selection's check", () => {
+  const stalled = () => Effect.never
+
+  it.live("ends at a deadline the handler puts around it, under the decision's id", () =>
+    traced((spans) =>
+      Effect.gen(function*() {
+        const failed = yield* Deferred.make<readonly [unknown, number]>()
+        const span = yield* inputChooser(stalled)((chooser) => {
+          if (chooser._tag !== "Multiple") return Effect.die("a single chooser")
+          const started = performance.now()
+          return chooser.select(files).pipe(
+            Deadline.within("100 millis"),
+            Effect.tapError((error) => Deferred.succeed(failed, [error, performance.now() - started]))
+          )
+        }, spans)
+        const [error, elapsed] = yield* Deferred.await(failed)
+        assert.isBelow(elapsed, 1000)
+        assert.isAtMost(Duration.toMillis((error as Failed).budget!), 100)
+        assert.strictEqual((error as Failed).operation, "FileChooser.handle")
+        assert.strictEqual(idOf(error), span.attributes.get(attribute))
+      })
+    ).pipe(Effect.provideService(Deadline.DefaultBudget, Duration.seconds(2)), Effect.scoped))
+
+  it.live("carries the id and name of a step of the handler's that runs it", () =>
+    traced((spans) =>
+      Effect.gen(function*() {
+        const failed = yield* Deferred.make<unknown>()
+        yield* inputChooser(stalled)((chooser) => {
+          if (chooser._tag !== "Multiple") return Effect.die("a single chooser")
+          return chooser.select(files).pipe(
+            Deadline.within("100 millis"),
+            Internal.named("Probe.choose"),
+            Effect.tapError((error) => Deferred.succeed(failed, error))
+          )
+        }, spans)
+        const error = yield* Deferred.await(failed)
+        assert.isAtMost(Duration.toMillis((error as Failed).budget!), 100)
+        assert.strictEqual((error as Failed).operation, "Probe.choose")
+        assert.strictEqual(idOf(error), named(spans, "Probe.choose").attributes.get(attribute))
+      })
+    ).pipe(Effect.provideService(Deadline.DefaultBudget, Duration.seconds(2)), Effect.scoped))
+})
+
+describe("made files set on a chooser's input", () => {
+  const made = FileChooser.choose(FileInput.bytes("a.txt", "text/plain", new Uint8Array([1])))
+
+  it.live("fail under the decision's id when the page has gone", () =>
+    traced((spans) =>
+      Effect.gen(function*() {
+        const gone = assigning(
+          Effect.fail(
+            new Adapter.AdapterError({
+              reason: {
+                _tag: "Gone",
+                target: { _tag: "Document", id: "upload-document" as Target.DocumentId },
+                reason: new Target.Vanished({})
+              }
+            })
+          )
+        )
+        const span = yield* inputChooser(gone)(made, spans)
+        assert.strictEqual(idOf(failureOf(span)), span.attributes.get(attribute))
+      })
+    ).pipe(Effect.scoped))
+
+  it.live("fail under the decision's id when the page never answers", () =>
+    traced((spans) =>
+      Effect.gen(function*() {
+        const span = yield* inputChooser(assigning(Effect.never))(made, spans)
+        const error = failureOf(span) as Failed
+        assert.strictEqual(idOf(error), span.attributes.get(attribute))
+        assert.strictEqual(error.phase, "dispatchedUnconfirmed")
+      })
+    ).pipe(Effect.provideService(Deadline.DefaultBudget, Duration.millis(200)), Effect.scoped))
+
+  it.live("time out by what was sent to set them, not what the handler did before", () =>
+    traced((spans) =>
+      Effect.gen(function*() {
+        const acted = Effect.flatMap(Internal.record, (record) =>
+          Effect.sync(() => {
+            record.markSent()
+            record.markConfirmed()
+          })).pipe(Internal.named("Probe.acts"))
+        // Too large to assign in one call, so the page stalls before any file reaches the input
+        const large = FileChooser.choose(FileInput.bytes("a.bin", "text/plain", new Uint8Array(100_000)))
+        const span = yield* inputChooser(assigning(Effect.never))(
+          (chooser) => Effect.andThen(acted, large(chooser)),
+          spans
+        )
+        const error = failureOf(span) as Failed
+        assert.strictEqual(idOf(error), span.attributes.get(attribute))
+        assert.strictEqual(error.phase, "resolving")
+      })
+    ).pipe(Effect.provideService(Deadline.DefaultBudget, Duration.millis(200)), Effect.scoped))
 })
