@@ -1607,10 +1607,10 @@ describe("BidiAdapter state", () => {
       const first = yield* Contexts.closePage(state, opened.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
       yield* Deferred.await(counting)
       const second = yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
-      while (state.navigables.get("C1")!.closePreparing !== true) yield* Effect.yieldNow
+      // The page's close waits for no other's count: it has its tab, which the tree read before doesn't list
+      yield* Fiber.join(second)
       yield* Deferred.succeed(answer, undefined)
       yield* Fiber.join(first)
-      yield* Fiber.join(second)
       assert.strictEqual(creates, 1, "one physical window must not acquire two reusable spare tabs")
       assert.strictEqual(Windows.of(state).pages.get("C1"), "blank-1", "the owned page keeps its window")
     }))
