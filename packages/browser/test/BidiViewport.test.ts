@@ -447,6 +447,64 @@ describe("BidiAdapter viewports", () => {
       assert.deepStrictEqual(widthsFor(sent, (params) => params.userContexts?.includes("U1") === true), [null])
     }))
 
+  it.effect("sends nothing more for a removal interrupted by the connection closing", () =>
+    Effect.gen(function*() {
+      const made = yield* make()
+      const { sent, session } = made
+      const connection = yield* Scope.make()
+      const state = { ...made.state, cleanupScope: connection }
+      const context = yield* Contexts.createUserContext(state, options)
+      const removing = yield* Deferred.make<void>()
+      session.around = (entry, next) =>
+        entry.method === "browser.removeUserContext"
+          ? Deferred.succeed(removing, undefined).pipe(Effect.andThen(Effect.never)) :
+          next
+      const removal = yield* Contexts.removeUserContext(state, context).pipe(Effect.forkChild)
+      yield* Deferred.await(removing)
+      sent.length = 0
+      // As the connection's scope closes: closed first, then what was forked in it is interrupted
+      yield* Scope.close(connection, Exit.void)
+      yield* Fiber.interrupt(removal)
+      assert.deepStrictEqual(sent, [])
+    }))
+
+  it.effect("closes a context's declarations on a silent browser within five seconds each", () =>
+    Effect.gen(function*() {
+      const { sent, session, state } = yield* make()
+      const context = yield* Contexts.createUserContext(state, options)
+      const scope: Adapter.DeclarationScope = { _tag: "UserContext", context }
+      const declarations: ReadonlyArray<Adapter.Declaration> = [
+        { _tag: "Challenges" },
+        { _tag: "Downloads", behavior: { _tag: "Allow", directory: "/downloads" } },
+        {
+          _tag: "Override",
+          override: { _tag: "UserAgent", userAgent: "quiet", platform: Option.none(), clientHints: Option.none() }
+        },
+        { _tag: "Override", override: { _tag: "Locale", locale: "fr" } },
+        viewport(800)
+      ]
+      const lifetime = yield* Scope.make()
+      for (const declaration of declarations) {
+        yield* Declare.declare(state, scope, declaration).pipe(Scope.provide(lifetime))
+      }
+      session.around = () => Effect.never
+      sent.length = 0
+      const clock = BrowserClock.fromClock(yield* Clock.Clock)
+      const closing = yield* Scope.close(lifetime, Exit.void).pipe(
+        Effect.provideService(BrowserClock.CurrentClock, clock),
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* TestClock.adjust(Duration.seconds(5 * declarations.length))
+      assert.isDefined(closing.pollUnsafe(), "the context's declarations are still closing")
+      assert.sameMembers(sent.map((entry) => entry.method), [
+        "network.removeIntercept",
+        "browser.setDownloadBehavior",
+        "emulation.setUserAgentOverride",
+        "emulation.setLocaleOverride",
+        "browsingContext.setViewport"
+      ])
+    }))
+
   for (const failure of ["rejected", "timeout"] as const) {
     it.effect(`preserves a removal rejection when viewport recovery ${failure}`, () =>
       Effect.gen(function*() {

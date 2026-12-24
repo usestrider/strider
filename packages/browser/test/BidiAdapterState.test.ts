@@ -10361,7 +10361,7 @@ it.effect("releases a download folder under a budget of its own, not the declari
     const late = yield* budgetAfter("31 seconds")
     // No deadline at all leaves the command its usual timeout, which is its own too
     assert.strictEqual(soon, late, "milliseconds the release may wait, 1 s and 31 s after the declaring call")
-    assert.notStrictEqual(late, 0)
+    assert.strictEqual(late, 5000)
   }))
 
 it.effect("bounds the whole preload-removal loop once, not once per preload", () =>

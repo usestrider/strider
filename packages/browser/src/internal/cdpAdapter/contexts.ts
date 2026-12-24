@@ -360,8 +360,8 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
   yield* removal.pipe(
     Effect.onError(() =>
       Effect.suspend(() =>
-        // A connection tearing down takes the context with it, and a browser that answers nothing would hold the
-        // teardown for each reset
+        // A connection tearing down resets nothing: a browser that answers nothing would hold the teardown for each
+        // reset, and the context goes with the connection unless it was created to be reclaimed
         state.cleanupScope.state._tag === "Closed"
           ? Effect.void
           // Independent resets: one that fails doesn't skip the others

@@ -577,6 +577,10 @@ export const applyDownloads = (state: State, scope: Adapter.DeclarationScope) =>
   }))
 }
 
+/** A release's command that fails is logged, and leaves the release's other commands to be sent. */
+const released = <A, E, R>(command: Effect.Effect<A, E, R>) =>
+  Cleanup.report(command, "BiDi declaration release could not confirm a command")
+
 /** Removes what a declaration added, once its scope closes. */
 const releaseDeclaration = (
   state: State,
@@ -587,18 +591,13 @@ const releaseDeclaration = (
   Effect.suspend(() => {
     switch (declaration._tag) {
       case "InitScript":
-        return applyScripts(state).pipe(Effect.ignore)
+        // A script whose addition is cut off isn't left behind: the protocol client removes it if its reply comes
+        return released(applyScripts(state))
       case "Override":
-        return declaration.override._tag === "Viewport"
-          ? applyViewport(state, scope, (command, target) =>
-            Cleanup.report(
-              Cleanup.bounded(command),
-              `BiDi viewport release could not restore ${JSON.stringify(target)}`
-            ))
-          : applyKind(state, declaration.override._tag, scope).pipe(Effect.ignore)
+        return released(applyKind(state, declaration.override._tag, scope))
       case "Intercept":
       case "Challenges": {
-        const cache = declaration._tag === "Intercept" ? applyCache(state).pipe(Effect.ignore) : Effect.void
+        const cache = declaration._tag === "Intercept" ? released(applyCache(state)) : Effect.void
         const intercept = state.intercepts.get(id)
         state.intercepts.delete(id)
         const collector = state.requestCollectors.get(id)
@@ -606,10 +605,10 @@ const releaseDeclaration = (
         return Effect.all([
           intercept === undefined
             ? Effect.void
-            : state.send(Network.removeIntercept({ intercept: intercept.bidi })).pipe(Effect.ignore),
+            : released(state.send(Network.removeIntercept({ intercept: intercept.bidi }))),
           collector === undefined
             ? Effect.void
-            : state.send(Network.removeDataCollector({ collector })).pipe(Effect.ignore),
+            : released(state.send(Network.removeDataCollector({ collector }))),
           cache
         ], { discard: true })
       }
@@ -618,15 +617,35 @@ const releaseDeclaration = (
         state.collectors.delete(id)
         return collector === undefined
           ? Effect.void
-          : state.send(Network.removeDataCollector({ collector })).pipe(Effect.ignore)
+          : released(state.send(Network.removeDataCollector({ collector })))
       }
       case "Downloads":
-        return applyDownloads(state, scope).pipe(Effect.ignore)
+        return released(applyDownloads(state, scope))
       case "FileChooser":
       case "ConsoleArguments":
         return Effect.void
     }
   })
+
+/** A release under its five-second budget; a viewport's has that budget for each target it restores. */
+const boundedRelease = (
+  state: State,
+  id: Adapter.RegistrationId,
+  scope: Adapter.DeclarationScope,
+  declaration: Adapter.Declaration
+): Effect.Effect<void> =>
+  declaration._tag === "Override" && declaration.override._tag === "Viewport"
+    ? Effect.suspend(() =>
+      applyViewport(state, scope, (command, target) =>
+        Cleanup.report(
+          Cleanup.bounded(command),
+          `BiDi viewport release could not restore ${JSON.stringify(target)}`
+        ))
+    )
+    : Cleanup.report(
+      Cleanup.bounded(releaseDeclaration(state, id, scope, declaration)),
+      `BiDi ${declaration._tag} release could not confirm in time`
+    )
 
 export const declare = Effect.fnUntraced(
   function*(state: State, scope: Adapter.DeclarationScope, declaration: Adapter.Declaration) {
@@ -644,8 +663,8 @@ export const declare = Effect.fnUntraced(
         // Recompute from the registry immediately, even if the caller cannot wait for native cleanup.
         state.registry.remove(id)
         const unconfirmed = yield* DeclarationCleanup.Unconfirmed
-        // Its own budget, not what's left of the declaring call's deadline; only the closing caller's wait is bounded
-        const work = releaseDeclaration(state, id, scope, declaration).pipe(
+        // Five seconds of its own, not what's left of the declaring call's deadline
+        const work = boundedRelease(state, id, scope, declaration).pipe(
           Operation.detached,
           Effect.provideContext(registrationContext),
           Effect.provideService(DeclarationCleanup.Unconfirmed, unconfirmed),

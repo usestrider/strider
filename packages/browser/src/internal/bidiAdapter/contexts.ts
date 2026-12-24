@@ -486,7 +486,10 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
     contextLock(context).withPermits(1),
     Effect.onError((cause) =>
       Effect.gen(function*() {
-        // A connection tearing down takes the context with it, and recovering would hold the teardown
+        // A connection tearing down recovers nothing, which would hold the teardown on a browser that answers
+        // nothing. A launched browser ends with it. An attached one keeps the context and its pages, which lose
+        // the session's settings as it ends; only a tab's viewport stays, which each declaration's release
+        // restores before the removal
         if (state.cleanupScope.state._tag === "Closed") return
         if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return
         if (state.contexts.get(id) === context) {
