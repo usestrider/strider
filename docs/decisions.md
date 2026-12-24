@@ -368,7 +368,7 @@ A scope releases its pages one after another, so their budgets added up. Once a 
 open for want of an answer, its budget out or its close without a reply, the scope's later releases send their closes
 and hand their waits on, to a finalizer the scope got before its first page's release, which runs after all of them
 and waits for those pages at once, each under a full budget from then. A browser that answers nothing keeps the close
-about two budgets, however many pages the scope has.
+about two budgets, however many pages the scope releases.
 
 - **Why.** A browser stopped with its connection open kept a scope of three pages 90 s on Chromium, Firefox and
   WebKit, each release finding out again. A healthy page after a hung one is still waited for, and the scope is not
@@ -379,7 +379,7 @@ about two budgets, however many pages the scope has.
   unwaited for; closing all the pages at once, which would end a page before a program's own cleanup between two pages
   had used it; and always waiting at the end, which would take one budget rather than two, but let such a cleanup run
   on a healthy browser while the later page is still closing. Pages in separate nested scopes, each closing on its
-  own, share nothing, and neither do several contexts' removals.
+  own, share nothing, and neither do a context's removal, with the closes of the pages it leaves open, and the rest.
 
 `Page.close` and a context's removal wait the same way. `Page.close` sends its close in a fiber of the model's
 scope and is done once the page ends, whether or not the browser has answered; being an operation, it keeps its own
