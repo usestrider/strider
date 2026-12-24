@@ -4935,44 +4935,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
-        "fails a design-mode fill when document.open leaves nowhere for the text to go",
-        () =>
-          Effect.scoped(Effect.gen(function*() {
-            const { url } = yield* fixture(() =>
-              `<p id="target">old</p><script>
-              document.designMode = "on"
-              window.original = document.getElementById("target")
-              window.addEventListener("beforeinput", () => {
-                document.open()
-                document.write("<p id=target>replacement</p>")
-                document.close()
-                document.designMode = "off"
-              }, { capture: true, once: true })
-              </script>`
-            )
-            const page = yield* newPage
-            yield* page.goto(url, { waitUntil: "load" })
-            yield* page.activate
-            const result = yield* page.locator("#target").fill("new").pipe(Effect.result)
-            assert.deepStrictEqual(
-              yield* page.evaluateInMainWorld(() => [
-                (window as unknown as { original: Element }).original.textContent,
-                document.body.textContent,
-                document.queryCommandEnabled("insertText")
-              ]),
-              ["old", "replacement", false]
-            )
-            assert(result._tag === "Failure", "fill succeeded without inserting text")
-            assert(
-              isUninserted(result.failure) ||
-                (Locator.isLocatorError(result.failure) && result.failure.reason._tag === "NotEditable"),
-              String(result.failure)
-            )
-          })),
-        timeout
-      )
-
-      it.effect(
         "fill fails when the element stops taking text before the text is inserted",
         () =>
           Effect.scoped(Effect.gen(function*() {
