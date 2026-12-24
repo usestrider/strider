@@ -10391,6 +10391,189 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             assert.strictEqual(yield* page.locator("#out").readText, "nothing yet")
           })), timeout)
 
+        /** A form with one input holding `old`, which says when it submits and records what `beforeinput` carried. */
+        const lineBreakForm = (type: string) =>
+          `<form onsubmit="event.preventDefault(); out.textContent = 'submitted'"><input id="field" type="${type}" value="old"></form>${out}<script>
+            window.data = []
+            document.addEventListener("beforeinput", (event) => window.data.push(event.data), true)
+          </script>${logsEvents}`
+
+        it.effect(
+          "a single line break empties an input and submits no form",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              const wrong: Array<string> = []
+              for (const type of ["text", "search", "password", "tel", "email", "url"]) {
+                for (const action of ["fill", "insertText"] as const) {
+                  const { url } = yield* fixture(() => lineBreakForm(type))
+                  yield* page.goto(url, { waitUntil: "load" })
+                  const field = page.locator("#field")
+                  if (action === "fill") yield* field.fill("\n")
+                  else {
+                    yield* field.selectText()
+                    yield* page.keyboard.insertText("\n")
+                  }
+                  const value = yield* field.readValue
+                  const said = yield* page.locator("#out").readText
+                  const seen = yield* events(page)
+                  if (value !== "") wrong.push(`${type} ${action}: left ${value}`)
+                  if (said !== "nothing yet") wrong.push(`${type} ${action}: ${said}`)
+                  if (seen.some((event) => event.startsWith("key"))) wrong.push(`${type} ${action}: ${seen.join()}`)
+                }
+              }
+              assert.deepStrictEqual(wrong, [])
+            })),
+          timeout
+        )
+
+        for (const where of ["same-site", "cross-site"] as const) {
+          it.effect(
+            `a single line break empties an input in a ${where} frame and submits no form`,
+            () =>
+              Effect.scoped(Effect.gen(function*() {
+                const { crossSite, origin } = yield* site
+                const page = yield* newPage
+                yield* page.goto(
+                  fixtureUrl(
+                    origin,
+                    `<iframe src="${
+                      fixtureUrl(where === "same-site" ? origin : crossSite, lineBreakForm("text"))
+                    }"></iframe>`
+                  ),
+                  { waitUntil: "load" }
+                )
+                const frame = page.frame(page.locator("iframe"))
+                const field = frame.locator("#field")
+                yield* field.selectText()
+                yield* page.keyboard.insertText("\n")
+                assert.strictEqual(yield* field.readValue, "")
+                assert.strictEqual(yield* frame.locator("#out").readText, "nothing yet")
+              })),
+            timeout
+          )
+        }
+
+        it.effect(
+          "a single line break submits no form from an input in a closed shadow root",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { url } = yield* fixture(() =>
+                `<div id="host"></div>${out}<script>
+                const root = host.attachShadow({ mode: "closed" })
+                root.innerHTML = '<form><input value="old"></form>'
+                root.querySelector("form").addEventListener("submit", (event) => {
+                  event.preventDefault()
+                  ${say("'submitted'")}
+                })
+                const input = root.querySelector("input")
+                input.focus()
+                input.select()
+                window.value = () => input.value
+              </script>`
+              )
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.keyboard.insertText("\n")
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => (window as any).value() as string), "")
+              assert.strictEqual(yield* page.locator("#out").readText, "nothing yet")
+            })),
+          timeout
+        )
+
+        it.effect(
+          "a textarea and editable content take a single line break as itself",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const fields = {
+                textarea: `<textarea id="field">old</textarea>`,
+                contenteditable: `<div id="field" contenteditable>old</div>`,
+                plaintextOnly: `<div id="field" contenteditable="plaintext-only">old</div>`,
+                designMode: `<p id="field" tabindex="0">old</p><script>document.designMode = "on"</script>`
+              }
+              const page = yield* newPage
+              const wrong: Array<string> = []
+              for (const [kind, html] of Object.entries(fields)) {
+                for (const action of ["fill", "insertText"] as const) {
+                  // Firefox cannot focus an element in a top-level design-mode document
+                  if (kind === "designMode" && name === "Firefox") continue
+                  const { url } = yield* fixture(() =>
+                    `${html}<script>
+                    window.data = []
+                    document.addEventListener("beforeinput", (event) => window.data.push(event.data), true)
+                  </script>`
+                  )
+                  yield* page.goto(url, { waitUntil: "load" })
+                  const field = page.locator("#field")
+                  if (action === "fill") yield* field.fill("\n")
+                  else {
+                    yield* field.selectText()
+                    yield* page.keyboard.insertText("\n")
+                  }
+                  const left = yield* page.evaluateInMainWorld(() => {
+                    const element = document.getElementById("field")!
+                    return {
+                      text: element instanceof HTMLTextAreaElement ? element.value : element.innerHTML,
+                      data: (window as any).data as Array<string | null>
+                    }
+                  })
+                  if (left.text.includes("old") || !/\n|<br>/.test(left.text)) {
+                    wrong.push(`${kind} ${action}: left ${JSON.stringify(left.text)}`)
+                  }
+                  if (name === "Chromium" && left.data[0] !== "\n") {
+                    wrong.push(`${kind} ${action}: data ${JSON.stringify(left.data)}`)
+                  }
+                }
+              }
+              assert.deepStrictEqual(wrong, [])
+            })),
+          timeout
+        )
+
+        it.effect(
+          "an element with an EditContext takes a single line break as itself",
+          (context) =>
+            Effect.scoped(Effect.gen(function*() {
+              if (name !== "Chromium") context.skip("Only Chromium has EditContext")
+              const { url } = yield* fixture(() =>
+                `<div id="field" tabindex="0">old</div><script>
+                window.data = []
+                const editContext = new EditContext()
+                field.editContext = editContext
+                editContext.addEventListener("textupdate", (event) => window.data.push(event.text))
+                field.focus()
+              </script>`
+              )
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.keyboard.insertText("\n")
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(() => (window as any).data), ["\n"])
+            })),
+          timeout
+        )
+
+        it.effect(
+          "fill with a line break judges an input's insertion as any other",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              const locked = yield* fixture(() => `<input id="field" value="old" onbeforeinput="this.readOnly = true">`)
+              yield* page.goto(locked.url, { waitUntil: "load" })
+              const field = page.locator("#field")
+              const failure = yield* field.fill("\n").pipe(Effect.flip)
+              assert(isUninserted(failure), String(failure))
+              assert.strictEqual(yield* field.readValue, "old")
+
+              const canceled = yield* fixture(() =>
+                `<input id="field" value="old" onbeforeinput="event.preventDefault(); this.readOnly = true">`
+              )
+              yield* page.goto(canceled.url, { waitUntil: "load" })
+              yield* field.fill("\n")
+              assert.strictEqual(yield* field.readValue, "old")
+            })),
+          timeout
+        )
+
         it.effect(
           "inserts the same when the page replaces document.execCommand",
           () =>

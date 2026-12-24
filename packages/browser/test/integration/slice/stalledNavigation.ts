@@ -197,6 +197,25 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
       )
 
       it.effect(
+        "returns from inserting a line break while a navigation to a server that never answers is pending",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name !== "Chromium") context.skip("Requires native insertion")
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            yield* page.goto(served.fixture(`<input autofocus value="old">`), { waitUntil: "load" })
+            yield* page.locator("input").focus()
+            yield* page.evaluateInMainWorld(() => {
+              location.href = "/never"
+            })
+            yield* served.requested("/never")
+            const result = yield* page.keyboard.insertText("\n").pipe(Effect.timeout("1 second"), Effect.result)
+            assert(result._tag === "Success", result._tag === "Failure" ? String(result.failure) : "")
+          })),
+        timeout
+      )
+
+      it.effect(
         "a fill accepts a late binding verdict while its input handler's navigation stalls the watch read",
         (context) =>
           Effect.scoped(Effect.gen(function*() {
