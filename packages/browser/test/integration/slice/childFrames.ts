@@ -161,9 +161,10 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
         "clicks the content of a cross-origin iframe a target element wraps",
         () =>
           Effect.gen(function*() {
-            // A second server is another origin of the same site, so every browser keeps the frame in the page's process
-            const { origin } = yield* site
-            const source = fixtureUrl(origin, counting)
+            const { crossSite, origin } = yield* site
+            // Firefox doesn't deliver page coordinates into a cross-site frame, so there the frame comes from a second
+            // server, another origin of the same site
+            const source = fixtureUrl(name === "Firefox" ? origin : crossSite, counting)
             const page = yield* show(`<div id="wrap" style="width:300px"><iframe src="${source}"></iframe></div>`)
             yield* page.locator("#wrap").click().pipe(Deadline.within("2 seconds"))
             yield* assertClicks(page, 1)
@@ -172,14 +173,17 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
       )
 
       it.effect(
-        "clicks the content of an object that shows a document",
+        "clicks the content of an object or embed that shows a document",
         () =>
           Effect.gen(function*() {
-            // Relative, so the object's document is of the page's own origin
+            // Relative, so the document is of the page's own origin
             const data = fixtureUrl("", counting)
             const page = yield* show(`<object id="object" type="text/html" data="${escaped(data)}"></object>`)
             yield* page.locator("#object").click().pipe(Deadline.within("2 seconds"))
             yield* assertClicks(page, 1)
+            const embedded = yield* show(`<embed id="embed" type="text/html" src="${escaped(data)}">`)
+            yield* embedded.locator("#embed").click().pipe(Deadline.within("2 seconds"))
+            yield* assertClicks(embedded, 1)
           }),
         timeout
       )
