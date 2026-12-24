@@ -5261,6 +5261,45 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "fill succeeds when the page restores and locks the field after a single line break",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const fields = {
+              textarea: `<textarea id="field">old</textarea>`,
+              contenteditable: `<div id="field" contenteditable>old</div>`
+            }
+            const page = yield* newPage
+            const failures: Array<string> = []
+            for (const [name, html] of Object.entries(fields)) {
+              const { url } = yield* fixture(() =>
+                `${html}${out}<script>
+                  document.querySelector("#field").addEventListener("input", function() {
+                    if ("value" in this) {
+                      if (this.value !== "\\n") return
+                      this.value = "old"
+                      this.readOnly = true
+                    } else {
+                      if (!this.querySelector("br")) return
+                      this.textContent = "old"
+                      this.contentEditable = "false"
+                    }
+                    ${say("'restored'")}
+                  })
+                </script>`
+              )
+              yield* page.goto(url, { waitUntil: "load" })
+              const field = page.locator("#field")
+              const result = yield* field.fill("\n").pipe(Effect.result)
+              assert.strictEqual(yield* page.locator("#out").readText, "restored", name)
+              assert.strictEqual(yield* name === "textarea" ? field.readValue : field.readText, "old", name)
+              if (result._tag === "Failure") failures.push(`${name}: ${String(result.failure)}`)
+            }
+            assert.deepStrictEqual(failures, [])
+          })),
+        timeout
+      )
+
+      it.effect(
         "fill fails when a beforeinput handler formats the editor and then locks it",
         () =>
           Effect.scoped(Effect.gen(function*() {
