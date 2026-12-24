@@ -182,7 +182,7 @@ export const register = <S, P, D, E, R>(
             ? Effect.scoped(deciding)
             : Scope.provide(deciding, registrationScope))
         })
-        // One id for the decision's span and for every failure inside it
+        // One id for the decision's span and its own failures; an operation the handler runs keeps its own
         const operationId = Spans.newId()
         const operation = Effect.gen(function*() {
           const record = yield* Operation.record

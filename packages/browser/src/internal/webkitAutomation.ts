@@ -54,6 +54,7 @@ import { mediaOverride, refuseWebKitMedia } from "./mediaEmulation.ts"
 import * as Operation from "./operation.ts"
 import * as OperationKey from "./operationKey.ts"
 import * as ProtocolClient from "./protocolClient.ts"
+import * as Spans from "./spans.ts"
 import * as Envelope from "./webkitEnvelope.ts"
 import * as InspectorSocket from "./webkitInspectorSocket.ts"
 import * as WebKitWire from "./webkitWire.ts"
@@ -823,14 +824,15 @@ export const start: (
   yield* Launch.checkArgs([{ input: "args", args: settings.args }], commandLine)
   const scope = yield* Effect.scope
   // What the layer runs in, such as its ledger, tracer and protocol settings, for every process started later, without
-  // the launch's operation, deadlines, span or frame: a later process starts under the operation that starts it, such
+  // the launch's operation, its id, deadlines, span or frame: a later process starts under the operation that starts it, such
   // as `newContext`, never the launch's, whose deadline has passed by then
   const context = Context.omit(
     Context.Service<never, unknown>(OperationKey.CurrentKey),
     Deadline.CurrentDeadline,
     ProtocolClient.CommandDeadline,
     Tracer.ParentSpan,
-    References.CurrentStackFrame
+    References.CurrentStackFrame,
+    Spans.CurrentId
   )(
     yield* Effect.context<
       FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner | SocketConnector.SocketConnector

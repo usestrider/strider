@@ -245,6 +245,9 @@ export class Record implements Operation.Operation {
   private replyUncertain = false
   private unanswered: { readonly hint: TimeoutHint; readonly at: MonotonicInstant.MonotonicInstant } | undefined
 
+  /** The stages it is in whose phase its `Timeout` takes in place of what its dispatch evidence says (`during`). */
+  private readonly stages = new Map<object, Phase>()
+
   cleanup: Diagnostics.CleanupState = { _tag: "NotNeeded" }
   /** The locator handler trigger whose wait to be hidden the operation's deadline ended, if one's did. */
   handlerWait: Redaction.LocatorDescription | undefined = undefined
@@ -345,6 +348,37 @@ export class Record implements Operation.Operation {
     return () => {
       this.parents.delete(parent)
     }
+  }
+
+  private lineage(): ReadonlyArray<Record> {
+    return [this, ...Array.from(this.parents, (parent) => parent.lineage()).flat()]
+  }
+
+  /**
+   * Runs `self`, a stage of the operation whose `Timeout` is in `phase` whatever was sent before it, such as a check
+   * ahead of a write. This operation's and its enclosing operations' `Timeout`s take the phase while `self` runs, and
+   * afterwards only where it was interrupted once `at`, the deadline it runs under, had passed: an operation's own
+   * timer interrupts before it makes the `Timeout`.
+   */
+  during<A, E, R>(
+    phase: Phase,
+    at: MonotonicInstant.MonotonicInstant,
+    self: Effect.Effect<A, E, R>
+  ): Effect.Effect<A, E, R> {
+    return Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const stage = {}
+        const records = this.lineage()
+        for (const record of records) record.stages.set(stage, phase)
+        return { stage, records }
+      }),
+      () => self,
+      ({ records, stage }, exit) =>
+        Effect.sync(() => {
+          if (Exit.hasInterrupts(exit) && this.clock.now() >= at) return
+          for (const record of records) record.stages.delete(stage)
+        })
+    )
   }
 
   /** Milliseconds left before the deadline, at least 0. */
@@ -485,9 +519,11 @@ export class Record implements Operation.Operation {
   /**
    * The operation's `Timeout`, in the phase its record shows, or in `phase` where what it waits for isn't its own
    * doing: an event wait's `waitingForEvent`. Its hint is `hint`, or, where that is `None`, the hint of a call the
-   * browser left unanswered at the deadline (`noteUnanswered`), which says what the operation was waiting on.
+   * browser left unanswered at the deadline (`noteUnanswered`), which says what the operation was waiting on. A stage
+   * the operation is in (`during`) says the phase too. Its budget is the operation's, or `budget` where the wait ran
+   * under a shorter deadline.
    */
-  timeout(given: TimeoutHint, phase?: Phase): Deadline.Timeout {
+  timeout(given: TimeoutHint, phase?: Phase, budget: Duration.Duration = this.budget.budget): Deadline.Timeout {
     // A hint noted from a step renders under this operation's own preset, which may be stricter than the step's
     const noted = this.unanswered?.hint
     const hint: TimeoutHint = "preset" in given || Option.isSome(given) || noted === undefined
@@ -498,8 +534,8 @@ export class Record implements Operation.Operation {
     const last = Option.fromNullishOr(this.history.at(-1))
     const timeout = new Deadline.Timeout({
       operation: this.name,
-      phase: phase ?? this.phase(),
-      budget: this.budget.budget,
+      phase: phase ?? Array.from(this.stages.values()).at(-1) ?? this.phase(),
+      budget,
       last,
       history: [...this.history],
       hint: "preset" in hint ? Option.some(hint.values[hint.preset]) : hint,

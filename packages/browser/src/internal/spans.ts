@@ -20,7 +20,10 @@ let operations = 0
 /** A new operation id, unique within the process. */
 export const newId = (): Diagnostics.OperationId => `OP${++operations}` as Diagnostics.OperationId
 
-/** The id of the operation whose span the current fiber is inside, for a failure that no record carries. */
+/**
+ * The id of the launch or connect whose span the current fiber is inside, which has no record to carry one. An
+ * operation with a record clears it, so its failures take the record's.
+ */
 export const CurrentId = Context.Reference<Diagnostics.OperationId | undefined>(
   "@usestrider/browser/internal/Spans/CurrentId",
   { defaultValue: () => undefined }
@@ -66,13 +69,14 @@ export const errorType = (error: unknown): string => {
 
 /**
  * Wraps an operation in its span, which carries `id` as `browser.operation.id`, as do the attributes its recordings
- * get; where the caller has no id of its own to give, each run gets a new one.
+ * get. A caller with a record gives its id; one without, such as a launch, gives none, and each run gets a new one,
+ * which `CurrentId` holds for its failures.
  */
 export const operation =
   (name: string, options: Options = {}, id?: Diagnostics.OperationId) => <A, E, R>(self: Effect.Effect<A, E, R>) =>
     Effect.suspend(() => {
       const own = id ?? newId()
-      const identified = Effect.provideService(self, CurrentId, own)
+      const identified = Effect.provideService(self, CurrentId, id === undefined ? own : undefined)
       return wrap(name, options, identified, identified, own)
     })
 
