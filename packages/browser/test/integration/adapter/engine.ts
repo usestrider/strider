@@ -5402,37 +5402,18 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Send form", "Clear form", "Run action"])
           }), timeout)
 
-        it.effect("an empty label still ends its control's name, before its value, title, and placeholders", () =>
+        it.effect("an empty label blocks only a field's placeholders; an empty legend leaves the title", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
               backend,
-              `<label for="text"></label><input data-t id="text" title="T" placeholder="P" aria-placeholder="H">
+              `<label for="hint"></label><input data-t id="hint" placeholder="P">
+<label for="aria"> </label><textarea data-t id="aria" aria-placeholder="H"></textarea>
+<label><input data-t placeholder="P"></label>
+<label for="titled"></label><input data-t id="titled" title="T" placeholder="P">
 <label for="button"></label><button data-t id="button" title="T">Go</button>
-<label for="send"></label><input data-t id="send" type="submit" value="Go" title="T">
-<label><input data-t type="checkbox" title="T"></label>`
+<fieldset data-t title="T"><legend></legend></fieldset>`
             )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", "", "", ""])
-          }), timeout)
-
-        it.effect("an empty first legend still ends its fieldset's name", () =>
-          Effect.gen(function*() {
-            const { send } = yield* open(
-              backend,
-              `<fieldset data-t title="T"><legend></legend></fieldset>
-<fieldset data-t title="T"><legend> </legend><legend>Second</legend></fieldset>`
-            )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", ""])
-          }), timeout)
-
-        it.effect("an empty label doesn't end the name a control gives another element", () =>
-          Effect.gen(function*() {
-            const { send } = yield* open(
-              backend,
-              `<button data-t><input data-t type="checkbox" id="inner" title="T"></button><label for="inner"></label>
-<div data-t role="group" aria-labelledby="referenced"></div>
-<input type="checkbox" id="referenced" title="T"><label for="referenced"></label>`
-            )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), ["T", "", "T"])
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", "", "", "T", "Go", "T"])
           }), timeout)
 
         it.effect("an image input ignores placeholder when falling back to its default name", () =>
@@ -5441,15 +5422,27 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Submit"])
           }), timeout)
 
-        it.effect("button-like inputs with an explicit blank value are named by it, not a default or title", () =>
+        it.effect("a button-like input's empty value gives way to its title, not a default; a blank one names it", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
               backend,
               `<input data-t type="submit" value=" " title="Send form">
 <input data-t type="reset" value="" title="Clear form">
-<input data-t type="image" value="" title="Search">`
+<input data-t type="image" value="" title="Search">
+<input data-t type="submit" value="">
+<input data-t type="image" value="">
+<div data-t role="group" aria-labelledby="referenced"></div>
+<input type="submit" id="referenced" value="" title="Apply">`
             )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", "", ""])
+            const names = namesOf(yield* send(marked))
+            // A title that names the input doesn't describe it too
+            const described = count(
+              yield* send({ op: "count", steps: [{ ...role("button"), description: text("Clear form", true) }] })
+            )
+            assert.deepStrictEqual({ names, described }, {
+              names: ["", "Clear form", "Search", "", "", "Apply"],
+              described: 0
+            })
           }), timeout)
 
         it.effect("a summary is named by its content, then its title", () =>
@@ -5462,17 +5455,29 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Shipping", "Show returns"])
           }), timeout)
 
-        it.effect("a table's caption, even empty, precedes its summary; an empty figcaption is skipped", () =>
+        it.effect("a table's caption replaces its summary, and an empty one, as a figcaption, leaves the title", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
               backend,
               `<table data-t summary="Totals" title="Tip"><caption>Sales</caption><tr><td>1</td></tr></table>
 <table data-t summary="Totals" title="Tip"><caption></caption><tr><td>1</td></tr></table>
+<table data-t title="Tip"><caption> </caption><tr><td>1</td></tr></table>
+<table data-t summary="Totals"><caption></caption><tr><td>1</td></tr></table>
 <table data-t summary="Totals" title="Tip"><tr><td>1</td></tr></table>
 <figure data-t title="Tip"><figcaption></figcaption>Chart</figure>
-<figure data-t title="Tip">Chart</figure>`
+<figure data-t title="Tip">Chart</figure>
+<div data-t role="group" aria-labelledby="referenced"></div>
+<table id="referenced" title="Tip"><caption></caption><tr><td>2</td></tr></table>`
             )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Sales", "", "Totals", "Tip", "Tip"])
+            const names = namesOf(yield* send(marked))
+            // Only the tables named by their caption or summary are described by their title
+            const described = count(
+              yield* send({ op: "count", steps: [{ ...role("table"), description: text("Tip", true) }] })
+            )
+            assert.deepStrictEqual({ names, described }, {
+              names: ["Sales", "Tip", "Tip", "", "Totals", "Tip", "Tip", "2"],
+              described: 2
+            })
           }), timeout)
 
         it.effect("an SVG element is named by its title child, and an SVG link by xlink:title", () =>
