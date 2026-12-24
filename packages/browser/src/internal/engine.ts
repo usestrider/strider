@@ -222,7 +222,8 @@ export type Action =
     readonly _tag: "Fill"
     readonly value: string
     /**
-     * The watch to keep on a field a native insertion fills, which `insertionRead` answers from. With `binding`,
+     * The watch to keep on a field a native insertion fills, or an empty fill's Delete key edits, which
+     * `insertionRead` answers from. With `binding`,
      * the watch also calls that function with its token once the insertion gets its `input`, or, where it gets none
      * and isn't lost, from a task after its `beforeinput`, as when the page cancels it.
      */
@@ -6322,7 +6323,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * one closed shadow root look like one node from the window, so an edit to the other can still pass a lost fill.
    * The command runs synchronously, so every event is its own.
    *
-   * `nothing` says that none of the text went in: the content is as it was and isn't the text already, the focus is
+   * `deletion` watches the Delete key an empty fill presses, with no text. Its `beforeinput` deletes forward, or backward
+   * in stock WebKit, and only an `input` that finds the content changed counts, as WebKit fires it where nothing was
+   * deleted. A page that cancels the key's `keydown` on the field, or on the element that had the focus when the watch
+   * was armed, handled it, and is reported from a task, as a canceled `beforeinput` is. A field that was replaced
+   * gets no key, and a cancellation elsewhere says nothing of it. In a closed shadow root the window sees only the host,
+   * so those two elements are listened on too.
+   *
+   * `nothing` says that none of the text went in, or that nothing was deleted: the content is as it was and isn't the text already, the focus is
    * nowhere that takes text, and the page didn't cancel `beforeinput`. An `input` that counts calls `onTaken`, and only
    * one that finds the content changed counts for `command`, which WebKit follows with `input` even when nothing went
    * in. WebKit also always dispatches `beforeinput` first, so a command that never got here may have been canceled.
@@ -6332,9 +6340,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const watchInsertion = (
     target: Element,
     text: string,
-    by: "browser" | "command" | "dispatched",
+    by: "browser" | "deletion" | "command" | "dispatched",
     onTaken?: () => void
   ) => {
+    // The browser's own input, which is known by its `beforeinput`
+    const native = by === "browser" || by === "deletion"
+    const holder = by === "deletion" ? deepActive() : null
+    const keys: Array<Event> = []
     const before = fieldContents(target)
     const beforeInputs: Array<Event> = []
     // The insertion's own, among them, and the node it arrived on
@@ -6342,18 +6354,34 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     let ownTarget: EventTarget | undefined
     let taken = false
     let removed = false
-    const canceled = (): boolean => (by === "browser" ? own : beforeInputs).some((event) => defaultPrevented(event))
+    const canceled = (): boolean =>
+      keys.some((event) => defaultPrevented(event)) ||
+      (native ? own : beforeInputs).some((event) => defaultPrevented(event))
     const nothing = (): boolean =>
       !taken && !canceled() && (by !== "command" || beforeInputs.length > 0) && before !== text &&
       fieldContents(target) === before && !dom.queryCommandEnabled(document, "insertText")
     const note = (event: Event) => {
       if (!event.isTrusted) return
-      if (readEventType(event) === "beforeinput") {
+      const type = readEventType(event)
+      if (type === "keydown") {
+        // Both listeners hand over the same event
+        if (keys.includes(event) || (event as KeyboardEvent).key !== "Delete") return
+        keys.push(event)
+        setTimer(() => {
+          if (!removed && defaultPrevented(event)) onTaken?.()
+        }, 0)
+        return
+      }
+      if (type === "beforeinput") {
         // Several listeners hand over the same event, and another edit may come between two of them
         if (beforeInputs.includes(event)) return
         beforeInputs.push(event)
         const { data, inputType } = event as InputEvent
-        if (by !== "browser" || inputType !== "insertText" || data !== text) return
+        if (
+          by === "browser"
+            ? inputType !== "insertText" || data !== text
+            : by !== "deletion" || (inputType !== "deleteContentForward" && inputType !== "deleteContentBackward")
+        ) return
         own.push(event)
         ownTarget = event.composedPath()[0]
         // The engine's own timer, which a page's clock can't hold
@@ -6362,15 +6390,23 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         }, 0)
         return
       }
-      if (by === "browser" && (ownTarget === undefined || event.composedPath()[0] !== ownTarget)) return
-      if (canceled() || (by === "command" && fieldContents(target) === before)) return
+      if (native && (ownTarget === undefined || event.composedPath()[0] !== ownTarget)) return
+      if (canceled() || ((by === "command" || by === "deletion") && fieldContents(target) === before)) return
       taken = true
       onTaken?.()
     }
     listen("beforeinput", note, true)
     listen("input", note, true)
+    // The key counts only on the field, or on what held the focus for it
+    const keyed = (event: Event) => {
+      const on = event.composedPath()[0]
+      if (on === target || on === holder) note(event)
+    }
+    const held = by === "deletion" ? [target, holder ?? target] : []
+    if (by === "deletion") listen("keydown", keyed, true)
+    for (const element of held) dom.addEventListener(element, "keydown", note, true)
     keptWindow?.observe((_, event) => note(event))
-    earlyInsertion?.(note)
+    earlyInsertion?.((event) => (readEventType(event) === "keydown" ? keyed : note)(event))
     return {
       taken: () => taken,
       nothing,
@@ -6380,11 +6416,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         earlyInsertion?.(null)
         unlisten("beforeinput", note, true)
         unlisten("input", note, true)
+        if (by === "deletion") unlisten("keydown", keyed, true)
+        for (const element of held) dom.removeEventListener(element, "keydown", note, true)
       }
     }
   }
 
-  // The watch on the field a native insertion is filling, armed by the round that selects its contents, before the
+  // The watch on the field a native insertion or an empty fill's key is editing, armed by the round that selects its contents, before the
   // page reacts to the focus
   let insertionWatch: { readonly token: string; readonly seen: ReturnType<typeof watchInsertion> } | null = null
   // The last tokens removed, one of which a round still on its way here must not arm
@@ -6404,16 +6442,21 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     insertionWatch = {
       token,
       // Chromium replaces each lone surrogate before the page sees the text. ES2024, which `lib` leaves out
-      seen: watchInsertion(target, (text as string & { toWellFormed(): string }).toWellFormed(), "browser", () => {
-        if (typeof send !== "function") return
-        try {
-          send(JSON.stringify({ token, blocked: null }))
-        } catch {
-          // Kept, for `insertionRead` to answer
-          return
+      seen: watchInsertion(
+        target,
+        (text as string & { toWellFormed(): string }).toWellFormed(),
+        text === "" ? "deletion" : "browser",
+        () => {
+          if (typeof send !== "function") return
+          try {
+            send(JSON.stringify({ token, blocked: null }))
+          } catch {
+            // Kept, for `insertionRead` to answer
+            return
+          }
+          endInsertion()
         }
-        endInsertion()
-      })
+      )
     }
   }
   const insertionRead = (token: string): Response => {

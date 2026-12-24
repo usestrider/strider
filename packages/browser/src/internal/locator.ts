@@ -2299,8 +2299,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   }
 
   /**
-   * Sends a native insertion into a watched field, and fails when none of its text went in. An insertion that gets
-   * `input`, or that the page cancels, is reported through the backend's binding (`decided`), and a fill that has that
+   * Sends a native insertion, or an empty fill's Delete key, into a watched field, and fails when none of the text went
+   * in or nothing was deleted. One that gets `input`, or that the page cancels, is reported through the backend's binding (`decided`), and a fill that has that
    * report once its insertion is answered sends nothing more. One without it, as where the text went nowhere or the
    * report comes after the reply, asks what became of the text, and takes whichever answers first. Where the page
    * can't be asked, as when its document ended, the fill stands.
@@ -2356,8 +2356,15 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         operation,
         new Reason.BackendFailure({
           kind: "Rejected",
-          method: "insertText",
-          hint: "Nothing was inserted: the element stopped taking text before the text reached it"
+          ...(events.some((event) => event._tag === "InsertText")
+            ? {
+              method: "insertText",
+              hint: "Nothing was inserted: the element stopped taking text before the text reached it"
+            }
+            : {
+              method: "input",
+              hint: "Nothing was deleted: the element stopped taking text before the Delete key reached it"
+            })
         }),
         record.id,
         record.dispatch
@@ -2816,10 +2823,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     )
   }
 
-  /** Whether an action's field is watched: a native insertion answers nothing of where its text went. */
+  /**
+   * Whether an action's field is watched. A native insertion answers nothing of where its text went, and the key an
+   * empty fill presses, on every backend, nothing of whether it deleted anything.
+   */
   private watches(action: Engine.Action) {
-    return action._tag === "Fill" && action.value !== "" &&
-      this.owner.runtime.model.adapter.textInsertion === "native"
+    return action._tag === "Fill" &&
+      (action.value === "" || this.owner.runtime.model.adapter.textInsertion === "native")
   }
 
   /**
