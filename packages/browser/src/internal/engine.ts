@@ -6428,8 +6428,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * the content changed counts. WebKit also always dispatches `beforeinput` first, so a command whose `beforeinput`
    * never got here may have been canceled, unless its `input`, of type `insertText`, did: WebKit sends none for a
    * canceled one. The command's `input` arrives on `target` or an editable element around it, as the `body` in design
-   * mode: one elsewhere is the page's own edit of another field. A canceled insertion has no `input`: for the browser's, a task after its `beforeinput`,
-   * when every listener has run, calls `onTaken` unless nothing went in.
+   * mode: one elsewhere is the page's own edit of another field. A canceled insertion has no `input`: for the
+   * browser's, a task after its `beforeinput`, when every listener has run, calls `onTaken` unless nothing went in.
    */
   const watchInsertion = (
     target: Element,
