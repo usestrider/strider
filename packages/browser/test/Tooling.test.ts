@@ -1442,25 +1442,30 @@ describe("strider", () => {
     // An iframe's own ref, at the page or in a frame, is that iframe's snapshot ref
     framed("e2", 2, undefined)
     framed("f3e3", 4, undefined)
-    const { text } = ExportTest.render({
-      name: "framed click",
-      browser: { _tag: "Launch", backend: "chromium", executablePath: "/usr/bin/chromium" },
-      secrets: {},
-      state: undefined,
-      steps: [
-        { _tag: "NewPage", page: "shop", id: "shop", url: undefined },
-        {
-          _tag: "Tool",
-          tool: "click",
-          params: { page: "shop", target: "f4e1" },
-          pageId: "shop",
-          target: ExportTest.queryOf("f4e1", snapshot),
-          result: undefined,
-          resultId: undefined
-        }
-      ]
-    })
-    assert.include(text, `import { Browser, Condition, Expect } from "@usestrider/browser"`)
+    const framedClick = (page: string) =>
+      ExportTest.render({
+        name: "framed click",
+        browser: { _tag: "Launch", backend: "chromium", executablePath: "/usr/bin/chromium" },
+        secrets: {},
+        state: undefined,
+        steps: [
+          { _tag: "NewPage", page, id: "shop", url: undefined },
+          {
+            _tag: "Tool",
+            tool: "click",
+            params: { page, target: "f4e1" },
+            pageId: "shop",
+            target: ExportTest.queryOf("f4e1", snapshot),
+            result: undefined,
+            resultId: undefined
+          }
+        ]
+      })
+    assert.include(framedClick("shop").text, `import { Browser, Condition, Expect } from "@usestrider/browser"`)
+    // A page name must leave the snapshot query's imported Condition in scope.
+    const collision = framedClick("Condition")
+    assert.include(collision.text, "Condition.make(")
+    assert.notInclude(collision.text, "const Condition = yield* context.newPage")
     // Class names in a CSS selector are data, even when they look like module references.
     const selector = "css=button.Expect.Condition.primary"
     const unframed = ExportTest.render({

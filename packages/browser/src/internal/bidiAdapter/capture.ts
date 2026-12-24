@@ -19,7 +19,7 @@ import * as Kit from "../adapterKit.ts"
 import * as BidiWire from "../bidiWire.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as CaptureGuard from "./captureGuard.ts"
-import { navigableById, type ScreencastEntry, type State } from "./state.ts"
+import { navigableById, reportingGone, type ScreencastEntry, type State } from "./state.ts"
 import * as Webm from "./webm.ts"
 
 export const screenshot = Effect.fnUntraced(
@@ -53,8 +53,9 @@ export const screenshot = Effect.fnUntraced(
         )
       )
       : Effect.succeed(undefined)
+    const gone = reportingGone(state, navigable.page, true)
     // Only a CSS-pixel capture needs the sizes; a clip goes without them as a document clip
-    const view = css ? yield* read : yield* Effect.orElseSucceed(read, () => undefined)
+    const view = css ? yield* gone(read) : yield* Effect.orElseSucceed(read, () => undefined)
     if (css && view === undefined) {
       return yield* Effect.fail(Kit.undecodable("script.evaluate", "the page's viewport and document sizes"))
     }
@@ -88,7 +89,7 @@ export const screenshot = Effect.fnUntraced(
       },
       ...(box === undefined ? {} : { clip: { type: "box", ...box } }),
       ...(imageSize === undefined ? {} : { imageSize })
-    })).pipe(CaptureGuard.native, Effect.mapError(captureError))
+    })).pipe(CaptureGuard.native, Effect.mapError(captureError), gone)
     return yield* Kit.decodeBase64(data, "browsingContext.captureScreenshot")
   }
 )
@@ -164,6 +165,7 @@ export const pdf = Effect.fnUntraced(function*(state: State, id: L1Target.Naviga
   if (options.tagged) {
     return yield* Effect.fail(Kit.unsupported("pdf.tagged", "WebDriver BiDi prints no tagged PDF"))
   }
+  const gone = reportingGone(state, navigable.page, true)
   if (options.waitForFonts) {
     // A page script that throws from `document.fonts` comes back as an exception result, and the page prints
     // without the wait, as `waitForFonts` documents
@@ -171,7 +173,7 @@ export const pdf = Effect.fnUntraced(function*(state: State, id: L1Target.Naviga
       expression: Kit.fontsSettled,
       target: { context: navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
       awaitPromise: true
-    })))
+    }))).pipe(gone)
   }
   const cm = (inches: number) => inches * 2.54
   const { data } = yield* Kit.protocol(state.send(BrowsingContext.print({
@@ -187,7 +189,7 @@ export const pdf = Effect.fnUntraced(function*(state: State, id: L1Target.Naviga
       right: cm(options.margins.right)
     },
     ...(Option.isSome(options.pageRanges) ? { pageRanges: options.pageRanges.value.split(",") } : {})
-  })))
+  }))).pipe(gone)
   return yield* Kit.decodeBase64(data, "browsingContext.print")
 })
 

@@ -4893,7 +4893,7 @@ describe("Chromium capture document replacement", () => {
       if (error._tag === "PageError") assert.strictEqual(error.reason._tag, "CaptureInvalidated")
     }).pipe(onTestClock))
 
-  it.effect("retains the native session-ended error instead of reporting document invalidation", () =>
+  it.effect("reports the page gone, not document invalidation, when the session ends under the capture", () =>
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
@@ -4904,8 +4904,8 @@ describe("Chromium capture document replacement", () => {
         params: { sessionId: "S1", targetId: "76F3487A52CF4F79FE4AD28961E44D32" }
       })
       const error = yield* Fiber.join(pending)
-      assert.strictEqual(error._tag, "PageError")
-      if (error._tag === "PageError") assert.strictEqual(error.reason._tag, "BackendFailure")
+      assert.strictEqual(error._tag, "TargetGone")
+      if (error._tag === "TargetGone") assert.strictEqual(error.reason._tag, "PageClosed")
     }).pipe(onTestClock))
 
   it.effect("retains an already expired deadline across later replacement", () =>
@@ -5277,6 +5277,8 @@ describe("Chromium screenshot renderer readiness", () => {
             assert(Deadline.isTimeout(error.value))
             assert.strictEqual(error.value.operation, "Page.screenshot")
             assert.strictEqual(error.value.phase, "dispatchedUnconfirmed")
+          } else if (terminal === "close") {
+            assert.strictEqual(error.value._tag, "TargetGone")
           } else {
             assert.strictEqual(error.value._tag, "PageError")
             if (error.value._tag === "PageError") {
@@ -10616,7 +10618,7 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
         yield* drain
 
         const creating = yield* adapter.createPage(adapter.defaultContext).pipe(Effect.forkScoped)
-        const settling = yield* adapter.settled(pageId).pipe(Effect.forkScoped)
+        const settling = yield* adapter.settled(pageId, Option.none()).pipe(Effect.forkScoped)
         const framing = yield* adapter.contentFrame({ document: topDocId, binding: "42" }).pipe(Effect.forkScoped)
         const realming = yield* adapter.realm(topDocId, { _tag: "Isolated", name: "iso" }).pipe(Effect.forkScoped)
         yield* browser.delivered

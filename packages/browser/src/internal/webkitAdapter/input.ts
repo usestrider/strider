@@ -14,7 +14,16 @@ import * as Keys from "../keys.ts"
 import type * as WebKitAutomation from "../webkitAutomation.ts"
 import { automationOf, pageHandleOf, processOfContext, resultOf, settleDialog } from "./automation.ts"
 import { waitFrameDiscovery } from "./frameDiscovery.ts"
-import { answered, closingReason, documentOf, type FrameEntry, pageOf, type State, targetOf } from "./state.ts"
+import {
+  answered,
+  closingReason,
+  documentOf,
+  type FrameEntry,
+  pageOf,
+  reportingGone,
+  type State,
+  targetOf
+} from "./state.ts"
 
 // ── Input ─────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -417,6 +426,11 @@ const nodeHandleOf = Effect.fnUntraced(function*(
 
 /** The frame an iframe holds, as Automation resolves it, then the inspector's frame showing the same document. */
 export const contentFrameLaunched = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
+  const { frame: held } = yield* documentOf(state, node.document)
+  return yield* childFrameOf(state, node).pipe(reportingGone(state, held.page, node.document))
+})
+
+const childFrameOf = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
   const { frame, frameHandle, handle, nodeHandle, process } = yield* nodeHandleOf(
     state,
     node,
@@ -447,7 +461,11 @@ export const isConnectedLaunched = Effect.fnUntraced(function*(state: State, nod
     objectId: node.binding as Runtime.RemoteObjectId,
     functionDeclaration: "function() { return this.isConnected }",
     returnByValue: true
-  }).pipe(Protocol.on(target.session), Effect.mapError(Kit.protocolError))
+  }).pipe(
+    Protocol.on(target.session),
+    Effect.mapError(Kit.protocolError),
+    reportingGone(state, document.frame.page, node.document)
+  )
   return result.value === true
 })
 
@@ -467,19 +485,22 @@ export const setInputFilesLaunched = Effect.fnUntraced(function*(
       }
     }
   }
-  const { frameHandle, handle, nodeHandle, process } = yield* nodeHandleOf(
-    state,
-    node,
-    "upload.otherWindowInput",
-    "upload.replacedNode"
-  )
-  yield* automationOf(
-    process,
-    Automation.setFilesForInputFileUpload({
-      browsingContextHandle: handle,
-      frameHandle,
-      nodeHandle,
-      filenames: [...files]
-    })
-  )
+  const { frame } = yield* documentOf(state, node.document)
+  yield* Effect.gen(function*() {
+    const { frameHandle, handle, nodeHandle, process } = yield* nodeHandleOf(
+      state,
+      node,
+      "upload.otherWindowInput",
+      "upload.replacedNode"
+    )
+    yield* automationOf(
+      process,
+      Automation.setFilesForInputFileUpload({
+        browsingContextHandle: handle,
+        frameHandle,
+        nodeHandle,
+        filenames: [...files]
+      })
+    )
+  }).pipe(reportingGone(state, frame.page, node.document))
 })

@@ -30,7 +30,6 @@ import * as Responses from "./responses.ts"
 import {
   addCloseRequest,
   closeLock,
-  closingReason,
   ContextEntry,
   contextLock,
   contextOf,
@@ -42,11 +41,13 @@ import {
   frameOf,
   keepEndedFramesIfDeclared,
   type PageCloseRequest,
+  pageEnd,
   type PageEntry,
   pageNow,
   pageOf,
   removeCloseRequest,
   rendererGone,
+  reportingGone,
   type State,
   type TargetEntry
 } from "./state.ts"
@@ -395,25 +396,15 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
   return page.id
 })
 
-const isTargetGone = (error: Protocol.ProtocolError): boolean =>
-  error.reason._tag === "SessionEnded" ||
-  (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchTarget")
-
 const closeGone = (state: State, page: PageEntry, error?: Protocol.ProtocolError): Adapter.AdapterError =>
-  Kit.gone(
-    { _tag: "Page", id: page.id },
-    state.endedPages.get(page.id) ??
-      Kit.sessionEndReason(state, error) ??
-      closingReason(state, page) ??
-      new L1Target.Vanished({})
-  )
+  Kit.gone({ _tag: "Page", id: page.id }, pageEnd(state, page, error, new L1Target.Vanished({})))
 
 const closeProtocol = <A>(
   state: State,
   page: PageEntry,
   effect: Effect.Effect<A, Protocol.ProtocolError>
 ): Effect.Effect<A, Adapter.AdapterError> =>
-  Effect.mapError(effect, (error) => isTargetGone(error) ? closeGone(state, page, error) : Kit.protocolError(error))
+  Effect.mapError(effect, (error) => Kit.isTargetGone(error) ? closeGone(state, page, error) : Kit.protocolError(error))
 
 export const closePage = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ClosePage) {
@@ -491,7 +482,9 @@ export const closePage = Effect.fnUntraced(
 
 export const activatePage = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId) {
   const page = yield* pageOf(state, id)
-  yield* Kit.protocol(Page.bringToFront().pipe(Protocol.on(page.target.session)))
+  yield* Kit.protocol(Page.bringToFront().pipe(Protocol.on(page.target.session))).pipe(
+    reportingGone(state, page, true)
+  )
   yield* Responses.waitDelivered(state, "Page.bringToFront")
 })
 
@@ -506,7 +499,9 @@ export const collectGarbage = (state: State, id: L1Target.NavigableId) =>
       target.page === page && target.kind === "iframe" && !target.ended && !rendererGone(target)
     )
     const collect = (target: TargetEntry) =>
-      Kit.protocol(HeapProfiler.collectGarbage().pipe(Protocol.on(target.session)))
+      Kit.protocol(HeapProfiler.collectGarbage().pipe(Protocol.on(target.session))).pipe(
+        reportingGone(state, page, target === page.target)
+      )
     return Effect.all(
       [
         collect(page.target),

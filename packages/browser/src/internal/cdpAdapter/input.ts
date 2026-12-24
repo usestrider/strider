@@ -12,7 +12,7 @@ import * as DOM from "../../cdp/DOM.ts"
 import * as Input from "../../cdp/Input.ts"
 import * as Runtime from "../../cdp/Runtime.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
-import * as L1Target from "../../Target.ts"
+import type * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Gestures from "../input.ts"
@@ -23,7 +23,6 @@ import { heldButton, keyCode, keyLocation, modifierBits } from "./mapping.ts"
 import * as Responses from "./responses.ts"
 import {
   closingOf,
-  closingReason,
   type DocumentEntry,
   documentOf,
   type DragEntry,
@@ -31,6 +30,7 @@ import {
   frameById,
   type FrameEntry,
   frameOf,
+  pageEnd,
   type PageEntry,
   pageOf,
   type PendingDrag,
@@ -38,6 +38,7 @@ import {
   type PressedAt,
   realmOf,
   rendererGone,
+  reportingGone,
   type State,
   type TargetEntry
 } from "./state.ts"
@@ -703,14 +704,6 @@ const leaveSessions = Effect.fnUntraced(function*(
   }
 })
 
-/** Why a page whose session ended under a command ends: as its detach ends it (`targets.ts`), if it hasn't yet. */
-const pageEnd = (state: State, page: PageEntry, ended: Protocol.SessionEnded): L1Target.CloseReason =>
-  state.endedPages.get(page.id) ?? (ended.why === "connectionLost"
-    ? Kit.closed(state)
-    : ended.why === "modelUnavailable"
-    ? new L1Target.ModelUnavailable({})
-    : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" }))
-
 // Marks `events` acknowledged only when the post-dispatch delivery wait fails or is interrupted, never when
 // `dispatchInput` succeeds, so a successful dispatch leaves no stale acknowledgment on `events`.
 const waitInputDelivered = (state: State, method: string, events: ReadonlyArray<Adapter.InputEvent>) =>
@@ -764,7 +757,7 @@ export const dispatchInput = Effect.fnUntraced(
     const protocol = (session: ProtocolClient.Session) => <A, R>(effect: Effect.Effect<A, Protocol.ProtocolError, R>) =>
       Effect.mapError(effect, (error) =>
         error.reason._tag === "SessionEnded" && session === page.target.session
-          ? Kit.gone({ _tag: "Page", id: page.id }, pageEnd(state, page, error.reason))
+          ? Kit.gone({ _tag: "Page", id: page.id }, pageEnd(state, page, error))
           : Kit.protocolError(error))
     // The call's last command was written, and its session then ended: the page took it, and its handler ended the
     // session, as a release whose handler closes the page does. Chromium never replies to such a command, so the
@@ -1238,11 +1231,10 @@ export const dispatchInput = Effect.fnUntraced(
 
 export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
   const document = yield* documentOf(state, node.document)
+  const { owner, page } = document.frame
   const described = yield* Kit.protocol(
-    DOM.describeNode({ backendNodeId: Number(node.binding) as DOM.BackendNodeId }).pipe(
-      Protocol.on(document.frame.owner.session)
-    )
-  )
+    DOM.describeNode({ backendNodeId: Number(node.binding) as DOM.BackendNodeId }).pipe(Protocol.on(owner.session))
+  ).pipe(reportingGone(state, page, owner.session === page.target.session, node.document))
   const frame = frameOf(state, described.node.frameId)
   if (frame === undefined) return Option.none()
   yield* Responses.waitDelivered(state, "DOM.describeNode")
@@ -1252,7 +1244,10 @@ export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adap
 export const setInputFiles = Effect.fnUntraced(
   function*(state: State, node: Adapter.NodeBinding, files: ReadonlyArray<string>) {
     const document = yield* documentOf(state, node.document)
-    yield* setFileInputFiles(state, document, Number(node.binding), files)
+    const { owner, page } = document.frame
+    yield* setFileInputFiles(state, document, Number(node.binding), files).pipe(
+      reportingGone(state, page, owner.session === page.target.session, node.document)
+    )
     yield* Responses.waitDelivered(state, "DOM.setFileInputFiles")
   }
 )

@@ -221,7 +221,7 @@ export const make = (owner: Owner): Frame.Frame => {
         diagnostics: error.diagnostics
       })
       if (Option.isNone((yield* state.get).frame)) return detached
-      yield* model.adapter.settled(frame)
+      yield* model.adapter.settled(frame, document)
       if (Option.isNone((yield* state.get).frame)) return detached
       const entry = Option.flatMap(document, model.document)
       const why = Option.isSome(entry) ? yield* Deferred.poll(entry.value.ended) : Option.none()
