@@ -341,20 +341,22 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
     )
     const documentsOf = Effect.gen(function*() {
       const pages = page === undefined ? (yield* context.state.get).pages : [page]
-      const documents: Array<Target.DocumentId> = []
+      const documents: Array<readonly [Model.PageEntry, Target.DocumentId]> = []
       for (const each of pages) {
         // A page still opening, such as a tab adopted by this operation, has documents the model doesn't hold yet,
         // and the init script registered meanwhile doesn't run in them: wait for it to open, as evaluation does.
         yield* Runtime.openState(each, record.id).pipe(BrowserClock.until(record.budget.at), Effect.ignore)
         const state = yield* each.state.get
-        if (state.status._tag === "Open") documents.push(state.status.document.id)
-        for (const frame of state.frames) documents.push(...Option.toArray(frame.document))
+        if (state.status._tag === "Open") documents.push([each, state.status.document.id])
+        for (const frame of state.frames) {
+          if (Option.isSome(frame.document)) documents.push([each, frame.document.value])
+        }
       }
       return documents
     })
     const inDocuments = Effect.fnUntraced(function*(functionDeclaration: string) {
-      for (const document of yield* documentsOf) {
-        yield* adapter.realm(document, { _tag: "Main" }).pipe(
+      for (const [owner, document] of yield* documentsOf) {
+        const call = adapter.realm(document, { _tag: "Main" }).pipe(
           Effect.flatMap((realm) =>
             adapter.evaluate(realm, {
               functionDeclaration,
@@ -368,6 +370,8 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
             error._tag === "AdapterError" && error.reason._tag === "Gone" ? Effect.void : Effect.fail(error)
           )
         )
+        // A page that is closing takes the binding with it, so its answer needn't be waited for
+        yield* runtime.model.inPage(owner, call)
       }
     })
     const cleanup = Effect.gen(function*() {

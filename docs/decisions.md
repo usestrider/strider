@@ -316,8 +316,8 @@ operation, so cleanup happens after a deadline passed). A new method doesn't com
 write runs apart: a CDP target's init-script write, whose record of script identifiers a command cut short between
 its request and its reply would leave untrue. It runs to its end in work the connection owns, each command under
 `Protocol.CommandTimeout`, while the caller waits for it only until its deadline. A script removal that gets no
-reply even then is kept as unconfirmed and sent again by the next write, on CDP and BiDi alike, and for that
-identifier alone the browser's "not found" answer settles it as removed.
+reply even then is kept as unconfirmed and sent again by the next write, on CDP and BiDi alike. On CDP the browser's
+"not found" answer settles any removal as done; on BiDi, only an unconfirmed identifier's.
 
 - **Why.** Each operation bounded its own calls by hand, and 32 of 44 didn't: a cookie read, a declaration, or a
   page's creation waited for the protocol's 30 seconds whatever the deadline, then failed as a `BackendFailure` the
@@ -2642,6 +2642,10 @@ command still unanswered sent waits for that reply by the same rule, rather than
 declaration, under the connection's own command deadline, and one that fails or never comes leaves the setting
 unknown, so the next change sends it again. Rejected: always awaiting the reply, which deadlocks with a held
 navigation, and never awaiting it, which leaves the setting unconfirmed when nothing stops the browser answering.
+
+A release on a page that is closing stops waiting by the same rule, for every command it sends, since the close that
+would end the hold comes after the releases. It still sends them, because a caller's finalizers can use the page before
+it closes. Skipping the release there, and a shorter timeout, were rejected.
 
 ## A Chromium HTML drag enters where it starts and drops alone
 
