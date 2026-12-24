@@ -2590,14 +2590,15 @@ A `fill` with text checks that it went in, since no backend's answer says: CDP's
 text went, and WebKit's editing command answers `true` when a `beforeinput` handler left it nowhere to go. It fails
 only when the element is unchanged and doesn't already hold the text, the focus is nowhere that takes text, and the
 page didn't cancel `beforeinput` (on Chromium, also with no `input` event, which WebKit fires either way). On Chromium
-a passive watch on the element reports an `input` through the binding a pointer guard reports its verdict through, so a
-fill that works sends nothing more; only one without that report asks what became of the text. Rejected: documenting
-the difference, which leaves a script carrying on with an unfilled field; filling again, since the page may already
-have handled the input; and failing on an unchanged element alone, which would fail `maxlength="0"` and editors that
-write the text later. A
-Chromium page's earlier listener can stop `beforeinput` before the watch sees it, so a script of Strider's listens in
-each new document ahead of the page's. Where it didn't run first, as in a document already open at attach or rewritten
-by `document.open()`, an unseen cancellation that also leaves the element unable to take text still fails. Rejected:
+a passive watch on the element reports an `input` through the binding a pointer guard reports its verdict through. A
+fill that has that report once its insertion is answered sends nothing more; one without it asks what became of the
+text, as a working fill does where the report follows the reply. Rejected: documenting the difference, which leaves a
+script carrying on with an unfilled field; filling again, since the page may already have handled the input;
+failing on an unchanged element alone, which would fail `maxlength="0"` and editors that write the text later; and
+holding the question back for the report, which adds a wait that guesses and saved no measurable time. A Chromium
+page's earlier listener can stop `beforeinput` before the watch sees it, so a script of Strider's listens in each new
+document ahead of the page's. Where it didn't run first, as in a document already open at attach or rewritten by
+`document.open()`, an unseen cancellation that also leaves the element unable to take text still fails. Rejected:
 failing only after a seen `beforeinput`, which would pass a field replaced as it takes focus.
 
 ## A headless launch states a fine pointer with hover

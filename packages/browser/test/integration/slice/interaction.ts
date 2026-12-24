@@ -5037,104 +5037,108 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
-      for (const when of ["during", "after", "rejected"] as const) {
-        it.effect(
-          when === "rejected"
-            ? "a fill whose first watch read is rejected leaves no watch"
-            : `a fill interrupted ${when} the round that watches its field leaves no watch`,
-          (context) =>
-            Effect.scoped(Effect.gen(function*() {
-              // By name, before a page: no capability says which backend inserts natively
-              if (name !== "Chromium") context.skip("Only a native insertion is watched")
-              const { url } = yield* fixture(() =>
-                when === "rejected" ? `<input id="field" maxlength="0">` : `<input id="field" value="old">`
-              )
-              const page = yield* newPage
-              yield* page.goto(url)
-              const field = page.locator("#field")
-              assert(field instanceof LocatorImpl)
-              const adapter = field.owner.runtime.model.adapter
-              const { dispatchInput, evaluate } = adapter
-              const reached = yield* Deferred.make<void>()
-              const removed = yield* Deferred.make<void>()
-              const arrive = yield* Deferred.make<void>()
-              const armed = yield* Deferred.make<void>()
-              let rejected = false
-              let arming: Parameters<typeof evaluate> | undefined
-              let token = ""
-              const restore = Effect.sync(() => void Object.assign(adapter, { dispatchInput, evaluate }))
-              yield* Effect.addFinalizer(() => restore)
-              const held: typeof evaluate = (realm, call) => {
-                const argument = call.arguments[0]
-                const request = argument?._tag === "Value" && argument.value.type === "string"
-                  ? argument.value.value
-                  : ""
-                const watched = /"watch":\{"token":"([^"]+)"/.exec(request)
-                if (watched !== null) {
-                  token = watched[1]!
-                  arming = [realm, call]
-                  if (when === "during") {
-                    // The round reaches the page only after the fill is gone and its removal has been answered
-                    const late = Deferred.await(arrive).pipe(
-                      Effect.andThen(evaluate(realm, call)),
-                      Effect.ensuring(Deferred.succeed(armed, undefined))
-                    )
-                    return Effect.forkDetach(late).pipe(
-                      Effect.andThen(Deferred.succeed(reached, undefined)),
-                      Effect.andThen(Effect.never)
-                    )
-                  }
-                }
-                if (when === "rejected" && request.includes(`"op":"insertionRead"`) && !rejected) {
-                  rejected = true
-                  return Effect.fail(
-                    new Adapter.AdapterError({
-                      reason: new Reason.BackendFailure({
-                        kind: "Rejected",
-                        method: "evaluate",
-                        hint: "test rejection"
-                      })
-                    })
-                  )
-                }
-                const answer = evaluate(realm, call)
-                return request.includes(`"op":"insertionRead"`)
-                  ? answer.pipe(Effect.ensuring(Deferred.succeed(removed, undefined)))
-                  : answer
-              }
-              const unsent: typeof dispatchInput = () =>
-                Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never))
-              Object.assign(adapter, { evaluate: held, dispatchInput: when === "after" ? unsent : dispatchInput })
-              if (when === "rejected") {
-                yield* field.fill("new")
-                assert.isTrue(rejected)
-              } else {
-                const fill = yield* field.fill("new").pipe(Effect.forkScoped)
-                yield* Deferred.await(reached)
-                yield* Fiber.interrupt(fill)
-                yield* Deferred.await(removed)
-              }
+      const leftWatch = (when: "during" | "after" | "rejected") => (context: { skip: (note: string) => void }) =>
+        Effect.scoped(Effect.gen(function*() {
+          // By name, before a page: no capability says which backend inserts natively
+          if (name !== "Chromium") context.skip("Only a native insertion is watched")
+          const { url } = yield* fixture(() =>
+            when === "rejected" ? `<input id="field" maxlength="0">` : `<input id="field" value="old">`
+          )
+          const page = yield* newPage
+          yield* page.goto(url)
+          const field = page.locator("#field")
+          assert(field instanceof LocatorImpl)
+          const adapter = field.owner.runtime.model.adapter
+          const { dispatchInput, evaluate } = adapter
+          const reached = yield* Deferred.make<void>()
+          const removed = yield* Deferred.make<void>()
+          const arrive = yield* Deferred.make<void>()
+          const armed = yield* Deferred.make<void>()
+          let rejected = false
+          let arming: Parameters<typeof evaluate> | undefined
+          let token = ""
+          const restore = Effect.sync(() => void Object.assign(adapter, { dispatchInput, evaluate }))
+          yield* Effect.addFinalizer(() => restore)
+          const held: typeof evaluate = (realm, call) => {
+            const argument = call.arguments[0]
+            const request = argument?._tag === "Value" && argument.value.type === "string"
+              ? argument.value.value
+              : ""
+            const watched = /"watch":\{"token":"([^"]+)"/.exec(request)
+            if (watched !== null) {
+              token = watched[1]!
+              arming = [realm, call]
               if (when === "during") {
-                yield* Deferred.succeed(arrive, undefined)
-                yield* Deferred.await(armed)
+                // The round reaches the page only after the fill is gone and its removal has been answered
+                const late = Deferred.await(arrive).pipe(
+                  Effect.andThen(evaluate(realm, call)),
+                  Effect.ensuring(Deferred.succeed(armed, undefined))
+                )
+                return Effect.forkDetach(late).pipe(
+                  Effect.andThen(Deferred.succeed(reached, undefined)),
+                  Effect.andThen(Effect.never)
+                )
               }
-              yield* restore
-              // A watch still on the field would now answer that nothing went in
-              yield* field.evaluate((element) => element.remove())
-              const [realm, call] = arming!
-              const answer = yield* evaluate(realm, {
-                ...call,
-                arguments: [{
-                  _tag: "Value",
-                  value: { type: "string", value: JSON.stringify({ op: "insertionRead", watch: token }) }
-                }]
-              })
-              assert(answer._tag === "Value" && answer.value.type === "string", answer._tag)
-              assert.deepStrictEqual(JSON.parse(answer.value.value), { _tag: "Insertion", nothing: false })
-            })),
-          timeout
-        )
-      }
+            }
+            if (when === "rejected" && request.includes(`"op":"insertionRead"`) && !rejected) {
+              rejected = true
+              return Effect.fail(
+                new Adapter.AdapterError({
+                  reason: new Reason.BackendFailure({
+                    kind: "Rejected",
+                    method: "evaluate",
+                    hint: "test rejection"
+                  })
+                })
+              )
+            }
+            const answer = evaluate(realm, call)
+            return request.includes(`"op":"insertionRead"`)
+              ? answer.pipe(Effect.ensuring(Deferred.succeed(removed, undefined)))
+              : answer
+          }
+          const unsent: typeof dispatchInput = () =>
+            Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never))
+          Object.assign(adapter, { evaluate: held, dispatchInput: when === "after" ? unsent : dispatchInput })
+          if (when === "rejected") {
+            yield* field.fill("new")
+            assert.isTrue(rejected)
+          } else {
+            const fill = yield* field.fill("new").pipe(Effect.forkScoped)
+            yield* Deferred.await(reached)
+            yield* Fiber.interrupt(fill)
+            yield* Deferred.await(removed)
+          }
+          if (when === "during") {
+            yield* Deferred.succeed(arrive, undefined)
+            yield* Deferred.await(armed)
+          }
+          yield* restore
+          // A watch still on the field would now answer that nothing went in
+          yield* field.evaluate((element) => element.remove())
+          const [realm, call] = arming!
+          const answer = yield* evaluate(realm, {
+            ...call,
+            arguments: [{
+              _tag: "Value",
+              value: { type: "string", value: JSON.stringify({ op: "insertionRead", watch: token }) }
+            }]
+          })
+          assert(answer._tag === "Value" && answer.value.type === "string", answer._tag)
+          assert.deepStrictEqual(JSON.parse(answer.value.value), { _tag: "Insertion", nothing: false })
+        }))
+
+      it.effect(
+        "a fill interrupted during the round that watches its field leaves no watch",
+        leftWatch("during"),
+        timeout
+      )
+      it.effect(
+        "a fill interrupted after the round that watches its field leaves no watch",
+        leftWatch("after"),
+        timeout
+      )
+      it.effect("a fill whose first watch read is rejected leaves no watch", leftWatch("rejected"), timeout)
 
       it.effect(
         "fill succeeds on a field adopted from another document that locks itself once the text is in",
