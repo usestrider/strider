@@ -122,7 +122,7 @@ const matchers: { readonly [State in typeof Tools.ExpectedState.Type]: string } 
 }
 
 /** The module whose `next` waits for each event `next` names. */
-const modules: { readonly [Event in typeof Tools.Event.Type]: string } = {
+const modules: { readonly [Event in typeof Tools.Event.Type]: keyof typeof imports } = {
   navigation: "PageNavigation",
   popup: "Popup",
   dialog: "Dialog",
@@ -428,8 +428,9 @@ const reserved = [
   "WebKit"
 ]
 
-const imports: Readonly<Record<string, string>> = {
+const imports = {
   Browser: "Browser",
+  Condition: "Condition",
   Config: "Config",
   Deadline: "Deadline",
   Dialog: "Dialog",
@@ -441,7 +442,7 @@ const imports: Readonly<Record<string, string>> = {
   Route: "Route",
   ConsoleMessage: "ConsoleMessage",
   StorageState: "StorageState"
-}
+} as const
 
 /**
  * Whether the test file can hold an endpoint, given as `--attach` was: one that parses, with `//` right after its
@@ -485,7 +486,7 @@ export const render = (options: {
   readonly placeholders: ReadonlyArray<string>
   readonly endpointVariable: string | undefined
 } => {
-  const used = new Set<string>(["Browser"])
+  const used = new Set<keyof typeof imports | "Redacted">(["Browser"])
   const placeholders: Array<string> = []
   const contextOptions = [
     options.viewport === undefined
@@ -903,12 +904,14 @@ export const render = (options: {
       `  return ${connect("Redacted.value(endpoint)")}`,
       `}))`
     ].join("\n")
-  const library = [...used].filter((each) => each !== "Config" && each !== "Redacted").map((each) =>
-    imports[each] ?? each
-  ).sort()
+  const library = [...used].flatMap((each) => each === "Config" || each === "Redacted" ? [] : [imports[each]]).sort()
   const needsResponse = options.steps.some((step) =>
     step._tag === "Tool" && step.tool === "route" && step.params.action === "fulfill"
   )
+  // Attaching to a browser and launching Firefox need a WebSocket constructor, which NodeServices doesn't provide
+  const needsWebSocket = options.browser._tag === "Attach" || options.browser.backend === "firefox"
+  // A test that reads a state file needs the FileSystem its browser's layer is built with
+  const provide = options.state === undefined ? "Layer.provide" : "Layer.provideMerge"
   const lines = [
     `// Exported from the strider session ${options.name}. Each statement is one command the session ran.`,
     `import * as NodeServices from "@effect/platform-node/NodeServices"`,
@@ -926,7 +929,7 @@ export const render = (options: {
       ].join(", ")
     } } from "effect"`,
     ...(needsResponse ? [`import { HttpServerResponse } from "effect/http"`] : []),
-    ...(options.browser._tag === "Attach" || launchesWebKit(options.browser)
+    ...(needsWebSocket || launchesWebKit(options.browser)
       ? [`import * as NodeSocket from "@effect/platform-node/NodeSocket"`]
       : []),
     ...(launchesWebKit(options.browser)
@@ -937,10 +940,10 @@ export const render = (options: {
       `// Set ${endpointVariable} to the endpoint the session attached to${endpointPath}: it may hold a credential, so it isn't written here`
     ]),
     launchesWebKit(options.browser)
-      ? `const browser = ${browserLayer}.pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, SocketConnector.layer((endpoint) => NodeSocket.makeNet({ host: endpoint.host, port: endpoint.port })))))`
-      : options.browser._tag === "Attach"
-      ? `const browser = ${browserLayer}.pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor)))`
-      : `const browser = ${browserLayer}.pipe(Layer.provide(NodeServices.layer))`,
+      ? `const browser = ${browserLayer}.pipe(${provide}(Layer.mergeAll(NodeServices.layer, SocketConnector.layer((endpoint) => NodeSocket.makeNet({ host: endpoint.host, port: endpoint.port })))))`
+      : needsWebSocket
+      ? `const browser = ${browserLayer}.pipe(${provide}(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor)))`
+      : `const browser = ${browserLayer}.pipe(${provide}(NodeServices.layer))`,
     ``,
     `describe(${quote(options.name)}, () => {`,
     `  layer(browser, { excludeTestServices: true })((it) => {`,

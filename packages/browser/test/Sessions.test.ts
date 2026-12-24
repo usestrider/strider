@@ -645,6 +645,28 @@ describe("strider export test", () => {
       "const shopViewport = yield* shop.emulate({ viewport: { width: 640, height: 480 } })\n        yield* mainViewport.remove"
     )
   })
+  // `pnpm check` type-checks each fixture, so an export that is rendered as one has every service and import it needs
+  for (
+    const [fixture, browser, state] of [
+      ["chromium-state", launched, "/tmp/state.json"],
+      ["firefox-state", { _tag: "Launch", backend: "firefox", executablePath: "/usr/bin/firefox" }, "/tmp/state.json"],
+      ["firefox", { _tag: "Launch", backend: "firefox", executablePath: "/usr/bin/firefox" }, undefined],
+      ["webkit-state", { _tag: "Launch", backend: "webkit", executablePath: "/bin/MiniBrowser" }, "/tmp/state.json"],
+      ["attached-state", { _tag: "Attach", backend: "chromium", endpoint: "http://localhost:9222/" }, "/tmp/state.json"]
+    ] as const
+  ) {
+    it(`writes the type-checked export ${fixture}`, () => {
+      const { placeholders, text } = render({
+        name: "shop",
+        browser,
+        secrets: {},
+        state,
+        steps: [{ _tag: "NewPage", page: "main", url: "about:blank" }]
+      })
+      assert.deepStrictEqual(placeholders, [])
+      assert.strictEqual(text, fs.readFileSync(new URL(`fixtures/exportTest/${fixture}.ts`, import.meta.url), "utf8"))
+    })
+  }
   it("launches the exported test's browser with the session's arguments and window", () => {
     const layerOf = (browser: ExportTest.Browser) =>
       render({ name: "shop", browser, secrets: {}, state: undefined, steps: [] }).text
