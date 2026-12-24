@@ -6316,7 +6316,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const aimedAtTarget = (event: Event, recipient: Element, target: Element): boolean =>
       !isHTML(recipient, "input") && !isHTML(recipient, "textarea") &&
       (event.composedPath().includes(target) ||
-        (dom.isConnected(target) ? flatContains(recipient, target) : around.includes(recipient)))
+        (dom.isConnected(target) && dom.isConnected(recipient)
+          ? flatContains(recipient, target)
+          : around.includes(recipient)))
     const handler = (event: Event) => {
       if (!event.isTrusted) return
       if (event.type === "keyup" && current.blocked === null) {
@@ -6330,8 +6332,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         : isElement(recipient) && element !== null && !aimedAtTarget(event, recipient, element)
         ? describe(recipient) :
         null
-      // An event a `window` listener the page added before the fill canceled edits nothing, so where the page has
-      // since left the selection or the focus says nothing of it
+      // The page may have canceled this event and moved the focus or selection before the guard ran. A canceled event
+      // edits nothing, so where they are now says nothing of it
       const blocked = current.blocked ?? elsewhere ?? (defaultPrevented(event) ? null : blocker())
       if (blocked === null) {
         current.accepted = true
