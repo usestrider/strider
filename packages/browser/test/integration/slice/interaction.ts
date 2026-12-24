@@ -4998,18 +4998,24 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               context.skip("Chromium can't see a canceled beforeinput that's hidden after document.open")
             }
             const page = yield* newPage
-            yield* page.setContent(`<p id="target">old</p><script>
+            yield* page.setContent(`<p id="target">old</p><input id="other"><script>
               document.designMode = "on"
               window.written = new Promise((resolve) => {
                 window.addEventListener("beforeinput", (event) => {
                   event.stopImmediatePropagation()
+                  const other = document.getElementById("other")
+                  if (event.target === other) return
                   event.preventDefault()
+                  // The page's own edit of another field, whose \`input\` isn't the fill's
+                  other.focus()
+                  document.execCommand("insertText", false, "side")
+                  other.blur()
                   document.designMode = "off"
                   setTimeout(() => {
                     document.getElementById("target").textContent = "new"
                     resolve()
                   }, 100)
-                }, { capture: true, once: true })
+                }, { capture: true })
               })
             </script>`)
             yield* page.activate
@@ -5017,6 +5023,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             yield* target.fill("new")
             yield* page.evaluateInMainWorld(() => (window as unknown as { written: Promise<void> }).written)
             assert.strictEqual(yield* target.readText, "new")
+            // Firefox's command leaves the other field empty
+            if (name === "WebKit") assert.strictEqual(yield* page.locator("#other").readValue, "side")
           })),
         timeout
       )
