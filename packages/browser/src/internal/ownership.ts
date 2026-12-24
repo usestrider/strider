@@ -271,11 +271,18 @@ export const make = Effect.fnUntraced(function*() {
               : `its pages ${listed(open)} haven't ended`
           }
         })
-        // The removal didn't end the context: its pages, left for it to close, are closed one by one as ever
+        // The removal didn't end the context: its pages, left for it to close, are closed as ever, all at once so that
+        // a browser that answers nothing holds this for one budget, not one per page
         if (Option.isNone(yield* Deferred.poll(context.closed))) {
-          for (const page of skipped.get(context) ?? []) {
-            if ((yield* page.state.get).status._tag !== "Closed") yield* closing(adapter, page)
-          }
+          yield* Effect.forEach(
+            skipped.get(context) ?? [],
+            (page) =>
+              Effect.flatMap(
+                page.state.get,
+                (state) => state.status._tag === "Closed" ? Effect.void : closing(adapter, page)
+              ),
+            { concurrency: "unbounded", discard: true }
+          )
         }
         skipped.delete(context)
       },

@@ -643,12 +643,9 @@ export const declare = Effect.fnUntraced(
       Effect.gen(function*() {
         // Recompute from the registry immediately, even if the caller cannot wait for native cleanup.
         state.registry.remove(id)
-        const release = releaseDeclaration(state, id, scope, declaration)
-        if (declaration._tag !== "Override" || declaration.override._tag !== "Viewport") {
-          return yield* release.pipe(Effect.provideContext(registrationContext))
-        }
         const unconfirmed = yield* DeclarationCleanup.Unconfirmed
-        const work = release.pipe(
+        // Its own budget, not what's left of the declaring call's deadline; only the closing caller's wait is bounded
+        const work = releaseDeclaration(state, id, scope, declaration).pipe(
           Operation.detached,
           Effect.provideContext(registrationContext),
           Effect.provideService(DeclarationCleanup.Unconfirmed, unconfirmed),
