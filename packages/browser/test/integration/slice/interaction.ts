@@ -10455,7 +10455,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
         }
 
-        for (const mode of ["plain", "contenteditable", "designMode"]) {
+        for (const mode of ["plain", "contenteditable", "designMode", "EditContext"]) {
           it.effect(
             `a single line break submits no form from an input in a closed shadow root (${mode})`,
             (context) =>
@@ -10463,6 +10463,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 if (name !== "Chromium") context.skip("Only Chromium asks what has the focus")
                 const { url } = yield* fixture(() =>
                   `<div id="host"></div>${out}<script>
+                if ("${mode}" === "EditContext") host.editContext = new EditContext()
                 if ("${mode}" === "contenteditable") host.contentEditable = "true"
                 if ("${mode}" === "designMode") document.designMode = "on"
                 const root = host.attachShadow({ mode: "closed" })
@@ -10535,6 +10536,27 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 }
               }
               assert.deepStrictEqual(wrong, [])
+            })),
+          timeout
+        )
+
+        it.effect(
+          "a caret in a plaintext-only span of a rich editor takes a single line break as itself",
+          (context) =>
+            Effect.scoped(Effect.gen(function*() {
+              if (name !== "Chromium") context.skip("Only Chromium asks what has the focus")
+              const { url } = yield* fixture(() =>
+                `<div id="editor" contenteditable><span contenteditable="plaintext-only">old</span></div><script>
+                window.data = []
+                editor.addEventListener("beforeinput", (event) => window.data.push(event.data))
+                editor.focus()
+                getSelection().collapse(editor.firstChild.firstChild, 1)
+              </script>`
+              )
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.keyboard.insertText("\n")
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(() => (window as any).data), ["\n"])
             })),
           timeout
         )
