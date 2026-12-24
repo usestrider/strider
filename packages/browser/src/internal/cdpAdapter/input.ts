@@ -1241,6 +1241,76 @@ export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adap
   return frame.removed ? Option.none() : Option.some(frame.id)
 })
 
+// The focused element of the document, or of the shadow root it is called on, through open shadow roots. It takes the
+// getters from the prototypes, since a page's named elements can shadow the properties.
+const openFocus = "function() {" +
+  "const get = (type, name) => Object.getOwnPropertyDescriptor(type.prototype, name).get;" +
+  "const shadow = get(Element, 'shadowRoot');" +
+  "const within = get(ShadowRoot, 'activeElement');" +
+  "let active = this instanceof ShadowRoot ? within.call(this) : get(Document, 'activeElement').call(document);" +
+  "for (let root; active !== null && (root = shadow.call(active)) !== null && within.call(root) !== null;)" +
+  " active = within.call(root);" +
+  "return active }"
+
+let focusGroups = 0
+
+/**
+ * The deepest focused element of a document. A page script can't see into a closed shadow root, so each element the
+ * script reaches is described over CDP, which can, and the script continues in the closed root it has. A root in
+ * which nothing is focused leaves the focus on its host.
+ */
+export const focusedElement = Effect.fnUntraced(
+  function*(state: State, id: L1Target.DocumentId, world: Adapter.World) {
+    const realm = yield* Evaluation.realm(state, id, world).pipe(
+      Effect.flatMap((realm) => realmOf(state, realm))
+    )
+    const { owner, page } = (yield* documentOf(state, id)).frame
+    const on = Protocol.on(realm.target.session)
+    const objectGroup = `__strider_focus_${++focusGroups}`
+    // A closing connection owns teardown of its realms; never start unowned work or wait here
+    const release = Effect.suspend(() =>
+      state.cleanupScope.state._tag === "Closed" ? Effect.void : Runtime.releaseObjectGroup({ objectGroup }).pipe(
+        on,
+        Effect.ignore,
+        Operation.detached,
+        Effect.interruptible,
+        Effect.forkIn(state.cleanupScope, { startImmediately: true }),
+        Effect.asVoid
+      )
+    )
+    const walk = Effect.gen(function*() {
+      let root: Runtime.RemoteObjectId | undefined
+      let focused: DOM.Node | undefined
+      while (true) {
+        const { result } = yield* Runtime.callFunctionOn({
+          functionDeclaration: openFocus,
+          objectGroup,
+          ...(root === undefined ? { uniqueContextId: realm.uniqueId } : { objectId: root })
+        }).pipe(on)
+        if (result.objectId === undefined) return focused
+        focused = (yield* DOM.describeNode({ objectId: result.objectId, depth: 1, pierce: true }).pipe(on)).node
+        const closed = focused.shadowRoots?.find((shadow) => shadow.shadowRootType === "closed")
+        if (closed === undefined) return focused
+        const { object } = yield* DOM.resolveNode({
+          backendNodeId: closed.backendNodeId,
+          executionContextId: realm.contextId as Runtime.ExecutionContextId,
+          objectGroup
+        }).pipe(on)
+        if (object.objectId === undefined) return focused
+        root = object.objectId
+      }
+    })
+    const focused = yield* Kit.protocol(walk).pipe(
+      reportingGone(state, page, owner.session === page.target.session, id),
+      Effect.ensuring(release)
+    )
+    yield* Responses.waitDelivered(state, "DOM.describeNode")
+    return focused === undefined
+      ? Option.none()
+      : Option.some({ localName: focused.localName, node: { document: id, binding: String(focused.backendNodeId) } })
+  }
+)
+
 export const setInputFiles = Effect.fnUntraced(
   function*(state: State, node: Adapter.NodeBinding, files: ReadonlyArray<string>) {
     const document = yield* documentOf(state, node.document)

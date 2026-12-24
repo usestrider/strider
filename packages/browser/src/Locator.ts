@@ -2136,6 +2136,8 @@ export interface Locator extends ReadonlyLocator {
    *   `beforeinput` and writes the text itself is filled. On Firefox, the `beforeinput` for inserted text, though not
    *   an empty value's deletion, is dispatched by Strider, untrusted (`isTrusted` is `false`), since Firefox's
    *   editing command fires none; see `Keyboard.insertText`.
+   * - An input holds no line break, so `"\n"` leaves it empty. On Chromium the input's `beforeinput` then carries
+   *   `"\r\n"`, since Chromium takes inserted text that is exactly `"\n"` as pressing Enter.
    * - The step that focuses the element runs as a user gesture, as `focus`, `press`, `pressSequentially`, and
    *   `selectText` do, since a browser may refuse focus from a script without one, as stock WebKit does in a
    *   cross-origin frame. The page sees user activation from that step, which may outlast it.

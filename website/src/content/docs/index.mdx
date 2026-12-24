@@ -147,7 +147,7 @@ const placeOrder = Effect.fn("placeOrder")(function*(page: Page.Page) {
 
 ### Browser operations in your traces
 
-Every browser operation creates a span beneath your `Effect.fn` step, so your configured Effect tracer shows time
+Browser operations create spans beneath your `Effect.fn` step, so your configured Effect tracer shows time
 in the browser beside time in your own code:
 
 ```ts

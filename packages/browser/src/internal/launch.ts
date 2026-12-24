@@ -3,6 +3,7 @@
  * directory that lives as long as the browser, a child process whose stderr is kept for errors, and the `BrowserError`s a launch fails
  * with (API.md, Modules and backends).
  */
+import * as Context from "effect/Context"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
@@ -46,10 +47,19 @@ export interface Launched {
   readonly stderrLine: (pattern: RegExp) => Effect.Effect<Option.Option<RegExpMatchArray>>
 }
 
+/**
+ * The id of the operation a launch's or connect's failure is made in: the innermost span's, else the record's,
+ * else, as for a call refused before it starts, one of its own.
+ */
+const failedOperation = (): Diagnostics.OperationId => {
+  const fiber = Fiber.getCurrent()
+  return (fiber === undefined ? undefined : Context.get(fiber.context, Spans.CurrentId)) ?? Operation.idNow()
+}
+
 /** The `Diagnostics` of a launch: one step, never dispatched to a page. */
 export const diagnostics = (step: string): Diagnostics.Diagnostics =>
   new Diagnostics.Diagnostics({
-    operationId: "launch" as Diagnostics.OperationId,
+    operationId: failedOperation(),
     dispatch: { _tag: "NotSent" },
     progress: [{ step, state: "rejected", at: now() }],
     lastObserved: Option.none(),
