@@ -30,7 +30,10 @@ export interface Operation {
   readonly [TypeId]: typeof TypeId
   /** The name it was started with, which its span and its `Timeout` carry. */
   readonly name: string
-  /** Its id, which its errors' diagnostics carry. */
+  /**
+   * Its id, which its errors' diagnostics carry, as do its span, in `browser.operation.id`, and its step in a trace,
+   * in the parameter of that name.
+   */
   readonly id: Diagnostics.OperationId
 }
 

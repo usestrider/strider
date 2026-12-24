@@ -17,6 +17,11 @@ file chooser handler's decision is the exception: it opens a top-level span of i
 `FileChooser.handle`, outside the step you registered the handler in, and the operations the handler runs nest
 inside it.
 
+A span carries its operation's id as `browser.operation.id`, which is the
+[`operationId` of its failures](/docs/errors). Event waits, `waitFor`, calls refused before they start, such as
+`page.goto` with an invalid URL, a route handler's own run, and a connection's protocol handshake under a
+`layerConnect` open no span.
+
 ```ts
 import { NodeHttpClient } from "@effect/platform-node"
 import { Browser, Page } from "@usestrider/browser"
@@ -81,6 +86,9 @@ const diagnostics = run.pipe(
 output and errors, and optionally screenshots, network, and DOM snapshots. A dialog or file chooser handler's
 decision is a top-level step of its own, after the action that opened the dialog or chooser, with the handler's
 operations inside it.
+
+A step's `browser.operation.id` parameter is the `operationId` of its failures, also where
+`Browser.TracerDisabledWhen` suppresses the operation's span.
 
 ```ts
 import { Page, Trace } from "@usestrider/browser"

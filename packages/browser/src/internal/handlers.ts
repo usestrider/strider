@@ -182,6 +182,8 @@ export const register = <S, P, D, E, R>(
             ? Effect.scoped(deciding)
             : Scope.provide(deciding, registrationScope))
         })
+        // One id for the decision's span and for every failure inside it
+        const operationId = Spans.newId()
         const operation = Effect.gen(function*() {
           const record = yield* Operation.record
           const outcome = yield* decided.pipe(BrowserClock.timeoutOn(clock, BrowserClock.millisLeft(clock, at)))
@@ -194,8 +196,12 @@ export const register = <S, P, D, E, R>(
           return ended
         }).pipe(
           (self) => Operation.under(self, at),
-          Operation.apart(options.name, budget),
-          Spans.operation(options.name, { attributes: { "browser.page.id": id, ...options.attributes(subject) } })
+          Operation.apart(options.name, budget, operationId),
+          Spans.operation(
+            options.name,
+            { attributes: { "browser.page.id": id, ...options.attributes(subject) } },
+            operationId
+          )
         )
         const fiber = yield* FiberSet.run(
           fibers,

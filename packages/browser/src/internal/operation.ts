@@ -30,11 +30,6 @@ import * as Recorders from "./recorders.ts"
 import * as Redaction from "./redaction.ts"
 import * as Spans from "./spans.ts"
 
-let operations = 0
-
-/** A new operation id, unique within the process. */
-const operationId = (): Diagnostics.OperationId => `OP${++operations}` as Diagnostics.OperationId
-
 /** `Operation.Current`'s key, the public tag's runtime identity, which `Operation.ts` declares its class with. */
 export const CurrentKey = OperationKey.CurrentKey
 
@@ -625,7 +620,7 @@ export const record: Effect.Effect<Record> = Effect.flatMap(
  */
 export const currentDiagnostics: Effect.Effect<Diagnostics.Diagnostics> = Effect.map(
   current,
-  Option.match({ onNone: () => diagnostics(operationId()), onSome: (record) => record.diagnostics() })
+  Option.match({ onNone: () => diagnostics(Spans.newId()), onSome: (record) => record.diagnostics() })
 )
 
 /**
@@ -634,11 +629,11 @@ export const currentDiagnostics: Effect.Effect<Diagnostics.Diagnostics> = Effect
  */
 export const diagnosticsNow = (): Diagnostics.Diagnostics => {
   const record = running()
-  return record === undefined ? diagnostics(operationId()) : record.diagnostics()
+  return record === undefined ? diagnostics(Spans.newId()) : record.diagnostics()
 }
 
 /** The id of the operation running in the current fiber, or, outside any operation, one of its own. */
-export const idNow = (): Diagnostics.OperationId => running()?.id ?? operationId()
+export const idNow = (): Diagnostics.OperationId => running()?.id ?? Spans.newId()
 
 /** What each operation said the current fiber waits on, by its record (`Record.waitingOn`). */
 const WaitingOn = Context.Reference<ReadonlyMap<Record, () => TimeoutHint>>(
@@ -663,13 +658,17 @@ export const recordOf = (operation: Operation.Operation): Effect.Effect<Record> 
  * A record for an operation starting now: its id, the deadline in force, on the browser's clock, and the URL its
  * attributes name as `url.full`, redacted by the diagnostics preset in force as its span redacts it.
  */
-export const start = (name: string, attributes?: Spans.Options["attributes"]): Effect.Effect<Record> =>
+export const start = (
+  name: string,
+  attributes?: Spans.Options["attributes"],
+  id?: Diagnostics.OperationId
+): Effect.Effect<Record> =>
   Effect.gen(function*() {
     const clock = yield* Effect.service(BrowserClock.CurrentClock)
     const full = attributes?.["url.full"]
     const preset = yield* Diagnostics.CurrentPreset
     const url = typeof full === "string" ? Option.some(Spans.redactUrl(full, preset)) : Option.none()
-    return new Record(name, operationId(), yield* budget, clock, url, preset)
+    return new Record(name, id ?? Spans.newId(), yield* budget, clock, url, preset)
   })
 
 /**
@@ -724,8 +723,8 @@ const namedCaller = (error: Error | undefined): (() => string | undefined) | und
 }
 
 /**
- * Runs `self` as an operation: mints its id, reads its deadline once, gives everything inside that deadline and a
- * record, and opens its span. Inside another operation, it is a step of it. A `Timeout` that leaves it is its own: one
+ * Runs `self` as an operation: mints its id, which its span carries, opens its span, reads its deadline once, and
+ * gives everything inside that deadline and a record. Inside another operation, it is a step of it. A `Timeout` that leaves it is its own: one
  * a step ran out with becomes the operation's, with the step's phase, history and hint.
  */
 const namedWith = (name: string, options: Spans.Options, fromFn: boolean) => {
@@ -746,16 +745,19 @@ const namedWith = (name: string, options: Spans.Options, fromFn: boolean) => {
   }
   const call = namedCaller(error)
   return <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A, E, Exclude<R, Operation.Current>> =>
-    Effect.gen(function*() {
-      const record = yield* start(name, options.attributes)
-      return yield* under(Effect.provideService(self, Current, record), record.budget.at).pipe(
-        Effect.mapError((error) =>
-          Deadline.isTimeout(error) && error.diagnostics.operationId !== record.id ? record.adopt(error) : error
-        ),
-        asStep(record)
-      )
+    Effect.suspend(() => {
+      // Minted before the span, which carries it; the record, and so the deadline, starts inside the span
+      const id = Spans.newId()
+      return Effect.gen(function*() {
+        const record = yield* start(name, options.attributes, id)
+        return yield* under(Effect.provideService(self, Current, record), record.budget.at).pipe(
+          Effect.mapError((error) =>
+            Deadline.isTimeout(error) && error.diagnostics.operationId !== record.id ? record.adopt(error) : error
+          ),
+          asStep(record)
+        )
+      }).pipe(Spans.operation(name, options, id))
     }).pipe(
-      Spans.operation(name, options),
       Effect.updateService(
         References.CurrentStackFrame,
         (parent) =>
@@ -776,12 +778,13 @@ export const named = (name: string, options: Spans.Options = {}) => namedWith(na
  * deadline has passed.
  */
 export const apart =
-  (name: string, budget: Duration.Duration) =>
+  (name: string, budget: Duration.Duration, id?: Diagnostics.OperationId) =>
   <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A, E, Exclude<R, Operation.Current>> =>
     Effect.flatMap(
       BrowserClock.after(Duration.toMillis(budget)),
       (at) =>
-        Effect.flatMap(under(start(name), at), (record) => under(Effect.provideService(self, Current, record), at))
+        Effect.flatMap(under(start(name, undefined, id), at), (record) =>
+          under(Effect.provideService(self, Current, record), at))
     )
 
 /**

@@ -61,7 +61,9 @@ const fits = Effect.fnUntraced(function*(
     yield* FileInputImpl.refuseFolders(runtime, selected).pipe(Effect.mapError(refused))
   }
   if (Option.isNone(chooser.element) || (selected.length <= 1 && selected.every((kind) => kind === "Unknown"))) return
-  const record = yield* Operation.start("FileChooser.handle")
+  // The decision's own record, under its id; a selection run outside any operation gets a record here
+  const running = yield* Operation.current
+  const record = Option.isSome(running) ? running.value : yield* Operation.start("FileChooser.handle")
   yield* FileInputImpl.checkSelection(runtime, chooser.element.value, selected, {
     page: Option.some(page),
     at: record.budget.at,
@@ -193,8 +195,8 @@ const prepareMade = Effect.fnUntraced(function*(
   node: Adapter.NodeBinding,
   files: ReadonlyArray<FileInputImpl.TransferFile>
 ) {
-  // Part of the handler's decision, under its deadline
-  const record = yield* Operation.start("FileChooser.handle")
+  // Part of the handler's decision: its record, deadline and id
+  const record = yield* Operation.record
   const mapFailure = (failure: Effect.Error<ReturnType<typeof FileInputImpl.prepareMade>>) =>
     failure._tag === "Gone"
       ? failure.error

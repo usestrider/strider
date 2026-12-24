@@ -5,6 +5,7 @@
  * recordings learn of each operation.
  */
 import * as Clock from "effect/Clock"
+import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Predicate from "effect/Predicate"
 import * as Diagnostics from "../Diagnostics.ts"
@@ -13,6 +14,17 @@ import type * as Adapter from "./adapter.ts"
 import * as Recorders from "./recorders.ts"
 import * as Redaction from "./redaction.ts"
 import * as Tracing from "./tracing.ts"
+
+let operations = 0
+
+/** A new operation id, unique within the process. */
+export const newId = (): Diagnostics.OperationId => `OP${++operations}` as Diagnostics.OperationId
+
+/** The id of the operation whose span the current fiber is inside, for a failure that no record carries. */
+export const CurrentId = Context.Reference<Diagnostics.OperationId | undefined>(
+  "@usestrider/browser/internal/Spans/CurrentId",
+  { defaultValue: () => undefined }
+)
 
 /** An operation's span settings, as `Effect.withSpan` takes them. */
 export interface Options {
@@ -52,9 +64,17 @@ export const errorType = (error: unknown): string => {
   return typeof reason === "string" ? `${tag}.${reason}` : tag
 }
 
-/** Wraps an operation in its span. */
-export const operation = (name: string, options: Options = {}) => <A, E, R>(self: Effect.Effect<A, E, R>) =>
-  wrap(name, options, self, self)
+/**
+ * Wraps an operation in its span, which carries `id` as `browser.operation.id`, as do the attributes its recordings
+ * get; where the caller has no id of its own to give, each run gets a new one.
+ */
+export const operation =
+  (name: string, options: Options = {}, id?: Diagnostics.OperationId) => <A, E, R>(self: Effect.Effect<A, E, R>) =>
+    Effect.suspend(() => {
+      const own = id ?? newId()
+      const identified = Effect.provideService(self, CurrentId, own)
+      return wrap(name, options, identified, identified, own)
+    })
 
 /** Records a diagnostic event on its own span, without writing to an inherited span when suppressed. */
 export const event = (name: string, attributes: Readonly<Record<string, unknown>>) =>
@@ -72,16 +92,20 @@ const wrap = Effect.fnUntraced(function*<A, E, R>(
   name: string,
   options: Options,
   self: Effect.Effect<A, E, R>,
-  suppressed: Effect.Effect<A, E, R>
+  suppressed: Effect.Effect<A, E, R>,
+  id?: Diagnostics.OperationId
 ) {
   const operation: Tracing.Operation = { name, target: targetOf(options.attributes) }
-  const raw = options.attributes ?? {}
+  // Over a caller's attribute of the same name, so it stays the id the operation's failures carry
+  const identity = id === undefined ? {} : { "browser.operation.id": id }
+  const raw = { ...options.attributes, ...identity }
   if ((yield* Tracing.TracerDisabledWhen)(operation)) return yield* Recorders.observe(name, raw, false, suppressed)
   const preset = yield* Diagnostics.CurrentPreset
   const attributes: Record<string, unknown> = { "browser.operation": name }
   for (const [key, value] of Object.entries(options.attributes ?? {})) {
     attributes[key] = Redaction.attribute(key, value, preset)
   }
+  Object.assign(attributes, identity)
   return yield* Effect.withSpan(
     Recorders.observe(name, raw, true, self).pipe(
       Effect.tapError((error) => Effect.annotateCurrentSpan("error.type", errorType(error)))
