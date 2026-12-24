@@ -1218,9 +1218,9 @@ export interface ReadonlyLocator
  * move the point rather than the element: a point outside the visible part of the viewport or of an ancestor whose
  * scrolling moves it is scrolled to the centre of that part, even when the element is partly in view, and a covered
  * point is aligned at the edges and centre in turn. Disabling `receivesPointer` preserves the scrolling for clipping;
- * disabling `inViewport` prevents both. An iframe on the way that is out of view is still scrolled into view, so its
- * content renders. Explicit positions remain padding-box offsets, or for an element with `display: contents`, offsets
- * from the top left of the bounds of what it renders.
+ * disabling `inViewport` prevents both. An iframe entered with `frame(...)` that is out of view is still scrolled
+ * into view, so its content renders; one found through `anyFrame` isn't. Explicit positions remain padding-box
+ * offsets, or for an element with `display: contents`, offsets from the top left of the bounds of what it renders.
  *
  * Each action documents which checks it runs. An override is recorded in the action's span. `stable` waits for
  * the element's box to stay the same for 2 animation frames, or as many as `{ frames }` says, and a timeout says
