@@ -5235,6 +5235,22 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         )
       })
 
+      const writeInNewBody = `const target = document.getElementById("target")
+        target.textContent = "written"
+        const body = document.createElement("body")
+        body.append(target)
+        document.body = body`
+
+      it.effect(
+        "keeps a design-mode edit when the listener moves the paragraph into a new body",
+        () =>
+          handledByPage([
+            { value: "clear", type: "keydown", write: writeInNewBody },
+            { value: "new", type: "beforeinput", write: writeInNewBody }
+          ]),
+        timeout
+      )
+
       const writeInPlace = `document.getElementById("target").textContent = "written"`
       const writeReplacement = `const written = document.createElement("p")
         written.id = "target"
