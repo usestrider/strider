@@ -5145,22 +5145,29 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         "clear succeeds when an earlier window listener sees the deletion and restores and locks the field",
         () =>
           Effect.scoped(Effect.gen(function*() {
+            const fields = {
+              input: `<input id="field" value="old">`,
+              contenteditable: `<div id="field" contenteditable>old</div>`
+            }
             const page = yield* newPage
-            yield* page.setContent(`<input id="field" value="old">${out}<script>
-              window.addEventListener("input", event => {
-                const input = event.target
-                if (input.value === "") {
+            for (const [name, html] of Object.entries(fields)) {
+              yield* page.setContent(`${html}${out}<script>
+                window.addEventListener("input", event => {
+                  const field = event.target
+                  const key = "value" in field ? "value" : "textContent"
+                  if (field[key] !== "") return
                   ${say("'deleted'")}
-                  input.value = "old"
-                  input.readOnly = true
-                }
-              }, true)
-            </script>`)
-            const field = page.locator("#field")
-            const result = yield* field.clear().pipe(Effect.result)
-            assert.strictEqual(yield* page.locator("#out").readText, "deleted")
-            assert.strictEqual(yield* field.readValue, "old")
-            assert(result._tag === "Success", result._tag === "Failure" ? String(result.failure) : "")
+                  field[key] = "old"
+                  field.readOnly = true
+                  field.contentEditable = "false"
+                }, true)
+              </script>`)
+              const field = page.locator("#field")
+              const result = yield* field.clear().pipe(Effect.result)
+              assert.strictEqual(yield* page.locator("#out").readText, "deleted", name)
+              assert.strictEqual(yield* name === "input" ? field.readValue : field.readText, "old", name)
+              assert(result._tag === "Success", `${name}: ${result._tag === "Failure" ? String(result.failure) : ""}`)
+            }
           })),
         timeout
       )
@@ -5174,6 +5181,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               readOnlyOnFocus:
                 `<input id="field" value="old" onfocus="queueMicrotask(() => { this.readOnly = true })">`,
               readOnlyInBeforeInput: `<input id="field" value="old" onbeforeinput="this.readOnly = true">`,
+              disabledInBeforeInput: `<input id="field" value="old" onbeforeinput="this.disabled = true">`,
               editingOffInBeforeInput:
                 `<div id="field" contenteditable onbeforeinput="this.contentEditable = 'false'">old</div>`,
               // The field is gone, so the key lands on the body, whose cancellation says nothing of the field
