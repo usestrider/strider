@@ -4952,6 +4952,93 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "fill fails when a nested control takes an unrelated edit and the editor locks",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name !== "Chromium") context.skip("Only a native insertion is watched before dispatch")
+            const { url } = yield* fixture(() =>
+              `<div id="field" contenteditable onfocus="queueMicrotask(() => {
+                other.focus()
+                document.execCommand('insertText', false, 'other')
+                other.readOnly = true; other.blur()
+                this.contentEditable = 'false'
+              })">old<input id="other"></div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const field = page.locator("#field")
+            const result = yield* field.fill("new").pipe(Effect.result)
+            assert.strictEqual(yield* field.readText, "old")
+            assert.strictEqual(yield* page.locator("#other").readValue, "other")
+            assert(result._tag === "Failure")
+            assert(isUninserted(result.failure), String(result.failure))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fill recognizes a canceled beforeinput from the field's new editing host",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name !== "Chromium") context.skip("Only a native insertion is watched before dispatch")
+            const { url } = yield* fixture(() =>
+              `<div id="root" contenteditable onbeforeinput="
+                event.preventDefault()
+                this.contentEditable = field.contentEditable = 'false'
+                this.blur()
+                window.addEventListener('commit', () => { field.textContent = event.data })
+              "></div><div id="field" contenteditable onfocus="queueMicrotask(() => {
+                root.moveBefore(this, null)
+                root.focus()
+                getSelection().selectAllChildren(this)
+              })">old</div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const field = page.locator("#field")
+            const result = yield* field.fill("new").pipe(Effect.result)
+            yield* page.evaluateInMainWorld(() => window.dispatchEvent(new Event("commit")))
+            assert.strictEqual(yield* field.readText, "new")
+            assert(result._tag === "Success", result._tag === "Failure" ? String(result.failure) : "")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fill recognizes a canceled beforeinput after focus moves the field into a closed shadow root",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name !== "Chromium") context.skip("Only a native insertion is watched before dispatch")
+            const { url } = yield* fixture(() =>
+              `<div id="root"></div><input id="field"><output></output><script>
+                const shadow = root.attachShadow({ mode: "closed" })
+                const input = document.querySelector("input")
+                input.addEventListener("focus", () => queueMicrotask(() => {
+                  shadow.appendChild(input)
+                  input.focus()
+                }), { once: true })
+                input.addEventListener("beforeinput", event => {
+                  event.preventDefault()
+                  input.readOnly = true
+                  input.blur()
+                  window.addEventListener("commit", () => {
+                    input.value = event.data
+                    document.querySelector("output").textContent = input.value
+                  })
+                })
+              </script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const result = yield* page.locator("#field").fill("new").pipe(Effect.result)
+            yield* page.evaluateInMainWorld(() => window.dispatchEvent(new Event("commit")))
+            assert.strictEqual(yield* page.locator("output").readText, "new")
+            assert(result._tag === "Success", result._tag === "Failure" ? String(result.failure) : "")
+          })),
+        timeout
+      )
+
+      it.effect(
         "fill succeeds when an earlier window listener takes over beforeinput and writes later",
         () =>
           Effect.scoped(Effect.gen(function*() {

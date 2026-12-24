@@ -137,6 +137,26 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
   describe(`${name} stalled navigation`, () => {
     layer(backend, { excludeTestServices: true, timeout })((it) => {
       it.effect(
+        "returns when a canceled beforeinput writes the text and navigates to a server that never answers",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name !== "Chromium") context.skip("Requires native insertion")
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            yield* page.goto(
+              served.fixture(
+                `<input onbeforeinput="event.preventDefault(); this.value = event.data;
+                  if (this.value === '123456') location.href = '/never'">`
+              )
+            )
+            const result = yield* page.locator("input").fill("123456").pipe(Effect.timeout("1 second"), Effect.result)
+            yield* served.requested("/never")
+            assert(result._tag === "Success", result._tag === "Failure" ? String(result.failure) : "")
+          })),
+        timeout
+      )
+
+      it.effect(
         "a fill accepts a late binding verdict while its input handler's navigation stalls the watch read",
         (context) =>
           Effect.scoped(Effect.gen(function*() {
