@@ -27,6 +27,7 @@ import * as DeclarationCleanup from "../src/internal/declarationCleanup.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
+import * as Target from "../src/Target.ts"
 import type * as UserContext from "../src/UserContext.ts"
 
 interface Sent {
@@ -123,6 +124,27 @@ const widthsFor = (sent: ReadonlyArray<Sent>, target: (params: Sent["params"]) =
   sent
     .filter((entry) => entry.method === "browsingContext.setViewport" && target(entry.params))
     .map((entry) => entry.params.viewport?.width ?? null)
+
+it.effect("releases a locale quietly when its page has already closed", () =>
+  Effect.gen(function*() {
+    const { page, session, state } = yield* make()
+    const target = page("P1")
+    const lifetime = yield* Scope.make()
+    yield* Declare.declare(state, { _tag: "Page", page: target.id }, {
+      _tag: "Override",
+      override: { _tag: "Locale", locale: "fr" }
+    }).pipe(Scope.provide(lifetime))
+    Tree.removeNavigable(state, target, new Target.PageClosed({ by: "command" }), "test")
+    // Firefox rejects a locale reset for a tab it no longer has with "no such frame".
+    session.rejects = (entry) => entry.method === "emulation.setLocaleOverride"
+    let unconfirmed = false
+    yield* Scope.close(lifetime, Exit.void).pipe(
+      Effect.provideService(DeclarationCleanup.Unconfirmed, () => {
+        unconfirmed = true
+      })
+    )
+    assert.isFalse(unconfirmed)
+  }))
 
 describe("BidiAdapter viewports", () => {
   it.effect("restores a page override on release when another page rejects its command", () =>
