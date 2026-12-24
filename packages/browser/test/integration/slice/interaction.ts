@@ -5173,8 +5173,12 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         Effect.scoped(Effect.gen(function*() {
           // By name, before a page: no capability says which backend inserts natively
           if (name !== "Chromium") context.skip("Only a native insertion is watched")
+          // A field that turns read-only as it takes focus gets no `beforeinput`, so the page never reports
+          // and the read that "rejected" fails is always sent
           const { url } = yield* fixture(() =>
-            when === "rejected" ? `<input id="field" maxlength="0">` : `<input id="field" value="old">`
+            when === "rejected"
+              ? `<input id="field" value="old" onfocus="queueMicrotask(() => { this.readOnly = true })">`
+              : `<input id="field" value="old">`
           )
           const page = yield* newPage
           yield* page.goto(url)
