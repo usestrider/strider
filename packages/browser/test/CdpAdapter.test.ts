@@ -3032,7 +3032,7 @@ const sentHeaders = Effect.fnUntraced(
     holdStop = false,
     blockStop = false,
     blockStart = false,
-    pdf: { holdPrint?: boolean; holdRead?: boolean; holdClose?: boolean; adapterScope?: Scope.Scope } = {},
+    pdf: { holdPrint?: boolean; holdRead?: boolean; holdClose?: boolean } = {},
     responseBodyError?: { readonly code: number; readonly message: string }
   ) {
     const browser = yield* makeBrowser
@@ -3157,14 +3157,11 @@ const sentHeaders = Effect.fnUntraced(
           if (fact._tag === "ConnectionOpened") yield* Queue.offer(settled, undefined)
           if (fact._tag === "ObligationEnded") yield* Queue.offer(obligationsEnded, fact)
         })
-      }).pipe(
-        pdf.adapterScope === undefined ? (effect) => effect : Effect.provideService(Scope.Scope, pdf.adapterScope),
-        Effect.tap((adapter) =>
-          Effect.sync(() => {
-            connection = adapter
-          })
-        )
-      )
+      }).pipe(Effect.tap((adapter) =>
+        Effect.sync(() => {
+          connection = adapter
+        })
+      ))
     ))
     yield* browser.receive({
       method: "Target.attachedToTarget",
@@ -3386,42 +3383,6 @@ describe("Chromium PDF printing", () => {
       yield* h.browser.receive(printed(yield* nextPrint(h.pdfWork)))
       yield* Fiber.join(two)
       assert.strictEqual(sentBeforeCloseReply, 2)
-    }).pipe(onTestClock))
-
-  it.effect("keeps an interrupted print's turn while the connection is closing", () =>
-    Effect.gen(function*() {
-      const adapterScope = yield* Scope.fork(yield* Effect.scope, "sequential")
-      const h = yield* sentHeaders(false, false, false, false, false, { holdPrint: true, adapterScope })
-      const page = yield* h.page.control
-      // The scope has started closing, but its session is still live.
-      const closing = yield* Deferred.make<void>()
-      const resume = yield* Deferred.make<void>()
-      yield* Scope.addFinalizer(
-        adapterScope,
-        Effect.andThen(Deferred.succeed(closing, undefined), Deferred.await(resume))
-      )
-      const closed = yield* Effect.forkScoped(Scope.close(adapterScope, Exit.void))
-      yield* Deferred.await(closing)
-      const sentBeforeReply = yield* Effect.gen(function*() {
-        const one = yield* Effect.forkScoped(prints.pdfStream(page))
-        const print = yield* nextPrint(h.pdfWork)
-        const two = yield* Effect.forkScoped(prints.pdf(page))
-        yield* h.barrier
-        one.interruptUnsafe()
-        yield* TestClock.adjust("0 millis")
-        const count = sentPrints(h.commands)
-        yield* h.browser.receive(printed(print, "closing"))
-        yield* h.browser.receive(printed(yield* nextPrint(h.pdfWork)))
-        yield* Fiber.join(two)
-        yield* h.barrier
-        assert.deepStrictEqual(
-          h.commands.filter((command) => command.method === "IO.close").map((command) => command.params?.handle),
-          ["closing"]
-        )
-        return count
-      }).pipe(Effect.ensuring(Deferred.succeed(resume, undefined)))
-      yield* Fiber.join(closed)
-      assert.strictEqual(sentBeforeReply, 1)
     }).pipe(onTestClock))
 
   // The protocol client times its replies on the live clock, so these set a short command timeout

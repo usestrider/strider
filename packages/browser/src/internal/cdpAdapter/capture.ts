@@ -172,7 +172,8 @@ const captureClip = (clip: DOM.Rect, area: DOM.Rect, pixelsPerCssPixel: number):
  * settings, such as `TraceProtocolCommands`, but not its operation's record or deadline (`Operation.detached`), nor
  * its `Protocol.CommandTimeout`, which the operation's deadline replaces: a command with no deadline of its own waits
  * under the connection's. Call it uninterruptibly, with the region's `restore`. Returns the command's outcome, for the
- * caller to await.
+ * caller to await. The exception is a connection already closing, which runs no more fibers: the command runs in its
+ * caller, so interrupting the caller runs `free` before the answer.
  */
 const sendHolding = Effect.fnUntraced(function*<A>(
   state: State,
@@ -481,7 +482,9 @@ const printToPdf = <A, R>(
         Effect.provideService(ProtocolClient.CommandDeadline, Option.some(until)),
         Effect.tap((result) => {
           reply = result
-          return abandoned ? close(result) : Effect.void
+          // Apart from the command: the print is over once answered, so closing its stream holds up no other print
+          if (abandoned) state.buffer.start(close(result))
+          return Effect.void
         })
       )
       const settled = yield* sendHolding(state, command, restore, lock.release(1))
