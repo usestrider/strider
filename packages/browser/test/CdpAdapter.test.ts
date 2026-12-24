@@ -3296,6 +3296,138 @@ describe("Chromium PDF printing", () => {
       assert.deepStrictEqual(h.pdfCloseDeadlines, [Option.none()])
     }).pipe(onTestClock))
 
+  const held = sentHeaders(false, false, false, false, false, { holdPrint: true })
+  const sentPrints = (commands: ReadonlyArray<Sent>) =>
+    commands.filter((command) => command.method === "Page.printToPDF").length
+  const nextPrint = (work: Queue.Queue<Sent>): Effect.Effect<Sent> =>
+    Effect.flatMap(
+      Queue.take(work),
+      (command) => command.method === "Page.printToPDF" ? Effect.succeed(command) : nextPrint(work)
+    )
+  const printed = (command: Sent, stream = "pdf-1") => ({
+    id: command.id,
+    sessionId: command.sessionId,
+    result: command.params?.transferMode === "ReturnAsStream" ? { data: "", stream } : { data: "JVBERi0=" }
+  })
+  const prints = {
+    pdf: (page: Page.Page) => Effect.asVoid(page.pdf({ waitForFonts: false })),
+    pdfStream: (page: Page.Page) => Stream.runDrain(page.pdfStream({ waitForFonts: false }))
+  }
+  const names = Object.keys(prints) as Array<keyof typeof prints>
+
+  for (const first of names) {
+    for (const second of names) {
+      it.effect(`sends a ${second} print only once the ${first} print before it is answered`, () =>
+        Effect.gen(function*() {
+          const h = yield* held
+          const page = yield* h.page.control
+          const one = yield* Effect.forkScoped(prints[first](page))
+          const print = yield* nextPrint(h.pdfWork)
+          const two = yield* Effect.forkScoped(prints[second](page))
+          yield* h.barrier
+          assert.strictEqual(sentPrints(h.commands), 1)
+          yield* h.browser.receive(printed(print))
+          yield* Fiber.join(one)
+          yield* h.browser.receive(printed(yield* nextPrint(h.pdfWork)))
+          yield* Fiber.join(two)
+        }).pipe(onTestClock))
+    }
+  }
+
+  for (const ending of ["timed out", "was interrupted"] as const) {
+    it.effect(`holds the next print until the print of a caller that ${ending} is answered`, () =>
+      Effect.gen(function*() {
+        const h = yield* held
+        const page = yield* h.page.control
+        const one = yield* Effect.forkScoped(Effect.exit(prints.pdfStream(page).pipe(Deadline.within("1 second"))))
+        const print = yield* nextPrint(h.pdfWork)
+        const two = yield* Effect.forkScoped(prints.pdf(page))
+        if (ending === "timed out") {
+          yield* TestClock.adjust("1 second")
+          assert.isTrue(Exit.isFailure(yield* Fiber.join(one)))
+        } else {
+          yield* Fiber.interrupt(one)
+        }
+        yield* h.barrier
+        assert.strictEqual(sentPrints(h.commands), 1)
+        yield* h.browser.receive(printed(print, "late-pdf"))
+        yield* h.browser.receive(printed(yield* nextPrint(h.pdfWork)))
+        yield* Fiber.join(two)
+        yield* h.barrier
+        assert.deepStrictEqual(
+          h.commands.filter((command) => command.method === "IO.close").map((command) => command.params?.handle),
+          ["late-pdf"]
+        )
+      }).pipe(onTestClock))
+  }
+
+  // The protocol client times its replies on the live clock, so these set a short command timeout
+  it.effect("sends the next print once a print that is never answered runs out of time", () =>
+    Effect.gen(function*() {
+      const h = yield* held
+      const page = yield* h.page.control
+      const one = yield* Effect.forkScoped(Effect.exit(
+        prints.pdf(page).pipe(Deadline.within("100 millis"), Protocol.withCommandTimeout("500 millis"))
+      ))
+      yield* nextPrint(h.pdfWork)
+      const two = yield* Effect.forkScoped(prints.pdf(page))
+      yield* TestClock.adjust("100 millis")
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(one)))
+      assert.strictEqual(sentPrints(h.commands), 1)
+      yield* h.browser.receive(printed(yield* nextPrint(h.pdfWork)))
+      yield* Fiber.join(two)
+    }).pipe(onTestClock))
+
+  it.effect("waits for a print past the command timeout where its deadline is later", () =>
+    Effect.gen(function*() {
+      const h = yield* held
+      const page = yield* h.page.control
+      const one = yield* Effect.forkScoped(
+        page.pdf({ waitForFonts: false }).pipe(
+          Deadline.within("2 minutes"),
+          Protocol.withCommandTimeout("100 millis")
+        )
+      )
+      const print = yield* nextPrint(h.pdfWork)
+      yield* BrowserClock.onLive(Effect.sleep("400 millis"))
+      yield* h.browser.receive(printed(print))
+      assert.strictEqual(new TextDecoder().decode(yield* Fiber.join(one)), "%PDF-")
+    }).pipe(onTestClock))
+
+  it.effect("fails a queued print as Gone when the page closes, without sending it", () =>
+    Effect.gen(function*() {
+      const h = yield* held
+      const page = yield* h.page.control
+      const one = yield* Effect.forkScoped(Effect.flip(prints.pdf(page)))
+      yield* nextPrint(h.pdfWork)
+      const two = yield* Effect.forkScoped(Effect.flip(prints.pdf(page)))
+      yield* h.barrier
+      yield* h.browser.receive({
+        method: "Target.detachedFromTarget",
+        params: { sessionId: "S1", targetId: "76F3487A52CF4F79FE4AD28961E44D32" }
+      })
+      assert.strictEqual((yield* Fiber.join(one))._tag, "TargetGone")
+      assert.strictEqual((yield* Fiber.join(two))._tag, "TargetGone")
+      assert.strictEqual(sentPrints(h.commands), 1)
+    }).pipe(onTestClock))
+
+  it.effect("sends nothing for a print interrupted while it is queued, and lets the next one go", () =>
+    Effect.gen(function*() {
+      const h = yield* held
+      const page = yield* h.page.control
+      const one = yield* Effect.forkScoped(prints.pdf(page))
+      const print = yield* nextPrint(h.pdfWork)
+      const two = yield* Effect.forkScoped(prints.pdf(page))
+      yield* h.barrier
+      yield* Fiber.interrupt(two)
+      yield* h.browser.receive(printed(print))
+      yield* Fiber.join(one)
+      const three = yield* Effect.forkScoped(prints.pdf(page))
+      yield* h.browser.receive(printed(yield* nextPrint(h.pdfWork)))
+      yield* Fiber.join(three)
+      assert.strictEqual(sentPrints(h.commands), 2)
+    }).pipe(onTestClock))
+
   for (const ending of ["failure", "interruption"] as const) {
     it.effect(`closes a PDF handle after a read ${ending}`, () =>
       Effect.gen(function*() {
