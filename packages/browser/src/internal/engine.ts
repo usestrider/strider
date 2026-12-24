@@ -6344,8 +6344,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * `text` is the text as the browser delivers it, which is what was sent with each lone surrogate as U+FFFD. An
    * `input` counts once that was seen, on the same node and with the same `inputType`: an edit the page's handler makes
    * with an editing command sends no `beforeinput`, and its `input` arrives after that event's dispatch, with its own
-   * type unless it is the same kind of edit. Two fields in one closed shadow root look like one node from the window,
-   * so such an edit to the other can still pass a lost fill.
+   * type unless it is the same kind of edit. The one exception: Chromium takes text that is exactly a line break as
+   * pressing Enter, so its `input` says `insertLineBreak` or `insertParagraph`. Two fields in one closed shadow root
+   * look like one node from the window, so such an edit to the other can still pass a lost fill.
    * The command runs synchronously, so every event is its own.
    *
    * `deletion` watches the Delete key an empty fill presses, with no text. Its `beforeinput` deletes forward, or
@@ -6432,10 +6433,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       }
       // The page's own edits send `input` too, as formatting does; the browser's has its `beforeinput`'s `inputType`.
       // Not its `data`, which Chromium splits at line breaks
-      if (
-        native && (ownTarget === undefined || event.composedPath()[0] !== ownTarget ||
-          (event as InputEvent).inputType !== (own[0] as InputEvent).inputType)
-      ) return
+      if (native) {
+        if (ownTarget === undefined || event.composedPath()[0] !== ownTarget) return
+        const { inputType } = event as InputEvent
+        // Chromium takes text that is one line break as Enter, whose `input` has Enter's type
+        const enter = by === "browser" && text === "\n" &&
+          (inputType === "insertLineBreak" || inputType === "insertParagraph")
+        if (!enter && inputType !== (own[0] as InputEvent).inputType) return
+      }
       if (canceled() || inert()) return
       taken = true
       onTaken?.()

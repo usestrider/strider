@@ -2603,22 +2603,23 @@ the Delete key of an empty fill deleted anything. A fill with text fails only wh
 already hold the text, the focus is nowhere that takes text, and the page didn't cancel `beforeinput` (on Chromium, also
 with no `input` event, which WebKit fires either way). On Chromium a passive watch knows the insertion by its own
 `beforeinput`, on whatever element it arrives, since the text goes where the focus is, and reports the `input` of that
-same `inputType` (an edit of the page's own, such as formatting, sends another), or a `beforeinput` the page canceled,
-through the binding a pointer guard reports its verdict through. A canceled insertion can't wait for the question, which
-Chromium holds while a navigation is pending. A fill that has that report once its insertion is answered sends nothing
-more; one without it asks what became of the text, as a working fill does where the report follows the reply. Rejected:
-documenting the difference, which leaves a script carrying on with an unfilled field; filling again, since the page may
-already have handled the input; failing on an unchanged element alone, which would fail `maxlength="0"` and editors that
-write the text later; and holding the question back for the report, which adds a wait that guesses and saved no
-measurable time. A Chromium page's earlier listener can stop `beforeinput` before the watch sees it, so a script of
-Strider's listens in each new document ahead of the page's. Where it didn't run first, as in a document already open at
-attach or rewritten by `document.open()`, an unseen cancellation that also leaves the element unable to take text still
-fails. Rejected: failing only after a seen `beforeinput`, which would pass a field replaced as it takes focus. An empty
-fill, and `clear`, follow the same rule on every backend, where the content should become empty: stock WebKit's `input`,
-which fires where nothing was deleted too, counts only where the content changed or is no longer selected, and a
-`keydown` the page cancels on the field counts as a canceled `beforeinput` does. One canceled elsewhere doesn't, since a
-replaced field's key lands on the `body`, where an application's own shortcut may cancel it. Rejected: reading the value
-back, which fails a page that restores or rewrites it.
+same `inputType` (an edit of the page's own, such as formatting, sends another; only for text that is one line break,
+which Chromium takes as Enter, do `insertLineBreak` and `insertParagraph` count too), or a `beforeinput` the page
+canceled, through the binding a pointer guard reports its verdict through. A canceled insertion can't wait for the
+question, which Chromium holds while a navigation is pending. A fill that has that report once its insertion is answered
+sends nothing more; one without it asks what became of the text, as a working fill does where the report follows the
+reply. Rejected: documenting the difference, which leaves a script carrying on with an unfilled field; filling again,
+since the page may already have handled the input; failing on an unchanged element alone, which would fail
+`maxlength="0"` and editors that write the text later; and holding the question back for the report, which adds a wait
+that guesses and saved no measurable time. A Chromium page's earlier listener can stop `beforeinput` before the watch
+sees it, so a script of Strider's listens in each new document ahead of the page's. Where it didn't run first, as in a
+document already open at attach or rewritten by `document.open()`, an unseen cancellation that also leaves the element
+unable to take text still fails. Rejected: failing only after a seen `beforeinput`, which would pass a field replaced as
+it takes focus. An empty fill, and `clear`, follow the same rule on every backend, where the content should become
+empty: stock WebKit's `input`, which fires where nothing was deleted too, counts only where the content changed or is no
+longer selected, and a `keydown` the page cancels on the field counts as a canceled `beforeinput` does. One canceled
+elsewhere doesn't, since a replaced field's key lands on the `body`, where an application's own shortcut may cancel it.
+Rejected: reading the value back, which fails a page that restores or rewrites it.
 
 ## A headless launch states a fine pointer with hover
 
