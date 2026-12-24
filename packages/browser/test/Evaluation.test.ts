@@ -360,6 +360,32 @@ describe("Evaluation argument reconstruction", () => {
     assert.throws(() => helper.run(() => new Date(1234), [], [], "value", false), /Date/)
   })
 
+  for (
+    const { name, argument } of [
+      { name: "Date", argument: { type: "date", value: "2030-01-02T03:04:05.000Z" } },
+      { name: "BigInt", argument: { type: "bigint", value: "42" } }
+    ]
+  ) {
+    it(`names ${name} when the helper cannot decode an argument without it`, () => {
+      const helper = runInNewContext(Utility.source, { [name]: undefined })
+      assert.throws(
+        () => helper.run((value: unknown) => value, ["v"], [argument], "value", false),
+        new RegExp(`The page has no ${name}`)
+      )
+    })
+  }
+
+  it("passes dates to a page whose Date can't be read as the WebKit helper is installed", () => {
+    const year = runInNewContext(`(() => {
+      ${Engine.keepConstructors}
+      Object.defineProperty(globalThis, "Date", { get() { throw new Error("no") } })
+      const helper = ${Utility.source}
+      const date = { type: "date", value: "2030-01-02T03:04:05.000Z" }
+      return helper.run((value) => value.getUTCFullYear(), ["v"], [date], "handle", false)
+    })()`)
+    assert.strictEqual(year, 2030)
+  })
+
   it("runs, serializes and compiles staged functions where the page has no Map, Set or Promise", async () => {
     const [encoded, compiled, awaited] = runInNewContext(`(() => {
       for (const name of ["Map", "Set", "Promise"]) delete globalThis[name]

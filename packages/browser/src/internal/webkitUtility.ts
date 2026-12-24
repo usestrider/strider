@@ -29,7 +29,9 @@
  * The helper captures the intrinsics it uses when it is installed, so a page that later replaces
  * `JSON.stringify` or `Array.prototype` doesn't change what it returns; a page that replaced them before can.
  * `ArrayBuffer`, `BigInt`, `Date`, `Map`, `Set`, `Promise`, `RegExp` and `TypeError` are the ones kept as the document
- * started, where a launched browser kept them.
+ * started, where a launched browser kept them. Of the two `Date`s a page can have, the kept one reads a returned date,
+ * and the page's own, as it was when the helper was installed, builds a date passed to the page, or the kept one
+ * where the page has none. Where there is no `Date` or `BigInt` at all, a value that needs it fails, naming it.
  * It lives in a closure, never on a global, so a page can't reach it.
  */
 
@@ -67,6 +69,18 @@ export const source = String.raw`(() => {
   const mapIteratorNext = Map && Object.getPrototypeOf(new Map()[Symbol.iterator]()).next
   const setIteratorNext = Set && Object.getPrototypeOf(new Set()[Symbol.iterator]()).next
   const isView = ArrayBuffer?.isView ?? (() => false)
+  // Date does two jobs. Reading a returned date takes the original's methods, which the page can't hide; a date
+  // passed to the page is built by the page's own, so that instanceof holds there, read once, here
+  const pageDate = (() => {
+    try {
+      const current = globalThis.Date
+      return typeof current === "function" ? current : Date
+    } catch {
+      return Date
+    }
+  })()
+  // What stands in for a constructor the page has none of: building a value with it says which
+  const missing = (name) => function() { throw new TypeError("The page has no " + name) }
   const getTime = Date?.prototype.getTime
   const toISOString = Date?.prototype.toISOString
   // A node is told by brand, through Node's own nodeType getter, which any node answers whatever window made it, as
@@ -241,6 +255,7 @@ export const source = String.raw`(() => {
     const type = kindOf(value)
     switch (type) {
       case "date": {
+        if (getTime === undefined) throw new TypeError("The page has no Date")
         const time = apply(getTime, value, [])
         return { type, value: time !== time ? "Invalid Date" : apply(toISOString, value, []) }
       }
@@ -290,7 +305,8 @@ export const source = String.raw`(() => {
     }
   }
 
-  const deserialize = ${Argument.decoder}
+  // The decoder reads its constructors by name: these two shadow the ones above for it
+  const deserialize = ((BigInt, Date) => ${Argument.decoder})(BigInt ?? missing("BigInt"), pageDate ?? missing("Date"))
 
   const bytesOf = (base64) => {
     if (encoder.fromBase64 !== undefined) return apply(encoder.fromBase64, encoder.Uint8Array, [base64])
