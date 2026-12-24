@@ -5064,6 +5064,26 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "fill recognizes a canceled beforeinput when Chromium replaces a lone surrogate",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name !== "Chromium") context.skip("Only a native insertion is matched by its event data")
+            const { url } = yield* fixture(() =>
+              `<input value="old" onbeforeinput="event.preventDefault(); this.readOnly = true; this.blur()
+                window.addEventListener('commit', () => { this.value = event.data })">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const field = page.locator("input")
+            const result = yield* field.fill("a\uD800b").pipe(Effect.result)
+            yield* page.evaluateInMainWorld(() => window.dispatchEvent(new Event("commit")))
+            assert.strictEqual(yield* field.readValue, "a\uFFFDb")
+            assert(result._tag === "Success", result._tag === "Failure" ? String(result.failure) : "")
+          })),
+        timeout
+      )
+
+      it.effect(
         "fill succeeds when an earlier window listener takes over beforeinput and writes later",
         () =>
           Effect.scoped(Effect.gen(function*() {
