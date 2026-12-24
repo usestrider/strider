@@ -154,15 +154,12 @@ const listed = (pages: ReadonlyArray<Model.PageEntry>): string =>
 /** Whether a command ran out of time waiting for the browser's reply. */
 const unanswered = (exit: Exit.Exit<void, Adapter.AdapterError>): boolean =>
   Exit.isFailure(exit) &&
-  exit.cause.reasons.some((reason) =>
-    reason._tag === "Fail" && reason.error.reason._tag === "Protocol" &&
-    reason.error.reason.error.reason._tag === "NoReply"
-  )
+  exit.cause.reasons.some((reason) => reason._tag === "Fail" && BoundedAdapter.noReply(reason.error))
 
 /**
  * Waits for `ended`, which the command `sent` asks for, under the default budget from now; it warns halfway through
- * and on giving up, and when the browser refused the command. True when it stops with the target still open for want
- * of an answer: the budget ran out, or the command got no reply.
+ * and on giving up, and when the command failed, refused or never answered. True when it stops with the target still
+ * open for want of an answer: the budget ran out, or the command got no reply.
  */
 const awaitEnd = Effect.fnUntraced(function*(
   sent: Fiber.Fiber<void, Adapter.AdapterError>,
@@ -205,7 +202,8 @@ const awaitEnd = Effect.fnUntraced(function*(
   if (exit === undefined) return false
   const failure = refused(exit)
   if (Option.isSome(failure)) {
-    yield* warn(`${words.undone}: the browser refused the command to ${words.command} it (${failure.value})`)
+    const why = unanswered(exit) ? "didn't answer" : "refused"
+    yield* warn(`${words.undone}: the browser ${why} the command to ${words.command} it (${failure.value})`)
   }
   return unanswered(exit)
 })

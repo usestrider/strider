@@ -141,7 +141,7 @@ type BoundedClaims = {
 }
 
 /** Whether a call failed because a command got no reply: inside an operation, because its deadline passed. */
-const noReply = (error: unknown): boolean =>
+export const noReply = (error: unknown): boolean =>
   error instanceof Adapter.AdapterError && error.reason._tag === "Protocol" &&
   error.reason.error.reason._tag === "NoReply"
 
