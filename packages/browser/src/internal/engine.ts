@@ -6321,9 +6321,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * dispatch `beforeinput` itself and `dispatched` follows the one the engine dispatched. The browser's insertion is
    * known by its `beforeinput`, the trusted one with that `inputType` and data, on whatever element it arrives. Its
    * `text` is the text as the browser delivers it, which is what was sent with each lone surrogate as U+FFFD. An
-   * `input` counts once that was seen, on the same node: the page's editing command sends no `beforeinput`, and the
-   * `input` of one run from the insertion's `beforeinput` handler arrives after that event's dispatch. Two fields in
-   * one closed shadow root look like one node from the window, so an edit to the other can still pass a lost fill.
+   * `input` counts once that was seen, on the same node and with the same `inputType`: an edit the page's handler makes
+   * with an editing command sends no `beforeinput`, and its `input` arrives after that event's dispatch, with its own
+   * type unless it is the same kind of edit. Two fields in one closed shadow root look like one node from the window,
+   * so such an edit to the other can still pass a lost fill.
    * The command runs synchronously, so every event is its own.
    *
    * `deletion` watches the Delete key an empty fill presses, with no text. Its `beforeinput` deletes forward, or
@@ -6408,7 +6409,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         }, 0)
         return
       }
-      if (native && (ownTarget === undefined || event.composedPath()[0] !== ownTarget)) return
+      // The page's own edits send `input` too, as formatting does; the browser's has its `beforeinput`'s `inputType`.
+      // Not its `data`, which Chromium splits at line breaks
+      if (
+        native && (ownTarget === undefined || event.composedPath()[0] !== ownTarget ||
+          (event as InputEvent).inputType !== (own[0] as InputEvent).inputType)
+      ) return
       if (canceled() || inert()) return
       taken = true
       onTaken?.()
