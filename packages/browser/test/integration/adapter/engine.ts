@@ -5416,7 +5416,8 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
 <fieldset data-t title="T"><legend></legend></fieldset>
 <label title="Tip"><svg></svg> <input data-t placeholder="P"></label>
 <div data-t role="group" aria-labelledby="blank"></div><div id="blank" title="Tip"><div></div></div>
-<div data-t role="group" aria-labelledby="spaced"></div><div id="spaced">Read<span title="Tip"> </span>More</div>`
+<div data-t role="group" aria-labelledby="spaced"></div><div id="spaced">Read<span title="Tip"> </span>More</div>
+<div data-t role="button" id="self" aria-labelledby="self other" title="T"> </div><span id="other">Other</span>`
               )
               assert.deepStrictEqual(namesOf(yield* send(marked)), [
                 "",
@@ -5427,7 +5428,8 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
                 "T",
                 "Tip",
                 "Tip",
-                "Read More"
+                "Read More",
+                "T Other"
               ])
             }),
           timeout
