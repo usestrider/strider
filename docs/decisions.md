@@ -2619,7 +2619,10 @@ it takes focus. An empty fill, and `clear`, follow the same rule on every backen
 empty: stock WebKit's `input`, which fires where nothing was deleted too, counts only where the content changed or is no
 longer selected, and a `keydown` the page cancels on the field counts as a canceled `beforeinput` does. One canceled
 elsewhere doesn't, since a replaced field's key lands on the `body`, where an application's own shortcut may cancel it.
-Rejected: reading the value back, which fails a page that restores or rewrites it.
+Rejected: reading the value back, which fails a page that restores or rewrites it. A design-mode fill follows the same
+rule: its guard says only whether it stopped an event, so the guard on the target also watches the element it guards,
+and answers with the guard's removal, which adds no message. Rejected: the guard's note that the browser's input went
+through, which stock WebKit gives with nothing inserted and a page's canceled `beforeinput` leaves unset.
 
 ## A headless launch states a fine pointer with hover
 
