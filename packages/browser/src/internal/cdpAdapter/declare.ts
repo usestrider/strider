@@ -32,6 +32,7 @@ import type * as ProtocolClient from "../protocolClient.ts"
 import * as TimeZone from "../timeZone.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
+import { dialogOpen, navigationPending, releaseOn } from "./release.ts"
 import {
   type ContextEntry,
   contextLock,
@@ -397,18 +398,6 @@ const sendCache = (target: TargetEntry, disabled: boolean, on: Send) =>
     )
   })
 
-/** Whether a dialog is open on the target: Chromium answers no command the target's renderer answers until it closes. */
-const dialogOpen = (state: State, target: TargetEntry) =>
-  [...state.obligations.values()].some((obligation) => obligation._tag === "Prompt" && obligation.target === target)
-
-/** Whether a cross-document navigation is under way in a frame the target owns, or about to be. */
-const navigationPending = (state: State, target: TargetEntry) =>
-  [...state.frames.values()].some((frame) =>
-    frame.owner === target &&
-    (frame.expected.list.length > 0 || frame.pendingNavigates.size > 0 || frame.expectedLoaders.size > 0 ||
-      [...frame.navigations.values()].some((navigation) => !navigation.sameDocument))
-  )
-
 /**
  * The cache setting a declaration or its release changes, sent to a live target and confirmed, except while a
  * navigation is under way in it or a dialog is open on it. The renderer answers the command, and Chromium holds the
@@ -505,8 +494,8 @@ const applyCache = (state: State, target: TargetEntry) => {
 // Outside a gate, the write runs to its end in a fiber the connection owns, apart from the operation that asked for
 // it: each command waits for its reply under `Protocol.CommandTimeout`, not the operation's deadline, and the caller
 // waits for the write only until its own deadline. A removal that gets no reply even then may or may not have taken
-// effect, so its identifier is kept as unconfirmed, and each later write removes it again; for that identifier alone,
-// Chromium's "Script not found" settles it as removed. An add that gets no reply has no identifier to keep: if its
+// effect, so its identifier is kept as unconfirmed, and each later write removes it again. Chromium's "Script not
+// found" settles a removal as done: the permit keeps two removals of an identifier from overlapping. An add that gets no reply has no identifier to keep: if its
 // reply comes late, the protocol client's late-reply handler removes the script it installed; if none ever comes,
 // the script stays until the target ends, as Chromium has no command that lists a target's scripts. In a gate, a
 // reply the gate's scope abandons goes to the same late-reply handler.
@@ -549,7 +538,8 @@ const removeScript = (target: TargetEntry, identifier: string, key?: string) =>
     })
     return Page.removeScriptToEvaluateOnNewDocument({ identifier: identifier as Page.ScriptIdentifier }).pipe(
       Protocol.on(target.session),
-      Effect.catchIf((error) => unconfirmed.has(identifier) && scriptNotFound(error), () => Effect.void),
+      // Chromium also answers so for a removal it held until a navigation committed, though the script is gone
+      Effect.catchIf(scriptNotFound, () => Effect.void),
       Effect.onExit((exit) =>
         Exit.isSuccess(exit)
           ? settled
@@ -1607,7 +1597,7 @@ const releaseDeclaration = (state: State, declaration: Adapter.Declaration, scop
             : Effect.void
         )
       )
-    return (!gone && declaration._tag === "Override" && declaration.override._tag === "Viewport" &&
+    const release = (!gone && declaration._tag === "Override" && declaration.override._tag === "Viewport" &&
         target.page !== undefined
       ? Effect.gen(function*() {
         const record = yield* Operation.record
@@ -1620,6 +1610,7 @@ const releaseDeclaration = (state: State, declaration: Adapter.Declaration, scop
         Operation.detached
       )
       : applied).pipe(releaseErrors)
+    return releaseOn(state, target, release)
   }, { concurrency: "unbounded", discard: true })
 
 /** A context's download behavior, as the declarations in force say. */

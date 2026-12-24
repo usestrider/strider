@@ -884,6 +884,8 @@ export interface Model {
    */
   readonly remove: (context: ContextEntry) => Effect.Effect<void>
   readonly removedWith: (context: ContextEntry, scope: Scope.Scope, removes: () => boolean) => void
+  /** Runs a page's cleanup, waiting for it unless the page is closing and may hold its answer (`ownership.ts`). */
+  readonly inPage: Ownership.Ownership["inPage"]
   /** Moves a page's ownership to `to`, which then releases it (CONCEPTS.md §3, transfers). */
   readonly transfer: (page: Target.NavigableId, to: Scope.Scope) => Effect.Effect<void>
 }
@@ -929,6 +931,10 @@ export const make = Effect.fnUntraced(function*() {
           connected.removeUserContext(id).pipe(
             Effect.onError(() => fold.sink({ _tag: "UserContextReleased", context: id }))
           )
+      })
+      connected.closingPages?.((id) => {
+        const page = fold.page(id)
+        return Option.isSome(page) && Option.isSome(ownership.closingReason(page.value))
       })
       yield* ownership.attach(connected, bounded.claims)
       yield* connected.closed.pipe(
@@ -997,6 +1003,7 @@ export const make = Effect.fnUntraced(function*() {
         closeApart: ownership.closeApart,
         remove: ownership.remove,
         removedWith: ownership.removedWith,
+        inPage: ownership.inPage,
         transfer: (page, to) =>
           Effect.suspend(() => {
             const entry = fold.page(page)

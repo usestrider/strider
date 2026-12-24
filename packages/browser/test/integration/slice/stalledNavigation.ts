@@ -13,6 +13,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as http from "node:http"
 import type * as net from "node:net"
@@ -233,6 +234,75 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
             const { elapsed, exit } = yield* timed(Scope.close(closing, Exit.void))
             assert(Exit.isSuccess(exit), `close: ${String(exit)} after ${elapsed} ms`)
             assert.isBelow(elapsed, 5_000, `the close took ${elapsed} ms`)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "closes a page holding a binding and a WebSocket route promptly while its navigation is pending",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const closing = yield* Scope.fork(yield* Effect.scope)
+            const page = yield* Browser.newPage().pipe(Scope.provide(closing))
+            yield* page.exposeBinding("answer", { arguments: Schema.Tuple([]), result: Schema.Int }, () =>
+              Effect.succeed(1)).pipe(Scope.provide(closing))
+            yield* page.routeWebSocket(
+              "ws://example.invalid/socket",
+              (connection) =>
+                connection.open({
+                  fromPage: (message, reply) =>
+                    reply.send(message)
+                }),
+              { implementation: "script" }
+            ).pipe(Scope.provide(closing))
+            yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
+            const echoed = yield* page.evaluateInMainWorld(() =>
+              new Promise<string>((resolve) => {
+                const socket = new WebSocket("ws://example.invalid/socket")
+                socket.onopen = () =>
+                  socket.send("hello")
+                socket.onmessage = (event) => resolve(event.data)
+              })
+            )
+            assert.strictEqual(echoed, "hello")
+            yield* page.evaluateInMainWorld(() => {
+              location.href = "/never"
+            })
+            yield* served.requested("/never")
+            const { elapsed, exit } = yield* timed(Scope.close(closing, Exit.void))
+            assert(Exit.isSuccess(exit), `close: ${String(exit)} after ${elapsed} ms`)
+            assert.isBelow(elapsed, 5_000, `the close took ${elapsed} ms`)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "goes on writing init scripts after one is removed while a navigation is pending",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            yield* page.clock.install({ mode: "controlled", at: "2026-01-01T09:00:00Z" })
+            const registered = yield* Scope.fork(yield* Effect.scope)
+            yield* page.addInitScript({ source: "window.removed = true" }).pipe(Scope.provide(registered))
+            yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              location.href = "/slow"
+            })
+            yield* served.requested("/slow")
+            const removing = yield* Effect.forkChild(Scope.close(registered, Exit.void), { startImmediately: true })
+            // Long enough for the removal to reach the browser while the navigation is still pending
+            yield* Effect.sleep("250 millis")
+            yield* served.respond("/slow", 200, "<p>slow</p>")
+            yield* Fiber.join(removing)
+            yield* page.addInitScript({ source: "window.added = true" })
+            yield* page.clock.adjust("1 second")
+            yield* page.goto(served.fixture("<p>next</p>"), { waitUntil: "load" })
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() => [(window as any).removed ?? false, (window as any).added]),
+              [false, true]
+            )
           })),
         timeout
       )

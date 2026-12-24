@@ -1260,6 +1260,11 @@ export interface ClosePage {
 export type PermissionSetting = "granted" | "denied"
 
 export interface AdapterConnection {
+  /**
+   * Gives the adapter the model's answer to whether a page is closing (`ownership.ts`), where releasing what was
+   * declared on a page can otherwise wait on a reply the browser holds until the page closes.
+   */
+  readonly closingPages?: ((closing: (page: Target.NavigableId) => boolean) => void) | undefined
   readonly ownership: "launched" | "attached"
   readonly claims?: Claims | undefined
   readonly info: Browser.Info

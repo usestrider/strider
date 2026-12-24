@@ -8,6 +8,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
+import * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
@@ -250,7 +251,9 @@ export const register = <E, R>(
       holder.users.delete(token)
       if (holder.users.size > 0) return Effect.void
       shared.delete(realm)
-      return adapter.releaseHandles([holder.handle])
+      const releasing = adapter.releaseHandles([holder.handle])
+      const owner = ownerPage(realm)
+      return owner === undefined ? releasing : Effect.asVoid(runtime.model.inPage(owner, releasing))
     }
     const unconfirmed = new Map<Target.RealmId, Array<Admission.Lease>>()
     type Incoming = {
@@ -1123,8 +1126,19 @@ export const register = <E, R>(
       const goneRealms = new Map<Target.RealmId, Target.CloseReason>()
       for (const realm of realms) {
         const state = realmStates.get(realm)
-        const result = yield* evaluate(realm, Shim.command(token, { type: "remove" }), state).pipe(Effect.exit)
-        if (Exit.isSuccess(result)) acknowledged.add(realm)
+        const removal = evaluate(realm, Shim.command(token, { type: "remove" }), state)
+        const owner = state?.page ?? ownerPage(realm)
+        const result = yield* (owner === undefined
+          ? Effect.map(removal, Result.succeed)
+          : runtime.model.inPage(owner, removal)).pipe(Effect.exit)
+        if (Exit.isSuccess(result) && Result.isFailure(result.value)) {
+          // The page is closing and holds the answer: the realm ends with it
+          goneRealms.set(realm, result.value.failure)
+          if (state !== undefined) {
+            state.retired = true
+            state.reason ??= result.value.failure
+          }
+        } else if (Exit.isSuccess(result)) acknowledged.add(realm)
         else if (Cause.hasInterruptsOnly(result.cause)) return yield* Effect.interrupt
         else {
           const error = Option.getOrUndefined(Exit.findErrorOption(result))

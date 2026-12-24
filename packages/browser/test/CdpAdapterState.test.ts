@@ -47,8 +47,10 @@ import * as Handoff from "../src/internal/handoff.ts"
 import * as HeaderFields from "../src/internal/headerFields.ts"
 import * as Ingestion from "../src/internal/ingestion.ts"
 import * as Input from "../src/internal/input.ts"
+import type * as Model from "../src/internal/model.ts"
 import * as Groups from "../src/internal/objectGroups.ts"
 import * as Operation from "../src/internal/operation.ts"
+import * as Ownership from "../src/internal/ownership.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Retired from "../src/internal/retired.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
@@ -11945,6 +11947,66 @@ describe("CDP restoration cleanup", () => {
           assert.deepStrictEqual(restored, skipped ? [] : ["scoped"])
         }))
     )
+  }
+
+  for (
+    const [title, held, stays] of [
+      ["returns from a closing page's release once a navigation is pending", "navigation", "closing"],
+      ["returns from a closing page's release while a dialog is open", "dialog", "closing"],
+      ["waits for the reply to a release on a page that stays open", "navigation", "open"],
+      ["waits for the reply to a release on a handed-off page", "navigation", "handedOff"],
+      ["waits for the reply on an open page of a context whose other page closes", "navigation", "sibling"]
+    ] as const
+  ) {
+    it.effect(title, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const removed = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<void>()
+        const mock = {
+          ...session,
+          ended: Effect.void,
+          send: (command: { readonly method: string }) =>
+            command.method === "Page.removeScriptToEvaluateOnNewDocument"
+              ? Deferred.succeed(removed, undefined).pipe(Effect.andThen(Deferred.await(reply)), Effect.as({}))
+              : Effect.succeed({ identifier: "1" })
+        } as unknown as ProtocolClient.Session
+        const { state, page, target } = yield* withPage(mock)
+        ;(target as { page: State.PageEntry }).page = page
+        state.targets.set(mock, target)
+        state.targetsById.set(target.targetId, target)
+        const ownership = yield* Ownership.make()
+        const owner = yield* Scope.make()
+        const other = yield* Scope.make()
+        const modelPage = (scope: Scope.Scope) =>
+          ({
+            contextEntry: {},
+            state: { getUnsafe: () => ({ owner: Option.some(scope) }) }
+          }) as unknown as Model.PageEntry
+        state.pageClosing = () => Option.isSome(ownership.closingReason(modelPage(owner)))
+        const lifetime = yield* Scope.fork(stays === "open" || stays === "sibling" ? other : owner)
+        yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+          _tag: "InitScript",
+          source: "1",
+          world: { _tag: "Main" },
+          phase: "environment",
+          workers: false,
+          timing: "beforeAuthorScript",
+          after: []
+        }).pipe(Scope.provide(lifetime))
+        if (held === "navigation") state.frames.get("T1")!.pendingNavigates.add({} as never)
+        else state.obligations.set("dialog" as never, { _tag: "Prompt", target } as never)
+        if (stays === "handedOff") Handoff.allow(owner)
+        const closing = yield* (stays === "handedOff"
+          ? Handoff.handoff(owner)
+          : Scope.close(stays === "closing" ? owner : other, Exit.void)).pipe(
+            Effect.forkChild({ startImmediately: true })
+          )
+        yield* Deferred.await(removed)
+        for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+        assert.strictEqual(closing.pollUnsafe() !== undefined, stays === "closing")
+        yield* Deferred.succeed(reply, undefined)
+        yield* Fiber.join(closing)
+      })))
   }
 
   it.effect("ends a context only once its downloads have ended, which Chromium reports after the disposal's reply", () =>

@@ -2615,6 +2615,10 @@ declaration, under the connection's own command deadline, and one that fails or 
 unknown, so the next change sends it again. Rejected: always awaiting the reply, which deadlocks with a held
 navigation, and never awaiting it, which leaves the setting unconfirmed when nothing stops the browser answering.
 
+A release on a page that is closing stops waiting by the same rule, for every command it sends, since the close that
+would end the hold comes after the releases. It still sends them, because a caller's finalizers can use the page before
+it closes. Skipping the release there, and a shorter timeout, were rejected.
+
 ## A Chromium HTML drag enters where it starts and drops alone
 
 On Chromium, the move that starts an intercepted HTML drag sends `dragEnter` alone, each later move `dragOver`, even to
