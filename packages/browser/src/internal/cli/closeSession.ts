@@ -1,6 +1,4 @@
 /** How a session's daemon closes what the session holds, then its browser, in a bounded time. */
-import { appendFileSync as __a } from "node:fs"
-const __t = (m: string) => __a("/tmp/trace.log", `${(Date.now()%1000000/1000).toFixed(2)} ${process.pid} ${m}\n`)
 import * as Cause from "effect/Cause"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -29,9 +27,7 @@ export const closeSession = Effect.fnUntraced(function*(
   const clock = yield* BrowserClock.CurrentClock
   const closing = yield* Effect.forkChild(Scope.close(session, Exit.void), { startImmediately: true })
   const closed = yield* Fiber.await(closing).pipe(BrowserClock.timeoutOn(clock, Duration.toMillis(limit)))
-  __t("limit, closing browser")
   yield* Scope.close(browser, Exit.void)
-  __t("browser closed")
   if (Option.isSome(closed)) {
     yield* closed.value
     return undefined
@@ -41,7 +37,6 @@ export const closeSession = Effect.fnUntraced(function*(
   if (Exit.isFailure(rest) && !Cause.hasInterruptsOnly(rest.cause)) {
     yield* Effect.logWarning("The session didn't close cleanly after its browser closed", rest.cause)
   }
-  __t("session closed")
   return overrun(owned)
 })
 
