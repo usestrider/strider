@@ -2292,7 +2292,7 @@ describe("CDP crash session cleanup", () => {
       }).pipe(Effect.scoped)
   )
 
-  for (const ending of ["reply", "interrupt", "dialog", "iframe crash", "disable", "no reply"] as const) {
+  for (const ending of ["reply", "interrupt", "dialog", "iframe crash", "page crash", "disable", "no reply"] as const) {
     it.effect(`waits past a navigation that starts during the evaluate on a second session (${ending})`, () =>
       Effect.gen(function*() {
         const sent: Array<string> = []
@@ -2405,7 +2405,7 @@ describe("CDP crash session cleanup", () => {
               hasBrowserHandler: true
             }, { state, target, received: 2 })
             yield* state.buffer.flush
-          } else if (ending === "iframe crash") {
+          } else if (ending === "iframe crash" || ending === "page crash") {
             Targets.register(Kit.handlers<State.Event>()).apply("Inspector.targetCrashed", {}, {
               state,
               target,
@@ -2416,7 +2416,13 @@ describe("CDP crash session cleanup", () => {
             yield* Scope.close(routeScope, Exit.void)
             assert.include(sent, "Fetch.disable")
           }
-          yield* Fiber.join(declaring)
+          if (ending === "page crash") {
+            const error = yield* Effect.flip(Fiber.join(declaring))
+            assert.strictEqual(error.reason._tag, "Protocol")
+            if (error.reason._tag === "Protocol") assert.deepStrictEqual(error.reason.error.reason, crashedReply.reason)
+          } else {
+            yield* Fiber.join(declaring)
+          }
         }
         assert.deepStrictEqual(sent.slice(0, 4), [
           "Fetch.enable",
@@ -2432,73 +2438,101 @@ describe("CDP crash session cleanup", () => {
       }).pipe(Effect.scoped))
   }
 
-  it.effect("keeps a route's late session attach from creating a second page after the deadline", () =>
-    withProtocolScheduler((drain) =>
-      Effect.gen(function*() {
-        const browser = yield* makeBrowser
-        const wire = { ...session, start: () => Effect.succeed(Effect.never) } as ProtocolClient.Session
-        const fixture = yield* withPage(wire)
-        const { page, target } = fixture
-        const handlers = Targets.register(Kit.handlers<State.Event>())
-        let state!: State.State
-        const clock = yield* Clock.Clock
-        const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
-          replyClock: clock,
-          fold: (control) => {
-            state = { ...fixture.state, control, root: () => client.root }
-            return {
-              events: handlers.events,
-              apply: (_session, method, params, received) =>
-                Effect.suspend(() => {
-                  handlers.apply(method, params, { state, target: undefined, received })
-                  return state.buffer.flush
-                }),
-              lost: () => Effect.void,
-              ended: () => Effect.void
+  for (const ending of ["refusal", "late", "concurrent"] as const) {
+    it.effect(
+      ending === "refusal"
+        ? "reports a refused route attach as a detached session and clears the pending count"
+        : `keeps a route's late session attach from creating a second page after the deadline (${ending})`,
+      () =>
+        withProtocolScheduler((drain) =>
+          Effect.gen(function*() {
+            const browser = yield* makeBrowser
+            const wire = { ...session, start: () => Effect.succeed(Effect.never) } as ProtocolClient.Session
+            const fixture = yield* withPage(wire)
+            const { page, target } = fixture
+            const handlers = Targets.register(Kit.handlers<State.Event>())
+            let state!: State.State
+            const clock = yield* Clock.Clock
+            const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+              replyClock: clock,
+              fold: (control) => {
+                state = { ...fixture.state, control, root: () => client.root }
+                return {
+                  events: handlers.events,
+                  apply: (_session, method, params, received) =>
+                    Effect.suspend(() => {
+                      handlers.apply(method, params, { state, target: undefined, received })
+                      return state.buffer.flush
+                    }),
+                  lost: () => Effect.void,
+                  ended: () => Effect.void
+                }
+              }
+            })
+            Object.assign(target, { page })
+            state.targets.set(wire, target)
+            Navigation.register(Kit.handlers<State.Event>()).apply("Page.frameStartedNavigating", {
+              frameId: "T1",
+              loaderId: "next",
+              url: "https://page.test/next",
+              navigationType: "differentDocument"
+            }, { state, target, received: 1 })
+            yield* state.buffer.flush
+            const at = yield* BrowserClock.after(100).pipe(
+              Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(clock))
+            )
+            const declaring = yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+              _tag: "Intercept",
+              patterns: ["https://page.test/*"],
+              phases: ["request"]
+            }).pipe(Effect.provideService(ProtocolClient.CommandDeadline, Option.some(at)), Effect.forkScoped)
+            const attach = yield* browser.next
+            assert.strictEqual(attach.method, "Target.attachToTarget")
+            yield* drain
+            assert.strictEqual(state.sidesAttaching.get("T1"), 1)
+            if (ending === "refusal") {
+              yield* browser.receive({
+                id: attach.id,
+                error: { code: -32602, message: "No target with given id found" }
+              })
+              yield* drain
+              const error = yield* Effect.flip(Fiber.join(declaring))
+              assert.strictEqual(error.reason._tag, "Protocol")
+              if (error.reason._tag === "Protocol") {
+                assert.deepStrictEqual(error.reason.error.reason, new Protocol.SessionEnded({ why: "detached" }))
+              }
+              assert.strictEqual(state.sidesAttaching.size, 0)
+              assert.strictEqual(yield* browser.pending, 0)
+              return
             }
-          }
-        })
-        Object.assign(target, { page })
-        state.targets.set(wire, target)
-        Navigation.register(Kit.handlers<State.Event>()).apply("Page.frameStartedNavigating", {
-          frameId: "T1",
-          loaderId: "next",
-          url: "https://page.test/next",
-          navigationType: "differentDocument"
-        }, { state, target, received: 1 })
-        yield* state.buffer.flush
-        const at = yield* BrowserClock.after(100).pipe(
-          Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(clock))
-        )
-        const declaring = yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
-          _tag: "Intercept",
-          patterns: ["https://page.test/*"],
-          phases: ["request"]
-        }).pipe(Effect.provideService(ProtocolClient.CommandDeadline, Option.some(at)), Effect.forkScoped)
-        const attach = yield* browser.next
-        assert.strictEqual(attach.method, "Target.attachToTarget")
-        yield* drain
-        yield* TestClock.adjust("101 millis")
-        const interrupt = yield* Fiber.interrupt(declaring).pipe(Effect.forkChild)
-        yield* drain
-        yield* browser.receive({
-          method: "Target.attachedToTarget",
-          params: {
-            sessionId: "late",
-            waitingForDebugger: false,
-            targetInfo: { targetId: "T1", type: "page", url: "about:blank", title: "", attached: true }
-          }
-        })
-        yield* browser.receive({ id: attach.id, result: { sessionId: "late" } })
-        yield* drain
-        const detach = yield* browser.next
-        assert.strictEqual(detach.method, "Target.detachFromTarget")
-        assert.strictEqual(detach.params?.sessionId, "late")
-        yield* browser.receive({ id: detach.id, result: {} })
-        yield* Fiber.join(interrupt)
-        assert.strictEqual(state.pages.size, 1)
-      })
-    ).pipe(Effect.scoped))
+            yield* TestClock.adjust("101 millis")
+            const interrupt = yield* Fiber.interrupt(declaring).pipe(Effect.forkChild)
+            if (ending === "late") {
+              yield* drain
+            }
+            yield* browser.receive({
+              method: "Target.attachedToTarget",
+              params: {
+                sessionId: "late",
+                waitingForDebugger: false,
+                targetInfo: { targetId: "T1", type: "page", url: "about:blank", title: "", attached: true }
+              }
+            })
+            yield* browser.receive({ id: attach.id, result: { sessionId: "late" } })
+            yield* drain
+            const detach = yield* browser.next
+            assert.strictEqual(detach.method, "Target.detachFromTarget")
+            assert.strictEqual(detach.params?.sessionId, "late")
+            yield* browser.receive({ id: detach.id, result: {} })
+            yield* Fiber.join(interrupt)
+            yield* drain
+            assert.strictEqual(yield* browser.pending, 0)
+            assert.strictEqual(state.sidesAttaching.size, 0)
+            assert.strictEqual(state.pages.size, 1)
+          })
+        ).pipe(Effect.scoped)
+    )
+  }
 
   it.effect("skips Runtime.evaluate and Network.setCacheDisabled when an iframe crashes after Fetch.enable replies", () =>
     Effect.gen(function*() {
