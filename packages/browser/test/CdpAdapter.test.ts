@@ -3032,7 +3032,7 @@ const sentHeaders = Effect.fnUntraced(
     holdStop = false,
     blockStop = false,
     blockStart = false,
-    pdf: { holdPrint?: boolean; holdRead?: boolean } = {},
+    pdf: { holdPrint?: boolean; holdRead?: boolean; holdClose?: boolean } = {},
     responseBodyError?: { readonly code: number; readonly message: string }
   ) {
     const browser = yield* makeBrowser
@@ -3085,6 +3085,7 @@ const sentHeaders = Effect.fnUntraced(
           if (holdStop) continue
         }
         if (holdStart && command.method === "Page.startScreencast") continue
+        if (command.method === "IO.close" && pdf.holdClose) continue
         if (command.method === "Page.printToPDF" || command.method === "IO.read") {
           yield* Queue.offer(pdfWork, command)
           if (command.method === "Page.printToPDF" ? pdf.holdPrint : pdf.holdRead) continue
@@ -3361,6 +3362,28 @@ describe("Chromium PDF printing", () => {
         )
       }).pipe(onTestClock))
   }
+
+  it.effect("sends the next print while Chromium closes an abandoned print's stream", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(false, false, false, false, false, { holdPrint: true, holdClose: true })
+      const page = yield* h.page.control
+      const one = yield* Effect.forkScoped(prints.pdfStream(page))
+      const print = yield* nextPrint(h.pdfWork)
+      yield* Fiber.interrupt(one)
+      const two = yield* Effect.forkScoped(prints.pdf(page))
+      yield* h.barrier
+      assert.strictEqual(sentPrints(h.commands), 1)
+      yield* h.browser.receive(printed(print, "abandoned"))
+      yield* h.barrier
+      yield* TestClock.adjust("0 millis")
+      const closes = h.commands.filter((command) => command.method === "IO.close")
+      assert.deepStrictEqual(closes.map((command) => command.params?.handle), ["abandoned"])
+      const sentBeforeCloseReply = sentPrints(h.commands)
+      yield* h.browser.receive({ id: closes[0]!.id, sessionId: closes[0]!.sessionId, result: {} })
+      yield* h.browser.receive(printed(yield* nextPrint(h.pdfWork)))
+      yield* Fiber.join(two)
+      assert.strictEqual(sentBeforeCloseReply, 2)
+    }).pipe(onTestClock))
 
   // The protocol client times its replies on the live clock, so these set a short command timeout
   it.effect("sends the next print once a print that is never answered runs out of time", () =>
