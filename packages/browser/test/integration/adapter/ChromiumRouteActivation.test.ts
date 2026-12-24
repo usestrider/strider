@@ -131,6 +131,9 @@ describe("Chromium route activation", () => {
           // The old document keeps fetching, each request stamped with the time it started, until the new one commits
           yield* page.evaluateInMainWorld(() => {
             setInterval(() => {
+              // Keeps the main thread busy, so the browser's messages to the page wait in its queue beside the timer
+              const until = performance.now() + 20
+              while (performance.now() < until) { /* busy */ }
               void fetch(`/json?a&t=${performance.timeOrigin + performance.now()}`, { cache: "no-store" }).catch(
                 () => {}
               )
