@@ -142,7 +142,7 @@ const launch = async (log: string) => {
       fs.writeFileSync(script, bt)
       const result = spawnSync("/usr/bin/sudo", [
         "-n",
-        "/usr/bin/gdb",
+        process.env["STRIDER_PROBE_GDB"]!,
         "-nx",
         "-batch",
         "-iex",
@@ -153,7 +153,7 @@ const launch = async (log: string) => {
         script
       ], { encoding: "utf8", maxBuffer: 1 << 27, timeout: 300_000 })
       stream.write(result.stdout + result.stderr)
-      console.log(result.stdout.slice(0, 200_000), result.stderr.slice(-2000))
+      console.log(`stacks: ${result.status} ${result.stdout.length} chars ${result.stderr.slice(-500)}`)
     }
   }
   return { send, stacks, kill, socket }
@@ -206,8 +206,9 @@ test("screencast stop hang probe", { timeout: 25 * 60_000 }, async () => {
   }
   const debuggerCheck = underGdb
     ? localGdb
-    : spawnSync("/usr/bin/sudo", ["-n", "/usr/bin/gdb", "--version"], { encoding: "utf8" }).stdout?.split("\n")[0]
-  report(`underGdb=${underGdb} debugger=${debuggerCheck}`)
+    : spawnSync("/usr/bin/sudo", ["-n", process.env["STRIDER_PROBE_GDB"]!, "--version"], { encoding: "utf8" }).stdout?.split("\n")[0]
+  const cpu = /model name\s*:\s*(.*)/.exec(fs.readFileSync("/proc/cpuinfo", "utf8"))?.[1]
+  report(`underGdb=${underGdb} debugger=${debuggerCheck} cpu=${cpu} x${os.cpus().length}`)
   for (const variant of ["together", "sequential", "single"] as const) {
     const end = Date.now() + variantMs
     let rounds = 0
@@ -239,7 +240,7 @@ test("screencast stop hang probe", { timeout: 25 * 60_000 }, async () => {
       browser?.socket.close()
       browser?.kill()
       if (!hung) fs.rmSync(log, { force: true })
-      if (hangs >= 3 || errors >= 5) break
+      if (hangs >= 2 || errors >= 5) break
     }
     report(`${variant}: ${rounds} rounds, ${browsers} browsers, ${hangs} hangs, ${errors} errors`)
   }
