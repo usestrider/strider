@@ -52,6 +52,12 @@ const watchOnFirefox = Effect.fn("watchOnFirefox")(function*(page: Page.Page) {
 })
 ```
 
+The script holds a limited number of reports that Strider hasn't taken yet. A page that opens or closes sockets
+faster than that stops being reported until its document ends, and every `stream` and `next` wait that could have
+taken a lost report fails with [`EventOverflow`](/docs/api/browser/Subscription#EventOverflow), a wait at once,
+without waiting for its deadline. The limits are in the
+[Gotchas of `observeWebSockets`](/docs/api/browser/WebSocketObservation).
+
 ## Which source reported it
 
 Where the browser reports sockets too, as on Chromium and stock WebKit, a watched socket is reported twice: once by

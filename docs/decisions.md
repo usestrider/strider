@@ -2412,6 +2412,11 @@ handler with its run-time failure, which reports the mistake only when a page co
 
 ## Explicit script WebSocket observation
 
+When the script loses reports, a `NetworkConnection.next` that could have taken one fails at once with
+`EventOverflow`, as a stream does, since a later connection might not be the first match; waiting out the deadline
+for a `Timeout` with a hint was rejected, because nothing can complete the wait and the caller loses the whole
+budget to learn less.
+
 Where the protocol reports no WebSocket frames or close (WebDriver BiDi), `observeWebSockets({ implementation:
 "script" })` on a page or a context installs the routing script to report sockets without changing their traffic,
 and its reports become ordinary `NetworkConnection`s, on every backend. It is a declaration of its own because the
