@@ -3,6 +3,7 @@
  * `Target.createTarget`, which waits for the page's gate, `Target.closeTarget` or `Page.close` (to run
  * `beforeunload`), and the `Browser` domain's downloads.
  */
+import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -289,6 +290,14 @@ const rollbackPage = (state: State, id: L1Target.NavigableId) =>
     if (!closed) yield* Effect.logWarning(`CDP page ${id} creation rollback could not confirm close`)
   }))
 
+/** Whether a removal ended with no answer: interrupted, or no reply in time. */
+const unanswered = (cause: Cause.Cause<Adapter.AdapterError>) =>
+  Cause.hasInterrupts(cause) ||
+  Option.exists(
+    Cause.findErrorOption(cause),
+    (error) => error.reason._tag === "Protocol" && error.reason.error.reason._tag === "NoReply"
+  )
+
 export const removeUserContext = Effect.fnUntraced(function*(state: State, id: UserContext.Id) {
   const context = yield* contextOf(state, id)
   if (context.isDefault || context.browserContextId === undefined) {
@@ -358,11 +367,12 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
   // this removal was to follow is applied again: its download behavior (no declaration in force says "default"),
   // its interception and its file chooser dialog
   yield* removal.pipe(
-    Effect.onError(() =>
+    Effect.onError((cause) =>
       Effect.suspend(() =>
-        // A connection tearing down resets nothing: a browser that answers nothing would hold the teardown for each
-        // reset, and the context goes with the connection unless it was created to be reclaimed
-        state.cleanupScope.state._tag === "Closed"
+        // As the connection closes, a removal interrupted or never answered is of a browser that answers nothing,
+        // and each reset would hold the teardown. One Chromium refused is recovered from: it is answering, and a
+        // context created to be reclaimed outlives the connection
+        state.cleanupScope.state._tag === "Closed" && unanswered(cause)
           ? Effect.void
           // Independent resets: one that fails doesn't skip the others
           : Effect.all([applyDownloads(state, context).pipe(Effect.ignore), restoreContext(state, context)], {

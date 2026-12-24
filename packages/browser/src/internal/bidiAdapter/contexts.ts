@@ -429,6 +429,10 @@ export const createUserContext = Effect.fnUntraced(function*(state: State, optio
   ).pipe(Effect.onError(() => Effect.sync(() => settle(true))))
 })
 
+/** Whether a removal ended with no answer: interrupted, or no reply in time. */
+const unanswered = (cause: Cause.Cause<unknown>) =>
+  Cause.hasInterrupts(cause) || Option.exists(Cause.findErrorOption(cause), Cleanup.noReply)
+
 export const removeUserContext = Effect.fnUntraced(function*(state: State, id: UserContext.Id) {
   const context = yield* contextOf(state, id)
   if (context.bidi === "default") {
@@ -486,11 +490,10 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
     contextLock(context).withPermits(1),
     Effect.onError((cause) =>
       Effect.gen(function*() {
-        // A connection tearing down recovers nothing, which would hold the teardown on a browser that answers
-        // nothing. A launched browser ends with it. An attached one keeps the context and its pages, which lose
-        // the session's settings as it ends; only a tab's viewport stays, which each declaration's release
-        // restores before the removal
-        if (state.cleanupScope.state._tag === "Closed") return
+        // As the connection closes, a removal interrupted or never answered is of a browser that answers nothing,
+        // and recovering would hold the teardown for it. One Firefox refused is recovered from: it is answering,
+        // and an attached one keeps the context, where a viewport released during the removal would stay
+        if (state.cleanupScope.state._tag === "Closed" && unanswered(cause)) return
         if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return
         if (state.contexts.get(id) === context) {
           const scope: Adapter.DeclarationScope = { _tag: "UserContext", context: id }

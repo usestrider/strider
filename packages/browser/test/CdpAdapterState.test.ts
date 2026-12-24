@@ -12576,6 +12576,39 @@ describe("CDP restoration cleanup", () => {
       assert.deepStrictEqual(sent, [])
     })))
 
+  it.effect("rolls back a removal Chromium refuses as the connection closes", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const sent: Array<string> = []
+      const mock = {
+        ...session,
+        ended: Effect.void,
+        send: (command: { readonly method: string }) =>
+          Effect.suspend(() => {
+            sent.push(command.method)
+            return command.method === "Target.disposeBrowserContext"
+              ? Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.Rejected({
+                    method: command.method,
+                    reason: "Unrecognized",
+                    code: -32000,
+                    description: "refused"
+                  })
+                })
+              )
+              : Effect.succeed({})
+          })
+      } as unknown as ProtocolClient.Session
+      const connection = yield* Scope.make()
+      const state = { ...(yield* withPage(mock)).state, cleanupScope: connection }
+      const context = new State.ContextEntry(state.ids.userContext(), "refused", false)
+      state.contexts.set(context.id, context)
+      state.contextsByCdp.set("refused", context)
+      yield* Scope.close(connection, Exit.void)
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(Contexts.removeUserContext(state, context.id))))
+      assert.deepStrictEqual(sent, ["Target.disposeBrowserContext", "Browser.setDownloadBehavior"])
+    })))
+
   it.effect("denies a retiring context's downloads before disposing it, its declaration already released", () =>
     Effect.scoped(Effect.gen(function*() {
       const sent: Array<string> = []
