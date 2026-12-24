@@ -8,7 +8,9 @@ import { assert, describe, it } from "@effect/vitest"
 import { Deadline, type Reason } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
@@ -380,3 +382,188 @@ describe("A context removed with the scope that released its pages", () => {
       assert.isFalse(yield* Deferred.isDone(context.closed))
     }).pipe(Effect.scoped, withClock))
 })
+
+/** How one page's close goes. */
+type Close = (end: Effect.Effect<boolean>) => Effect.Effect<void, Adapter.AdapterError>
+
+const hung: Close = () => Effect.never
+
+/** Answers at once, and ends the page at once. */
+const healthy: Close = (end) => Effect.asVoid(end)
+
+/** Answers at once, and ends the page 3 s later. */
+const slow: Close = (end) =>
+  Effect.sleep("3 seconds").pipe(Effect.andThen(end), Effect.forkDetach, Effect.asVoid)
+
+const refused: Close = () => Effect.fail(refusal)
+
+/** Fails for want of a reply after 30 s, as the protocol client fails a command. */
+const unanswered: Close = () =>
+  Effect.sleep("30 seconds").pipe(Effect.andThen(Effect.fail(
+    new Adapter.AdapterError({
+      reason: {
+        _tag: "Protocol",
+        error: new Protocol.ProtocolError({
+          reason: new Protocol.CommandTimeout({ method: "Target.closeTarget", after: Duration.seconds(30) })
+        })
+      }
+    })
+  )))
+
+describe("Ownership.release of several pages in one scope", () => {
+  /**
+   * A scope with pages `page-0`, `page-1`, …, released in that order as it closes, their closes going as `closes`
+   * says.
+   */
+  const setup = Effect.fnUntraced(function*(closes: ReadonlyArray<Close>, strategy?: "sequential" | "parallel") {
+    const scope = yield* Scope.make(strategy)
+    const sent: Array<string> = []
+    const warnings: Array<string> = []
+    const logger = Logger.make((options) => {
+      if (options.logLevel === "Warn") warnings.push((options.message as ReadonlyArray<string>).join(" "))
+    })
+    const context = yield* openContext([])
+    const byId = new Map<string, { readonly page: Model.PageEntry; readonly close: Close }>()
+    const newPage = Effect.fnUntraced(function*(close: Close) {
+      const state = yield* SubscriptionRef.make({ status: { _tag: "Open" }, owner: Option.some(scope) })
+      const closed = yield* Deferred.make<Target.CloseReason>()
+      const page = {
+        id: `page-${byId.size}`,
+        state: Readable.of(state),
+        closed,
+        contextEntry: context
+      } as unknown as Model.PageEntry
+      byId.set(page.id, { page, close })
+      return page
+    })
+    const ownership = yield* Ownership.make()
+    yield* ownership.attach({
+      closePage: (id: string) =>
+        Effect.suspend(() => {
+          sent.push(id)
+          const { close, page } = byId.get(id)!
+          return close(ends(page))
+        })
+    } as unknown as Adapter.AdapterConnection)
+    const inTest = <A, E>(self: Effect.Effect<A, E>) =>
+      self.pipe(withClock, Effect.provideService(Logger.CurrentLoggers, new Set([logger])))
+    const release = (page: Model.PageEntry) => inTest(ownership.release(page, scope))
+    const pages = yield* Effect.forEach(closes, newPage)
+    yield* ownership.closesIn(scope)
+    // Last added runs first
+    for (const page of [...pages].reverse()) yield* Scope.addFinalizer(scope, release(page))
+    const close = Scope.close(scope, Exit.void).pipe(Effect.forkChild({ startImmediately: true }))
+    return { scope, sent, warnings, ownership, newPage, release, close }
+  })
+
+  /** Moves the clock to `seconds` from where it is, in which `fiber` ends and not before. */
+  const endsAfter = Effect.fnUntraced(function*(fiber: Fiber.Fiber<unknown, unknown>, seconds: number) {
+    yield* TestClock.adjust(Duration.millis(seconds * 1000 - 1))
+    yield* settle
+    assert.isUndefined(fiber.pollUnsafe(), `done before ${seconds} s`)
+    yield* TestClock.adjust("1 millis")
+    yield* settle
+    assert.isDefined(fiber.pollUnsafe(), `not done after ${seconds} s`)
+  })
+
+  it.effect("waits 60 s, not 30 s a page, for pages whose closes are never answered", () =>
+    Effect.gen(function*() {
+      const { close, sent, warnings } = yield* setup([hung, hung, hung])
+      const fiber = yield* close
+      yield* TestClock.adjust("30 seconds")
+      yield* settle
+      assert.deepStrictEqual(sent, ["page-0", "page-1", "page-2"])
+      yield* TestClock.adjust("15 seconds")
+      yield* endsAfter(fiber, 15)
+      const waiting = "the browser hasn't answered the command to close it"
+      assert.deepStrictEqual(warnings.slice(2), [
+        ...["page-1", "page-2"].map((page) =>
+          `Page ${page} is still closing 15s after its scope released its pages: ${waiting}; its release waits up ` +
+          "to 30s from then for the page to end"
+        ),
+        ...["page-1", "page-2"].map((page) =>
+          `Page ${page} didn't end within 30s of its scope releasing its pages: ${waiting}; its release stopped ` +
+          "waiting"
+        )
+      ])
+    }).pipe(Effect.scoped))
+
+  it.effect("still waits for a healthy page after a hung one, and closes the scope only once it ends", () =>
+    Effect.gen(function*() {
+      const { close, warnings } = yield* setup([hung, slow])
+      const fiber = yield* close
+      yield* endsAfter(fiber, 33)
+      assert.strictEqual(warnings.length, 2)
+    }).pipe(Effect.scoped))
+
+  it.effect("waits for the pages handed on all at once, a healthy one among hung ones with no warning", () =>
+    Effect.gen(function*() {
+      const { close, warnings } = yield* setup([hung, hung, healthy])
+      const fiber = yield* close
+      yield* endsAfter(fiber, 60)
+      assert.isFalse(warnings.some((warning) => warning.includes("page-2")))
+    }).pipe(Effect.scoped))
+
+  it.effect("goes on waiting page by page after a refused close", () =>
+    Effect.gen(function*() {
+      const { close, sent } = yield* setup([refused, slow, slow])
+      const fiber = yield* close
+      yield* settle
+      assert.deepStrictEqual(sent, ["page-0", "page-1"])
+      yield* endsAfter(fiber, 6)
+    }).pipe(Effect.scoped))
+
+  it.effect("counts a close that failed for want of a reply, under a longer default budget", () =>
+    Effect.gen(function*() {
+      const { close, sent } = yield* setup([unanswered, hung, hung])
+      const fiber = yield* close.pipe(Effect.provideService(Deadline.DefaultBudget, Duration.minutes(2)))
+      yield* TestClock.adjust("30 seconds")
+      yield* settle
+      assert.deepStrictEqual(sent, ["page-0", "page-1", "page-2"])
+      yield* endsAfter(fiber, 120)
+    }).pipe(Effect.scoped))
+
+  it.effect("waits alone for a page released after the scope closed", () =>
+    Effect.gen(function*() {
+      const { close, newPage, release, scope } = yield* setup([hung, hung])
+      yield* endsAfter(yield* close, 60)
+      const late = yield* Scope.addFinalizer(scope, release(yield* newPage(hung))).pipe(
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* endsAfter(late, 30)
+    }).pipe(Effect.scoped))
+
+  it.effect("waits alone for a page released while the pages handed on are waited for", () =>
+    Effect.gen(function*() {
+      const { close, newPage, release } = yield* setup([hung, hung])
+      const fiber = yield* close
+      yield* TestClock.adjust("40 seconds")
+      const late = yield* release(yield* newPage(hung)).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* endsAfter(fiber, 20)
+      yield* endsAfter(late, 10)
+    }).pipe(Effect.scoped))
+
+  it.effect("waits alone for each page of a scope that was closed before its first", () =>
+    Effect.gen(function*() {
+      const scope = yield* Scope.make()
+      yield* Scope.close(scope, Exit.void)
+      const { newPage, ownership } = yield* setup([])
+      yield* ownership.closesIn(scope)
+      const releases = Effect.gen(function*() {
+        for (let index = 0; index < 2; index++) {
+          const page = yield* newPage(hung)
+          yield* ownership.release({ ...page, state: Readable.of(yield* ownedBy(scope)) }, scope)
+        }
+      })
+      yield* endsAfter(yield* releases.pipe(withClock, Effect.forkChild({ startImmediately: true })), 60)
+    }).pipe(Effect.scoped))
+
+  it.effect("waits once for all the pages of a scope that closes its finalizers in parallel", () =>
+    Effect.gen(function*() {
+      const { close } = yield* setup([hung, hung, hung], "parallel")
+      yield* endsAfter(yield* close, 30)
+    }).pipe(Effect.scoped))
+})
+
+const ownedBy = (scope: Scope.Scope) =>
+  SubscriptionRef.make({ status: { _tag: "Open" }, owner: Option.some(scope) })
