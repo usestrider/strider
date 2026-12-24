@@ -5184,6 +5184,11 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               disabledInBeforeInput: `<input id="field" value="old" onbeforeinput="this.disabled = true">`,
               editingOffInBeforeInput:
                 `<div id="field" contenteditable onbeforeinput="this.contentEditable = 'false'">old</div>`,
+              formattedAndLocked: `<div id="field" contenteditable onbeforeinput="
+                if (event.inputType.startsWith('delete')) {
+                  document.execCommand('bold')
+                  this.contentEditable = 'false'
+                }">old</div>`,
               // The field is gone, so the key lands on the body, whose cancellation says nothing of the field
               replacedAndKeyCanceledElsewhere: `<input id="field" value="old" ${replacesOnFocus}><script>
                 document.body.addEventListener("keydown", event => event.preventDefault())</script>`
@@ -5196,7 +5201,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               for (const [action, run] of [["clear", field.clear()], ["fill", field.fill("")]] as const) {
                 yield* page.goto(url, { waitUntil: "load" })
                 const result = yield* run.pipe(Effect.result)
-                const left = name === "editingOffInBeforeInput" ? yield* field.readText : yield* field.readValue
+                const left = name === "editingOffInBeforeInput" || name === "formattedAndLocked"
+                  ? yield* field.readText
+                  : yield* field.readValue
                 if (result._tag === "Success") wrong.push(`${name} ${action}: succeeded`)
                 else if (!isUndeleted(result.failure)) wrong.push(`${name} ${action}: ${String(result.failure)}`)
                 if (left !== "old") wrong.push(`${name} ${action}: left ${left}`)
