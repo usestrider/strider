@@ -5162,7 +5162,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               const { url } = yield* fixture(() => html)
               const field = page.locator("#field")
               for (const [action, run] of [["clear", field.clear()], ["fill", field.fill("")]] as const) {
-                yield* page.goto(url)
+                yield* page.goto(url, { waitUntil: "load" })
                 const result = yield* run.pipe(Effect.result)
                 const left = name === "editingOffInBeforeInput" ? yield* field.readText : yield* field.readValue
                 if (result._tag === "Success") wrong.push(`${name} ${action}: succeeded`)
@@ -5211,7 +5211,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const page = yield* newPage
             for (const [name, [html, left]] of Object.entries(pages)) {
               const { url } = yield* fixture(() => html)
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               const field = page.locator("#field")
               const result = yield* field.clear().pipe(Effect.result)
               assert(result._tag === "Success", `${name}: ${result._tag === "Failure" ? String(result.failure) : ""}`)

@@ -2591,8 +2591,9 @@ editor would get nothing from `fill`; typing each character as a key, which send
 not to, loses the text when a page cancels a `keydown`, and runs a `beforeinput` handler once per character; and
 refusing `insertText` on those backends, which breaks callers for a gap Strider can fill.
 
-A `fill` with text checks that it went in, since no backend's answer says: CDP's command answers the same wherever the
-text went, and WebKit's editing command answers `true` when a `beforeinput` handler left it nowhere to go. It fails only
+A `fill` checks that it went in, since no backend's answer says: CDP's command answers the same wherever the text
+went, WebKit's editing command answers `true` when a `beforeinput` handler left it nowhere to go, and no backend says
+whether the Delete key of an empty fill deleted anything. A fill with text fails only
 when the element is unchanged and doesn't already hold the text, the focus is nowhere that takes text, and the page
 didn't cancel `beforeinput` (on Chromium, also with no `input` event, which WebKit fires either way). On Chromium a
 passive watch knows the insertion by its own `beforeinput`, on whatever element it arrives, since the text goes where
@@ -2606,7 +2607,11 @@ holding the question back for the report, which adds a wait that guesses and sav
 earlier listener can stop `beforeinput` before the watch sees it, so a script of Strider's listens in each new document
 ahead of the page's. Where it didn't run first, as in a document already open at attach or rewritten by
 `document.open()`, an unseen cancellation that also leaves the element unable to take text still fails. Rejected:
-failing only after a seen `beforeinput`, which would pass a field replaced as it takes focus.
+failing only after a seen `beforeinput`, which would pass a field replaced as it takes focus. An empty fill, and
+`clear`, follow the same rule on every backend, where the content should become empty: its `input` counts only where
+the content changed, and a `keydown` the page cancels on the field counts as a canceled `beforeinput` does. One
+canceled elsewhere doesn't, since a replaced field's key lands on the `body`, where an application's own shortcut may
+cancel it. Rejected: reading the value back, which fails a page that restores or rewrites it.
 
 ## A headless launch states a fine pointer with hover
 
