@@ -6,12 +6,13 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser } from "@usestrider/browser"
+import { Browser, Har, NetworkRequest, NetworkResponse, Trace } from "@usestrider/browser"
 import { Firefox } from "@usestrider/browser/firefox"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import type * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import { afterAll } from "vitest"
 import type * as Adapter from "../../../src/internal/adapter.ts"
@@ -82,6 +83,28 @@ describe("Firefox adapter, BiDi only", () => {
           }),
         timeout
       )
+      it.effect(
+        "preserves a closed page's TargetGone when starting body collection",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            const page = yield* context.newPage
+            yield* page.close()
+            const captures: ReadonlyArray<Effect.Effect<unknown, unknown, Scope.Scope>> = [
+              NetworkRequest.next(page, { url: "**/data", body: (message) => message.text }),
+              NetworkResponse.next(page, { url: "**/data", body: (message) => message.text }),
+              Har.record(page, { content: "embed" }),
+              Trace.record(page, { network: true })
+            ]
+            const errors = yield* Effect.forEach(captures, (capture) => Effect.flip(capture))
+            assert.deepStrictEqual(
+              errors.map((error) => Target.isTargetGone(error) ? error.reason._tag : String(error)),
+              ["PageClosed", "PageClosed", "PageClosed", "PageClosed"]
+            )
+          })).pipe(Effect.provide(Firefox.layer({ executablePath: executable }))),
+        timeout
+      )
+
       it.effect(
         "persists a cookie and a localStorage item in a supplied profile when the browser layer closes before the page scope",
         () =>
