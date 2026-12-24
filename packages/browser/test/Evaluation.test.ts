@@ -343,6 +343,17 @@ describe("Evaluation argument reconstruction", () => {
     })
   }
 
+  it("passes dates to a page that subclasses Date before the WebKit helper is installed", () => {
+    const instance = runInNewContext(`(() => {
+      ${Engine.keepConstructors}
+      globalThis.Date = class extends Date {}
+      const helper = ${Utility.source}
+      const date = { type: "date", value: "2030-01-02T03:04:05.000Z" }
+      return helper.run((value) => value instanceof Date, ["v"], [date], "handle", false)
+    })()`)
+    assert.isTrue(instance)
+  })
+
   it("names Date when the helper cannot serialize a date from another window without it", () => {
     const helper = runInNewContext(Utility.source, { Date: undefined })
     assert.strictEqual(helper.run(() => 42, [], [], "handle", false), 42)
