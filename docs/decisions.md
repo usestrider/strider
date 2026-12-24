@@ -380,7 +380,8 @@ about two budgets, however many pages the scope releases.
   had used it; and always waiting at the end, which would take one budget rather than two, but let such a cleanup run
   on a healthy browser while the later page is still closing.
 
-The shared wait has limits. Pages in separate nested scopes share nothing, since each scope closes on its own. A
+The shared wait has limits. It is per browser, so a scope with pages of two frozen browsers can take two budgets for
+each. Pages in separate nested scopes share nothing, since each scope closes on its own. A
 context's removal, with the closes of the pages a failed one leaves open, waits on its own too.
 
 `Page.close` and a context's removal wait the same way. `Page.close` sends its close in a fiber of the model's

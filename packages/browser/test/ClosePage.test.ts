@@ -959,6 +959,8 @@ describe("BiDi closePage", () => {
       }, { state })
       yield* Deferred.succeed(answers.P1, undefined)
       yield* Fiber.join(first)
+      // Dropped as its own creation answered, not left held until the last one does
+      assert.deepStrictEqual(Windows.of(state).parked, [])
       events.apply("browsingContext.contextDestroyed", { context: blank }, { state })
       yield* Deferred.succeed(answers.P2, undefined)
       yield* Fiber.join(second)

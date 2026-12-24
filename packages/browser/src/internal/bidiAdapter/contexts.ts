@@ -516,7 +516,16 @@ const openBlank = (state: State, page: BrowsingContext.BrowsingContext) =>
         userContext: Windows.blankUserContext as BrowserBidi.UserContext
       })
     ).pipe(
-      Effect.tap((created) => Effect.sync(() => windows.blanks.add(created.context))),
+      // It is known at once, and dropped if held back: other creations may still be unanswered when it ends
+      Effect.tap((created) =>
+        state.buffer.run(() => {
+          windows.blanks.add(created.context)
+          const at = windows.parked.findIndex((parked) => parked.info.context === created.context)
+          if (at === -1) return
+          windows.parked.splice(at, 1)
+          Preloads.forget(state, created.context)
+        })
+      ),
       Effect.ensuring(
         Effect.suspend(() => {
           windows.creating.delete(answered)
@@ -525,10 +534,6 @@ const openBlank = (state: State, page: BrowsingContext.BrowsingContext) =>
           if (windows.pending > 0) return Effect.void
           return state.buffer.run(() => {
             for (const { adopted, at, info, listed } of windows.parked.splice(0)) {
-              if (windows.blanks.has(info.context)) {
-                Preloads.forget(state, info.context)
-                continue
-              }
               const add = () => {
                 const navigable = addTree(state, info, adopted)
                 if (navigable !== undefined && navigable.parent === undefined) state.buffer.later(applyCache(state))
@@ -601,26 +606,27 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
 })
 
 /**
- * Whether closing `page` would leave the browser without a tab, counting every top-level context in every window and
- * user context, the ones Strider never adopted included, but those whose close is under way. A closing page that has
- * yet to add its window's blank tab counts, since that tab takes its place.
+ * Whether closing `page` would leave the browser without a tab, by a tree's `contexts`: every top-level context in
+ * every window and user context counts, the ones Strider never adopted included, but those whose close is under way.
+ * A closing page whose window keeps a tab counts, since that tab takes its place, one created since the tree was read
+ * included.
  */
-const lastTab = (state: State, page: BrowsingContext.BrowsingContext) =>
-  state.send(BrowsingContext.getTree({ maxDepth: 0 })).pipe(
-    Effect.map(({ contexts }) =>
-      contexts.every((info) => {
-        if (info.context === page) return true
-        if (Windows.owes(state, info.context)) return false
-        const other = state.navigables.get(info.context)
-        return other !== undefined && (
-          other.closing !== undefined ||
-          other.closePreparing === true ||
-          (other.promptPreparing ?? 0) > 0 ||
-          other.closeRequested !== undefined
-        )
-      })
+const lastTab = (
+  state: State,
+  page: BrowsingContext.BrowsingContext,
+  contexts: ReadonlyArray<BrowsingContext.Info>
+): boolean =>
+  contexts.every((info) => {
+    if (info.context === page) return true
+    if (Windows.leavesTab(state, info.context)) return false
+    const other = state.navigables.get(info.context)
+    return other !== undefined && (
+      other.closing !== undefined ||
+      other.closePreparing === true ||
+      (other.promptPreparing ?? 0) > 0 ||
+      other.closeRequested !== undefined
     )
-  )
+  })
 
 const isFrameGone = (error: unknown): boolean =>
   Cleanup.sessionEnded(error) || (
@@ -657,12 +663,23 @@ const reclaimBlank = (state: State, navigable: NavigableEntry): Effect.Effect<vo
   return blank === undefined ? Effect.void : Effect.ignore(Cleanup.bounded(Windows.close(state, blank)))
 }
 
-const prepareClose = (state: State, navigable: NavigableEntry) => {
+const prepareClose = (
+  state: State,
+  navigable: NavigableEntry
+): Effect.Effect<void, Protocol.ProtocolError> => {
   const windows = Windows.of(state)
-  const addBlank = (last: boolean) =>
-    openBlank(state, navigable.bidi).pipe(
+  // Marks the page as adding its tab as it is called, so the decision and the mark are one step
+  const addBlank = (last: boolean) => {
+    const added = Deferred.makeUnsafe<void>()
+    windows.adding.set(navigable.bidi, added)
+    const done = () => {
+      if (windows.adding.get(navigable.bidi) === added) windows.adding.delete(navigable.bidi)
+      Deferred.doneUnsafe(added, Effect.void)
+    }
+    return openBlank(state, navigable.bidi).pipe(
       Effect.flatMap((created) => {
         if (navigable.removed) {
+          done()
           if (windows.ending) return Windows.close(state, created.context)
           const excess = Windows.idle(state, created.context)
           return Effect.forEach(excess, (blank) => Windows.close(state, blank), {
@@ -673,25 +690,39 @@ const prepareClose = (state: State, navigable: NavigableEntry) => {
         windows.pages.set(navigable.bidi, created.context)
         windows.added.add(navigable.bidi)
         if (last) windows.last.add(navigable.bidi)
+        done()
         return Effect.void
-      })
+      }),
+      Effect.ensuring(Effect.sync(done))
     )
+  }
   // A page alone in a window Strider opened leaves the window idle for the next page, kept by a blank tab, unless
   // Strider is disconnecting. Any other page, as a launched browser's first tab or an attached browser's, gets a
   // blank tab too when it is the browser's last tab: Firefox answers the close of its last tab with success and
   // keeps the tab, so its end would never come (the case is unspecified, w3c/webdriver-bidi#187). Its window is
-  // then idle, like one Strider opened. One close at a time decides, counts and adds its blank tab, on either path,
-  // so a page and a popup in its window closing together add one between them: a count after the page's blank tab
-  // sees it, and a count before it knows the page will add one (`lastTab`). The closes themselves aren't
-  // serialized across pages. A count or a blank tab that fails fails the close, which isn't sent
-  return Effect.suspend(() => {
+  // then idle, like one Strider opened. No close waits for another page's: a close decides and marks its page as
+  // adding a tab in one step (`adding`), so a page and a popup in its window closing together add one between them,
+  // since each sees the other's close or its mark (`lastTab`). The page's own close is sent once its tab exists. A
+  // count or a blank tab that fails fails the close, which isn't sent
+  const decide = (
+    count: ReadonlyArray<BrowsingContext.Info> | undefined
+  ): Effect.Effect<void, Protocol.ProtocolError> => {
     if (navigable.removed || windows.ending) return Effect.void
+    // Another close of the page is adding its tab: once it has, or has failed to, decide again
+    const adding = windows.adding.get(navigable.bidi)
+    if (adding !== undefined) return Effect.andThen(Deferred.await(adding), prepare)
     if (Windows.owes(state, navigable.bidi)) return addBlank(false)
     if (windows.pages.has(navigable.bidi)) return Effect.void
-    return lastTab(state, navigable.bidi).pipe(
-      Effect.flatMap((last) => last && !navigable.removed ? addBlank(true) : Effect.void)
-    )
-  }).pipe(windows.lock.withPermits(1))
+    if (count === undefined) {
+      return Effect.flatMap(
+        state.send(BrowsingContext.getTree({ maxDepth: 0 })),
+        ({ contexts }) => decide(contexts)
+      )
+    }
+    return lastTab(state, navigable.bidi, count) ? addBlank(true) : Effect.void
+  }
+  const prepare: Effect.Effect<void, Protocol.ProtocolError> = Effect.suspend(() => decide(undefined))
+  return prepare
 }
 
 export const closePage = Effect.fnUntraced(
