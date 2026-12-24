@@ -13,8 +13,9 @@ import * as Session from "../src/internal/cli/session.ts"
 
 const bin = new URL("../src/bin/strider.ts", import.meta.url).pathname
 
-// The command and its daemon, which inherits this, end by process.exit(), which can deadlock on Node's background
-// threads (nodejs/node#64274). Drop the flag once the pinned Node has the fix.
+// A failed command, and the daemon, which inherits this flag, end by process.exit(). As it ends, Node can deadlock
+// waiting for a thread still running a V8 background task (nodejs/node#64274), which the flag disables. Drop it once
+// the pinned Node has the fix.
 const singleThreaded = "--single-threaded"
 
 /** The real command, with its environment replaced; a real child process on the real filesystem. */
