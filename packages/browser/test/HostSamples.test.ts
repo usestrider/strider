@@ -142,6 +142,13 @@ describe.runIf(process.platform === "linux")("samples of the machine and the tes
     assert.strictEqual(tally.unreadable["/proc/<pid>/stat: EACCES"], tally.samples)
   })
 
+  it("counts a missing schedstat on the still-running test process", async () => {
+    fault.files.set(`/proc/${process.pid}/schedstat`, "ENOENT")
+    const { samples, tally } = await sampled(() => sleep(100))
+    assert.strictEqual(samples[0]!.processes[0]!.schedstat, "unreadable: ENOENT")
+    assert.strictEqual(tally.unreadable["/proc/<pid>/schedstat: ENOENT"], tally.samples)
+  })
+
   it("doesn't keep the process alive", () => {
     const module = fileURLToPath(new URL("./integration/hostSamples.ts", import.meta.url))
     const run = spawnSync(process.execPath, [
