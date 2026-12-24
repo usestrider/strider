@@ -343,6 +343,12 @@ describe("Evaluation argument reconstruction", () => {
     })
   }
 
+  it("names Date when the helper cannot serialize a date from another window without it", () => {
+    const helper = runInNewContext(Utility.source, { Date: undefined })
+    assert.strictEqual(helper.run(() => 42, [], [], "handle", false), 42)
+    assert.throws(() => helper.run(() => new Date(1234), [], [], "value", false), /Date/)
+  })
+
   it("runs, serializes and compiles staged functions where the page has no Map, Set or Promise", async () => {
     const [encoded, compiled, awaited] = runInNewContext(`(() => {
       for (const name of ["Map", "Set", "Promise"]) delete globalThis[name]
