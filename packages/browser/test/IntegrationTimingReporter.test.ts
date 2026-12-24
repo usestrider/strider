@@ -285,6 +285,36 @@ describe("Linux integration timing reporter", () => {
     assert.include(result.stdout, "timing probe shared fixture failed")
   }, 30_000)
 
+  it.runIf(process.platform === "linux")("stops sampling when aroundEach skips before the test body", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-timing-skip-"))
+    directories.push(directory)
+    const root = fileURLToPath(new URL("../../../", import.meta.url))
+    const config = path.join(directory, "vitest.config.mjs")
+    fs.writeFileSync(
+      config,
+      `export default ${
+        JSON.stringify({
+          root,
+          test: {
+            include: ["packages/browser/test/fixtures/failureTrace/skipSample.fixture.ts"],
+            runner: path.join(root, "packages/browser/test/integration/failureTraceRunner.ts"),
+            reporters: [[path.join(root, "packages/browser/test/integration/timingReporter.ts"), { directory }]]
+          }
+        })
+      }`
+    )
+    const cli = fileURLToPath(new URL("./vitest.mjs", import.meta.resolve("vitest/package.json")))
+    const result = spawnSync(process.execPath, [cli, "--run", "--config", config], {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 20_000
+    })
+    assert.strictEqual(result.status, 0, result.stderr + result.stdout)
+    const report = JSON.parse(fs.readFileSync(path.join(directory, "timings.json"), "utf8"))
+    assert.strictEqual(report.counts.skipped, 1)
+    assert.strictEqual(report.machineSamples.samples, 0)
+  }, 30_000)
+
   it("keeps a gracefully interrupted file incomplete and preserves received case timings", () => {
     const f = fixture({ group: "heavy", job: "firefox" })
     const m = moduleFixture("partial", 9999)

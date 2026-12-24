@@ -135,6 +135,13 @@ describe.runIf(process.platform === "linux")("samples of the machine and the tes
     assert.strictEqual(tally.unreadable["/proc/pressure/cpu: EACCES"], tally.samples)
   })
 
+  it("counts a denied process stat read even when it cannot build the tree", async () => {
+    fault.files.set(`/proc/${process.pid}/stat`, "EACCES")
+    const { samples, tally } = await sampled(() => sleep(100))
+    assert.isAbove(samples.length, 0)
+    assert.strictEqual(tally.unreadable["/proc/<pid>/stat: EACCES"], tally.samples)
+  })
+
   it("doesn't keep the process alive", () => {
     const module = fileURLToPath(new URL("./integration/hostSamples.ts", import.meta.url))
     const run = spawnSync(process.execPath, [
