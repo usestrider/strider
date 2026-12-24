@@ -3826,15 +3826,17 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       nameSource(context, element, "title")
       return title
     }
-    // An image input with nothing else to name it submits, so it's named as a submit input is, never by a placeholder
-    if (isHTML(element, "input") && element.type === "image") {
+    // An image input with nothing else to name it submits, so it's named as a submit input is, never by a
+    // placeholder. An empty value leaves it unnamed.
+    if (isHTML(element, "input") && element.type === "image" && !dom.hasAttribute(element, "value")) {
       nameSource(context, element, "native")
       if (inField(element)) context.contribution.fieldContent = true
       return "Submit"
     }
-    // Only a text field takes a placeholder: a non-empty placeholder attribute, even one of whitespace, without the
-    // line breaks HTML strips from it, then aria-placeholder
-    if (!typed(element)) return ""
+    // Only a text field with no label takes a placeholder, as Chromium names it, even when the label is empty: a
+    // non-empty placeholder attribute, even one of whitespace, without the line breaks HTML strips from it, then
+    // aria-placeholder
+    if (!typed(element) || labelsOf(element).length > 0) return ""
     const placeholder = (dom.getAttribute(element, "placeholder") ?? "").replace(/[\r\n]/g, "")
     if (placeholder !== "") return placeholder
     return hint.trim() !== "" ? hint : ""
@@ -3868,8 +3870,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   /**
    * The host language's name, as Chromium computes it: the text of the first native source that gives one, else
-   * `null`. A button-like or image input's value attribute and a table's caption end the computation there when
-   * present, even empty.
+   * `null`, which leaves the computation to go on to content and the title. A button-like or image input's value
+   * attribute ends it there when it isn't empty, even when it's only whitespace.
    */
   const nativeName = (element: Element, context: NameContext): string | null => {
     const given = (text: string): string | null => text.trim() === "" ? null : text
@@ -3881,16 +3883,17 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const image = isHTML(element, "input") && element.type === "image"
     if (image || buttonLikeInput(element)) {
       const alt = image ? given(dom.getAttribute(element, "alt") ?? "") : null
-      // A value attribute names the input whenever it's present, even blank; the defaults need it absent
+      // A value names the input unless it's empty, even when it's only whitespace; the defaults need the attribute
+      // absent
       const value = alt ?? (dom.hasAttribute(element, "value") ?
-        element.value :
+        element.value === "" ? null : element.value :
         element.type === "submit" ?
         "Submit" :
         element.type === "reset" ?
         "Reset" :
         null)
       if (value !== null && value.trim() !== "" && inField(element)) context.contribution.fieldContent = true
-      // An image input with none of these is named by its title, then "Submit", in the tooltip step
+      // An image input with none of these is named by its title in the tooltip step, then "Submit" without a value
       return value
     }
     if (isHTML(element, "img") || isHTML(element, "area")) {
@@ -3905,10 +3908,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     if (isHTML(element, "table")) {
       const caption = first("caption")
-      // A caption names its table even when it's empty; the obsolete summary attribute only a table without one
+      // The obsolete summary attribute names only a table without a caption, even an empty one
       return caption === undefined ?
         given(dom.getAttribute(element, "summary") ?? "") :
-        nameOfElement(caption, reference(context, caption))
+        given(nameOfElement(caption, reference(context, caption)))
     }
     if (dom.localName(element) === "figure") {
       const caption = first("figcaption")

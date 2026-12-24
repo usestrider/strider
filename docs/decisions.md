@@ -2523,15 +2523,18 @@ name typed with an ordinary space miss a `&nbsp;` the page author chose for layo
 
 ## Native names are the ones Chromium computes where the specifications and Playwright disagree
 
-An element's name from its host language, such as an input's label or value or a table's caption, follows HTML-AAM
-and Playwright where they agree, and where they disagree it is the name the pinned Chromium computes. That is the name
-the browser exposes to assistive technology, which is what a role query stands for. So a submit, reset, button, or
-image input is named by its label before its value; a `value` attribute names the input whenever it is present, even
-blank, and its default `Submit` or `Reset` applies only without one; and a table's caption names it even when empty,
-with its `summary` attribute only where there's no caption. A text field (a text, password, number, search, tel,
-email, or url input, or a `textarea`) with nothing else to name it is named by its `title`, then its `placeholder`,
-then its `aria-placeholder`, as HTML-AAM and Chromium name it, where Playwright reads no `aria-placeholder`; a native
-`input` keeps that order even with an explicit `textbox` role. Rich text editors go past this rule: accname and
+An element's name from its host language, such as an input's label or value or a table's caption, follows HTML-AAM and
+Playwright where they agree, and where they disagree it is the name the pinned Chromium computes. That is the name the
+browser exposes to assistive technology, which is what a role query stands for, and which `element.computedName` reads;
+the DevTools inspector's name isn't the reference, since it is empty whenever a source is present but empty. So a
+submit, reset, button, or image input is named by its label before its value; a `value` attribute names the input when
+it isn't empty, even when it's only whitespace, and an empty one leaves the input to its `title`; its default `Submit`
+or `Reset` applies only without the attribute; and a table is named by its non-empty caption, or else its `title`, with
+its `summary` attribute only where there's no `caption` element. A text field (a text, password, number, search, tel,
+email, or url input, or a `textarea`) with nothing else to name it is named by its `title`, then its `placeholder`, then
+its `aria-placeholder`, as HTML-AAM and Chromium name it, where Playwright reads no `aria-placeholder`; a native `input`
+keeps that order even with an explicit `textbox` role. A field with a label, even an empty one, takes neither
+placeholder, as Chromium names it, while its `title` still names it. Rich text editors go past this rule: accname and
 Playwright agree on giving an editor no name from `aria-placeholder`, but an element other than an `input` or
 `textarea` with a `textbox` or `searchbox` role, or made editable by its own `contenteditable` attribute
 (`contenteditable="false"` makes none), is named by its `aria-placeholder` before its content and its `title`, even
