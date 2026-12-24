@@ -1323,7 +1323,8 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
     options?: ScreenshotOptions | undefined
   ): Effect.Effect<Uint8Array, PageError | Target.TargetGone | Deadline.Timeout>
   /**
-   * The page printed as PDF. `Unsupported` on WebKit, which has no print-to-PDF (`pdf`).
+   * The page printed as PDF. `Unsupported` on WebKit, which has no print-to-PDF (`pdf`). On Chromium, prints of one
+   * page run one at a time, so a print waits, within its deadline, for the one before it.
    *
    * **Example** (Saving an invoice as an A4 PDF)
    *
@@ -1346,7 +1347,8 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
   /**
    * The page printed as PDF, as a stream of its bytes, for a document too large to hold in memory at once. It takes
    * `pdf`'s options. The print runs under the deadline in force; the chunks are read as the stream is pulled, and
-   * what the browser holds of the document is released when the stream ends, fails, or is interrupted.
+   * what the browser holds of the document is released when the stream ends, fails, or is interrupted. On Chromium,
+   * prints of one page run one at a time, `pdf`'s included.
    * `Unsupported` on WebKit, which has no print-to-PDF (`pdf`).
    *
    * **Gotchas**
@@ -1976,17 +1978,16 @@ export interface Page extends ReadonlyPage {
    *
    * **Gotchas**
    *
-   * The same as `UserContext.observeWebSockets`: sockets already open, saved constructors, `WebSocketStream`,
-   * shared and service workers, EventSource, and mocked sockets aren't reported, and frames are messages, not wire
-   * frames. Each socket's messages are held to 256, or 4 MiB, not yet taken, past which its `frames` fail with
-   * `EventOverflow`. In each document, socket creations, opens, errors and closes are held to 1024 not yet taken;
-   * past that, nothing more of the document is reported until it ends, and the `NetworkConnection` subscriptions on
-   * this page or its context whose `kind` and `observedBy` allow a script's WebSocket, whatever their `url`, fail
-   * with `EventOverflow`, as do those subscribed later, until the document ends. The registration's reports are held
-   * to 4096 waiting; past that, the document of a report refused is treated the same way, until it ends or the
-   * registration is removed.
-   * Removing it ends the connections it reported that are still open: their `frames` end, and `closed` gives
-   * `NetworkConnectionUnobserved`.
+   * The same as `UserContext.observeWebSockets`: sockets already open, saved constructors, `WebSocketStream`, shared
+   * and service workers, EventSource, and mocked sockets aren't reported, and frames are messages, not wire frames.
+   * Each socket's messages are held to 256, or 4 MiB, not yet taken, past which its `frames` fail with `EventOverflow`.
+   * In each document, socket creations, opens, errors and closes are held to 1024 not yet taken; past that, nothing
+   * more of the document is reported until it ends, and the `NetworkConnection` subscriptions on this page or its
+   * context whose `kind` and `observedBy` allow a script's WebSocket, whatever their `url`, streams and `next` waits
+   * alike, fail with `EventOverflow`, as do those subscribed later, until the document ends or the registration is
+   * removed. The registration's reports are held to 4096 waiting; past that, the document of a report refused is
+   * treated the same way, until it ends or the registration is removed. Removing it ends the connections it reported
+   * that are still open: their `frames` end, and `closed` gives `NetworkConnectionUnobserved`.
    *
    * **Example** (Counting the messages a page receives)
    *

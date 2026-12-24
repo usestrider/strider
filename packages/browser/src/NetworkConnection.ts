@@ -259,6 +259,14 @@ export interface Filter {
  * Subscribes to connections and returns the wait: an effect whose value is the first match, the same each time it
  * runs.
  *
+ * **Details**
+ *
+ * The wait fails at once, once it has checked the connections that arrived before, with `EventOverflow`, whose `lostBy`
+ * is `"source"`, when a page script watching WebSockets loses reports that the filter could have taken
+ * (`Page.observeWebSockets`), and so does one made while that lasts: the connection waited for may be among them, so a
+ * later one might not be the first match. A match from before the loss still wins. A filter that allows no script's
+ * WebSocket, `observedBy: "browser"` or `kind: "eventSource"`, isn't affected.
+ *
  * **Example** (Waiting for a product page's live stock updates)
  *
  * ```ts import.meta.vitest
@@ -285,7 +293,7 @@ export const next = <PE = never, PR = never>(
   filter?: Filter | undefined,
   where?: Subscription.Where<NetworkConnection, PE, PR> | undefined
 ): Effect.Effect<
-  Effect.Effect<NetworkConnection, PE | Target.TargetGone | Deadline.Timeout>,
+  Effect.Effect<NetworkConnection, PE | Subscription.EventOverflow | Target.TargetGone | Deadline.Timeout>,
   Subscription.SubscriptionError,
   Scope.Scope | PR
 > => NetworkConnectionImpl.next(target, filter, where)

@@ -1280,12 +1280,12 @@ when requested rather than introducing separate name strings or speculative opti
 
 An event being published is not a completed match: delivery can load and decode a response body or wait for a
 navigation, and a caller predicate can reject it or still be running. A one-shot wait commits exactly one outcome:
-completed delivery accepted by its predicate, delivery/predicate failure, its registration-time deadline, target
-end, or acquiring-scope cancellation. Entries queued before target end, while none is being delivered, are still the
-wait's: the queue ends after them, so the worker delivers and checks them first and fails the wait with
-`TargetGone` only once it is empty. A delivery or predicate already running when the target ends may be blocked on
-it, so then target end commits `TargetGone` in the channel's end path.
-A channel that already ended commits that failure at registration.
+completed delivery accepted by its predicate, delivery/predicate failure, its registration-time deadline, target end,
+loss of events by its source, or acquiring-scope cancellation. A delivery or predicate already running when the target
+ends may be blocked on it, so then the wait fails with `TargetGone` at once, committed in the channel's end path.
+Otherwise it first checks what is queued, since the queue ends after it: a match wins, and with none the wait fails with
+`EventOverflow` if its source lost events before the end, and with `TargetGone` if not.
+A channel that already ended commits `TargetGone` at registration.
 Scope cancellation commits before stopping workers; completed results, errors, and timeouts remain latched.
 
 The model's end path only commits immutable terminal data and signals the waiter; it runs no delivery, predicate,
@@ -2427,6 +2427,11 @@ frames and keeps the handshake entries with no messages. Rejected: matching ambi
 arrival order, which can silently attribute one socket's messages to another handshake when connections and handshakes
 interleave or an earlier socket was missed.
 
+When the script loses reports, a `NetworkConnection.next` that could have taken one fails at once, once it has
+checked the connections that arrived before, with `EventOverflow`, as a stream does, since a later connection might not
+be the first match; waiting out the deadline for a `Timeout` with a hint was rejected, because nothing can complete the
+wait and the caller loses the whole budget to learn less.
+
 ## Existing-context storage replacement
 
 Native protocols cannot enumerate closed origins across backends, so every context the connection controls records
@@ -2591,6 +2596,23 @@ the editing command alone, which would leave a Firefox page's `beforeinput` hand
 editor would get nothing from `fill`; typing each character as a key, which sends key events `insertText` promises
 not to, loses the text when a page cancels a `keydown`, and runs a `beforeinput` handler once per character; and
 refusing `insertText` on those backends, which breaks callers for a gap Strider can fill.
+
+A `fill` with text checks that it went in, since no backend's answer says: CDP's command answers the same wherever the
+text went, and WebKit's editing command answers `true` when a `beforeinput` handler left it nowhere to go. It fails only
+when the element is unchanged and doesn't already hold the text, the focus is nowhere that takes text, and the page
+didn't cancel `beforeinput` (on Chromium, also with no `input` event, which WebKit fires either way). On Chromium a
+passive watch knows the insertion by its own `beforeinput`, on whatever element it arrives, since the text goes where
+the focus is, and reports its `input`, or a `beforeinput` the page canceled, through the binding a pointer guard reports
+its verdict through. A canceled insertion can't wait for the question, which Chromium holds while a navigation is
+pending. A fill that has that report once its insertion is answered sends nothing more; one without it asks what became
+of the text, as a working fill does where the report follows the reply. Rejected: documenting the difference, which
+leaves a script carrying on with an unfilled field; filling again, since the page may already have handled the input;
+failing on an unchanged element alone, which would fail `maxlength="0"` and editors that write the text later; and
+holding the question back for the report, which adds a wait that guesses and saved no measurable time. A Chromium page's
+earlier listener can stop `beforeinput` before the watch sees it, so a script of Strider's listens in each new document
+ahead of the page's. Where it didn't run first, as in a document already open at attach or rewritten by
+`document.open()`, an unseen cancellation that also leaves the element unable to take text still fails. Rejected:
+failing only after a seen `beforeinput`, which would pass a field replaced as it takes focus.
 
 ## A headless launch states a fine pointer with hover
 

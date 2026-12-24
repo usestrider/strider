@@ -58,15 +58,6 @@ const fixture = Effect.fnUntraced(function*(html: (origin: string) => string) {
   return { url: fixtureUrl(served.origin, html(served.origin)), origin: served.origin }
 })
 
-/**
- * Whether a fill into a target that takes no text by the time of the insertion fails as inserting nothing: where
- * Strider runs the page's editing command, which answers so (Firefox and stock WebKit). CDP's command answers nothing.
- */
-const failsUninserted = (locator: Locator.Locator) => {
-  assert(locator instanceof LocatorImpl)
-  return locator.owner.runtime.model.adapter.textInsertion !== "native"
-}
-
 /** The failure of an input action whose target didn't keep the focus, before anything was sent. */
 const isFocusMiss = (failure: unknown) =>
   Locator.isLocatorError(failure) && failure.reason._tag === "WrongElement" &&
@@ -3771,19 +3762,13 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   assert.strictEqual(yield* page.locator("#before").readText, "old|focus;")
                 } else {
                   // Skipping actionability does not bypass the browser's native typing restrictions: a disabled
-                  // input can't keep the focus, and a read-only one takes no text, which only an editing command
-                  // that answers says
-                  const uninserted = property === "readOnly" && failsUninserted(page.locator("#field"))
-                  assert.deepStrictEqual(state, {
-                    result: property === "disabled" || uninserted ? "Failure" : "Success",
-                    value: "old",
-                    events: "focus;"
-                  })
-                  if (property === "disabled") {
-                    assert(result._tag === "Failure" && isFocusMiss(result.failure), String(result))
-                  } else if (uninserted) {
-                    assert(result._tag === "Failure" && isUninserted(result.failure), String(result))
-                  }
+                  // input can't keep the focus, and a read-only one takes no text
+                  assert.deepStrictEqual(state, { result: "Failure", value: "old", events: "focus;" })
+                  assert(result._tag === "Failure")
+                  assert(
+                    property === "disabled" ? isFocusMiss(result.failure) : isUninserted(result.failure),
+                    String(result)
+                  )
                 }
               }))
             }), timeout)
@@ -3825,19 +3810,15 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                     value: kind === "type checkbox" ? yield* field.readValue : yield* field.readText,
                     events: yield* page.locator("#events").readText
                   }
-                  if (!editable && kind === "contenteditable off") {
-                    // The element is no longer focusable: Chromium has moved the focus off it before the check,
-                    // and Firefox and stock WebKit haven't, whose editing command then answers that it inserted
-                    // nothing
+                  assert(result._tag === "Failure", String(result))
+                  if (!editable) {
+                    // A contenteditable that is off is no longer focusable: Chromium has moved the focus off it
+                    // before the check, and Firefox and stock WebKit haven't
                     assert(
-                      result._tag === "Failure" &&
-                        (failsUninserted(field) ? isUninserted(result.failure) : isFocusMiss(result.failure)),
+                      isUninserted(result.failure) ||
+                        (kind === "contenteditable off" && isFocusMiss(result.failure)),
                       String(result)
                     )
-                  } else {
-                    const uninserted = !editable && failsUninserted(field)
-                    assert.strictEqual(result._tag, editable || uninserted ? "Failure" : "Success")
-                    if (uninserted) assert(result._tag === "Failure" && isUninserted(result.failure), String(result))
                   }
                   assert.deepStrictEqual(
                     state,
@@ -4955,7 +4936,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
 
       it.effect(
         "fill fails when the element stops taking text before the text is inserted",
-        (context) =>
+        () =>
           Effect.scoped(Effect.gen(function*() {
             const { url } = yield* fixture(() =>
               `<button id="away">away</button><div id="edit" contenteditable onbeforeinput="this.contentEditable = 'false'; getSelection().removeAllRanges(); document.getElementById('away').focus()">old</div>`
@@ -4963,16 +4944,368 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const page = yield* newPage
             yield* page.goto(url)
             const edit = page.locator("#edit")
-            assert(edit instanceof LocatorImpl)
-            // Only where Strider dispatches the beforeinput itself does the handler run before the editing command,
-            // which then answers that it inserted nothing; the protocol's own command answers nothing of the kind
-            if (edit.owner.runtime.model.adapter.textInsertion !== "beforeInputAndEditingCommand") {
-              context.skip("The browser's command dispatches beforeinput itself")
-            }
             const error = yield* edit.fill("new").pipe(Effect.flip)
-            assert(Locator.isLocatorError(error) && error.reason._tag === "BackendFailure", String(error))
-            assert.strictEqual(error.reason.method, "insertText")
+            assert(isUninserted(error), String(error))
             assert.strictEqual(yield* edit.readText, "old")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fill fails when a nested control takes an unrelated edit and the editor locks",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name !== "Chromium") context.skip("Only a native insertion is watched before dispatch")
+            const { url } = yield* fixture(() =>
+              `<div id="field" contenteditable onfocus="queueMicrotask(() => {
+                other.focus()
+                document.execCommand('insertText', false, 'other')
+                other.readOnly = true; other.blur()
+                this.contentEditable = 'false'
+              })">old<input id="other"></div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const field = page.locator("#field")
+            const result = yield* field.fill("new").pipe(Effect.result)
+            assert.strictEqual(yield* field.readText, "old")
+            assert.strictEqual(yield* page.locator("#other").readValue, "other")
+            assert(result._tag === "Failure")
+            assert(isUninserted(result.failure), String(result.failure))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fill fails when its beforeinput handler edits another field and then locks its own",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name !== "Chromium") context.skip("Only a native insertion is watched before dispatch")
+            const { url } = yield* fixture(() =>
+              `<input id="field" value="old" onbeforeinput="if (event.data === 'new') {
+                other.focus()
+                document.execCommand('insertText', false, 'other')
+                other.readOnly = true; other.blur()
+                this.readOnly = true
+              }"><input id="other">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const field = page.locator("#field")
+            const result = yield* field.fill("new").pipe(Effect.result)
+            assert.strictEqual(yield* field.readValue, "old")
+            assert.strictEqual(yield* page.locator("#other").readValue, "other")
+            assert(result._tag === "Failure")
+            assert(isUninserted(result.failure), String(result.failure))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fill recognizes a canceled beforeinput from the field's new editing host",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name !== "Chromium") context.skip("Only a native insertion is watched before dispatch")
+            const { url } = yield* fixture(() =>
+              `<div id="root" contenteditable onbeforeinput="
+                event.preventDefault()
+                this.contentEditable = field.contentEditable = 'false'
+                this.blur()
+                window.addEventListener('commit', () => { field.textContent = event.data })
+              "></div><div id="field" contenteditable onfocus="queueMicrotask(() => {
+                root.moveBefore(this, null)
+                root.focus()
+                getSelection().selectAllChildren(this)
+              })">old</div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const field = page.locator("#field")
+            const result = yield* field.fill("new").pipe(Effect.result)
+            yield* page.evaluateInMainWorld(() => window.dispatchEvent(new Event("commit")))
+            assert.strictEqual(yield* field.readText, "new")
+            assert(result._tag === "Success", result._tag === "Failure" ? String(result.failure) : "")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fill recognizes a canceled beforeinput after focus moves the field into a closed shadow root",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name !== "Chromium") context.skip("Only a native insertion is watched before dispatch")
+            const { url } = yield* fixture(() =>
+              `<div id="root"></div><input id="field"><output></output><script>
+                const shadow = root.attachShadow({ mode: "closed" })
+                const input = document.querySelector("input")
+                input.addEventListener("focus", () => queueMicrotask(() => {
+                  shadow.appendChild(input)
+                  input.focus()
+                }), { once: true })
+                input.addEventListener("beforeinput", event => {
+                  event.preventDefault()
+                  input.readOnly = true
+                  input.blur()
+                  window.addEventListener("commit", () => {
+                    input.value = event.data
+                    document.querySelector("output").textContent = input.value
+                  })
+                })
+              </script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const result = yield* page.locator("#field").fill("new").pipe(Effect.result)
+            yield* page.evaluateInMainWorld(() => window.dispatchEvent(new Event("commit")))
+            assert.strictEqual(yield* page.locator("output").readText, "new")
+            assert(result._tag === "Success", result._tag === "Failure" ? String(result.failure) : "")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fill recognizes a canceled beforeinput when Chromium replaces a lone surrogate",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name !== "Chromium") context.skip("Only a native insertion is matched by its event data")
+            const { url } = yield* fixture(() =>
+              `<input value="old" onbeforeinput="event.preventDefault(); this.readOnly = true; this.blur()
+                window.addEventListener('commit', () => { this.value = event.data })">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const field = page.locator("input")
+            const result = yield* field.fill("a\uD800b").pipe(Effect.result)
+            yield* page.evaluateInMainWorld(() => window.dispatchEvent(new Event("commit")))
+            assert.strictEqual(yield* field.readValue, "a\uFFFDb")
+            assert(result._tag === "Success", result._tag === "Failure" ? String(result.failure) : "")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fill succeeds when an earlier window listener takes over beforeinput and writes later",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="field" value="old"><script>
+              window.addEventListener("beforeinput", event => {
+                event.preventDefault()
+                event.stopImmediatePropagation()
+                const field = event.target
+                field.readOnly = true
+                field.blur()
+                window.addEventListener("commit", () => { field.value = event.data })
+              }, true)
+            </script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const field = page.locator("#field")
+            const result = yield* field.fill("new").pipe(Effect.result)
+            yield* page.evaluateInMainWorld(() => window.dispatchEvent(new Event("commit")))
+            assert.strictEqual(yield* field.readValue, "new")
+            assert(result._tag === "Success", result._tag === "Failure" ? String(result.failure) : "")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fill fails when a focus handler edits a different field and leaves nowhere for the text",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="other"><input id="field" value="old" onfocus="queueMicrotask(() => {
+                other.focus()
+                document.execCommand('insertText', false, 'other')
+                other.readOnly = true; other.blur()
+                this.readOnly = true
+              })">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const field = page.locator("#field")
+            const result = yield* field.fill("new").pipe(Effect.result)
+            assert.strictEqual(yield* field.readValue, "old")
+            assert.strictEqual(yield* page.locator("#other").readValue, "other")
+            assert(result._tag === "Failure")
+            assert(isUninserted(result.failure), String(result.failure))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fill fails when the field is made read-only as it takes focus",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="field" value="old" onfocus="queueMicrotask(() => { this.readOnly = true })">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const error = yield* page.locator("#field").fill("new").pipe(Effect.flip)
+            assert(isUninserted(error), String(error))
+            assert.strictEqual(yield* page.locator("#field").readValue, "old")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fill fails when a field in a cross-site frame is replaced as it takes focus",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const inner = fixtureUrl(
+              crossSite,
+              `<input id="field" value="old" onfocus="queueMicrotask(() => { this.replaceWith(this.cloneNode()) })">`
+            )
+            const page = yield* newPage
+            yield* page.goto(fixtureUrl(origin, `<iframe id="frame" src="${inner}"></iframe>`))
+            const field = page.frame(page.locator("#frame")).locator("#field")
+            const error = yield* field.fill("new").pipe(Effect.flip)
+            assert(isUninserted(error), String(error))
+            assert.strictEqual(yield* field.readValue, "old")
+          })),
+        timeout
+      )
+
+      const leftWatch = (when: "during" | "after" | "rejected") => (context: { skip: (note: string) => void }) =>
+        Effect.scoped(Effect.gen(function*() {
+          // By name, before a page: no capability says which backend inserts natively
+          if (name !== "Chromium") context.skip("Only a native insertion is watched")
+          const { url } = yield* fixture(() =>
+            when === "rejected" ? `<input id="field" maxlength="0">` : `<input id="field" value="old">`
+          )
+          const page = yield* newPage
+          yield* page.goto(url)
+          const field = page.locator("#field")
+          assert(field instanceof LocatorImpl)
+          const adapter = field.owner.runtime.model.adapter
+          const { dispatchInput, evaluate } = adapter
+          const reached = yield* Deferred.make<void>()
+          const removed = yield* Deferred.make<void>()
+          const arrive = yield* Deferred.make<void>()
+          const armed = yield* Deferred.make<void>()
+          let rejected = false
+          let arming: Parameters<typeof evaluate> | undefined
+          let token = ""
+          const restore = Effect.sync(() => void Object.assign(adapter, { dispatchInput, evaluate }))
+          yield* Effect.addFinalizer(() => restore)
+          const held: typeof evaluate = (realm, call) => {
+            const argument = call.arguments[0]
+            const request = argument?._tag === "Value" && argument.value.type === "string"
+              ? argument.value.value
+              : ""
+            const watched = /"watch":\{"token":"([^"]+)"/.exec(request)
+            if (watched !== null) {
+              token = watched[1]!
+              arming = [realm, call]
+              if (when === "during") {
+                // The round reaches the page only after the fill is gone and its removal has been answered
+                const late = Deferred.await(arrive).pipe(
+                  Effect.andThen(evaluate(realm, call)),
+                  Effect.ensuring(Deferred.succeed(armed, undefined))
+                )
+                return Effect.forkDetach(late).pipe(
+                  Effect.andThen(Deferred.succeed(reached, undefined)),
+                  Effect.andThen(Effect.never)
+                )
+              }
+            }
+            if (when === "rejected" && request.includes(`"op":"insertionRead"`) && !rejected) {
+              rejected = true
+              return Effect.fail(
+                new Adapter.AdapterError({
+                  reason: new Reason.BackendFailure({
+                    kind: "Rejected",
+                    method: "evaluate",
+                    hint: "test rejection"
+                  })
+                })
+              )
+            }
+            const answer = evaluate(realm, call)
+            return request.includes(`"op":"insertionRead"`)
+              ? answer.pipe(Effect.ensuring(Deferred.succeed(removed, undefined)))
+              : answer
+          }
+          const unsent: typeof dispatchInput = () =>
+            Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never))
+          Object.assign(adapter, { evaluate: held, dispatchInput: when === "after" ? unsent : dispatchInput })
+          if (when === "rejected") {
+            yield* field.fill("new")
+            assert.isTrue(rejected)
+          } else {
+            const fill = yield* field.fill("new").pipe(Effect.forkScoped)
+            yield* Deferred.await(reached)
+            yield* Fiber.interrupt(fill)
+            yield* Deferred.await(removed)
+          }
+          if (when === "during") {
+            yield* Deferred.succeed(arrive, undefined)
+            yield* Deferred.await(armed)
+          }
+          yield* restore
+          // A watch still on the field would now answer that nothing went in
+          yield* field.evaluate((element) => element.remove())
+          const [realm, call] = arming!
+          const answer = yield* evaluate(realm, {
+            ...call,
+            arguments: [{
+              _tag: "Value",
+              value: { type: "string", value: JSON.stringify({ op: "insertionRead", watch: token }) }
+            }]
+          })
+          assert(answer._tag === "Value" && answer.value.type === "string", answer._tag)
+          assert.deepStrictEqual(JSON.parse(answer.value.value), { _tag: "Insertion", nothing: false })
+        }))
+
+      it.effect(
+        "a fill interrupted during the round that watches its field leaves no watch",
+        leftWatch("during"),
+        timeout
+      )
+      it.effect(
+        "a fill interrupted after the round that watches its field leaves no watch",
+        leftWatch("after"),
+        timeout
+      )
+      it.effect("a fill whose first watch read is rejected leaves no watch", leftWatch("rejected"), timeout)
+
+      it.effect(
+        "fill succeeds on a field adopted from another document that locks itself once the text is in",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe id="source" srcdoc='<input id="field" value="old">'></iframe><script>
+            addEventListener("load", () => {
+              const field = document.adoptNode(source.contentDocument.getElementById("field"))
+              field.oninput = () => { field.readOnly = true; field.blur() }
+              document.body.append(field)
+            })</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const field = page.locator("#field")
+            yield* field.fill("new")
+            yield* field.pipe(Expect.toHaveValue("new"))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fill succeeds where the page takes the text over or the field keeps it out",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="canceled" value="old" onbeforeinput="event.preventDefault(); this.readOnly = true; this.blur(); const data = event.data; setTimeout(() => { this.value = data }, 100)"><input id="full" value="" maxlength="0">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            for (const [field, expected] of [["#canceled", "new"], ["#full", ""]] as const) {
+              yield* page.locator(field).fill("new")
+              yield* page.locator(field).pipe(Expect.toHaveValue(expected))
+            }
           })),
         timeout
       )

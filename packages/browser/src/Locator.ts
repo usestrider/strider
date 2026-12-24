@@ -2131,11 +2131,17 @@ export interface Locator extends ReadonlyLocator {
    *   one whose check was turned off, or one whose focus handler moved the focus elsewhere, even out of its frame, the
    *   fill fails with `WrongElement` and sends nothing, so no other field gets the text. A zero-size element keeps
    *   the focus, so with the `visible` check off it is filled.
-   * - On Firefox and stock WebKit, which insert with the page's editing command, a fill fails with
-   *   `BackendFailure` (`method: "insertText"`) when that command reports that it inserted nothing. A canceled
-   *   `beforeinput` isn't a failure while the page stays open. The check has limits: Chromium's command reports nothing, and stock WebKit's
-   *   can report an insertion into an element that took none, as one a `beforeinput` handler made uneditable, so
-   *   there such a fill succeeds with the element unchanged.
+   * - A fill with text fails with `BackendFailure` (`method: "insertText"`) when none of it went in because the
+   *   element stopped taking text first, as when the page replaces it or makes it read-only as it takes focus: the
+   *   element is unchanged, the focus is nowhere that takes text, and the page didn't cancel `beforeinput`.
+   *   A field that keeps the focus and refuses the text, as with `maxlength="0"`, isn't a failure. Where the page
+   *   moves the focus to another field before the text is inserted, the text goes into that field and the fill
+   *   succeeds. On Firefox and stock WebKit, whose text the page's editing command inserts, a fill also fails when
+   *   that command reports that it inserted nothing.
+   * - On Chromium, a page's canceled `beforeinput` goes unseen when an earlier window listener stops it in a
+   *   document where Strider couldn't listen first: one already open when Strider attached, a new page's or popup's
+   *   first blank document, or one `document.open()` rewrote, as `Page.setContent` does. Where that handler also
+   *   leaves the element unable to take text, to write the text itself later, the fill fails.
    * - On stock WebKit, for a guarded fill (a non-input, non-textarea element in a `designMode` document) in an
    *   unbootstrapped initial document (such as an initial `window.open()` popup before navigation) that already has
    *   undo history, if earlier capture listeners hide both `beforeinput` and `input` via a saved or

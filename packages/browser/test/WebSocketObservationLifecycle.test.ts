@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest"
-import { Browser, Target } from "@usestrider/browser"
+import { Browser, Deadline, NetworkConnection, Subscription, Target } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -215,5 +215,30 @@ it.effect("keeps lifecycle loss visible to later subscribers when a report fails
       const result = yield* Effect.exit(later)
       assert.isTrue(Exit.isFailure(result))
       assert.strictEqual(Option.getOrThrow(Exit.findErrorOption(result))._tag, "EventOverflow")
+    })
+  ))
+
+it.effect("fails a connection wait, waiting or made later, when its script stops reporting", () =>
+  harness((getBridge) =>
+    Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      yield* context.observeWebSockets({ implementation: "script" })
+      const live = yield* NetworkConnection.next(context).pipe(Deadline.within("5 seconds"))
+      const realm = Target.RealmId.make("observation-realm")
+      assert.isTrue(
+        getBridge().receive(
+          realm,
+          Effect.succeed(JSON.stringify({ type: "observerOverflow", id: "observed-1025" })),
+          { _tag: "Worker", realm },
+          { isAlive: () => true }
+        )
+      )
+      const lost = (error: unknown) => {
+        assert(Subscription.isEventOverflow(error), `expected EventOverflow, got ${String(error)}`)
+        assert.strictEqual(error.lostBy, "source")
+      }
+      lost(yield* Effect.flip(live))
+      const later = yield* NetworkConnection.next(context).pipe(Deadline.within("5 seconds"))
+      lost(yield* Effect.flip(later))
     })
   ))
