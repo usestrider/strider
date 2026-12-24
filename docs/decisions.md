@@ -1280,12 +1280,12 @@ when requested rather than introducing separate name strings or speculative opti
 
 An event being published is not a completed match: delivery can load and decode a response body or wait for a
 navigation, and a caller predicate can reject it or still be running. A one-shot wait commits exactly one outcome:
-completed delivery accepted by its predicate, delivery/predicate failure, its registration-time deadline, target
-end, or acquiring-scope cancellation. Entries queued before target end, while none is being delivered, are still the
-wait's: the queue ends after them, so the worker delivers and checks them first and fails the wait with
-`TargetGone` only once it is empty. A delivery or predicate already running when the target ends may be blocked on
-it, so then target end commits `TargetGone` in the channel's end path.
-A channel that already ended commits that failure at registration.
+completed delivery accepted by its predicate, delivery/predicate failure, its registration-time deadline, target end,
+loss of events by its source, or acquiring-scope cancellation. A delivery or predicate already running when the target
+ends may be blocked on it, so then the wait fails with `TargetGone` at once, committed in the channel's end path.
+Otherwise it first checks what is queued, since the queue ends after it: a match wins, and with none the wait fails with
+`EventOverflow` if its source lost events before the end, and with `TargetGone` if not.
+A channel that already ended commits `TargetGone` at registration.
 Scope cancellation commits before stopping workers; completed results, errors, and timeouts remain latched.
 
 The model's end path only commits immutable terminal data and signals the waiter; it runs no delivery, predicate,
@@ -2427,6 +2427,11 @@ frames and keeps the handshake entries with no messages. Rejected: matching ambi
 arrival order, which can silently attribute one socket's messages to another handshake when connections and handshakes
 interleave or an earlier socket was missed.
 
+When the script loses reports, a `NetworkConnection.next` that could have taken one fails at once, once it has
+checked the connections that arrived before, with `EventOverflow`, as a stream does, since a later connection might not
+be the first match; waiting out the deadline for a `Timeout` with a hint was rejected, because nothing can complete the
+wait and the caller loses the whole budget to learn less.
+
 ## Existing-context storage replacement
 
 Native protocols cannot enumerate closed origins across backends, so every context the connection controls records
@@ -2513,25 +2518,31 @@ the page declares with `<link rel="icon">` at another URL stays a request.
 
 When an element is named from its content, a descendant in that content contributes only if its role allows it: the
 roles always named from content, no role, and the structural roles w3c/aria#1821 lists, such as `generic`, `list`,
-`paragraph`, and `table`. Inside an `aria-labelledby` target or a native label, every descendant counts. Chromium,
-Firefox, and Playwright compute names this way, so a nested tree item's group or a heading's `alert` adds nothing.
-Names keep U+00A0 as accname's flat string does, while name matching collapses whitespace on both sides and folds it
-into a space, as Playwright's role selector does. Snapshot names fold it too, as Playwright's aria snapshot does: a
-snapshot is text to read and diff, where a non-breaking space can't be seen. Rejected: recursing into every child,
-which gave names no browser reports, and exact matches that tell a non-breaking space from a space, which would make a
-name typed with an ordinary space miss a `&nbsp;` the page author chose for layout.
+`paragraph`, and `table`. Inside an `aria-labelledby` or `aria-describedby` target or a native label, legend, or caption,
+every descendant counts. A `table` with a `caption` element is the exception, as in Chromium: it gives its content only
+when the innermost of those traversals is an ARIA reference, so not through a native label inside one, unless its role
+is `none` or `presentation`. Chromium, Firefox, and Playwright compute names this way, so a nested tree item's group or a
+heading's `alert` adds nothing. Names keep U+00A0 as accname's flat string does, while name matching collapses
+whitespace on both sides and folds it into a space, as Playwright's role selector does. Snapshot names fold it too, as
+Playwright's aria snapshot does: a snapshot is text to read and diff, where a non-breaking space can't be seen.
+Rejected: recursing into every child, which gave names no browser reports, and exact matches that tell a non-breaking
+space from a space, which would make a name typed with an ordinary space miss a `&nbsp;` the page author chose for
+layout.
 
 ## Native names are the ones Chromium computes where the specifications and Playwright disagree
 
-An element's name from its host language, such as an input's label or value or a table's caption, follows HTML-AAM
-and Playwright where they agree, and where they disagree it is the name the pinned Chromium computes. That is the name
-the browser exposes to assistive technology, which is what a role query stands for. So a submit, reset, button, or
-image input is named by its label before its value; a `value` attribute names the input whenever it is present, even
-blank, and its default `Submit` or `Reset` applies only without one; and a table's caption names it even when empty,
-with its `summary` attribute only where there's no caption. A text field (a text, password, number, search, tel,
-email, or url input, or a `textarea`) with nothing else to name it is named by its `title`, then its `placeholder`,
-then its `aria-placeholder`, as HTML-AAM and Chromium name it, where Playwright reads no `aria-placeholder`; a native
-`input` keeps that order even with an explicit `textbox` role. Rich text editors go past this rule: accname and
+An element's name from its host language, such as an input's label or value or a table's caption, follows HTML-AAM and
+Playwright where they agree, and where they disagree it is the name the pinned Chromium computes. That is the name the
+browser exposes to assistive technology, which is what a role query stands for, and which `element.computedName` reads;
+the DevTools inspector's name isn't the reference, since it is empty whenever a source is present but empty. So a
+submit, reset, button, or image input is named by its label before its value; a `value` attribute names the input when
+it isn't empty, even when it's only whitespace, and an empty one leaves the input to its `title`; its default `Submit`
+or `Reset` applies only without the attribute; and a table is named by its non-empty caption, or else its `title`, with
+its `summary` attribute only where there's no `caption` element. A text field (a text, password, number, search, tel,
+email, or url input, or a `textarea`) with nothing else to name it is named by its `title`, then its `placeholder`, then
+its `aria-placeholder`, as HTML-AAM and Chromium name it, where Playwright reads no `aria-placeholder`; a native `input`
+keeps that order even with an explicit `textbox` role. A field with a label, even an empty one, takes neither
+placeholder, as Chromium names it, while its `title` still names it. Rich text editors go past this rule: accname and
 Playwright agree on giving an editor no name from `aria-placeholder`, but an element other than an `input` or
 `textarea` with a `textbox` or `searchbox` role, or made editable by its own `contenteditable` attribute
 (`contenteditable="false"` makes none), is named by its `aria-placeholder` before its content and its `title`, even
@@ -2585,6 +2596,23 @@ the editing command alone, which would leave a Firefox page's `beforeinput` hand
 editor would get nothing from `fill`; typing each character as a key, which sends key events `insertText` promises
 not to, loses the text when a page cancels a `keydown`, and runs a `beforeinput` handler once per character; and
 refusing `insertText` on those backends, which breaks callers for a gap Strider can fill.
+
+A `fill` with text checks that it went in, since no backend's answer says: CDP's command answers the same wherever the
+text went, and WebKit's editing command answers `true` when a `beforeinput` handler left it nowhere to go. It fails only
+when the element is unchanged and doesn't already hold the text, the focus is nowhere that takes text, and the page
+didn't cancel `beforeinput` (on Chromium, also with no `input` event, which WebKit fires either way). On Chromium a
+passive watch knows the insertion by its own `beforeinput`, on whatever element it arrives, since the text goes where
+the focus is, and reports its `input`, or a `beforeinput` the page canceled, through the binding a pointer guard reports
+its verdict through. A canceled insertion can't wait for the question, which Chromium holds while a navigation is
+pending. A fill that has that report once its insertion is answered sends nothing more; one without it asks what became
+of the text, as a working fill does where the report follows the reply. Rejected: documenting the difference, which
+leaves a script carrying on with an unfilled field; filling again, since the page may already have handled the input;
+failing on an unchanged element alone, which would fail `maxlength="0"` and editors that write the text later; and
+holding the question back for the report, which adds a wait that guesses and saved no measurable time. A Chromium page's
+earlier listener can stop `beforeinput` before the watch sees it, so a script of Strider's listens in each new document
+ahead of the page's. Where it didn't run first, as in a document already open at attach or rewritten by
+`document.open()`, an unseen cancellation that also leaves the element unable to take text still fails. Rejected:
+failing only after a seen `beforeinput`, which would pass a field replaced as it takes focus.
 
 ## A headless launch states a fine pointer with hover
 
@@ -3000,8 +3028,14 @@ target enables `Fetch` only while a route, an `auth` route, proxy credentials, o
 disables it once none does. Chromium answers `Fetch.enable` before the page has the interceptor's loaders, so a
 declaration that enables it from disabled waits for one `Runtime.evaluate` round trip, which reaches the page behind
 them; a request the page starts after the declaration returns is intercepted. Chromium holds that answer while a
-cross-document navigation is under way in the target and while a dialog is open on it, so the wait also ends when
-the model has either. A navigation in flight still gets the loaders before its old document's next request. The
+cross-document navigation is under way in the target, and nothing orders `Fetch.enable`'s reply alone ahead of the
+old document's next request. So the declaration then waits for a `Target.setAutoAttach` that attaches nothing: the
+browser process handles it, and answers once the page has, over the same pipe. It goes on a second session attached
+for that one command, since sending it again on the target's own session has Chromium remove that session's
+auto-attach and add it back, and a worker started in between would not be held. The connection owns that session
+from attach to detach, since an attach can answer after the declaration has stopped waiting, and the declaration
+waits only for the command's answer. Returning on `Fetch.enable`'s reply
+was rejected for that gap, and waiting for the navigation to commit for making a route wait on the server. The
 browser process gives the loaders only to the documents it has taken in, so a document the renderer committed just
 before the enable keeps the loaders its commit carried; the browser reports each document it takes in with
 `Network.policyUpdated`, ordered with replies on the session, so when one comes after `Fetch.enable`'s reply and

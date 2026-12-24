@@ -24,6 +24,7 @@ import { Protocol } from "@usestrider/browser/protocol"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
+import * as FileSystem from "effect/FileSystem"
 import * as Headers from "effect/http/Headers"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
@@ -443,6 +444,36 @@ describe("Chromium storage state on a stock profile's upgraded origin", () => {
           /loaded https:\/\/example\.com\/__strider_storage_state__\/clear\/\d+\/ancestor\/0,/,
           nested.reason.hint
         )
+      })))
+  })
+})
+
+// A profile that saved balanced-mode HTTPS-First ("Always use secure connections") upgrades http: navigations apart
+// from HttpsUpgrades, so the automation profile turns that mode off too
+describe("Chromium http navigation on a userDataDir with balanced HTTPS-First mode saved", () => {
+  const saved = Layer.unwrap(Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const userDataDir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-https-first-" })
+    yield* fs.makeDirectory(`${userDataDir}/Default`)
+    yield* fs.writeFileString(`${userDataDir}/Default/Preferences`, `{"https_first_balanced_mode_enabled":true}`)
+    return Chromium.layer({ executablePath: chromium.executable, profile: LaunchProfile.automation, userDataDir })
+  })).pipe(Layer.provide(NodeServices.layer))
+  layer(saved, { excludeTestServices: true, timeout: 60_000 })((it) => {
+    it.effect("keeps a public host's http: navigation on HTTP", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const context = yield* Browser.newContext()
+        const routed: Array<string> = []
+        for (const scheme of ["http", "https"]) {
+          yield* context.route(`${scheme}://example.com/**`, () =>
+            Effect.suspend(() => {
+              routed.push(scheme)
+              return Route.fulfill(HttpServerResponse.text("<!DOCTYPE html>", { contentType: "text/html" }))
+            }))
+        }
+        const page = yield* context.newPage
+        yield* page.goto("http://example.com/").pipe(Deadline.within("5 seconds"))
+        assert.strictEqual(String(yield* page.url), "http://example.com/")
+        assert.deepStrictEqual(routed, ["http"])
       })))
   })
 })

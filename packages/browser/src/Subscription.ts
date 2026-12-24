@@ -202,9 +202,9 @@ export const isSubscriptionError = (u: unknown): u is SubscriptionError =>
  * **Details**
  *
  * It's read when a stream subscribes. A stream whose consumer falls further behind fails with `EventOverflow`,
- * alone. A stream also fails with it when the source of its events loses some, as a page script watching
- * WebSockets does past its limits: that fails every stream that could have taken them, even one with an empty or
- * unbounded buffer. `next` has no bound: it keeps what arrives until its first match or its deadline.
+ * alone. `next` has no bound: it keeps what arrives until its first match or its deadline. When the source of the
+ * events loses some, as a page script watching WebSockets does past its limits, every stream and `next` wait that
+ * could have taken them fails with `EventOverflow`, whatever its bound.
  *
  * @stability unstable
  * @category references
@@ -252,17 +252,21 @@ export const withCapacity: {
 const EventOverflowTypeId = "~@usestrider/browser/Subscription/EventOverflow"
 
 /**
- * Error for a stream that can't give every event: its consumer fell further behind than its buffer allows, or the
- * source of its events stopped reporting them.
+ * Error for a subscription that can't give every event: a stream's consumer fell further behind than its buffer
+ * allows, or the source of the events stopped reporting them.
  *
  * **Details**
  *
- * A consumer that falls behind fails only its own stream; other subscriptions to the same events go on. A source that
- * loses events, as a page script watching WebSockets does past its limits, fails every stream that could have taken
- * them, even one with an empty or unbounded buffer. `bound` is the buffer's size (`Capacity`), which is `Infinity` for
- * an unbounded one, and `at` is when the stream overflowed. `diagnostics` describes the operation that reads the
- * failure from the stream, not the one that subscribed, as for the `TargetGone` a stream fails with; read outside any
- * operation, it has an `operationId` of its own.
+ * `lostBy` says which happened. With `"consumer"`, the stream's own consumer fell behind, and only that stream
+ * fails; other subscriptions to the same events go on. With `"source"`, the source lost events, as a page script
+ * watching WebSockets does past its limits: that fails every stream and `next` wait that could have taken them, even
+ * a stream with an empty or unbounded buffer. A wait doesn't go on to later events, since one of those might not be
+ * the first match.
+ *
+ * `bound` is the buffer's size: `Capacity` for a stream, and `Infinity` for an unbounded one or a `next`, which has
+ * no bound. `at` is when the subscription overflowed. `diagnostics` describes the operation that reads the failure
+ * from a stream, not the one that subscribed, as for the `TargetGone` a stream fails with; read outside any
+ * operation, it has an `operationId` of its own. A wait's describes the wait.
  *
  * @stability unstable
  * @category errors
@@ -270,14 +274,14 @@ const EventOverflowTypeId = "~@usestrider/browser/Subscription/EventOverflow"
  */
 export class EventOverflow extends Schema.TaggedError<EventOverflow>(EventOverflowTypeId)("EventOverflow", {
   bound: Schema.Number,
+  lostBy: Schema.Literals(["consumer", "source"]),
   at: MonotonicInstant.MonotonicInstant,
   diagnostics: Diagnostics.Diagnostics
 }) {
   readonly [EventOverflowTypeId] = EventOverflowTypeId
   override get message(): string {
-    // No consumer can fall behind an unbounded buffer, so only the source can have lost events
-    return this.bound === Number.POSITIVE_INFINITY
-      ? "The source of a stream's events stopped reporting them"
+    return this.lostBy === "source"
+      ? "The source of the events stopped reporting them"
       : `A consumer fell more than ${this.bound} events behind`
   }
 }

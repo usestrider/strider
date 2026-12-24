@@ -43,7 +43,7 @@ import {
   type TargetEntry
 } from "./state.ts"
 
-/** Handles a pointer guard's verdict binding call. */
+/** Handles the verdict binding call of a pointer guard or a fill's watch. */
 export const bindingCalled = (params: Runtime.BindingCalledParams, { state }: Event) => {
   if (params.name !== guardBinding) return
   const verdict = decodeVerdict(params.payload)
@@ -1282,8 +1282,18 @@ const folderWatch = "{const g=globalThis;let s=g.__striderFolderWatch;if(s===und
   "else roots.set(r,n)}later(resolve)}};w.add(x);if(types.length>0){roots.set(r,(roots.get(r)??0)+1);" +
   "for(const t of types)r.addEventListener(t,settle,true)}})};on()}}"
 
+// A native fill's watch needs to see a `beforeinput` the page cancels even when an earlier listener of the page's
+// stops it, so the window listens from the document's creation, ahead of the page's scripts, and hands the events to
+// the watch while there is one. `document.open()` drops the listeners, so each watch adds them again, then behind any
+// the page added since. In a document that was already open they come behind the page's from the start: the watch
+// then sees less, and nothing claims otherwise.
+const insertionObserver = "{const g=globalThis;const k=Symbol.for('@usestrider/browser/insertion');" +
+  "if(g[k]===undefined){let f=null;const h=(e)=>{if(f!==null)f(e)};" +
+  "const on=()=>{addEventListener('beforeinput',h,true);addEventListener('input',h,true)};" +
+  "g[k]=(o)=>{f=o;on()};on()}}"
+
 /** The script each page and frame target runs as its documents are created, in {@link utilityWorld}. */
-export const folderWatchScript = `${folderWatch};undefined`
+export const folderWatchScript = `${folderWatch};${insertionObserver};undefined`
 
 const folderTaken = `function(){${folderWatch};return globalThis.__striderFolderWatch(this)}`
 

@@ -838,7 +838,10 @@ export interface Model {
    * once, and the navigation and its progress are forgotten once nothing holds them, another caller or a command.
    */
   readonly forget: (id: PageNavigation.Id) => Effect.Effect<void>
-  /** Where a pointer guard's verdict arrives, by the token the action armed it with (`Adapter.guardVerdicts`). */
+  /**
+   * Where the verdict of a pointer guard or a fill's watch arrives, by the token the action armed it with
+   * (`Adapter.guardVerdicts`).
+   */
   readonly guardVerdict: (token: string) => Effect.Effect<Deferred.Deferred<string | null>>
   /** Forgets a guard's verdict once its action no longer waits for it. */
   readonly forgetGuard: (token: string) => Effect.Effect<void>

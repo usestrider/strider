@@ -53,6 +53,7 @@ import { frameDocument, targetKind } from "./mapping.ts"
 import { handOver } from "./network.ts"
 import { mayMissExtraInfo, releaseHeld } from "./responses.ts"
 import {
+  autoAttachLock,
   closingOf,
   closingReason,
   ContextEntry,
@@ -166,13 +167,13 @@ const attached = (
   const info = params.targetInfo
   const kind = targetKind(info.type)
   const parentPage = parent?.page
-  // A body mirror the browser session attached to a page or frame already known (`bodyMirror` in `declare.ts`): no
+  // A side session the browser session attached to a page or frame already known (`attachSide` in `declare.ts`): no
   // target of its own, and synced at once, so its events, which the fold drops, aren't held
-  const mirrors = parent === undefined ? state.mirrorsAttaching.get(info.targetId) : undefined
-  if (mirrors !== undefined) {
-    if (mirrors > 1) state.mirrorsAttaching.set(info.targetId, mirrors - 1)
-    else state.mirrorsAttaching.delete(info.targetId)
-    state.bodyMirrors.add(session)
+  const sides = parent === undefined ? state.sidesAttaching.get(info.targetId) : undefined
+  if (sides !== undefined) {
+    if (sides > 1) state.sidesAttaching.set(info.targetId, sides - 1)
+    else state.sidesAttaching.delete(info.targetId)
+    state.sideSessions.add(session)
     state.control.sync(session, Effect.succeed({ through: received, apply: Effect.void }))
     return
   }
@@ -1041,7 +1042,8 @@ const snapshot = Effect.fnUntraced(function*(
       Log.enable().pipe(on),
       Option.isSome(verdicts) ? verdicts.value.pipe(on, Effect.ignore) : Effect.void
     ], { concurrency: "unbounded", discard: true })
-    yield* autoAttach.pipe(on)
+    // A declaration can already be waiting on a `setAutoAttach` of its own, which this one would answer early
+    yield* autoAttachLock(target).withPermits(1)(autoAttach.pipe(on))
     const failure = yield* (
       page === undefined
         ? Effect.void

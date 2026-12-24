@@ -218,7 +218,16 @@ export type Action =
   | { readonly _tag: "SelectText" }
   | { readonly _tag: "Blur" }
   | { readonly _tag: "Scroll" }
-  | { readonly _tag: "Fill"; readonly value: string }
+  | {
+    readonly _tag: "Fill"
+    readonly value: string
+    /**
+     * The watch to keep on a field a native insertion fills, which `insertionRead` answers from. With `binding`,
+     * the watch also calls that function with its token once the insertion gets its `input`, or, where it gets none
+     * and isn't lost, from a task after its `beforeinput`, as when the page cancels it.
+     */
+    readonly watch?: { readonly token: string; readonly binding?: string | undefined }
+  }
   | { readonly _tag: "Select"; readonly choices: ReadonlyArray<Choice> }
   | { readonly _tag: "Checked" }
   | { readonly _tag: "FileInput" }
@@ -535,7 +544,18 @@ export type Request =
    * Inserts text with the editing command in this document's focused element, after a cancelable `beforeinput`
    * when `beforeInput` is set; answers `InFrame` when the focus is in a frame's document instead.
    */
-  | { readonly op: "insert"; readonly text: string; readonly beforeInput: boolean }
+  | {
+    readonly op: "insert"
+    readonly text: string
+    readonly beforeInput: boolean
+    /** For a fill: answer that nothing was inserted when the element is unchanged and can't take text. */
+    readonly fill?: boolean
+  }
+  /**
+   * Answers what the watch of a native fill saw of its insertion and removes it. Its token is then over: a round
+   * that arrives after this arms no watch for it.
+   */
+  | { readonly op: "insertionRead"; readonly watch: string }
   | { readonly op: "read"; readonly steps: ReadonlyArray<Step>; readonly read: Read }
   /**
    * The one match, named by the first of the queries a person would write that finds only it in this document:
@@ -820,6 +840,7 @@ export const Response = Schema.Union([
    * and otherwise whether the editing command inserted the text.
    */
   Schema.TaggedStruct("Inserted", { inserted: Schema.Boolean, declined: Schema.Boolean }),
+  Schema.TaggedStruct("Insertion", { nothing: Schema.Boolean }),
   /** The focused element is the `index`th of the document's frames, in the order a `"iframe, frame"` query finds them. */
   Schema.TaggedStruct("InFrame", { index: Schema.Number }),
   Schema.TaggedStruct("FillGuard", {
@@ -2882,10 +2903,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     /** The element a reference or label traversal started from was hidden, so its hidden descendants count. */
     readonly hiddenReference: boolean
     /**
-     * Where the node is: the target itself, a descendant in the target's own content, or inside a reference
-     * (`aria-labelledby`, a label, a legend or a caption), where every descendant counts.
+     * Where the node is: the target itself, a descendant in the target's own content, or inside the innermost
+     * traversal that started elsewhere, where every descendant counts: an ARIA reference (`aria-labelledby`,
+     * `aria-describedby` or `aria-errormessage`), or a native label, legend or caption. Only inside an ARIA reference
+     * does a table with a caption give its cells.
      */
-    readonly embedded: "self" | "descendant" | "reference"
+    readonly embedded: "self" | "descendant" | "reference" | "native"
+    /** The element the innermost reference or label traversal started from, or `null` outside one. */
+    readonly referent: Element | null
     readonly includeHidden: boolean
     readonly contribution: { fieldContent: boolean }
   }
@@ -3764,7 +3789,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           ...context,
           labelledBy: true,
           hiddenReference: hiddenFromAccessibility(target),
-          embedded: "reference"
+          embedded: "reference",
+          referent: target
         })
       )
       const joined = parts.join(" ")
@@ -3804,16 +3830,24 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const hint = dom.getAttribute(element, "aria-placeholder") ?? ""
     if (hint !== "" && element === nameRoot && hintNamesFirst(element)) return hint
     // 2F: name from content. In the target's own content, only a descendant whose role allows it.
-    const fromContent = context.embedded === "reference" ||
+    // A table with a caption element, even an empty one, gives its cells to another element only when the innermost
+    // traversal is an ARIA reference, not through that element's content or a native label, legend or caption, even
+    // one reached through an ARIA reference, as Chromium gives it
+    const captioned = context.embedded !== "reference" && element !== nameRoot && isHTML(element, "table") &&
+      role !== "none" &&
+      role !== "presentation" && elementsOf(dom.children(element)).some((child) => dom.localName(child) === "caption")
+    const fromContent = !captioned && (context.embedded === "reference" || context.embedded === "native" ||
       (role !== null && NAME_FROM_CONTENT.has(role)) ||
       // A summary without a role is named by its content too, before its title, as Chromium names it
       (role === null && dom.localName(element) === "summary") ||
-      (context.embedded === "descendant" && (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role)))
+      (context.embedded === "descendant" && (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role))))
     if (fromContent) {
       const child: NameContext = context.embedded === "self" ? { ...context, embedded: "descendant" } : context
       const content = contentOf(element, child)
-      // Only the target's own name is trimmed: a descendant's whitespace separates its neighbours.
-      if (context.embedded === "self" ? content.trim() !== "" : content !== "") {
+      // Blank content leaves the target's own name, and a referenced element's, to go on to the title. Deeper down,
+      // whitespace separates its neighbours.
+      const whole = context.embedded === "self" || element === context.referent
+      if (whole ? content.trim() !== "" : content !== "") {
         if (provenance && context.embedded === "self") namesFromContent.add(element)
         nameSource(context, element, "content")
         if (inField(element) && content.trim() !== "") context.contribution.fieldContent = true
@@ -3826,15 +3860,17 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       nameSource(context, element, "title")
       return title
     }
-    // An image input with nothing else to name it submits, so it's named as a submit input is, never by a placeholder
-    if (isHTML(element, "input") && element.type === "image") {
+    // An image input with nothing else to name it submits, so it's named as a submit input is, never by a
+    // placeholder. An empty value leaves it unnamed.
+    if (isHTML(element, "input") && element.type === "image" && !dom.hasAttribute(element, "value")) {
       nameSource(context, element, "native")
       if (inField(element)) context.contribution.fieldContent = true
       return "Submit"
     }
-    // Only a text field takes a placeholder: a non-empty placeholder attribute, even one of whitespace, without the
-    // line breaks HTML strips from it, then aria-placeholder
-    if (!typed(element)) return ""
+    // Only a text field with no label takes a placeholder, as Chromium names it, even when the label is empty: a
+    // non-empty placeholder attribute, even one of whitespace, without the line breaks HTML strips from it, then
+    // aria-placeholder
+    if (!typed(element) || labelsOf(element).length > 0) return ""
     const placeholder = (dom.getAttribute(element, "placeholder") ?? "").replace(/[\r\n]/g, "")
     if (placeholder !== "") return placeholder
     return hint.trim() !== "" ? hint : ""
@@ -3859,17 +3895,18 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return value !== null && EDITABLE_VALUES.has(asciiLowercase(value)) && contentEditable(element)
   }
 
-  /** The context for a native label, legend or caption: a reference, hidden if it or an enclosing one is. */
+  /** The context for a native label, legend or caption, hidden if it or an enclosing traversal is. */
   const reference = (context: NameContext, element: Element): NameContext => ({
     ...context,
     hiddenReference: context.hiddenReference || hiddenFromAccessibility(element),
-    embedded: "reference"
+    embedded: "native",
+    referent: element
   })
 
   /**
    * The host language's name, as Chromium computes it: the text of the first native source that gives one, else
-   * `null`. A button-like or image input's value attribute and a table's caption end the computation there when
-   * present, even empty.
+   * `null`, which leaves the computation to go on to content and the title. A button-like or image input's value
+   * attribute ends it there when it isn't empty, even when it's only whitespace.
    */
   const nativeName = (element: Element, context: NameContext): string | null => {
     const given = (text: string): string | null => text.trim() === "" ? null : text
@@ -3881,16 +3918,17 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const image = isHTML(element, "input") && element.type === "image"
     if (image || buttonLikeInput(element)) {
       const alt = image ? given(dom.getAttribute(element, "alt") ?? "") : null
-      // A value attribute names the input whenever it's present, even blank; the defaults need it absent
+      // A value names the input unless it's empty, even when it's only whitespace; the defaults need the attribute
+      // absent
       const value = alt ?? (dom.hasAttribute(element, "value") ?
-        element.value :
+        element.value === "" ? null : element.value :
         element.type === "submit" ?
         "Submit" :
         element.type === "reset" ?
         "Reset" :
         null)
       if (value !== null && value.trim() !== "" && inField(element)) context.contribution.fieldContent = true
-      // An image input with none of these is named by its title, then "Submit", in the tooltip step
+      // An image input with none of these is named by its title in the tooltip step, then "Submit" without a value
       return value
     }
     if (isHTML(element, "img") || isHTML(element, "area")) {
@@ -3905,10 +3943,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     if (isHTML(element, "table")) {
       const caption = first("caption")
-      // A caption names its table even when it's empty; the obsolete summary attribute only a table without one
+      // The obsolete summary attribute names only a table without a caption, even an empty one
       return caption === undefined ?
         given(dom.getAttribute(element, "summary") ?? "") :
-        nameOfElement(caption, reference(context, caption))
+        given(nameOfElement(caption, reference(context, caption)))
     }
     if (dom.localName(element) === "figure") {
       const caption = first("figcaption")
@@ -3970,6 +4008,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           labelledBy: false,
           hiddenReference: false,
           embedded: "self",
+          referent: null,
           includeHidden,
           contribution
         })
@@ -3987,6 +4026,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     labelledBy: true,
     hiddenReference: hiddenFromAccessibility(target),
     embedded: "reference",
+    referent: target,
     includeHidden,
     contribution: { fieldContent: false }
   })
@@ -4030,7 +4070,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (source !== "native" && source !== "content") {
         if (isHTML(element, "table")) {
           const caption = elementsOf(dom.children(element)).find((child) => dom.localName(child) === "caption")
-          if (caption !== undefined) return nameOfElement(caption, referenceContext(caption, includeHidden))
+          if (caption !== undefined) {
+            return nameOfElement(caption, reference(referenceContext(caption, includeHidden), caption))
+          }
         } else if (dom.localName(element) === "summary") {
           if (source === "label") {
             const context = referenceContext(element, includeHidden)
@@ -6280,6 +6322,128 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
   }
 
+  const fieldContents = (element: Element): string =>
+    isHTML(element, "input") || isHTML(element, "textarea")
+      ? element.value
+      : dom.textContent(element) ?? ""
+
+  // The listeners a script of the adapter's added as the document was created, where it has one (`cdpAdapter/input.ts`)
+  const earlyInsertion = (globalThis as any)[Symbol.for("@usestrider/browser/insertion")] as
+    | ((observer: ((event: Event) => void) | null) => void)
+    | undefined
+
+  /**
+   * Watches what an insertion of `text` into `target` does, stopping no event. `by` says what inserts: the browser's
+   * own insertion, between whose events the page's edits can fall, or the editing command, which `command` sees
+   * dispatch `beforeinput` itself and `dispatched` follows the one the engine dispatched. The browser's insertion is
+   * known by its `beforeinput`, the trusted one with that `inputType` and data, on whatever element it arrives. Its
+   * `text` is the text as the browser delivers it, which is what was sent with each lone surrogate as U+FFFD. An
+   * `input` counts once that was seen, on the same node: the page's editing command sends no `beforeinput`, and the
+   * `input` of one run from the insertion's `beforeinput` handler arrives after that event's dispatch. Two fields in
+   * one closed shadow root look like one node from the window, so an edit to the other can still pass a lost fill.
+   * The command runs synchronously, so every event is its own.
+   *
+   * `nothing` says that none of the text went in: the content is as it was and isn't the text already, the focus is
+   * nowhere that takes text, and the page didn't cancel `beforeinput`. An `input` that counts calls `onTaken`, and only
+   * one that finds the content changed counts for `command`, which WebKit follows with `input` even when nothing went
+   * in. WebKit also always dispatches `beforeinput` first, so a command that never got here may have been canceled.
+   * A canceled insertion has no `input`: for the browser's, a task after its `beforeinput`, when every listener has
+   * run, calls `onTaken` unless nothing went in.
+   */
+  const watchInsertion = (
+    target: Element,
+    text: string,
+    by: "browser" | "command" | "dispatched",
+    onTaken?: () => void
+  ) => {
+    const before = fieldContents(target)
+    const beforeInputs: Array<Event> = []
+    // The insertion's own, among them, and the node it arrived on
+    const own: Array<Event> = []
+    let ownTarget: EventTarget | undefined
+    let taken = false
+    let removed = false
+    const canceled = (): boolean => (by === "browser" ? own : beforeInputs).some((event) => defaultPrevented(event))
+    const nothing = (): boolean =>
+      !taken && !canceled() && (by !== "command" || beforeInputs.length > 0) && before !== text &&
+      fieldContents(target) === before && !dom.queryCommandEnabled(document, "insertText")
+    const note = (event: Event) => {
+      if (!event.isTrusted) return
+      if (readEventType(event) === "beforeinput") {
+        // Several listeners hand over the same event, and another edit may come between two of them
+        if (beforeInputs.includes(event)) return
+        beforeInputs.push(event)
+        const { data, inputType } = event as InputEvent
+        if (by !== "browser" || inputType !== "insertText" || data !== text) return
+        own.push(event)
+        ownTarget = event.composedPath()[0]
+        // The engine's own timer, which a page's clock can't hold
+        setTimer(() => {
+          if (!removed && !nothing()) onTaken?.()
+        }, 0)
+        return
+      }
+      if (by === "browser" && (ownTarget === undefined || event.composedPath()[0] !== ownTarget)) return
+      if (canceled() || (by === "command" && fieldContents(target) === before)) return
+      taken = true
+      onTaken?.()
+    }
+    listen("beforeinput", note, true)
+    listen("input", note, true)
+    keptWindow?.observe((_, event) => note(event))
+    earlyInsertion?.(note)
+    return {
+      taken: () => taken,
+      nothing,
+      remove: () => {
+        removed = true
+        keptWindow?.observe(null)
+        earlyInsertion?.(null)
+        unlisten("beforeinput", note, true)
+        unlisten("input", note, true)
+      }
+    }
+  }
+
+  // The watch on the field a native insertion is filling, armed by the round that selects its contents, before the
+  // page reacts to the focus
+  let insertionWatch: { readonly token: string; readonly seen: ReturnType<typeof watchInsertion> } | null = null
+  // The last tokens removed, one of which a round still on its way here must not arm
+  const endedInsertions: Array<string> = []
+  const endInsertion = () => {
+    insertionWatch?.seen.remove()
+    insertionWatch = null
+  }
+  const startInsertion = (
+    { binding, token }: { readonly token: string; readonly binding?: string | undefined },
+    target: Element,
+    text: string
+  ) => {
+    if (endedInsertions.includes(token)) return
+    endInsertion()
+    const send = binding === undefined ? undefined : (globalThis as any)[binding]
+    insertionWatch = {
+      token,
+      // Chromium replaces each lone surrogate before the page sees the text. ES2024, which `lib` leaves out
+      seen: watchInsertion(target, (text as string & { toWellFormed(): string }).toWellFormed(), "browser", () => {
+        if (typeof send !== "function") return
+        try {
+          send(JSON.stringify({ token, blocked: null }))
+        } catch {
+          // Kept, for `insertionRead` to answer
+          return
+        }
+        endInsertion()
+      })
+    }
+  }
+  const insertionRead = (token: string): Response => {
+    const nothing = insertionWatch?.token === token && insertionWatch.seen.nothing()
+    if (insertionWatch?.token === token) endInsertion()
+    if (endedInsertions.push(token) > 100) endedInsertions.shift()
+    return { _tag: "Insertion", nothing }
+  }
+
   /**
    * Inserts text where the focus is, with the document's editing command, which sends no key events: the
    * engine's own `execCommand`, taken from `Document.prototype` at install, so a page's replacement isn't called.
@@ -6287,7 +6451,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * other browsers do, and a page that cancels it gets nothing inserted. An armed fill guard checks the target here,
    * before anything is dispatched.
    */
-  const insert = (text: string, beforeInput: boolean): Response => {
+  const insert = (text: string, beforeInput: boolean, fill: boolean): Response => {
     const active = deepActive()
     const guard = fillGuard
     // An armed guard, in an ancestor document too, decides before anything goes further or is dispatched
@@ -6316,6 +6480,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
     }
     if (guard !== null) guard.begin()
+    // A guarded fill is judged by its guard
+    const seen = fill && guard === null && active !== null
+      ? watchInsertion(active, text, beforeInput ? "dispatched" : "command")
+      : undefined
     const undoBefore = guard !== null && !beforeInput && dom.queryCommandEnabled(document, "undo")
     const inserted = guard !== null && !beforeInput && keptWindow?.early !== true
       ? withStopImmediateObservation(
@@ -6326,11 +6494,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         () => dom.execCommand(document, "insertText", false, text)
       )
       : dom.execCommand(document, "insertText", false, text)
+    // The command also answers true where the page's `beforeinput` handler left the text nowhere to go
+    const nothing = inserted && seen !== undefined && seen.nothing()
+    seen?.remove()
     // WebKit's command dispatches `beforeinput` itself, where the guard or the page may stop the text, and answers true
     // all the same
     const stopped = guard !== null &&
       (guard.blocked !== null || (inserted && !beforeInput && guard.canceled(undoBefore)))
-    return { _tag: "Inserted", inserted: inserted && !stopped, declined: stopped }
+    return { _tag: "Inserted", inserted: inserted && !stopped && !nothing, declined: stopped }
   }
 
   // Actions
@@ -6882,7 +7053,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
             const selected = recheckFill()
             if (selected !== undefined) return selected
             const miss = focusMiss(field, shown)
-            return miss === null ? { ...answer, fill: "type" } : focusMissed(field, miss)
+            if (miss !== null) return focusMissed(field, miss)
+            if (action.watch !== undefined) startInsertion(action.watch, field, action.value)
+            return { ...answer, fill: "type" }
           }
           const candidate = fillCandidate(field, action.value)
           if (candidate === undefined) {
@@ -6902,13 +7075,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         if (selected !== undefined) return selected
         const miss = focusMiss(field, shown)
         if (miss !== null) return focusMissed(field, miss)
-        return {
-          ...answer,
-          fill: dom.designMode(document) === "on" &&
-              !(isHTML(field, "input") || isHTML(field, "textarea")) ?
-            "guarded" :
-            "type"
-        }
+        const fill = dom.designMode(document) === "on" &&
+            !(isHTML(field, "input") || isHTML(field, "textarea"))
+          ? "guarded"
+          : "type"
+        if (fill === "type" && action.watch !== undefined) startInsertion(action.watch, field, action.value)
+        return { ...answer, fill }
       }
       case "Select": {
         const select = controlTarget(element) as HTMLSelectElement
@@ -8938,7 +9110,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         case "fillWatch":
           return JSON.stringify(await watchFill() satisfies Response)
         case "insert":
-          return JSON.stringify(insert(request.text, request.beforeInput) satisfies Response)
+          return JSON.stringify(insert(request.text, request.beforeInput, request.fill === true) satisfies Response)
+        case "insertionRead":
+          return JSON.stringify(insertionRead(request.watch) satisfies Response)
         case "disarm": {
           const guarded = disarm(request.guard)
           return JSON.stringify(

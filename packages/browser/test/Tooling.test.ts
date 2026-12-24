@@ -101,9 +101,11 @@ describe("LaunchProfile", () => {
       profile.args.filter((arg) => arg.startsWith("--disable-features=")).flatMap((arg) =>
         arg.slice("--disable-features=".length).split(",")
       )
-    assert.include(disables(LaunchProfile.automation), "HttpsUpgrades")
-    assert.include(disables(LaunchProfile.concurrent), "HttpsUpgrades")
-    assert.notInclude(disables(LaunchProfile.stock), "HttpsUpgrades")
+    for (const feature of ["HttpsUpgrades", "HttpsFirstBalancedMode"]) {
+      assert.include(disables(LaunchProfile.automation), feature)
+      assert.include(disables(LaunchProfile.concurrent), feature)
+      assert.notInclude(disables(LaunchProfile.stock), feature)
+    }
   })
 
   it("keeps caller feature switches verbatim after the preset", () => {

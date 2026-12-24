@@ -167,4 +167,5 @@ const bigExport = Effect.fn("bigExport")(function*(page: Page.Page) {
 ```
 
 Steps between `next` and the wait count against it. A wait ends with its event, `TargetGone` when the page closes,
-or [`Timeout`](/docs/deadlines#timeouts).
+or [`Timeout`](/docs/deadlines#timeouts). A wait for a WebSocket that a page script watches can also fail with
+[`EventOverflow`](/docs/events/websocket-connections#watching-through-a-page-script), when the script loses reports.

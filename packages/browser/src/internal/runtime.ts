@@ -2222,7 +2222,8 @@ export const insertText = (
   page: Model.PageEntry,
   text: string,
   beforeInput: boolean,
-  id: Diagnostics.OperationId
+  id: Diagnostics.OperationId,
+  fill?: boolean
 ): Effect.Effect<"inserted" | "declined" | "nothing", SendFailure> =>
   Effect.gen(function*() {
     const { at } = yield* Operation.budget
@@ -2232,7 +2233,19 @@ export const insertText = (
     while (true) {
       if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<SendFailure>({ _tag: "Deadline" })
       // Never sent again: once sent, the page may have handled the input, so a realm lost after that fails
-      const answer = yield* sendToDocument(runtime, page, document, { op: "insert", text, beforeInput }, id, false)
+      const answer = yield* sendToDocument(
+        runtime,
+        page,
+        document,
+        {
+          op: "insert",
+          text,
+          beforeInput,
+          ...(fill === true ? { fill } : {})
+        },
+        id,
+        false
+      )
       if (Option.isNone(answer)) {
         yield* Effect.yieldNow
         document = (yield* openState(page, id)).document.id
@@ -2489,7 +2502,7 @@ export const releaseInDocument = (
   document: Target.DocumentId,
   request: Extract<
     Engine.Request,
-    { readonly op: "validationStop" | "fillDisarm" | "expectStop" | "unwatch" | "disarm" }
+    { readonly op: "validationStop" | "fillDisarm" | "insertionRead" | "expectStop" | "unwatch" | "disarm" }
   >,
   id: Diagnostics.OperationId
 ): Effect.Effect<void, SendFailure> =>

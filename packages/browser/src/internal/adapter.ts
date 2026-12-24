@@ -360,7 +360,9 @@ export type Fact =
   }
   /**
    * A pointer guard's verdict, sent by the page as the gesture's first trusted event decides it: the element that
-   * stopped the gesture, or `null` when nothing did (`Adapter.guardVerdicts`).
+   * stopped the gesture, or `null` when nothing did. A native fill's watch sends it too, with `null`, once it knows
+   * the text wasn't lost: at the insertion's `input`, or after a `beforeinput` without one, as a canceled one
+   * (`Adapter.guardVerdicts`).
    */
   | { readonly _tag: "GuardDecided"; readonly token: string; readonly blocked: string | null }
   /** Associates an already observed error document with an already ended navigation; never commits it again. */
@@ -1424,10 +1426,11 @@ export interface AdapterConnection {
    */
   readonly textInsertion: "native" | "editingCommand" | "beforeInputAndEditingCommand"
   /**
-   * The name of the function in the engine's world that a pointer guard calls with its verdict as it decides,
-   * which the adapter reports as a `GuardDecided` fact; absent where the guard's verdict comes only as the reply
-   * that removes it. Chromium answers no call into a frame that is loading another document until that navigation
-   * ends, so its verdict on a gesture that starts one comes this way.
+   * The name of the function in the engine's world that a pointer guard calls with its verdict as it decides, and
+   * that the watch of a native fill calls once it knows the text wasn't lost, which the adapter reports as a
+   * `GuardDecided` fact; absent where those come only as the reply that removes the guard or watch. Chromium
+   * answers no call into a frame that is loading another document until that navigation ends, so a guard's verdict
+   * on a gesture that starts one comes this way; a fill that works needs no reply.
    */
   readonly guardVerdicts?: string | undefined
   /**

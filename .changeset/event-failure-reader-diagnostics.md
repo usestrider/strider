@@ -11,7 +11,5 @@ interrupted.
 
 When a page script loses WebSocket reports, `NetworkConnection.stream` on the page or its context, where the filter
 allows a script's WebSockets, fails with `EventOverflow` as documented. Before, a `NetworkConnection.next` waiting at
-the time could make the loss itself throw, so a stream could miss the failure, and the observation ended. The wait
-still ends by its deadline. A stream with an unbounded `Subscription.Capacity` now fails with it too:
-`EventOverflow.bound` accepts any number, and for an infinite one the message says the source stopped reporting
-events.
+the time could make the loss itself throw, so a stream could miss the failure, and the observation ended. A stream with
+an unbounded `Subscription.Capacity` now fails with it too: `EventOverflow.bound` accepts any number.
