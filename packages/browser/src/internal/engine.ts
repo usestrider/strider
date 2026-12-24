@@ -6315,7 +6315,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * Watches what an insertion of `text` into `target` does, stopping no event. `by` says what inserts: the browser's
    * own insertion, between whose events the page's edits can fall, or the editing command, which `command` sees
    * dispatch `beforeinput` itself and `dispatched` follows the one the engine dispatched. The browser's insertion is
-   * known by its `beforeinput`, the trusted one with that `inputType` and data, on whatever element it arrives. An
+   * known by its `beforeinput`, the trusted one with that `inputType` and data, on whatever element it arrives. Its
+   * `text` is the text as the browser delivers it, which is what was sent with each lone surrogate as U+FFFD. An
    * `input` counts once that was seen, on the same node: the page's editing command sends no `beforeinput`, and the
    * `input` of one run from the insertion's `beforeinput` handler arrives after that event's dispatch. Two fields in
    * one closed shadow root look like one node from the window, so an edit to the other can still pass a lost fill.
@@ -6402,7 +6403,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const send = binding === undefined ? undefined : (globalThis as any)[binding]
     insertionWatch = {
       token,
-      seen: watchInsertion(target, text, "browser", () => {
+      // Chromium replaces each lone surrogate before the page sees the text. ES2024, which `lib` leaves out
+      seen: watchInsertion(target, (text as string & { toWellFormed(): string }).toWellFormed(), "browser", () => {
         if (typeof send !== "function") return
         try {
           send(JSON.stringify({ token, blocked: null }))
