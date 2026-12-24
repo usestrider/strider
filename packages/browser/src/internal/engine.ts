@@ -6781,10 +6781,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           ) {
             response = { ...response, candidates: points }
           }
-          if (response._tag === "Ready" && action._tag === "Point" && action.guard && point !== null) {
+          // Only a round that goes on to send input is followed by the lookup
+          if (
+            response._tag === "Ready" && request.apply && action._tag === "Point" && action.guard && point !== null
+          ) {
             const recipient = pointerRecipient(element)
             if ((response.candidates ?? [point]).some((each) => shownAt(recipient, each) !== null)) {
-              shownRecipient = recipient
+              shownRecipient = new WeakRef(recipient)
               response = { ...response, shows: true }
             }
           }
@@ -8737,14 +8740,16 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   }
 
   /** What the last guarded action whose point was over a document receives its pointer events on. */
-  let shownRecipient: Element | null = null
+  let shownRecipient: WeakRef<Element> | null = null
 
   const elementOf = (
     request: ElementRequest
   ): Element | Array<Element> | readonly [Element, string | null, FrameShown] | string => {
     clearTreeCaches()
     if (request.at !== undefined) {
-      const held = shownRecipient === null ? null : shownAt(shownRecipient, request.at)
+      const recipient = shownRecipient?.deref()
+      shownRecipient = null
+      const held = recipient === undefined ? null : shownAt(recipient, request.at)
       return held === null
         ? JSON.stringify({ _tag: "NoMatch" } satisfies Response)
         : [held, held.localName, frameShown(held)]
