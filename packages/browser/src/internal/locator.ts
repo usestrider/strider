@@ -2363,7 +2363,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             }
             : {
               method: "input",
-              hint: "Nothing was deleted: the element stopped taking text before the Delete key reached it"
+              hint: "Nothing was deleted: the element stopped taking text before the deletion"
             })
         }),
         record.id,
@@ -3781,7 +3781,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 return "again" as const
               }
               armedFrame = sourceFrameOf(answer.routed)
-              if (watchArming && answer.response._tag === "Ready" && answer.response.fill === "type") {
+              if (watchArming && answer.response._tag === "Ready" && answer.response.watched === true) {
                 watchedDoc = answer.routed.document
               }
               watchArming = false

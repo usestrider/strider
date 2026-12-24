@@ -223,9 +223,10 @@ export type Action =
     readonly value: string
     /**
      * The watch to keep on a field a native insertion fills, or an empty fill's Delete key edits, which
-     * `insertionRead` answers from. With `binding`,
-     * the watch also calls that function with its token once the insertion gets its `input`, or, where it gets none
-     * and isn't lost, from a task after its `beforeinput`, as when the page cancels it.
+     * `insertionRead` answers from. None is kept, and the answer's `watched` is false, where the field already holds
+     * the value. With `binding`, the watch also calls that function with its token once the input gets its `input`,
+     * or, where it gets none and isn't lost, from a task after its `beforeinput`, or after a `keydown` the page
+     * canceled, as when the page handles it.
      */
     readonly watch?: { readonly token: string; readonly binding?: string | undefined }
   }
@@ -795,6 +796,8 @@ export const Response = Schema.Union([
     checked: Schema.NullOr(Schema.Boolean),
     /** For `Fill`: whether the value is to be typed (focused, contents selected) or was set. */
     fill: Schema.NullOr(Schema.Literals(["type", "set", "guarded"])),
+    /** For a fill: the field is watched, and `insertionRead` answers what became of its input. */
+    watched: Schema.optional(Schema.Boolean),
     /** For `Select`, once applied: the values of the options it selected, in document order. */
     selected: Schema.NullOr(Schema.Array(Schema.String)),
     /** For `Measure`: the element's box in its viewport, and the document's scroll offset, as the round read them. */
@@ -6323,19 +6326,20 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * one closed shadow root look like one node from the window, so an edit to the other can still pass a lost fill.
    * The command runs synchronously, so every event is its own.
    *
-   * `deletion` watches the Delete key an empty fill presses, with no text. Its `beforeinput` deletes forward, or backward
-   * in stock WebKit, and only an `input` that finds the content changed counts, as WebKit fires it where nothing was
-   * deleted. A page that cancels the key's `keydown` on the field, or on the element that had the focus when the watch
-   * was armed, handled it, and is reported from a task, as a canceled `beforeinput` is. A field that was replaced
-   * gets no key, and a cancellation elsewhere says nothing of it. In a closed shadow root the window sees only the host,
-   * so those two elements are listened on too.
+   * `deletion` watches the Delete key an empty fill presses, with no text. Its `beforeinput` deletes forward, or
+   * backward in stock WebKit, whose `input` also fires where nothing was deleted: there it counts when the content
+   * changed or the selection no longer holds it, as where a listener put the content back. A page that cancels the
+   * key's `keydown` on the field, or on the element that had the focus when the watch was armed, handled it, and is
+   * reported from a task, as a canceled `beforeinput` is. A field that was replaced gets no key, and a cancellation
+   * elsewhere says nothing of it. In a closed shadow root the window sees only the host, so those two elements are
+   * listened on too.
    *
-   * `nothing` says that none of the text went in, or that nothing was deleted: the content is as it was and isn't the text already, the focus is
-   * nowhere that takes text, and the page didn't cancel `beforeinput`. An `input` that counts calls `onTaken`, and only
-   * one that finds the content changed counts for `command`, which WebKit follows with `input` even when nothing went
-   * in. WebKit also always dispatches `beforeinput` first, so a command that never got here may have been canceled.
-   * A canceled insertion has no `input`: for the browser's, a task after its `beforeinput`, when every listener has
-   * run, calls `onTaken` unless nothing went in.
+   * `nothing` says that none of the text went in, or that nothing was deleted: the content is as it was and isn't the
+   * text already, the focus is nowhere that takes text, and the page didn't cancel the input. An `input` that counts
+   * calls `onTaken`. For `command`, which WebKit follows with `input` even when nothing went in, only one that finds
+   * the content changed counts. WebKit also always dispatches `beforeinput` first, so a command that never got here
+   * may have been canceled. A canceled insertion has no `input`: for the browser's, a task after its `beforeinput`,
+   * when every listener has run, calls `onTaken` unless nothing went in.
    */
   const watchInsertion = (
     target: Element,
@@ -6357,6 +6361,20 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const canceled = (): boolean =>
       keys.some((event) => defaultPrevented(event)) ||
       (native ? own : beforeInputs).some((event) => defaultPrevented(event))
+    // Whether the field's contents, selected before the key was pressed, are selected no longer
+    const unselected = (): boolean => {
+      if ((isHTML(target, "input") || isHTML(target, "textarea")) && target.selectionStart !== null) {
+        return target.selectionStart === target.selectionEnd
+      }
+      return String(getSelection() ?? "") === ""
+    }
+    // Whether an `input` of the watched run may have left the field as it was: the editing command's, and stock
+    // WebKit's Delete, the one that deletes backward
+    const inert = (): boolean => {
+      if (by === "command") return fieldContents(target) === before
+      return by === "deletion" && (own[0] as InputEvent).inputType === "deleteContentBackward" &&
+        fieldContents(target) === before && !unselected()
+    }
     const nothing = (): boolean =>
       !taken && !canceled() && (by !== "command" || beforeInputs.length > 0) && before !== text &&
       fieldContents(target) === before && !dom.queryCommandEnabled(document, "insertText")
@@ -6391,7 +6409,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         return
       }
       if (native && (ownTarget === undefined || event.composedPath()[0] !== ownTarget)) return
-      if (canceled() || ((by === "command" || by === "deletion") && fieldContents(target) === before)) return
+      if (canceled() || inert()) return
       taken = true
       onTaken?.()
     }
@@ -6422,8 +6440,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
   }
 
-  // The watch on the field a native insertion or an empty fill's key is editing, armed by the round that selects its contents, before the
-  // page reacts to the focus
+  // The watch on the field a native insertion or an empty fill's key is editing, armed by the round that selects its
+  // contents, before the page reacts to the focus
   let insertionWatch: { readonly token: string; readonly seen: ReturnType<typeof watchInsertion> } | null = null
   // The last tokens removed, one of which a round still on its way here must not arm
   const endedInsertions: Array<string> = []
@@ -6436,15 +6454,18 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     target: Element,
     text: string
   ) => {
-    if (endedInsertions.includes(token)) return
+    if (endedInsertions.includes(token)) return false
     endInsertion()
+    // Chromium replaces each lone surrogate before the page sees the text. ES2024, which `lib` leaves out
+    const wanted = (text as string & { toWellFormed(): string }).toWellFormed()
+    // A field that already holds it can't be found to have taken nothing, and asking can wait on a navigation
+    if (fieldContents(target) === wanted) return false
     const send = binding === undefined ? undefined : (globalThis as any)[binding]
     insertionWatch = {
       token,
-      // Chromium replaces each lone surrogate before the page sees the text. ES2024, which `lib` leaves out
       seen: watchInsertion(
         target,
-        (text as string & { toWellFormed(): string }).toWellFormed(),
+        wanted,
         text === "" ? "deletion" : "browser",
         () => {
           if (typeof send !== "function") return
@@ -6458,6 +6479,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         }
       )
     }
+    return true
   }
   const insertionRead = (token: string): Response => {
     const nothing = insertionWatch?.token === token && insertionWatch.seen.nothing()
@@ -7076,8 +7098,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
             if (selected !== undefined) return selected
             const miss = focusMiss(field, shown)
             if (miss !== null) return focusMissed(field, miss)
-            if (action.watch !== undefined) startInsertion(action.watch, field, action.value)
-            return { ...answer, fill: "type" }
+            const watched = action.watch !== undefined && startInsertion(action.watch, field, action.value)
+            return { ...answer, fill: "type", watched }
           }
           const candidate = fillCandidate(field, action.value)
           if (candidate === undefined) {
@@ -7101,8 +7123,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
             !(isHTML(field, "input") || isHTML(field, "textarea"))
           ? "guarded"
           : "type"
-        if (fill === "type" && action.watch !== undefined) startInsertion(action.watch, field, action.value)
-        return { ...answer, fill }
+        const watched = fill === "type" && action.watch !== undefined &&
+          startInsertion(action.watch, field, action.value)
+        return { ...answer, fill, watched }
       }
       case "Select": {
         const select = controlTarget(element) as HTMLSelectElement
