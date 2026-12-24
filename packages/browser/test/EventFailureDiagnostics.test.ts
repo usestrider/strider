@@ -15,6 +15,7 @@ import {
   type UserContext
 } from "@usestrider/browser"
 import * as Cause from "effect/Cause"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -353,6 +354,58 @@ describe("an observation whose source lost events", () => {
       lose(page)
       lostBySource(yield* Effect.flip(wait))
       assert.deepStrictEqual(checked, ["ws://example.com/"])
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  for (const { name, open } of targets) {
+    it.live(`fails a wait of ${name} that closes while it checks what arrived before the loss`, () =>
+      Effect.gen(function*() {
+        // Closing the scope that made a target closes it
+        const owner = yield* Scope.make()
+        const target: Page.Page | UserContext.UserContext = yield* open.pipe(Scope.provide(owner))
+        const checking = yield* Deferred.make<void>()
+        const wait = yield* NetworkConnection.next(
+          target,
+          undefined,
+          () => Deferred.succeed(checking, undefined).pipe(Effect.andThen(Effect.never))
+        ).pipe(Deadline.within("2 seconds"))
+        const events = Handles.target(target).behind.entry.events.connection
+        Events.publish(events, connection("webSocket", "script", "ws://example.com/"))
+        yield* Deferred.await(checking)
+        lose(target)
+        yield* Scope.close(owner, Exit.void)
+        gone(yield* Effect.flip(wait))
+      }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+  }
+
+  it.live("keeps what its source publishes after the loss from a wait still checking", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const checking = yield* Deferred.make<void>()
+      const refuse = yield* Deferred.make<boolean>()
+      const checked: Array<string> = []
+      const wait = yield* NetworkConnection.next(page, undefined, (found) =>
+        Effect.suspend(() => {
+          checked.push(found.url)
+          return Deferred.succeed(checking, undefined).pipe(Effect.andThen(Deferred.await(refuse)))
+        }))
+      const events = Handles.target(page).behind.entry.events.connection
+      Events.publish(events, connection("webSocket", "script", "ws://example.com/before"))
+      yield* Deferred.await(checking)
+      lose(page)
+      Events.publish(events, connection("webSocket", "script", "ws://example.com/after"))
+      yield* Deferred.succeed(refuse, false)
+      lostBySource(yield* Effect.flip(wait))
+      assert.deepStrictEqual(checked, ["ws://example.com/before"])
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.live("fails a wait with the loss when its page closes before it reaches it", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const wait = yield* NetworkConnection.next(page)
+      lose(page)
+      // Ends the channel before the wait's worker has run
+      Events.end(Handles.target(page).behind.entry.events.connection, crashed())
+      lostBySource(yield* Effect.flip(wait))
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 
   const unaffected = [
