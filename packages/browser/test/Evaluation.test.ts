@@ -361,6 +361,20 @@ describe("Evaluation argument reconstruction", () => {
     assert.strictEqual(reads, 1)
   })
 
+  for (const builtin of ["Date", "BigInt", "ArrayBuffer", "Map"] as const) {
+    it(`keeps the other constructors when reading ${builtin} throws`, () => {
+      const kept = runInNewContext(`
+        Object.defineProperty(globalThis, ${JSON.stringify(builtin)}, {
+          get() { throw new Error("no") }
+        });
+        ${Engine.keepConstructors}
+        const kept = globalThis[Symbol.for("@usestrider/browser/constructors")]
+        ;[${JSON.stringify(builtin)} in kept, typeof kept.Set, typeof kept.Promise]
+      `)
+      assert.deepStrictEqual([...kept], [false, "function", "function"])
+    })
+  }
+
   it("passes dates to a page that subclasses Date before the WebKit helper is installed", () => {
     const instance = runInNewContext(`(() => {
       ${Engine.keepConstructors}
