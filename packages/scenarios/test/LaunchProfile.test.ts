@@ -21,6 +21,10 @@ const retainOutput = (scratch: string, result: { stdout: string; stderr: string 
   fs.writeFileSync(path.join(scratch, "stderr.log"), result.stderr ?? "")
 }
 
+// For the runs that fail: the profiler rethrows, and a process ending by an uncaught error can deadlock on Node's
+// background threads (nodejs/node#64274; see spawnBin.ts).
+const singleThreaded = "--single-threaded"
+
 // Launches real browsers, so it runs only in the integration environment, holding the browser lock.
 describe.runIf(process.env["STRIDER_ENVIRONMENT"] === "nix-integration")("launch diagnostics", () => {
   it.each(["default", "persistent", "native"])("retains a complete successful report (%s)", (mode) => {
@@ -117,6 +121,7 @@ describe.runIf(process.env["STRIDER_ENVIRONMENT"] === "nix-integration")("launch
         const result = spawnSync(
           process.execPath,
           [
+            singleThreaded,
             "--import",
             path.join(scratch, "hooks.mjs"),
             path.join(directory, "launch-profile.ts"),
@@ -154,6 +159,7 @@ describe.runIf(process.env["STRIDER_ENVIRONMENT"] === "nix-integration")("launch
       )
       const output = path.join(scratch, "report.json")
       const result = spawnSync(process.execPath, [
+        singleThreaded,
         "--import",
         path.join(scratch, "hooks.mjs"),
         path.join(directory, "launch-profile.ts"),
@@ -182,6 +188,7 @@ describe.runIf(process.env["STRIDER_ENVIRONMENT"] === "nix-integration")("launch
       )
       const output = path.join(scratch, "report.json")
       const result = spawnSync(process.execPath, [
+        singleThreaded,
         "--import",
         path.join(scratch, "hooks.mjs"),
         path.join(directory, "launch-profile.ts"),

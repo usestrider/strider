@@ -13,10 +13,14 @@ import * as Session from "../src/internal/cli/session.ts"
 
 const bin = new URL("../src/bin/strider.ts", import.meta.url).pathname
 
+// The command and its daemon, which inherits this, end by process.exit(), which can deadlock on Node's background
+// threads (nodejs/node#64274). Drop the flag once the pinned Node has the fix.
+const singleThreaded = "--single-threaded"
+
 /** The real command, with its environment replaced; a real child process on the real filesystem. */
 const strider = (env: Readonly<Record<string, string>>, ...args: ReadonlyArray<string>) => {
   const { XDG_RUNTIME_DIR: _, ...inherited } = process.env
-  return spawnSync(process.execPath, [bin, ...args], {
+  return spawnSync(process.execPath, [singleThreaded, bin, ...args], {
     encoding: "utf8",
     timeout: 20_000,
     env: { ...inherited, NO_COLOR: "1", ...env }
@@ -173,7 +177,7 @@ describe("session files", () => {
       const { port } = server.address() as net.AddressInfo
       const { args, env } = command(endpoint(port))
       const { XDG_RUNTIME_DIR: _, ...inherited } = process.env
-      const child = spawn(process.execPath, [bin, ...args], {
+      const child = spawn(process.execPath, [singleThreaded, bin, ...args], {
         stdio: ["ignore", "ignore", "pipe"],
         timeout: 20_000,
         env: { ...inherited, NO_COLOR: "1", XDG_RUNTIME_DIR: temporary, XDG_STATE_HOME: temporary, ...env }
@@ -241,7 +245,15 @@ describe("session files", () => {
         await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
         const { port } = server.address() as net.AddressInfo
         const { XDG_RUNTIME_DIR: _, ...inherited } = process.env
-        const child = spawn(process.execPath, [bin, "start", "--name", "remote", "--attach-env", "REMOTE_BROWSER"], {
+        const child = spawn(process.execPath, [
+          singleThreaded,
+          bin,
+          "start",
+          "--name",
+          "remote",
+          "--attach-env",
+          "REMOTE_BROWSER"
+        ], {
           stdio: ["ignore", "ignore", "pipe"],
           timeout: 20_000,
           env: {
@@ -322,7 +334,7 @@ describe("session files", () => {
     try {
       const ready = path.join(temporary, "ready.sock")
       await new Promise<void>((resolve) => server.listen(ready, resolve))
-      const child = spawn(process.execPath, [bin, "__daemon", ready], {
+      const child = spawn(process.execPath, [singleThreaded, bin, "__daemon", ready], {
         stdio: ["pipe", "ignore", "ignore"],
         timeout: 20_000
       })

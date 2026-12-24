@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process"
 import * as fs from "node:fs"
 import { stripTypeScriptTypes } from "node:module"
 import * as os from "node:os"
@@ -8,6 +7,7 @@ import { expect, it } from "vitest"
 import { recordingProblems } from "../src/recordings.ts"
 import { scenarios } from "../src/scenarios.ts"
 import { selectScenarios, supportedOn } from "../src/selection.ts"
+import { spawnBin } from "./spawnBin.ts"
 
 it("prepares a fresh scenario working directory before constructing browser layers", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "scenario-setup-"))
@@ -125,19 +125,10 @@ it("copies the scenario comparison driver into a benchmark checkout", () => {
 
 it("rejects --upload and --record when --only selects scenarios with no recording", () => {
   for (const flag of ["--upload", "--record"]) {
-    const child = spawnSync(process.execPath, [
-      path.resolve(import.meta.dirname, "../src/bin.ts"),
-      flag,
-      "--only",
-      "login"
-    ], {
-      env: {
-        STRIDER_ENVIRONMENT: "nix-integration",
-        STRIDER_CHROMIUM: process.execPath,
-        STRIDER_FFMPEG: process.execPath
-      },
-      encoding: "utf8",
-      timeout: 15_000
+    const child = spawnBin([flag, "--only", "login"], {
+      STRIDER_ENVIRONMENT: "nix-integration",
+      STRIDER_CHROMIUM: process.execPath,
+      STRIDER_FFMPEG: process.execPath
     })
     expect(child.status).not.toBe(0)
     expect(child.stderr).toContain("None of the selected scenarios use a recording: login")
@@ -163,19 +154,11 @@ it("keeps helpers used by both libraries out of their reported implementation li
 it.each([{ example: "missing", args: ["--only"] }, { example: "empty", args: ["--only", ""] }])(
   "rejects an upload with a $example --only value",
   ({ args }) => {
-    const child = spawnSync(
-      process.execPath,
-      [path.resolve(import.meta.dirname, "../src/bin.ts"), "--upload", ...args],
-      {
-        env: {
-          STRIDER_ENVIRONMENT: "nix-integration",
-          STRIDER_CHROMIUM: process.execPath,
-          STRIDER_FFMPEG: process.execPath
-        },
-        encoding: "utf8",
-        timeout: 15_000
-      }
-    )
+    const child = spawnBin(["--upload", ...args], {
+      STRIDER_ENVIRONMENT: "nix-integration",
+      STRIDER_CHROMIUM: process.execPath,
+      STRIDER_FFMPEG: process.execPath
+    })
     expect(child.status).toBe(1)
     expect(child.stderr).toMatch(/--only|scenario names/i)
     expect(child.stderr).not.toContain("--upload needs")
@@ -223,19 +206,11 @@ it.each([
 ])(
   "rejects $mode with $example --only input before running",
   ({ args, message }) => {
-    const child = spawnSync(
-      process.execPath,
-      [path.resolve(import.meta.dirname, "../src/bin.ts"), ...args],
-      {
-        env: {
-          STRIDER_ENVIRONMENT: "nix-integration",
-          STRIDER_CHROMIUM: process.execPath,
-          STRIDER_FFMPEG: process.execPath
-        },
-        encoding: "utf8",
-        timeout: 15_000
-      }
-    )
+    const child = spawnBin([...args], {
+      STRIDER_ENVIRONMENT: "nix-integration",
+      STRIDER_CHROMIUM: process.execPath,
+      STRIDER_FFMPEG: process.execPath
+    })
     expect(child.status).toBe(1)
     expect(child.stderr).toMatch(message ?? /--only|scenario names/i)
     expect(child.stderr).not.toContain("--upload needs")
@@ -244,19 +219,11 @@ it.each([
 )
 
 it("honors attached --only=saucedemo for --upload without falling back to all recordings", () => {
-  const child = spawnSync(
-    process.execPath,
-    [path.resolve(import.meta.dirname, "../src/bin.ts"), "--upload", "--only=saucedemo"],
-    {
-      env: {
-        STRIDER_ENVIRONMENT: "nix-integration",
-        STRIDER_CHROMIUM: process.execPath,
-        STRIDER_FFMPEG: process.execPath
-      },
-      encoding: "utf8",
-      timeout: 15_000
-    }
-  )
+  const child = spawnBin(["--upload", "--only=saucedemo"], {
+    STRIDER_ENVIRONMENT: "nix-integration",
+    STRIDER_CHROMIUM: process.execPath,
+    STRIDER_FFMPEG: process.execPath
+  })
   expect(child.status).toBe(1)
   expect(child.stderr).toContain("--upload needs")
   expect(child.stderr).not.toContain("the-internet")
@@ -264,20 +231,16 @@ it("honors attached --only=saucedemo for --upload without falling back to all re
 })
 
 it("selects only the attached --only=saucedemo recording in --record", () => {
-  const child = spawnSync(
-    process.execPath,
-    [path.resolve(import.meta.dirname, "../src/bin.ts"), "--record", "--only=saucedemo"],
-    {
-      env: {
-        STRIDER_ENVIRONMENT: "nix-integration",
-        STRIDER_CHROMIUM: "/nonexistent/strider-chromium",
-        STRIDER_FFMPEG: process.execPath
-      },
-      encoding: "utf8",
-      timeout: 15_000
-    }
-  )
-  expect(child.status).not.toBe(0)
+  const child = spawnBin(["--record", "--only=saucedemo"], {
+    STRIDER_ENVIRONMENT: "nix-integration",
+    STRIDER_CHROMIUM: "/nonexistent/strider-chromium",
+    STRIDER_FFMPEG: process.execPath
+  })
+  expect(child).toMatchObject({
+    status: 1,
+    signal: null,
+    stderr: expect.stringContaining("No browser executable found at /nonexistent/strider-chromium")
+  })
   expect(child.stdout).toContain("recording saucedemo, live")
   expect(child.stdout).not.toContain("recording the-internet, live")
 })
