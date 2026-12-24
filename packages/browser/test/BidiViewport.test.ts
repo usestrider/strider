@@ -469,6 +469,43 @@ describe("BidiAdapter viewports", () => {
       assert.deepStrictEqual(widthsFor(sent, (params) => params.userContexts?.includes("U1") === true), [null])
     }))
 
+  it.effect("resets a released viewport when Firefox refuses removal as the connection closes", () =>
+    Effect.gen(function*() {
+      const made = yield* make()
+      const { sent, session } = made
+      const connection = yield* Scope.make()
+      const state = {
+        ...made.state,
+        options: { ...made.state.options, ownership: "attached" as const },
+        cleanupScope: connection
+      }
+      const context = yield* Contexts.createUserContext(state, options)
+      made.page("P1", "U1" as BrowserBidi.UserContext)
+      const lifetime = yield* Scope.make()
+      yield* declare(state, { _tag: "UserContext", context }, 1100, lifetime)
+      const removing = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      session.rejects = (entry) => entry.method === "browser.removeUserContext"
+      session.around = (entry, next) =>
+        entry.method === "browser.removeUserContext"
+          ? Deferred.succeed(removing, undefined).pipe(Effect.andThen(Deferred.await(answer)), Effect.andThen(next))
+          : next
+      const removal = yield* Contexts.removeUserContext(state, context).pipe(Effect.exit, Effect.forkChild)
+      yield* Deferred.await(removing)
+      // Released while the context is being removed, so its write is skipped
+      yield* Scope.close(lifetime, Exit.void)
+      sent.length = 0
+      // The connection is closing but its transport still answers until the session ends.
+      yield* Scope.addFinalizer(
+        connection,
+        Deferred.succeed(answer, undefined).pipe(Effect.andThen(Fiber.await(removal)))
+      )
+      yield* Scope.close(connection, Exit.void)
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(removal)))
+      // The context lives on, and must not keep the viewport nothing declares any more
+      assert.deepStrictEqual(widthsFor(sent, (params) => params.userContexts?.includes("U1") === true), [null])
+    }))
+
   it.effect("sends nothing more for a removal interrupted by the connection closing", () =>
     Effect.gen(function*() {
       const made = yield* make()
