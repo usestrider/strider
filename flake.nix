@@ -80,7 +80,6 @@
           integration = pkgs.mkShellNoCC {
             # ffmpeg for Chromium video recordings
             packages = toolchain ++ [ pkgs.ffmpeg-headless ];
-            STRIDER_PROBE_GDB = "${pkgs.gdb}/bin/gdb";
             # What the tests check that they run in
             STRIDER_ENVIRONMENT = "nix-integration";
             # The browsers, and nothing else looked up
