@@ -4969,6 +4969,28 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "fails a design-mode fill when a listener hides beforeinput and turns editing off after setContent",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.setContent(`<p id="target">old</p><script>
+              document.designMode = "on"
+              window.addEventListener("beforeinput", (event) => {
+                event.stopImmediatePropagation()
+                document.designMode = "off"
+              }, { capture: true, once: true })
+            </script>`)
+            yield* page.activate
+            const target = page.locator("#target")
+            const result = yield* target.fill("new").pipe(Effect.result)
+            assert.strictEqual(yield* target.readText, "old")
+            assert(result._tag === "Failure", "fill succeeded without inserting text")
+            assert(isUninserted(result.failure), String(result.failure))
+          })),
+        timeout
+      )
+
+      it.effect(
         "fails a design-mode fill when document.open leaves nowhere for the text to go",
         () =>
           Effect.scoped(Effect.gen(function*() {
