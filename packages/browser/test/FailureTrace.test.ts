@@ -1223,3 +1223,41 @@ it("keeps an earlier shared-browser crash when a later passing test recycles the
     for (const file of [...files, ...reports]) fs.rmSync(file, { recursive: true, force: true })
   }
 }, 30_000)
+
+describe.runIf(process.platform === "linux")("a slow case's machine samples", () => {
+  it("are in a timed-out case's trace from before and after its limit, and never in a passing case's", async () => {
+    const { spawnSync } = await import("node:child_process")
+    const directory = failures
+    const run = spawnSync("pnpm", [
+      "exec",
+      "vitest",
+      "--run",
+      "--config",
+      "packages/browser/test/fixtures/failureTrace/vitest.config.ts",
+      "slow.fixture"
+    ], {
+      cwd: new URL("../../../", import.meta.url),
+      encoding: "utf8",
+      env: { ...process.env, STRIDER_TRACE_RETAIN_PASSES: "1" }
+    })
+    expect(run.status, run.stdout + run.stderr).toBe(1)
+    const files = fixtureFiles(run.stderr)
+    const tests = files.filter((name) => name.includes("-test"))
+    expect(tests.length, run.stdout + run.stderr).toBe(1)
+    const entries = fs.readFileSync(new URL(tests[0]!, directory), "utf8").replace(/\n$/, "").split("\n").map((line) =>
+      JSON.parse(line)
+    )
+    expect(entries[0].scope).toContain("times out")
+    const started = Date.parse(entries.find((entry) => entry.payload === "STEP_STARTED").timestamp)
+    const answered = Date.parse(entries.find((entry) => entry.payload === "LATE_ANSWER").timestamp)
+    const samples = entries.filter((entry) => entry.kind === "machine-sample").map((entry) => ({
+      at: Date.parse(entry.timestamp),
+      ...JSON.parse(entry.payload)
+    }))
+    // The case's limit is 1.6 s, and its answer comes at 3 s
+    expect(samples.filter((sample) => sample.at < started + 1600).length).toBeGreaterThan(0)
+    expect(samples.filter((sample) => sample.at > started + 1600 && sample.at <= answered).length).toBeGreaterThan(1)
+    expect(samples[0].processes[0].pid).toEqual(expect.any(Number))
+    for (const name of files) fs.unlinkSync(new URL(name, directory))
+  }, 30_000)
+})

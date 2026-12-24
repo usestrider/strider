@@ -8,6 +8,7 @@ import "./traceProcesses.ts"
 import type { Entry, Origin } from "./failureTrace.ts"
 import { connection, install, TraceBuffer } from "./failureTrace.ts"
 import * as FirefoxCrashReports from "./firefoxCrashReports.ts"
+import * as HostSamples from "./hostSamples.ts"
 import * as PageCallProbe from "./pageCallProbe.ts"
 import { summarize } from "./pointerRecipients.ts"
 import { installTransfer, TransferScope } from "./traceTransfer.ts"
@@ -40,7 +41,12 @@ installTransfer(() => {
     ? transfers.get(id) ?? sharedTransfer
     : sharedTransfer
 })
-const active = new Map<string, { trace: TraceBuffer; inBody: boolean; started: number }>()
+const active = new Map<
+  string,
+  { trace: TraceBuffer; inBody: boolean; started: number; samples: () => ReadonlyArray<HostSamples.Sample> }
+>()
+// What the file's samplers cost and couldn't read, for the timing report: a passing run writes no trace to show it
+let sampleTally = HostSamples.emptyTally()
 let sharedFile = ""
 let fileStarted = Date.now()
 const completed = new Map<string, { file?: string | undefined; sequence: number; bytes: number; overflow: boolean }>()
@@ -117,7 +123,13 @@ const pageCreations = (entries: ReadonlyArray<Entry>): Array<Entry> => {
   })
 }
 
-const save = (file: string, trace: TraceBuffer, scope: string, passing = false): string | undefined => {
+const save = (
+  file: string,
+  trace: TraceBuffer,
+  scope: string,
+  passing = false,
+  samples: ReadonlyArray<HostSamples.Sample> = []
+): string | undefined => {
   const entries = trace.entries()
   const presses = summarize(entries)
   if (presses.length > 0) {
@@ -127,6 +139,16 @@ const save = (file: string, trace: TraceBuffer, scope: string, passing = false):
       connection: "recorder",
       kind: "pointer-recipient-summary",
       payload: JSON.stringify(presses)
+    })
+  }
+  // Outside the buffer, where they would push out protocol history
+  for (const sample of samples) {
+    entries.push({
+      sequence: 0,
+      timestamp: sample.timestamp,
+      connection: "recorder",
+      kind: "machine-sample",
+      payload: JSON.stringify(sample)
     })
   }
   // Each creation's record follows its command, in the order written
@@ -315,6 +337,8 @@ export default class FailureTraceRunner extends TestRunner {
     passBytes = 16 * 1024 * 1024
     passExhausted = false
     lastPassingFile = undefined
+    sampleTally = HostSamples.emptyTally()
+    for (const running of active.values()) running.samples()
     active.clear()
     completed.clear()
     sharedAcquisitions = 0
@@ -323,7 +347,17 @@ export default class FailureTraceRunner extends TestRunner {
     await super.onBeforeRunTask(task)
     // Vitest returns early for skipped/todo tasks without calling onAfterRunTask.
     if (task.type === "test" && (task.mode === "run" || task.mode === "queued")) {
-      active.set(task.id, { trace: new TraceBuffer(), inBody: false, started: Date.now() })
+      active.set(task.id, {
+        trace: new TraceBuffer(),
+        inBody: false,
+        started: Date.now(),
+        // A skip from `aroundEach` reaches neither `onAfterRetryTask` nor `onAfterRunTask`. A failed case goes on
+        // being sampled: what its cleanup waits on is what its trace needs
+        samples: HostSamples.start(sampleTally, {
+          over: () =>
+            task.result?.state === "skip" || Boolean(task.result && "pending" in task.result && task.result.pending)
+        })
+      })
       transfers.set(task.id, new TransferScope(() => connection("child-transfer")))
     }
   }
@@ -343,6 +377,7 @@ export default class FailureTraceRunner extends TestRunner {
     if ((task.result && "pending" in task.result && task.result.pending) || task.result?.state === "skip") {
       transfers.get(task.id)?.close()
       transfers.delete(task.id)
+      active.get(task.id)?.samples()
       active.get(task.id)?.trace.clear()
       active.delete(task.id)
     }
@@ -382,8 +417,9 @@ export default class FailureTraceRunner extends TestRunner {
         console.error("Couldn't capture the runner's processes", error)
       }
     }
+    const samples = running.samples()
     const file = failed || retainPasses || diagnosticTest(task)
-      ? save(filename(task, "test"), running.trace, task.name, !failed && !diagnosticTest(task))
+      ? save(filename(task, "test"), running.trace, task.name, !failed && !diagnosticTest(task), failed ? samples : [])
       : undefined
     const sequence = running.trace.entries().at(-1)?.sequence ?? 0
     if (file !== undefined && (failed || diagnosticTest(task))) {
@@ -394,6 +430,7 @@ export default class FailureTraceRunner extends TestRunner {
   override async onAfterRunSuite(suite: RunnerTestSuite) {
     await super.onAfterRunSuite(suite)
     if (suite.file !== suite) return
+    if (sampleTally.samples > 0) Object.assign(suite.meta, { machineSamples: sampleTally })
     sharedTransfer.close()
     if (suite.result?.state === "fail" || retainPasses || diagnosticFile(suite)) {
       save(
