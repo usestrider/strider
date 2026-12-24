@@ -256,14 +256,22 @@ export interface Keyboard {
    * **Details**
    *
    * The page gets a cancelable `beforeinput` (`insertText`, with the whole text) and then `input`; a page that
-   * cancels the `beforeinput` gets nothing inserted. A newline goes into a textarea or a contenteditable element as
-   * a line break, and never submits a form. Chromium inserts the text with its own command. Firefox and stock
-   * WebKit insert it with the page's editing command (`execCommand("insertText")`).
+   * cancels the `beforeinput` gets nothing inserted. An element with an `EditContext`, on Chromium, gets
+   * `textupdate` with the text instead, and no `beforeinput`. A newline goes into a textarea or a contenteditable
+   * element as a line break, and never submits a form. An input drops it, so `"\n"` alone over selected text removes
+   * that text. Chromium inserts the text with its own command. Firefox and stock WebKit insert it with the page's
+   * editing command (`execCommand("insertText")`).
+   *
+   * Chromium's command takes text that is exactly `"\n"` as pressing Enter. There, where the focus is on an input,
+   * in a frame or a shadow root as anywhere, Strider inserts `"\r\n"`, the same line break, and the page's
+   * `beforeinput` carries that.
    *
    * **Gotchas**
    *
    * - Firefox's editing command fires no `beforeinput`, so on Firefox Strider dispatches it itself, and it is
    *   untrusted: its `isTrusted` is `false`.
+   * - On Chromium, `"\n"` alone is also inserted as `"\r\n"` where Strider can't tell what has the focus, as while a
+   *   navigation is pending.
    *
    * **Example** (Entering text an input method composes)
    *

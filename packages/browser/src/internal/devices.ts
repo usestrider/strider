@@ -30,6 +30,25 @@ interface Owner {
   readonly page: Model.PageEntry
 }
 
+/**
+ * The events as the backend is sent them: a native insertion of a single line break asks the browser what has the
+ * focus first (`Runtime.insertedLineBreak`), under the input permit, so it asks after the input before it.
+ */
+const asInserted = (
+  owner: Owner,
+  events: ReadonlyArray<Adapter.InputEvent>,
+  id: Diagnostics.OperationId
+): Effect.Effect<ReadonlyArray<Adapter.InputEvent>> => {
+  const event = events[0]
+  return owner.runtime.model.adapter.textInsertion !== "native" || events.length !== 1 ||
+      event?._tag !== "InsertText" || event.text !== "\n"
+    ? Effect.succeed(events)
+    : Effect.map(
+      Runtime.insertedLineBreak(owner.runtime, owner.page, id),
+      (text) => [{ _tag: "InsertText", text }]
+    )
+}
+
 /** Sends a gesture under the page's input permit and the deadline in force, mapping failures through `fail`. */
 const sending = <E>(
   owner: Owner,
@@ -62,9 +81,10 @@ const sending = <E>(
           id
         ))
       }
-      const events = build(state)
-      if (!Array.isArray(events)) return yield* Effect.fail(fail(events as Failure, id))
-      const inserted = Runtime.insertsInPage(owner.runtime, events as ReadonlyArray<Adapter.InputEvent>)
+      const built = build(state)
+      if (!Array.isArray(built)) return yield* Effect.fail(fail(built as Failure, id))
+      const events = yield* asInserted(owner, built as ReadonlyArray<Adapter.InputEvent>, id)
+      const inserted = Runtime.insertsInPage(owner.runtime, events)
       if (Option.isSome(inserted)) {
         // Where the focus can't take text, the text goes nowhere, as a native insertion's does
         return yield* Runtime.insertText(owner.runtime, owner.page, inserted.value.text, inserted.value.beforeInput, id)
@@ -84,21 +104,21 @@ const sending = <E>(
             )
           )
       }
-      yield* owner.runtime.model.adapter.dispatchInput(owner.page.id, events as ReadonlyArray<Adapter.InputEvent>).pipe(
+      yield* owner.runtime.model.adapter.dispatchInput(owner.page.id, events).pipe(
         Effect.tapError((error) =>
           Effect.sync(() => {
             // A page that is gone took its input with it, and input refused before any of it was written left
             // nothing pressed; otherwise the gesture may have left input pressed
             if (Deadline.isTimeout(error) || (error.reason._tag !== "Gone" && error.unsent !== true)) {
-              Input.uncertain(state, `${operation}: ${error.message}`, events as ReadonlyArray<Adapter.InputEvent>)
+              Input.uncertain(state, `${operation}: ${error.message}`, events)
             }
-          }).pipe(Effect.andThen(restoring(owner, events as ReadonlyArray<Adapter.InputEvent>)))
+          }).pipe(Effect.andThen(restoring(owner, events)))
         ),
         // Cut short, by a deadline or a dialog, it may still have pressed something
         Effect.onInterrupt(() =>
-          Effect.sync(() =>
-            Input.uncertain(state, `${operation}: interrupted`, events as ReadonlyArray<Adapter.InputEvent>)
-          ).pipe(Effect.andThen(restoring(owner, events as ReadonlyArray<Adapter.InputEvent>)))
+          Effect.sync(() => Input.uncertain(state, `${operation}: interrupted`, events)).pipe(
+            Effect.andThen(restoring(owner, events))
+          )
         ),
         Effect.catch((error) => {
           const mapped = Operation.fromAdapter(error, id, owner.runtime.backend)

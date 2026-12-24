@@ -20,7 +20,7 @@ import * as Schema from "effect/Schema"
 import * as MonotonicInstant from "./MonotonicInstant.ts"
 
 /**
- * Schema for the id that links an operation's span, its diagnostics, and its trace entry.
+ * Schema for the id of an operation, which its failures, its span, and its trace entry carry.
  *
  * @stability unstable
  * @category schemas
@@ -29,7 +29,18 @@ import * as MonotonicInstant from "./MonotonicInstant.ts"
 export const OperationId = Schema.String.pipe(Schema.brand("~@usestrider/browser/Diagnostics/OperationId"))
 
 /**
- * Id that links an operation's span, its diagnostics, and its trace entry.
+ * Id of an operation, which links a failure's diagnostics to its span and its entry in a trace.
+ *
+ * **Details**
+ *
+ * The span carries it in the `browser.operation.id` attribute, and the operation's step in a trace in the parameter of
+ * that name. Every run of an operation has an id of its own, and so does a step of another operation.
+ *
+ * **Gotchas**
+ *
+ * Some failures have an id that no span carries: those of an event wait or a `waitFor`, of a call refused before it
+ * starts, such as `page.goto` with an invalid URL, of a route handler's own run, and of a connection's protocol
+ * handshake under a `layerConnect`.
  *
  * @stability unstable
  * @category models

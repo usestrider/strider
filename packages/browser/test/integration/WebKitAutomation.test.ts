@@ -7,14 +7,17 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
+import { Operation } from "@usestrider/browser"
 import * as Protocol from "@usestrider/browser/protocol/Protocol"
 import * as Automation from "@usestrider/browser/webkit-automation-protocol/Automation"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as FileSystem from "effect/FileSystem"
 import * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import * as Launch from "../../src/internal/launch.ts"
 import * as ProtocolClient from "../../src/internal/protocolClient.ts"
 import * as WebKitAutomation from "../../src/internal/webkitAutomation.ts"
 import * as InspectorSocket from "../../src/internal/webkitInspectorSocket.ts"
@@ -209,6 +212,28 @@ describe("WebKit's Automation protocol, over stock WebKitGTK's inspector socket"
           const inspector = yield* session.inspect(listed.id)
           const evaluated = yield* inspector("Runtime.evaluate", { expression: "document.title", returnByValue: true })
           assert.strictEqual(evaluated.result.result.value, "true")
+        }).pipe(Effect.scoped),
+      timeout
+    )
+
+    it.effect(
+      "identifies a later process failure by the operation that started that process",
+      () =>
+        Effect.gen(function*() {
+          yield* useXvfb()
+          const fs = yield* FileSystem.FileSystem
+          const executablePath = `${yield* fs.makeTempDirectoryScoped()}/MiniBrowser`
+          yield* fs.symlink(webkitgtk.executable, executablePath)
+          const group = yield* WebKitAutomation.start({ executablePath }).pipe(
+            Effect.provide(socketConnector),
+            Launch.span("Browser.launch", { executablePath })
+          )
+          yield* fs.remove(executablePath)
+          yield* Effect.gen(function*() {
+            const { id } = yield* Operation.Current
+            const error = yield* Effect.flip(group.launch({}))
+            assert.strictEqual(error.diagnostics.operationId, id)
+          }).pipe(Operation.named("Browser.newContext"))
         }).pipe(Effect.scoped),
       timeout
     )

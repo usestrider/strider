@@ -182,20 +182,32 @@ export const register = <S, P, D, E, R>(
             ? Effect.scoped(deciding)
             : Scope.provide(deciding, registrationScope))
         })
+        // One id for the decision's span and its own failures; an operation the handler runs keeps its own
+        const operationId = Spans.newId()
         const operation = Effect.gen(function*() {
           const record = yield* Operation.record
-          const outcome = yield* decided.pipe(BrowserClock.timeoutOn(clock, BrowserClock.millisLeft(clock, at)))
-          ended = Option.isNone(outcome) || outcome.value === undefined
-            ? { _tag: "Expired", timeout: record.timeout(Option.none()) }
-            : outcome.value
+          const outcome = yield* Effect.raceFirst(
+            Effect.map(decided, (value) => ({ _tag: "Done" as const, value })),
+            Effect.map(
+              record.timer(clock, BrowserClock.millisLeft(clock, at)),
+              (timeout) => ({ _tag: "TimedOut" as const, timeout })
+            )
+          )
+          ended = outcome._tag === "TimedOut"
+            ? { _tag: "Expired", timeout: outcome.timeout(Option.none()) }
+            : outcome.value ?? { _tag: "Expired", timeout: record.timeout(Option.none()) }
           if (ended._tag === "Failed") return yield* Effect.failCause(ended.cause)
           if (ended._tag === "Expired") return yield* Effect.fail(ended.timeout)
           yield* Effect.annotateCurrentSpan("browser.handler.decision", ended.decision._tag)
           return ended
         }).pipe(
           (self) => Operation.under(self, at),
-          Operation.apart(options.name, budget),
-          Spans.operation(options.name, { attributes: { "browser.page.id": id, ...options.attributes(subject) } })
+          Operation.apart(options.name, budget, operationId),
+          Spans.operation(
+            options.name,
+            { attributes: { "browser.page.id": id, ...options.attributes(subject) } },
+            operationId
+          )
         )
         const fiber = yield* FiberSet.run(
           fibers,

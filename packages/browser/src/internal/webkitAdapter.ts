@@ -256,6 +256,7 @@ export const connect: (
         return { document: node.document, data }
       }),
       contentFrame: refuse("frames.contentFrame", "stock WebKit's inspector can't say which frame an iframe holds"),
+      focusedElement: refuse("input.native", "Only native text insertion asks which element has the focus"),
       captureRequestBody: (request, limit) => Network.captureRequestBody(state, request, limit),
       requestBody: (hop) => Network.requestBody(state, hop),
       pausedRequestBody: (obligation) => Obligations.pausedRequestBody(state, obligation),

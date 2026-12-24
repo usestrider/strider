@@ -61,18 +61,25 @@ const fits = Effect.fnUntraced(function*(
     yield* FileInputImpl.refuseFolders(runtime, selected).pipe(Effect.mapError(refused))
   }
   if (Option.isNone(chooser.element) || (selected.length <= 1 && selected.every((kind) => kind === "Unknown"))) return
-  const record = yield* Operation.start("FileChooser.handle")
-  yield* FileInputImpl.checkSelection(runtime, chooser.element.value, selected, {
-    page: Option.some(page),
-    at: record.budget.at,
-    id: record.id
-  }).pipe(Effect.mapError((failure) =>
-    failure._tag === "Reason"
-      ? refused(failure.reason)
-      : failure._tag === "Gone"
-      ? failure.error
-      : failure.error ?? record.timeout(Option.none())
-  ))
+  // The running operation's record, so its failures carry what it sent; a selection run outside any has its own
+  const running = yield* Operation.current
+  const record = Option.isSome(running) ? running.value : yield* Operation.start("FileChooser.handle")
+  // The deadline in force, which one the handler puts around the selection shortens
+  const { at, budget } = yield* Operation.budget
+  yield* record.during(
+    "resolving",
+    FileInputImpl.checkSelection(runtime, chooser.element.value, selected, {
+      page: Option.some(page),
+      at,
+      id: record.id
+    }).pipe(Effect.mapError((failure) =>
+      failure._tag === "Reason"
+        ? refused(failure.reason)
+        : failure._tag === "Gone"
+        ? failure.error
+        : failure.error ?? record.timeout(Option.none(), undefined, budget)
+    ))
+  )
 })
 
 const toPending = (
@@ -193,20 +200,28 @@ const prepareMade = Effect.fnUntraced(function*(
   node: Adapter.NodeBinding,
   files: ReadonlyArray<FileInputImpl.TransferFile>
 ) {
-  // Part of the handler's decision, under its deadline
-  const record = yield* Operation.start("FileChooser.handle")
+  // Part of the handler's decision: its record and deadline
+  const record = yield* Operation.record
+  const { at, budget } = yield* Operation.budget
   const mapFailure = (failure: Effect.Error<ReturnType<typeof FileInputImpl.prepareMade>>) =>
     failure._tag === "Gone"
       ? failure.error
       : failure._tag === "Reason"
       ? failure.reason
-      : record.timeout(Option.some("The page didn't answer before the deadline; the files may have been set"))
-  const apply = yield* FileInputImpl.prepareMade(runtime, node, files, {
-    dispatch: record,
-    page: Option.some(page),
-    at: record.budget.at,
-    id: record.id
-  }).pipe(Effect.mapError(mapFailure))
+      : record.timeout(
+        Option.some("The page didn't answer before the deadline; the files may have been set"),
+        undefined,
+        budget
+      )
+  const apply = yield* record.during(
+    "resolving",
+    FileInputImpl.prepareMade(runtime, node, files, {
+      dispatch: record,
+      page: Option.some(page),
+      at,
+      id: record.id
+    }).pipe(Effect.mapError(mapFailure))
+  )
   return Effect.andThen(Effect.sync(() => record.markSent()), apply).pipe(
     Effect.mapError(mapFailure),
     Effect.as({ _tag: "Cancel" } satisfies Adapter.Decision as Adapter.Decision)

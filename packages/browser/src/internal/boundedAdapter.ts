@@ -86,6 +86,7 @@ const methods: { readonly [K in Method]: K extends Release ? typeof release : Ki
   releaseNodes: release,
   dispatchInput: write("the input"),
   contentFrame: read("the iframe's frame"),
+  focusedElement: read("the focused element"),
   geometry: read("the element's geometry"),
   resolve: write("the decision"),
   declare: write("the declaration"),

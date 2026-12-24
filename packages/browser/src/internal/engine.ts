@@ -810,6 +810,8 @@ export const Response = Schema.Union([
     fill: Schema.NullOr(Schema.Literals(["type", "set", "guarded"])),
     /** For a fill: the field is watched, and `insertionRead` answers what became of its input. */
     watched: Schema.optional(Schema.Boolean),
+    /** For a fill with `"\n"`: the field is an `input`, so a native insertion is sent `"\r\n"`. */
+    crlf: Schema.optional(Schema.Boolean),
     /** For `Select`, once applied: the values of the options it selected, in document order. */
     selected: Schema.NullOr(Schema.Array(Schema.String)),
     /** For `Measure`: the element's box in its viewport, and the document's scroll offset, as the round read them. */
@@ -6558,7 +6560,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   ) => {
     if (endedInsertions.includes(token)) return false
     endInsertion()
-    const wanted = wellFormed(text)
+    // What the browser's insertion is sent
+    const wanted = text === "\n" && isHTML(target, "input") ? "\r\n" : wellFormed(text)
     // A field that already holds it can't be found to have taken nothing, and asking can wait on a navigation
     if (fieldContents(target) === wanted) return false
     const send = binding === undefined ? undefined : (globalThis as any)[binding]
@@ -7211,7 +7214,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
             const miss = focusMiss(field, shown)
             if (miss !== null) return focusMissed(field, miss)
             const watched = action.watch !== undefined && startInsertion(action.watch, field, action.value)
-            return { ...answer, fill: "type", watched }
+            return { ...answer, fill: "type", watched, crlf: action.value === "\n" && isHTML(field, "input") }
           }
           const candidate = fillCandidate(field, action.value)
           if (candidate === undefined) {
@@ -7237,7 +7240,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           : "type"
         const watched = fill === "type" && action.watch !== undefined &&
           startInsertion(action.watch, field, action.value)
-        return { ...answer, fill, watched }
+        return { ...answer, fill, watched, crlf: action.value === "\n" && isHTML(field, "input") }
       }
       case "Select": {
         const select = controlTarget(element) as HTMLSelectElement

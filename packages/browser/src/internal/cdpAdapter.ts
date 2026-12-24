@@ -574,6 +574,7 @@ export const connect: (
       guardVerdicts: Input.guardBinding,
       dispatchInput: (page, events, frame, lands) => Input.dispatchInput(state, page, events, frame, lands),
       contentFrame: (node) => Input.contentFrame(state, node),
+      focusedElement: (document, world) => Input.focusedElement(state, document, world),
       releaseNodes: () => Effect.void,
       geometry: (node, kind) => Geometry.read(state, node, kind),
       setInputFiles: (node, files) => Input.setInputFiles(state, node, files),

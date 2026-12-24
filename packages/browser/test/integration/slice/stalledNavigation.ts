@@ -205,6 +205,73 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
       )
 
       it.effect(
+        "returns from inserting a line break while a navigation to a server that never answers is pending",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name !== "Chromium") context.skip("Requires native insertion")
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            yield* page.goto(served.fixture(`<input autofocus value="old">`), { waitUntil: "load" })
+            yield* page.locator("input").focus()
+            yield* page.evaluateInMainWorld(() => {
+              location.href = "/never"
+            })
+            yield* served.requested("/never")
+            const result = yield* page.keyboard.insertText("\n").pipe(Effect.timeout("1 second"), Effect.result)
+            assert(result._tag === "Success", result._tag === "Failure" ? String(result.failure) : "")
+          })),
+        timeout
+      )
+
+      for (const step of ["focusedElement", "contentFrame"]) {
+        it.effect(
+          `returns from inserting a line break when navigation starts during the focused frame lookup at ${step}`,
+          (context) =>
+            Effect.scoped(Effect.gen(function*() {
+              if (name !== "Chromium") context.skip("Requires native insertion")
+              const served = yield* stallingServer
+              const page = yield* Browser.newPage()
+              yield* page.goto(served.fixture(`<iframe srcdoc="<input>"></iframe>`), { waitUntil: "load" })
+              const frame = page.locator("iframe")
+              yield* page.frame(frame).locator("input").focus()
+              assert(frame instanceof LocatorImpl)
+              const { adapter } = frame.owner.runtime.model
+              const { contentFrame, focusedElement } = adapter
+              const lookup = yield* Deferred.make<void>()
+              const navigating = yield* Deferred.make<void>()
+              yield* Effect.gen(function*() {
+                yield* Deferred.await(lookup)
+                yield* page.evaluateInMainWorld(() => {
+                  location.href = "/never"
+                })
+                yield* served.requested("/never")
+                yield* Deferred.succeed(navigating, undefined)
+              }).pipe(Effect.forkScoped)
+              // Let the parent start navigating before the selected lookup goes to Chromium. Both calls
+              // still run against the browser, which can hold their replies until the navigation ends.
+              const start = Deferred.succeed(lookup, undefined).pipe(Effect.andThen(Deferred.await(navigating)))
+              const observed: typeof focusedElement = (document, world) =>
+                Effect.andThen(start, focusedElement(document, world))
+              const entering: typeof contentFrame = (node) => Effect.andThen(start, contentFrame(node))
+              yield* Effect.addFinalizer(() =>
+                Effect.sync(() => {
+                  Object.assign(adapter, { contentFrame, focusedElement })
+                })
+              )
+              Object.assign(
+                adapter,
+                step === "focusedElement" ? { focusedElement: observed } : { contentFrame: entering }
+              )
+              const result = yield* page.keyboard.insertText("\n").pipe(Effect.timeout("1 second"), Effect.result)
+              assert.isTrue(Deferred.isDoneUnsafe(lookup))
+              yield* Deferred.await(navigating).pipe(Effect.timeout("1 second"))
+              assert(result._tag === "Success", result._tag === "Failure" ? String(result.failure) : "")
+            })),
+          timeout
+        )
+      }
+
+      it.effect(
         "a fill accepts a late binding verdict while its input handler's navigation stalls the watch read",
         (context) =>
           Effect.scoped(Effect.gen(function*() {

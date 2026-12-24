@@ -1453,6 +1453,15 @@ export interface AdapterConnection {
    * while it holds none, or where the backend can't name an object's or embed's.
    */
   readonly contentFrame: (node: NodeBinding) => Effect.Effect<Option.Option<Target.NavigableId>, AdapterError>
+  /**
+   * The deepest element that has a document's focus, through open and closed shadow roots, asked in `world`: `None`
+   * where the document has none. A frame element is answered as itself. Only a backend whose `textInsertion` is
+   * `"native"` is asked.
+   */
+  readonly focusedElement: (
+    document: Target.DocumentId,
+    world: World
+  ) => Effect.Effect<Option.Option<{ readonly localName: string; readonly node: NodeBinding }>, AdapterError>
   /** Geometry includes its coordinate document; native queries can cross same-process frame boundaries. */
   readonly geometry: (node: NodeBinding, kind: Geometry.Kind) => Effect.Effect<Geometry.Result, AdapterError>
 

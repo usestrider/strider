@@ -447,6 +447,7 @@ export const connect = (
       textInsertion: "native",
       dispatchInput: () => Effect.mapError(unsupported("input.native"), Adapter.unsent),
       contentFrame: () => unsupported("engine"),
+      focusedElement: () => unsupported("engine"),
       releaseNodes: () => Effect.void,
       geometry: () => unsupported("Locator.boundingBox"),
       resolve: (obligation, decision) =>
