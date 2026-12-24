@@ -392,8 +392,7 @@ const hung: Close = () => Effect.never
 const healthy: Close = (end) => Effect.asVoid(end)
 
 /** Answers at once, and ends the page 3 s later. */
-const slow: Close = (end) =>
-  Effect.sleep("3 seconds").pipe(Effect.andThen(end), Effect.forkDetach, Effect.asVoid)
+const slow: Close = (end) => Effect.sleep("3 seconds").pipe(Effect.andThen(end), Effect.forkDetach, Effect.asVoid)
 
 const refused: Close = () => Effect.fail(refusal)
 
@@ -404,7 +403,7 @@ const unanswered: Close = () =>
       reason: {
         _tag: "Protocol",
         error: new Protocol.ProtocolError({
-          reason: new Protocol.CommandTimeout({ method: "Target.closeTarget", after: Duration.seconds(30) })
+          reason: new Protocol.NoReply({ method: "Target.closeTarget", timeout: Duration.seconds(30) })
         })
       }
     })
@@ -552,7 +551,8 @@ describe("Ownership.release of several pages in one scope", () => {
       const releases = Effect.gen(function*() {
         for (let index = 0; index < 2; index++) {
           const page = yield* newPage(hung)
-          yield* ownership.release({ ...page, state: Readable.of(yield* ownedBy(scope)) }, scope)
+          const state = Readable.of(yield* ownedBy(scope))
+          yield* ownership.release({ ...page, state } as unknown as Model.PageEntry, scope)
         }
       })
       yield* endsAfter(yield* releases.pipe(withClock, Effect.forkChild({ startImmediately: true })), 60)
@@ -565,5 +565,4 @@ describe("Ownership.release of several pages in one scope", () => {
     }).pipe(Effect.scoped))
 })
 
-const ownedBy = (scope: Scope.Scope) =>
-  SubscriptionRef.make({ status: { _tag: "Open" }, owner: Option.some(scope) })
+const ownedBy = (scope: Scope.Scope) => SubscriptionRef.make({ status: { _tag: "Open" }, owner: Option.some(scope) })
