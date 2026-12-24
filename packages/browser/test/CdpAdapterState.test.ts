@@ -11981,7 +11981,7 @@ describe("CDP restoration cleanup", () => {
             contextEntry: {},
             state: { getUnsafe: () => ({ owner: Option.some(scope) }) }
           }) as unknown as Model.PageEntry
-        state.pageClosing = () => Option.isSome(ownership.closingReason(modelPage(owner)))
+        state.pageClosing = () => ownership.isClosing(modelPage(owner))
         const lifetime = yield* Scope.fork(stays === "open" ? other : owner)
         yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
           _tag: "InitScript",
@@ -12053,7 +12053,7 @@ describe("CDP restoration cleanup", () => {
       const modelPage = (scope: Scope.Scope) =>
         ({ contextEntry, state: { getUnsafe: () => ({ owner: Option.some(scope) }) } }) as unknown as Model.PageEntry
       const modelPages = new Map([[page.id, modelPage(closingOwner)], [openPage.id, modelPage(openOwner)]])
-      state.pageClosing = (id) => Option.isSome(ownership.closingReason(modelPages.get(id)!))
+      state.pageClosing = (id) => ownership.isClosing(modelPages.get(id)!)
       yield* Declare.declare(state, { _tag: "UserContext", context: page.context.id }, {
         _tag: "InitScript",
         source: "1",
@@ -12075,8 +12075,8 @@ describe("CDP restoration cleanup", () => {
 
   for (
     const [title, handedOff] of [
-      ["closes a page with no owner with its context", false],
-      ["closes a page handed off earlier with the context removed now", true]
+      ["counts a page with no owner as closing with its context", false],
+      ["counts a page handed off earlier as closing with the context removed now", true]
     ] as const
   ) {
     it.effect(title, () =>
@@ -12094,11 +12094,9 @@ describe("CDP restoration cleanup", () => {
           state: { getUnsafe: () => ({ owner: handedOff ? Option.some(owner) : Option.none() }) }
         } as unknown as Model.PageEntry
         ownership.removedWith(contextEntry, remover, () => true)
-        assert.isTrue(Option.isNone(ownership.closingReason(page)))
+        assert.isFalse(ownership.isClosing(page))
         yield* Scope.close(remover, Exit.void)
-        const reason = Option.getOrThrow(ownership.closingReason(page))
-        assert(reason._tag === "PageClosed")
-        assert.strictEqual(reason.by, "userContextRemoved")
+        assert.isTrue(ownership.isClosing(page))
       })))
   }
 

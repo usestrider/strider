@@ -8,7 +8,6 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
-import * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
@@ -1129,17 +1128,12 @@ export const register = <E, R>(
         const removal = evaluate(realm, Shim.command(token, { type: "remove" }), state)
         const owner = state?.page ?? ownerPage(realm)
         const result = yield* (owner === undefined
-          ? Effect.map(removal, Result.succeed)
+          ? Effect.as(removal, false)
           : runtime.model.inPage(owner, removal)).pipe(Effect.exit)
-        if (Exit.isSuccess(result) && Result.isFailure(result.value)) {
-          // The page is closing and holds the answer: the realm ends with it
-          goneRealms.set(realm, result.value.failure)
-          if (state !== undefined) {
-            state.retired = true
-            state.reason ??= result.value.failure
-          }
-        } else if (Exit.isSuccess(result)) acknowledged.add(realm)
-        else if (Cause.hasInterruptsOnly(result.cause)) return yield* Effect.interrupt
+        // Held by a closing page, the removal stays unconfirmed
+        if (Exit.isSuccess(result)) {
+          if (!result.value) acknowledged.add(realm)
+        } else if (Cause.hasInterruptsOnly(result.cause)) return yield* Effect.interrupt
         else {
           const error = Option.getOrUndefined(Exit.findErrorOption(result))
           if (Target.isTargetGone(error)) {

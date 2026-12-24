@@ -934,7 +934,7 @@ export const make = Effect.fnUntraced(function*() {
       })
       connected.closingPages?.((id) => {
         const page = fold.page(id)
-        return Option.isSome(page) && Option.isSome(ownership.closingReason(page.value))
+        return Option.isSome(page) && ownership.isClosing(page.value)
       })
       yield* ownership.attach(connected, bounded.claims)
       yield* connected.closed.pipe(

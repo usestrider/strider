@@ -22,10 +22,9 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
-import * as Result from "effect/Result"
 import type * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
-import * as Target from "../Target.ts"
+import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BoundedAdapter from "./boundedAdapter.ts"
 import * as BrowserClock from "./browserClock.ts"
@@ -66,20 +65,20 @@ export interface Ownership {
    */
   readonly removedWith: (context: Model.ContextEntry, scope: Scope.Scope, removes: () => boolean) => void
   /**
-   * The reason a page is closing for, once the scope that releases it, or removes its context, is closing: the one
-   * place that decides it. None for a page that stays open, one handed off included.
+   * Whether a page is closing: the scope that releases it, or removes its context, is closing. False for a page that
+   * stays open, one handed off included.
    */
-  readonly closingReason: (page: Model.PageEntry) => Option.Option<Target.CloseReason>
+  readonly isClosing: (page: Model.PageEntry) => boolean
   /**
-   * Runs a page's cleanup that its renderer answers. A page that is closing may hold the answer until it has
-   * closed, while a navigation is pending in it or a dialog is open on it, and its close comes after the cleanup: the
-   * cleanup is sent, and runs on in the model's scope, but once either holds the wait ends, with the reason the page
-   * is closing for. A page that stays open is waited for.
+   * Runs a page's cleanup that its renderer answers, and says whether the wait for it was held. A page that is closing
+   * may hold the answer until it has closed, while a navigation is pending in it or a dialog is open on it, and its
+   * close comes after the cleanup: the cleanup is sent, and runs on in the model's scope, but once either holds the
+   * wait ends. A page that stays open is waited for.
    */
   readonly inPage: <A, E, R>(
     page: Model.PageEntry,
     cleanup: Effect.Effect<A, E, R>
-  ) => Effect.Effect<Result.Result<A, Target.CloseReason>, E, R>
+  ) => Effect.Effect<boolean, E, R>
 }
 
 /** How a wait's warnings name its target and what the browser was asked to do to it. */
@@ -193,41 +192,25 @@ export const make = Effect.fnUntraced(function*() {
     })
   const connected = yield* Deferred.make<Adapter.AdapterConnection>()
   let handoffClaims: BoundedAdapter.Bounded["claims"]
-  /**
-   * Whether the release of `page` by `scope` leaves it to its context's removal, which that same scope does right
-   * after and which closes the page with it. A page released by any other scope is closed by command.
-   */
-  const leftToContext = (page: Model.PageEntry, scope: Scope.Scope): boolean => {
-    const remover = removers.get(page.contextEntry)
-    return remover !== undefined && remover.scope === scope && remover.removes()
-  }
-  const closingReason = (page: Model.PageEntry): Option.Option<Target.CloseReason> => {
+  const isClosing = (page: Model.PageEntry): boolean => {
     const owner = page.state.getUnsafe().owner
-    if (
-      Option.isSome(owner) && closed(owner.value) && !Handoff.leavesOpen(owner.value) &&
-      !leftToContext(page, owner.value)
-    ) {
-      return Option.some(new Target.PageClosed({ by: "command" }))
-    }
+    if (Option.isSome(owner) && closed(owner.value) && !Handoff.leavesOpen(owner.value)) return true
     const remover = removers.get(page.contextEntry)
     return remover !== undefined && closed(remover.scope) && remover.removes()
-      ? Option.some(new Target.PageClosed({ by: "userContextRemoved" }))
-      : Option.none()
   }
   const ownership: Ownership = {
-    closingReason,
+    isClosing,
     inPage: <A, E, R>(page: Model.PageEntry, cleanup: Effect.Effect<A, E, R>) =>
       Effect.suspend(() => {
-        const reason = closingReason(page)
-        if (Option.isNone(reason) || closed(modelScope)) return Effect.map(cleanup, Result.succeed)
+        if (!isClosing(page) || closed(modelScope)) return Effect.as(cleanup, false)
         const held = page.state.changes.pipe(
           Stream.filter((state) => state.navigating.length > 0 || Option.isSome(state.dialog)),
           Stream.runHead,
-          Effect.as(Result.fail(reason.value))
+          Effect.as(true)
         )
         return Effect.flatMap(
           Effect.forkIn(cleanup, modelScope),
-          (running) => Effect.raceFirst(Effect.map(Fiber.join(running), Result.succeed), held)
+          (running) => Effect.raceFirst(Effect.as(Fiber.join(running), false), held)
         )
       }),
     removedWith: (context, scope, removes) => {
@@ -253,7 +236,9 @@ export const make = Effect.fnUntraced(function*() {
         if (handoffClaims !== undefined && Option.exists(state.owner, Handoff.leavesOpen)) {
           return yield* Handoff.dismiss(page, handoffClaims)
         }
-        if (by !== undefined && leftToContext(page, by)) {
+        // Its context is removed when this same scope closes, right after: that closes the page with it
+        const remover = removers.get(page.contextEntry)
+        if (by !== undefined && remover !== undefined && remover.scope === by && remover.removes()) {
           const pending = skipped.get(page.contextEntry) ?? new Set()
           pending.add(page)
           skipped.set(page.contextEntry, pending)
