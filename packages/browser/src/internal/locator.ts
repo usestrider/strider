@@ -2776,7 +2776,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   /**
    * Removes the guard an action armed in the target document, the one `guard` names, and reports whether it stopped
    * the gesture (`blocked`) and whether it observed a first trusted event (`decided`). A gone document or failed
-   * request reads as `{ blocked: null, decided: false }`.
+   * request reads as `{ blocked: null, decided: false }`, which doesn't fail the action: a gesture can arrive and
+   * show the guard nothing, as on the browser's own media controls or behind a listener the page registered first.
    */
   private disarm(
     document: Target.DocumentId,
@@ -2831,7 +2832,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * Verdict precedence: if the target guard blocked, retry; else if the target guard decided (accepted the first
    * trusted event, e.g. click 1 of `dblclick` or a `tap` whose handler removed its iframe), return `None`; else retry
    * if any stray document reported a block (without waiting on the target's disarm if `sourceFrame` has or starts a
-   * pending navigation).
+   * pending navigation). No decision and no block returns `None`: the guards survive `document.open()`, and the events
+   * they still don't see, on the browser's own media controls or behind a page's earlier listener, may have arrived.
    */
   private disarmSent(
     document: Target.DocumentId,

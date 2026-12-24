@@ -3185,6 +3185,13 @@ still in flight on exit, failure, or interruption holds `page.input` closed via 
 false`) until it settles or its document ends (except while only a child-frame navigation holds that child's removal,
 re-acquiring the hold if the child document survives), while letting the interrupted caller return promptly.
 
+Both kinds of guard survive `document.open()`, which removes every listener on the window: each observes its document's
+children and adds its listeners again when they are replaced, which happens before the browser can deliver another
+event. A guard that saw nothing completes the action if no other guard reported a block, because the browser's own media
+controls and a page's listeners registered before the guard can hide the events of a gesture that arrived, and a
+document that is gone can't answer. Failing on no decision was rejected: it would fail those clicks although they
+worked.
+
 Chromium's `Input.dispatchMouseEvent` (for same-process frames) and stock WebKit's Automation input hit-test page
 coordinates at dispatch time, and all three browsers (including Firefox) hit-test a child iframe that shifts over a
 main-document target; guarding only the target document let a page that moved or covered an iframe after `translate`
