@@ -10455,7 +10455,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
         }
 
-        for (const mode of ["plain", "contenteditable", "designMode", "EditContext"]) {
+        for (
+          const mode of ["plain", "contenteditable", "designMode", "EditContext", "plaintextOnly", "closedInClosed"]
+        ) {
           it.effect(
             `a single line break submits no form from an input in a closed shadow root (${mode})`,
             (context) =>
@@ -10466,7 +10468,12 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 if ("${mode}" === "EditContext") host.editContext = new EditContext()
                 if ("${mode}" === "contenteditable") host.contentEditable = "true"
                 if ("${mode}" === "designMode") document.designMode = "on"
-                const root = host.attachShadow({ mode: "closed" })
+                if ("${mode}" === "plaintextOnly") host.contentEditable = "plaintext-only"
+                let root = host.attachShadow({ mode: "closed" })
+                if ("${mode}" === "closedInClosed") {
+                  const inner = root.appendChild(document.createElement("div"))
+                  root = inner.attachShadow({ mode: "closed" })
+                }
                 root.innerHTML = '<form><input value="old"></form>'
                 root.querySelector("form").addEventListener("submit", (event) => {
                   event.preventDefault()
