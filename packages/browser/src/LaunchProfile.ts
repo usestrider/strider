@@ -47,9 +47,10 @@ export const stock: LaunchProfile = new LaunchProfile({
  *   shrinks the page area.
  * - Chromium turns off `AvoidCorsURLLoaderRestartOnRedirect`. Chromium 155 and 156 otherwise send a cross-origin
  *   redirect's hop without the page's `Origin` header while a page has a route. `stock` leaves the feature on.
- * - Chromium turns off `HttpsUpgrades`, its automatic upgrade of a navigation to `http://` on a public host into
- *   HTTPS, which Firefox and WebKit don't make, so a route on the `http:` URL sees the request. `stock` leaves it
- *   on: restoring or exporting a storage state's plain-HTTP origin on a public host fails when Chromium loads
+ * - Chromium turns off `HttpsUpgrades` and `HttpsFirstBalancedMode`, its two automatic upgrades of a navigation to
+ *   `http://` on a public host into HTTPS, which Firefox and WebKit don't make, so a route on the `http:` URL sees the
+ *   request. A `userDataDir` that saved "Always use secure connections" for public sites is ignored in this; one that
+ *   saved it for public and private sites still upgrades. `stock` leaves both on: restoring or exporting a storage state's plain-HTTP origin on a public host fails when Chromium loads
  *   Strider's hidden page for that origin over HTTPS, though it can succeed when the HTTPS attempt fails and Chromium
  *   falls back to HTTP, as it may offline.
  * - Firefox's new-tab preloading is off, preventing hidden new-tab browsers from being loaded and announced as pages.
