@@ -42,6 +42,34 @@ export const pageConstructors = <R>(it: ReturnType<typeof SharedContext.guard<R>
         yield* waitsForLater(page)
       }), timeout)
 
+    it.effect(
+      "counts an element when the page temporarily hides Date during helper installation",
+      () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<script>
+            const original = Object.getOwnPropertyDescriptor(globalThis, "Date")
+            let reads = 0
+            Object.defineProperty(globalThis, "Date", {
+              configurable: true,
+              get() {
+                if (++reads === 2) Object.defineProperty(globalThis, "Date", original)
+                return undefined
+              }
+            })
+          </script><p>Seen</p>`
+            ),
+            { waitUntil: "load" }
+          )
+          assert.strictEqual(yield* page.locator("p").count.pipe(Deadline.within("5 seconds")), 1)
+        }),
+      timeout
+    )
+
     it.effect("counts an element when the page's own script removes Map as it loads", () =>
       Effect.gen(function*() {
         const { origin } = yield* site
