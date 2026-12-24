@@ -12,7 +12,10 @@ const timeout = 60_000
 
 const fixtureUrl = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
 
-export const pageConstructors = <R>(it: ReturnType<typeof SharedContext.guard<R>>) => {
+export const pageConstructors = <R>(
+  name: "Chromium" | "Firefox" | "WebKit",
+  it: ReturnType<typeof SharedContext.guard<R>>
+) => {
   describe("after the page takes away a constructor the engine uses", () => {
     const removeObserver = () => {
       Reflect.deleteProperty(globalThis, "MutationObserver")
@@ -69,6 +72,34 @@ export const pageConstructors = <R>(it: ReturnType<typeof SharedContext.guard<R>
         }),
       timeout
     )
+
+    it.effect("counts an element when the page's own script removes Date as it loads", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        yield* page.goto(fixtureUrl(origin, "<script>delete globalThis.Date</script><p>Seen</p>"), {
+          waitUntil: "load"
+        })
+        assert.strictEqual(yield* page.locator("p").count.pipe(Deadline.within("5 seconds")), 1)
+      }), timeout)
+
+    it.effect("fails at once with what threw when the realm can't be prepared", (context) =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        // Only stock WebKit's helper is installed in the page's world, where the page's globals reach it
+        if (name !== "WebKit") context.skip("Its own world has its own globals")
+        yield* page.goto(fixtureUrl(origin, "<script>delete globalThis.Reflect</script><p>Seen</p>"), {
+          waitUntil: "load"
+        })
+        const counted = yield* page.locator("p").count.pipe(Deadline.within("5 seconds"), Effect.result)
+        assert(counted._tag === "Failure", "a realm that can't be prepared counted")
+        assert(counted.failure._tag === "LocatorError", String(counted.failure))
+        assert.strictEqual(counted.failure.reason._tag, "BackendFailure")
+        assert.include(String(counted.failure), "Reflect")
+        // The shared context's storage check can't read a document whose realm can't be prepared
+        yield* page.close()
+      }), timeout)
 
     it.effect("counts an element when the page's own script removes Map as it loads", () =>
       Effect.gen(function*() {

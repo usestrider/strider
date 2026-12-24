@@ -980,11 +980,14 @@ export function renderText(root: SnapNode): string {
  * members the engine takes as it loads.
  */
 const constructorNames = [
+  "ArrayBuffer",
+  "BigInt",
   "CSSStyleDeclaration",
   "CSSStyleSheet",
   "DOMImplementation",
   "DOMRectList",
   "DOMTokenList",
+  "Date",
   "Document",
   "Element",
   "Event",

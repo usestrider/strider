@@ -28,8 +28,8 @@
  *
  * The helper captures the intrinsics it uses when it is installed, so a page that later replaces
  * `JSON.stringify` or `Array.prototype` doesn't change what it returns; a page that replaced them before can.
- * `Map`, `Set`, `Promise`, `RegExp` and `TypeError` are the ones kept as the document started, where a launched
- * browser kept them.
+ * `ArrayBuffer`, `BigInt`, `Date`, `Map`, `Set`, `Promise`, `RegExp` and `TypeError` are the ones kept as the document
+ * started, where a launched browser kept them.
  * It lives in a closure, never on a global, so a page can't reach it.
  */
 
@@ -54,6 +54,10 @@ export const source = String.raw`(() => {
   const Promise = constructorOf("Promise") ?? Object.getPrototypeOf((async () => {})()).constructor
   const RegExp = constructorOf("RegExp") ?? /./.constructor
   const TypeError = constructorOf("TypeError") ?? Error
+  // A page that has none of these still gets the helper, which then refuses only the values that need one
+  const BigInt = constructorOf("BigInt")
+  const Date = constructorOf("Date")
+  const ArrayBuffer = constructorOf("ArrayBuffer")
   const resolve = Promise.resolve.bind(Promise)
   const then = Promise.prototype.then
   const apply = Reflect.apply
@@ -62,9 +66,9 @@ export const source = String.raw`(() => {
   const iteratorNext = Object.getPrototypeOf([][Symbol.iterator]()).next
   const mapIteratorNext = Map && Object.getPrototypeOf(new Map()[Symbol.iterator]()).next
   const setIteratorNext = Set && Object.getPrototypeOf(new Set()[Symbol.iterator]()).next
-  const isView = ArrayBuffer.isView
-  const getTime = Date.prototype.getTime
-  const toISOString = Date.prototype.toISOString
+  const isView = ArrayBuffer?.isView ?? (() => false)
+  const getTime = Date?.prototype.getTime
+  const toISOString = Date?.prototype.toISOString
   // A node is told by brand, through Node's own nodeType getter, which any node answers whatever window made it, as
   // one adopted from an iframe's document does; instanceof would read the node's prototypes, which are that window's
   const NodeType = constructorOf("Node")
