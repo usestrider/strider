@@ -2361,25 +2361,30 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       if (Option.isSome(answer)) answered()
       const nothing = Option.getOrElse(answer, () => false)
       if (!nothing) return true
-      return yield* Effect.fail(this.error(
-        operation,
-        new Reason.BackendFailure({
-          kind: "Rejected",
-          ...(events.some((event) => event._tag === "InsertText")
-            ? {
-              method: "insertText",
-              hint: "Nothing was inserted: the element stopped taking text before the text reached it"
-            }
-            : {
-              method: "input",
-              hint: "Nothing was deleted: the element stopped taking text before the deletion"
-            })
-        }),
-        record.id,
-        record.dispatch
-      ))
+      return yield* Effect.fail(this.nothingEdited(operation, record, events))
     })
     return send(events, [], false, taken)
+  }
+
+  /** The failure of a fill whose input, which the browser took, put no text in or deleted none. */
+  private nothingEdited(operation: string, record: Operation.Record, events: ReadonlyArray<Adapter.InputEvent>) {
+    return this.error(
+      operation,
+      new Reason.BackendFailure({
+        kind: "Rejected",
+        ...(events.some((event) => event._tag === "InsertText")
+          ? {
+            method: "insertText",
+            hint: "Nothing was inserted: the element stopped taking text before the text reached it"
+          }
+          : {
+            method: "input",
+            hint: "Nothing was deleted: the element stopped taking text before the deletion"
+          })
+      }),
+      record.id,
+      record.dispatch
+    )
   }
 
   /** Brackets a design-mode insertion, including interruption while its guard is being installed. */
@@ -2541,6 +2546,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     // guards know which, and the page may close before they are asked, so a wait sent before the target's is armed
     // answers from the input's own event
     const native = Option.isNone(Runtime.insertsInPage(this.owner.runtime, events))
+    // What the target's guard watches that input for: the text it brings, or none for the Delete key
+    const typed = events.find((event) => event._tag === "InsertText")?.text ?? ""
     return Effect.acquireUseRelease(
       Effect.void,
       () =>
@@ -2566,6 +2573,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   steps: target.steps,
                   ancestor: target.ancestor,
                   ...(target.identity === undefined ? {} : { identity: target.identity }),
+                  ...(native && !target.ancestor ? { text: typed } : {}),
                   guard,
                   ...target.shown
                 }),
@@ -2630,9 +2638,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               record.dispatch
             ))
           }
-          return blocked === null
-            ? "done" as const
-            : { retry: { _tag: "PreparingFocus", from: blocked } as Engine.NotReady }
+          if (blocked !== null) return { retry: { _tag: "PreparingFocus", from: blocked } as Engine.NotReady }
+          // The guards stopped no event, and the input still changed nothing, as where the page turned design mode off
+          if (answers.some((guard) => guard.nothing === true)) {
+            return yield* Effect.fail(this.nothingEdited(operation, record, events))
+          }
+          return "done" as const
         }),
       () => {
         if (outcomes !== undefined) return Effect.void

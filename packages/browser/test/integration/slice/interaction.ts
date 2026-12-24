@@ -4997,6 +4997,176 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      /** A design-mode paragraph saying `old`, with the page's script, opened in a page that has the focus. */
+      const designModePage = Effect.fnUntraced(function*(script: string) {
+        const { url } = yield* fixture(() =>
+          `<p id="target">old</p><script>document.designMode = "on"\n${script}</script>`
+        )
+        const page = yield* newPage
+        yield* page.goto(url, { waitUntil: "load" })
+        yield* page.activate
+        return { page, target: page.locator("#target") }
+      })
+
+      const offInBeforeInput =
+        `document.addEventListener("beforeinput", () => { document.designMode = "off" }, { capture: true, once: true })`
+
+      it.effect(
+        "fails a design-mode fill when the page turns design mode off before the text is inserted",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { page, target } = yield* designModePage(offInBeforeInput)
+            const result = yield* target.fill("new").pipe(Effect.result)
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.innerText.trim()), "old")
+            assert(result._tag === "Failure", "fill succeeded without inserting text")
+            assert(isUninserted(result.failure), String(result.failure))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fails a design-mode fill when a listener hides beforeinput and turns editing off after setContent",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.setContent(`<p id="target">old</p><script>
+              document.designMode = "on"
+              window.addEventListener("beforeinput", (event) => {
+                event.stopImmediatePropagation()
+                document.designMode = "off"
+              }, { capture: true, once: true })
+            </script>`)
+            yield* page.activate
+            const target = page.locator("#target")
+            const result = yield* target.fill("new").pipe(Effect.result)
+            assert.strictEqual(yield* target.readText, "old")
+            assert(result._tag === "Failure", "fill succeeded without inserting text")
+            assert(isUninserted(result.failure), String(result.failure))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "accepts a design-mode fill a listener hides and cancels after setContent, to write the text itself later",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name === "Chromium") {
+              context.skip("Chromium can't see a canceled beforeinput that's hidden after document.open")
+            }
+            const page = yield* newPage
+            yield* page.setContent(`<p id="target">old</p><input id="other"><script>
+              document.designMode = "on"
+              window.written = new Promise((resolve) => {
+                window.addEventListener("beforeinput", (event) => {
+                  event.stopImmediatePropagation()
+                  const other = document.getElementById("other")
+                  if (event.target === other) return
+                  event.preventDefault()
+                  // The page's own edit of another field, whose \`input\` isn't the fill's
+                  other.focus()
+                  document.execCommand("insertText", false, "side")
+                  other.blur()
+                  document.designMode = "off"
+                  setTimeout(() => {
+                    document.getElementById("target").textContent = "new"
+                    resolve()
+                  }, 100)
+                }, { capture: true })
+              })
+            </script>`)
+            yield* page.activate
+            const target = page.locator("#target")
+            yield* target.fill("new")
+            yield* page.evaluateInMainWorld(() => (window as unknown as { written: Promise<void> }).written)
+            assert.strictEqual(yield* target.readText, "new")
+            // Firefox's command leaves the other field empty
+            if (name === "WebKit") assert.strictEqual(yield* page.locator("#other").readValue, "side")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fails a design-mode fill when document.open leaves nowhere for the text to go",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { page, target } = yield* designModePage(
+              `window.original = document.getElementById("target")
+              window.addEventListener("beforeinput", () => {
+                document.open()
+                document.write("<p id=target>replacement</p>")
+                document.close()
+                document.designMode = "off"
+              }, { capture: true, once: true })`
+            )
+            const result = yield* target.fill("new").pipe(Effect.result)
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() => [
+                (window as unknown as { original: Element }).original.textContent,
+                document.body.textContent
+              ]),
+              ["old", "replacement"]
+            )
+            assert(result._tag === "Failure", "fill succeeded without inserting text")
+            assert(
+              isUninserted(result.failure) ||
+                (Locator.isLocatorError(result.failure) && result.failure.reason._tag === "NotEditable"),
+              String(result.failure)
+            )
+          })),
+        timeout
+      )
+
+      for (const action of ["clear", "fill"] as const) {
+        it.effect(
+          `fails a design-mode ${action === "fill" ? "empty fill" : "clear"} when the page turns design mode off first`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { page, target } = yield* designModePage(offInBeforeInput)
+              const result = yield* (action === "clear" ? target.clear() : target.fill("")).pipe(Effect.result)
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.innerText.trim()), "old")
+              assert(result._tag === "Failure", "succeeded without deleting text")
+              assert(isUndeleted(result.failure), String(result.failure))
+            })),
+          timeout
+        )
+      }
+
+      it.effect(
+        "accepts a design-mode fill the page cancels, to write the text itself later",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { page, target } = yield* designModePage(
+              `window.written = new Promise((resolve) => {
+                document.addEventListener("beforeinput", (event) => {
+                  event.preventDefault()
+                  document.designMode = "off"
+                  setTimeout(() => {
+                    document.getElementById("target").textContent = "new"
+                    resolve()
+                  }, 100)
+                }, { capture: true, once: true })
+              })`
+            )
+            yield* target.fill("new")
+            yield* page.evaluateInMainWorld(() => (window as unknown as { written: Promise<void> }).written)
+            assert.strictEqual(yield* target.readText, "new")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "accepts a design-mode fill when the page turns design mode off after the text went in",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { target } = yield* designModePage(
+              `document.addEventListener("input", () => { document.designMode = "off" }, { capture: true, once: true })`
+            )
+            yield* target.fill("new")
+            assert.strictEqual(yield* target.readText, "new")
+          })),
+        timeout
+      )
+
       it.effect(
         "fill fails when the element stops taking text before the text is inserted",
         () =>
