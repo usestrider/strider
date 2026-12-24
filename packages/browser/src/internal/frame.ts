@@ -154,6 +154,7 @@ export const make = (owner: Owner): Frame.Frame => {
     at: MonotonicInstant.MonotonicInstant
   ): Effect.Effect<PageImpl.Realm, Evaluation.Failure> =>
     Effect.gen(function*() {
+      const follow = Runtime.followDocuments(runtime, entry, at)
       while (true) {
         yield* Runtime.awaitNavigations(entry, frame, id, at).pipe(
           Effect.mapError((failure): Evaluation.Failure =>
@@ -188,21 +189,25 @@ export const make = (owner: Owner): Frame.Frame => {
         if (Option.isNone(waited)) return yield* Effect.fail<Evaluation.Failure>({ _tag: "Deadline" })
         if (waited.value._tag === "Navigating") continue
         const document = Option.flatMap(waited.value.view.frame, (each) => each.document)
-        if (Option.isNone(document)) {
+        if (Option.isNone(document) || Option.isSome(pageEnded(waited.value.view))) {
           return yield* Effect.flip(ended).pipe(
             Effect.flatMap((error) => Effect.fail<Evaluation.Failure>({ _tag: "Gone", error }))
           )
         }
-        const found = yield* Effect.raceFirst(
-          Evaluation.documentRealm(runtime, document.value, world, id).pipe(
+        const round = follow()
+        const found = yield* round.hearing(Effect.raceFirst(
+          runtime.model.adapter.realm(document.value, world).pipe(
             Effect.map(Option.some),
-            Effect.catch((failure) =>
-              failure._tag === "Gone" ? Effect.succeed(Option.none<Target.RealmId>()) : Effect.fail(failure)
+            Effect.catch((error) =>
+              !Deadline.isTimeout(error) && error.reason._tag === "Gone"
+                ? Effect.as(Runtime.reportGone(document.value, error), Option.none<Target.RealmId>())
+                : Effect.fail(Evaluation.fromAdapter(error, id, runtime.backend))
             )
           ),
           Runtime.navigationPending(entry, frame)
-        )
+        ))
         if (Option.isSome(found)) return { realm: found.value, document }
+        yield* round.again.pipe(Effect.mapError(Evaluation.fromSend))
       }
     })
 

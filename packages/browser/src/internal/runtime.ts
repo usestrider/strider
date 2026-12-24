@@ -15,6 +15,7 @@
  * `PromptBlocking` when the page has one nothing will decide.
  */
 import * as Cache from "effect/Cache"
+import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -293,6 +294,90 @@ export const awaitNavigations = (
     })
   })
 
+/** A document, or its realm, that the browser answered is gone. */
+interface ReportedGone {
+  readonly document: Target.DocumentId
+  readonly target: Target.Description
+}
+
+/** Hears what the calls of one round are told is gone. */
+const Round = Context.Reference<{ gone?: ReportedGone | undefined } | undefined>(
+  "@usestrider/browser/internal/runtime/Round",
+  { defaultValue: () => undefined }
+)
+
+export const reportGone = (document: Target.DocumentId, error: Adapter.AdapterError | Deadline.Timeout) =>
+  Effect.map(Round, (round) => {
+    if (round !== undefined && !Deadline.isTimeout(error) && error.reason._tag === "Gone") {
+      round.gone = { document, target: error.reason.target }
+    }
+  })
+
+const replacedHint = "The browser reported the document gone, and nothing replaced it"
+
+/**
+ * For a loop that follows a page to its next document. A browser can answer that a document is gone before the model
+ * hears of what replaced it, or where nothing does, so going again at once would only ask the same thing. Each call
+ * of the result begins a round, before its first call to the browser. `again` then returns once going again can
+ * differ: at once where nothing was reported gone, or a realm was reported for the first time, as a cached one may be
+ * old; else once, since the round began, the document stopped being its frame's, the page closed, a navigation
+ * started or ended, or a window realm of the document came or went. It waits until `at`, and a dialog nothing will
+ * decide fails it.
+ */
+export const followDocuments = (
+  runtime: Runtime,
+  page: Model.PageEntry,
+  at: MonotonicInstant.MonotonicInstant
+) => {
+  const realms = new Set<Target.RealmId>()
+  return () => {
+    const { navigating } = page.state.getUnsafe()
+    const stamp = runtime.model.realmStamp()
+    const round: { gone?: ReportedGone | undefined } = {}
+    const again: Effect.Effect<void, SendFailure> = Effect.suspend(() => {
+      if (round.gone === undefined) return Effect.void
+      const { document, target } = round.gone
+      if (target._tag === "Realm" && !realms.has(target.id)) {
+        realms.add(target.id)
+        return Effect.void
+      }
+      const entry = runtime.model.document(document)
+      if (Option.isNone(entry)) return Effect.void
+      const { navigable } = entry.value
+      const moved = (state: Model.PageState) =>
+        state.status._tag !== "Open" || state.navigating !== navigating ||
+        (navigable === page.id
+          ? state.status.document.id !== document
+          : !state.frames.some((frame) => frame.id === navigable && Option.getOrUndefined(frame.document) === document))
+      const changed = Effect.raceFirst(
+        page.state.changes.pipe(Stream.filter(moved), Stream.runHead),
+        entry.value.state.changes.pipe(Stream.filter((state) => state.realms > stamp), Stream.runHead)
+      )
+      return Effect.flatMap(Operation.current, (record) => {
+        const note = () => {
+          if (Option.isSome(record)) record.value.noteUnanswered(Option.some(replacedHint))
+        }
+        return Effect.raceFirst(changed.pipe(BrowserClock.until(at)), promptBlocked(page)).pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              if (Option.isSome(record) && record.value.left() <= 0) note()
+            })
+          ),
+          Effect.flatMap((woke) => {
+            if (Option.isSome(woke)) return Effect.void
+            note()
+            return Effect.fail<SendFailure>({ _tag: "Deadline", hint: replacedHint })
+          })
+        )
+      })
+    })
+    return {
+      hearing: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.provideService(effect, Round, round),
+      again
+    }
+  }
+}
+
 /** A page's open state, waiting while it is still opening; a closed page is gone. */
 export const openState = (page: Model.PageEntry, id: Diagnostics.OperationId) =>
   page.state.changes.pipe(
@@ -552,7 +637,8 @@ const callInDocument = Effect.fnUntraced(function*(
       if (isMoved(error)) {
         onGone?.()
         const unsent = !Deadline.isTimeout(error) && error.unsent === true
-        return Cache.invalidate(runtime.engineRealms, document).pipe(
+        return reportGone(document, error).pipe(
+          Effect.andThen(Cache.invalidate(runtime.engineRealms, document)),
           Effect.andThen(
             replay || !sent || unsent
               ? !replay && sent && unsent
@@ -983,7 +1069,7 @@ const route = (
           Effect.map((value) => ({ _tag: "Frame" as const, value })),
           Effect.catch((error) =>
             isMoved(error)
-              ? Effect.succeed({ _tag: "Moved" as const })
+              ? Effect.as(reportGone(document, error), { _tag: "Moved" as const })
               : Effect.fail(fromAdapter(error, id, runtime.backend))
           )
         ),
@@ -1050,6 +1136,7 @@ const routingOrNavigating = <A, E = never, R = never>(
 ): Effect.Effect<A | Navigating, SendFailure | E, R> =>
   Effect.gen(function*() {
     const { frames, last } = split(steps)
+    const follow = followDocuments(runtime, page, at)
     while (true) {
       if (waitForNavigation) {
         yield* awaitNavigations(page, page.id, id, at)
@@ -1079,7 +1166,8 @@ const routingOrNavigating = <A, E = never, R = never>(
       if (!waitForNavigation && pendingNavigation(page.state.getUnsafe(), page.id, page.id) !== undefined) {
         return { _tag: "Navigating", frame: page.id } as const
       }
-      const routed = yield* route(
+      const round = follow()
+      const routed = yield* round.hearing(route(
         runtime,
         page,
         open.state.document.id,
@@ -1089,11 +1177,15 @@ const routingOrNavigating = <A, E = never, R = never>(
         at,
         steps,
         waitForNavigation
-      )
-      if (Option.isNone(routed)) continue
+      ))
+      if (Option.isNone(routed)) {
+        yield* round.again
+        continue
+      }
       if (routed.value._tag === "Navigating") return routed.value
-      const answered = yield* answer(routed.value, last)
+      const answered = yield* round.hearing(answer(routed.value, last))
       if (Option.isSome(answered)) return answered.value
+      yield* round.again
     }
   })
 
@@ -1282,7 +1374,8 @@ const prepareApplyingRealm = Effect.fnUntraced(function*(
       Effect.map((realm) => ({ _tag: "Realm" as const, realm })),
       Effect.catch((error: Adapter.AdapterError | Deadline.Timeout) => {
         if (isMoved(error)) {
-          return Cache.invalidate(runtime.engineRealms, document).pipe(
+          return reportGone(document, error).pipe(
+            Effect.andThen(Cache.invalidate(runtime.engineRealms, document)),
             Effect.as({ _tag: "Moved" as const })
           )
         }
@@ -2228,12 +2321,14 @@ export const insertText = (
   Effect.gen(function*() {
     const { at } = yield* Operation.budget
     let document = (yield* openState(page, id)).document.id
+    const follow = followDocuments(runtime, page, at)
+    let round = follow()
     // Each round goes one frame deeper; a document that ends before its request is sent starts the walk again
     // from the top, until the operation's deadline
     while (true) {
       if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<SendFailure>({ _tag: "Deadline" })
       // Never sent again: once sent, the page may have handled the input, so a realm lost after that fails
-      const answer = yield* sendToDocument(
+      const answer = yield* round.hearing(sendToDocument(
         runtime,
         page,
         document,
@@ -2245,9 +2340,11 @@ export const insertText = (
         },
         id,
         false
-      )
+      ))
       if (Option.isNone(answer)) {
         yield* Effect.yieldNow
+        yield* round.again
+        round = follow()
         document = (yield* openState(page, id)).document.id
         continue
       }
