@@ -10364,6 +10364,36 @@ it.effect("releases a download folder under a budget of its own, not the declari
     assert.strictEqual(late, 5000)
   }))
 
+it.effect("limits a preload release to five seconds even when reinstalling a survivor gets no answer", () =>
+  Effect.gen(function*() {
+    const clock = yield* Clock.Clock
+    const browser = yield* makeBrowser
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, { replyClock: clock })
+    const { state } = yield* withPage({}, {}, client.root)
+    let serial = 0
+    let silent = false
+    yield* Effect.gen(function*() {
+      while (true) {
+        const command = yield* browser.next
+        if (silent) continue
+        const result = command.method === "script.addPreloadScript" ? { script: `P${++serial}` } : {}
+        yield* browser.receive({ type: "success", id: command.id, result })
+      }
+    }).pipe(Effect.forkScoped)
+    const first = yield* Scope.make()
+    yield* Declare.declare(state, { _tag: "Browser" }, preload("removed")).pipe(Scope.provide(first))
+    yield* Declare.declare(state, { _tag: "Browser" }, preload("survivor"))
+    silent = true
+    const closing = yield* Scope.close(first, Exit.void).pipe(
+      Effect.timed,
+      Effect.forkChild({ startImmediately: true })
+    )
+    yield* TestClock.adjust("10 seconds")
+    silent = false
+    const [elapsed] = yield* Fiber.join(closing)
+    assert.isAtMost(Duration.toMillis(elapsed), 5000)
+  }).pipe(Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))))
+
 it.effect("bounds the whole preload-removal loop once, not once per preload", () =>
   Effect.gen(function*() {
     const clock = yield* Clock.clockWith(Effect.succeed)
