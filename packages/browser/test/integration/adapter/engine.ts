@@ -5467,7 +5467,12 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
 <figure data-t title="Tip"><figcaption></figcaption>Chart</figure>
 <figure data-t title="Tip">Chart</figure>
 <div data-t role="group" aria-labelledby="referenced"></div>
-<table id="referenced" title="Tip"><caption></caption><tr><td>2</td></tr></table>`
+<table id="referenced" title="Tip"><caption></caption><tr><td>2</td></tr></table>
+<div data-t role="group" aria-labelledby="empty"></div>
+<table id="empty" title="Tip"><caption></caption></table>
+<div data-t role="button">Read <table title="Tip"><caption></caption><tr><td>Two</td></tr></table></div>
+<div data-t role="button">Read <table><caption></caption><tr><td>Two</td></tr></table></div>
+<div data-t role="button">Read <table title="Tip"><tr><td>Two</td></tr></table></div>`
             )
             const names = namesOf(yield* send(marked))
             // Only the tables named by their caption or summary are described by their title
@@ -5475,7 +5480,7 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               yield* send({ op: "count", steps: [{ ...role("table"), description: text("Tip", true) }] })
             )
             assert.deepStrictEqual({ names, described }, {
-              names: ["Sales", "Tip", "Tip", "", "Totals", "Tip", "Tip", "2"],
+              names: ["Sales", "Tip", "Tip", "", "Totals", "Tip", "Tip", "2", "Tip", "Read Tip", "Read", "Read Two"],
               described: 2
             })
           }), timeout)
