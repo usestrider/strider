@@ -10326,6 +10326,44 @@ it.effect("removes an obsolete preload even when reinstalling its survivor fails
     assert.strictEqual(native.size, 0)
   }))
 
+it.effect("releases a download folder under a budget of its own, not the declaring call's", () =>
+  Effect.gen(function*() {
+    const clock = BrowserClock.fromClock(yield* Clock.clockWith(Effect.succeed))
+    /** How long the release's command may wait, `after` the call that declared the folder, with a 30 s deadline. */
+    const budgetAfter = Effect.fnUntraced(function*(after: Duration.Input) {
+      let releasing = false
+      const budgets: Array<number | undefined> = []
+      const root = {
+        send: Effect.fnUntraced(function*() {
+          if (releasing) {
+            const deadline = yield* ProtocolClient.CommandDeadline
+            budgets.push(Option.getOrUndefined(Option.map(deadline, (at) => BrowserClock.millisLeft(clock, at))))
+          }
+          return {}
+        })
+      } as unknown as ProtocolClient.Session
+      const { state } = yield* withPage({}, {}, root)
+      const scope = yield* Scope.make()
+      yield* Declare.declare(state, { _tag: "Browser" }, {
+        _tag: "Downloads",
+        behavior: { _tag: "Allow", directory: "/downloads" }
+      }).pipe(
+        Scope.provide(scope),
+        Effect.provideService(ProtocolClient.CommandDeadline, Option.some(yield* BrowserClock.after(30_000)))
+      )
+      yield* TestClock.adjust(after)
+      releasing = true
+      yield* Scope.close(scope, Exit.void)
+      assert.lengthOf(budgets, 1)
+      return budgets[0]
+    }, Effect.provideService(BrowserClock.CurrentClock, clock))
+    const soon = yield* budgetAfter("1 second")
+    const late = yield* budgetAfter("31 seconds")
+    // No deadline at all leaves the command its usual timeout, which is its own too
+    assert.strictEqual(soon, late, "milliseconds the release may wait, 1 s and 31 s after the declaring call")
+    assert.notStrictEqual(late, 0)
+  }))
+
 it.effect("bounds the whole preload-removal loop once, not once per preload", () =>
   Effect.gen(function*() {
     const clock = yield* Clock.clockWith(Effect.succeed)

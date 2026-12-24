@@ -17,6 +17,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import { execFile, spawn } from "node:child_process"
 import * as fs from "node:fs"
@@ -1734,6 +1735,53 @@ describe("strider", () => {
         yield* session("stop")
       }
     }), timeout)
+
+  it.live(
+    "ends a launched browser that has stopped answering, and stops in a bounded time",
+    () =>
+      Effect.gen(function*() {
+        const env = environment()
+        const run = (...args: ReadonlyArray<string>) => strider(env, "-s", "silent", ...args)
+        const started = yield* strider(env, "start", "--name", "silent", "--firefox", firefox.executable)
+        assert.strictEqual(started.code, 0, started.err)
+        const ledger = path.join(env.XDG_STATE_HOME, "strider", "ledger")
+        let pid: number | undefined
+        /** Whether anything is left of the process group the browser leads. */
+        const running = () => {
+          try {
+            process.kill(-pid!, 0)
+            return true
+          } catch {
+            return false
+          }
+        }
+        try {
+          const browsers = fs.readdirSync(ledger)
+            .flatMap((file) => JSON.parse(fs.readFileSync(path.join(ledger, file), "utf8")).items)
+            .filter((item) => item._tag === "Browser")
+          assert.lengthOf(browsers, 1)
+          pid = browsers[0].pid as number
+          for (const name of ["first", "second", "third"]) {
+            const opened = yield* run("page", "new", "--name", name, "about:blank")
+            assert.strictEqual(opened.code, 0, opened.err)
+          }
+          process.kill(pid, "SIGSTOP")
+          const stopped = yield* run("stop").pipe(Effect.timeoutOption("30 seconds"))
+          assert.isTrue(Option.isSome(stopped), "strider stop had not returned after 30 s")
+          if (Option.isNone(stopped)) return
+          assert.strictEqual(stopped.value.code, 0, stopped.value.err)
+          assert.match(stopped.value.err, /browser.*was ended/)
+          assert.isFalse(running(), "the browser is still running")
+          assert.isFalse(fs.existsSync(path.join(env.XDG_RUNTIME_DIR, "strider", "silent")))
+          assert.deepStrictEqual(fs.readdirSync(ledger), [])
+        } finally {
+          // Killing the browser ends the connection, and with it whatever a stop still waits on
+          if (pid !== undefined && running()) process.kill(-pid, "SIGKILL")
+          yield* run("stop")
+        }
+      }),
+    timeout
+  )
 
   it.live("finishes stop cleanup while keeping the session directory", () =>
     Effect.gen(function*() {
