@@ -11,7 +11,8 @@ import {
   NetworkRequest,
   type Page,
   Subscription,
-  Target
+  Target,
+  type UserContext
 } from "@usestrider/browser"
 import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
@@ -226,30 +227,155 @@ describe("an event wait's TargetGone", () => {
     })))
 })
 
+describe("an event overflow", () => {
+  const sourceMessage = "The source of the events stopped reporting them"
+  const cases = [
+    {
+      name: "its consumer fell behind",
+      lostBy: "consumer",
+      message: "A consumer fell more than 1 events behind",
+      act: (events: Events.Channel<string>) => {
+        Events.publish(events, "first")
+        Events.publish(events, "second")
+      }
+    },
+    {
+      name: "its source lost events",
+      lostBy: "source",
+      message: sourceMessage,
+      act: (events: Events.Channel<string>) => Events.overflow(events)
+    },
+    {
+      name: "its channel ended because its source stopped reporting",
+      lostBy: "source",
+      message: sourceMessage,
+      act: (events: Events.Channel<string>) => Events.end(events, { ...crashed(), overflowed: true })
+    }
+  ]
+  for (const { act, lostBy, message, name } of cases) {
+    it.effect(`says ${name}, on a bounded stream`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const events = channel()
+        const subscribed = yield* streamOf(events).pipe(Subscription.withCapacity(1))
+        act(events)
+        const error = overflow((yield* read(subscribed)).value)
+        assert.strictEqual(error.bound, 1)
+        assert.strictEqual(error.lostBy, lostBy)
+        assert.strictEqual(error.message, message)
+      })))
+  }
+})
+
 describe("an observation whose source lost events", () => {
+  const sourceMessage = "The source of the events stopped reporting them"
   /** What a page script's observer does when it can no longer report a realm's WebSockets. */
-  const lose = (page: Page.Page) =>
+  const lose = (target: Page.Page | UserContext.UserContext) =>
     Events.lose(
-      Handles.target(page).behind.entry.events.connection,
+      Handles.target(target).behind.entry.events.connection,
       "observer",
       { kind: "webSocket", observedBy: "script" } as unknown as Model.ConnectionEntry
     )
-  const timedOut = (error: unknown) => {
-    assert(Deadline.isTimeout(error), `expected Timeout, got ${String(error)}`)
+  /** A connection as the fold publishes one, for a wait to deliver. */
+  const connection = (kind: NetworkConnection.Kind, observedBy: NetworkConnection.ObservedBy, url: string) =>
+    ({ kind, observedBy, url } as unknown as Model.ConnectionEntry)
+  const lostBySource = (error: unknown) => {
+    const found = overflow(error)
+    assert.strictEqual(found.lostBy, "source")
+    assert.strictEqual(found.message, sourceMessage)
+    return found
   }
 
-  it.live("fails its streams, and leaves its waits to their deadline", () =>
+  const targets = [
+    { name: "a page", open: Browser.newPage() },
+    { name: "a context", open: Browser.newContext() }
+  ]
+  for (const { name, open } of targets) {
+    // A deadline that passed would fail with `Timeout`, so these waits ended by the loss
+    it.live(`fails the streams and waits of ${name} at once, those waiting and those made later`, () =>
+      Effect.gen(function*() {
+        const target: Page.Page | UserContext.UserContext = yield* open
+        const connections = yield* inOperation("Subscribe", NetworkConnection.stream(target))
+        const live = yield* NetworkConnection.next(target).pipe(Deadline.within("5 seconds"))
+        const reading = yield* Effect.forkChild(Effect.flip(live))
+        yield* produce(() => lose(target))
+        const later = yield* NetworkConnection.next(target).pipe(Deadline.within("5 seconds"))
+        const failed = yield* read(connections.value)
+        assert.strictEqual(lostBySource(failed.value).diagnostics.operationId, failed.id)
+        lostBySource(yield* Fiber.join(reading))
+        lostBySource(yield* Effect.flip(later))
+      }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+  }
+
+  it.live("gives every reader of a wait one error, described by the wait", () =>
     Effect.gen(function*() {
       const page = yield* Browser.newPage()
-      const connections = yield* inOperation("Subscribe", NetworkConnection.stream(page))
-      const live = yield* NetworkConnection.next(page).pipe(Deadline.within("100 millis"))
-      yield* produce(() => lose(page))
-      const later = yield* NetworkConnection.next(page).pipe(Deadline.within("100 millis"))
-      const failed = yield* read(connections.value)
-      assert.strictEqual(overflow(failed.value).diagnostics.operationId, failed.id)
-      timedOut(yield* Effect.flip(live))
-      timedOut(yield* Effect.flip(later))
+      const subscribed = yield* inOperation("Subscribe", NetworkConnection.next(page))
+      const producer = yield* produce(() => lose(page))
+      const first = yield* inOperation("Read", Effect.flip(subscribed.value))
+      const second = yield* inOperation("Read again", Effect.flip(subscribed.value))
+      const error = lostBySource(first.value)
+      assert.strictEqual(second.value, first.value)
+      assert.strictEqual(error.diagnostics.operationId, after(subscribed.id))
+      assert.notStrictEqual(error.diagnostics.operationId, producer.id)
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.live("gives a wait a match that arrived before the loss", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const wait = yield* NetworkConnection.next(page)
+      // Both happen before the wait's worker runs, so it reaches the loss after the queued connection
+      Events.publish(
+        Handles.target(page).behind.entry.events.connection,
+        connection("webSocket", "script", "ws://example.com/")
+      )
+      lose(page)
+      assert.strictEqual((yield* wait).url, "ws://example.com/")
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.live("fails a wait after its predicate refuses what arrived before the loss", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const checked: Array<string> = []
+      const wait = yield* NetworkConnection.next(page, undefined, (found) =>
+        Effect.sync(() => {
+          checked.push(found.url)
+          return false
+        }))
+      Events.publish(
+        Handles.target(page).behind.entry.events.connection,
+        connection("webSocket", "script", "ws://example.com/")
+      )
+      lose(page)
+      lostBySource(yield* Effect.flip(wait))
+      assert.deepStrictEqual(checked, ["ws://example.com/"])
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  const unaffected = [
+    { filter: { observedBy: "browser" }, event: connection("webSocket", "browser", "ws://example.com/") },
+    { filter: { kind: "eventSource" }, event: connection("eventSource", "browser", "http://example.com/") }
+  ] as const
+  for (const { event, filter } of unaffected) {
+    it.live(`lets a wait for ${JSON.stringify(filter)}, which couldn't take the report, go on`, () =>
+      Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const live = yield* NetworkConnection.next(page, filter)
+        lose(page)
+        const later = yield* NetworkConnection.next(page, filter)
+        Events.publish(Handles.target(page).behind.entry.events.connection, event)
+        assert.strictEqual((yield* live).url, event.url)
+        assert.strictEqual((yield* later).url, event.url)
+      }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+  }
+
+  it.live("is a defect in a wait whose events' source can't lose any", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const events = channel()
+      const wait = yield* nextOf(events)
+      Events.overflow(events)
+      const result = yield* Effect.exit(wait)
+      assert(Exit.isFailure(result) && Cause.hasDies(result.cause), String(result))
+      assert.include(Cause.pretty(result.cause), "test.next")
+    })))
 
   it.effect("reports a source loss to the reader even when the connection stream has no buffer limit", () =>
     Effect.gen(function*() {
@@ -262,7 +388,8 @@ describe("an observation whose source lost events", () => {
       const error = overflow(failed.value)
       assert.strictEqual(error.diagnostics.operationId, failed.id)
       assert.strictEqual(error.bound, Number.POSITIVE_INFINITY)
-      assert.strictEqual(error.message, "The source of a stream's events stopped reporting them")
+      assert.strictEqual(error.lostBy, "source")
+      assert.strictEqual(error.message, sourceMessage)
       const codec = Schema.toCodecJson(Subscription.EventOverflow)
       const json = JSON.stringify(yield* Schema.encodeEffect(codec)(error))
       assert.include(json, `"bound":"Infinity"`)
@@ -270,16 +397,19 @@ describe("an observation whose source lost events", () => {
       assert.strictEqual(decoded.bound, Number.POSITIVE_INFINITY)
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 
-  it.live("still interrupts a wait whose scope closes", () =>
+  it.live("still interrupts a wait whose scope closes while it checks what arrived before the loss", () =>
     Effect.gen(function*() {
       const page = yield* Browser.newPage()
       const scope = yield* Scope.make()
-      const wait = yield* NetworkConnection.next(page).pipe(Scope.provide(scope))
+      const wait = yield* NetworkConnection.next(page, undefined, () => Effect.never).pipe(Scope.provide(scope))
       const reader = yield* Effect.forkChild(wait)
+      Events.publish(
+        Handles.target(page).behind.entry.events.connection,
+        connection("webSocket", "script", "ws://example.com/")
+      )
       yield* produce(() => lose(page))
-      // Long enough for the wait's worker to take the loss from its queue
       yield* Effect.sleep("10 millis")
-      assert.isUndefined(reader.pollUnsafe(), "the loss must not end the wait")
+      assert.isUndefined(reader.pollUnsafe(), "the queued connection is checked first")
       yield* Scope.close(scope, Exit.void)
       const result = yield* Fiber.await(reader)
       assert(Exit.isFailure(result) && Cause.hasInterruptsOnly(result.cause), String(result))
