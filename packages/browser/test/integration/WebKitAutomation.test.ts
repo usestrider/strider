@@ -17,6 +17,7 @@ import * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import * as Launch from "../../src/internal/launch.ts"
 import * as ProtocolClient from "../../src/internal/protocolClient.ts"
 import * as WebKitAutomation from "../../src/internal/webkitAutomation.ts"
 import * as InspectorSocket from "../../src/internal/webkitInspectorSocket.ts"
@@ -225,7 +226,7 @@ describe("WebKit's Automation protocol, over stock WebKitGTK's inspector socket"
           yield* fs.symlink(webkitgtk.executable, executablePath)
           const group = yield* WebKitAutomation.start({ executablePath }).pipe(
             Effect.provide(socketConnector),
-            Operation.named("Browser.launch")
+            Launch.span("Browser.launch", { executablePath })
           )
           yield* fs.remove(executablePath)
           yield* Effect.gen(function*() {

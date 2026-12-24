@@ -13,6 +13,7 @@ import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Zip from "effect/encoding/Zip"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
@@ -20,6 +21,7 @@ import * as Stream from "effect/Stream"
 import * as Tracer from "effect/Tracer"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
+import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as ChromiumLauncher from "../src/internal/chromiumLauncher.ts"
 import * as Fake from "../src/internal/fake.ts"
 import * as FirefoxLauncher from "../src/internal/firefoxLauncher.ts"
@@ -296,7 +298,10 @@ describe("a handler decision's operationId", () => {
 })
 
 /** The fake, with a file chooser on an input, whose page answers evaluations as `evaluate` says. */
-const inputChooser = (evaluate: Adapter.AdapterConnection["evaluate"]) => {
+const inputChooser = (
+  evaluate: Adapter.AdapterConnection["evaluate"],
+  clock: BrowserClock.BrowserClock = BrowserClock.live
+) => {
   let send!: Adapter.Sink
   const layer = BrowserImpl.layer((sink) => {
     send = sink
@@ -321,7 +326,7 @@ const inputChooser = (evaluate: Adapter.AdapterConnection["evaluate"]) => {
     spans: ReadonlyArray<Tracer.NativeSpan>
   ) {
     const page = yield* Browser.newPage()
-    yield* FileChooser.handle(page, handler)
+    yield* FileChooser.handle(page, handler).pipe(Effect.provideService(BrowserClock.CurrentClock, clock))
     yield* send({
       _tag: "ObligationOpened",
       obligation: "input-chooser" as Adapter.ObligationId,
@@ -472,4 +477,129 @@ describe("made files set on a chooser's input", () => {
         assert.strictEqual(error.phase, "resolving")
       })
     ).pipe(Effect.provideService(Deadline.DefaultBudget, Duration.millis(200)), Effect.scoped))
+})
+
+/**
+ * A browser clock whose timers end only when told to, so a test says which of two timers set for one deadline wins:
+ * the decision's own, which `handlers.ts` sets, or those of the waits inside it.
+ */
+const heldClock = () => {
+  let time = 0
+  const timers: Array<{ readonly decision: boolean; readonly at: number; readonly wake: Deferred.Deferred<void> }> = []
+  const clock: BrowserClock.BrowserClock = {
+    now: () => time as ReturnType<BrowserClock.BrowserClock["now"]>,
+    sleep: (millis) => {
+      // Read where the wait is made, which names its caller
+      const decision = new Error().stack!.includes("internal/handlers.ts")
+      return Effect.suspend(() => {
+        const wake = Deferred.makeUnsafe<void>()
+        timers.push({ decision, at: time + millis * 1e6, wake })
+        return Deferred.await(wake)
+      })
+    }
+  }
+  const end = (timer: "decision" | "inner") => {
+    for (const { at, decision, wake } of timers) {
+      if (decision !== (timer === "decision")) continue
+      time = Math.max(time, at)
+      Deferred.doneUnsafe(wake, Effect.void)
+    }
+  }
+  return { clock, end }
+}
+
+/** An operation of the handler's that sends something the browser confirms. */
+const acted = Effect.flatMap(Internal.record, (record) =>
+  Effect.sync(() => {
+    record.markSent()
+    record.markConfirmed()
+  })).pipe(Internal.named("Probe.acts"))
+
+/**
+ * Runs `handler` against a page that stops answering at the evaluation `stall` matches, then ends `timer`, and gives
+ * what the decision's span failed with.
+ */
+const timedOutBy = Effect.fnUntraced(function*(
+  timer: "decision" | "inner",
+  stall: RegExp,
+  handler: (chooser: FileChooser.Pending, reached: Deferred.Deferred<void>) => Effect.Effect<unknown, unknown>,
+  spans: ReadonlyArray<Tracer.NativeSpan>,
+  owner = "FileChooser.handle"
+) {
+  const { clock, end } = heldClock()
+  const reached = yield* Deferred.make<void>()
+  const evaluate: Adapter.AdapterConnection["evaluate"] = (_realm, call) =>
+    stall.test(call.functionDeclaration)
+      ? Effect.andThen(Deferred.succeed(reached, undefined), Effect.never)
+      : Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+  const ending = yield* Effect.gen(function*() {
+    yield* Deferred.await(reached)
+    while (!spans.some((span) => span.name === "FileChooser.handle" && span.status._tag === "Ended")) {
+      yield* Effect.sleep("5 millis")
+      end(timer)
+    }
+  }).pipe(Effect.forkChild)
+  const span = yield* inputChooser(evaluate, clock)(
+    (chooser) => handler(chooser, reached) as Effect.Effect<FileChooser.Decision, unknown>,
+    spans
+  )
+  yield* Fiber.join(ending)
+  const error = failureOf(span) as Failed
+  // The decision's timer fails the decision's own operation; a step of the handler's that an inner one fails keeps its id
+  assert.strictEqual(
+    idOf(error),
+    (owner === "FileChooser.handle" ? span : named(spans, owner)).attributes.get(attribute)
+  )
+  return error
+})
+
+describe("a chooser's timeout, whichever timer ends it", () => {
+  const select = (chooser: FileChooser.Pending) =>
+    chooser._tag === "Multiple" ? chooser.select(files) : Effect.die("a single chooser")
+  const made = (size: number) => FileChooser.choose(FileInput.bytes("a.bin", "text/plain", new Uint8Array(size)))
+  const cases = [
+    ["a selection check", /webkitdirectory/, select, "resolving"],
+    [
+      "a selection check in a step of the handler's",
+      /webkitdirectory/,
+      (chooser: FileChooser.Pending) => select(chooser).pipe(Internal.named("Probe.choose")),
+      "resolving"
+    ],
+    ["the preparation of made files", /function beginUpload\b/, made(100_000), "resolving"],
+    ["the assignment of made files", /function uploadAll\b/, made(1), "dispatchedUnconfirmed"]
+  ] as const
+  for (const [stage, stall, choose, phase] of cases) {
+    for (const timer of ["decision", "inner"] as const) {
+      it.live(`is ${phase} for ${stage} that stalls after an earlier send, ended by the ${timer} timer`, () =>
+        traced((spans) =>
+          Effect.gen(function*() {
+            const error = yield* timedOutBy(
+              timer,
+              stall,
+              (chooser) => Effect.andThen(acted, choose(chooser)),
+              spans,
+              timer === "inner" && stage.includes("step") ? "Probe.choose" : undefined
+            )
+            assert.strictEqual(error.phase, phase)
+          })
+        ).pipe(Effect.scoped))
+    }
+  }
+
+  it.live("takes no phase from a selection the handler interrupted", () =>
+    traced((spans) =>
+      Effect.gen(function*() {
+        const error = yield* timedOutBy(
+          "decision",
+          /webkitdirectory/,
+          (chooser, reached) =>
+            acted.pipe(
+              Effect.andThen(Effect.raceFirst(select(chooser), Deferred.await(reached))),
+              Effect.andThen(Effect.never)
+            ),
+          spans
+        )
+        assert.strictEqual(error.phase, "postcondition")
+      })
+    ).pipe(Effect.scoped))
 })
