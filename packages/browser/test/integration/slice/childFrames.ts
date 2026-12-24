@@ -58,6 +58,27 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
   describe(`${name} child frames`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
       const it = SharedContext.guard(suite)
+      it.effect(
+        "does not replay a dblclick when the first click inside the target iframe brings a sibling over it",
+        () =>
+          Effect.gen(function*() {
+            const page = yield* show(
+              `<iframe id="target" style="position:absolute;left:0;top:0" srcdoc="${escaped(counting)}"></iframe>` +
+                "<iframe id=\"cover\" style=\"position:absolute;left:400px;top:0\" srcdoc=\"cover\"></iframe>"
+            )
+            yield* page.evaluateInMainWorld(() => {
+              const target = document.querySelector<HTMLIFrameElement>("#target")!
+              const sibling = document.querySelector<HTMLIFrameElement>("#cover")!
+              target.contentWindow!.addEventListener("click", () => {
+                sibling.style.left = "0px"
+                setTimeout(() => sibling.style.left = "400px", 200)
+              }, { once: true })
+            })
+            yield* page.locator("#target").dblclick().pipe(Deadline.within("3 seconds"))
+            yield* assertClicks(page, 1)
+          }),
+        timeout
+      )
 
       it.effect("holds a child frame's URL once the page has awaited its load", () =>
         Effect.gen(function*() {
