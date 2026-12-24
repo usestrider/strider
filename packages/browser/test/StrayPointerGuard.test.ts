@@ -37,6 +37,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     events: ReadonlyArray<Adapter.InputEvent>
   ) => Effect.Effect<void, Adapter.AdapterError>
   readonly contentFrame?: Adapter.AdapterConnection["contentFrame"]
+  readonly releaseNodes?: Adapter.AdapterConnection["releaseNodes"]
   readonly guardVerdicts?: string
 } = {}) {
   let emitFact!: (fact: Adapter.Fact) => Effect.Effect<void>
@@ -67,6 +68,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
           )
         },
         contentFrame: options.contentFrame ?? (() => Effect.succeedNone),
+        releaseNodes: options.releaseNodes ?? fake.releaseNodes,
         dispatchInput: (_page, events) => {
           inputDispatches++
           return options.onInput ? options.onInput(events) : Effect.void
@@ -269,6 +271,99 @@ describe("multi-document pointer guard", () => {
         assert.strictEqual(h.strayDisarms.length, 2)
       })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
     }))
+
+  for (const interruption of ["dialog", "navigation", "deadline"] as const) {
+    it.effect(`handles a ${interruption} during the frame lookup for a click`, () =>
+      Effect.gen(function*() {
+        const held = Deferred.makeUnsafe<void>()
+        const release = Deferred.makeUnsafe<void>()
+        let disarms = 0
+        const h = yield* makeHarness({
+          releaseNodes: () =>
+            interruption === "deadline"
+              ? Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release)))
+              : Effect.void,
+          onEngine: (_document, request) => {
+            if (request.op === "disarm") disarms++
+            if (request.op !== "act") return undefined
+            return {
+              _tag: "Ready",
+              element: "<iframe>",
+              scrolled: false,
+              point: { x: 10, y: 10 },
+              shows: true,
+              draggable: false,
+              checked: null,
+              fill: null,
+              selected: null
+            }
+          },
+          onEvaluate: (_document, _realm, call) =>
+            interruption !== "deadline" && call.functionDeclaration === Engine.element
+              ? Deferred.succeed(held, undefined).pipe(Effect.andThen(Effect.never))
+              : undefined
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage({ dialogs: "leaveOpen" })
+          yield* h.commitFrame(
+            page.id,
+            Target.NavigableId.make("child"),
+            Target.DocumentId.make("doc"),
+            "https://example.com/child"
+          )
+          const clicking = yield* page.locator("#target").click().pipe(
+            Deadline.within("5 seconds"),
+            Effect.flip,
+            Effect.forkScoped
+          )
+          yield* Deferred.await(held)
+          if (interruption === "deadline") {
+            // The browser has answered both lookups but has not yet acknowledged releasing the node.
+            yield* TestClock.adjust("6 seconds")
+            const answered = clicking.pollUnsafe() !== undefined
+            yield* Deferred.succeed(release, undefined)
+            assert.isTrue(answered, "node cleanup held the caller past its deadline")
+            return
+          }
+          if (interruption === "dialog") {
+            yield* h.emit({
+              _tag: "ObligationOpened",
+              obligation: "prompt-1" as Adapter.ObligationId,
+              subject: {
+                _tag: "Prompt",
+                page: page.id,
+                prompt: "prompt-1" as Dialog.PromptId,
+                kind: "alert",
+                message: "Hold on",
+                defaultValue: ""
+              }
+            })
+          } else {
+            yield* h.emit({
+              _tag: "NavigationStarted",
+              navigation: "next" as PageNavigation.Id,
+              navigable: page.id,
+              url: "https://example.com/next" as Url.Url,
+              initiatedAs: "crossDocument",
+              sameDocument: false
+            })
+          }
+          yield* TestClock.adjust("10 millis")
+          const earlyDisarms = disarms
+          const answered = clicking.pollUnsafe() !== undefined
+          // Let a held call reach its deadline so the scope can close even on failure.
+          yield* TestClock.adjust("5 seconds")
+          assert.strictEqual(h.inputDispatches, 0)
+          assert.strictEqual(earlyDisarms, 1)
+          if (interruption === "dialog") {
+            assert.isTrue(answered)
+            const error = yield* Fiber.join(clicking)
+            assert.isTrue(Locator.isLocatorError(error))
+            if (Locator.isLocatorError(error)) assert.strictEqual(error.reason._tag, "PromptBlocking")
+          }
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      }))
+  }
 
   const shownHarness = Effect.fnUntraced(function*(options: {
     readonly shows: boolean
