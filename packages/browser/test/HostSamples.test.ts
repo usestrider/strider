@@ -5,12 +5,14 @@ import { afterEach, assert, describe, it, vi } from "vitest"
 import type { ProcessSample, Sample, Settings } from "./integration/hostSamples.ts"
 import { emptyTally, start } from "./integration/hostSamples.ts"
 
-const fault = vi.hoisted(() => ({ files: new Map<string, string>() }))
+const fault = vi.hoisted(() => ({ files: new Map<string, string>(), slow: new Map<string, number>() }))
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof Fs>()
   return {
     ...fs,
     readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
+      const delay = fault.slow.get(String(args[0]))
+      if (delay !== undefined) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay)
       const code = fault.files.get(String(args[0]))
       if (code !== undefined) throw Object.assign(new Error(`${code}: ${String(args[0])}`), { code })
       return fs.readFileSync(...args)
@@ -21,6 +23,7 @@ vi.mock("node:fs", async (original) => {
 const children: Array<ReturnType<typeof spawn>> = []
 afterEach(() => {
   fault.files.clear()
+  fault.slow.clear()
   for (const child of children.splice(0)) child.kill("SIGKILL")
 })
 const child = (command: string, args: ReadonlyArray<string>) => {
@@ -147,6 +150,13 @@ describe.runIf(process.platform === "linux")("samples of the machine and the tes
     const { samples, tally } = await sampled(() => sleep(100))
     assert.strictEqual(samples[0]!.processes[0]!.schedstat, "unreadable: ENOENT")
     assert.strictEqual(tally.unreadable["/proc/<pid>/schedstat: ENOENT"], tally.samples)
+  })
+
+  it("says how long each sample's reads took, so a stalled one isn't taken for a paused runner", async () => {
+    fault.slow.set("/proc/pressure/cpu", 200)
+    const { samples, tally } = await sampled(() => sleep(100))
+    assert.isAtLeast(samples[0]!.tookMs, 200)
+    assert.isAtLeast(tally.longestMs, 200)
   })
 
   it("doesn't keep the process alive", () => {
