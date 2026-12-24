@@ -690,6 +690,8 @@ export const connect: (
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: (page, options) => Capture.pdf(state, page, options),
       pdfStream: (page, options) => Capture.pdfStream(state, page, options),
+      focusedElement: () =>
+        Effect.fail(Kit.unsupported("input.insertText", "Only native text insertion asks which element has the focus")),
       accessibilityTree: () =>
         Effect.fail(Kit.unsupported("capability.axTree", "WebDriver BiDi has no accessibility tree")),
       screencast: () =>

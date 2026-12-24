@@ -2487,6 +2487,48 @@ export const insertText = (
     }
   })
 
+/** The elements that show a document of their own, which the focus can lead into. */
+const framingElements: ReadonlyArray<string> = ["iframe", "frame", "object", "embed"]
+
+/**
+ * What a native insertion of a single line break is sent: `"\r\n"`, which Chromium's insertion takes as text, where the
+ * focus is on an `input`, in the document that has focus, the deepest across frames, the documents an `object` or
+ * `embed` shows among them, else `"\n"`. `"\r\n"` too where
+ * the focus can't be asked or followed, as during a navigation, which this doesn't wait out: it never submits a form,
+ * and the insertion reports what is wrong.
+ */
+export const insertedLineBreak = (
+  runtime: Runtime,
+  page: Model.PageEntry,
+  id: Diagnostics.OperationId
+): Effect.Effect<"\n" | "\r\n"> =>
+  Effect.gen(function*() {
+    let document = (yield* openState(page, id)).document.id
+    let current: Target.NavigableId = page.id
+    // Each round goes one frame deeper
+    while (true) {
+      const round = Effect.gen(function*() {
+        const focused = yield* runtime.model.adapter.focusedElement(document, utilityWorld)
+        if (Option.isNone(focused)) return "\n" as const
+        const { localName, node } = focused.value
+        if (localName === "input") return "\r\n" as const
+        if (!framingElements.includes(localName)) return "\n" as const
+        const frame = yield* runtime.model.adapter.contentFrame(node)
+        if (Option.isNone(frame)) return "\r\n" as const
+        const next = yield* runtime.model.documentOf(frame.value)
+        return Option.isNone(next) ? "\r\n" as const : { document: next.value, frame: frame.value }
+      })
+      const step = yield* Effect.raceFirst(
+        Effect.raceFirst(Effect.asSome(round), navigationPending<Effect.Success<typeof round>>(page, current)),
+        promptBlocked(page)
+      )
+      if (Option.isNone(step)) return "\r\n" as const
+      if (typeof step.value === "string") return step.value
+      document = step.value.document
+      current = step.value.frame
+    }
+  }).pipe(Effect.orElseSucceed(() => "\r\n" as const))
+
 /**
  * Lightweight stray-document pointer guard arm script. Runs in the document's utility world (or main world where the
  * backend makes no worlds) without installing the full query engine. State lives under

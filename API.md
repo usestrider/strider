@@ -799,6 +799,9 @@ each page, so a page that never uses one does no XPath work. Errors and traces d
 `locator(Locator.xpath("…"))`.
 
 `fill` requires a string (also inside `Redacted`); other runtime values fail with `InvalidInput` before browser dispatch.
+An input holds no line break, so filling it with `"\n"` empties it and submits nothing, as `keyboard.insertText("\n")`
+over selected text does. Chromium takes inserted text that is exactly `"\n"` as pressing Enter, so there the input is
+sent `"\r\n"`.
 A `fill` with text that none of went in, because the element stopped taking text first, fails with `BackendFailure`
 (`method: "insertText"`): the element is unchanged, the focus is nowhere that takes text, and the page didn't cancel
 `beforeinput`. An empty `fill`, and `clear`, fail the same way with `method: "input"` when nothing was deleted; a
