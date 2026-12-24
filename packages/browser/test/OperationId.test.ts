@@ -5,16 +5,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
-import {
-  AutoResolution,
-  Browser,
-  Deadline,
-  Dialog,
-  FileChooser,
-  FileInput,
-  Operation,
-  Trace
-} from "@usestrider/browser"
+import { Browser, Deadline, Dialog, FileChooser, FileInput, Trace } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import * as Cause from "effect/Cause"
 import * as Duration from "effect/Duration"
@@ -26,7 +17,7 @@ import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import * as Tracer from "effect/Tracer"
-import * as Adapter from "../src/internal/adapter.ts"
+import type * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as ChromiumLauncher from "../src/internal/chromiumLauncher.ts"
 import * as Fake from "../src/internal/fake.ts"
@@ -96,9 +87,11 @@ const tracedFailure = Effect.gen(function*() {
   const error = yield* Effect.flip(failing("Probe.traced", { attributes: { "browser.page.id": page.id } }))
   yield* trace.exportTrace(`${directory}/trace.zip`)
   const params = (yield* steps(`${directory}/trace.zip`))
-    .flatMap((step) => step.params?.["browser.page.id"] === page.id && step.params[attribute] !== undefined
-      ? [step.params[attribute]]
-      : [])
+    .flatMap((step) =>
+      step.params?.["browser.page.id"] === page.id && step.params[attribute] !== undefined
+        ? [step.params[attribute]]
+        : []
+    )
   return { error, params }
 })
 
@@ -221,19 +214,20 @@ const choosers = () => {
 }
 
 /** Waits for a decision's span to end. */
-const ended = (spans: ReadonlyArray<Tracer.NativeSpan>, name: string) =>
-  Effect.gen(function*() {
-    while (!spans.some((span) => span.name === name && span.status._tag === "Ended")) yield* Effect.sleep("5 millis")
-    return named(spans, name)
-  })
+const ended = Effect.fnUntraced(function*(spans: ReadonlyArray<Tracer.NativeSpan>, name: string) {
+  while (!spans.some((span) => span.name === name && span.status._tag === "Ended")) yield* Effect.sleep("5 millis")
+  return named(spans, name)
+})
 
 describe("a handler decision's operationId", () => {
-  const decideDialog = (handler: Parameters<typeof Dialog.handle>[1], spans: ReadonlyArray<Tracer.NativeSpan>) =>
-    Effect.gen(function*() {
-      const page = yield* Browser.newPage()
-      yield* Dialog.handle(page, handler)
-      return yield* ended(spans, "Dialog.handle")
-    })
+  const decideDialog = Effect.fnUntraced(function*(
+    handler: (dialog: Dialog.Pending) => Effect.Effect<Dialog.Decision, unknown>,
+    spans: ReadonlyArray<Tracer.NativeSpan>
+  ) {
+    const page = yield* Browser.newPage()
+    yield* Dialog.handle(page, handler)
+    return yield* ended(spans, "Dialog.handle")
+  })
 
   const decideChooser = (
     handler: (chooser: FileChooser.Pending) => Effect.Effect<FileChooser.Decision, unknown>,
