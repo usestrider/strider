@@ -3865,23 +3865,21 @@ register(function (self, n) {
             if (
               yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () => true))
             ) return
-            // Keep the first check's setup on the new document out of the timed expectation
-            yield* page.locator("#x").pipe(Expect.toSatisfy(() => true))
-            // The callback runs out of a deadline of its own, shorter than the expectation's
+            // Counted inside the effect, so that running it again counts too
+            let runs = 0
+            // The callback's deadline is the only one set, so the calls before the handler starts can't use it up
             yield* page.addLocatorHandler(
               page.locator("p"),
-              () => page.locator("#missing").click().pipe(Deadline.within("100 millis"))
+              () =>
+                Effect.suspend(() => {
+                  runs++
+                  return page.locator("#missing").click()
+                }).pipe(Deadline.within("100 millis"))
             )
-            const failed = reasonOf(
-              yield* Effect.exit(
-                page.locator("#x").pipe(
-                  Expect.toSatisfy(() => true),
-                  Deadline.within("300 millis")
-                )
-              )
-            )
-            // The expectation's own deadline would end it with ExpectationFailed
+            const failed = reasonOf(yield* Effect.exit(page.locator("#x").pipe(Expect.toSatisfy(() => true))))
+            // The handler's Timeout turned into the expectation's failure would be ExpectationFailed
             assert.strictEqual(failed?._tag, "Timeout")
+            assert.strictEqual(runs, 1)
           }))
         }), timeout)
 
