@@ -105,6 +105,16 @@ const lost = new Adapter.AdapterError({
   }
 })
 
+/** The failure of a command that got no reply within its 30 s. */
+const noReply = new Adapter.AdapterError({
+  reason: {
+    _tag: "Protocol",
+    error: new Protocol.ProtocolError({
+      reason: new Protocol.NoReply({ method: "Target.closeTarget", timeout: Duration.seconds(30) })
+    })
+  }
+})
+
 describe("Ownership.release", () => {
   it.effect("is done once the page ends, though the browser never answers the close, which it doesn't cut short", () =>
     Effect.gen(function*() {
@@ -159,6 +169,15 @@ describe("Ownership.release", () => {
       assert.deepStrictEqual(warnings, [
         "Page page-1 wasn't closed: the browser refused the command to close it (Unsupported: close (refused in the " +
         "test))"
+      ])
+    }).pipe(Effect.scoped))
+
+  it.effect("says the browser didn't answer a close that got no reply, not that it refused it", () =>
+    Effect.gen(function*() {
+      const { release, warnings } = yield* releasing(() => Effect.fail(noReply))
+      yield* Fiber.join(release)
+      assert.deepStrictEqual(warnings, [
+        `Page page-1 wasn't closed: the browser didn't answer the command to close it (${noReply.message})`
       ])
     }).pipe(Effect.scoped))
 
@@ -255,6 +274,15 @@ describe("Ownership.remove", () => {
       const { removal, warnings } = yield* removing(() => Effect.fail(lost), { pages: ["N1"] })
       yield* Fiber.join(removal)
       assert.deepStrictEqual(warnings, [])
+    }).pipe(Effect.scoped))
+
+  it.effect("says the browser didn't answer a removal that got no reply, not that it refused it", () =>
+    Effect.gen(function*() {
+      const { removal, warnings } = yield* removing(() => Effect.fail(noReply))
+      yield* Fiber.join(removal)
+      assert.deepStrictEqual(warnings, [
+        `Context U2 wasn't removed: the browser didn't answer the command to remove it (${noReply.message})`
+      ])
     }).pipe(Effect.scoped))
 
   it.effect("stops waiting once the browser refuses the removal, and says so", () =>
@@ -397,17 +425,9 @@ const slow: Close = (end) => Effect.sleep("3 seconds").pipe(Effect.andThen(end),
 const refused: Close = () => Effect.fail(refusal)
 
 /** Fails for want of a reply after 30 s, as the protocol client fails a command. */
-const unanswered: Close = () =>
-  Effect.sleep("30 seconds").pipe(Effect.andThen(Effect.fail(
-    new Adapter.AdapterError({
-      reason: {
-        _tag: "Protocol",
-        error: new Protocol.ProtocolError({
-          reason: new Protocol.NoReply({ method: "Target.closeTarget", timeout: Duration.seconds(30) })
-        })
-      }
-    })
-  )))
+const unanswered: Close = () => Effect.sleep("30 seconds").pipe(Effect.andThen(Effect.fail(noReply)))
+
+const ownedBy = (scope: Scope.Scope) => SubscriptionRef.make({ status: { _tag: "Open" }, owner: Option.some(scope) })
 
 describe("Ownership.release of several pages in one scope", () => {
   /**
@@ -564,5 +584,3 @@ describe("Ownership.release of several pages in one scope", () => {
       yield* endsAfter(yield* close, 30)
     }).pipe(Effect.scoped))
 })
-
-const ownedBy = (scope: Scope.Scope) => SubscriptionRef.make({ status: { _tag: "Open" }, owner: Option.some(scope) })
