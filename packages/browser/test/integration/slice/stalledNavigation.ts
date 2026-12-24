@@ -13,6 +13,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Scope from "effect/Scope"
 import * as http from "node:http"
 import type * as net from "node:net"
 
@@ -212,6 +213,26 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
             const { elapsed, exit } = yield* timed(frame.getByRole("link").click().pipe(Deadline.within("1 second")))
             assert.isTrue(exit._tag === "Success", `iframe click: ${String(exit)} after ${elapsed} ms`)
             yield* served.requested("/frame-never")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "closes a page with a controlled clock promptly while its navigation is pending",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const closing = yield* Scope.fork(yield* Effect.scope)
+            const page = yield* Browser.newPage().pipe(Scope.provide(closing))
+            yield* page.clock.install({ mode: "controlled", at: "2026-01-01T09:00:00Z" }).pipe(Scope.provide(closing))
+            yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              location.href = "/never"
+            })
+            yield* served.requested("/never")
+            const { elapsed, exit } = yield* timed(Scope.close(closing, Exit.void))
+            assert(Exit.isSuccess(exit), `close: ${String(exit)} after ${elapsed} ms`)
+            assert.isBelow(elapsed, 5_000, `the close took ${elapsed} ms`)
           })),
         timeout
       )
