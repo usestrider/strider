@@ -1028,11 +1028,13 @@ const constructorNames = [
 /**
  * A script that keeps a document's own constructors for an engine that shares the page's world, under the registered
  * symbol the engine reads them from. Run before any script of the page's, so one that deletes or replaces a
- * constructor before the engine is installed changes nothing the engine uses. It runs once per window.
+ * constructor before the engine is installed changes nothing the engine uses. One that throws when read is left out,
+ * and the others are kept. It runs once per window.
  */
 export const keepConstructors =
   `(() => { const key = Symbol.for("@usestrider/browser/constructors"); if (Object.hasOwn(globalThis, key)) return; ` +
-  `const kept = {}; for (const name of ${JSON.stringify(constructorNames)}) kept[name] = globalThis[name]; ` +
+  `const kept = {}; for (const name of ${JSON.stringify(constructorNames)}) { ` +
+  `try { kept[name] = globalThis[name] } catch {} } ` +
   `Object.defineProperty(globalThis, key, { value: Object.freeze(kept) }) })();`
 
 /**
