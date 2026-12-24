@@ -2292,13 +2292,13 @@ describe("CDP crash session cleanup", () => {
       }).pipe(Effect.scoped)
   )
 
-  for (const ending of ["reply", "interrupt", "dialog", "iframe crash", "disable"] as const) {
+  for (const ending of ["reply", "interrupt", "dialog", "iframe crash", "disable", "no reply"] as const) {
     it.effect(`waits past a navigation that starts during the evaluate on a second session (${ending})`, () =>
       Effect.gen(function*() {
         const sent: Array<string> = []
         const evaluating = yield* Deferred.make<void>()
         const waiting = yield* Deferred.make<void>()
-        const reply = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<void, Protocol.ProtocolError>()
         const pageSession = {
           ...session,
           send: (command: Protocol.Command<string, unknown, unknown>) =>
@@ -2323,13 +2323,16 @@ describe("CDP crash session cleanup", () => {
               )
             })
         } as unknown as ProtocolClient.Session
+        let inheritedDeadline = false
         const root = {
           ...session,
-          send: (command: Protocol.Command<string, unknown, unknown>) =>
-            Effect.sync(() => {
-              sent.push(command.method)
-              return command.method === "Target.attachToTarget" ? { sessionId: "side" } : {}
-            })
+          send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+            if (command.method === "Target.detachFromTarget") {
+              inheritedDeadline = Option.isSome(yield* ProtocolClient.CommandDeadline)
+            }
+            sent.push(command.method)
+            return command.method === "Target.attachToTarget" ? { sessionId: "side" } : {}
+          })
         } as ProtocolClient.Session
         const fixture = yield* withPage(ending === "iframe crash" ? session : pageSession)
         const state: State.State = {
@@ -2361,7 +2364,14 @@ describe("CDP crash session cleanup", () => {
           _tag: "Intercept",
           patterns: ["https://page.test/*"],
           phases: ["request"]
-        }).pipe(Scope.provide(routeScope), Effect.forkScoped)
+        }).pipe(
+          Scope.provide(routeScope),
+          Effect.provideService(
+            ProtocolClient.CommandDeadline,
+            ending === "interrupt" ? Option.some(yield* BrowserClock.after(1000)) : Option.none()
+          ),
+          Effect.forkScoped
+        )
         yield* Deferred.await(evaluating)
         handlers.apply("Page.frameStartedNavigating", {
           frameId: target.targetId,
@@ -2374,6 +2384,15 @@ describe("CDP crash session cleanup", () => {
         assert.isUndefined(declaring.pollUnsafe())
         if (ending === "interrupt") {
           yield* Fiber.interrupt(declaring)
+        } else if (ending === "no reply") {
+          yield* Deferred.fail(
+            reply,
+            new Protocol.ProtocolError({
+              reason: new Protocol.NoReply({ method: "Target.setAutoAttach", timeout: Duration.seconds(1) })
+            })
+          )
+          const result = yield* Fiber.await(declaring)
+          assert.isTrue(Exit.isFailure(result), "a live page never confirmed the interceptor")
         } else {
           if (ending === "reply") {
             yield* Deferred.succeed(reply, undefined)
@@ -2408,6 +2427,7 @@ describe("CDP crash session cleanup", () => {
         assert.deepStrictEqual(sent.filter((method) => method === "Target.detachFromTarget"), [
           "Target.detachFromTarget"
         ])
+        assert.isFalse(inheritedDeadline, "cleanup must run outside the declaration's deadline")
         yield* Scope.close(routeScope, Exit.void)
       }).pipe(Effect.scoped))
   }
