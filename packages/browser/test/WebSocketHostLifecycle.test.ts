@@ -1527,11 +1527,11 @@ it.effect("closes a connection whose handler fails because another page is gone"
   )
 })
 
-const openPageSocket = Effect.fnUntraced(function*(
+const openPageSocket = Effect.fnUntraced(function*<E>(
   getBridge: () => Adapter.HostBridge,
   emit: Adapter.Sink,
   realm: Target.RealmId,
-  fromPage: (id: Target.NavigableId) => Effect.Effect<void, Target.TargetGone>
+  fromPage: (id: Target.NavigableId) => Effect.Effect<void, E>
 ) {
   const opened = Deferred.makeUnsafe<WebSocketRoute.Connection>()
   const context = yield* Browser.newContext()
@@ -1693,3 +1693,46 @@ it.effect("closes a connection whose handler finds its own access to the open pa
     )
   )
 })
+
+it.effect("keeps the page's close reason when a message handler loses another context", () =>
+  harness(
+    (getBridge, emit) =>
+      Effect.gen(function*() {
+        const realm = Target.RealmId.make("R-handler-context")
+        const otherScope = yield* Scope.fork(yield* Effect.scope)
+        const other = yield* Browser.newContext().pipe(Scope.provide(otherScope))
+        const started = yield* Deferred.make<void>()
+        const { bridge, events, page } = yield* openPageSocket(getBridge, emit, realm, () =>
+          Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(other.pages.waitFor((pages) => pages.length > 0)),
+            Effect.asVoid
+          ))
+        assert.isTrue(bridge.receive(
+          realm,
+          Effect.succeed(JSON.stringify({
+            token: bridge.token,
+            type: "message",
+            id: "1",
+            direction: "page",
+            sequence: 1,
+            bytes: 4,
+            message: { _tag: "Text", data: "ping" }
+          })),
+          { _tag: "Frame", page: page.id, frame: page.id },
+          {
+            isAlive: () =>
+              true
+          }
+        ))
+        yield* Deferred.await(started)
+        yield* page.close({ reason: "finished routing" })
+        const reason = yield* page.closed
+        // The bridge has yet to announce the realm's end when the handler's wait fails.
+        yield* Scope.close(otherScope, Exit.void)
+        const end = yield* events.pipe(Stream.runDrain, Effect.flip)
+        assert(Target.isTargetGone(end))
+        assert.deepStrictEqual(end.reason, reason)
+      }),
+    () =>
+      Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+  ))
