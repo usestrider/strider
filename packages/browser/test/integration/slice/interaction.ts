@@ -4906,8 +4906,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 })
               )
 
-            // The page's first call installs the engine, which the click's deadline doesn't have to cover
-            yield* page.locator("#below").count
+            // A new page's engine install and first frame, which the click's deadline doesn't have to cover
+            yield* page.locator("#source").click({ trial: true })
             const click = yield* hintOf(page.locator("#below").click({ checks: { inViewport: false } }))
             const scrollY = yield* page.evaluateInMainWorld(() => window.scrollY)
             // An explicit position off the screen, on an element partly in view
