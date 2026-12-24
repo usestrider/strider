@@ -33,7 +33,7 @@ const until = async (condition: () => boolean) => {
   while (!condition()) await sleep(20)
 }
 /** Samples while `during` runs. */
-const sampled = async (during: () => Promise<void>, settings: Partial<Settings> = {}) => {
+const sampled = async (during: () => Promise<unknown>, settings: Partial<Settings> = {}) => {
   const tally = emptyTally()
   const stop = start(tally, { afterMs: 20, everyMs: 50, ...settings })
   try {

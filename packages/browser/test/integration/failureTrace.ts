@@ -123,6 +123,32 @@
  * runs goes to that case's trace, discarded when it passes, as a shared browser's group can empty after the next case
  * has started; so the probe records a shared browser's in the shared trace, whatever runs then.
  *
+ * On Linux, `hostSamples.ts` samples every case that runs for 1 s, then every 500 ms until its trace is saved, which
+ * takes in the cleanup still waiting after Vitest's timeout. A failed case's trace gets the latest 64 samples (about
+ * 32 s) as `machine-sample` entries of the `recorder` connection, after the buffer's own; a case that passes drops
+ * them, with STRIDER_TRACE_RETAIN_PASSES=1 too. A sample holds its wall-clock `timestamp`; `dueMs` and `ranMs`, when
+ * it was due and when it ran on the test process's monotonic clock; `cpuMs`, that process's CPU time since the sample
+ * before (or the case's start); `/proc/stat`'s `cpu` line; the microsecond totals of `/proc/pressure/{cpu,io,memory}`;
+ * and, for the test process and its descendants (at most 64, nearest first, with an `omitted` count), `pid`, `ppid`,
+ * `comm`, `state`, `startTicks`, `cpuMs`, `majorFaults`, `schedstat` (nanoseconds running, nanoseconds waiting to
+ * run, time slices) and `wchan`. `cpuMs` and `majorFaults` are the whole process's; `state`, `schedstat` and `wchan`
+ * are its main thread's alone, so a process that is busy on another thread shows it only in its `cpuMs`. A process
+ * whose parent has exited, such as the `strider` command's daemon, is no longer a descendant and isn't seen. A file
+ * that can't be read is recorded as `unreadable: <code>`. Only these files are read, and only once a case has run 1 s.
+ * Compare a sample with the one before it: the counters are cumulative.
+ *
+ * | Cause                                        | In the samples                                                       |
+ * | -------------------------------------------- | -------------------------------------------------------------------- |
+ * | The runner paused                            | `ranMs` far past `dueMs`, the sample's `cpuMs` near 0, `steal` may rise |
+ * | The runner was starved of CPU                | `pressure.cpu` and processes' waiting time in `schedstat` rise         |
+ * | The test process's event loop was busy       | A late sample whose `cpuMs` is about as long as it was late            |
+ * | The page's process was busy                  | Its `cpuMs` rises by about the time between samples, state `R`         |
+ * | It was waiting on the disk                   | State `D`, `majorFaults`, `pressure.io` and `iowait` rise              |
+ * | It was asleep, waiting on a message or peer  | State `S`, `cpuMs` still, `wchan` names the wait                       |
+ *
+ * Each file's samples, their total and longest milliseconds and its unreadable files are summed into `timings.json`
+ * as `machineSamples`, whether or not a case failed.
+ *
  * In macOS jobs the Chromium worker test and the deliberate-crash identity test (`ChromiumIdentity.test.ts`, crash
  * with direct page attachment), plus their files' shared scopes, keep their full ordinary bounded history, raw traffic
  * and late cleanup on a pass, independent of the 16 MiB passing quota below; `scripts/integration-macos.md` says when

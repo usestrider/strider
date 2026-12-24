@@ -91,14 +91,14 @@ const exists = (pgid: number) => {
 }
 
 /** A `stat` file's fields after the command, which may itself hold spaces and parentheses. */
-const statOf = (directory: string) => {
+export const statOf = (directory: string) => {
   const text = readFileSync(`${directory}/stat`, "utf8")
   const close = text.lastIndexOf(")")
   return { comm: text.slice(text.indexOf("(") + 1, close), fields: text.slice(close + 2).split(" ") }
 }
 
 /** A file's text, or why it couldn't be read, so that one unreadable file loses no other. */
-const readOr = (file: string) => {
+export const readOr = (file: string) => {
   try {
     return readFileSync(file, "utf8")
   } catch (error) {
