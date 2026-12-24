@@ -6,13 +6,17 @@
  * and forced close preempting `runBeforeUnload: true` on Chromium and Firefox.
  */
 import { assert, describe, it } from "@effect/vitest"
+import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import { TestClock } from "effect/testing"
 import * as vm from "node:vm"
 import type * as BrowserBidi from "../src/bidi-protocol/Browser.ts"
 import type * as BrowsingContext from "../src/bidi-protocol/BrowsingContext.ts"
@@ -24,11 +28,15 @@ import * as BidiObligations from "../src/internal/bidiAdapter/obligations.ts"
 import * as BidiState from "../src/internal/bidiAdapter/state.ts"
 import * as BidiTree from "../src/internal/bidiAdapter/tree.ts"
 import * as Windows from "../src/internal/bidiAdapter/windows.ts"
+import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as CdpContexts from "../src/internal/cdpAdapter/contexts.ts"
 import * as CdpResponses from "../src/internal/cdpAdapter/responses.ts"
 import * as CdpState from "../src/internal/cdpAdapter/state.ts"
 import * as Declarations from "../src/internal/declarations.ts"
+import type * as Model from "../src/internal/model.ts"
+import * as Ownership from "../src/internal/ownership.ts"
 import type * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as Readable from "../src/internal/readable.ts"
 import * as WebKitAutomation from "../src/internal/webkitAdapter/automation.ts"
 import type * as WebKitState from "../src/internal/webkitAdapter/state.ts"
 import type * as WebKitProcess from "../src/internal/webkitAutomation.ts"
@@ -719,6 +727,61 @@ const makeBidi = Effect.fnUntraced(function*(
 })
 
 describe("BiDi closePage", () => {
+  it.effect("waits for a reused page to end when another window never answers its blank tab creation", () =>
+    Effect.gen(function*() {
+      const ended = yield* Deferred.make<Target.CloseReason>()
+      const { page, sent, state } = yield* makeBidi(({ method, params }) => {
+        if (method === "browsingContext.create") {
+          const timeout = Duration.seconds(30)
+          return Effect.sleep(timeout).pipe(
+            Effect.andThen(
+              Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.NoReply({ method, timeout }) }))
+            )
+          )
+        }
+        if (method === "browsingContext.close" && params.context === "P1") {
+          return Effect.sleep("1 second").pipe(
+            Effect.andThen(Deferred.succeed(ended, new Target.PageClosed({ by: "command" })))
+          )
+        }
+        return Effect.succeed({})
+      })
+      const owner = yield* Scope.make()
+      const ownership = yield* Ownership.make()
+      yield* ownership.attach({
+        closePage: (id: Target.NavigableId, options: Adapter.ClosePage) => BidiContexts.closePage(state, id, options)
+      } as unknown as Adapter.AdapterConnection)
+      yield* ownership.closesIn(owner)
+      const windows = Windows.of(state)
+      windows.blanks.add("blank")
+      // P3 times out first. P2 needs a blank tab, but P1 already has one behind it.
+      for (const context of ["P1", "P2", "P3"]) {
+        const tab = context === "P1" ? page : BidiTree.addNavigable(state, {
+          context: context as BrowsingContext.BrowsingContext,
+          userContext: page.context.bidi,
+          originalOpener: null,
+          url: "about:blank"
+        }, false)!
+        windows.pages.set(context, tab === page ? "blank" : undefined)
+        const entry = {
+          id: tab.id,
+          state: Readable.of(yield* SubscriptionRef.make({ status: { _tag: "Open" }, owner: Option.some(owner) })),
+          closed: tab === page ? ended : yield* Deferred.make<Target.CloseReason>()
+        } as unknown as Model.PageEntry
+        yield* Scope.addFinalizer(owner, ownership.release(entry, owner))
+      }
+      const closing = yield* Scope.close(owner, Exit.void).pipe(
+        Effect.andThen(Deferred.isDone(ended)),
+        Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(yield* Clock.Clock)),
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* TestClock.adjust("61 seconds")
+      assert.isTrue(sent.some(({ method, params }) => method === "browsingContext.close" && params.context === "P1"))
+      assert.isTrue(yield* Deferred.isDone(ended), "the reused page did not end")
+      assert.isDefined(closing.pollUnsafe())
+      assert.isTrue(yield* Fiber.join(closing), "the scope finished before the reused page ended")
+    }))
+
   it.effect("records an external page end during the last-tab check before sending the close", () =>
     Effect.gen(function*() {
       const counting = yield* Deferred.make<void>()
