@@ -6311,36 +6311,57 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     | undefined
 
   /**
-   * Watches what an insertion into `target` does, stopping no event. Only events for `target`, or for the editing host
-   * it edits in, count: an edit elsewhere says nothing of it. `nothing` says that none of the text went in:
-   * the content is as it was and isn't the text already, the focus is nowhere that takes text, and the page didn't
-   * cancel `beforeinput`. An `input` event calls `onTaken`: any one for a native insertion, and only one that finds
-   * the content changed for the editing command, which WebKit follows with `input` even when nothing went in. The
-   * command also always dispatches `beforeinput` first, so one that never got here may have been canceled.
+   * Watches what an insertion of `text` into `target` does, stopping no event. `by` says what inserts: the browser's
+   * own insertion, between whose events the page's edits can fall, or the editing command, which `command` sees
+   * dispatch `beforeinput` itself and `dispatched` follows the one the engine dispatched. The browser's insertion is
+   * known by its `beforeinput`, the trusted one with that `inputType` and data, on whatever element it arrives. An
+   * `input` counts when the last trusted `beforeinput` was that one. The command runs synchronously, so every event
+   * is its own.
+   *
+   * `nothing` says that none of the text went in: the content is as it was and isn't the text already, the focus is
+   * nowhere that takes text, and the page didn't cancel `beforeinput`. An `input` that counts calls `onTaken`, and only
+   * one that finds the content changed counts for `command`, which WebKit follows with `input` even when nothing went
+   * in. WebKit also always dispatches `beforeinput` first, so a command that never got here may have been canceled.
+   * A canceled insertion has no `input`: for the browser's, a task after its `beforeinput`, when every listener has
+   * run, calls `onTaken` unless nothing went in.
    */
-  const watchInsertion = (target: Element, text: string, command: boolean, onTaken?: () => void) => {
+  const watchInsertion = (
+    target: Element,
+    text: string,
+    by: "browser" | "command" | "dispatched",
+    onTaken?: () => void
+  ) => {
     const before = fieldContents(target)
     const beforeInputs: Array<Event> = []
+    // The insertion's own, among them
+    const own: Array<Event> = []
     let taken = false
-    let host: Node = target
-    if (!(isHTML(target, "input") || isHTML(target, "textarea"))) {
-      for (let parent = dom.parentNode(host); isHTMLElement(parent) && dom.isContentEditable(parent);) {
-        host = parent
-        parent = dom.parentNode(host)
-      }
-    }
-    const canceled = (): boolean => beforeInputs.some((event) => defaultPrevented(event))
+    let removed = false
+    const canceled = (): boolean => (by === "browser" ? own : beforeInputs).some((event) => defaultPrevented(event))
+    const nothing = (): boolean =>
+      !taken && !canceled() && (by !== "command" || beforeInputs.length > 0) && before !== text &&
+      fieldContents(target) === before && !dom.queryCommandEnabled(document, "insertText")
     const note = (event: Event) => {
       if (!event.isTrusted) return
-      // Read during dispatch, which lists the nodes of open shadow trees
-      const path = event.composedPath()
-      if (path[0] !== host && !path.includes(target)) return
       if (readEventType(event) === "beforeinput") {
-        if (!beforeInputs.includes(event)) beforeInputs.push(event)
-      } else if (!canceled() && (!command || fieldContents(target) !== before)) {
-        taken = true
-        onTaken?.()
+        // Several listeners hand over the same event, and another edit may come between two of them
+        if (beforeInputs.includes(event)) return
+        beforeInputs.push(event)
+        const { data, inputType } = event as InputEvent
+        if (by !== "browser" || inputType !== "insertText" || data !== text) return
+        own.push(event)
+        // The engine's own timer, which a page's clock can't hold
+        setTimer(() => {
+          if (!removed && !nothing()) onTaken?.()
+        }, 0)
+        return
       }
+      if (by === "browser" && (own.length === 0 || own[own.length - 1] !== beforeInputs[beforeInputs.length - 1])) {
+        return
+      }
+      if (canceled() || (by === "command" && fieldContents(target) === before)) return
+      taken = true
+      onTaken?.()
     }
     listen("beforeinput", note, true)
     listen("input", note, true)
@@ -6348,10 +6369,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     earlyInsertion?.(note)
     return {
       taken: () => taken,
-      nothing: (): boolean =>
-        !taken && !canceled() && (!command || beforeInputs.length > 0) && before !== text &&
-        fieldContents(target) === before && !dom.queryCommandEnabled(document, "insertText"),
+      nothing,
       remove: () => {
+        removed = true
         keptWindow?.observe(null)
         earlyInsertion?.(null)
         unlisten("beforeinput", note, true)
@@ -6379,7 +6399,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const send = binding === undefined ? undefined : (globalThis as any)[binding]
     insertionWatch = {
       token,
-      seen: watchInsertion(target, text, false, () => {
+      seen: watchInsertion(target, text, "browser", () => {
         if (typeof send !== "function") return
         try {
           send(JSON.stringify({ token, blocked: null }))
@@ -6436,7 +6456,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (guard !== null) guard.begin()
     // A guarded fill is judged by its guard
     const seen = fill && guard === null && active !== null
-      ? watchInsertion(active, text, !beforeInput)
+      ? watchInsertion(active, text, beforeInput ? "dispatched" : "command")
       : undefined
     const undoBefore = guard !== null && !beforeInput && dom.queryCommandEnabled(document, "undo")
     const inserted = guard !== null && !beforeInput && keptWindow?.early !== true
