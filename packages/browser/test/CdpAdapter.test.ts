@@ -1785,22 +1785,17 @@ describe("CDP paused page initialization", () => {
       const durable = setup.find((command) => command.method === "Network.configureDurableMessages")
       assert.isDefined(durable)
       // One burst: every other reply, the resume's among them, then the commit, and only then the durable one's. The
-      // initial document's context comes before `Runtime.enable`'s reply, so the resume's reply has an event to wait on.
+      // initial document's lifecycle events come before `Page.setLifecycleEventsEnabled`'s reply, so the resume's reply
+      // has events to wait on.
       for (const command of setup) {
-        if (command.method === "Runtime.enable") {
-          yield* browser.receive({
-            method: "Runtime.executionContextCreated",
-            sessionId: "S1",
-            params: {
-              context: {
-                id: 1,
-                origin: "://",
-                name: "",
-                uniqueId: "initial",
-                auxData: { isDefault: true, type: "default", frameId: "T1" }
-              }
-            }
-          })
+        if (command.method === "Page.setLifecycleEventsEnabled") {
+          for (const name of ["commit", "DOMContentLoaded", "networkAlmostIdle", "networkIdle"]) {
+            yield* browser.receive({
+              method: "Page.lifecycleEvent",
+              sessionId: "S1",
+              params: { frameId: "T1", loaderId: "initial", name, timestamp: 1 }
+            })
+          }
         }
         if (command !== durable) yield* reply(command)
       }
