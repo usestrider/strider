@@ -2626,9 +2626,10 @@ unable to take text still fails. On stock WebKit, whose editing command sends `i
 canceled, that `input` stands in for a `beforeinput` the watch didn't see; where earlier window listeners stop both in a
 rewritten document, a fill that inserted nothing succeeds. Rejected: failing only after a seen `beforeinput`, which
 would pass a field replaced as it takes focus. An empty fill, and `clear`, follow the same rule on every backend, where
-the content should become empty: stock WebKit's `input`, which fires where nothing was deleted too, counts only where the content changed or is no
-longer selected, and a `keydown` the page cancels on the field counts as a canceled `beforeinput` does. One canceled
-elsewhere doesn't, since a replaced field's key lands on the `body`, where an application's own shortcut may cancel it.
+the content should become empty: stock WebKit's `input`, which fires where nothing was deleted too, counts only where
+the content changed or is no longer selected, and a `keydown` the page cancels on the field counts as a canceled
+`beforeinput` does. One canceled elsewhere doesn't, since a replaced field's key lands on the `body`, where an
+application's own shortcut may cancel it.
 Rejected: reading the value back, which fails a page that restores or rewrites it. A design-mode fill follows the same
 rule: its guard says only whether it stopped an event, so the guard on the target also watches the element it guards,
 which adds no message: the browser's own input is answered with the guard's removal, and the text Firefox and stock
