@@ -6,7 +6,8 @@
  * automatic decisions). A channel keeps a bounded log, and offers each event to the live subscriptions whose
  * filter it matches, each into a buffer of its own; offering never blocks the fold. A subscription is live
  * once it is in its channel's set, and the fold is the only writer, so a subscription sees every event folded
- * after `next` or `stream` returns, and none before.
+ * after `next` or `stream` returns, and none before. A wait whose source lost events stays in the set only so that
+ * its target's end reaches it, so being in the set no longer means a subscription is live.
  *
  * Entries are L1's data. The public modules map them to what they emit (a `Page` handle, a `Dialog`) as they
  * are delivered, and filter on what an entry knows, which can grow: a popup's URL arrives with its first
