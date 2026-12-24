@@ -599,7 +599,9 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
  * it has ended again. The fold recognizes the attach by its target, which it sees before the reply; each attach is
  * counted, so one begun before the fold sees an earlier one still has both recognized. The count is taken back only
  * when no session is coming: Chromium refuses the attach, or the browser's session ends. A command that timed out
- * can still attach, and its event must be recognized then, or the fold would take the session for a new page.
+ * can still attach, and its event must be recognized then, or the fold would take the session for a new page. The
+ * count is kept past the target's end, because a replacement frame can attach under the same target id while an old
+ * attach is still outstanding.
  */
 const attachSide = Effect.fnUntraced(function*(state: State, target: TargetEntry) {
   const pending = () => state.sidesAttaching.get(target.targetId) ?? 0

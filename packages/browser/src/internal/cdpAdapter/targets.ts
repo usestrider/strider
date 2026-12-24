@@ -661,8 +661,6 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
   release(target)
   interceptsWritten(target)
-  // No attach for a target that has ended can swallow a later one
-  state.sidesAttaching.delete(target.targetId)
   const { surviving } = dropTargetState(state, target, `cdp: the ${target.kind}'s session ended (${reason.why})`)
   for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
   state.targets.delete(session)
