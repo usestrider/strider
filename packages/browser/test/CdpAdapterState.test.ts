@@ -12545,6 +12545,34 @@ describe("CDP restoration cleanup", () => {
         assert.isUndefined(context.retiredFrames)
       })).pipe(Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(clock)))))
 
+  it.effect("sends nothing more for a removal interrupted by the connection closing", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const sent: Array<string> = []
+      const disposing = yield* Deferred.make<void>()
+      const mock = {
+        ...session,
+        ended: Effect.void,
+        send: (command: { readonly method: string }) =>
+          Effect.suspend(() => {
+            sent.push(command.method)
+            return command.method === "Target.disposeBrowserContext"
+              ? Deferred.succeed(disposing, undefined).pipe(Effect.andThen(Effect.never))
+              : Effect.succeed({})
+          })
+      } as unknown as ProtocolClient.Session
+      const { state } = yield* withPage(mock)
+      const context = new State.ContextEntry(state.ids.userContext(), "silent", false)
+      state.contexts.set(context.id, context)
+      state.contextsByCdp.set("silent", context)
+      const removing = yield* Contexts.removeUserContext(state, context.id).pipe(
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* Deferred.await(disposing)
+      sent.length = 0
+      yield* Fiber.interrupt(removing)
+      assert.deepStrictEqual(sent, [])
+    })))
+
   it.effect("denies a retiring context's downloads before disposing it, its declaration already released", () =>
     Effect.scoped(Effect.gen(function*() {
       const sent: Array<string> = []

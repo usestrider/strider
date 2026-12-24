@@ -3,6 +3,8 @@
  * directory that lives as long as the browser, a child process whose stderr is kept for errors, and the `BrowserError`s a launch fails
  * with (API.md, Modules and backends).
  */
+import { appendFileSync as __a } from "node:fs"
+const __t = (m: string) => __a("/tmp/trace.log", `${(Date.now()%1000000/1000).toFixed(2)} ${process.pid} ${m}\n`)
 import * as Context from "effect/Context"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -571,7 +573,7 @@ export const spawn = Effect.fnUntraced(function*(
   // In the ledger while it runs, known by the profile its command line names
   const ledger = yield* Ledger.CurrentLedger
   let launched: Ledger.Item | undefined
-  yield* Effect.addFinalizer(() => launched === undefined ? Effect.void : ledger.remove(launched))
+  yield* Effect.addFinalizer(() => Effect.andThen(Effect.sync(() => __t("process released")), launched === undefined ? Effect.void : ledger.remove(launched)))
   const [file, fileArgs] = command(executable, args, options.coreDumps ?? false)
   const handle = yield* ChildProcess.make(file, fileArgs, {
     additionalFds: options.additionalFds ?? {},
@@ -597,7 +599,7 @@ export const spawn = Effect.fnUntraced(function*(
     )
   )
   // Runs before the process release, which `ChildProcess.make` registered just before it
-  yield* Effect.addFinalizer(() => emptyGroup(handle, fs))
+  yield* Effect.addFinalizer(() => Effect.andThen(Effect.sync(() => __t("launch finalizer: group")), emptyGroup(handle, fs)))
   launched = { _tag: "Browser", pid: Number(handle.pid), executable, profile: userDataDir }
   yield* ledger.add(launched)
   let tail = ""
