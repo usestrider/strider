@@ -157,6 +157,24 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
       )
 
       it.effect(
+        "returns from a clear whose canceled key locks the field and navigates to a server that never answers",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            yield* page.goto(
+              served.fixture(
+                `<input value="old" onkeydown="event.preventDefault(); this.readOnly = true; location.href = '/never'">`
+              )
+            )
+            const result = yield* page.locator("input").clear().pipe(Effect.timeout("1 second"), Effect.result)
+            yield* served.requested("/never")
+            assert(result._tag === "Success", result._tag === "Failure" ? String(result.failure) : "")
+          })),
+        timeout
+      )
+
+      it.effect(
         "a fill accepts a late binding verdict while its input handler's navigation stalls the watch read",
         (context) =>
           Effect.scoped(Effect.gen(function*() {

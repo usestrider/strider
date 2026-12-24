@@ -68,6 +68,13 @@ const isUninserted = (failure: unknown) =>
   Locator.isLocatorError(failure) && failure.reason._tag === "BackendFailure" &&
   failure.reason.method === "insertText"
 
+/** The failure of an empty fill whose key deleted nothing. */
+const isUndeleted = (failure: unknown) =>
+  Locator.isLocatorError(failure) && failure.reason._tag === "BackendFailure" && failure.reason.method === "input"
+
+const replacesOnFocus = `onfocus="queueMicrotask(() => {
+  const next = this.cloneNode(true); next.removeAttribute('onfocus'); this.replaceWith(next) })"`
+
 /** An element whose text a script writes, for asserting what happened. */
 const out = `<p id="out">nothing yet</p>`
 const say = (text: string) => `document.getElementById('out').textContent = ${text}`
@@ -5130,6 +5137,86 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             assert.strictEqual(yield* page.locator("#other").readValue, "other")
             assert(result._tag === "Failure")
             assert(isUninserted(result.failure), String(result.failure))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "clear and an empty fill fail when the field stops taking input before anything is deleted",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const pages = {
+              replacedOnFocus: `<input id="field" value="old" ${replacesOnFocus}>`,
+              readOnlyOnFocus:
+                `<input id="field" value="old" onfocus="queueMicrotask(() => { this.readOnly = true })">`,
+              readOnlyInBeforeInput: `<input id="field" value="old" onbeforeinput="this.readOnly = true">`,
+              editingOffInBeforeInput:
+                `<div id="field" contenteditable onbeforeinput="this.contentEditable = 'false'">old</div>`,
+              // The field is gone, so the key lands on the body, whose cancellation says nothing of the field
+              replacedAndKeyCanceledElsewhere: `<input id="field" value="old" ${replacesOnFocus}><script>
+                document.body.addEventListener("keydown", event => event.preventDefault())</script>`
+            }
+            const page = yield* newPage
+            const wrong: Array<string> = []
+            for (const [name, html] of Object.entries(pages)) {
+              const { url } = yield* fixture(() => html)
+              const field = page.locator("#field")
+              for (const [action, run] of [["clear", field.clear()], ["fill", field.fill("")]] as const) {
+                yield* page.goto(url)
+                const result = yield* run.pipe(Effect.result)
+                const left = name === "editingOffInBeforeInput" ? yield* field.readText : yield* field.readValue
+                if (result._tag === "Success") wrong.push(`${name} ${action}: succeeded`)
+                else if (!isUndeleted(result.failure)) wrong.push(`${name} ${action}: ${String(result.failure)}`)
+                if (left !== "old") wrong.push(`${name} ${action}: left ${left}`)
+              }
+            }
+            assert.deepStrictEqual(wrong, [])
+          })),
+        timeout
+      )
+
+      it.effect(
+        "clear succeeds on an already empty field, and where the page cancels or undoes the deletion",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const pages = {
+              empty: [`<input id="field" onfocus="queueMicrotask(() => { this.readOnly = true })">`, ""],
+              canceled: [`<input id="field" value="old" onbeforeinput="event.preventDefault()">`, "old"],
+              canceledAndLocked: [
+                `<input id="field" value="old" onbeforeinput="event.preventDefault(); this.readOnly = true">`,
+                "old"
+              ],
+              keyCanceledAndLocked: [
+                `<input id="field" value="old" onkeydown="event.preventDefault(); this.readOnly = true">`,
+                "old"
+              ],
+              // The window sees only the shadow host as the key's target, and a selector can't reach the field after
+              movedIntoClosedShadowRoot: [
+                `<div id="root"></div><input id="field" value="old"><script>
+                  const shadow = root.attachShadow({ mode: "closed" })
+                  field.onkeydown = event => { event.preventDefault(); event.target.readOnly = true }
+                  field.addEventListener("focus", () => queueMicrotask(() => {
+                    const input = field
+                    shadow.appendChild(input)
+                    input.focus()
+                  }), { once: true })
+                </script>`,
+                undefined
+              ],
+              restoredAndLocked: [
+                `<input id="field" value="old" oninput="this.value = 'old'; this.readOnly = true">`,
+                "old"
+              ]
+            } as const
+            const page = yield* newPage
+            for (const [name, [html, left]] of Object.entries(pages)) {
+              const { url } = yield* fixture(() => html)
+              yield* page.goto(url)
+              const field = page.locator("#field")
+              const result = yield* field.clear().pipe(Effect.result)
+              assert(result._tag === "Success", `${name}: ${result._tag === "Failure" ? String(result.failure) : ""}`)
+              if (left !== undefined) assert.strictEqual(yield* field.readValue, left, name)
+            }
           })),
         timeout
       )
