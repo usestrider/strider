@@ -4300,6 +4300,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             if (!(yield* supports("input.topLevelDesignMode"))) context.skip()
             const { url } = yield* fixture(() =>
               `<input id="other" value="other"><p id="target">old</p><p id="alternate">safe</p><script>document.designMode="on";
+            window.addEventListener("beforeinput", e => {
+              if (document.body.dataset.cancel === "yes" && e.target.id === "other") e.preventDefault();
+            }, true);
             document.addEventListener("beforeinput", e => {
               if (e.target.id === "other") document.body.dataset.wrong = "yes";
             });</script>`
@@ -4312,11 +4315,20 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               assert(target instanceof LocatorImpl)
               const adapter = target.owner.runtime.model.adapter
               const original = adapter.dispatchInput
-              for (const [value, change] of [["new", "focus"], ["", "focus"], ["new", "selection"]] as const) {
-                yield* page.evaluateInMainWorld(() => {
+              for (
+                const [value, change, cancel] of [
+                  ["new", "focus", false],
+                  ["", "focus", false],
+                  ["new", "selection", false],
+                  // The page cancels the input aimed at the other field, which says nothing of the target's
+                  ["new", "focus", true]
+                ] as const
+              ) {
+                yield* page.evaluateInMainWorld((cancel) => {
                   document.getElementById("target")!.textContent = "old"
                   delete document.body.dataset.wrong
-                })
+                  document.body.dataset.cancel = cancel ? "yes" : "no"
+                }, cancel)
                 let changed = false
                 const dispatchInput: typeof original = Effect.fnUntraced(
                   function*(...args: Parameters<typeof original>) {
@@ -4346,6 +4358,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.dataset.wrong), undefined)
               }
               yield* page.evaluateInMainWorld(() => {
+                delete document.body.dataset.cancel
                 const other = document.getElementById("other") as HTMLInputElement
                 other.focus()
                 other.setSelectionRange(5, 5)
@@ -5095,6 +5108,76 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             yield* page.evaluateInMainWorld(() => (window as unknown as { written: Promise<void> }).written)
             assert.strictEqual(yield* target.readText, "new")
           })),
+        timeout
+      )
+
+      /**
+       * Fills each design-mode page, whose own `window` listener, added before the fill, cancels the first event of a
+       * type and writes `written` itself. Asserts that every fill succeeds, keeps that text, and sends one such event.
+       */
+      const handledByPage = Effect.fnUntraced(function*(
+        pages: ReadonlyArray<{
+          readonly value: "clear" | "" | "new"
+          readonly type: "beforeinput" | "keydown"
+          readonly write: string
+        }>
+      ) {
+        const outcomes = []
+        for (const { type, value, write } of pages) {
+          outcomes.push(
+            yield* Effect.scoped(Effect.gen(function*() {
+              const { page, target } = yield* designModePage(
+                `window.events = 0
+                window.addEventListener("${type}", () => { window.events++ }, true)
+                window.addEventListener("${type}", (event) => {
+                  event.preventDefault()
+                  ${write}
+                }, { capture: true, once: true })`
+              )
+              const result = yield* (value === "clear" ? target.clear() : target.fill(value)).pipe(Effect.result)
+              return {
+                value,
+                type,
+                write,
+                failure: result._tag === "Failure" ? String(result.failure) : undefined,
+                text: yield* target.readText,
+                events: yield* page.evaluateInMainWorld(() => (window as unknown as { events: number }).events)
+              }
+            }))
+          )
+        }
+        assert.deepStrictEqual(
+          outcomes,
+          pages.map((page) => ({ ...page, failure: undefined, text: "written", events: 1 }))
+        )
+      })
+
+      const writeInPlace = `document.getElementById("target").textContent = "written"`
+      const writeReplacement = `const written = document.createElement("p")
+        written.id = "target"
+        written.textContent = "written"
+        document.getElementById("target").replaceWith(written)`
+
+      it.effect(
+        "accepts a design-mode fill or clear the page's window listener cancels and writes itself",
+        () =>
+          handledByPage([
+            { value: "clear", type: "beforeinput", write: writeInPlace },
+            { value: "clear", type: "keydown", write: writeInPlace },
+            { value: "", type: "beforeinput", write: writeInPlace },
+            { value: "new", type: "beforeinput", write: writeInPlace }
+          ]),
+        timeout
+      )
+
+      it.effect(
+        "accepts a canceled design-mode fill or clear when the page replaces the element or turns design mode off",
+        () =>
+          handledByPage([
+            { value: "clear", type: "keydown", write: writeReplacement },
+            { value: "new", type: "beforeinput", write: writeReplacement },
+            { value: "new", type: "beforeinput", write: `${writeInPlace}\n document.designMode = "off"` }
+          ]),
         timeout
       )
 
