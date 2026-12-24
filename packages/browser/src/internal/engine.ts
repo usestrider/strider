@@ -539,6 +539,11 @@ export type Request =
     readonly identity?: string
     /** The id this guard takes, which only a `fillDisarm` naming it (or naming none) removes. */
     readonly guard?: string | undefined
+    /**
+     * For the target's guard, where the browser's own input edits it: the text it inserts, or empty for the Delete
+     * key. The guard then watches for that input putting nothing in, which `fillDisarm` answers as `nothing`.
+     */
+    readonly text?: string | undefined
   }
   | { readonly op: "fillDisarm"; readonly guard?: string | undefined }
   /**
@@ -865,6 +870,11 @@ export const Response = Schema.Union([
      * `beforeinput` canceled. Absent for input the engine inserts itself, which `Inserted` answers for.
      */
     taken: Schema.optionalKey(Schema.Boolean),
+    /**
+     * Answered by `fillDisarm` alone: none of the text went in, or nothing was deleted, though the guard stopped no
+     * event. Absent for input the engine inserts itself, which `Inserted` answers for.
+     */
+    nothing: Schema.optionalKey(Schema.Boolean),
     /**
      * Whether the page is closing, as once a handler has called `window.close()`: its end is coming, though this
      * answer can be read first.
@@ -6126,6 +6136,19 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     guard = current
   }
 
+  // The kept window takes one observer, and a guarded fill's guard and watch each need the events it hands over
+  const windowObservers = new Set<(beforeInput: boolean, event: Event) => void>()
+  const observeWindow = (observer: (beforeInput: boolean, event: Event) => void): () => void => {
+    windowObservers.add(observer)
+    keptWindow?.observe((beforeInput, event) => {
+      for (const each of windowObservers) each(beforeInput, event)
+    })
+    return () => {
+      windowObservers.delete(observer)
+      if (windowObservers.size === 0) keptWindow?.observe(null)
+    }
+  }
+
   // Native insertion is a separate protocol command. In a design-mode document a timer can refocus a
   // form control after selection, so validate at the cancellable native event, before its default mutation, or,
   // where the engine inserts the text itself, at the insertion, before it dispatches anything (`insert`).
@@ -6137,6 +6160,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     accepted: boolean
     inserting: boolean
     taken: boolean
+    /** The element guarded, which `insert` watches. */
+    readonly element: Element | null
+    /** The watch on it for the browser's own input, where `fillGuard` armed one. */
+    seen: ReturnType<typeof watchInsertion> | undefined
     begin: () => void
     check: () => string | null
     noteBefore: (event: Event) => void
@@ -6172,7 +6199,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const fillDisarm = (guard?: string): FillReport => {
     if (guard !== undefined && fillGuard?.id !== guard) return fillReport()
     settleFill()
-    const report = fillReport()
+    // Asked only here: the answer to the input's own event is too early to tell, and asking can wait on a navigation
+    const report: FillReport = fillGuard?.seen?.nothing() === true
+      ? { ...fillReport(), nothing: true }
+      : fillReport()
     dropFill()
     return report
   }
@@ -6181,7 +6211,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     ancestor: boolean,
     identity: string | undefined,
     id: string | undefined,
-    shown: FrameShown | undefined
+    shown: FrameShown | undefined,
+    text: string | undefined
   ) => {
     dropFill()
     const matches = resolve(steps, shown)
@@ -6189,8 +6220,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const types = ["keydown", "keypress", "keyup", "beforeinput"]
     const current = {
       id,
+      element,
+      seen: undefined as ReturnType<typeof watchInsertion> | undefined,
       remove: () => {
-        if (!ancestor) keptWindow?.observe(null)
+        current.seen?.remove()
+        unobserve?.()
         for (const type of types) unlisten(type, handler, true)
         unlisten("input", noteInput, true)
         changes?.disconnect()
@@ -6266,6 +6300,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const beforeInputs: Array<Event> = []
     const beforeCanceled = (): boolean => beforeInputs.some((event) => defaultPrevented(event))
     let changes: MutationObserver | undefined
+    let unobserve: (() => void) | undefined
     const took = (event: Event) => {
       if (!event.isTrusted || current.blocked !== null) return
       current.taken = true
@@ -6318,7 +6353,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     // whose handlers may replace the target or change readiness, before installing an insertion guard.
     if (current.blocked === null) {
       if (!ancestor && element !== null) {
-        keptWindow?.observe((beforeInput, event) => {
+        unobserve = observeWindow((beforeInput, event) => {
           if (beforeInput) current.noteBefore(event)
           else current.noteInput(event)
         })
@@ -6338,6 +6373,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       }
       for (const type of types) listen(type, handler, true)
       listen("input", noteInput, true)
+      // After the guard's own listeners, so an event it stops is marked as canceled before the watch sees it
+      if (!ancestor && element !== null && text !== undefined) {
+        const wanted = wellFormed(text)
+        if (fieldContents(element) !== wanted) {
+          current.seen = watchInsertion(element, wanted, text === "" ? "deletion" : "browser")
+        }
+      }
     }
     fillGuard = current
     return {
@@ -6383,9 +6425,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * `nothing` says that none of the text went in, or that nothing was deleted: the content is as it was and isn't the
    * text already, the focus is nowhere that takes text, and the page didn't cancel the input. An `input` that counts
    * calls `onTaken`. For `command`, which WebKit follows with `input` even when nothing went in, only one that finds
-   * the content changed counts. WebKit also always dispatches `beforeinput` first, so a command that never got here
-   * may have been canceled. A canceled insertion has no `input`: for the browser's, a task after its `beforeinput`,
-   * when every listener has run, calls `onTaken` unless nothing went in.
+   * the content changed counts. WebKit also always dispatches `beforeinput` first, so a command whose `beforeinput`
+   * never got here may have been canceled, unless its `input`, of type `insertText`, did: WebKit sends none for a
+   * canceled one. The command's `input` arrives on `target` or an editable element around it, as the `body` in design
+   * mode: one elsewhere is the page's own edit of another field. A canceled insertion has no `input`: for the
+   * browser's, a task after its `beforeinput`, when every listener has run, calls `onTaken` unless nothing went in.
    */
   const watchInsertion = (
     target: Element,
@@ -6403,6 +6447,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const own: Array<Event> = []
     let ownTarget: EventTarget | undefined
     let taken = false
+    // The command's own `input` arrived, on the target or around it, so its `beforeinput` wasn't canceled, whether or
+    // not that one got here
+    let commanded = false
     let removed = false
     const canceled = (): boolean =>
       keys.some((event) => defaultPrevented(event)) ||
@@ -6422,7 +6469,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         fieldContents(target) === before && !unselected()
     }
     const nothing = (): boolean =>
-      !taken && !canceled() && (by !== "command" || beforeInputs.length > 0) && before !== text &&
+      !taken && !canceled() && (by !== "command" || beforeInputs.length > 0 || commanded) && before !== text &&
       fieldContents(target) === before && !dom.queryCommandEnabled(document, "insertText")
     const note = (event: Event) => {
       if (!event.isTrusted) return
@@ -6464,6 +6511,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           (inputType === "insertLineBreak" || inputType === "insertParagraph")
         if (!enter && inputType !== (own[0] as InputEvent).inputType) return
       }
+      if (by === "command" && (event as InputEvent).inputType === "insertText") {
+        const on = event.composedPath()[0]
+        if (isElement(on) && flatContains(on, target)) commanded = true
+      }
       if (canceled() || inert()) return
       taken = true
       onTaken?.()
@@ -6478,14 +6529,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const held = by === "deletion" ? [target, holder ?? target] : []
     if (by === "deletion") listen("keydown", keyed, true)
     for (const element of held) dom.addEventListener(element, "keydown", note, true)
-    keptWindow?.observe((_, event) => note(event))
+    const unobserve = observeWindow((_, event) => note(event))
     earlyInsertion?.((event) => (readEventType(event) === "keydown" ? keyed : note)(event))
     return {
       taken: () => taken,
       nothing,
       remove: () => {
         removed = true
-        keptWindow?.observe(null)
+        unobserve()
         earlyInsertion?.(null)
         unlisten("beforeinput", note, true)
         unlisten("input", note, true)
@@ -6494,6 +6545,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       }
     }
   }
+
+  // Chromium replaces each lone surrogate before the page sees the text. ES2024, which `lib` leaves out
+  const wellFormed = (text: string): string => (text as string & { toWellFormed(): string }).toWellFormed()
 
   // The watch on the field a native insertion or an empty fill's key is editing, armed by the round that selects its
   // contents, before the page reacts to the focus
@@ -6511,11 +6565,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   ) => {
     if (endedInsertions.includes(token)) return false
     endInsertion()
-    // What the browser's insertion is sent, whose lone surrogates Chromium replaces before the page sees the text.
-    // ES2024, which `lib` leaves out
-    const wanted = text === "\n" && isHTML(target, "input")
-      ? "\r\n"
-      : (text as string & { toWellFormed(): string }).toWellFormed()
+    // What the browser's insertion is sent
+    const wanted = text === "\n" && isHTML(target, "input") ? "\r\n" : wellFormed(text)
     // A field that already holds it can't be found to have taken nothing, and asking can wait on a navigation
     if (fieldContents(target) === wanted) return false
     const send = binding === undefined ? undefined : (globalThis as any)[binding]
@@ -6582,9 +6633,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
     }
     if (guard !== null) guard.begin()
-    // A guarded fill is judged by its guard
-    const seen = fill && guard === null && active !== null
-      ? watchInsertion(active, text, beforeInput ? "dispatched" : "command")
+    // In design mode the focus is on the body, whatever was filled, so a guarded fill watches the element guarded
+    const target = guard === null ? active : guard.element
+    const seen = fill && target !== null
+      ? watchInsertion(target, text, beforeInput ? "dispatched" : "command")
       : undefined
     const undoBefore = guard !== null && !beforeInput && dom.queryCommandEnabled(document, "undo")
     const inserted = guard !== null && !beforeInput && keptWindow?.early !== true
@@ -9239,7 +9291,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
               request.ancestor,
               request.identity,
               request.guard,
-              shownOf(request)
+              shownOf(request),
+              request.text
             ) satisfies Response
           )
         case "fillDisarm":
