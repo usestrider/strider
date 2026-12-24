@@ -2299,11 +2299,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   }
 
   /**
-   * Sends a native insertion into a watched field, and fails when none of its text went in. An insertion that gets
-   * `input`, or that the page cancels, is reported through the backend's binding (`decided`), and a fill that has that
-   * report once its insertion is answered sends nothing more. One without it, as where the text went nowhere or the
-   * report comes after the reply, asks what became of the text, and takes whichever answers first. Where the page
-   * can't be asked, as when its document ended, the fill stands.
+   * Sends a native insertion, or an empty fill's Delete key, into a watched field, and fails when none of the text went
+   * in or nothing was deleted. One that gets `input`, or that the page cancels, is reported through the backend's
+   * binding (`decided`), and a fill that has that report once its input is answered sends nothing more. One without
+   * it, as where the text went nowhere or the report comes after the reply, or on a backend with no binding, asks what
+   * became of it, and takes whichever answers first. Where the page can't be asked, as when its document ended, the
+   * fill stands.
    */
   private sendWatched(
     operation: string,
@@ -2356,8 +2357,15 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         operation,
         new Reason.BackendFailure({
           kind: "Rejected",
-          method: "insertText",
-          hint: "Nothing was inserted: the element stopped taking text before the text reached it"
+          ...(events.some((event) => event._tag === "InsertText")
+            ? {
+              method: "insertText",
+              hint: "Nothing was inserted: the element stopped taking text before the text reached it"
+            }
+            : {
+              method: "input",
+              hint: "Nothing was deleted: the element stopped taking text before the deletion"
+            })
         }),
         record.id,
         record.dispatch
@@ -2801,7 +2809,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
 
   /**
    * Where the verdict of the guard or fill watch a round arms arrives, for an action that sends input on a backend
-   * that sends verdicts, a pointer's when guarded and a fill's when it inserts text; `None` otherwise. Allocated under
+   * that sends verdicts, a pointer's when guarded and a fill's when its field may be watched (`watches`); `None`
+   * otherwise. Allocated under
    * `page.input` with the attempt's monotonic `seq` so its token matches `${page.id}:${seq}`. The action forgets it
    * once its attempt is over.
    */
@@ -2817,10 +2826,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     )
   }
 
-  /** Whether an action's field is watched: a native insertion answers nothing of where its text went. */
+  /**
+   * Whether an action's field is watched. A native insertion answers nothing of where its text went, and the key an
+   * empty fill presses, on every backend, nothing of whether it deleted anything. The round keeps no watch on a field
+   * that already holds the value.
+   */
   private watches(action: Engine.Action) {
-    return action._tag === "Fill" && action.value !== "" &&
-      this.owner.runtime.model.adapter.textInsertion === "native"
+    return action._tag === "Fill" &&
+      (action.value === "" || this.owner.runtime.model.adapter.textInsertion === "native")
   }
 
   /**
@@ -3162,7 +3175,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
          * have reached the page, and returns that timeout, for `perform`'s own waits at the deadline to fail with.
          */
         readonly unconfirmed: (hint: string) => () => Deadline.Timeout
-        /** Sends a fill's text, failing when none of it went in, where the round left a watch on the field. */
+        /**
+         * Sends a fill's text or Delete key, failing when none of the text went in or nothing was deleted, where the
+         * round left a watch on the field.
+         */
         readonly sendFill: (
           events: ReadonlyArray<Adapter.InputEvent>
         ) => Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
@@ -3560,7 +3576,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 Effect.ignore,
                 Effect.forkIn(owner.runtime.model.scope, { startImmediately: true })
               )
-            // The document whose field is watched for a native fill's text, until the watch is read, and whether a
+            // The document whose field is watched for a fill's text or deletion, until the watch is read, and whether a
             // round that may arm one is still to answer, which leaves any of the page's documents holding it
             let watchedDoc: Target.DocumentId | undefined
             let watchArming = false
@@ -3773,7 +3789,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 return "again" as const
               }
               armedFrame = sourceFrameOf(answer.routed)
-              if (watchArming && answer.response._tag === "Ready" && answer.response.fill === "type") {
+              if (watchArming && answer.response._tag === "Ready" && answer.response.watched === true) {
                 watchedDoc = answer.routed.document
               }
               watchArming = false

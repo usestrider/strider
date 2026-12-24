@@ -68,6 +68,13 @@ const isUninserted = (failure: unknown) =>
   Locator.isLocatorError(failure) && failure.reason._tag === "BackendFailure" &&
   failure.reason.method === "insertText"
 
+/** The failure of an empty fill whose key deleted nothing. */
+const isUndeleted = (failure: unknown) =>
+  Locator.isLocatorError(failure) && failure.reason._tag === "BackendFailure" && failure.reason.method === "input"
+
+const replacesOnFocus = `onfocus="queueMicrotask(() => {
+  const next = this.cloneNode(true); next.removeAttribute('onfocus'); this.replaceWith(next) })"`
+
 /** An element whose text a script writes, for asserting what happened. */
 const out = `<p id="out">nothing yet</p>`
 const say = (text: string) => `document.getElementById('out').textContent = ${text}`
@@ -5129,6 +5136,186 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             assert.strictEqual(yield* field.readValue, "old")
             assert.strictEqual(yield* page.locator("#other").readValue, "other")
             assert(result._tag === "Failure")
+            assert(isUninserted(result.failure), String(result.failure))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "clear succeeds when an earlier window listener sees the deletion and restores and locks the field",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const fields = {
+              input: `<input id="field" value="old">`,
+              contenteditable: `<div id="field" contenteditable>old</div>`
+            }
+            const page = yield* newPage
+            for (const [name, html] of Object.entries(fields)) {
+              yield* page.setContent(`${html}${out}<script>
+                window.addEventListener("input", event => {
+                  const field = event.target
+                  const key = "value" in field ? "value" : "textContent"
+                  if (field[key] !== "") return
+                  ${say("'deleted'")}
+                  field[key] = "old"
+                  field.readOnly = true
+                  field.contentEditable = "false"
+                }, true)
+              </script>`)
+              const field = page.locator("#field")
+              const result = yield* field.clear().pipe(Effect.result)
+              assert.strictEqual(yield* page.locator("#out").readText, "deleted", name)
+              assert.strictEqual(yield* name === "input" ? field.readValue : field.readText, "old", name)
+              assert(result._tag === "Success", `${name}: ${result._tag === "Failure" ? String(result.failure) : ""}`)
+            }
+          })),
+        timeout
+      )
+
+      it.effect(
+        "clear and an empty fill fail when the field stops taking input before anything is deleted",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const pages = {
+              replacedOnFocus: `<input id="field" value="old" ${replacesOnFocus}>`,
+              readOnlyOnFocus:
+                `<input id="field" value="old" onfocus="queueMicrotask(() => { this.readOnly = true })">`,
+              readOnlyInBeforeInput: `<input id="field" value="old" onbeforeinput="this.readOnly = true">`,
+              disabledInBeforeInput: `<input id="field" value="old" onbeforeinput="this.disabled = true">`,
+              editingOffInBeforeInput:
+                `<div id="field" contenteditable onbeforeinput="this.contentEditable = 'false'">old</div>`,
+              formattedAndLocked: `<div id="field" contenteditable onbeforeinput="
+                if (event.inputType.startsWith('delete')) {
+                  document.execCommand('bold')
+                  this.contentEditable = 'false'
+                }">old</div>`,
+              // The field is gone, so the key lands on the body, whose cancellation says nothing of the field
+              replacedAndKeyCanceledElsewhere: `<input id="field" value="old" ${replacesOnFocus}><script>
+                document.body.addEventListener("keydown", event => event.preventDefault())</script>`
+            }
+            const page = yield* newPage
+            const wrong: Array<string> = []
+            for (const [name, html] of Object.entries(pages)) {
+              const { url } = yield* fixture(() => html)
+              const field = page.locator("#field")
+              for (const [action, run] of [["clear", field.clear()], ["fill", field.fill("")]] as const) {
+                yield* page.goto(url, { waitUntil: "load" })
+                const result = yield* run.pipe(Effect.result)
+                const left = name === "editingOffInBeforeInput" || name === "formattedAndLocked"
+                  ? yield* field.readText
+                  : yield* field.readValue
+                if (result._tag === "Success") wrong.push(`${name} ${action}: succeeded`)
+                else if (!isUndeleted(result.failure)) wrong.push(`${name} ${action}: ${String(result.failure)}`)
+                if (left !== "old") wrong.push(`${name} ${action}: left ${left}`)
+              }
+            }
+            assert.deepStrictEqual(wrong, [])
+          })),
+        timeout
+      )
+
+      it.effect(
+        "clear succeeds on an already empty field, and where the page cancels or undoes the deletion",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const pages = {
+              empty: [`<input id="field" onfocus="queueMicrotask(() => { this.readOnly = true })">`, ""],
+              canceled: [`<input id="field" value="old" onbeforeinput="event.preventDefault()">`, "old"],
+              canceledAndLocked: [
+                `<input id="field" value="old" onbeforeinput="event.preventDefault(); this.readOnly = true">`,
+                "old"
+              ],
+              keyCanceledAndLocked: [
+                `<input id="field" value="old" onkeydown="event.preventDefault(); this.readOnly = true">`,
+                "old"
+              ],
+              // The window sees only the shadow host as the key's target, and a selector can't reach the field after
+              movedIntoClosedShadowRoot: [
+                `<div id="root"></div><input id="field" value="old"><script>
+                  const shadow = root.attachShadow({ mode: "closed" })
+                  field.onkeydown = event => { event.preventDefault(); event.target.readOnly = true }
+                  field.addEventListener("focus", () => queueMicrotask(() => {
+                    const input = field
+                    shadow.appendChild(input)
+                    input.focus()
+                  }), { once: true })
+                </script>`,
+                undefined
+              ],
+              restoredAndLocked: [
+                `<input id="field" value="old" oninput="this.value = 'old'; this.readOnly = true">`,
+                "old"
+              ]
+            } as const
+            const page = yield* newPage
+            for (const [name, [html, left]] of Object.entries(pages)) {
+              const { url } = yield* fixture(() => html)
+              yield* page.goto(url, { waitUntil: "load" })
+              const field = page.locator("#field")
+              const result = yield* field.clear().pipe(Effect.result)
+              assert(result._tag === "Success", `${name}: ${result._tag === "Failure" ? String(result.failure) : ""}`)
+              if (left !== undefined) assert.strictEqual(yield* field.readValue, left, name)
+            }
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fill succeeds when the page restores and locks the field after a single line break",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const fields = {
+              textarea: `<textarea id="field">old</textarea>`,
+              contenteditable: `<div id="field" contenteditable>old</div>`
+            }
+            const page = yield* newPage
+            const failures: Array<string> = []
+            for (const [name, html] of Object.entries(fields)) {
+              const { url } = yield* fixture(() =>
+                `${html}${out}<script>
+                  document.querySelector("#field").addEventListener("input", function() {
+                    if ("value" in this) {
+                      if (this.value !== "\\n") return
+                      this.value = "old"
+                      this.readOnly = true
+                    } else {
+                      if (!this.querySelector("br")) return
+                      this.textContent = "old"
+                      this.contentEditable = "false"
+                    }
+                    ${say("'restored'")}
+                  })
+                </script>`
+              )
+              yield* page.goto(url, { waitUntil: "load" })
+              const field = page.locator("#field")
+              const result = yield* field.fill("\n").pipe(Effect.result)
+              assert.strictEqual(yield* page.locator("#out").readText, "restored", name)
+              assert.strictEqual(yield* name === "textarea" ? field.readValue : field.readText, "old", name)
+              if (result._tag === "Failure") failures.push(`${name}: ${String(result.failure)}`)
+            }
+            assert.deepStrictEqual(failures, [])
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fill fails when a beforeinput handler formats the editor and then locks it",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div id="field" contenteditable onbeforeinput="
+                if (event.inputType.startsWith('insert')) {
+                  document.execCommand('bold')
+                  this.contentEditable = 'false'
+                }">old</div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const field = page.locator("#field")
+            const result = yield* field.fill("new").pipe(Effect.result)
+            assert.strictEqual(yield* field.readText, "old")
+            assert(result._tag === "Failure", "succeeded")
             assert(isUninserted(result.failure), String(result.failure))
           })),
         timeout

@@ -2059,8 +2059,19 @@ export interface Locator extends ReadonlyLocator {
    *
    * It's `fill("")`: the contents are selected and deleted with a key, or a value that isn't typed is set to empty.
    * Its focusing step runs as a user gesture, and it fails as `fill` does when the element doesn't keep the focus.
+   * It also fails with `BackendFailure` (`method: "input"`) when nothing was deleted because the element stopped
+   * taking text first, as when the page replaces it or makes it read-only as it takes focus or in its `beforeinput`
+   * handler. Clearing a field that's already empty succeeds, as does a page canceling the key's `keydown` on the field
+   * or its `beforeinput`.
    *
    * **Gotchas**
+   *
+   * The failure goes unseen on a `contenteditable` element whose content has no text, such as only an image. A
+   * canceled `keydown` or `beforeinput` that an earlier listener of the page's stops can go unseen, and if the element
+   * also stops taking text, `clear` fails: on Chromium only where Strider couldn't listen first, as `fill` describes.
+   * `clear` also fails when an earlier window listener of the page's stops the deletion's `beforeinput` or `input`
+   * while the page puts the contents back and locks the field: on Firefox in any document, and on Chromium and stock
+   * WebKit only where Strider couldn't listen first.
    *
    * In a field cleared by pressing Delete, the deletion fires `input` while the key is still down. When an `input`
    * handler closes the page, `clear` completes on Chromium, and fails with `TargetGone` on Firefox and stock WebKit,
@@ -2119,9 +2130,10 @@ export interface Locator extends ReadonlyLocator {
    * - A text input, a textarea, or a `contenteditable` element is focused and its contents selected from an
    *   isolated world of Strider's, then the value is inserted as text, as an input method would: with no key
    *   events, a cancelable `beforeinput` and then `input`. An empty value is the exception: the selected contents
-   *   are deleted by pressing Delete. An editor that cancels the `beforeinput` and writes the
-   *   text itself is filled. Firefox's `beforeinput` here is dispatched by Strider, untrusted (`isTrusted` is
-   *   `false`), since Firefox's editing command fires none; see `Keyboard.insertText`.
+   *   are deleted by pressing Delete, and failures are as `clear` describes. An editor that cancels the
+   *   `beforeinput` and writes the text itself is filled. On Firefox, the `beforeinput` for inserted text, though not
+   *   an empty value's deletion, is dispatched by Strider, untrusted (`isTrusted` is `false`), since Firefox's
+   *   editing command fires none; see `Keyboard.insertText`.
    * - The step that focuses the element runs as a user gesture, as `focus`, `press`, `pressSequentially`, and
    *   `selectText` do, since a browser may refuse focus from a script without one, as stock WebKit does in a
    *   cross-origin frame. The page sees user activation from that step, which may outlast it.
@@ -2138,6 +2150,13 @@ export interface Locator extends ReadonlyLocator {
    *   moves the focus to another field before the text is inserted, the text goes into that field and the fill
    *   succeeds. On Firefox and stock WebKit, whose text the page's editing command inserts, a fill also fails when
    *   that command reports that it inserted nothing.
+   * - An empty value fails with `BackendFailure` (`method: "input"`) when nothing was deleted because the element
+   *   stopped taking text first; see `clear`.
+   * - A fill with text can fail although it went in, where the page puts the old value back and locks the field: on
+   *   Firefox, when an earlier window listener of the page's also stops the `input`; on Chromium, when such a listener
+   *   stops `beforeinput` or `input` in a document where Strider couldn't listen first; and on stock WebKit, when an
+   *   earlier window listener puts it back in a document `document.open()` rewrote, as `Page.setContent` does,
+   *   unless it stops `beforeinput`.
    * - On Chromium, a page's canceled `beforeinput` goes unseen when an earlier window listener stops it in a
    *   document where Strider couldn't listen first: one already open when Strider attached, a new page's or popup's
    *   first blank document, or one `document.open()` rewrote, as `Page.setContent` does. Where that handler also
