@@ -166,6 +166,34 @@ const captureClip = (clip: DOM.Rect, area: DOM.Rect, pixelsPerCssPixel: number):
   return { x, y, width, height }
 }
 
+/**
+ * Sends `command` from a fiber of the connection's, which runs `free` once the command settles or `superseded` ends,
+ * so the caller's interruption or deadline can't end the wait that holds a permit. Call it uninterruptibly, with the
+ * region's `restore`. Returns the command's outcome, for the caller to await.
+ */
+const sendHolding = Effect.fnUntraced(function*<A>(
+  state: State,
+  command: Effect.Effect<A, Protocol.ProtocolError>,
+  restore: <X, E, Y>(effect: Effect.Effect<X, E, Y>) => Effect.Effect<X, E, Y>,
+  free: Effect.Effect<void>,
+  superseded: Effect.Effect<void> = Effect.never,
+  sent?: () => void
+) {
+  const settled = yield* Deferred.make<A, Protocol.ProtocolError>()
+  // A connection already tearing down runs no more fibers: its caller waits for the reply itself
+  if (state.cleanupScope.state._tag === "Closed") {
+    yield* Deferred.done(settled, yield* Effect.exit(restore(command)))
+    yield* free
+    return settled
+  }
+  state.buffer.start(command.pipe(Effect.onExit((exit) => Deferred.done(settled, exit))))
+  sent?.()
+  state.buffer.start(
+    Effect.raceFirst(Effect.exit(Deferred.await(settled)), superseded).pipe(Effect.ensuring(free))
+  )
+  return settled
+})
+
 export const screenshot = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ScreenshotOptions) {
     const page = yield* pageOf(state, id)
@@ -314,29 +342,19 @@ export const screenshot = Effect.fnUntraced(
             }
             state.captures.add(registration)
           }))
-          // Sent from a fiber of the connection's, so the caller's interruption or deadline can't end the wait that
-          // holds the permit
           const capture = Page.captureScreenshot({
             format: options.format,
             ...(Option.isSome(options.quality) ? { quality: options.quality.value } : {}),
             ...(clip === undefined ? {} : { clip: { ...clip, scale }, captureBeyondViewport: !fitsViewport }),
             fromSurface: true
           }).pipe(on, Effect.provideService(ProtocolClient.ReplyReceived, guard?.reply), Operation.detached)
-          const settled = yield* Deferred.make<Page.CaptureScreenshotResult, Protocol.ProtocolError>()
-          // A connection already tearing down runs no more fibers: its caller waits for the reply itself
-          if (state.cleanupScope.state._tag === "Closed") {
-            yield* Deferred.done(settled, yield* Effect.exit(restore(capture)))
-            yield* unregister
-            yield* release
-            return { settled, freed }
-          }
-          state.buffer.start(capture.pipe(Effect.onExit((exit) => Deferred.done(settled, exit))))
-          guard?.sent(Deferred.await(freed))
-          state.buffer.start(
-            Effect.raceFirst(Effect.exit(Deferred.await(settled)), Deferred.await(replaced)).pipe(
-              Effect.ensuring(unregister),
-              Effect.ensuring(release)
-            )
+          const settled = yield* sendHolding(
+            state,
+            capture,
+            restore,
+            unregister.pipe(Effect.ensuring(release)),
+            Deferred.await(replaced),
+            () => guard?.sent(Deferred.await(freed))
           )
           return { settled, freed }
         }).pipe(Effect.onError(() => Effect.andThen(unregister, release)))
@@ -423,12 +441,63 @@ const printing = Effect.fnUntraced(function*(state: State, page: PageEntry, opti
   } satisfies Page.PrintToPDFParams
 })
 
+/**
+ * Sends `Page.printToPDF`, one print of a page at a time, and hands its reply to `claim`, which runs uninterruptibly.
+ *
+ * Chromium keeps one print of a page: a second `Page.printToPDF` sent before the first is answered leaves the first
+ * unanswered. So a print takes the page's permit, and once sent the permit belongs to the command, not to the caller,
+ * which can't take the print back: it is released when the command settles (its reply or error, the session's loss,
+ * or its timeout). A replaced document doesn't release it, since Chromium still answers that print, and can refuse a
+ * second one sent before the answer. A print may outlast `Protocol.CommandTimeout`, so the command waits until the
+ * caller's deadline where that is later. A stream handle no caller is left to take is closed.
+ */
+const printToPdf = <A, R>(
+  state: State,
+  page: PageEntry,
+  params: Page.PrintToPDFParams,
+  claim: (result: Page.PrintToPDFResult) => Effect.Effect<A, Adapter.AdapterError, R>
+) =>
+  Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function*() {
+      const on = Protocol.on(page.target.session)
+      const deadline = yield* ProtocolClient.CommandDeadline
+      const timeout = Duration.toMillis(yield* Protocol.CommandTimeout)
+      const lock = page.printLock ??= Semaphore.makeUnsafe(1)
+      yield* restore(lock.take(1))
+      const atLeast = yield* BrowserClock.after(timeout)
+      const until = Option.isSome(deadline) && deadline.value > atLeast ? deadline.value : atLeast
+      let reply: Page.PrintToPDFResult | undefined
+      let abandoned = false
+      const close = ({ stream }: Page.PrintToPDFResult) =>
+        stream === undefined ? Effect.void : closeStream(page.target.session, stream)
+      const command = Page.printToPDF(params).pipe(
+        on,
+        Effect.provideService(ProtocolClient.CommandDeadline, Option.some(until)),
+        Effect.tap((result) => {
+          reply = result
+          return abandoned ? close(result) : Effect.void
+        })
+      )
+      const settled = yield* sendHolding(state, command, restore, lock.release(1))
+      const result = yield* Kit.protocol(restore(Deferred.await(settled))).pipe(
+        Effect.onInterrupt(() =>
+          Effect.suspend(() => {
+            abandoned = true
+            return reply === undefined ? Effect.void : close(reply)
+          })
+        )
+      )
+      return yield* claim(result)
+    })
+  )
+
+const closeStream = (session: ProtocolClient.Session, handle: IO.StreamHandle) =>
+  Operation.detached(IO.close({ handle }).pipe(Protocol.on(session), Effect.ignore))
+
 export const pdf = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId, options: Adapter.PdfOptions) {
   const page = yield* pageOf(state, id)
   const params = yield* printing(state, page, options)
-  const { data } = yield* Kit.protocol(Page.printToPDF(params).pipe(Protocol.on(page.target.session))).pipe(
-    reportingGone(state, page, true)
-  )
+  const { data } = yield* printToPdf(state, page, params, Effect.succeed).pipe(reportingGone(state, page, true))
   return yield* Kit.decodeBase64(data, "Page.printToPDF")
 })
 
@@ -439,22 +508,17 @@ export const pdfStream = Effect.fnUntraced(
     const session = page.target.session
     const gone = reportingGone(state, page, true)
     const params = yield* printing(state, page, options)
-    // The reply and its handle's finalizer can't be interrupted, so the handle is never left open. `gone` stays
-    // outside: a refusal has no handle, and explaining it can wait on a close or removal under way, which the caller's
-    // deadline must be able to end
-    const handle = yield* Effect.uninterruptible(
-      Effect.flatMap(
-        Kit.protocol(Page.printToPDF({ ...params, transferMode: "ReturnAsStream" }).pipe(Protocol.on(session))),
-        ({ stream }) =>
-          stream === undefined
-            ? Effect.fail(Kit.undecodable("Page.printToPDF", "it returned no stream"))
-            : Effect.as(
-              Effect.addFinalizer(() =>
-                Operation.detached(IO.close({ handle: stream }).pipe(Protocol.on(session), Effect.ignore))
-              ),
-              stream
-            )
-      )
+    // The handle gets its finalizer before the caller can be interrupted again, so it is never left open. `gone`
+    // stays outside: a refusal has no handle, and explaining it can wait on a close or removal under way, which the
+    // caller's deadline must be able to end
+    const handle = yield* printToPdf(
+      state,
+      page,
+      { ...params, transferMode: "ReturnAsStream" },
+      ({ stream }) =>
+        stream === undefined
+          ? Effect.fail(Kit.undecodable("Page.printToPDF", "it returned no stream"))
+          : Effect.as(Effect.addFinalizer(() => closeStream(session, stream)), stream)
     ).pipe(gone)
     return Stream.paginate(undefined, () =>
       Kit.protocol(IO.read({ handle }).pipe(Protocol.on(session))).pipe(

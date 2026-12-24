@@ -7022,6 +7022,25 @@ register(function (self, n) {
           }))
         }), timeout)
 
+      it.effect("prints one page twice at once, whole and streamed", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("pdf"))) {
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.setContent("<p>hello</p>")
+            const [printed, streamed] = yield* Effect.all([page.pdf(), Stream.runCollect(page.pdfStream())], {
+              concurrency: 2
+            })
+            const chunks = Uint8Array.from(streamed.flatMap((chunk) => [...chunk]))
+            for (const bytes of [printed, chunks]) {
+              const text = new TextDecoder("latin1").decode(bytes)
+              assert.isTrue(text.startsWith("%PDF-") && text.trimEnd().endsWith("%%EOF"))
+            }
+          }))
+        }), timeout)
+
       it.effect("prints once the page's fonts have loaded, or at once without waitForFonts", () =>
         Effect.gen(function*() {
           const { hold, origin, requested } = yield* site
