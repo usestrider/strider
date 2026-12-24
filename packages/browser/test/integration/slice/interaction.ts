@@ -4977,6 +4977,31 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "fill fails when its beforeinput handler edits another field and then locks its own",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name !== "Chromium") context.skip("Only a native insertion is watched before dispatch")
+            const { url } = yield* fixture(() =>
+              `<input id="field" value="old" onbeforeinput="if (event.data === 'new') {
+                other.focus()
+                document.execCommand('insertText', false, 'other')
+                other.readOnly = true; other.blur()
+                this.readOnly = true
+              }"><input id="other">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const field = page.locator("#field")
+            const result = yield* field.fill("new").pipe(Effect.result)
+            assert.strictEqual(yield* field.readValue, "old")
+            assert.strictEqual(yield* page.locator("#other").readValue, "other")
+            assert(result._tag === "Failure")
+            assert(isUninserted(result.failure), String(result.failure))
+          })),
+        timeout
+      )
+
+      it.effect(
         "fill recognizes a canceled beforeinput from the field's new editing host",
         (context) =>
           Effect.scoped(Effect.gen(function*() {
