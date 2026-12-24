@@ -193,14 +193,25 @@ export const make = Effect.fnUntraced(function*() {
     })
   const connected = yield* Deferred.make<Adapter.AdapterConnection>()
   let handoffClaims: BoundedAdapter.Bounded["claims"]
-  const closingReason = (page: Model.PageEntry): Option.Option<Target.CloseReason> => {
+  /**
+   * Whether the release of `page` by `scope` leaves it to its context's removal, which that same scope does right
+   * after and which closes the page with it. A page released by any other scope is closed by command.
+   */
+  const leftToContext = (page: Model.PageEntry, scope: Scope.Scope): boolean => {
     const remover = removers.get(page.contextEntry)
-    if (remover !== undefined && closed(remover.scope) && remover.removes()) {
-      return Option.some(new Target.PageClosed({ by: "userContextRemoved" }))
-    }
+    return remover !== undefined && remover.scope === scope && remover.removes()
+  }
+  const closingReason = (page: Model.PageEntry): Option.Option<Target.CloseReason> => {
     const owner = page.state.getUnsafe().owner
-    return Option.isSome(owner) && closed(owner.value) && !Handoff.leavesOpen(owner.value)
-      ? Option.some(new Target.PageClosed({ by: "command" }))
+    if (
+      Option.isSome(owner) && closed(owner.value) && !Handoff.leavesOpen(owner.value) &&
+      !leftToContext(page, owner.value)
+    ) {
+      return Option.some(new Target.PageClosed({ by: "command" }))
+    }
+    const remover = removers.get(page.contextEntry)
+    return remover !== undefined && closed(remover.scope) && remover.removes()
+      ? Option.some(new Target.PageClosed({ by: "userContextRemoved" }))
       : Option.none()
   }
   const ownership: Ownership = {
@@ -242,9 +253,7 @@ export const make = Effect.fnUntraced(function*() {
         if (handoffClaims !== undefined && Option.exists(state.owner, Handoff.leavesOpen)) {
           return yield* Handoff.dismiss(page, handoffClaims)
         }
-        // Its context is removed when this same scope closes, right after: that closes the page with it
-        const remover = removers.get(page.contextEntry)
-        if (by !== undefined && remover !== undefined && remover.scope === by && remover.removes()) {
+        if (by !== undefined && leftToContext(page, by)) {
           const pending = skipped.get(page.contextEntry) ?? new Set()
           pending.add(page)
           skipped.set(page.contextEntry, pending)

@@ -495,10 +495,10 @@ const applyCache = (state: State, target: TargetEntry) => {
 // it: each command waits for its reply under `Protocol.CommandTimeout`, not the operation's deadline, and the caller
 // waits for the write only until its own deadline. A removal that gets no reply even then may or may not have taken
 // effect, so its identifier is kept as unconfirmed, and each later write removes it again. Chromium's "Script not
-// found" settles a removal as done: the permit keeps two removals of an identifier from overlapping. An add that gets no reply has no identifier to keep: if its
-// reply comes late, the protocol client's late-reply handler removes the script it installed; if none ever comes,
-// the script stays until the target ends, as Chromium has no command that lists a target's scripts. In a gate, a
-// reply the gate's scope abandons goes to the same late-reply handler.
+// found" settles a removal as done: the permit keeps two removals of an identifier from overlapping. An add that gets
+// no reply has no identifier to keep: if its reply comes late, the protocol client's late-reply handler removes the
+// script it installed; if none ever comes, the script stays until the target ends, as Chromium has no command that
+// lists a target's scripts. In a gate, a reply the gate's scope abandons goes to the same late-reply handler.
 const scriptLock = (target: TargetEntry) => target.scriptLock ??= Semaphore.makeUnsafe(1)
 
 const applyScripts = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry) {

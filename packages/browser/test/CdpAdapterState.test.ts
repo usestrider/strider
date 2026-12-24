@@ -11954,8 +11954,7 @@ describe("CDP restoration cleanup", () => {
       ["returns from a closing page's release once a navigation is pending", "navigation", "closing"],
       ["returns from a closing page's release while a dialog is open", "dialog", "closing"],
       ["waits for the reply to a release on a page that stays open", "navigation", "open"],
-      ["waits for the reply to a release on a handed-off page", "navigation", "handedOff"],
-      ["waits for the reply on an open page of a context whose other page closes", "navigation", "sibling"]
+      ["waits for the reply to a release on a handed-off page", "navigation", "handedOff"]
     ] as const
   ) {
     it.effect(title, () =>
@@ -11983,7 +11982,7 @@ describe("CDP restoration cleanup", () => {
             state: { getUnsafe: () => ({ owner: Option.some(scope) }) }
           }) as unknown as Model.PageEntry
         state.pageClosing = () => Option.isSome(ownership.closingReason(modelPage(owner)))
-        const lifetime = yield* Scope.fork(stays === "open" || stays === "sibling" ? other : owner)
+        const lifetime = yield* Scope.fork(stays === "open" ? other : owner)
         yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
           _tag: "InitScript",
           source: "1",
@@ -12006,6 +12005,100 @@ describe("CDP restoration cleanup", () => {
         assert.strictEqual(closing.pollUnsafe() !== undefined, stays === "closing")
         yield* Deferred.succeed(reply, undefined)
         yield* Fiber.join(closing)
+      })))
+  }
+
+  it.effect("waits for the reply on an open page of a context whose other page closes", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const pageSession = Effect.fnUntraced(function*(key: string) {
+        const removed = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<void>()
+        const mock = {
+          ...session,
+          key,
+          ended: Effect.void,
+          send: (command: { readonly method: string }) =>
+            command.method === "Page.removeScriptToEvaluateOnNewDocument"
+              ? Deferred.succeed(removed, undefined).pipe(Effect.andThen(Deferred.await(reply)), Effect.as({}))
+              : Effect.succeed({ identifier: "1" })
+        } as unknown as ProtocolClient.Session
+        return { removed, reply, mock }
+      })
+      const closingSession = yield* pageSession("closing")
+      const openSession = yield* pageSession("open")
+      const { state, page, target } = yield* withPage(closingSession.mock)
+      ;(target as { page: State.PageEntry }).page = page
+      const openTarget: State.TargetEntry = {
+        ...target,
+        targetId: "T2",
+        session: openSession.mock,
+        scripts: new Map()
+      }
+      openTarget.event = State.dispatchContext(state, openTarget)
+      const openPage: State.PageEntry = { ...page, id: state.ids.navigable(), targetId: "T2", target: openTarget }
+      ;(openTarget as { page: State.PageEntry }).page = openPage
+      state.pages.set(openPage.id, openPage)
+      state.frames.set(
+        "T2",
+        Tree.newFrame({ frameId: "T2", id: openPage.id, page: openPage, parent: undefined, owner: openTarget })
+      )
+      for (const each of [target, openTarget]) {
+        state.targets.set(each.session, each)
+        state.targetsById.set(each.targetId, each)
+      }
+      const ownership = yield* Ownership.make()
+      const closingOwner = yield* Scope.make()
+      const openOwner = yield* Scope.make()
+      const contextEntry = {} as Model.ContextEntry
+      const modelPage = (scope: Scope.Scope) =>
+        ({ contextEntry, state: { getUnsafe: () => ({ owner: Option.some(scope) }) } }) as unknown as Model.PageEntry
+      const modelPages = new Map([[page.id, modelPage(closingOwner)], [openPage.id, modelPage(openOwner)]])
+      state.pageClosing = (id) => Option.isSome(ownership.closingReason(modelPages.get(id)!))
+      yield* Declare.declare(state, { _tag: "UserContext", context: page.context.id }, {
+        _tag: "InitScript",
+        source: "1",
+        world: { _tag: "Main" },
+        phase: "environment",
+        workers: false,
+        timing: "beforeAuthorScript",
+        after: []
+      }).pipe(Scope.provide(closingOwner))
+      for (const frame of ["T1", "T2"]) state.frames.get(frame)!.pendingNavigates.add({} as never)
+      const closing = yield* Scope.close(closingOwner, Exit.void).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(closingSession.removed)
+      yield* Deferred.await(openSession.removed)
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+      assert.isUndefined(closing.pollUnsafe())
+      yield* Deferred.succeed(openSession.reply, undefined)
+      yield* Fiber.join(closing)
+    })))
+
+  for (
+    const [title, handedOff] of [
+      ["closes a page with no owner with its context", false],
+      ["closes a page handed off earlier with the context removed now", true]
+    ] as const
+  ) {
+    it.effect(title, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const ownership = yield* Ownership.make()
+        const owner = yield* Scope.make()
+        const remover = yield* Scope.make()
+        if (handedOff) {
+          Handoff.allow(owner)
+          yield* Handoff.handoff(owner)
+        }
+        const contextEntry = {} as Model.ContextEntry
+        const page = {
+          contextEntry,
+          state: { getUnsafe: () => ({ owner: handedOff ? Option.some(owner) : Option.none() }) }
+        } as unknown as Model.PageEntry
+        ownership.removedWith(contextEntry, remover, () => true)
+        assert.isTrue(Option.isNone(ownership.closingReason(page)))
+        yield* Scope.close(remover, Exit.void)
+        const reason = Option.getOrThrow(ownership.closingReason(page))
+        assert(reason._tag === "PageClosed")
+        assert.strictEqual(reason.by, "userContextRemoved")
       })))
   }
 
