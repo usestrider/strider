@@ -266,7 +266,7 @@ export const contents = (
       scriptTags(name, it)
       consoleCalls(name, it)
       overlays(it)
-      pageConstructors(it)
+      pageConstructors(name, it)
       animations(it)
       frameVisibility(it)
       garbage(name, it)

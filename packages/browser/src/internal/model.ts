@@ -662,6 +662,8 @@ export interface DocumentState {
   readonly url: Url.Url
   readonly readiness: "loading" | "interactive" | "complete"
   readonly generation: number
+  /** The model's `realmStamp` when a window realm of the document was last added or removed; 0 while none was. */
+  readonly realms: number
 }
 
 export interface DocumentEntry {
@@ -759,6 +761,8 @@ export interface Model {
   readonly document: (id: Target.DocumentId) => Option.Option<DocumentEntry>
   /** A page's or a frame's current document; `None` until one commits, and once it is gone. */
   readonly documentOf: (navigable: Target.NavigableId) => Effect.Effect<Option.Option<Target.DocumentId>>
+  /** Counts the window realms added and removed, so a reader can tell which documents' realms changed since. */
+  readonly realmStamp: () => number
   /** The response of a navigation request, by hop. */
   readonly response: (hop: NetworkRequest.HopId) => Option.Option<NetworkResponse.NetworkResponse>
   /** A hop the model still keeps, by id: its request, its response so far, and its end. */
@@ -976,6 +980,7 @@ export const make = Effect.fnUntraced(function*() {
         page: fold.page,
         document: fold.document,
         documentOf: fold.documentOf,
+        realmStamp: fold.realmStamp,
         response: fold.response,
         hop: fold.hop,
         issuedHop: fold.issuedHop,

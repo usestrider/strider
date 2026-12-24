@@ -77,7 +77,7 @@ export const fromSend = (failure: Runtime.SendFailure): Failure<CallReason> => {
 }
 
 /** An adapter's failure, as an evaluation's: a call the browser didn't answer before the deadline is `Deadline`. */
-const fromAdapter = (
+export const fromAdapter = (
   error: Adapter.AdapterError | Deadline.Timeout,
   id: Diagnostics.OperationId,
   backend: string
@@ -338,6 +338,7 @@ export const pageRealm = (
   at: MonotonicInstant.MonotonicInstant
 ): Effect.Effect<Target.RealmId, Failure> =>
   Effect.gen(function*() {
+    const follow = Runtime.followDocuments(runtime, page, at)
     while (true) {
       yield* Runtime.awaitNavigations(page, page.id, id, at).pipe(Effect.mapError(fromSend))
       if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<Failure>({ _tag: "Deadline" })
@@ -354,20 +355,22 @@ export const pageRealm = (
         )
       )
       if (open._tag === "Navigating") continue
+      const again = follow()
       const realm = yield* Effect.raceFirst(
         runtime.model.adapter.realm(open.state.document.id, world).pipe(
-          Effect.map(Option.some),
+          Effect.map((id) => ({ _tag: "Realm" as const, id })),
           Effect.catch((error) => {
             const reason = Deadline.isTimeout(error) ? undefined : error.reason
             if (reason?._tag === "Gone" && (reason.target._tag === "Document" || reason.target._tag === "Realm")) {
-              return Effect.succeed(Option.none<Target.RealmId>())
+              return Effect.succeed(new Runtime.Again(Runtime.reportedGone(open.state.document.id, error)))
             }
             return Effect.fail(fromAdapter(error, id, runtime.backend))
           })
         ),
-        Runtime.navigationPending(page, page.id)
+        Effect.as(Runtime.navigationPending(page, page.id), new Runtime.Again())
       )
-      if (Option.isSome(realm)) return realm.value
+      if (realm._tag === "Realm") return realm.id
+      yield* again(realm.gone).pipe(Effect.mapError(fromSend))
     }
   })
 

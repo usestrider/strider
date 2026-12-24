@@ -13,6 +13,7 @@ import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Semaphore from "effect/Semaphore"
 import * as Protocol from "../../protocol/Protocol.ts"
+import * as Reason from "../../Reason.ts"
 import * as L1Target from "../../Target.ts"
 import * as Console from "../../webkit-stock-protocol/Console.ts"
 import * as Runtime from "../../webkit-stock-protocol/Runtime.ts"
@@ -234,7 +235,10 @@ const inRealm = <A, E, R>(state: State, realm: RealmEntry, work: Effect.Effect<A
   )
 }
 
-/** An object an expression makes in a realm, by its id. */
+/**
+ * An object an expression makes in a realm, by its id. An expression that throws in a realm that lives, as the
+ * helper's install does where the page removed a global it takes, fails with what it threw: the realm is there.
+ */
 const make = (state: State, realm: RealmEntry, params: Omit<Runtime.EvaluateParams, "contextId">) =>
   inRealm(
     state,
@@ -246,11 +250,24 @@ const make = (state: State, realm: RealmEntry, params: Omit<Runtime.EvaluatePara
     }).pipe(
       Protocol.on(realm.session),
       Effect.mapError(madeIn(state, realm)),
-      Effect.flatMap((reply) =>
-        reply.wasThrown === true || reply.result.objectId === undefined
-          ? Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
-          : Effect.succeed(reply.result.objectId as string)
-      )
+      Effect.flatMap((reply) => {
+        if (reply.wasThrown !== true && reply.result.objectId !== undefined) {
+          return Effect.succeed(reply.result.objectId as string)
+        }
+        if (realm.ended) return Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
+        const threw = reply.result.description ?? Kit.textOf(reply.result, "webkit")
+        return Effect.fail(
+          new Adapter.AdapterError({
+            reason: new Reason.BackendFailure({
+              kind: "Rejected",
+              method: "Runtime.evaluate",
+              hint: reply.wasThrown === true
+                ? `The script that prepares the realm threw: ${threw}`
+                : "The script that prepares the realm gave no object"
+            })
+          })
+        )
+      })
     )
   )
 

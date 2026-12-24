@@ -900,9 +900,13 @@ describe("PendingNavigation", () => {
       let lookups = 0
       let close: Effect.Effect<void> = Effect.void
       const h = yield* makeHarness({
-        // As an adapter answers when a frame's session ends first: the search looks again until the page has ended
+        // As an adapter answers when a frame's session ends first: the search waits until the page has ended
         contentFrame: (node) =>
-          Effect.suspend(() => ++lookups === 3 ? close : Effect.void).pipe(
+          Effect.suspend(() => {
+            lookups++
+            // The page's close reaches the model after the refusal reaches the search
+            return Effect.yieldNow.pipe(Effect.andThen(close), Effect.forkDetach)
+          }).pipe(
             Effect.andThen(Effect.fail(Kit.gone(
               { _tag: "Document", id: node.document },
               new Target.DocumentReplaced({})
@@ -936,7 +940,7 @@ describe("PendingNavigation", () => {
         )
         assert(error._tag === "TargetGone", String(error))
         assert.deepStrictEqual(error.reason, new Target.PageClosed({ by: "command" }))
-        assert.strictEqual(lookups, 3)
+        assert.strictEqual(lookups, 1)
       })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
     }))
 
