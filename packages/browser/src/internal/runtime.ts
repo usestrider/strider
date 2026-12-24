@@ -2487,9 +2487,13 @@ export const insertText = (
     }
   })
 
+/** The elements that show a document of their own, which the focus can lead into. */
+const framingElements: ReadonlyArray<string> = ["iframe", "frame", "object", "embed"]
+
 /**
  * What a native insertion of a single line break is sent: `"\r\n"`, which Chromium's insertion takes as text, where the
- * focus is on an `input`, in the document that has focus, the deepest across frames, else `"\n"`. `"\r\n"` too where
+ * focus is on an `input`, in the document that has focus, the deepest across frames, the documents an `object` or
+ * `embed` shows among them, else `"\n"`. `"\r\n"` too where
  * the focus can't be asked or followed, as during a navigation, which this doesn't wait out: it never submits a form,
  * and the insertion reports what is wrong.
  */
@@ -2508,7 +2512,7 @@ export const insertedLineBreak = (
         if (Option.isNone(focused)) return "\n" as const
         const { localName, node } = focused.value
         if (localName === "input") return "\r\n" as const
-        if (localName !== "iframe" && localName !== "frame") return "\n" as const
+        if (!framingElements.includes(localName)) return "\n" as const
         const frame = yield* runtime.model.adapter.contentFrame(node)
         if (Option.isNone(frame)) return "\r\n" as const
         const next = yield* runtime.model.documentOf(frame.value)
