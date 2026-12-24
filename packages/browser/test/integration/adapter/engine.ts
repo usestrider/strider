@@ -5402,19 +5402,36 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Send form", "Clear form", "Run action"])
           }), timeout)
 
-        it.effect("an empty label blocks only a field's placeholders; an empty legend leaves the title", () =>
-          Effect.gen(function*() {
-            const { send } = yield* open(
-              backend,
-              `<label for="hint"></label><input data-t id="hint" placeholder="P">
+        it.effect(
+          "an empty label blocks only a field's placeholders; a blank legend or reference leaves the title",
+          () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(
+                backend,
+                `<label for="hint"></label><input data-t id="hint" placeholder="P">
 <label for="aria"> </label><textarea data-t id="aria" aria-placeholder="H"></textarea>
 <label><input data-t placeholder="P"></label>
 <label for="titled"></label><input data-t id="titled" title="T" placeholder="P">
 <label for="button"></label><button data-t id="button" title="T">Go</button>
-<fieldset data-t title="T"><legend></legend></fieldset>`
-            )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", "", "", "T", "Go", "T"])
-          }), timeout)
+<fieldset data-t title="T"><legend></legend></fieldset>
+<label title="Tip"><svg></svg> <input data-t placeholder="P"></label>
+<div data-t role="group" aria-labelledby="blank"></div><div id="blank" title="Tip"><div></div></div>
+<div data-t role="group" aria-labelledby="spaced"></div><div id="spaced">Read<span title="Tip"> </span>More</div>`
+              )
+              assert.deepStrictEqual(namesOf(yield* send(marked)), [
+                "",
+                "",
+                "",
+                "T",
+                "Go",
+                "T",
+                "Tip",
+                "Tip",
+                "Read More"
+              ])
+            }),
+          timeout
+        )
 
         it.effect("an image input ignores placeholder when falling back to its default name", () =>
           Effect.gen(function*() {
@@ -5472,7 +5489,11 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
 <table id="empty" title="Tip"><caption></caption></table>
 <div data-t role="button">Read <table title="Tip"><caption></caption><tr><td>Two</td></tr></table></div>
 <div data-t role="button">Read <table><caption></caption><tr><td>Two</td></tr></table></div>
-<div data-t role="button">Read <table title="Tip"><tr><td>Two</td></tr></table></div>`
+<div data-t role="button">Read <table title="Tip"><tr><td>Two</td></tr></table></div>
+<label>Read <table title="Tip"><caption></caption><tr><td>Two</td></tr></table><input data-t type="checkbox"></label>
+<div data-t role="button">Read <table role="none" title="Tip"><caption></caption><tr><td>Two</td></tr></table></div>
+<div data-t role="group" aria-labelledby="wrapper"></div>
+<div id="wrapper">Read <table><caption></caption><tr><td>Two</td></tr></table></div>`
             )
             const names = namesOf(yield* send(marked))
             // Only the tables named by their caption or summary are described by their title
@@ -5480,7 +5501,23 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               yield* send({ op: "count", steps: [{ ...role("table"), description: text("Tip", true) }] })
             )
             assert.deepStrictEqual({ names, described }, {
-              names: ["Sales", "Tip", "Tip", "", "Totals", "Tip", "Tip", "2", "Tip", "Read Tip", "Read", "Read Two"],
+              names: [
+                "Sales",
+                "Tip",
+                "Tip",
+                "",
+                "Totals",
+                "Tip",
+                "Tip",
+                "2",
+                "Tip",
+                "Read Tip",
+                "Read",
+                "Read Two",
+                "Read Tip",
+                "Read Two",
+                "Read Two"
+              ],
               described: 2
             })
           }), timeout)
