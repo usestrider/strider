@@ -10427,6 +10427,45 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           timeout
         )
 
+        it.effect(
+          "a single line break empties an input in an object or embed document and submits no form",
+          (context) =>
+            Effect.scoped(Effect.gen(function*() {
+              if (name !== "Chromium") context.skip("Only Chromium asks what has the focus")
+              const { origin } = yield* site
+              const page = yield* newPage
+              const source = fixtureUrl("", lineBreakForm("text"))
+              const results = []
+              for (const tag of ["object", "embed"]) {
+                const html = tag === "object"
+                  ? `<object type="text/html" data="${source}"></object>`
+                  : `<embed type="text/html" src="${source}">`
+                yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+                yield* page.evaluateInMainWorld(() => {
+                  const field = frames[0]!.document.querySelector<HTMLInputElement>("#field")!
+                  field.focus()
+                  field.select()
+                })
+                yield* page.keyboard.insertText("\n")
+                results.push(
+                  yield* page.evaluateInMainWorld(() => {
+                    const child = frames[0]!.document
+                    return {
+                      tag: document.activeElement?.localName,
+                      value: child.querySelector<HTMLInputElement>("#field")!.value,
+                      status: child.querySelector("#out")!.textContent
+                    }
+                  })
+                )
+              }
+              assert.deepStrictEqual(results, [
+                { tag: "object", value: "", status: "nothing yet" },
+                { tag: "embed", value: "", status: "nothing yet" }
+              ])
+            })),
+          timeout
+        )
+
         for (const where of ["same-site", "cross-site"] as const) {
           it.effect(
             `a single line break empties an input in a ${where} frame and submits no form`,
