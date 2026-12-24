@@ -146,6 +146,25 @@ it.effect("releases a locale quietly when its page has already closed", () =>
     assert.isFalse(unconfirmed)
   }))
 
+it.effect("does not reset the default context's locale when releasing a removed context's locale", () =>
+  Effect.gen(function*() {
+    const { state, sent } = yield* make()
+    const context = yield* Contexts.createUserContext(state, options)
+    yield* Declare.declare(state, { _tag: "UserContext", context: state.defaultContext }, {
+      _tag: "Override",
+      override: { _tag: "Locale", locale: "de-DE" }
+    })
+    const lifetime = yield* Scope.make()
+    yield* Declare.declare(state, { _tag: "UserContext", context }, {
+      _tag: "Override",
+      override: { _tag: "Locale", locale: "fr" }
+    }).pipe(Scope.provide(lifetime))
+    yield* Contexts.removeUserContext(state, context)
+    sent.length = 0
+    yield* Scope.close(lifetime, Exit.void)
+    assert.deepStrictEqual(sent.filter((entry) => entry.method === "emulation.setLocaleOverride"), [])
+  }))
+
 describe("BidiAdapter viewports", () => {
   it.effect("restores a page override on release when another page rejects its command", () =>
     Effect.gen(function*() {
