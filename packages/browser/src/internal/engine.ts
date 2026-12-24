@@ -6299,8 +6299,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     const beforeInputs: Array<Event> = []
     const beforeCanceled = (): boolean => beforeInputs.some((event) => defaultPrevented(event))
-    // The elements around the target as the guard is armed: a page that handles an event may have replaced the target
-    // by the time the guard sees it
+    // The elements around the target as the guard is armed: a `window` listener the page added before the fill may
+    // have replaced the target by the time the guard sees an event
     const around: Array<EventTarget> = []
     for (let node = element && flatParent(element); node !== null; node = flatParent(node)) around.push(node)
     let changes: MutationObserver | undefined
@@ -6311,6 +6311,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       settleFill()
     }
     const noteInput = (event: Event) => current.noteInput(event)
+    // Whether an event was aimed at the target. Its path is fixed as it's dispatched, so it still holds the target
+    // where a listener has since removed the child that got the event. A field is never the target, even one inside it
+    const aimedAtTarget = (event: Event, recipient: Element, target: Element): boolean =>
+      !isHTML(recipient, "input") && !isHTML(recipient, "textarea") &&
+      (event.composedPath().includes(target) ||
+        (dom.isConnected(target) ? flatContains(recipient, target) : around.includes(recipient)))
     const handler = (event: Event) => {
       if (!event.isTrusted) return
       if (event.type === "keyup" && current.blocked === null) {
@@ -6321,12 +6327,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const recipient = event.composedPath()[0]
       const elsewhere = ancestor ?
         (isElement(recipient) ? describe(recipient) : "another document")
-        : isElement(recipient) && element !== null && !around.includes(recipient) &&
-            !flatContains(recipient, element) && !flatContains(element, recipient)
+        : isElement(recipient) && element !== null && !aimedAtTarget(event, recipient, element)
         ? describe(recipient) :
         null
-      // An event an earlier listener of the page's canceled edits nothing, so where the page has since left the
-      // selection or the focus says nothing of it
+      // An event a `window` listener the page added before the fill canceled edits nothing, so where the page has
+      // since left the selection or the focus says nothing of it
       const blocked = current.blocked ?? elsewhere ?? (defaultPrevented(event) ? null : blocker())
       if (blocked === null) {
         current.accepted = true
