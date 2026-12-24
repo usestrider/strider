@@ -14,12 +14,13 @@ import * as Semaphore from "effect/Semaphore"
 import type * as Fetch from "../../cdp/Fetch.ts"
 import type * as Input from "../../cdp/Input.ts"
 import type * as Network from "../../cdp/Network.ts"
+import * as Page from "../../cdp/Page.ts"
 import type * as Target from "../../cdp/Target.ts"
 import type * as Dialog from "../../Dialog.ts"
 import type * as Download from "../../Download.ts"
 import type * as NetworkConnection from "../../NetworkConnection.ts"
 import type * as NetworkRequest from "../../NetworkRequest.ts"
-import type * as Protocol from "../../protocol/Protocol.ts"
+import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import type * as UserContext from "../../UserContext.ts"
 import type * as Adapter from "../adapter.ts"
@@ -464,6 +465,10 @@ const certainEnd = (state: State, page: PageEntry): Effect.Effect<L1Target.Close
  * Chromium knows no such frame, even on the page's own session, where a frame in the page's process lives. That takes
  * `document` alone with it unless the page has ended or its close is certain, as any other refusal does: a close that
  * runs `beforeunload` can still be refused by the page's prompt. A missed deadline stays as it is.
+ *
+ * A refusal that would be reported as it is may come before anything says the page is going: Chromium 155 can refuse
+ * a command while it tears down a page that closed itself, and report the detach after. So the page is asked one
+ * question first ({@link askingAfter}).
  */
 export const reportingGone = (
   state: State,
@@ -490,15 +495,40 @@ export const reportingGone = (
         return Effect.fail(gone(state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error)!))
       }
     }
-    return Effect.flatMap(certainEnd(state, page), (certain) =>
-      Effect.fail(
-        certain !== undefined
-          ? gone(certain)
-          : targetGone && document !== undefined
-          ? Kit.gone({ _tag: "Document", id: document }, new L1Target.DocumentReplaced({}))
-          : failure
-      ))
+    return Effect.flatMap(certainEnd(state, page), (certain) => {
+      if (certain !== undefined) return Effect.fail(gone(certain))
+      if (targetGone && document !== undefined) {
+        return Effect.fail(Kit.gone({ _tag: "Document", id: document }, new L1Target.DocumentReplaced({})))
+      }
+      return error.reason._tag === "Rejected" ? askingAfter(state, page, failure) : Effect.fail(failure)
+    })
   })
+
+/**
+ * Settles a refusal that nothing yet explains, by sending the page one command that runs no script and that Chromium
+ * answers while a prompt is up. Its session having ended means the page has. Chromium 155 was seen to answer a command
+ * sent once its refusal had arrived only after the teardown, which CDP doesn't promise, so this needs no delay.
+ * Otherwise the page may have crashed or begun to close meanwhile, which is read once what the browser had sent is
+ * applied. Without a reason there, `refusal` stands, whatever the question's answer.
+ */
+const askingAfter = (
+  state: State,
+  page: PageEntry,
+  refusal: Adapter.AdapterError
+): Effect.Effect<never, Adapter.AdapterError> => {
+  const gone = (reason: L1Target.CloseReason) => Effect.fail(Kit.gone({ _tag: "Page", id: page.id }, reason))
+  const answered = page.target.session.drainObserved.pipe(
+    Effect.andThen(certainEnd(state, page)),
+    Effect.flatMap((certain) => certain === undefined ? Effect.fail(refusal) : gone(certain))
+  )
+  return Page.getNavigationHistory().pipe(
+    Protocol.on(page.target.session),
+    Effect.matchEffect({
+      onFailure: (error) => error.reason._tag === "SessionEnded" ? gone(pageEnd(state, page, error)) : answered,
+      onSuccess: () => answered
+    })
+  )
+}
 
 /** Serializes forced closes of `page` so concurrent calls do not clobber `closing` or send duplicate closes. */
 export const closeLock = (page: PageEntry) => page.closeLock ??= Semaphore.makeUnsafe(1)

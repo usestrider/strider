@@ -19810,6 +19810,21 @@ describe("CDP element and page commands on an ending session", () => {
     pixelRatio: 1,
     hint: null
   })
+  const pdfOptions: Adapter.PdfOptions = {
+    landscape: false,
+    printBackground: false,
+    scale: 1,
+    paperWidth: 8.5,
+    paperHeight: 11,
+    margins: { top: 0, bottom: 0, left: 0, right: 0 },
+    pageRanges: Option.none(),
+    header: Option.none(),
+    footer: Option.none(),
+    preferCssPageSize: false,
+    tagged: false,
+    outline: false,
+    waitForFonts: false
+  }
   const commands = {
     contentFrame: { method: "DOM.describeNode", run: CdpInput.contentFrame },
     setInputFiles: {
@@ -19841,21 +19856,7 @@ describe("CDP element and page commands on an ending session", () => {
     pdf: {
       method: "Page.printToPDF",
       run: (state: State.State, _: Adapter.NodeBinding, page: State.PageEntry) =>
-        Capture.pdf(state, page.id, {
-          landscape: false,
-          printBackground: false,
-          scale: 1,
-          paperWidth: 8.5,
-          paperHeight: 11,
-          margins: { top: 0, bottom: 0, left: 0, right: 0 },
-          pageRanges: Option.none(),
-          header: Option.none(),
-          footer: Option.none(),
-          preferCssPageSize: false,
-          tagged: false,
-          outline: false,
-          waitForFonts: false
-        })
+        Capture.pdf(state, page.id, pdfOptions)
     }
   }
   const printingFailed = new Protocol.Rejected({
@@ -19986,6 +19987,215 @@ describe("CDP element and page commands on an ending session", () => {
       assert.deepStrictEqual(error.reason.reason, closing)
     }).pipe(Effect.scoped))
 
+  // Recorded from Chromium 155 where a page calls `window.close()` during a print: the refusal comes first, and a
+  // command sent once it has arrived is answered only after the session's end
+  it.effect("pdf fails as Gone when the print is refused just before a page that closes itself detaches", () =>
+    Effect.gen(function*() {
+      let refused = false
+      let end = () => {}
+      const wire = {
+        ...session,
+        key: "ending",
+        drainObserved: Effect.void,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.suspend(() => {
+            if (command.method === "Page.printToPDF") {
+              refused = true
+              return Effect.fail(new Protocol.ProtocolError({ reason: printingFailed }))
+            }
+            if (!refused) return Effect.succeed({})
+            end()
+            return Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) }))
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page, target } = yield* withPage(wire)
+      state.targets.set(target.session, target)
+      end = () => Targets.ended(state, wire, new Protocol.SessionEnded({ why: "detached" }))
+      const error = yield* Effect.flip(commands.pdf.run(state, {} as Adapter.NodeBinding, page))
+      assert(error.reason._tag === "Gone", `${error.reason._tag}: ${JSON.stringify(error.reason)}`)
+      assert.deepStrictEqual(error.reason.reason, new Target.PageClosed({ by: "script" }))
+    }).pipe(Effect.scoped))
+
+  // A print refused, then the one question the adapter asks before passing the refusal on
+  const refusedPrint = Effect.fnUntraced(function*(
+    answer: (end: {
+      readonly detach: () => void
+      readonly crash: () => void
+    }) => {
+      readonly asked: Effect.Effect<unknown, Protocol.ProtocolError>
+      readonly drained?: () => void
+    }
+  ) {
+    const sent: Array<string> = []
+    let scripted: ReturnType<typeof answer> | undefined
+    const wire = {
+      ...session,
+      key: "ending",
+      drainObserved: Effect.sync(() => scripted?.drained?.()),
+      send: (command: Protocol.Command<string, unknown, unknown>) => {
+        sent.push(command.method)
+        return command.method === "Page.printToPDF"
+          ? Effect.fail(new Protocol.ProtocolError({ reason: printingFailed }))
+          : command.method === "Page.getNavigationHistory"
+          ? scripted!.asked
+          : Effect.succeed({})
+      }
+    } as unknown as ProtocolClient.Session
+    const { state, page, target } = yield* withPage(wire)
+    // A crash ends a target's page only where the target names it
+    state.targets.set(target.session, Object.assign(target, { page }))
+    scripted = answer({
+      detach: () => Targets.ended(state, wire, new Protocol.SessionEnded({ why: "detached" })),
+      crash: () =>
+        Targets.register(Kit.handlers<State.Event>()).apply("Inspector.targetCrashed", {}, {
+          state,
+          target,
+          received: 1
+        })
+    })
+    const error = yield* Effect.flip(commands.pdf.run(state, {} as Adapter.NodeBinding, page))
+    return { error, sent }
+  })
+
+  for (
+    const [answer, asked] of [
+      ["is answered", Effect.succeed({})],
+      [
+        "is refused",
+        Effect.fail(
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "Page.getNavigationHistory",
+              reason: "Unrecognized",
+              code: -32000,
+              description: "Not attached to an active page"
+            })
+          })
+        )
+      ],
+      [
+        "gets no reply",
+        Effect.fail(
+          new Protocol.ProtocolError({
+            reason: new Protocol.NoReply({ method: "Page.getNavigationHistory", timeout: Duration.seconds(5) })
+          })
+        )
+      ]
+    ] as const
+  ) {
+    it.effect(`pdf keeps its refusal on a page that stays open, where the one question ${answer}`, () =>
+      Effect.gen(function*() {
+        const { error, sent } = yield* refusedPrint(() => ({ asked }))
+        assert(error.reason._tag === "Protocol", JSON.stringify(error.reason))
+        assert.deepStrictEqual(error.reason.error.reason, printingFailed)
+        assert.deepStrictEqual(sent, ["Page.printToPDF", "Page.getNavigationHistory"])
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("pdf fails as Gone when the page crashed before the refusal could be explained", () =>
+    Effect.gen(function*() {
+      // The question is answered, and the crash is among what the browser had sent by then
+      const { error } = yield* refusedPrint(({ crash }) => ({ asked: Effect.succeed({}), drained: crash }))
+      assert(error.reason._tag === "Gone", `${error.reason._tag}: ${JSON.stringify(error.reason)}`)
+      assert.deepStrictEqual(error.reason.reason, new Target.PageCrashed({}))
+    }).pipe(Effect.scoped))
+
+  it.effect("contentFrame fails as Gone when it is refused just before a page that closes itself detaches", () =>
+    Effect.gen(function*() {
+      let end = () => {}
+      const wire = {
+        ...session,
+        key: "ending",
+        drainObserved: Effect.void,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.suspend(() => {
+            if (command.method === "DOM.describeNode") {
+              return Effect.fail(new Protocol.ProtocolError({ reason: printingFailed }))
+            }
+            if (command.method !== "Page.getNavigationHistory") return Effect.succeed({})
+            end()
+            return Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) }))
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page, target } = yield* withPage(wire)
+      state.targets.set(target.session, target)
+      const main = state.frames.get("T1")!
+      Tree.commit(
+        state,
+        main,
+        { loaderId: "main-doc", url: "https://example.test/", origin: "https://example.test" },
+        () => ({ _tag: "InitialBlank" }),
+        undefined,
+        "test"
+      )
+      yield* state.buffer.flush
+      end = () => Targets.ended(state, wire, new Protocol.SessionEnded({ why: "detached" }))
+      const node = { document: main.document!.id, binding: "7" } as Adapter.NodeBinding
+      const error = yield* Effect.flip(CdpInput.contentFrame(state, node))
+      assert(error.reason._tag === "Gone", `${error.reason._tag}: ${JSON.stringify(error.reason)}`)
+      assert(error.reason.target._tag === "Page")
+      assert.strictEqual(error.reason.target.id, page.id)
+      assert.deepStrictEqual(error.reason.reason, new Target.PageClosed({ by: "script" }))
+    }).pipe(Effect.scoped))
+
+  it.effect("pdfStream respects its deadline when context removal starts during the check after a refused print", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const asked = yield* Deferred.make<void>()
+        const removing = yield* Deferred.make<void>()
+        const wire = {
+          ...session,
+          drainObserved: Effect.void,
+          send: (command: Protocol.Command<string, unknown, unknown>) => {
+            switch (command.method) {
+              case "Page.printToPDF":
+                return Effect.fail(new Protocol.ProtocolError({ reason: printingFailed }))
+              case "Page.getNavigationHistory":
+                return Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(removing)))
+              case "Target.disposeBrowserContext":
+                return Deferred.succeed(removing, undefined).pipe(
+                  Effect.andThen(Effect.sleep("5 seconds")),
+                  Effect.andThen(Effect.fail(
+                    new Protocol.ProtocolError({
+                      reason: new Protocol.NoReply({
+                        method: "Target.disposeBrowserContext",
+                        timeout: Duration.seconds(5)
+                      })
+                    })
+                  ))
+                )
+              default:
+                return Effect.succeed({})
+            }
+          }
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* withPage(wire)
+        const context = new State.ContextEntry(state.ids.userContext(), "context", false)
+        state.contexts.set(context.id, context)
+        Object.assign(page, { context })
+        const adapter = BoundedAdapter.make({
+          pdfStream: (id, options) => Capture.pdfStream(state, id, options)
+        } as Adapter.AdapterConnection)
+        const print = yield* adapter.pdfStream(page.id, pdfOptions).pipe(
+          Operation.named("Page.pdfStream"),
+          Deadline.within("1 second"),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* Deferred.await(asked)
+        const removal = yield* Contexts.removeUserContext(state, context.id).pipe(Effect.flip, Effect.forkChild)
+        yield* drain
+        assert.isTrue(context.removing)
+        yield* TestClock.adjust("1 second")
+        yield* drain
+        const atDeadline = print.pollUnsafe()
+        yield* TestClock.adjust("4 seconds")
+        yield* Fiber.join(removal)
+        assert.isTrue(Deadline.isTimeout(yield* Fiber.join(print)))
+        assert.isDefined(atDeadline, "the refused print is still waiting for the context removal")
+      })
+    ).pipe(onTestClock, Effect.scoped))
+
   it.effect("pdf keeps its refusal when the overlapping close fails and the page stays open", () =>
     Effect.gen(function*() {
       const printing = yield* Deferred.make<void>()
@@ -19994,6 +20204,7 @@ describe("CDP element and page commands on an ending session", () => {
       const closeReply = yield* Deferred.make<never, Protocol.ProtocolError>()
       const wire = {
         ...session,
+        drainObserved: Effect.void,
         send: (command: Protocol.Command<string, unknown, unknown>) => {
           if (command.method === "Page.printToPDF") {
             return Deferred.succeed(printing, undefined).pipe(
@@ -20040,6 +20251,7 @@ describe("CDP element and page commands on an ending session", () => {
       const removalReply = yield* Deferred.make<never, Protocol.ProtocolError>()
       const wire = {
         ...session,
+        drainObserved: Effect.void,
         send: (command: Protocol.Command<string, unknown, unknown>) => {
           if (command.method === "Page.printToPDF") {
             return Deferred.succeed(printing, undefined).pipe(
@@ -20084,6 +20296,7 @@ describe("CDP element and page commands on an ending session", () => {
       const closeReply = yield* Deferred.make<never, Protocol.ProtocolError>()
       const wire = {
         ...session,
+        drainObserved: Effect.void,
         send: (command: Protocol.Command<string, unknown, unknown>) => {
           switch (command.method) {
             case "Page.printToPDF":
@@ -20135,6 +20348,7 @@ describe("CDP element and page commands on an ending session", () => {
       const closeReply = yield* Deferred.make<never, Protocol.ProtocolError>()
       const wire = {
         ...session,
+        drainObserved: Effect.void,
         send: (command: Protocol.Command<string, unknown, unknown>) => {
           switch (command.method) {
             case "Page.printToPDF":
