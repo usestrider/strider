@@ -290,7 +290,10 @@ describe("an observation whose source lost events", () => {
     return found
   }
 
-  const targets = [
+  const targets: ReadonlyArray<{
+    readonly name: string
+    readonly open: Effect.Effect<Page.Page | UserContext.UserContext, unknown, Browser.Browser | Scope.Scope>
+  }> = [
     { name: "a page", open: Browser.newPage() },
     { name: "a context", open: Browser.newContext() }
   ]
@@ -298,7 +301,7 @@ describe("an observation whose source lost events", () => {
     // A deadline that passed would fail with `Timeout`, so these waits ended by the loss
     it.live(`fails the streams and waits of ${name} at once, those waiting and those made later`, () =>
       Effect.gen(function*() {
-        const target: Page.Page | UserContext.UserContext = yield* open
+        const target = yield* open
         const connections = yield* inOperation("Subscribe", NetworkConnection.stream(target))
         const live = yield* NetworkConnection.next(target).pipe(Deadline.within("5 seconds"))
         const reading = yield* Effect.forkChild(Effect.flip(live))
@@ -361,7 +364,7 @@ describe("an observation whose source lost events", () => {
       Effect.gen(function*() {
         // Closing the scope that made a target closes it
         const owner = yield* Scope.make()
-        const target: Page.Page | UserContext.UserContext = yield* open.pipe(Scope.provide(owner))
+        const target = yield* open.pipe(Scope.provide(owner))
         const checking = yield* Deferred.make<void>()
         const wait = yield* NetworkConnection.next(
           target,

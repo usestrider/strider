@@ -142,6 +142,11 @@ interface Subscriber<A> {
   readonly bound: number
   /** The first entry it may see: none published before it subscribed, even when revised after. */
   readonly from: number
+  /**
+   * Whether it is a wait whose source lost events: it takes no more entries, and stays in its channel until it
+   * settles so that the target's end still reaches it.
+   */
+  lost: boolean
 }
 
 /** A synchronous subscription: told of each entry its filter accepts as it is published (`observe`). */
@@ -205,7 +210,8 @@ const offer = <A>(channel: Channel<A>, entry: Entry<A>): void => {
     observer.record(entry)
   }
   for (const subscriber of channel.subscribers) {
-    if (entry.sequence < subscriber.from || subscriber.offered.has(entry) || !subscriber.accepts(entry)) continue
+    if (subscriber.lost || entry.sequence < subscriber.from) continue
+    if (subscriber.offered.has(entry) || !subscriber.accepts(entry)) continue
     subscriber.offered.add(entry)
     if (Queue.offerUnsafe(subscriber.queue, entry)) continue
     // A full buffer fails its own subscription, and no other
@@ -293,15 +299,17 @@ const accepting = <A>(channel: Channel<A>, subscriber: Subscriber<A>, lost: A): 
 /**
  * Fails the subscriptions of a channel with `EventOverflow`, as a full buffer fails its own, for an event its source
  * lost: every one, or with `lost`, a stand-in for the event, those whose filter accepts it. The channel goes on, and
- * a later subscription sees what comes after.
+ * a later subscription sees what comes after. A wait fails once it has checked what was queued before, and until then
+ * its target's end still reaches it.
  */
 export const overflow = <A>(channel: Channel<A>, lost?: A | undefined): void => {
   for (const observer of channel.observers) {
     if (lost === undefined || observer.accepts(stand(channel, lost))) channel.observers.delete(observer)
   }
   for (const subscriber of channel.subscribers) {
-    if (lost !== undefined && !accepting(channel, subscriber, lost)) continue
-    channel.subscribers.delete(subscriber)
+    if (subscriber.lost || (lost !== undefined && !accepting(channel, subscriber, lost))) continue
+    if (subscriber.onEnd === undefined) channel.subscribers.delete(subscriber)
+    else subscriber.lost = true
     overflowed(subscriber)
   }
 }
@@ -331,12 +339,15 @@ export const end = <A>(channel: Channel<A>, how: End): void => {
 }
 
 const close = <A>(channel: Channel<A>, subscriber: Subscriber<A>, how: End): void => {
+  // A wait whose source lost events has overflowed already, and the loss is one more thing it has yet to take: its
+  // end latches only if it is checking an entry, and otherwise it fails with the overflow
+  const lost = subscriber.lost ? 1 : 0
   if (how.overflowed === true) {
-    overflowed(subscriber)
+    if (!subscriber.lost) overflowed(subscriber)
     return
   }
-  subscriber.settled?.()
-  if (subscriber.onEnd !== undefined && subscriber.onEnd(how, Queue.sizeUnsafe(subscriber.queue))) {
+  if (!subscriber.lost) subscriber.settled?.()
+  if (subscriber.onEnd !== undefined && subscriber.onEnd(how, Queue.sizeUnsafe(subscriber.queue) + lost)) {
     Queue.shutdownUnsafe(subscriber.queue)
   } else if (how.normal) Queue.endUnsafe(subscriber.queue)
   else {
@@ -367,7 +378,8 @@ const subscribe = <A>(
       bound,
       from: channel.published,
       onEnd,
-      settled
+      settled,
+      lost: false
     }
     if (Option.isSome(channel.end)) {
       close(channel, subscriber, channel.end.value)
