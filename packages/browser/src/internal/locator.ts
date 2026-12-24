@@ -158,7 +158,7 @@ export const explain = (reason: Engine.NotReady, frames: number, emulatesFocus: 
       return `A modal dialog, ${reason.dialog}, blocks the element`
     case "OutsideViewport":
       return reason.unscrolled === true
-        ? "The element has no action point in the viewport, and the inViewport check is off, so nothing was scrolled into view"
+        ? "The element has no action point in the viewport, and the inViewport check is off, so it wasn't scrolled into view"
         : "The element is outside the viewport, even after it was scrolled into view"
     case "NotStable":
       return `The element kept moving: its box changed within ${frames} frames`

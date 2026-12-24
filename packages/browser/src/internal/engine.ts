@@ -160,7 +160,10 @@ export const NotReady = Schema.Union([
    */
   Schema.TaggedStruct("Inert", { by: Schema.String, dialog: Schema.optional(Schema.String) }),
   Schema.TaggedStruct("BlockedByModal", { dialog: Schema.String }),
-  /** `unscrolled` when the inViewport check is off, so nothing scrolled the element toward the viewport. */
+  /**
+   * `unscrolled` when the inViewport check is off, so the element wasn't scrolled toward the viewport, though an iframe
+   * on the way to it may have been.
+   */
   Schema.TaggedStruct("OutsideViewport", { unscrolled: Schema.optional(Schema.Boolean) }),
   Schema.TaggedStruct("NotStable", {}),
   Schema.TaggedStruct("NoRenderingOpportunity", {}),
@@ -918,7 +921,10 @@ export const Response = Schema.Union([
     viewport: Clip,
     /** Whether it was scrolled into view. */
     scrolled: Schema.Boolean,
-    /** Why the iframe isn't hit at the point given (`Covered` or `NoPointerEvents`), or `null` when it is. */
+    /**
+     * Why the iframe isn't hit at the point given (`Covered`, `NoPointerEvents`, or with `scroll` off an unscrolled
+     * `OutsideViewport`), or `null` when it is.
+     */
     covered: Schema.NullOr(NotReady),
     /** This document's scroll offset. */
     scroll: Point,
@@ -5195,8 +5201,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       : { _tag: "Covered", by: hit === null ? "nothing at that point" : describe(hit) }
 
   /**
-   * Why the pointer check missed at a point. With the inViewport check off, nothing has put the point in view, and a
-   * hit test finds nothing outside the viewport, so such a point is reported as outside it rather than covered.
+   * Why the pointer check missed at a point. With the inViewport check off, the element wasn't scrolled to put the
+   * point in view, though an iframe on the way may have been, and a hit test finds nothing outside the viewport, so
+   * such a point is reported as outside it rather than covered.
    */
   const missedAt = (
     element: Element,

@@ -4888,11 +4888,11 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
-        "says nothing scrolled the element when clicking below the fold with the inViewport check off",
+        "says the element wasn't scrolled when clicking below the fold with the inViewport check off",
         () =>
           Effect.scoped(Effect.gen(function*() {
             const { url } = yield* fixture(() =>
-              `<!doctype html><style>body{margin:0;height:3000px}</style><button id="below" style="position:absolute;top:2000px">Below</button><button id="source">Source</button><button id="off" style="position:fixed;left:-300px;top:10px;width:80px;height:30px">Off</button><button id="partly" style="position:fixed;left:-50px;top:60px;width:80px;height:30px">Partly</button><iframe style="position:absolute;left:200px;top:100px;width:300px;height:2000px;border:0" srcdoc="<style>body{margin:0}</style><button style='position:absolute;top:1500px'>Framed</button>"></iframe>`
+              `<!doctype html><style>body{margin:0;height:3000px}</style><button id="below" style="position:absolute;top:2000px">Below</button><button id="source">Source</button><button id="off" style="position:fixed;left:-300px;top:10px;width:80px;height:30px">Off</button><button id="partly" style="position:fixed;left:-50px;top:60px;width:80px;height:30px">Partly</button><iframe style="position:absolute;left:200px;top:3000px;width:300px;height:2500px;border:0" srcdoc="<style>body{margin:0}</style><button style='position:absolute;top:2400px'>Framed</button>"></iframe>`
             )
             const page = yield* newPage
             yield* page.goto(url, { waitUntil: "load" })
@@ -4915,24 +4915,27 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 checks: { inViewport: false, receivesPointer: true }
               })
             )
-            // In view in the iframe's own viewport, below the page's fold
+            // A drag scrolls its target whatever its own checks say, so the target's hint stays
+            const drag = yield* hintOf(
+              page.locator("#source").dragTo(page.locator("#off"), { checks: { inViewport: false } })
+            )
+            // In view in the iframe's own viewport, below the page's fold. Last, since the iframe starts wholly out of view,
+            // so the action scrolls it in whatever its checks say, and the page moves
             const framed = page.frame(page.locator("iframe")).locator("button")
             yield* framed.count
             const belowFold = yield* hintOf(
               framed.click({ position: { x: 5, y: 5 }, checks: { inViewport: false, receivesPointer: true } })
             )
-            // A drag scrolls its target whatever its own checks say, so the target's hint stays
-            const drag = yield* hintOf(
-              page.locator("#source").dragTo(page.locator("#off"), { checks: { inViewport: false } })
-            )
+            const pageScrolled = (yield* page.evaluateInMainWorld(() => window.scrollY)) > 0
             const unscrolled =
-              "The element has no action point in the viewport, and the inViewport check is off, so nothing was scrolled into view"
-            assert.deepStrictEqual({ click, scrollY, offLeft, belowFold, drag }, {
+              "The element has no action point in the viewport, and the inViewport check is off, so it wasn't scrolled into view"
+            assert.deepStrictEqual({ click, scrollY, offLeft, drag, belowFold, pageScrolled }, {
               click: unscrolled,
               scrollY: 0,
               offLeft: unscrolled,
+              drag: "The element is outside the viewport, even after it was scrolled into view",
               belowFold: unscrolled,
-              drag: "The element is outside the viewport, even after it was scrolled into view"
+              pageScrolled: true
             })
           })),
         timeout
