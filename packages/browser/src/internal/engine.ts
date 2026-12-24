@@ -6376,8 +6376,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   ) => {
     if (endedInsertions.includes(token)) return
     endInsertion()
-    // Variant: the same page work, without the binding call
-    const send = binding === undefined ? undefined : (_: string) => {}
+    const send = binding === undefined ? undefined : (globalThis as any)[binding]
     insertionWatch = {
       token,
       seen: watchInsertion(target, text, false, () => {
