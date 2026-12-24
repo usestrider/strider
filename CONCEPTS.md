@@ -271,7 +271,7 @@ interface ObligationModel {
 // ── Access, operations ─────────────────────────────────────
 type Access = "observe" | "inspect" | "control"
 interface OperationRecord {                            // what Operation.Current holds; written through markSent, observe and bound
-  readonly id: OperationId
+  readonly id: OperationId                             // its errors' diagnostics, and its span's browser.operation.id
   readonly state: Ref<{
     dispatch: { _tag: "NotSent" } | { _tag: "MayHaveBeenSent" } | { _tag: "Acknowledged"; result: "ok" | "rejected" }
     progress: ReadonlyArray<StepEvidence>               // per step, an operation run inside it: unsent | uncertain | ok | rejected
@@ -786,7 +786,7 @@ A design-mode fill guards the native insertion after focus and selection, in the
 
 ## 9. Operations
 
-- **Interruption and records.** Caller cancellation remains Effect interruption. Each user operation has a record (§2) linked to its span.
+- **Interruption and records.** Caller cancellation remains Effect interruption. Each user operation has a record (§2), whose id its span carries as `browser.operation.id`.
   - Its `Timeout` takes its phase from the record: sent and unconfirmed is `dispatchedUnconfirmed`; sent and confirmed, with what it waits for afterwards missing, `postcondition`; nothing sent and nothing observed but `NoMatch`, `resolving`; nothing sent and something else observed, `waitingForCondition`. An event wait says `waitingForEvent` itself.
   - An operation started inside another is a step of it. When it ends, it joins the enclosing record's `progress`, and the enclosing dispatch takes its latest step's dispatch when that step sent and steps run sequentially; a manually marked send that succeeded counts as acknowledged, but success cannot confirm a call known to have ended without a reply, and one repeated in a row is kept once. An event wait awaited inside an operation is a step of it, wherever it subscribed.
   - A `Timeout` that leaves an operation is its own. One a step ran out with keeps the step's phase, history, and hint, and takes the operation's name, budget, and record. Inside the operation, the step's is the step's.

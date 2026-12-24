@@ -10,12 +10,15 @@ page sent and received.
 ## Spans
 
 Spans time each call and place it inside the step that made it, so a slow or failed run shows which call it was,
-with no logging of your own. Every operation opens a span named for it, such as `Locator.click` or `Page.goto`, with
+with no logging of your own. Operations open spans named for them, such as `Locator.click` or `Page.goto`, with
 attributes such as the page's id, the locator, and a redacted URL. They nest under your `Effect.fn` steps and go to
 whatever tracer Effect has: `effect/observability` exports OTLP, and Effect's DevTools shows them live. A dialog or
 file chooser handler's decision is the exception: it opens a top-level span of its own, `Dialog.handle` or
 `FileChooser.handle`, outside the step you registered the handler in, and the operations the handler runs nest
 inside it.
+
+A span carries its operation's id as `browser.operation.id`, which is the
+[`operationId` of its failures](/docs/errors#diagnostics). Some operations open no span.
 
 ```ts
 import { NodeHttpClient } from "@effect/platform-node"
@@ -81,6 +84,9 @@ const diagnostics = run.pipe(
 output and errors, and optionally screenshots, network, and DOM snapshots. A dialog or file chooser handler's
 decision is a top-level step of its own, after the action that opened the dialog or chooser, with the handler's
 operations inside it.
+
+A step's `browser.operation.id` parameter is the `operationId` of its failures, also where
+`Browser.TracerDisabledWhen` suppresses the operation's span.
 
 ```ts
 import { Page, Trace } from "@usestrider/browser"

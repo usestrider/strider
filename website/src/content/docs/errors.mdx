@@ -192,8 +192,10 @@ reached the page, so check its `dispatch` before retrying it:
 
 - `dispatch`, for an action: whether its input reached the page, `NotSent`, `MayHaveBeenSent`, or `Acknowledged`.
 - `progress`, for an [operation with steps](/docs/deadlines#operations-of-your-own): how far each step got.
-- `operationId`: the id that links the failure to its operation's span and its entry in a
-  [trace](/docs/tools/recordings#traces).
+- `operationId`: the id that links the failure to its operation's [span](/docs/tools/recordings#spans) and its entry
+  in a [trace](/docs/tools/recordings#traces), both of which carry it as `browser.operation.id`. Some failures have no
+  span to lead to: those of an event wait or a `waitFor`, of a call refused before it starts, such as `page.goto` with
+  an invalid URL, of a route handler's own run, and of a connection's protocol handshake under a `layerConnect`.
 
 ```ts
 import { Page } from "@usestrider/browser"
