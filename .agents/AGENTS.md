@@ -156,8 +156,8 @@ deadlines and normal failure tracing when measuring changes. The Linux reporter 
 `integration.log` for 14 days on success and failure. JSON is a snapshot after each completed file and at run end;
 if the process is killed, it stays marked `running`, and the event log retains later collected/case results.
 Its `machineSamples` sums what sampling the machine under cases that ran past 1 s cost (samples, total and longest
-milliseconds) and which `/proc` files couldn't be read (`hostSamples.ts`; `failureTrace.ts` says what a failed case's
-trace holds of them).
+milliseconds) and which `/proc` files couldn't be read, leaving out an exited process's (`hostSamples.ts`;
+`failureTrace.ts` says what a failed case's trace holds of them).
 Files that fail collection or are never collected have null case totals and execution durations; observed case
 counts may be incomplete. File errors and failed-file counts stay visible even when a failed shared fixture makes
 Vitest mark its cases skipped. Case outcomes are preserved; pending cases and null durations are not passes or

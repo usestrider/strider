@@ -1,10 +1,11 @@
 /**
  * Test-only samples, on Linux, of the machine and of the test process and its descendants while a slow case runs.
- * `failureTrace.ts` says what each field holds and how the causes of a slow case look in them. A sampler reads `/proc`
- * alone, none of it a file that can wait on another process's memory lock, as `cmdline` can. It sends the browser
- * nothing, changes no case's result, and its timer doesn't keep the process alive.
+ * `failureTrace.ts` says what each field holds and what it can tell of a slow case. A sampler reads `/proc` alone, on
+ * the test thread. It leaves out `cmdline`, which waits on the process's memory lock, but from Linux 7.2 reading
+ * `stat` can wait too, during an exec, so each sample says how long it took. It sends the browser nothing, changes no
+ * case's result, and its timer doesn't keep the process alive.
  */
-import { readdirSync } from "node:fs"
+import { existsSync, readdirSync } from "node:fs"
 import { readOr, statOf } from "./groupProbe.ts"
 
 export interface ProcessSample {
@@ -38,10 +39,14 @@ export interface Sample {
   /** `/proc/stat`'s `cpu` line, or why it couldn't be read. */
   readonly stat: string
   readonly pressure: { readonly cpu: Pressure; readonly io: Pressure; readonly memory: Pressure }
-  /** The test process, then its descendants, nearest first. */
+  /** The test process, then its descendants, nearest first; one whose `stat` couldn't be read is missing. */
   readonly processes: ReadonlyArray<ProcessSample>
-  /** The descendants left out of `processes`. */
+  /** The descendants left out of `processes` by its limit. */
   readonly omitted: number
+  /** How often each file couldn't be read in this sample, keyed by the file and the error's code. */
+  readonly unreadable: Readonly<Record<string, number>>
+  /** How long taking it took, in milliseconds. */
+  readonly tookMs: number
 }
 
 /** What sampling cost and couldn't read, summed over the samplers that share it. */
@@ -62,6 +67,8 @@ export interface Settings {
   readonly samples: number
   /** How many processes a sample holds. */
   readonly processes: number
+  /** Whether the case has ended in a way that needs no samples, checked before each one. */
+  readonly over: () => boolean
 }
 
 const defaults: Settings = {
@@ -69,7 +76,8 @@ const defaults: Settings = {
   afterMs: 1_000,
   everyMs: 500,
   samples: 64,
-  processes: 64
+  processes: 64,
+  over: () => false
 }
 
 // Taken as the module loads, so a case that fakes timers or the clock doesn't stop or skew its samples
@@ -82,16 +90,16 @@ export const emptyTally = (): Tally => ({ samples: 0, totalMs: 0, longestMs: 0, 
 
 const unreadablePrefix = "unreadable: "
 
-/** Reads a file, counting one that can't be read, unless it is a process's and the process has just exited. */
-const reader = (tally: Tally) => (file: string, pid?: number) => {
+/** Counts a file of the machine's, or of a process `pid`, that couldn't be read, unless the process has exited. */
+const miss = (unreadable: Record<string, number>, file: string, code: string | undefined, pid?: number | string) => {
+  if (pid !== undefined && (code === "ESRCH" || (code === "ENOENT" && !existsSync(`/proc/${pid}`)))) return
+  const key = `${pid === undefined ? file : file.replace(`/${pid}/`, "/<pid>/")}: ${code}`
+  unreadable[key] = (unreadable[key] ?? 0) + 1
+}
+
+const reader = (unreadable: Record<string, number>) => (file: string, pid?: number) => {
   const text = readOr(file)
-  if (text.startsWith(unreadablePrefix)) {
-    const code = text.slice(unreadablePrefix.length)
-    if (pid === undefined || (code !== "ENOENT" && code !== "ESRCH")) {
-      const key = `${pid === undefined ? file : file.replace(`/${pid}/`, "/<pid>/")}: ${code}`
-      tally.unreadable[key] = (tally.unreadable[key] ?? 0) + 1
-    }
-  }
+  if (text.startsWith(unreadablePrefix)) miss(unreadable, file, text.slice(unreadablePrefix.length), pid)
   return text.trim()
 }
 
@@ -102,39 +110,36 @@ const pressureOf = (text: string): Pressure =>
       text.split("\n").map((line) => [line.slice(0, line.indexOf(" ")), Number(line.split("total=")[1])])
     )
 
-const statIfRunning = (pid: string) => {
-  try {
-    return statOf(`/proc/${pid}`)
-  } catch {
-    // Exited between the listing and the read
-    return undefined
-  }
-}
-
 /** The test process and its descendants, breadth first, and how many didn't fit. */
-const tree = (limit: number, read: ReturnType<typeof reader>, tally: Tally) => {
+const tree = (limit: number, read: ReturnType<typeof reader>, unreadable: Record<string, number>) => {
   const stats = new Map<number, ReturnType<typeof statOf>>()
   const children = new Map<number, Array<number>>()
   let pids: ReadonlyArray<string> = []
   try {
     pids = readdirSync("/proc")
   } catch (error) {
-    const key = `/proc: ${(error as NodeJS.ErrnoException).code}`
-    tally.unreadable[key] = (tally.unreadable[key] ?? 0) + 1
+    miss(unreadable, "/proc", (error as NodeJS.ErrnoException).code)
   }
   for (const pid of pids) {
     if (!/^\d+$/.test(pid)) continue
-    const stat = statIfRunning(pid)
-    if (stat === undefined) continue
+    let stat: ReturnType<typeof statOf>
+    try {
+      stat = statOf(`/proc/${pid}`)
+    } catch (error) {
+      miss(unreadable, `/proc/${pid}/stat`, (error as NodeJS.ErrnoException).code, pid)
+      continue
+    }
     stats.set(Number(pid), stat)
     const ppid = Number(stat.fields[1])
     const siblings = children.get(ppid)
     if (siblings === undefined) children.set(ppid, [Number(pid)])
     else siblings.push(Number(pid))
   }
-  const found = stats.has(process.pid) ? [process.pid] : []
+  // The test process's children are known by their own `stat`, so its own needn't be readable to find them
+  const walked = [process.pid]
   // Grows as it is walked, so each generation follows the one before
-  for (const pid of found) found.push(...children.get(pid) ?? [])
+  for (const pid of walked) walked.push(...children.get(pid) ?? [])
+  const found = walked.filter((pid) => stats.has(pid))
   const processes = found.slice(0, limit).map((pid): ProcessSample => {
     const { comm, fields } = stats.get(pid)!
     return {
@@ -170,12 +175,14 @@ export const start = (tally: Tally, options: Partial<Settings> = {}): () => Read
     timer.unref()
   }
   const sample = () => {
+    if (settings.over()) return
     const ran = monotonic()
     const used = process.cpuUsage(cpu)
     cpu = process.cpuUsage()
     // A throw here would be an unhandled error of whichever case is running
     try {
-      const read = reader(tally)
+      const unreadable: Record<string, number> = {}
+      const read = reader(unreadable)
       const taken: Sample = {
         timestamp: new WallClock().toISOString(),
         dueMs: Math.round(due),
@@ -187,14 +194,19 @@ export const start = (tally: Tally, options: Partial<Settings> = {}): () => Read
           io: pressureOf(read("/proc/pressure/io")),
           memory: pressureOf(read("/proc/pressure/memory"))
         },
-        ...tree(settings.processes, read, tally)
+        ...tree(settings.processes, read, unreadable),
+        unreadable,
+        // Last, so it is read once everything else has been
+        tookMs: Math.round((monotonic() - ran) * 10) / 10
       }
       kept.push(taken)
       if (kept.length > settings.samples) kept.shift()
-      const cost = monotonic() - ran
       tally.samples++
-      tally.totalMs += cost
-      tally.longestMs = Math.max(tally.longestMs, cost)
+      tally.totalMs += taken.tookMs
+      tally.longestMs = Math.max(tally.longestMs, taken.tookMs)
+      for (const [key, count] of Object.entries(unreadable)) {
+        tally.unreadable[key] = (tally.unreadable[key] ?? 0) + count
+      }
     } catch (error) {
       console.error("Couldn't sample the machine", error)
     }

@@ -351,7 +351,12 @@ export default class FailureTraceRunner extends TestRunner {
         trace: new TraceBuffer(),
         inBody: false,
         started: Date.now(),
-        samples: HostSamples.start(sampleTally)
+        // A skip from `aroundEach` reaches neither `onAfterRetryTask` nor `onAfterRunTask`. A failed case goes on
+        // being sampled: what its cleanup waits on is what its trace needs
+        samples: HostSamples.start(sampleTally, {
+          over: () =>
+            task.result?.state === "skip" || Boolean(task.result && "pending" in task.result && task.result.pending)
+        })
       })
       transfers.set(task.id, new TransferScope(() => connection("child-transfer")))
     }

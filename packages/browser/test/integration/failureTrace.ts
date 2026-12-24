@@ -127,24 +127,35 @@
  * takes in the cleanup still waiting after Vitest's timeout. A failed case's trace gets the latest 64 samples (about
  * 32 s) as `machine-sample` entries of the `recorder` connection, after the buffer's own; a case that passes drops
  * them, with STRIDER_TRACE_RETAIN_PASSES=1 too. A sample holds its wall-clock `timestamp`; `dueMs` and `ranMs`, when
- * it was due and when it ran on the test process's monotonic clock; `cpuMs`, that process's CPU time since the sample
- * before (or the case's start); `/proc/stat`'s `cpu` line; the microsecond totals of `/proc/pressure/{cpu,io,memory}`;
- * and, for the test process and its descendants (at most 64, nearest first, with an `omitted` count), `pid`, `ppid`,
- * `comm`, `state`, `startTicks`, `cpuMs`, `majorFaults`, `schedstat` (nanoseconds running, nanoseconds waiting to
- * run, time slices) and `wchan`. `cpuMs` and `majorFaults` are the whole process's; `state`, `schedstat` and `wchan`
- * are its main thread's alone, so a process that is busy on another thread shows it only in its `cpuMs`. A process
- * whose parent has exited, such as the `strider` command's daemon, is no longer a descendant and isn't seen. A file
- * that can't be read is recorded as `unreadable: <code>`. Only these files are read, and only once a case has run 1 s.
- * Compare a sample with the one before it: the counters are cumulative.
+ * it was due and when it ran on the test process's monotonic clock; `tookMs`, how long taking it took; `cpuMs`, that
+ * process's CPU time; `/proc/stat`'s `cpu` line; the microsecond totals of `/proc/pressure/{cpu,io,memory}`; and, for
+ * the test process and its descendants (at most 64, nearest first, with an `omitted` count), `pid`, `ppid`, `comm`,
+ * `state`, `startTicks`, `cpuMs`, `majorFaults`, `schedstat` (nanoseconds running, nanoseconds waiting to run, time
+ * slices) and `wchan`.
  *
- * | Cause                                        | In the samples                                                       |
- * | -------------------------------------------- | -------------------------------------------------------------------- |
- * | The runner paused                            | `ranMs` far past `dueMs`, the sample's `cpuMs` near 0, `steal` may rise |
- * | The runner was starved of CPU                | `pressure.cpu` and processes' waiting time in `schedstat` rise         |
- * | The test process's event loop was busy       | A late sample whose `cpuMs` is about as long as it was late            |
- * | The page's process was busy                  | Its `cpuMs` rises by about the time between samples, state `R`         |
- * | It was waiting on the disk                   | State `D`, `majorFaults`, `pressure.io` and `iowait` rise              |
- * | It was asleep, waiting on a message or peer  | State `S`, `cpuMs` still, `wchan` names the wait                       |
+ * The sample's own `cpuMs` is per interval: every thread of the test process since the sample before, or since the
+ * case started. The `cpu` line and the pressure totals count from boot, a process's `cpuMs` and `majorFaults` from its
+ * start and `schedstat` from its main thread's, so subtract the sample before. `state` and `wchan` are that instant's.
+ * `state`, `schedstat` and `wchan` are a process's main thread's alone. A process whose parent has exited, such as the
+ * `strider` command's daemon, is no longer a descendant and isn't seen. A file that can't be read, unless its process
+ * has exited, is counted in the sample's `unreadable`; a process whose `stat` is one of them is missing from the
+ * sample, with any descendants it has.
+ *
+ * These are clues, not causes:
+ *
+ * | Clue to                              | In the samples                                                          |
+ * | ------------------------------------ | ----------------------------------------------------------------------- |
+ * | A blocked test thread or paused host | A late sample (`ranMs` well past `dueMs`) with little `cpuMs`; below   |
+ * | CPU starvation                       | The test process's waiting time in `schedstat` rises, and `pressure.cpu` |
+ * | A busy test event loop               | Its running time in `schedstat` rises by about the time elapsed         |
+ * | A busy browser process               | Its `cpuMs` rises, on any of its threads                                |
+ * | A wait on the disk                   | State `D`                                                               |
+ * | A process asleep                     | State `S` and a still `cpuMs`                                           |
+ *
+ * A late sample can also be the sampler's own doing, when the sample before has a long `tookMs`, or starvation. Rule
+ * both out first. What's left is a blocked test thread if other processes' CPU time and the `cpu` line kept moving, or
+ * a paused runner if they stood still too. For a wait on the disk, major faults needn't rise, and `pressure.io` and
+ * `iowait` are the whole machine's. A sleeping process doesn't say what it waits for, and `wchan` may be `0`.
  *
  * Each file's samples, their total and longest milliseconds and its unreadable files are summed into `timings.json`
  * as `machineSamples`, whether or not a case failed.
@@ -251,13 +262,15 @@
  *
  * There is no transfer queue. Each child write retains one record (at most 64 KiB serialized UTF-16 before its
  * process metadata); collection reads at most one 64 KiB prefix and two 96 KiB segments for one process
- * at a time, plus bounded parsed entries. Vitest-side retention totals 4 MiB per active scope: N active tests and W shared worker contexts retain
+ * at a time, plus bounded parsed entries. Vitest-side buffered history totals 4 MiB per active scope: N active tests and W shared worker contexts retain
  * at most 4*(N+W) MiB of serialized history and 32*(N+W) MiB of named spool data across their children.
  * Unlinked data can remain allocated until an in-flight descriptor closes; removal does not wait for it.
  * These are payload/metadata budgets, not exact JS heap measurements: arrays, parsed objects, source protocol values,
  * serialization temporaries and the runtime add overhead. Record counts are bounded by serialized entry sizes.
  * Saving writes one JSON line at a time, rather than constructing an artifact-sized string. Each retained artifact
  * is below 7 MiB UTF-8 including context/overflow lines and late cleanup (UTF-8 can exceed serialized UTF-16 size).
+ * On Linux a failed case's machine samples come on top of both figures. They are limited by count, not bytes: about
+ * 1 MiB at most in practice, which isn't a hard limit.
  * There is one test artifact per failed test and one shared artifact per failed file; retained disk across runs is
  * proportional to failures/runs, with CI's existing 14-day retention, not a global recorder quota.
  *
