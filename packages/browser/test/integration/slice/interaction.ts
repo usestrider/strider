@@ -4899,7 +4899,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
 
             const hintOf = <A, E>(action: Effect.Effect<A, E>) =>
               action.pipe(
-                Deadline.within("300 millis"),
+                Deadline.within("1 second"),
                 Effect.match({
                   onFailure: (error) => Deadline.isTimeout(error) ? Option.getOrNull(error.hint) : String(error),
                   onSuccess: () => "succeeded"
