@@ -16,6 +16,7 @@
 import { execFileSync } from "node:child_process"
 import {
   appendFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -891,6 +892,9 @@ export function measureCommand(plan: Plan, job: Job, runs: number, out: string) 
       writeFileSync(join(out, job, `${kind}-${index}-${i}.json`), JSON.stringify({ job, kind, files, snapshot }))
     }
   }
+  // Temporary: keep the failed repeats' protocol traces
+  const failures = join(root, ".data/integration-failures")
+  if (existsSync(failures)) cpSync(failures, join(out, job, "integration-failures"), { recursive: true })
 }
 
 const lastNightly = (repo: string): Nightly | undefined => {
