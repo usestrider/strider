@@ -74,8 +74,8 @@ const unreachableControls = Effect.fn("unreachableControls")(
 ```
 
 A password input without an explicit ARIA role appears as `editable [ref=e1] [inferred: password]`.
-Its label, title, or native or ARIA placeholder stays its accessible name; without one it stays unnamed, without nearby-label
-inference. Its value is excluded, including when another element references it for a name. Disabled and
+Its label or title stays its accessible name, as does its native or ARIA placeholder when it has no label. A label, even an
+empty one, blocks both placeholders. Without a name it stays unnamed, without nearby-label inference. Its value is excluded, including when another element references it for a name. Disabled and
 read-only password inputs keep the designation; explicit ARIA roles are preserved.
 
 An element with no role, such as a `div`, is a `generic` node with a ref when it has a name or holds text of its
