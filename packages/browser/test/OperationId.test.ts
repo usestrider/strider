@@ -508,7 +508,15 @@ const heldClock = () => {
   const advance = (millis: number) => {
     time += millis * 1e6
   }
-  return { clock, end, advance }
+  /** The waits set so far, other than the decision's, which `endAll` ends alone. */
+  const waits = () => timers.filter((timer) => !timer.decision)
+  const endAll = (ending: ReturnType<typeof waits>) => {
+    for (const { at, wake } of ending) {
+      time = Math.max(time, at)
+      Deferred.doneUnsafe(wake, Effect.void)
+    }
+  }
+  return { clock, end, advance, waits, endAll }
 }
 
 /** An operation of the handler's that sends something the browser confirms. */
@@ -619,6 +627,37 @@ describe("a chooser's timeout, whichever timer ends it", () => {
         assert.strictEqual(error.phase, "postcondition")
       })
     ).pipe(Effect.provideService(Deadline.DefaultBudget, Duration.seconds(2)), Effect.scoped))
+
+  it.live("is resolving for a selection check that the handler's `Operation.bound` ends after an earlier send", () =>
+    traced((spans) =>
+      Effect.gen(function*() {
+        const { clock, endAll, waits } = heldClock()
+        const reached = yield* Deferred.make<void>()
+        const go = yield* Deferred.make<void>()
+        // The bound's own wait is the one set before the selection starts, so it can be ended alone
+        const ending = yield* Effect.gen(function*() {
+          while (waits().length === 0) yield* Effect.sleep("5 millis")
+          const bound = waits()
+          yield* Deferred.succeed(go, undefined)
+          yield* Deferred.await(reached)
+          endAll(bound)
+        }).pipe(Effect.forkChild)
+        const decide = inputChooser(() => Effect.andThen(Deferred.succeed(reached, undefined), Effect.never), clock)
+        const span = yield* decide(
+          (chooser) =>
+            acted.pipe(
+              Effect.andThen(Operation.bound(Effect.andThen(Deferred.await(go), select(chooser)))),
+              Operation.named("Probe.choose")
+            ),
+          spans
+        )
+        yield* Fiber.join(ending)
+        const error = failureOf(span)
+        assert(Deadline.isTimeout(error))
+        assert.strictEqual(error.diagnostics.operationId, named(spans, "Probe.choose").attributes.get(attribute))
+        assert.strictEqual(error.phase, "resolving")
+      })
+    ).pipe(Effect.scoped))
 
   it.live("takes no phase from a selection the handler interrupted", () =>
     traced((spans) =>
