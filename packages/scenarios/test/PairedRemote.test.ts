@@ -11,7 +11,9 @@ it("rejects unsupported browser and workload before touching checkouts", () => {
       "6"
     ], ["--runs", "1001"]]
   ) {
-    const result = spawnSync(process.execPath, [driver, ...args], { encoding: "utf8" })
+    // Without V8's background tasks: as it ends, Node can deadlock waiting for a thread still running one (see
+    // spawnBin.ts)
+    const result = spawnSync(process.execPath, ["--single-threaded", driver, ...args], { encoding: "utf8" })
     expect(result.status).toBe(1)
     expect(result.stderr).toMatch(/support only|must be/)
   }
