@@ -2602,12 +2602,11 @@ its value as it was. So Chromium is sent `"\n"` only where the focus is seen to 
 content, a design-mode document, or an element with an `EditContext`), and `"\r\n"`, the same line break taken as text,
 everywhere else, including where the focus can't be seen or asked: that never submits a form. A closed shadow root shows
 only its host, so editable content counts only where the `bold` command is enabled, which is off in a text field, or
-where it is `plaintext-only`; a field under a `plaintext-only` host is the one that can't be told apart. Rejected: asking
-for the pierced DOM over CDP, another round trip where the page can answer; `"\r\n"` for `plaintext-only` content, which
-changes what those common editors hold, for a field hidden under one; `"\r\n"`
-everywhere, since editors read `beforeinput`'s `data` and some handle `"\n"` specially, and a `plaintext-only` element's
-content changes; and pressing Delete, as an empty fill does, which sends the page key events that only an empty value
-should.
+where it is `plaintext-only`; a field under a `plaintext-only` host is the one that can't be told apart. Rejected:
+asking for the pierced DOM over CDP, another round trip where the page can answer; `"\r\n"` for `plaintext-only` content,
+which changes what those common editors hold, for a field hidden under one; `"\r\n"` everywhere, since editors read
+`beforeinput`'s `data` and some handle `"\n"` specially, and a `plaintext-only` element's content changes; and pressing
+Delete, as an empty fill does, which sends the page key events that only an empty value should.
 
 A `fill` checks that it went in, since no backend's answer says: CDP's command answers the same wherever the text went,
 WebKit's editing command answers `true` when a `beforeinput` handler left it nowhere to go, and no backend says whether

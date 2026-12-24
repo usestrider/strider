@@ -2440,6 +2440,7 @@ const askFocused = (
       if (step.value._tag === "Again") {
         again = follow()
         document = (yield* openState(page, id)).document.id
+        current = page.id
       } else {
         document = step.value.document
         current = step.value.frame

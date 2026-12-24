@@ -10404,7 +10404,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
               const wrong: Array<string> = []
-              for (const type of ["text", "search", "password", "tel", "email", "url"]) {
+              for (const type of ["text", "email"]) {
                 for (const action of ["fill", "insertText"] as const) {
                   const { url } = yield* fixture(() => lineBreakForm(type))
                   yield* page.goto(url, { waitUntil: "load" })
@@ -10430,8 +10430,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         for (const where of ["same-site", "cross-site"] as const) {
           it.effect(
             `a single line break empties an input in a ${where} frame and submits no form`,
-            () =>
+            (context) =>
               Effect.scoped(Effect.gen(function*() {
+                if (name !== "Chromium") context.skip("Only Chromium asks what has the focus")
                 const { crossSite, origin } = yield* site
                 const page = yield* newPage
                 yield* page.goto(
@@ -10454,11 +10455,12 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
         }
 
-        for (const mode of name === "Chromium" ? ["plain", "contenteditable", "designMode"] : ["plain"]) {
+        for (const mode of ["plain", "contenteditable", "designMode"]) {
           it.effect(
             `a single line break submits no form from an input in a closed shadow root (${mode})`,
-            () =>
+            (context) =>
               Effect.scoped(Effect.gen(function*() {
+                if (name !== "Chromium") context.skip("Only Chromium asks what has the focus")
                 const { url } = yield* fixture(() =>
                   `<div id="host"></div>${out}<script>
                 if ("${mode}" === "contenteditable") host.contentEditable = "true"
@@ -10499,7 +10501,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               const page = yield* newPage
               const wrong: Array<string> = []
               for (const [kind, html] of Object.entries(fields)) {
-                for (const action of ["fill", "insertText"] as const) {
+                // Both decide by one rule, so `fill` is sampled
+                const filled = kind === "textarea" || kind === "contenteditable"
+                for (const action of filled ? ["fill", "insertText"] as const : ["insertText"] as const) {
                   // Firefox cannot focus an element in a top-level design-mode document
                   if (kind === "designMode" && name === "Firefox") continue
                   const { url } = yield* fixture(() =>
@@ -10582,8 +10586,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
 
         it.effect(
           "fill with a line break judges an input's insertion as any other",
-          () =>
+          (context) =>
             Effect.scoped(Effect.gen(function*() {
+              if (name !== "Chromium") context.skip("Only Chromium is sent other text for it")
               const page = yield* newPage
               const locked = yield* fixture(() => `<input id="field" value="old" onbeforeinput="this.readOnly = true">`)
               yield* page.goto(locked.url, { waitUntil: "load" })

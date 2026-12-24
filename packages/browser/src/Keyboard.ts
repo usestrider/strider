@@ -257,10 +257,10 @@ export interface Keyboard {
    *
    * The page gets a cancelable `beforeinput` (`insertText`, with the whole text) and then `input`; a page that
    * cancels the `beforeinput` gets nothing inserted. An element with an `EditContext`, on Chromium, gets
-   * `textupdate` with the text instead, and no `beforeinput`. A newline goes into a textarea or a contenteditable element as
-   * a line break, and never submits a form. An input drops it, so `"\n"` alone over selected text removes that text.
-   * Chromium inserts the text with its own command. Firefox and stock WebKit insert it with the page's editing
-   * command (`execCommand("insertText")`).
+   * `textupdate` with the text instead, and no `beforeinput`. A newline goes into a textarea or a contenteditable
+   * element as a line break, and never submits a form. An input drops it, so `"\n"` alone over selected text removes
+   * that text. Chromium inserts the text with its own command. Firefox and stock WebKit insert it with the page's
+   * editing command (`execCommand("insertText")`).
    *
    * Chromium's command takes text that is exactly `"\n"` as pressing Enter. There, unless the focus is on a
    * textarea, editable content, a design-mode document, or an element with an `EditContext`, Strider inserts

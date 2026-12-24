@@ -4895,8 +4895,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /**
    * Whether a line break inserted into `element` goes into it: a `textarea`, editable content, a design-mode
    * document's, or an element with an `EditContext`. Never an `input`. For an element the focus was only seen to
-   * reach, see `focusHoldsLines`. Chromium's insertion takes text that is exactly `"\n"` as pressing Enter, which elsewhere replaces
-   * nothing and submits an input's form, so there `"\r\n"` is inserted: the same line break, taken as text.
+   * reach, see `focusHoldsLines`. Chromium's insertion takes text that is exactly `"\n"` as pressing Enter, which
+   * elsewhere replaces nothing and submits an input's form, so there `"\r\n"` is inserted: the same line break, taken
+   * as text.
    */
   const holdsLines = (element: Element): boolean =>
     isHTML(element, "textarea") || (!isHTML(element, "input") &&
