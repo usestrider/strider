@@ -2847,7 +2847,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     },
     startStrayDisarm: (
       other: { readonly frame: Target.NavigableId; readonly document: Target.DocumentId }
-    ) => Effect.Effect<Fiber.Fiber<Option.Option<string>>>,
+    ) => Effect.Effect<Fiber.Fiber<Option.Option<Runtime.StrayVerdict>>>,
     onTargetDisarmed?: () => void
   ): Effect.Effect<Option.Option<string>> {
     return Effect.gen({ self: this }, function*() {
@@ -2915,33 +2915,36 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             }
             return Effect.raceFirst(
               Fiber.join(removal),
-              Runtime.navigationPending(this.owner.page, other.frame).pipe(Effect.as(Option.none<string>()))
+              Runtime.navigationPending(this.owner.page, other.frame).pipe(
+                Effect.as(Option.none<Runtime.StrayVerdict>())
+              )
             )
           },
           { concurrency: "unbounded" }
         ),
         Runtime.promptBlocked(this.owner.page).pipe(
-          Effect.catch(() => Effect.succeed([] as ReadonlyArray<Option.Option<string>>))
+          Effect.catch(() => Effect.succeed([] as ReadonlyArray<Option.Option<Runtime.StrayVerdict>>))
         )
       )
       let strayBlocked: string | undefined
+      // A press a witness saw is one the target accepted: it isn't sent again, whatever stopped another
+      let landed = false
       for (const result of strayResults) {
-        if (Option.isSome(result)) {
-          strayBlocked = result.value
-          break
-        }
+        if (Option.isNone(result)) continue
+        if (result.value._tag === "Landed") landed = true
+        else strayBlocked ??= result.value.by
       }
       if (strayBlocked === undefined) {
         const immediate = yield* settledDecided()
         if (immediate !== undefined) {
           if (targetFiber.pollUnsafe() === undefined) yield* Fiber.interrupt(targetFiber)
-          return Option.fromNullishOr(immediate.blocked)
+          return landed ? Option.none() : Option.fromNullishOr(immediate.blocked)
         }
         const joined = yield* Fiber.join(targetFiber)
         const target = joined.blocked !== null || joined.decided
           ? joined
           : (yield* settledDecided()) ?? joined
-        return Option.fromNullishOr(target.blocked)
+        return landed ? Option.none() : Option.fromNullishOr(target.blocked)
       }
       // A stray document stopped a gesture start. Still check the target verdict when available (so an accepted
       // tap whose handler removed its iframe, or click 1 of dblclick, never retries), unless sourceFrame has or
@@ -2968,6 +2971,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         }
       }
       if (targetFiber.pollUnsafe() === undefined) yield* Fiber.interrupt(targetFiber)
+      if (landed) return Option.none()
       if (target === undefined) return Option.some(strayBlocked)
       if (target.blocked !== null) return Option.some(target.blocked)
       if (target.decided) return Option.none()
@@ -3552,7 +3556,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             const armedOthers: Array<{ readonly frame: Target.NavigableId; readonly document: Target.DocumentId }> = []
             const inFlightStrayRemovals: Array<{
               readonly other: { readonly frame: Target.NavigableId; readonly document: Target.DocumentId }
-              readonly removal: Fiber.Fiber<Option.Option<string>>
+              readonly removal: Fiber.Fiber<Option.Option<Runtime.StrayVerdict>>
             }> = []
             const disarmDetached = (document: Target.DocumentId) =>
               Runtime.releaseInDocument(owner.runtime, document, { op: "disarm", guard: guardId }, id).pipe(
@@ -3717,7 +3721,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   )
                 const armEach = (within: ReadonlySet<Target.NavigableId>) =>
                   Effect.forEach(
-                    others.filter((other) => !within.has(other.frame)),
+                    others,
                     (other) =>
                       Effect.suspend(() => {
                         const required = requiredSet.has(other.frame)
@@ -3734,7 +3738,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                           other.document,
                           guardScope,
                           guardSeq,
-                          id
+                          id,
+                          // A frame the gesture is meant for gets a witness in place of a guard
+                          within.has(other.frame)
                         )
                         return required
                           ? arm

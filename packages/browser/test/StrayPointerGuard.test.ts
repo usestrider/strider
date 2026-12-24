@@ -42,7 +42,9 @@ const makeHarness = Effect.fnUntraced(function*(options: {
 } = {}) {
   let emitFact!: (fact: Adapter.Fact) => Effect.Effect<void>
   const engineInstalls: Array<Target.DocumentId> = []
-  const strayArms: Array<{ readonly document: Target.DocumentId; readonly guardId: string }> = []
+  const strayArms: Array<
+    { readonly document: Target.DocumentId; readonly guardId: string; readonly witness: boolean }
+  > = []
   const strayDisarms: Array<{ readonly document: Target.DocumentId; readonly guardId: string }> = []
   let inputDispatches = 0
   const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
@@ -88,7 +90,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
             return `${pagePart}:${seq}`
           }
           if (call.functionDeclaration === Runtime.strayPointerGuardArm) {
-            strayArms.push({ document, guardId: readStrayGuardId() })
+            strayArms.push({ document, guardId: readStrayGuardId(), witness: call.arguments.length === 3 })
           }
           if (call.functionDeclaration === Runtime.strayPointerGuardDisarm) {
             strayDisarms.push({ document, guardId: readStrayGuardId() })
@@ -184,9 +186,10 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     page: Target.NavigableId,
     frame: Target.NavigableId,
     document: Target.DocumentId,
-    url: string
+    url: string,
+    parent: Target.NavigableId = page
   ) {
-    yield* emitFact({ _tag: "FrameAdded", frame, parent: page, page })
+    yield* emitFact({ _tag: "FrameAdded", frame, parent, page })
     yield* emitFact({
       _tag: "NavigationStarted",
       navigation: `init:${frame}` as PageNavigation.Id,
@@ -365,6 +368,61 @@ describe("multi-document pointer guard", () => {
       }))
   }
 
+  it.effect("never replays a gesture a witness in a frame nested in the target's saw land", () =>
+    Effect.gen(function*() {
+      const targetFrame = Target.NavigableId.make("frame-target")
+      const nestedDoc = Target.DocumentId.make("doc-nested")
+      const siblingDoc = Target.DocumentId.make("doc-sibling")
+      const h = yield* makeHarness({
+        contentFrame: () => Effect.succeedSome(targetFrame),
+        onEngine: (_document, request) =>
+          request.op === "act"
+            ? {
+              _tag: "Ready",
+              element: "<iframe>",
+              scrolled: false,
+              point: { x: 10, y: 10 },
+              shows: true,
+              draggable: false,
+              checked: null,
+              fill: null,
+              selected: null
+            }
+            : request.op === "disarm"
+            ? { _tag: "Guarded", blocked: null, decided: false }
+            : undefined,
+        onEvaluate: (document, _realm, call) => {
+          if (call.functionDeclaration !== Runtime.strayPointerGuardDisarm) return undefined
+          return document === nestedDoc
+            ? Effect.succeed({ _tag: "Value" as const, value: { type: "boolean" as const, value: true } })
+            : document === siblingDoc
+            ? Effect.succeed({
+              _tag: "Value" as const,
+              value: { type: "string" as const, value: "div#cover (in another document)" }
+            })
+            : undefined
+        }
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.commitFrame(page.id, targetFrame, Target.DocumentId.make("doc-target"), "https://example.com/target")
+        yield* h.commitFrame(
+          page.id,
+          Target.NavigableId.make("frame-nested"),
+          nestedDoc,
+          "https://example.com/nested",
+          targetFrame
+        )
+        yield* h.commitFrame(page.id, Target.NavigableId.make("frame-sibling"), siblingDoc, "https://example.com/other")
+        yield* page.locator("#target").dblclick()
+        assert.strictEqual(h.inputDispatches, 1)
+        assert.sameMembers(
+          h.strayArms.filter((entry) => entry.witness).map((entry) => entry.document),
+          [Target.DocumentId.make("doc-target"), nestedDoc]
+        )
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
   const shownHarness = Effect.fnUntraced(function*(options: {
     readonly shows: boolean
     readonly lookup?: Effect.Effect<Option.Option<Target.NavigableId>, Adapter.AdapterError>
@@ -432,14 +490,14 @@ describe("multi-document pointer guard", () => {
       assert.deepStrictEqual(h.strayArms.map((entry) => entry.document), [childDoc])
     }))
 
-  it.effect("guards no child frame when the backend can't say which one the target shows", () =>
+  it.effect("arms a witness in each child frame when the backend can't say which one the target shows", () =>
     Effect.gen(function*() {
       const unsupported = new Adapter.AdapterError({
         reason: { _tag: "Unsupported", capability: "frames.contentFrame", hint: "" }
       })
       const { h } = yield* shownHarness({ shows: true, lookup: Effect.fail(unsupported) })
       assert.strictEqual(h.inputDispatches, 1)
-      assert.deepStrictEqual(h.strayArms, [])
+      assert.deepStrictEqual(h.strayArms.map((entry) => entry.witness), [true])
     }))
 
   it.effect("never retries dblclick once the target guard already decided (accepted click 1)", () =>
