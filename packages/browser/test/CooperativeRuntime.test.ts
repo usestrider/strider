@@ -8,6 +8,7 @@ import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import { TestClock } from "effect/testing"
 import type * as Adapter from "../src/internal/adapter.ts"
+import * as Kit from "../src/internal/adapterKit.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Engine from "../src/internal/engine.ts"
@@ -1038,6 +1039,7 @@ describe("cooperative runtime", () => {
   for (
     const scenario of [
       "outer iframe hides",
+      "outer iframe hides and cleanup finds the filtered child document gone",
       "inner iframe hides",
       "child alone hides",
       "interrupted",
@@ -1064,7 +1066,9 @@ describe("cooperative runtime", () => {
         const topLevel = scenario === "top-level child alone hides"
         const visibleCount = scenario === "outer iframe hides during a visible count"
         const hiddenCount = scenario === "outer iframe shows during a count with a composed hidden filter"
-        const filteredFrame = scenario === "outer iframe hides during a count in a visibility-filtered frame"
+        const goneOnStop = scenario === "outer iframe hides and cleanup finds the filtered child document gone"
+        const filteredFrame = goneOnStop ||
+          scenario === "outer iframe hides during a count in a visibility-filtered frame"
         const plainCount = scenario === "child changes during a visibility-independent count"
         const count = visibleCount || hiddenCount || filteredFrame || plainCount
         const initialShown = scenario === "already hidden" || hiddenCount ? "hidden" : "visible"
@@ -1165,6 +1169,12 @@ describe("cooperative runtime", () => {
                 assert.strictEqual(active.get(realm), request.token)
                 active.delete(realm)
                 stops.push(realm)
+                // The hidden iframe no longer matches the filter. Only the canceled watch still addresses its document.
+                if (goneOnStop && realm === Target.RealmId.make(innerDoc)) {
+                  return yield* Effect.fail(
+                    Kit.gone({ _tag: "Document", id: innerDoc }, new Target.DocumentReplaced({}))
+                  )
+                }
                 return yield* answer({ _tag: "Expected", passed: false, observed: null, changed: false })
               }
               if (request.op === "frameVisibility") {
@@ -1272,6 +1282,7 @@ describe("cooperative runtime", () => {
             ]
           )
           const expectedStops = {
+            "outer iframe hides and cleanup finds the filtered child document gone": [parentRealm, childRealm],
             "outer iframe hides": [parentRealm, childRealm],
             "inner iframe hides": [mainRealm, childRealm],
             "child alone hides": [mainRealm, parentRealm],
