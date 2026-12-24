@@ -34,7 +34,7 @@ const fixture = (options: { group?: string; job?: string } = {}) => {
   }
 }
 
-const moduleFixture = (id: string, executionMs = 0) => {
+const moduleFixture = (id: string, executionMs = 0, meta: object = {}) => {
   const cases: Array<TestCase> = []
   const specification = {
     taskId: id,
@@ -49,6 +49,7 @@ const moduleFixture = (id: string, executionMs = 0) => {
     state: () => state,
     diagnostic: () => ({ duration: executionMs }),
     errors: () => [],
+    meta: () => meta,
     children: { allTests: () => cases.values(), allSuites: () => [].values() }
   } as unknown as TestModule
   return {
@@ -73,6 +74,40 @@ const moduleFixture = (id: string, executionMs = 0) => {
 }
 
 describe("Linux integration timing reporter", () => {
+  it("sums what each file's machine sampler cost and couldn't read", () => {
+    const f = fixture()
+    const first = moduleFixture("first", 100, {
+      machineSamples: { samples: 2, totalMs: 6, longestMs: 4, unreadable: { "/proc/pressure/cpu: EACCES": 2 } }
+    })
+    const second = moduleFixture("second", 100, {
+      machineSamples: {
+        samples: 3,
+        totalMs: 9,
+        longestMs: 5,
+        unreadable: { "/proc/pressure/cpu: EACCES": 3, "/proc/<pid>/wchan: EACCES": 1 }
+      }
+    })
+    const short = moduleFixture("short", 100)
+    const modules = [first, second, short]
+    f.reporter.onTestRunStart(modules.map((m) => m.specification))
+    for (const m of modules) {
+      f.reporter.onTestModuleCollected(m.module)
+      f.reporter.onTestModuleEnd(m.module)
+    }
+    f.reporter.onTestRunEnd(modules.map((m) => m.module), [], "passed")
+    assert.deepStrictEqual(f.read().machineSamples, {
+      samples: 5,
+      totalMs: 15,
+      longestMs: 5,
+      unreadable: { "/proc/pressure/cpu: EACCES": 5, "/proc/<pid>/wchan: EACCES": 1 }
+    })
+    assert.include(
+      f.output.mock.calls.map((call) => String(call[0])).join("\n"),
+      "Machine samples: 5; 3.0 ms mean, 5.0 ms longest, 15.0 ms total; unreadable: " +
+        "{\"/proc/pressure/cpu: EACCES\":5,\"/proc/<pid>/wchan: EACCES\":1}"
+    )
+  })
+
   it("aggregates all outcomes and file execution separately from wall time, and ranks slow cases and files", () => {
     const f = fixture()
     const fast = moduleFixture("fast", 600)
