@@ -2886,6 +2886,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
      * (`aria-labelledby`, a label, a legend or a caption), where every descendant counts.
      */
     readonly embedded: "self" | "descendant" | "reference"
+    /** The element the innermost reference or label traversal started from, or `null` outside one. */
+    readonly referent: Element | null
     readonly includeHidden: boolean
     readonly contribution: { fieldContent: boolean }
   }
@@ -3764,7 +3766,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           ...context,
           labelledBy: true,
           hiddenReference: hiddenFromAccessibility(target),
-          embedded: "reference"
+          embedded: "reference",
+          referent: target
         })
       )
       const joined = parts.join(" ")
@@ -3804,16 +3807,22 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const hint = dom.getAttribute(element, "aria-placeholder") ?? ""
     if (hint !== "" && element === nameRoot && hintNamesFirst(element)) return hint
     // 2F: name from content. In the target's own content, only a descendant whose role allows it.
-    const fromContent = context.embedded === "reference" ||
+    // A table with a caption element, even an empty one, gives its cells to another element only through
+    // aria-labelledby or aria-describedby, not through that element's content, label or legend, as Chromium gives it
+    const captioned = !context.labelledBy && element !== nameRoot && isHTML(element, "table") && role !== "none" &&
+      role !== "presentation" && elementsOf(dom.children(element)).some((child) => dom.localName(child) === "caption")
+    const fromContent = !captioned && (context.embedded === "reference" ||
       (role !== null && NAME_FROM_CONTENT.has(role)) ||
       // A summary without a role is named by its content too, before its title, as Chromium names it
       (role === null && dom.localName(element) === "summary") ||
-      (context.embedded === "descendant" && (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role)))
+      (context.embedded === "descendant" && (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role))))
     if (fromContent) {
       const child: NameContext = context.embedded === "self" ? { ...context, embedded: "descendant" } : context
       const content = contentOf(element, child)
-      // Only the target's own name is trimmed: a descendant's whitespace separates its neighbours.
-      if (context.embedded === "self" ? content.trim() !== "" : content !== "") {
+      // Blank content leaves the target's own name, and a referenced element's, to go on to the title. Deeper down,
+      // whitespace separates its neighbours.
+      const whole = context.embedded === "self" || element === context.referent
+      if (whole ? content.trim() !== "" : content !== "") {
         if (provenance && context.embedded === "self") namesFromContent.add(element)
         nameSource(context, element, "content")
         if (inField(element) && content.trim() !== "") context.contribution.fieldContent = true
@@ -3865,7 +3874,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const reference = (context: NameContext, element: Element): NameContext => ({
     ...context,
     hiddenReference: context.hiddenReference || hiddenFromAccessibility(element),
-    embedded: "reference"
+    embedded: "reference",
+    referent: element
   })
 
   /**
@@ -3973,6 +3983,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           labelledBy: false,
           hiddenReference: false,
           embedded: "self",
+          referent: null,
           includeHidden,
           contribution
         })
@@ -3990,6 +4001,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     labelledBy: true,
     hiddenReference: hiddenFromAccessibility(target),
     embedded: "reference",
+    referent: target,
     includeHidden,
     contribution: { fieldContent: false }
   })
