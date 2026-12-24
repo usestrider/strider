@@ -5,7 +5,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline, Dialog, FileChooser, FileInput, Target, Trace } from "@usestrider/browser"
+import { Browser, Deadline, Dialog, FileChooser, FileInput, Operation, Target, Trace } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
@@ -357,6 +357,27 @@ interface Failed {
 describe("a file chooser selection's check", () => {
   const stalled = () => Effect.never
 
+  it.live("keeps a named step's earlier write when its selection check times out", () =>
+    traced((spans) =>
+      Effect.gen(function*() {
+        yield* inputChooser(stalled)((chooser) => {
+          if (chooser._tag !== "Multiple") return Effect.die("a single chooser")
+          return Effect.andThen(
+            Operation.markSent.pipe(Operation.named("Probe.send")),
+            chooser.select(files).pipe(Deadline.within("100 millis"))
+          ).pipe(Operation.named("Probe.choose"))
+        }, spans)
+        const span = named(spans, "Probe.choose")
+        const error = failureOf(span)
+        assert(Deadline.isTimeout(error))
+        assert.strictEqual(error.diagnostics.operationId, span.attributes.get(attribute))
+        assert.strictEqual(error.operation, "Probe.choose")
+        assert.strictEqual(error.phase, "resolving")
+        assert.deepStrictEqual(error.diagnostics.dispatch, { _tag: "Acknowledged", result: "ok" })
+        assert.include(error.diagnostics.progress.map(({ step }) => step), "Probe.send")
+      })
+    ).pipe(Effect.provideService(Deadline.DefaultBudget, Duration.seconds(2)), Effect.scoped))
+
   it.live("ends at a deadline the handler puts around it, under the decision's id", () =>
     traced((spans) =>
       Effect.gen(function*() {
@@ -415,7 +436,10 @@ describe("made files set on a chooser's input", () => {
           )
         )
         const span = yield* inputChooser(gone)(made, spans)
-        assert.strictEqual(idOf(failureOf(span)), span.attributes.get(attribute))
+        const error = failureOf(span)
+        assert(Target.isTargetGone(error))
+        assert.strictEqual(error.diagnostics.operationId, span.attributes.get(attribute))
+        assert.strictEqual(error.diagnostics.dispatch._tag, "MayHaveBeenSent")
       })
     ).pipe(Effect.scoped))
 
