@@ -330,7 +330,7 @@ describe("evaluateIn unsent realm retry", () => {
 })
 
 describe("Evaluation argument reconstruction", () => {
-  for (const builtin of ["Uint8Array", "Blob"] as const) {
+  for (const builtin of ["Uint8Array", "Blob", "Date"] as const) {
     it(`keeps ordinary evaluation working when reading ${builtin} throws an unprintable value`, () => {
       const result = runInNewContext(`(() => {
         Object.defineProperty(globalThis, ${JSON.stringify(builtin)}, {
@@ -342,6 +342,24 @@ describe("Evaluation argument reconstruction", () => {
       assert.include(result, "\"value\":42")
     })
   }
+
+  it("reads Date once when installing the WebKit helper on an attached page", () => {
+    const reads = runInNewContext(`(() => {
+      const original = Date
+      let reads = 0
+      Object.defineProperty(globalThis, "Date", {
+        get() {
+          reads++
+          return original
+        }
+      })
+      const helper = ${Utility.source}
+      const date = { type: "date", value: "2030-01-02T03:04:05.000Z" }
+      helper.run((value) => value, ["v"], [date], "value", false)
+      return reads
+    })()`)
+    assert.strictEqual(reads, 1)
+  })
 
   it("passes dates to a page that subclasses Date before the WebKit helper is installed", () => {
     const instance = runInNewContext(`(() => {
