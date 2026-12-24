@@ -2614,15 +2614,18 @@ since the page may already have handled the input; failing on an unchanged eleme
 that guesses and saved no measurable time. A Chromium page's earlier listener can stop `beforeinput` before the watch
 sees it, so a script of Strider's listens in each new document ahead of the page's. Where it didn't run first, as in a
 document already open at attach or rewritten by `document.open()`, an unseen cancellation that also leaves the element
-unable to take text still fails. Rejected: failing only after a seen `beforeinput`, which would pass a field replaced as
-it takes focus. An empty fill, and `clear`, follow the same rule on every backend, where the content should become
-empty: stock WebKit's `input`, which fires where nothing was deleted too, counts only where the content changed or is no
+unable to take text still fails. On stock WebKit, whose editing command sends `input` only when `beforeinput` wasn't
+canceled, that `input` stands in for a `beforeinput` the watch didn't see; where earlier window listeners stop both in a
+rewritten document, a fill that inserted nothing succeeds. Rejected: failing only after a seen `beforeinput`, which
+would pass a field replaced as it takes focus. An empty fill, and `clear`, follow the same rule on every backend, where
+the content should become empty: stock WebKit's `input`, which fires where nothing was deleted too, counts only where the content changed or is no
 longer selected, and a `keydown` the page cancels on the field counts as a canceled `beforeinput` does. One canceled
 elsewhere doesn't, since a replaced field's key lands on the `body`, where an application's own shortcut may cancel it.
 Rejected: reading the value back, which fails a page that restores or rewrites it. A design-mode fill follows the same
 rule: its guard says only whether it stopped an event, so the guard on the target also watches the element it guards,
-and answers with the guard's removal, which adds no message. Rejected: the guard's note that the browser's input went
-through, which stock WebKit gives with nothing inserted and a page's canceled `beforeinput` leaves unset.
+which adds no message: the browser's own input is answered with the guard's removal, and the text Firefox and stock
+WebKit insert by the insertion itself. Rejected: the guard's note that the browser's input went through, which stock
+WebKit gives with nothing inserted and a page's canceled `beforeinput` leaves unset.
 
 ## A headless launch states a fine pointer with hover
 
