@@ -2600,7 +2600,11 @@ refusing `insertText` on those backends, which breaks callers for a gap Strider 
 CDP's `Input.insertText` takes text that is exactly `"\n"` as pressing Enter, which submits an input's form and leaves
 its value as it was. So Chromium is sent `"\n"` only where the focus is seen to hold line breaks (a `textarea`, editable
 content, a design-mode document, or an element with an `EditContext`), and `"\r\n"`, the same line break taken as text,
-everywhere else, including where the focus can't be seen or asked: that never submits a form. Rejected: `"\r\n"`
+everywhere else, including where the focus can't be seen or asked: that never submits a form. A closed shadow root shows
+only its host, so editable content counts only where the `bold` command is enabled, which is off in a text field, or
+where it is `plaintext-only`; a field under a `plaintext-only` host is the one that can't be told apart. Rejected: asking
+for the pierced DOM over CDP, another round trip where the page can answer; `"\r\n"` for `plaintext-only` content, which
+changes what those common editors hold, for a field hidden under one; `"\r\n"`
 everywhere, since editors read `beforeinput`'s `data` and some handle `"\n"` specially, and a `plaintext-only` element's
 content changes; and pressing Delete, as an empty fill does, which sends the page key events that only an empty value
 should.

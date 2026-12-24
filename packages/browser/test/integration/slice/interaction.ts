@@ -10536,6 +10536,29 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         )
 
         it.effect(
+          "editable content in an open shadow root takes a single line break as itself",
+          (context) =>
+            Effect.scoped(Effect.gen(function*() {
+              if (name !== "Chromium") context.skip("Only Chromium asks what has the focus")
+              const { url } = yield* fixture(() =>
+                `<div id="host"></div><script>
+                window.data = []
+                const root = host.attachShadow({ mode: "open" })
+                root.innerHTML = "<div contenteditable>old</div>"
+                const editor = root.firstChild
+                editor.addEventListener("beforeinput", (event) => window.data.push(event.data))
+                editor.focus()
+              </script>`
+              )
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.keyboard.insertText("\n")
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(() => (window as any).data), ["\n"])
+            })),
+          timeout
+        )
+
+        it.effect(
           "an element with an EditContext takes a single line break as itself",
           (context) =>
             Effect.scoped(Effect.gen(function*() {

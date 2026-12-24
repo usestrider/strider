@@ -2362,20 +2362,23 @@ export const insertsInPage = (
     : Option.some({ text: event.text, beforeInput: insertion === "beforeInputAndEditingCommand" })
 }
 
+/** What one round of `askFocused` came to: what to answer, the frame to go into, or the walk to start again. */
+type FocusRound =
+  | { readonly _tag: "Answer"; readonly answer: Option.Option<Engine.Response> }
+  | { readonly _tag: "Into"; readonly document: Target.DocumentId; readonly frame: Target.NavigableId }
+  | { readonly _tag: "Again" }
+
 /**
  * Asks `request` of the document that has focus, the deepest across frames, and answers what it says, or `None` where
- * the focus leads into a frame that can't be followed. Each round's question runs through `during`, which may give up
- * on a frame's.
+ * the focus leads into a frame that can't be followed. With `yieldToNavigation`, also `None` as soon as a navigation
+ * is pending in the frame a round is in, whichever of its calls that navigation holds.
  */
 const askFocused = (
   runtime: Runtime,
   page: Model.PageEntry,
   request: Extract<Engine.Request, { readonly op: "insert" | "lineBreak" }>,
   id: Diagnostics.OperationId,
-  during: (
-    frame: Target.NavigableId,
-    ask: Effect.Effect<Option.Option<Engine.Response>, SendFailure>
-  ) => Effect.Effect<Option.Option<Engine.Response>, SendFailure> = (_, ask) => ask
+  yieldToNavigation = false
 ): Effect.Effect<Option.Option<Engine.Response>, SendFailure> =>
   Effect.gen(function*() {
     const { at } = yield* Operation.budget
@@ -2383,25 +2386,26 @@ const askFocused = (
     let current: Target.NavigableId = page.id
     const follow = followDocuments(runtime, page, at)
     let again = follow()
-    // Each round goes one frame deeper; a document that ends before its request is sent starts the walk again
-    // from the top, until the operation's deadline
-    while (true) {
-      if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<SendFailure>({ _tag: "Deadline" })
+    const unfollowed: FocusRound = { _tag: "Answer", answer: Option.none() }
+    const round = Effect.gen(function*() {
       // Never sent again: once sent, the page may have handled the input, so a realm lost after that fails
       let gone: ReportedGone | undefined
-      const answer = yield* during(
-        current,
-        sendToDocument(runtime, page, document, request, id, false, (reported) => gone = reported)
+      const answer = yield* sendToDocument(
+        runtime,
+        page,
+        document,
+        request,
+        id,
+        false,
+        (reported) => gone = reported
       )
       if (Option.isNone(answer)) {
         yield* Effect.yieldNow
         yield* again(gone)
-        again = follow()
-        document = (yield* openState(page, id)).document.id
-        continue
+        return { _tag: "Again" } satisfies FocusRound as FocusRound
       }
       const response = answer.value
-      if (response._tag !== "InFrame") return answer
+      if (response._tag !== "InFrame") return { _tag: "Answer", answer } satisfies FocusRound as FocusRound
       const found = yield* elementIn(
         runtime,
         document,
@@ -2414,15 +2418,32 @@ const askFocused = (
         // The focus leads here, not a route: the lookup is by position, which judges no visibility
         undefined
       )
-      if (Option.isNone(found) || found.value._tag !== "Found") return Option.none()
+      if (Option.isNone(found) || found.value._tag !== "Found") return unfollowed
       const frame = yield* runtime.model.adapter.contentFrame(found.value.node).pipe(
         Effect.mapError((error) => fromAdapter(error, id, runtime.backend))
       )
-      if (Option.isNone(frame)) return Option.none()
+      if (Option.isNone(frame)) return unfollowed
       const next = yield* runtime.model.documentOf(frame.value)
-      if (Option.isNone(next)) return Option.none()
-      document = next.value
-      current = frame.value
+      return Option.isNone(next)
+        ? unfollowed
+        : { _tag: "Into", document: next.value, frame: frame.value } satisfies FocusRound as FocusRound
+    })
+    // Each round goes one frame deeper; a document that ends before its request is sent starts the walk again
+    // from the top, until the operation's deadline
+    while (true) {
+      if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<SendFailure>({ _tag: "Deadline" })
+      const step = yield* yieldToNavigation
+        ? Effect.raceFirst(Effect.asSome(round), navigationPending<FocusRound>(page, current))
+        : Effect.asSome(round)
+      if (Option.isNone(step)) return Option.none()
+      if (step.value._tag === "Answer") return step.value.answer
+      if (step.value._tag === "Again") {
+        again = follow()
+        document = (yield* openState(page, id)).document.id
+      } else {
+        document = step.value.document
+        current = step.value.frame
+      }
     }
   })
 
@@ -2465,18 +2486,7 @@ export const insertedLineBreak = (
   page: Model.PageEntry,
   id: Diagnostics.OperationId
 ): Effect.Effect<"\n" | "\r\n"> =>
-  askFocused(
-    runtime,
-    page,
-    { op: "lineBreak" },
-    id,
-    // A frame with a navigation pending is answered for at once
-    (frame, ask) =>
-      Effect.raceFirst(
-        ask,
-        Effect.as(navigationPending(page, frame), Option.some<Engine.Response>({ _tag: "LineBreak", holds: false }))
-      )
-  ).pipe(
+  askFocused(runtime, page, { op: "lineBreak" }, id, true).pipe(
     Effect.map((answer) => {
       const response = Option.getOrUndefined(answer)
       return response?._tag === "LineBreak" && response.holds ? "\n" as const : "\r\n" as const

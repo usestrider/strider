@@ -4894,13 +4894,25 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   /**
    * Whether a line break inserted into `element` goes into it: a `textarea`, editable content, a design-mode
-   * document's, or an element with an `EditContext`. Never an `input`, nor the host that stands for one in a closed
-   * shadow root. Chromium's insertion takes text that is exactly `"\n"` as pressing Enter, which elsewhere replaces
+   * document's, or an element with an `EditContext`. Never an `input`. For an element the focus was only seen to
+   * reach, see `focusHoldsLines`. Chromium's insertion takes text that is exactly `"\n"` as pressing Enter, which elsewhere replaces
    * nothing and submits an input's form, so there `"\r\n"` is inserted: the same line break, taken as text.
    */
   const holdsLines = (element: Element): boolean =>
     isHTML(element, "textarea") || (!isHTML(element, "input") &&
       (contentEditable(element) || dom.designMode(document) === "on" || (element as any).editContext != null))
+
+  /**
+   * `holdsLines` of the focused element, which may only be the host of a closed shadow root with a text field in it.
+   * The `bold` command follows the selection into that root, and is off in an `input` or a `textarea`. It is off in
+   * `plaintext-only` content too, which is taken at its word: a field in a closed shadow root under a `plaintext-only`
+   * host therefore can't be told from the host, and is answered as if it held lines.
+   */
+  const focusHoldsLines = (element: Element): boolean =>
+    holdsLines(element) &&
+    (isHTML(element, "textarea") || (element as any).editContext != null ||
+      dom.queryCommandEnabled(document, "bold") ||
+      getComputedStyle(element).getPropertyValue("-webkit-user-modify") === "read-write-plaintext-only")
 
   /** The Editable predicate: enabled, not read-only, and an editable kind (CONCEPTS.md §8). */
   const readOnly = (element: Element): boolean =>
@@ -6563,7 +6575,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   const lineBreak = (): Response => {
     const active = deepActive()
-    return inFrame(active) ?? { _tag: "LineBreak", holds: active !== null && holdsLines(active) }
+    return inFrame(active) ?? { _tag: "LineBreak", holds: active !== null && focusHoldsLines(active) }
   }
 
   /**
