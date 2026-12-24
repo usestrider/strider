@@ -2299,11 +2299,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   }
 
   /**
-   * Sends a native insertion into a watched field, and fails when none of its text went in. A field that gets
-   * `input` says so through the backend's binding (`decided`), and a fill that has that report once its insertion is
-   * answered sends nothing more. One without it, as where the text went nowhere or the report comes after the reply,
-   * asks what became of the text, and takes whichever answers first. Where the page can't be asked, as when its
-   * document ended, the fill stands.
+   * Sends a native insertion into a watched field, and fails when none of its text went in. An insertion that gets
+   * `input`, or that the page cancels, is reported through the backend's binding (`decided`), and a fill that has that
+   * report once its insertion is answered sends nothing more. One without it, as where the text went nowhere or the
+   * report comes after the reply, asks what became of the text, and takes whichever answers first. Where the page
+   * can't be asked, as when its document ended, the fill stands.
    */
   private sendWatched(
     operation: string,

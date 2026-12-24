@@ -223,7 +223,8 @@ export type Action =
     readonly value: string
     /**
      * The watch to keep on a field a native insertion fills, which `insertionRead` answers from. With `binding`,
-     * the watch also calls that function with its token once the field gets an `input` event.
+     * the watch also calls that function with its token once the insertion gets its `input`, or, where it gets none
+     * and isn't lost, from a task after its `beforeinput`, as when the page cancels it.
      */
     readonly watch?: { readonly token: string; readonly binding?: string | undefined }
   }
