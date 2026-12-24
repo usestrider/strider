@@ -321,6 +321,10 @@ directories; prune does not sweep startup entries.
 
 A successful `stop` means cleanup has finished, so you can run `prune` immediately or, unless you used `--keep`, start the same session name again. An attached browser stays running: stop disconnects from it. Cleanup failures return a nonzero exit code. Concurrent stop calls share cleanup; the first call chooses whether to keep the directory. Disconnecting a caller does not cancel shutdown.
 
+A browser that has stopped answering doesn't hold `stop`. Closing the session in the browser has 10 seconds in all.
+Past that, a browser the session launched is ended, and `stop` succeeds with a line on stderr saying so. An attached
+browser is disconnected from, and `stop` fails, since the session's context and tabs may still be open there.
+
 
 ## Attaching
 

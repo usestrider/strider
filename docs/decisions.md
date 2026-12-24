@@ -1114,11 +1114,20 @@ an expired registration deadline must not prevent restoration. Its caller's wait
 operation doing the cleanup. A caller timing out stops waiting without canceling that connection-owned work.
 Borrowed-context rollback explicitly requests confirmation, so prior settings are not reported restored before
 its setup registrations have been released. Finalizers preserve their registration environment for browser work,
-but read the closing caller's deadline and confirmation policy before entering that environment.
+but read the closing caller's deadline and confirmation policy before entering that environment. Firefox's
+releases follow the same rule.
 
 Rejected: retaining an expired protocol deadline for release; waiting for a fresh full cleanup budget inside
 every ordinary operation; cancelling restoration when the caller stops waiting; discarding release failures;
 and returning borrowed-context rollback as confirmed while browser restoration is still pending.
+
+## A CLI session's close is limited in all
+
+`strider stop` gives closing the session's context, pages, and registrations 10 seconds together, then closes the
+browser under it. The daemon launched that browser, so it can end it, and nothing of the session outlives it: `stop`
+succeeds. An attached browser is only disconnected from, so `stop` fails, as what the session made there may remain.
+The browser has a scope of its own, closed after the session's, so that the limit can end it. Rejected: a limit per
+release, which adds up with the pages open; raising the limit for a slow browser; and succeeding for an attached one.
 
 ## Stability determines release bumps
 
