@@ -22,11 +22,13 @@ export type Profile = "stock" | "automation" | "concurrent"
  *   It turns off HttpsUpgrades and HttpsFirstBalancedMode, either of which rewrites a navigation to `http://` on a
  *   public host into `https://` before the request goes out (loopback and IP hosts are exempt), so a page's route on
  *   the `http:` URL never sees it and the page lands on another origin. Both are needed: Chromium skips the upgrade
- *   only when HttpsUpgrades is off and no HTTPS-First mode is on. Balanced mode ("Always use secure connections") is
- *   on by default in Chrome for Testing, through Chromium's field trial testing config, and a profile can have it
- *   saved; turning off only HttpsFirstBalancedModeAutoEnable would cover the default alone. Off, Chromium makes no
- *   such upgrade, as Firefox and WebKit make none, so a route on the `http:` URL sees the request, and a storage
- *   state's plain-HTTP origin is restored there.
+ *   only when HttpsUpgrades is off and no HTTPS-First mode is on. Balanced mode ("Always use secure connections") is on
+ *   by default in Chrome for Testing, through Chromium's field trial testing config, and a profile can have it saved;
+ *   turning off only HttpsFirstBalancedModeAutoEnable would cover the default alone. Off, Chromium makes no such
+ *   upgrade, as Firefox and WebKit make none, so a route on the `http:` URL sees the request, and a storage state's
+ *   plain-HTTP origin is restored there. The "Always use secure connections" setting for public sites, saved in a
+ *   `userDataDir`, is ignored. The setting for public and private sites, or Google's Advanced Protection, can still
+ *   require HTTPS.
  * - `concurrent` includes all automation settings and adds the throttling switches for many pages at once.
  *   Pages can observe those (timer cadence, background rendering), so they are opt-in.
  */
