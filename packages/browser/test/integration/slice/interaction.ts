@@ -5261,6 +5261,28 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "fill fails when a beforeinput handler formats the editor and then locks it",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div id="field" contenteditable onbeforeinput="
+                if (event.inputType.startsWith('insert')) {
+                  document.execCommand('bold')
+                  this.contentEditable = 'false'
+                }">old</div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const field = page.locator("#field")
+            const result = yield* field.fill("new").pipe(Effect.result)
+            assert.strictEqual(yield* field.readText, "old")
+            assert(result._tag === "Failure", "succeeded")
+            assert(isUninserted(result.failure), String(result.failure))
+          })),
+        timeout
+      )
+
+      it.effect(
         "fill fails when the field is made read-only as it takes focus",
         () =>
           Effect.scoped(Effect.gen(function*() {
