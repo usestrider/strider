@@ -1,6 +1,10 @@
-# Retries a scheduled Integration run's macOS job when GitHub cancelled it without assigning a hosted runner
-# (zero steps executed and the "not acquired by Runner of type hosted" annotation). Never retries a run with any
-# test or job failure, and never retries a manual cancellation.
+# Retries a scheduled Integration run's macOS job(s) when GitHub cancelled them without assigning a hosted runner
+# (zero steps executed and the "not acquired by Runner of type hosted" annotation). Never retries any job that
+# executed steps or failed, and never retries a manual cancellation.
+#
+# - When every executed job passed, reruns all unacquired macOS jobs via `rerun-failed-jobs` (up to attempt 3).
+# - When another job had a real failure, reruns only one unacquired macOS job at a time via `jobs/{id}/rerun`
+#   (up to attempt 5), so the failed job is never rerun and macOS still gets coverage on that commit.
 name: Retry unacquired macOS integration
 
 on:
@@ -21,14 +25,14 @@ jobs:
       github.event.workflow_run.event == 'schedule' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.conclusion != 'success' &&
-      github.event.workflow_run.run_attempt < 3
+      github.event.workflow_run.run_attempt < 5
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       actions: write
       checks: read
     steps:
-      - name: Check whether only unacquired macOS jobs were cancelled
+      - name: Retry unacquired macOS jobs without rerunning failed jobs
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -39,13 +43,6 @@ jobs:
           jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
             --paginate --jq '.jobs[]' | jq -s '.')
 
-          failed=$(jq -r '.[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "startup_failure" or .conclusion == "action_required") | "\(.name) (\(.conclusion))"' <<<"$jobs")
-          if [ -n "$failed" ]; then
-            echo "Not retrying: run $RUN_ID attempt $RUN_ATTEMPT has real failures:"
-            echo "$failed"
-            exit 0
-          fi
-
           cancelled=$(jq -c '[.[] | select(.conclusion == "cancelled")]' <<<"$jobs")
           count=$(jq 'length' <<<"$cancelled")
           if [ "$count" -eq 0 ]; then
@@ -53,6 +50,40 @@ jobs:
             exit 0
           fi
 
+          has_unacquired_annotation() {
+            local job_id="$1"
+            local job_name="$2"
+            local annotations
+            annotations=$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$job_id/annotations" --jq '[.[].message] | join("\n")')
+            if grep -Fq "The job was not acquired by Runner of type hosted" <<<"$annotations"; then
+              return 0
+            fi
+            # When an earlier attempt reran a sibling job via jobs/{id}/rerun, GitHub copies an un-rerun
+            # cancelled job forward with a new id whose check-run annotations may live on the earlier attempt.
+            local prev=$((RUN_ATTEMPT - 1))
+            while [ "$prev" -ge 1 ]; do
+              local prev_job prev_id prev_conclusion prev_steps
+              prev_job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$prev/jobs?per_page=100" \
+                --paginate --jq --arg name "$job_name" '.jobs[] | select(.name == $name)' | jq -s '.[0] // empty')
+              if [ -n "$prev_job" ]; then
+                prev_id=$(jq -r '.id' <<<"$prev_job")
+                prev_conclusion=$(jq -r '.conclusion' <<<"$prev_job")
+                prev_steps=$(jq -r '.steps | length' <<<"$prev_job")
+                if [ "$prev_conclusion" != "cancelled" ] || [ "$prev_steps" -ne 0 ]; then
+                  return 1
+                fi
+                annotations=$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$prev_id/annotations" --jq '[.[].message] | join("\n")')
+                if grep -Fq "The job was not acquired by Runner of type hosted" <<<"$annotations"; then
+                  return 0
+                fi
+              fi
+              prev=$((prev - 1))
+            done
+            return 1
+          }
+
+          unacquired_ids=()
+          unacquired_names=()
           while IFS=$'\t' read -r id name steps; do
             if [[ "$name" != integration-macos* ]]; then
               echo "Not retrying: cancelled job '$name' is not a macOS integration job."
@@ -62,15 +93,32 @@ jobs:
               echo "Not retrying: cancelled job '$name' already executed $steps step(s)."
               exit 0
             fi
-            annotations=$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$id/annotations" --jq '[.[].message] | join("\n")')
-            if ! grep -Fq "The job was not acquired by Runner of type hosted" <<<"$annotations"; then
+            if ! has_unacquired_annotation "$id" "$name"; then
               echo "Not retrying: cancelled job '$name' lacks the unacquired-runner annotation."
               exit 0
             fi
             echo "Confirmed unacquired macOS job: $name (id $id, 0 steps)"
+            unacquired_ids+=("$id")
+            unacquired_names+=("$name")
           done < <(jq -r '.[] | [.id, .name, (.steps | length)] | @tsv' <<<"$cancelled")
 
-          echo "Waiting 5 minutes before rerunning unacquired macOS job(s) for run $RUN_ID (attempt $RUN_ATTEMPT)..."
-          sleep 300
-          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/rerun-failed-jobs"
-          echo "Triggered rerun-failed-jobs for run $RUN_ID."
+          failed=$(jq -r '.[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "startup_failure" or .conclusion == "action_required") | "\(.name) (\(.conclusion))"' <<<"$jobs")
+          if [ -z "$failed" ]; then
+            if [ "$RUN_ATTEMPT" -ge 3 ]; then
+              echo "Not retrying: run $RUN_ID already reached attempt $RUN_ATTEMPT with no real failures."
+              exit 0
+            fi
+            echo "Waiting 5 minutes before rerunning unacquired macOS job(s) for run $RUN_ID (attempt $RUN_ATTEMPT)..."
+            sleep 300
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/rerun-failed-jobs"
+            echo "Triggered rerun-failed-jobs for run $RUN_ID."
+          else
+            echo "Run $RUN_ID attempt $RUN_ATTEMPT has real failure(s) that will not be retried:"
+            echo "$failed"
+            target_id="${unacquired_ids[0]}"
+            target_name="${unacquired_names[0]}"
+            echo "Waiting 5 minutes before rerunning only unacquired macOS job '$target_name' (id $target_id) for run $RUN_ID (attempt $RUN_ATTEMPT)..."
+            sleep 300
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/jobs/$target_id/rerun"
+            echo "Triggered single-job rerun for '$target_name' (id $target_id)."
+          fi
