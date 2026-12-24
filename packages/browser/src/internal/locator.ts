@@ -2321,12 +2321,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   ) {
     const owner = this.owner
     const taken = Effect.gen({ self: this }, function*() {
-      // The page's call arrives ahead of the insertion's reply, but the model folds it on a fiber of its own, which
-      // the reply doesn't wait for. A few turns let it; falling short costs one message more, never the answer
-      for (let turn = 0; turn < 8; turn++) {
-        if (decided === undefined || Deferred.isDoneUnsafe(decided)) break
-        yield* Effect.yieldNow
-      }
+      // `dispatchInput` returns once the model holds every fact received before the insertion's reply, the page's call
+      // among them. A call that comes after the reply, as it may from a cross-site frame, races the read
       // Whether nothing went in, or none where the page didn't say, which leaves the watch to be removed
       const answer = decided !== undefined && Deferred.isDoneUnsafe(decided)
         ? Option.some(false)
