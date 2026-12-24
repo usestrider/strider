@@ -21,7 +21,8 @@
  * failure fails the wait or the stream. `history` only projects, and never waits.
  *
  * A subscription's queue says what ended or overflowed it (`Ended`), not the public error, which describes an
- * operation: a stream's is the one that reads the failure, and a wait's is the wait's own.
+ * operation: a stream's is the one that reads the failure, and a wait's is the wait's own. A wait has no bound,
+ * so only a source that lost events overflows it, and only a kind that says so (`Kind.sourceLost`) reports that.
  */
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
@@ -90,7 +91,12 @@ export interface End {
 export class Ended {
   readonly how:
     | { readonly _tag: "TargetGone"; readonly target: Target.Description; readonly reason: Target.CloseReason }
-    | { readonly _tag: "EventOverflow"; readonly bound: number; readonly at: MonotonicInstant.MonotonicInstant }
+    | {
+      readonly _tag: "EventOverflow"
+      readonly bound: number
+      readonly lostBy: Subscription.EventOverflow["lostBy"]
+      readonly at: MonotonicInstant.MonotonicInstant
+    }
   constructor(how: Ended["how"]) {
     this.how = how
   }
@@ -98,12 +104,18 @@ export class Ended {
 
 export type Failure = Ended | Cause.Done
 
+const eventOverflow = (
+  how: Extract<Ended["how"], { readonly _tag: "EventOverflow" }>,
+  diagnostics: Diagnostics.Diagnostics
+): Subscription.EventOverflow =>
+  new Subscription.EventOverflow({ bound: how.bound, lostBy: how.lostBy, at: how.at, diagnostics })
+
 /** The public error for what ended a subscription, described by the operation that reads it here and now. */
 const read = ({ how }: Ended): Subscription.EventOverflow | Target.TargetGone => {
   const diagnostics = Operation.diagnosticsNow()
   return how._tag === "TargetGone"
     ? new Target.TargetGone({ target: how.target, reason: how.reason, diagnostics })
-    : new Subscription.EventOverflow({ bound: how.bound, at: how.at, diagnostics })
+    : eventOverflow(how, diagnostics)
 }
 
 /** A stream with what ended its subscription made the public error as its consumer pulls it. */
@@ -183,8 +195,8 @@ export const make = <A>(target: Target.Description, cap: () => number): Channel<
   losses: new Map()
 })
 
-const overflowFailure = <A>(subscriber: Subscriber<A>) =>
-  Cause.fail(new Ended({ _tag: "EventOverflow", bound: subscriber.bound, at: now() }))
+const overflowFailure = <A>(subscriber: Subscriber<A>, lostBy: Subscription.EventOverflow["lostBy"]) =>
+  Cause.fail(new Ended({ _tag: "EventOverflow", bound: subscriber.bound, lostBy, at: now() }))
 
 const offer = <A>(channel: Channel<A>, entry: Entry<A>): void => {
   for (const observer of channel.observers) {
@@ -199,7 +211,7 @@ const offer = <A>(channel: Channel<A>, entry: Entry<A>): void => {
     // A full buffer fails its own subscription, and no other
     channel.subscribers.delete(subscriber)
     subscriber.settled?.(entry.value)
-    Queue.failCauseUnsafe(subscriber.queue, overflowFailure(subscriber))
+    Queue.failCauseUnsafe(subscriber.queue, overflowFailure(subscriber, "consumer"))
   }
 }
 
@@ -259,9 +271,10 @@ export const revise = <A>(channel: Channel<A>, entry: Entry<A>): void => {
   if (Option.isNone(channel.end)) offer(channel, entry)
 }
 
+/** Fails a subscription whose source lost events. */
 const overflowed = <A>(subscriber: Subscriber<A>): void => {
   subscriber.settled?.()
-  Queue.failCauseUnsafe(subscriber.queue, overflowFailure(subscriber))
+  Queue.failCauseUnsafe(subscriber.queue, overflowFailure(subscriber, "source"))
 }
 
 /** An event its source lost, as though it had been published now. */
@@ -419,7 +432,7 @@ export const observe = <A>(
     .pipe(Effect.asVoid)
 
 /** What a module tells the mechanism about its events. */
-export interface Kind<A, B> {
+export interface Kind<A, B, LE = never> {
   /** The operation, as errors and spans name it: `"Popup.next"`. */
   readonly operation: string
   /** What one event is called in a hint: `"a popup"`. */
@@ -431,6 +444,11 @@ export interface Kind<A, B> {
   readonly waitingFor?: Readonly<Record<Diagnostics.Preset, string>> | undefined
   /** The event a caller sees, made as it is delivered, and as `history` reads it. */
   readonly deliver: (value: A) => B
+  /**
+   * What a `next` fails with when the source of its events lost some, given the wait's `EventOverflow`, for a kind
+   * whose source can (`lose`). Without it, such a loss reaching a wait is a defect.
+   */
+  readonly sourceLost?: ((error: Subscription.EventOverflow) => LE) | undefined
 }
 
 /**
@@ -454,7 +472,7 @@ export const describe = (
   return { strict: format("strict"), local: format("local") }
 }
 
-const immediate = <A, B>(kind: Kind<A, B>): Delivery<A, B, never> => ({
+const immediate = <A, B>(kind: Kind<A, B, unknown>): Delivery<A, B, never> => ({
   deliver: (value) => Effect.succeed(kind.deliver(value)),
   unfinished: () => ""
 })
@@ -462,11 +480,12 @@ const immediate = <A, B>(kind: Kind<A, B>): Delivery<A, B, never> => ({
 /**
  * `next`: subscribed when it returns, with the wait as its value. The first event the filter and
  * `where` accept completes the deferred the wait reads, or the deadline in force now fails it with
- * `Timeout{waitingForEvent}`, or its target's end with `TargetGone`. Closing the scope first interrupts it. The
- * wait is latched: running it again gives the same result.
+ * `Timeout{waitingForEvent}`, its target's end with `TargetGone`, or its source losing events with what
+ * `kind.sourceLost` makes of an `EventOverflow`, once what was queued before is checked. Closing the scope first
+ * interrupts it. The wait is latched: running it again gives the same result.
  */
-export const next = <A, B, PE, PR, DE = never>(
-  kind: Kind<A, B>,
+export const next = <A, B, PE, PR, DE = never, LE = never>(
+  kind: Kind<A, B, LE>,
   channel: Channel<A>,
   accepts: (entry: Entry<A>) => boolean,
   where: Subscription.Where<B, PE, PR> | undefined,
@@ -474,7 +493,7 @@ export const next = <A, B, PE, PR, DE = never>(
   /** Told once that the wait ended, and whether it failed. */
   ended?: ((failed: boolean) => void) | undefined
 ): Effect.Effect<
-  Effect.Effect<B, PE | DE | Target.TargetGone | Deadline.Timeout>,
+  Effect.Effect<B, PE | DE | LE | Target.TargetGone | Deadline.Timeout>,
   never,
   Scope.Scope | PR
 > =>
@@ -487,8 +506,8 @@ export const next = <A, B, PE, PR, DE = never>(
     const subscribed = now()
     // A child scope releases completed waits before their acquiring scope closes.
     const lifetime = yield* Effect.flatMap(Effect.scope, (scope) => Scope.fork(scope))
-    const deferred = Deferred.makeUnsafe<B, PE | DE | Target.TargetGone | Deadline.Timeout>()
-    let outcome: Exit.Exit<B, PE | DE | Target.TargetGone | Deadline.Timeout> | undefined
+    const deferred = Deferred.makeUnsafe<B, PE | DE | LE | Target.TargetGone | Deadline.Timeout>()
+    let outcome: Exit.Exit<B, PE | DE | LE | Target.TargetGone | Deadline.Timeout> | undefined
     let subscriber: Subscriber<A> | undefined
     const release = () => {
       if (subscriber === undefined) return
@@ -496,7 +515,7 @@ export const next = <A, B, PE, PR, DE = never>(
       Queue.shutdownUnsafe(subscriber.queue)
     }
     // The fold can latch target end without running delivery, predicates or finalizers.
-    const commit = (exit: Exit.Exit<B, PE | DE | Target.TargetGone | Deadline.Timeout>, notify = true) => {
+    const commit = (exit: Exit.Exit<B, PE | DE | LE | Target.TargetGone | Deadline.Timeout>, notify = true) => {
       if (outcome === undefined) {
         outcome = exit
         release()
@@ -576,13 +595,14 @@ export const next = <A, B, PE, PR, DE = never>(
             `if it was the one waited for, call ${kind.operation} before the action that causes it`
     }
     const work = take.pipe(
-      Effect.catch((failure): Effect.Effect<never, PE | DE | Target.TargetGone | Deadline.Timeout> => {
+      Effect.catch((failure): Effect.Effect<never, PE | DE | LE | Target.TargetGone | Deadline.Timeout> => {
         if (failure instanceof Ended) {
-          // A `next` buffer has no bound, so only a source that lost events overflows it. A wait's errors have no
-          // `EventOverflow`, and nobody interrupted it, so it keeps waiting for its deadline
-          return failure.how._tag === "TargetGone"
-            ? Effect.fail(gone(failure.how.reason))
-            : Effect.never
+          const { how } = failure
+          if (how._tag === "TargetGone") return Effect.fail(gone(how.reason))
+          // A `next` buffer has no bound, so only a source that lost events overflows it
+          return kind.sourceLost === undefined
+            ? Effect.die(new Error(`${kind.operation} can't report that the source of its events lost some`))
+            : Effect.fail(kind.sourceLost(eventOverflow(how, record.diagnostics())))
         }
         if (Cause.isDone(failure)) {
           // Its target ended normally, which a wait still fails on; or its scope closed, which interrupts it
@@ -593,7 +613,7 @@ export const next = <A, B, PE, PR, DE = never>(
         return Effect.fail(failure)
       })
     )
-    const complete = (exit: Exit.Exit<B, PE | DE | Target.TargetGone | Deadline.Timeout>) => {
+    const complete = (exit: Exit.Exit<B, PE | DE | LE | Target.TargetGone | Deadline.Timeout>) => {
       commit(exit, false)
       return Scope.close(lifetime, Exit.void)
     }
@@ -625,7 +645,7 @@ export const next = <A, B, PE, PR, DE = never>(
  * a module that buffers it again, whose consumer pulls through `readEnd`.
  */
 export const unreadStream = <A, B, PE, PR, DE = never>(
-  kind: Kind<A, B>,
+  kind: Kind<A, B, unknown>,
   channel: Channel<A>,
   accepts: (entry: Entry<A>) => boolean,
   where: Subscription.Where<B, PE, PR> | undefined,
@@ -660,7 +680,7 @@ export const unreadStream = <A, B, PE, PR, DE = never>(
  * `EventOverflow` when its consumer falls more than `Subscription.Capacity` events behind.
  */
 export const stream = <A, B, PE, PR, DE = never>(
-  kind: Kind<A, B>,
+  kind: Kind<A, B, unknown>,
   channel: Channel<A>,
   accepts: (entry: Entry<A>) => boolean,
   where: Subscription.Where<B, PE, PR> | undefined,
@@ -685,7 +705,7 @@ const sinceNavigation = (entry: Entry<unknown>) => entry.navigated === undefined
  * what may have come after it: none, when every dropped entry is known to have come before.
  */
 export const history = <A, B>(
-  kind: Kind<A, B>,
+  kind: Kind<A, B, unknown>,
   channel: Channel<A>,
   accepts: (entry: Entry<A>) => boolean,
   options?: { readonly sinceNavigation?: boolean | undefined } | undefined

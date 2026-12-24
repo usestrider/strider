@@ -206,6 +206,7 @@ describe("an event wait's TargetGone", () => {
       const events = channel()
       const own = new Subscription.EventOverflow({
         bound: 1,
+        lostBy: "consumer",
         at: now(),
         diagnostics: yield* Operation.currentDiagnostics
       })
@@ -315,7 +316,8 @@ describe("an observation whose source lost events", () => {
       const second = yield* inOperation("Read again", Effect.flip(subscribed.value))
       const error = lostBySource(first.value)
       assert.strictEqual(second.value, first.value)
-      assert.strictEqual(error.diagnostics.operationId, after(subscribed.id))
+      // `NetworkConnection.next` is an operation, and its wait another
+      assert.strictEqual(error.diagnostics.operationId, after(after(subscribed.id)))
       assert.notStrictEqual(error.diagnostics.operationId, producer.id)
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 

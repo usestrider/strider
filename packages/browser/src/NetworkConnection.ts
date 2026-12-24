@@ -285,7 +285,7 @@ export const next = <PE = never, PR = never>(
   filter?: Filter | undefined,
   where?: Subscription.Where<NetworkConnection, PE, PR> | undefined
 ): Effect.Effect<
-  Effect.Effect<NetworkConnection, PE | Target.TargetGone | Deadline.Timeout>,
+  Effect.Effect<NetworkConnection, PE | Subscription.EventOverflow | Target.TargetGone | Deadline.Timeout>,
   Subscription.SubscriptionError,
   Scope.Scope | PR
 > => NetworkConnectionImpl.next(target, filter, where)
