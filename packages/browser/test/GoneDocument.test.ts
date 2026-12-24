@@ -65,8 +65,8 @@ const harness = Effect.fnUntraced(function*() {
                 )
               )
             }),
-          evaluate: (realm, call) =>
-            Effect.suspend(() => {
+          evaluate: (realm, call): Effect.Effect<Adapter.RemoteResult, Adapter.AdapterError> =>
+            Effect.suspend((): Effect.Effect<Adapter.RemoteResult, Adapter.AdapterError> => {
               if (call.functionDeclaration === Engine.install) {
                 return Effect.succeed({ _tag: "Value", value: { type: "string", value: "installed" } } as const)
               }
@@ -219,10 +219,10 @@ const loops: ReadonlyArray<Loop> = [
     name: "insertText",
     frame: (h) => h.page.id,
     run: (h) =>
-      Effect.gen(function*() {
-        const record = yield* Operation.record
-        return yield* Runtime.insertText(h.runtime, h.entry, "new", false, record.id)
-      }).pipe(Operation.named("test.insert"))
+      Operation.record.pipe(
+        Effect.flatMap((record) => Runtime.insertText(h.runtime, h.entry, "new", false, record.id)),
+        Operation.named("test.insert")
+      )
   },
   {
     name: "frame.evaluate",
