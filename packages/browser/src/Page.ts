@@ -1323,7 +1323,8 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
     options?: ScreenshotOptions | undefined
   ): Effect.Effect<Uint8Array, PageError | Target.TargetGone | Deadline.Timeout>
   /**
-   * The page printed as PDF. `Unsupported` on WebKit, which has no print-to-PDF (`pdf`).
+   * The page printed as PDF. `Unsupported` on WebKit, which has no print-to-PDF (`pdf`). On Chromium, prints of one
+   * page run one at a time, so a print waits, within its deadline, for the one before it.
    *
    * **Example** (Saving an invoice as an A4 PDF)
    *
@@ -1346,7 +1347,8 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
   /**
    * The page printed as PDF, as a stream of its bytes, for a document too large to hold in memory at once. It takes
    * `pdf`'s options. The print runs under the deadline in force; the chunks are read as the stream is pulled, and
-   * what the browser holds of the document is released when the stream ends, fails, or is interrupted.
+   * what the browser holds of the document is released when the stream ends, fails, or is interrupted. On Chromium,
+   * prints of one page run one at a time, `pdf`'s included.
    * `Unsupported` on WebKit, which has no print-to-PDF (`pdf`).
    *
    * **Gotchas**

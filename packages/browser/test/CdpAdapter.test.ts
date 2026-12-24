@@ -45,6 +45,7 @@ import * as Har from "../src/internal/har.ts"
 import * as HeaderFields from "../src/internal/headerFields.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Readable from "../src/internal/readable.ts"
+import type * as Page from "../src/Page.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import captured from "./fixtures/redirect-extra-info.ts"
 import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
@@ -3031,7 +3032,7 @@ const sentHeaders = Effect.fnUntraced(
     holdStop = false,
     blockStop = false,
     blockStart = false,
-    pdf: { holdPrint?: boolean; holdRead?: boolean } = {},
+    pdf: { holdPrint?: boolean; holdRead?: boolean; holdClose?: boolean } = {},
     responseBodyError?: { readonly code: number; readonly message: string }
   ) {
     const browser = yield* makeBrowser
@@ -3084,6 +3085,7 @@ const sentHeaders = Effect.fnUntraced(
           if (holdStop) continue
         }
         if (holdStart && command.method === "Page.startScreencast") continue
+        if (command.method === "IO.close" && pdf.holdClose) continue
         if (command.method === "Page.printToPDF" || command.method === "IO.read") {
           yield* Queue.offer(pdfWork, command)
           if (command.method === "Page.printToPDF" ? pdf.holdPrint : pdf.holdRead) continue
@@ -3295,6 +3297,197 @@ describe("Chromium PDF printing", () => {
       yield* h.barrier
       assert.deepStrictEqual(h.pdfCloseDeadlines, [Option.none()])
     }).pipe(onTestClock))
+
+  const held = sentHeaders(false, false, false, false, false, { holdPrint: true })
+  const sentPrints = (commands: ReadonlyArray<Sent>) =>
+    commands.filter((command) => command.method === "Page.printToPDF").length
+  const nextPrint = (work: Queue.Queue<Sent>): Effect.Effect<Sent> =>
+    Effect.flatMap(
+      Queue.take(work),
+      (command) => command.method === "Page.printToPDF" ? Effect.succeed(command) : nextPrint(work)
+    )
+  const printed = (command: Sent, stream = "pdf-1") => ({
+    id: command.id,
+    sessionId: command.sessionId,
+    result: command.params?.transferMode === "ReturnAsStream" ? { data: "", stream } : { data: "JVBERi0=" }
+  })
+  const prints = {
+    pdf: (page: Page.Page) => Effect.asVoid(page.pdf({ waitForFonts: false })),
+    pdfStream: (page: Page.Page) => Stream.runDrain(page.pdfStream({ waitForFonts: false }))
+  }
+  const names = Object.keys(prints) as Array<keyof typeof prints>
+
+  for (const first of names) {
+    for (const second of names) {
+      it.effect(`sends a ${second} print only once the ${first} print before it is answered`, () =>
+        Effect.gen(function*() {
+          const h = yield* held
+          const page = yield* h.page.control
+          const one = yield* Effect.forkScoped(prints[first](page))
+          const print = yield* nextPrint(h.pdfWork)
+          const two = yield* Effect.forkScoped(prints[second](page))
+          yield* h.barrier
+          assert.strictEqual(sentPrints(h.commands), 1)
+          yield* h.browser.receive(printed(print))
+          yield* Fiber.join(one)
+          yield* h.browser.receive(printed(yield* nextPrint(h.pdfWork)))
+          yield* Fiber.join(two)
+        }).pipe(onTestClock))
+    }
+  }
+
+  for (const ending of ["timed out", "was interrupted"] as const) {
+    it.effect(`holds the next print until the print of a caller that ${ending} is answered`, () =>
+      Effect.gen(function*() {
+        const h = yield* held
+        const page = yield* h.page.control
+        const one = yield* Effect.forkScoped(Effect.exit(prints.pdfStream(page).pipe(Deadline.within("1 second"))))
+        const print = yield* nextPrint(h.pdfWork)
+        const two = yield* Effect.forkScoped(prints.pdf(page))
+        if (ending === "timed out") {
+          yield* TestClock.adjust("1 second")
+          assert.isTrue(Exit.isFailure(yield* Fiber.join(one)))
+        } else {
+          yield* Fiber.interrupt(one)
+        }
+        yield* h.barrier
+        assert.strictEqual(sentPrints(h.commands), 1)
+        yield* h.browser.receive(printed(print, "late-pdf"))
+        yield* h.browser.receive(printed(yield* nextPrint(h.pdfWork)))
+        yield* Fiber.join(two)
+        yield* h.barrier
+        assert.deepStrictEqual(
+          h.commands.filter((command) => command.method === "IO.close").map((command) => command.params?.handle),
+          ["late-pdf"]
+        )
+      }).pipe(onTestClock))
+  }
+
+  it.effect("sends the next print while Chromium closes an abandoned print's stream", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(false, false, false, false, false, { holdPrint: true, holdClose: true })
+      const page = yield* h.page.control
+      const one = yield* Effect.forkScoped(prints.pdfStream(page))
+      const print = yield* nextPrint(h.pdfWork)
+      yield* Fiber.interrupt(one)
+      const two = yield* Effect.forkScoped(prints.pdf(page))
+      yield* h.barrier
+      assert.strictEqual(sentPrints(h.commands), 1)
+      yield* h.browser.receive(printed(print, "abandoned"))
+      yield* h.barrier
+      yield* TestClock.adjust("0 millis")
+      const closes = h.commands.filter((command) => command.method === "IO.close")
+      assert.deepStrictEqual(closes.map((command) => command.params?.handle), ["abandoned"])
+      const sentBeforeCloseReply = sentPrints(h.commands)
+      yield* h.browser.receive({ id: closes[0]!.id, sessionId: closes[0]!.sessionId, result: {} })
+      yield* h.browser.receive(printed(yield* nextPrint(h.pdfWork)))
+      yield* Fiber.join(two)
+      assert.strictEqual(sentBeforeCloseReply, 2)
+    }).pipe(onTestClock))
+
+  // The protocol client times its replies on the live clock, so these set a short command timeout
+  it.effect("sends the next print once a print that is never answered runs out of time", () =>
+    Effect.gen(function*() {
+      const h = yield* held
+      const page = yield* h.page.control
+      const one = yield* Effect.forkScoped(Effect.exit(
+        prints.pdf(page).pipe(Deadline.within("100 millis"), Protocol.withCommandTimeout("500 millis"))
+      ))
+      yield* nextPrint(h.pdfWork)
+      const two = yield* Effect.forkScoped(prints.pdf(page))
+      yield* TestClock.adjust("100 millis")
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(one)))
+      assert.strictEqual(sentPrints(h.commands), 1)
+      yield* h.browser.receive(printed(yield* nextPrint(h.pdfWork)))
+      yield* Fiber.join(two)
+    }).pipe(onTestClock))
+
+  it.effect("waits for a print past the command timeout where its deadline is later", () =>
+    Effect.gen(function*() {
+      const h = yield* held
+      const page = yield* h.page.control
+      const one = yield* Effect.forkScoped(
+        page.pdf({ waitForFonts: false }).pipe(
+          Deadline.within("2 minutes"),
+          Protocol.withCommandTimeout("100 millis")
+        )
+      )
+      const print = yield* nextPrint(h.pdfWork)
+      yield* BrowserClock.onLive(Effect.sleep("400 millis"))
+      yield* h.browser.receive(printed(print))
+      assert.strictEqual(new TextDecoder().decode(yield* Fiber.join(one)), "%PDF-")
+    }).pipe(onTestClock))
+
+  it.effect("fails a queued print as Gone when the page closes, without sending it", () =>
+    Effect.gen(function*() {
+      const h = yield* held
+      const page = yield* h.page.control
+      const one = yield* Effect.forkScoped(Effect.flip(prints.pdf(page)))
+      yield* nextPrint(h.pdfWork)
+      const two = yield* Effect.forkScoped(Effect.flip(prints.pdf(page)))
+      yield* h.barrier
+      yield* h.browser.receive({
+        method: "Target.detachedFromTarget",
+        params: { sessionId: "S1", targetId: "76F3487A52CF4F79FE4AD28961E44D32" }
+      })
+      assert.strictEqual((yield* Fiber.join(one))._tag, "TargetGone")
+      assert.strictEqual((yield* Fiber.join(two))._tag, "TargetGone")
+      assert.strictEqual(sentPrints(h.commands), 1)
+    }).pipe(onTestClock))
+
+  it.effect("sends nothing for a print interrupted while it is queued, and lets the next one go", () =>
+    Effect.gen(function*() {
+      const h = yield* held
+      const page = yield* h.page.control
+      const one = yield* Effect.forkScoped(prints.pdf(page))
+      const print = yield* nextPrint(h.pdfWork)
+      const two = yield* Effect.forkScoped(prints.pdf(page))
+      yield* h.barrier
+      yield* Fiber.interrupt(two)
+      yield* h.browser.receive(printed(print))
+      yield* Fiber.join(one)
+      const three = yield* Effect.forkScoped(prints.pdf(page))
+      yield* h.browser.receive(printed(yield* nextPrint(h.pdfWork)))
+      yield* Fiber.join(three)
+      assert.strictEqual(sentPrints(h.commands), 2)
+    }).pipe(onTestClock))
+
+  // Sent from a fiber that outlives its caller, with the caller's settings all the same
+  for (
+    const [operation, method] of [
+      ["Page.pdf", "Page.printToPDF"],
+      ["Page.pdfStream", "Page.printToPDF"],
+      ["Page.screenshot", "Page.captureScreenshot"]
+    ] as const
+  ) {
+    it.effect(`traces the ${method} that ${operation} sends under its span`, () =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders()
+        const page = yield* h.page.control
+        const spans: Array<Tracer.NativeSpan> = []
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options)
+            spans.push(span)
+            return span
+          }
+        })
+        const call = operation === "Page.pdf"
+          ? prints.pdf(page)
+          : operation === "Page.pdfStream"
+          ? prints.pdfStream(page)
+          : Effect.asVoid(page.screenshot({ caret: "initial" }))
+        const fiber = yield* Effect.forkScoped(
+          call.pipe(Effect.provideService(Browser.TraceProtocolCommands, true), Effect.withTracer(tracer))
+        )
+        if (operation === "Page.screenshot") yield* replyCapture(h.browser, yield* Queue.take(h.captures))
+        yield* Fiber.join(fiber)
+        const parents = spans.filter((span) => span.name === method).map((span) =>
+          Option.getOrUndefined(Option.map(span.parent, (parent) => parent._tag === "Span" ? parent.name : undefined))
+        )
+        assert.deepStrictEqual(parents, [operation])
+      }).pipe(onTestClock))
+  }
 
   for (const ending of ["failure", "interruption"] as const) {
     it.effect(`closes a PDF handle after a read ${ending}`, () =>
@@ -4693,6 +4886,26 @@ describe("Chromium capture document replacement", () => {
         assert.deepStrictEqual(Array.from(yield* Fiber.join(second)), [0])
       })
     ).pipe(onTestClock))
+
+  // Inside an operation its deadline takes the command timeout's place, and the capture keeps the connection's
+  it.effect("waits for a capture past a short command timeout set around the screenshot", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const page = yield* h.page.control
+      const first = yield* Effect.forkScoped(
+        page.screenshot({ caret: "initial" }).pipe(Protocol.withCommandTimeout("100 millis"))
+      )
+      const command = yield* Queue.take(h.captures)
+      const second = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
+      // The protocol client times its replies on the live clock
+      yield* BrowserClock.onLive(Effect.sleep("400 millis"))
+      yield* h.barrier
+      assert.strictEqual(yield* Queue.size(h.captures), 0, "the first capture has not replied")
+      yield* replyCapture(h.browser, command)
+      assert.deepStrictEqual(Array.from(yield* Fiber.join(first)), [0])
+      yield* replyCapture(h.browser, yield* Queue.take(h.captures))
+      assert.deepStrictEqual(Array.from(yield* Fiber.join(second)), [0])
+    }).pipe(onTestClock))
 
   for (const preparation of ["native", "layout", "element"] as const) {
     it.effect(`fails promptly during ${preparation} capture preparation or dispatch`, () =>

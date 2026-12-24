@@ -2,6 +2,7 @@
 import * as fs from "node:fs"
 import * as path from "node:path"
 import type { Reporter, TestCase, TestModule, TestSpecification } from "vitest/node"
+import type { Tally } from "./hostSamples.ts"
 
 type Outcome = ReturnType<TestCase["result"]>["state"]
 interface CaseTiming {
@@ -23,8 +24,24 @@ interface FileTiming {
   readonly collectionStatus: "not-collected" | "failed" | "collected"
   readonly caseCount: number | null
   readonly errors: ReadonlyArray<string>
+  /** Set for a file that had a case slow enough to be sampled. */
+  readonly machineSamples?: Tally | undefined
   readonly tests: ReadonlyArray<CaseTiming>
 }
+const sumSamples = (files: ReadonlyArray<FileTiming>): Tally => {
+  const sum: Tally = { samples: 0, totalMs: 0, longestMs: 0, unreadable: {} }
+  for (const { machineSamples } of files) {
+    if (machineSamples === undefined) continue
+    sum.samples += machineSamples.samples
+    sum.totalMs += machineSamples.totalMs
+    sum.longestMs = Math.max(sum.longestMs, machineSamples.longestMs)
+    for (const [file, count] of Object.entries(machineSamples.unreadable)) {
+      sum.unreadable[file] = (sum.unreadable[file] ?? 0) + count
+    }
+  }
+  return sum
+}
+
 // Hook errors may belong to a nested suite rather than the module itself.
 const fileErrors = (module: TestModule) =>
   [module, ...module.children.allSuites()].flatMap((suite) =>
@@ -94,6 +111,7 @@ export default class TimingReporter implements Reporter {
       counts,
       groups,
       unhandledErrors,
+      machineSamples: sumSamples(files),
       files
     }
     const temporary = path.join(this.directory, "timings.json.tmp")
@@ -141,6 +159,7 @@ export default class TimingReporter implements Reporter {
       collectionStatus,
       caseCount: collected ? tests.length : null,
       errors: fileErrors(module),
+      machineSamples: (module.meta() as { machineSamples?: Tally }).machineSamples,
       tests
     }
   }
@@ -194,6 +213,13 @@ export default class TimingReporter implements Reporter {
         } measured case time (excludes shared hooks/startup)`
       )
     }
+    const { samples, totalMs, longestMs, unreadable } = report.machineSamples
+    const milliseconds = (ms: number) => `${ms.toFixed(1)} ms`
+    console.log(
+      `Machine samples: ${samples}; ${milliseconds(samples === 0 ? 0 : totalMs / samples)} mean, ${
+        milliseconds(longestMs)
+      } longest, ${milliseconds(totalMs)} total; unreadable: ${JSON.stringify(unreadable)}`
+    )
     for (const file of report.files.filter((file) => file.outcome === "failed")) {
       console.log(`Failed file (${file.collectionStatus}): ${file.file}`)
       for (const message of file.errors) console.log(`  ${message}`)

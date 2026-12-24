@@ -339,6 +339,11 @@ export interface PageEntry {
    */
   captureLock?: Semaphore.Semaphore | undefined
   /**
+   * One print of the page at a time, since Chromium leaves a print unanswered when another is sent to the page before
+   * its answer: taken once its fonts have loaded, and once sent, held until the print settles.
+   */
+  printLock?: Semaphore.Semaphore | undefined
+  /**
    * The width and height each `window.open` called from the page or any of its frames asked for with both given,
    * oldest first. `Page.windowOpen` arrives on the page's session or on an out-of-process iframe's session, names no
    * popup, and arrives for a call the browser blocks too, so the owning `PageEntry` holds the queue for the page and
