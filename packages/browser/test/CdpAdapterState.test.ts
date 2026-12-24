@@ -2438,6 +2438,113 @@ describe("CDP crash session cleanup", () => {
       }).pipe(Effect.scoped))
   }
 
+  const routeBrowser = Effect.fnUntraced(function*() {
+    const browser = yield* makeBrowser
+    const wire = { ...session, start: () => Effect.succeed(Effect.never) } as ProtocolClient.Session
+    const fixture = yield* withPage(wire)
+    const { page, target } = fixture
+    const handlers = Targets.register(Kit.handlers<State.Event>())
+    let state!: State.State
+    const clock = yield* Clock.Clock
+    const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+      replyClock: clock,
+      fold: (control) => {
+        state = { ...fixture.state, control, root: () => client.root }
+        return {
+          events: handlers.events,
+          apply: (_session, method, params, received) =>
+            Effect.suspend(() => {
+              handlers.apply(method, params, { state, target: undefined, received })
+              return state.buffer.flush
+            }),
+          lost: () => Effect.void,
+          ended: () => Effect.void
+        }
+      }
+    })
+    Object.assign(target, { page })
+    return { browser, clock, handlers, page, state, target, wire }
+  })
+
+  for (const outcome of ["refused", "accepted"] as const) {
+    it.effect(`keeps a replacement iframe's pending route session when the old attach is ${outcome}`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const { browser, handlers, page, state, target: parent } = yield* routeBrowser()
+          const info = {
+            targetId: "child",
+            parentFrameId: "T1",
+            type: "iframe",
+            url: "https://child.test/",
+            title: "",
+            attached: true
+          }
+          const attach = Effect.fnUntraced(function*(key: string) {
+            const child = {
+              ...session,
+              key: key as Protocol.SessionKey,
+              start: () => Effect.succeed(Effect.never)
+            } as ProtocolClient.Session
+            handlers.apply("Target.attachedToTarget", { sessionId: key, targetInfo: info, waitingForDebugger: false }, {
+              state: { ...state, control: { ...state.control, session: () => child, sync: () => {} } },
+              target: parent,
+              received: 1
+            })
+            const target = state.targets.get(child)!
+            target.configured = true
+            Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
+            Navigation.register(Kit.handlers<State.Event>()).apply("Page.frameStartedNavigating", {
+              frameId: "child",
+              loaderId: key,
+              url: "https://child.test/next",
+              navigationType: "differentDocument"
+            }, { state, target, received: 2 })
+            yield* state.buffer.flush
+            yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+              _tag: "Intercept",
+              patterns: [`https://child.test/${key}`],
+              phases: ["request"]
+            }).pipe(Effect.forkScoped)
+            yield* drain
+            assert.strictEqual(yield* browser.pending, 1)
+            const command = yield* browser.next
+            assert.strictEqual(command.method, "Target.attachToTarget")
+            return { child, command }
+          })
+          const first = yield* attach("first")
+          Targets.ended(state, first.child, new Protocol.SessionEnded({ why: "detached" }))
+          yield* state.buffer.flush
+          const second = yield* attach("second")
+          if (outcome === "refused") {
+            yield* browser.receive({
+              id: first.command.id,
+              error: { code: -32602, message: "No target with given id found" }
+            })
+          } else {
+            yield* browser.receive({
+              method: "Target.attachedToTarget",
+              params: { sessionId: "oldSide", targetInfo: info, waitingForDebugger: false }
+            })
+            yield* browser.receive({ id: first.command.id, result: { sessionId: "oldSide" } })
+          }
+          yield* drain
+          yield* browser.receive({
+            method: "Target.attachedToTarget",
+            params: { sessionId: "newSide", targetInfo: info, waitingForDebugger: false }
+          })
+          yield* browser.receive({ id: second.command.id, result: { sessionId: "newSide" } })
+          yield* drain
+          const owner = state.targetsById.get("child")?.session.key
+          const pending = state.sidesAttaching.size
+          yield* browser.lose("test finished")
+          yield* drain
+          Targets.ended(state, second.child, new Protocol.SessionEnded({ why: "detached" }))
+          assert.strictEqual(owner, second.child.key)
+          assert.strictEqual(pending, 0)
+        })
+      ).pipe(Effect.scoped))
+  }
+
   for (const ending of ["refusal", "late", "concurrent"] as const) {
     it.effect(
       ending === "refusal"
@@ -2446,30 +2553,7 @@ describe("CDP crash session cleanup", () => {
       () =>
         withProtocolScheduler((drain) =>
           Effect.gen(function*() {
-            const browser = yield* makeBrowser
-            const wire = { ...session, start: () => Effect.succeed(Effect.never) } as ProtocolClient.Session
-            const fixture = yield* withPage(wire)
-            const { page, target } = fixture
-            const handlers = Targets.register(Kit.handlers<State.Event>())
-            let state!: State.State
-            const clock = yield* Clock.Clock
-            const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
-              replyClock: clock,
-              fold: (control) => {
-                state = { ...fixture.state, control, root: () => client.root }
-                return {
-                  events: handlers.events,
-                  apply: (_session, method, params, received) =>
-                    Effect.suspend(() => {
-                      handlers.apply(method, params, { state, target: undefined, received })
-                      return state.buffer.flush
-                    }),
-                  lost: () => Effect.void,
-                  ended: () => Effect.void
-                }
-              }
-            })
-            Object.assign(target, { page })
+            const { browser, clock, page, state, target, wire } = yield* routeBrowser()
             state.targets.set(wire, target)
             Navigation.register(Kit.handlers<State.Event>()).apply("Page.frameStartedNavigating", {
               frameId: "T1",
