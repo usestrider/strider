@@ -3189,11 +3189,11 @@ The documents the target shows are not other documents. Where the point a gestur
 `frame`, `object`, or `embed` that is the target or inside it, the browser delivers the press to the document that
 element holds, so no guard is armed there or in the frames nested in it. They hold a witness instead, which stops
 nothing and notes a press that lands: without one, nothing records that a press arrived, and a later press stopped in
-another document would send the whole gesture again. A press a witness saw is never replayed. The frame is asked for
-only then. Where the browser can't name the frame the element holds, every child frame of the target's document holds
-a witness for that gesture: a missing guard is better than an action that can never complete. Rejected: leaving out
-every frame inside the target's subtree, which would let a second iframe there that moves under the pointer take the
-press.
+another document would send the whole gesture again. A press a witness saw completes the action, whatever any guard
+stopped, and is never replayed. The frame is asked for only then. Where the browser can't name the frame the element
+holds, every child frame of the target's document holds a witness for that gesture: a missing guard is better than an
+action that can never complete. Rejected: leaving out every frame inside the target's subtree, which would let a
+second iframe there that moves under the pointer take the press.
 
 Both kinds of guard survive `document.open()`, which removes every listener on the window: each observes its document's
 children and adds its listeners again when they are replaced, which happens before the browser can deliver another

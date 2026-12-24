@@ -16,7 +16,7 @@
  * element always is), and every other live, non-navigating document on the page carries a lightweight stray-document
  * guard that stops any trusted gesture-start event (`pointerdown`, `mousedown`, `touchstart`) landing there instead,
  * except the frames the target itself shows where the gesture starts, which carry a witness that only notes it.
- * If either guard stops the gesture before the target document accepts it, the page never sees it and the action
+ * If either guard stops the gesture before the target document accepts it or a witness sees a press, the page never sees it and the action
  * checks again. With `receivesPointer` off, nothing is armed, and the input lands on whatever is at the point.
  */
 import * as Cause from "effect/Cause"
@@ -2830,11 +2830,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * `None`. Target disarm (with Chromium's `GuardDecided` binding authoritative once resolved) and stray disarms run
    * in parallel; every non-navigating stray document's disarm settles before releasing `page.input` (and any still in
    * flight on interruption are held via `page.inputGuard`), while navigating ones finish detached in `model.scope`.
-   * Verdict precedence: if the target guard blocked, retry; else if the target guard decided (accepted the first
-   * trusted event, e.g. click 1 of `dblclick` or a `tap` whose handler removed its iframe), return `None`; else retry
-   * if any stray document reported a block (without waiting on the target's disarm if `sourceFrame` has or starts a
-   * pending navigation). No decision and no block returns `None`: the guards survive `document.open()`, and the events
-   * they still don't see, on the browser's own media controls or behind a page's earlier listener, may have arrived.
+   * Verdict precedence: if a witness saw a press, return `None`, whatever any guard stopped; else if the target guard
+   * blocked, retry; else if the target guard decided (accepted the first trusted event, e.g. click 1 of `dblclick` or
+   * a `tap` whose handler removed its iframe), return `None`; else retry if any stray document reported a block
+   * (without waiting on the target's disarm if `sourceFrame` has or starts a pending navigation). No decision and no
+   * block returns `None`: the guards survive `document.open()`, and the events they still don't see, on the browser's
+   * own media controls or behind a page's earlier listener, may have arrived.
    */
   private disarmSent(
     document: Target.DocumentId,
