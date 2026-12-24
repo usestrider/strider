@@ -2514,9 +2514,16 @@ export const strayPointerGuardArm = `function(scope, seq) {
     if (out.length > 180) out = out.slice(0, 180);
     return out + " (in another document)";
   };
+  const listenAll = () => {
+    for (const type of GUARDED) window.addEventListener(type, handler, true);
+  };
+  // document.open() removes the window's listeners. It replaces the document's children too, so this runs before the
+  // browser can deliver another event; adding a listener that is still there does nothing
+  const replaced = new (kept?.MutationObserver ?? MutationObserver)(listenAll);
   const entry = {
     blocked: null,
     remove: () => {
+      replaced.disconnect();
       for (const type of GUARDED) window.removeEventListener(type, handler, true);
     }
   };
@@ -2530,7 +2537,8 @@ export const strayPointerGuardArm = `function(scope, seq) {
     event.preventDefault();
     event.stopImmediatePropagation();
   };
-  for (const type of GUARDED) window.addEventListener(type, handler, true);
+  listenAll();
+  replaced.observe(document, { childList: true });
   state.active.set(seq, entry);
 }`
 

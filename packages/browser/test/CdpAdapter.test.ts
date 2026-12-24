@@ -1726,6 +1726,103 @@ describe("CDP paused page initialization", () => {
     )
   }
 
+  it.effect("commits a paused popup's document when a setup reply follows the resume's reply and the commit", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const resumeSent = yield* Deferred.make<void>()
+      const setup: Array<Sent> = []
+      const facts: Array<Adapter.Fact> = []
+      const reply = (command: Sent) =>
+        browser.receive({
+          id: command.id,
+          sessionId: command.sessionId,
+          result: command.method === "Browser.getVersion"
+            ? {
+              protocolVersion: "1.3",
+              product: "Chrome/155.0.8059.79",
+              revision: "test",
+              userAgent: "HeadlessChrome",
+              jsVersion: "test"
+            }
+            : command.method === "Target.getBrowserContexts"
+            ? { browserContextIds: [] }
+            : command.method === "Page.getFrameTree"
+            ? {
+              frameTree: {
+                frame: { id: "T1", loaderId: "initial", url: "", securityOrigin: "://", mimeType: "text/html" }
+              }
+            }
+            : {}
+        })
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          if (command.sessionId !== "S1") {
+            yield* reply(command)
+            continue
+          }
+          setup.push(command)
+          if (command.method === "Runtime.runIfWaitingForDebugger") yield* Deferred.succeed(resumeSent, undefined)
+        }
+      }).pipe(Effect.forkScoped)
+      const adapter = yield* CdpAdapter.connect(browser.transport, {
+        ownership: "launched",
+        sink: (fact) => Effect.sync(() => void facts.push(fact))
+      })
+      yield* adapter.declare(
+        { _tag: "UserContext", context: adapter.defaultContext },
+        { _tag: "BodyCollection", bodies: ["response"], maxBytes: 1024 }
+      )
+      yield* browser.receive({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "S1",
+          targetInfo: { targetId: "T1", type: "page", title: "", url: "", attached: true },
+          waitingForDebugger: true
+        }
+      })
+      yield* Deferred.await(resumeSent)
+      const durable = setup.find((command) => command.method === "Network.configureDurableMessages")
+      assert.isDefined(durable)
+      // One burst: every other reply, the resume's among them, then the commit, and only then the durable one's. The
+      // initial document's lifecycle events come before `Page.setLifecycleEventsEnabled`'s reply, so the resume's reply
+      // has events to wait on.
+      for (const command of setup) {
+        if (command.method === "Page.setLifecycleEventsEnabled") {
+          for (const name of ["commit", "DOMContentLoaded", "networkAlmostIdle", "networkIdle"]) {
+            yield* browser.receive({
+              method: "Page.lifecycleEvent",
+              sessionId: "S1",
+              params: { frameId: "T1", loaderId: "initial", name, timestamp: 1 }
+            })
+          }
+        }
+        if (command !== durable) yield* reply(command)
+      }
+      yield* browser.receive({
+        method: "Page.frameNavigated",
+        sessionId: "S1",
+        params: {
+          frame: {
+            id: "T1",
+            loaderId: "popup",
+            url: "https://popup.test/",
+            securityOrigin: "https://popup.test",
+            mimeType: "text/html"
+          },
+          type: "Navigation"
+        }
+      })
+      yield* reply(durable)
+      yield* browser.delivered
+      for (let i = 0; i < 100; i++) yield* Effect.yieldNow
+      assert.isTrue(
+        facts.some((fact) => fact._tag === "DocumentCommitted" && fact.url === "https://popup.test/"),
+        "the popup's commit must reach the model"
+      )
+      yield* browser.lose("test complete")
+    }).pipe(Effect.scoped))
+
   it.effect("holds a paused page's script permit until the gate's identifiers arrive", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser

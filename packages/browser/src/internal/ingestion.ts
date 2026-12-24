@@ -330,14 +330,15 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         return Deferred.await(done)
       })
 
+    // Waking a waiter runs it at once, and it may start waiting again. The waiters that stay are stored before anyone
+    // is woken, so a wait added then joins the stored list rather than one about to be replaced.
     const handle = (through: number): void => {
       handled = through
       if (catchUps.length === 0) return
-      catchUps = catchUps.filter((catchUp) => {
-        if (catchUp.through > handled) return true
-        Deferred.doneUnsafe(catchUp.done, Effect.void)
-        return false
-      })
+      const ready = catchUps.filter((catchUp) => catchUp.through <= handled)
+      if (ready.length === 0) return
+      catchUps = catchUps.filter((catchUp) => catchUp.through > handled)
+      for (const catchUp of ready) Deferred.doneUnsafe(catchUp.done, Effect.void)
     }
 
     const settle = (ingest: Ingest) => {
@@ -402,11 +403,11 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
     const advance = (ingest: Ingest, through: number): void => {
       if (through > ingest.processed) ingest.processed = through
       if (ingest.drains.length === 0) return
-      ingest.drains = ingest.drains.filter((drain) => {
-        if (drain.target > ingest.processed) return true
-        Deferred.doneUnsafe(drain.done, Effect.void)
-        return false
-      })
+      const ready = ingest.drains.filter((drain) => drain.target <= ingest.processed)
+      if (ready.length === 0) return
+      // Stored before anyone is woken, as in `handle`: a woken waiter may drain again at once
+      ingest.drains = ingest.drains.filter((drain) => drain.target > ingest.processed)
+      for (const drain of ready) Deferred.doneUnsafe(drain.done, Effect.void)
     }
 
     const subscribersOf = function*(event: QueuedEvent): Generator<Subscriber> {
