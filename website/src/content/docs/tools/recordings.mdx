@@ -18,9 +18,7 @@ file chooser handler's decision is the exception: it opens a top-level span of i
 inside it.
 
 A span carries its operation's id as `browser.operation.id`, which is the
-[`operationId` of its failures](/docs/errors). Event waits, `waitFor`, calls refused before they start, such as
-`page.goto` with an invalid URL, a route handler's own run, and a connection's protocol handshake under a
-`layerConnect` open no span.
+[`operationId` of its failures](/docs/errors#diagnostics). Some operations open no span.
 
 ```ts
 import { NodeHttpClient } from "@effect/platform-node"

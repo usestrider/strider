@@ -724,8 +724,8 @@ const namedCaller = (error: Error | undefined): (() => string | undefined) | und
 
 /**
  * Runs `self` as an operation: mints its id, which its span carries, opens its span, reads its deadline once, and
- * gives everything inside that deadline and a record. Inside another operation, it is a step of it. A `Timeout` that leaves it is its own: one
- * a step ran out with becomes the operation's, with the step's phase, history and hint.
+ * gives everything inside that deadline and a record. Inside another operation, it is a step of it. A `Timeout` that
+ * leaves it is its own: one a step ran out with becomes the operation's, with the step's phase, history and hint.
  */
 const namedWith = (name: string, options: Spans.Options, fromFn: boolean) => {
   const limit = Error.stackTraceLimit

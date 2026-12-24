@@ -41,6 +41,16 @@ const toFileChooser = (chooser: Model.FileChooserEvent): FileChooser.FileChooser
   chooser.multiple ? { _tag: "Multiple" } : { _tag: "Single" }
 
 /**
+ * A record for part of a handler's decision, under the running operation's id and name. Its deadline is the one in
+ * force, which one the handler puts around a selection shortens, and it counts only what is sent through it. Outside
+ * any operation, as when a selection is kept and run later, it is a `FileChooser.handle` of its own.
+ */
+const part = Effect.flatMap(Operation.current, (running) =>
+  Option.isSome(running)
+    ? Operation.start(running.value.name, undefined, running.value.id)
+    : Operation.start("FileChooser.handle"))
+
+/**
  * Checks the files before they are chosen, so a selection the chooser can't take fails the handler: a folder by
  * path where the browser takes files only, then, against the chooser's input, a folder for an input without
  * `webkitdirectory`, or files, or more than one folder, for one with it. Where the browser didn't say which input
@@ -61,9 +71,7 @@ const fits = Effect.fnUntraced(function*(
     yield* FileInputImpl.refuseFolders(runtime, selected).pipe(Effect.mapError(refused))
   }
   if (Option.isNone(chooser.element) || (selected.length <= 1 && selected.every((kind) => kind === "Unknown"))) return
-  // The decision's own record, under its id; a selection run outside any operation gets a record here
-  const running = yield* Operation.current
-  const record = Option.isSome(running) ? running.value : yield* Operation.start("FileChooser.handle")
+  const record = yield* part
   yield* FileInputImpl.checkSelection(runtime, chooser.element.value, selected, {
     page: Option.some(page),
     at: record.budget.at,
@@ -195,8 +203,8 @@ const prepareMade = Effect.fnUntraced(function*(
   node: Adapter.NodeBinding,
   files: ReadonlyArray<FileInputImpl.TransferFile>
 ) {
-  // Part of the handler's decision: its record, deadline and id
-  const record = yield* Operation.record
+  // Part of the handler's decision, under its deadline
+  const record = yield* part
   const mapFailure = (failure: Effect.Error<ReturnType<typeof FileInputImpl.prepareMade>>) =>
     failure._tag === "Gone"
       ? failure.error
