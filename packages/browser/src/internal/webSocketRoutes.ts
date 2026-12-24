@@ -393,6 +393,15 @@ export const register = <E, R>(
             Effect.void
         )
       )
+    /**
+     * A failure naming the realm it ran in says that realm ended, which the browser may report only later: retire it
+     * now, so what reads the realm's state next finds it gone. A failure naming another target says nothing of it.
+     */
+    const retireIfGone = (realm: Target.RealmId, error: unknown) => {
+      if (Target.isTargetGone(error) && error.target._tag === "Realm" && error.target.id === realm) {
+        retire(realm, error.reason)
+      }
+    }
     const command = (
       connection: Pick<Connection, "id" | "realm" | "realmState">,
       value: Record<string, unknown>,
@@ -406,6 +415,7 @@ export const register = <E, R>(
       ).pipe(
         Effect.tapError((error) =>
           Effect.suspend(() => {
+            retireIfGone(connection.realm, error)
             const current = connections.get(`${connection.realm}:${connection.id}`)
             if (current !== undefined && !current.alive()) {
               bridge.ended(
@@ -480,12 +490,11 @@ export const register = <E, R>(
           if (Cause.hasInterruptsOnly(cause)) return Effect.void
           const gone = Option.filter(Cause.findErrorOption(cause), Target.isTargetGone)
           if (Option.isSome(gone)) {
-            return forget(
-              connection,
-              !connection.alive(),
-              connection.alive(),
-              connection.realmState.reason ?? gone.value.reason
-            )
+            retireIfGone(connection.realm, gone.value)
+            // Another target's end is the handler's failure, not this connection's
+            if (!connection.alive()) {
+              return forget(connection, true, false, connection.realmState.reason ?? gone.value.reason)
+            }
           }
           return Handlers.report("WebSocket routing handler failed; closing the connection", cause).pipe(
             Effect.andThen(terminate(connection, "routing handler failed"))

@@ -516,7 +516,10 @@ Adapter responsibilities:
   closed owner's reason (page before context)—preserving an announced realm reason over a late generic `RealmDestroyed`
   reply—even after its holder is
   released and its active map entry is removed, so ordinary realm destruction reclaims leases without reporting a
-  user-handler or bridge failure. During registration removal, a `TargetGone` reply for that exact realm retires its
+  user-handler or bridge failure. A payload fetch or a connection's command answered with `TargetGone` naming its
+  own realm retires the realm at once, before the browser reports its end. A `TargetGone` naming another target says
+  nothing of the realm: a handler that fails with one has failed as with any other error. During registration removal,
+  a `TargetGone` reply for that exact realm retires its
   connections with that close reason instead of treating removal as a normal drain; browser-shutdown teardown during
   (including while bridge or consumer scopes close) or before removal retires tracked realm states and settles
   remaining connections before clearing the registration's active realm maps, while ordinary removal on a live browser
