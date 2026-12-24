@@ -6316,8 +6316,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * own insertion, between whose events the page's edits can fall, or the editing command, which `command` sees
    * dispatch `beforeinput` itself and `dispatched` follows the one the engine dispatched. The browser's insertion is
    * known by its `beforeinput`, the trusted one with that `inputType` and data, on whatever element it arrives. An
-   * `input` counts when the last trusted `beforeinput` was that one. The command runs synchronously, so every event
-   * is its own.
+   * `input` counts once that was seen, on the same node: the page's editing command sends no `beforeinput`, and the
+   * `input` of one run from the insertion's `beforeinput` handler arrives after that event's dispatch. Two fields in
+   * one closed shadow root look like one node from the window, so an edit to the other can still pass a lost fill.
+   * The command runs synchronously, so every event is its own.
    *
    * `nothing` says that none of the text went in: the content is as it was and isn't the text already, the focus is
    * nowhere that takes text, and the page didn't cancel `beforeinput`. An `input` that counts calls `onTaken`, and only
@@ -6334,8 +6336,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   ) => {
     const before = fieldContents(target)
     const beforeInputs: Array<Event> = []
-    // The insertion's own, among them
+    // The insertion's own, among them, and the node it arrived on
     const own: Array<Event> = []
+    let ownTarget: EventTarget | undefined
     let taken = false
     let removed = false
     const canceled = (): boolean => (by === "browser" ? own : beforeInputs).some((event) => defaultPrevented(event))
@@ -6351,15 +6354,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         const { data, inputType } = event as InputEvent
         if (by !== "browser" || inputType !== "insertText" || data !== text) return
         own.push(event)
+        ownTarget = event.composedPath()[0]
         // The engine's own timer, which a page's clock can't hold
         setTimer(() => {
           if (!removed && !nothing()) onTaken?.()
         }, 0)
         return
       }
-      if (by === "browser" && (own.length === 0 || own[own.length - 1] !== beforeInputs[beforeInputs.length - 1])) {
-        return
-      }
+      if (by === "browser" && (ownTarget === undefined || event.composedPath()[0] !== ownTarget)) return
       if (canceled() || (by === "command" && fieldContents(target) === before)) return
       taken = true
       onTaken?.()
