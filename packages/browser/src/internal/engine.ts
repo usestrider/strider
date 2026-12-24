@@ -6299,6 +6299,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     const beforeInputs: Array<Event> = []
     const beforeCanceled = (): boolean => beforeInputs.some((event) => defaultPrevented(event))
+    // The elements around the target as the guard is armed: a page that handles an event may have replaced the target
+    // by the time the guard sees it
+    const around: Array<EventTarget> = []
+    for (let node = element && flatParent(element); node !== null; node = flatParent(node)) around.push(node)
     let changes: MutationObserver | undefined
     let unobserve: (() => void) | undefined
     const took = (event: Event) => {
@@ -6317,11 +6321,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const recipient = event.composedPath()[0]
       const elsewhere = ancestor ?
         (isElement(recipient) ? describe(recipient) : "another document")
-        : isElement(recipient) && element !== null &&
+        : isElement(recipient) && element !== null && !around.includes(recipient) &&
             !flatContains(recipient, element) && !flatContains(element, recipient)
         ? describe(recipient) :
         null
-      const blocked = current.blocked ?? elsewhere ?? blocker()
+      // An event an earlier listener of the page's canceled edits nothing, so where the page has since left the
+      // selection or the focus says nothing of it
+      const blocked = current.blocked ?? elsewhere ?? (defaultPrevented(event) ? null : blocker())
       if (blocked === null) {
         current.accepted = true
         if (event.type === "beforeinput") {
