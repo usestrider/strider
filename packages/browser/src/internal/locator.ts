@@ -3389,8 +3389,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   return Option.none<Ready>()
                 }
                 if (translated._tag === "NotReady") {
-                  if (translated.reason._tag !== "Covered") return notReady(translated.reason)
-                  covered ??= translated.reason
+                  const { reason } = translated
+                  // A parent's miss, covered or out of view with the inViewport check off, leaves the next candidate
+                  if (reason._tag !== "Covered" && !(reason._tag === "OutsideViewport" && reason.unscrolled === true)) {
+                    return notReady(reason)
+                  }
+                  covered ??= reason
                   continue
                 }
                 return Option.some<Ready>({
