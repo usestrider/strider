@@ -2292,7 +2292,7 @@ describe("CDP crash session cleanup", () => {
       }).pipe(Effect.scoped)
   )
 
-  for (const ending of ["reply", "interrupt"] as const) {
+  for (const ending of ["reply", "interrupt", "dialog", "iframe crash", "disable"] as const) {
     it.effect(`waits past a navigation that starts during the evaluate on a second session (${ending})`, () =>
       Effect.gen(function*() {
         const sent: Array<string> = []
@@ -2331,43 +2331,84 @@ describe("CDP crash session cleanup", () => {
               return command.method === "Target.attachToTarget" ? { sessionId: "side" } : {}
             })
         } as ProtocolClient.Session
-        const fixture = yield* withPage(pageSession)
+        const fixture = yield* withPage(ending === "iframe crash" ? session : pageSession)
         const state: State.State = {
           ...fixture.state,
           root: () => root,
           control: { ...control, received: () => side }
         }
         Object.assign(fixture.target, { page: fixture.page })
-        state.targets.set(pageSession, fixture.target)
+        let target = fixture.target
+        if (ending === "iframe crash") {
+          const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, target)
+          target = {
+            ...target,
+            kind: "iframe",
+            targetId: "child",
+            session: pageSession,
+            frame,
+            configured: true,
+            rendererChecked: Deferred.makeUnsafe()
+          }
+          Deferred.doneUnsafe(target.rendererChecked!, Effect.void)
+          frame.owner = target
+          state.targetsById.set("child", target)
+        }
+        state.targets.set(pageSession, target)
+        const routeScope = yield* Scope.make()
         const handlers = Navigation.register(Kit.handlers<State.Event>())
         const declaring = yield* Declare.declare(state, { _tag: "Page", page: fixture.page.id }, {
           _tag: "Intercept",
           patterns: ["https://page.test/*"],
           phases: ["request"]
-        }).pipe(Effect.forkScoped)
+        }).pipe(Scope.provide(routeScope), Effect.forkScoped)
         yield* Deferred.await(evaluating)
         handlers.apply("Page.frameStartedNavigating", {
-          frameId: "T1",
+          frameId: target.targetId,
           loaderId: "next",
           url: "https://page.test/next",
           navigationType: "differentDocument"
-        }, { state, target: fixture.target, received: 1 })
+        }, { state, target, received: 1 })
         yield* state.buffer.flush
         yield* Deferred.await(waiting)
-        assert.isUndefined(declaring.pollUnsafe(), "returns only once the second session's command is answered")
-        if (ending === "reply") {
-          yield* Deferred.succeed(reply, undefined)
-          yield* Fiber.join(declaring)
-        } else {
+        assert.isUndefined(declaring.pollUnsafe())
+        if (ending === "interrupt") {
           yield* Fiber.interrupt(declaring)
+        } else {
+          if (ending === "reply") {
+            yield* Deferred.succeed(reply, undefined)
+          } else if (ending === "dialog") {
+            Obligations.register(Kit.handlers<State.Event>()).apply("Page.javascriptDialogOpening", {
+              frameId: "T1",
+              url: "https://page.test/",
+              type: "alert",
+              message: "",
+              hasBrowserHandler: true
+            }, { state, target, received: 2 })
+            yield* state.buffer.flush
+          } else if (ending === "iframe crash") {
+            Targets.register(Kit.handlers<State.Event>()).apply("Inspector.targetCrashed", {}, {
+              state,
+              target,
+              received: 2
+            })
+            yield* state.buffer.flush
+          } else {
+            yield* Scope.close(routeScope, Exit.void)
+            assert.include(sent, "Fetch.disable")
+          }
+          yield* Fiber.join(declaring)
         }
-        assert.deepStrictEqual(sent.slice(0, 5), [
+        assert.deepStrictEqual(sent.slice(0, 4), [
           "Fetch.enable",
           "Runtime.evaluate",
           "Target.attachToTarget",
-          "side Target.setAutoAttach",
+          "side Target.setAutoAttach"
+        ])
+        assert.deepStrictEqual(sent.filter((method) => method === "Target.detachFromTarget"), [
           "Target.detachFromTarget"
         ])
+        yield* Scope.close(routeScope, Exit.void)
       }).pipe(Effect.scoped))
   }
 
