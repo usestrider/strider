@@ -165,6 +165,85 @@ it.effect("does not reset the default context's locale when releasing a removed 
     assert.deepStrictEqual(sent.filter((entry) => entry.method === "emulation.setLocaleOverride"), [])
   }))
 
+/** A context removed while what was declared for it is still held. */
+const removedWith = Effect.fnUntraced(function*(declaration: Adapter.Declaration) {
+  const made = yield* make()
+  const context = yield* Contexts.createUserContext(made.state, options)
+  const scope: Adapter.DeclarationScope = { _tag: "UserContext", context }
+  const lifetime = yield* Scope.make()
+  yield* Declare.declare(made.state, scope, declaration).pipe(Scope.provide(lifetime))
+  yield* Contexts.removeUserContext(made.state, context)
+  made.sent.length = 0
+  return { ...made, scope, lifetime }
+})
+
+const downloads: Adapter.Declaration = {
+  _tag: "Downloads",
+  behavior: { _tag: "Allow", directory: "/downloads" }
+}
+
+const script: Extract<Adapter.Declaration, { _tag: "InitScript" }> = {
+  _tag: "InitScript",
+  source: "globalThis.fromRemoved = true",
+  world: { _tag: "Main" },
+  phase: "user",
+  workers: false,
+  timing: "beforeAuthorScript",
+  after: []
+}
+
+it.effect("does not reset the default context's download folder when releasing a removed context's", () =>
+  Effect.gen(function*() {
+    const { lifetime, sent } = yield* removedWith(downloads)
+    yield* Scope.close(lifetime, Exit.void)
+    assert.deepStrictEqual(sent, [])
+  }))
+
+it.effect("adds no script of a removed context's to the default one at the next write", () =>
+  Effect.gen(function*() {
+    const { sent, state } = yield* removedWith(script)
+    yield* Declare.declare(state, { _tag: "Browser" }, { ...script, source: "globalThis.fromBrowser = true" })
+    const added = sent.filter((entry) => entry.method === "script.addPreloadScript")
+    assert.lengthOf(added, 1)
+    assert.isUndefined(added[0]!.params.userContexts)
+  }))
+
+it.effect("fails a declaration for a removed context as Gone, sending nothing", () =>
+  Effect.gen(function*() {
+    const { scope, sent, state } = yield* removedWith(script)
+    for (const declaration of [downloads, script, { _tag: "Challenges" } as const]) {
+      const error = yield* Effect.flip(Declare.declare(state, scope, declaration))
+      assert.strictEqual(error.reason._tag, "Gone")
+    }
+    assert.deepStrictEqual(sent, [])
+  }))
+
+it.effect("releases quietly a setting whose context goes while the reset is in flight", () =>
+  Effect.gen(function*() {
+    const { session, state } = yield* make()
+    const context = yield* Contexts.createUserContext(state, options)
+    const lifetime = yield* Scope.make()
+    yield* Declare.declare(state, { _tag: "UserContext", context }, downloads).pipe(Scope.provide(lifetime))
+    session.around = () =>
+      Effect.fail(
+        new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: "browser.setDownloadBehavior",
+            reason: "Unrecognized",
+            code: "no such user context",
+            description: "gone"
+          })
+        })
+      )
+    let unconfirmed = false
+    yield* Scope.close(lifetime, Exit.void).pipe(
+      Effect.provideService(DeclarationCleanup.Unconfirmed, () => {
+        unconfirmed = true
+      })
+    )
+    assert.isFalse(unconfirmed)
+  }))
+
 describe("BidiAdapter viewports", () => {
   it.effect("restores a page override on release when another page rejects its command", () =>
     Effect.gen(function*() {
