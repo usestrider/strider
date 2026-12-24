@@ -30,7 +30,7 @@ export interface Prepared<A, B, DE = never> {
 }
 
 /** What differs between event modules. */
-export interface Spec<T, F, A, B, DE = never> {
+export interface Spec<T, F, A, B, DE = never, LE = never> {
   /** The module's name, as its operations are: `"Popup"`. */
   readonly name: string
   /** What one event is called in a hint: `"a popup"`. */
@@ -48,12 +48,14 @@ export interface Spec<T, F, A, B, DE = never> {
     operation: string,
     forNext: boolean
   ) => Effect.Effect<Prepared<A, B, DE>, Subscription.SubscriptionError>
+  /** What `next` fails with when the source of its events lost some (`Events.Kind.sourceLost`). */
+  readonly sourceLost?: Events.Kind<A, B, LE>["sourceLost"]
   /** Span attributes of `next`, from its filter. */
   readonly attributes?: ((filter: F | undefined) => Spans.Options["attributes"]) | undefined
 }
 
 /** The three operations of an event module. */
-export interface EventModule<T, F, B, DE = never> {
+export interface EventModule<T, F, B, DE = never, LE = never> {
   readonly next: <PE = never, PR = never>(
     target: T,
     filter?: F | undefined,
@@ -61,7 +63,7 @@ export interface EventModule<T, F, B, DE = never> {
     /** Told once that the wait ended, and whether it failed. */
     ended?: ((failed: boolean) => void) | undefined
   ) => Effect.Effect<
-    Effect.Effect<B, PE | DE | Target.TargetGone | Deadline.Timeout>,
+    Effect.Effect<B, PE | DE | LE | Target.TargetGone | Deadline.Timeout>,
     Subscription.SubscriptionError,
     Scope.Scope | PR
   >
@@ -76,7 +78,7 @@ export interface EventModule<T, F, B, DE = never> {
     where?: Subscription.Where<B, PE, PR> | undefined,
     ended?: ((failed: boolean) => void) | undefined
   ) => Effect.Effect<
-    Effect.Effect<B, PE | DE | Target.TargetGone | Deadline.Timeout>,
+    Effect.Effect<B, PE | DE | LE | Target.TargetGone | Deadline.Timeout>,
     Subscription.SubscriptionError,
     Scope.Scope | PR
   >
@@ -101,7 +103,9 @@ export interface EventModule<T, F, B, DE = never> {
 }
 
 /** Makes the `next`, `stream` and `history` of an event module. */
-export const make = <T, F, A, B, DE = never>(spec: Spec<T, F, A, B, DE>): EventModule<T, F, B, DE> => {
+export const make = <T, F, A, B, DE = never, LE = never>(
+  spec: Spec<T, F, A, B, DE, LE>
+): EventModule<T, F, B, DE, LE> => {
   const prepare = (target: T, filter: F | undefined, operation: string, forNext = false) =>
     Effect.suspend(() => spec.prepare(target, filter, operation, forNext)).pipe(
       Effect.map((prepared) => ({
@@ -112,11 +116,12 @@ export const make = <T, F, A, B, DE = never>(spec: Spec<T, F, A, B, DE>): EventM
           waitingFor: forNext
             ? Events.describe(spec.noun, (preset) => spec.describe?.(filter, preset) ?? [])
             : undefined,
-          deliver: prepared.deliver
-        } satisfies Events.Kind<A, B>
+          deliver: prepared.deliver,
+          sourceLost: spec.sourceLost
+        } satisfies Events.Kind<A, B, LE>
       }))
     )
-  const nextIn: EventModule<T, F, B, DE>["nextIn"] = (operation, target, filter, where, ended) =>
+  const nextIn: EventModule<T, F, B, DE, LE>["nextIn"] = (operation, target, filter, where, ended) =>
     Effect.flatMap(
       prepare(target, filter, operation, true),
       ({ kind, prepared }) =>

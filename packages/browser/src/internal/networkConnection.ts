@@ -5,6 +5,7 @@
 import * as Effect from "effect/Effect"
 import type * as NetworkConnection from "../NetworkConnection.ts"
 import type * as Page from "../Page.ts"
+import type * as Subscription from "../Subscription.ts"
 import type * as UserContext from "../UserContext.ts"
 import * as BaseUrl from "./baseUrl.ts"
 import * as EventModule from "./eventModule.ts"
@@ -17,10 +18,14 @@ export const { history, next, stream } = EventModule.make<
   Page.ObservedPage | UserContext.ObservedUserContext,
   NetworkConnection.Filter,
   Model.ConnectionEntry,
-  NetworkConnection.NetworkConnection
+  NetworkConnection.NetworkConnection,
+  never,
+  Subscription.EventOverflow
 >({
   name: "NetworkConnection",
   noun: "a connection",
+  // A page script past its bound stops reporting, so a wait may have missed its connection
+  sourceLost: (error) => error,
   describe: (filter, preset) =>
     Filters.described([
       Filters.describeUrl(filter?.url, preset),
