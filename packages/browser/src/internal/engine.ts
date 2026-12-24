@@ -6053,7 +6053,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /**
    * Arms a guard on `element`, the pointer's recipient: the gesture's first trusted event must land in it, or the
    * gesture is stopped. Also tracks whether any trusted event reached this document (`decided`), so the host can tell
-   * an accepted gesture apart from one that landed in another document. With `verdict`, the guard also sends its
+   * an accepted gesture apart from one that landed in another document. The guard survives `document.open()`. One that
+   * saw nothing doesn't fail the action: the browser's own media controls and a page's earlier listeners can hide the
+   * events. With `verdict`, the guard also sends its
    * verdict as it decides, through the function the adapter installed in this world, which reaches the host while a
    * reply into the frame is held.
    */
@@ -6082,6 +6084,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         event.stopImmediatePropagation()
       }
     }
+    const listenAll = () => {
+      for (const type of GUARDED) listen(type, handler, true)
+    }
+    // `document.open()` removes the window's listeners. It replaces the document's children too, so this runs before
+    // the browser can deliver another event; adding a listener that is still there does nothing
+    const replaced = new MutationObserver(listenAll)
     const current: {
       readonly id: string
       readonly remove: () => void
@@ -6090,12 +6098,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     } = {
       id,
       remove: () => {
+        replaced.disconnect()
         for (const type of GUARDED) unlisten(type, handler, true)
       },
       blocked: null,
       decided: false
     }
-    for (const type of GUARDED) listen(type, handler, true)
+    listenAll()
+    replaced.observe(document, { childList: true })
     guard = current
   }
 
