@@ -12560,7 +12560,8 @@ describe("CDP restoration cleanup", () => {
               : Effect.succeed({})
           })
       } as unknown as ProtocolClient.Session
-      const { state } = yield* withPage(mock)
+      const connection = yield* Scope.make()
+      const state = { ...(yield* withPage(mock)).state, cleanupScope: connection }
       const context = new State.ContextEntry(state.ids.userContext(), "silent", false)
       state.contexts.set(context.id, context)
       state.contextsByCdp.set("silent", context)
@@ -12569,6 +12570,8 @@ describe("CDP restoration cleanup", () => {
       )
       yield* Deferred.await(disposing)
       sent.length = 0
+      // As the connection's scope closes: closed first, then what was forked in it is interrupted
+      yield* Scope.close(connection, Exit.void)
       yield* Fiber.interrupt(removing)
       assert.deepStrictEqual(sent, [])
     })))

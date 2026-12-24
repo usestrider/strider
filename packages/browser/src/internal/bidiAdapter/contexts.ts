@@ -486,8 +486,8 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
     contextLock(context).withPermits(1),
     Effect.onError((cause) =>
       Effect.gen(function*() {
-        // Interrupted as the connection closes: there is nothing to recover, and recovering would hold that close
-        if (Cause.hasInterruptsOnly(cause)) return
+        // A connection tearing down takes the context with it, and recovering would hold the teardown
+        if (state.cleanupScope.state._tag === "Closed") return
         if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return
         if (state.contexts.get(id) === context) {
           const scope: Adapter.DeclarationScope = { _tag: "UserContext", context: id }

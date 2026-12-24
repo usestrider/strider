@@ -3,7 +3,6 @@
  * `Target.createTarget`, which waits for the page's gate, `Target.closeTarget` or `Page.close` (to run
  * `beforeunload`), and the `Browser` domain's downloads.
  */
-import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -359,14 +358,17 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
   // this removal was to follow is applied again: its download behavior (no declaration in force says "default"),
   // its interception and its file chooser dialog
   yield* removal.pipe(
-    Effect.onError((cause) =>
-      // Interrupted as the connection closes, the context goes with it, and a browser that answers nothing would
-      // hold that close for each reset. Independent resets: one that fails doesn't skip the others
-      Cause.hasInterruptsOnly(cause)
-        ? Effect.void
-        : Effect.all([applyDownloads(state, context).pipe(Effect.ignore), restoreContext(state, context)], {
-          discard: true
-        })
+    Effect.onError(() =>
+      Effect.suspend(() =>
+        // A connection tearing down takes the context with it, and a browser that answers nothing would hold the
+        // teardown for each reset
+        state.cleanupScope.state._tag === "Closed"
+          ? Effect.void
+          // Independent resets: one that fails doesn't skip the others
+          : Effect.all([applyDownloads(state, context).pipe(Effect.ignore), restoreContext(state, context)], {
+            discard: true
+          })
+      )
     )
   )
 })
