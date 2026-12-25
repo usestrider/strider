@@ -14,23 +14,26 @@ import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
+import * as Scope from "effect/Scope"
 import { TestClock } from "effect/testing"
 import type * as Dialogs from "../src/Dialog.ts"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Fake from "../src/internal/fake.ts"
+import * as Handles from "../src/internal/handles.ts"
 
 /** The fake browser, on Effect's clock as `Browser.layerTest`'s is, with `replace`'s methods in place of its own. */
 const layer = (
-  replace: (fake: Adapter.AdapterConnection, sink: Adapter.Sink) => Partial<Adapter.AdapterConnection>
+  replace: (fake: Adapter.AdapterConnection, sink: Adapter.Sink) => Partial<Adapter.AdapterConnection>,
+  timeline = ""
 ): Layer.Layer<Browser.Browser> =>
   Layer.unwrap(Clock.clockWith((clock) =>
     Effect.sync(() =>
       Layer.provideMerge(
         BrowserImpl.layer((sink) =>
           Effect.map(
-            Fake.connect([], {
+            Fake.connect(Fake.parse(timeline), {
               info: new Browser.Info(Fake.info),
               capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
             })(sink),
@@ -308,4 +311,75 @@ describe("A page and the context created with it", () => {
       // The page's scope is an inner one: it closes the page itself, then the context's scope removes the context
       assert.deepStrictEqual(sent, ["closePage", "removeUserContext"])
     }))
+})
+
+describe("A scope with several pages, closing", () => {
+  /** Closes `scope`, and asserts that it is done `seconds` later and not before. */
+  const closesAfter = Effect.fnUntraced(function*(scope: Scope.Closeable, seconds: number) {
+    const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkChild({ startImmediately: true }))
+    yield* TestClock.adjust(`${seconds - 1} seconds`)
+    assert.isUndefined(closing.pollUnsafe(), `done before ${seconds} s`)
+    yield* TestClock.adjust("1 second")
+    assert.isDefined(closing.pollUnsafe(), `not done after ${seconds} s`)
+  })
+
+  const unanswered = layer(() => ({ closePage: () => Effect.never }))
+
+  it.effect("waits 60 s for three pages whose closes are never answered", () =>
+    Effect.gen(function*() {
+      const context = yield* (yield* Browser.Browser).newContext()
+      const scope = yield* Scope.make()
+      for (let index = 0; index < 3; index++) yield* context.newPage.pipe(Scope.provide(scope))
+      yield* closesAfter(scope, 60)
+    }).pipe(Effect.scoped, Effect.provide(unanswered)))
+
+  it.effect("shares that wait with a popup of one of them", () =>
+    Effect.gen(function*() {
+      const context = yield* (yield* Browser.Browser).newContext()
+      const scope = yield* Scope.make()
+      // The first page plays the timeline, which opens the popup
+      for (let index = 0; index < 2; index++) yield* context.newPage.pipe(Scope.provide(scope))
+      yield* TestClock.adjust("1 second")
+      assert.strictEqual((yield* context.pages).length, 3)
+      yield* closesAfter(scope, 60)
+    }).pipe(Effect.scoped, Effect.provide(layer(() => ({ closePage: () => Effect.never }), "-popup"))))
+
+  it.effect("shares that wait among pages transferred to it", () =>
+    Effect.gen(function*() {
+      const context = yield* (yield* Browser.Browser).newContext()
+      const scope = yield* Scope.make()
+      for (let index = 0; index < 3; index++) {
+        const page = yield* context.newPage
+        yield* Handles.page(page).runtime.model.transfer(page.id, scope)
+      }
+      yield* closesAfter(scope, 60)
+    }).pipe(Effect.scoped, Effect.provide(unanswered)))
+
+  it.effect("runs a finalizer added between two pages once the later page ended, before the earlier's close", () => {
+    const steps: Array<string> = []
+    return Effect.gen(function*() {
+      const context = yield* (yield* Browser.Browser).newContext()
+      const scope = yield* Scope.make()
+      const first = yield* context.newPage.pipe(Scope.provide(scope))
+      let second: typeof first | undefined
+      yield* Scope.addFinalizer(
+        scope,
+        Effect.suspend(() => second!.status).pipe(
+          Effect.map((status) => void steps.push(`finalizer: later page ${status._tag}`))
+        )
+      )
+      second = yield* context.newPage.pipe(Scope.provide(scope))
+      yield* Scope.close(scope, Exit.void)
+      assert.deepStrictEqual(steps, [`close ${second.id}`, "finalizer: later page Closed", `close ${first.id}`])
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(layer((fake) => ({
+        closePage: (page, options) =>
+          Effect.suspend(() => {
+            steps.push(`close ${page}`)
+            return fake.closePage(page, options)
+          })
+      })))
+    )
+  })
 })

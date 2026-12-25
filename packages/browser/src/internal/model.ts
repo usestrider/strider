@@ -870,6 +870,8 @@ export interface Model {
 
   // ── Ownership (CONCEPTS.md §3) ──
 
+  /** Readies `scope` to release pages, before its first page's release is added to it (`ownership.ts`). */
+  readonly closesIn: Ownership.Ownership["closesIn"]
   /** Makes `scope` the page's owner, which releases it, and its popups, as it closes. */
   readonly own: (page: PageEntry, scope: Scope.Scope) => Effect.Effect<void>
   /**
@@ -1008,6 +1010,7 @@ export const make = Effect.fnUntraced(function*() {
         grant: fold.grant,
         own: fold.own,
         release,
+        closesIn: ownership.closesIn,
         closeApart: ownership.closeApart,
         remove: ownership.remove,
         removedWith: ownership.removedWith,
@@ -1016,7 +1019,9 @@ export const make = Effect.fnUntraced(function*() {
           Effect.suspend(() => {
             const entry = fold.page(page)
             if (Option.isNone(entry)) return Effect.void
-            return fold.reown(entry.value, to).pipe(
+            // Readied first: a popup added once the page has its new owner adds its release to that scope too
+            return ownership.closesIn(to).pipe(
+              Effect.andThen(fold.reown(entry.value, to)),
               Effect.andThen(Scope.addFinalizer(to, ownership.release(entry.value, to)))
             )
           })

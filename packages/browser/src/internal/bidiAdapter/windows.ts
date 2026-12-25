@@ -7,7 +7,6 @@
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
-import * as Semaphore from "effect/Semaphore"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import type { State } from "./state.ts"
 
@@ -99,11 +98,11 @@ export interface Windows {
   /** Each blank tab creation not yet answered, done once it is. */
   readonly creating: Set<Deferred.Deferred<void>>
   /**
-   * Held while a close decides whether its page needs a blank tab and adds it, one close at a time: for a page alone
-   * in a window Strider opened, the blank tab's creation and its entry in `pages`; for any other page, the count of
-   * the browser's tabs too. It isn't held for the close itself.
+   * The pages whose close is adding a blank tab, each done once the tab is in `pages` or its creation failed. A close
+   * decides that its page needs one and enters it here in one synchronous step, so no close waits for another page's,
+   * and two closes of one page add one tab between them.
    */
-  readonly lock: Semaphore.Semaphore
+  readonly adding: Map<string, Deferred.Deferred<void>>
   /** Set as Strider disconnects from a browser it didn't launch: no blank tab is created or reused after. */
   ending: boolean
 }
@@ -122,7 +121,7 @@ export const of = (state: State): Windows => {
       added: new Set(),
       last: new Set(),
       creating: new Set(),
-      lock: Semaphore.makeUnsafe(1),
+      adding: new Map(),
       ending: false
     }
     all.set(state, windows)
@@ -132,6 +131,16 @@ export const of = (state: State): Windows => {
 
 /** Whether a context is one of the adapter's blank tabs, which the model never holds. */
 export const hidden = (state: State, context: string): boolean => all.get(state)?.blanks.has(context) ?? false
+
+/**
+ * Whether a page's window keeps a tab when the page closes: the page has a blank tab, or its close is adding one, or,
+ * alone in a window Strider opened, its close will.
+ */
+export const leavesTab = (state: State, page: string): boolean => {
+  const { adding, blanks, pages } = of(state)
+  const blank = pages.get(page)
+  return adding.has(page) || owes(state, page) || (blank !== undefined && blanks.has(blank))
+}
 
 /** Whether a page is alone in a window Strider opened that has no blank tab yet, which the page's close adds. */
 export const owes = (state: State, page: string): boolean => {
@@ -157,9 +166,9 @@ export const holds = (state: State, info: BrowsingContext.Info): boolean => {
  * Holds back a context the adapter learns of, by its creation event or a rebuild from the tree, when it could be a
  * blank tab whose creation hasn't answered, and says whether it did. It is held with the frames it was found with,
  * and a frame created in a held context is held in it. A context seen again while held, as by a rebuild after its
- * creation event, is refreshed from the newer view, keeping the frames held since. The creation's reply settles it:
- * the blank tab is dropped, tree-listed or non-candidate contexts are folded with their frames, and unlisted top-level
- * blank candidates are handed to preload settling.
+ * creation event, is refreshed from the newer view, keeping the frames held since. Each blank tab is dropped as its
+ * own creation answers. The others are folded once no creation is unanswered: tree-listed or non-candidate contexts
+ * with their frames, and unlisted top-level blank candidates handed to preload settling.
  */
 export const hold = (
   state: State,
