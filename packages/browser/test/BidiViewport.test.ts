@@ -876,3 +876,39 @@ it.effect("fails a page's declaration as gone when Firefox refuses its command b
     }).pipe(Effect.flip)
     assert.strictEqual((failure as Adapter.AdapterError).reason?._tag, "Gone", String(failure))
   }).pipe(Effect.scoped))
+
+for (const closed of [true, false]) {
+  const name = closed
+    ? "declares a context's route while another page closes"
+    : "fails a context's route that a live page refuses"
+  it.effect(name, () =>
+    Effect.gen(function*() {
+      const { state, sent, session, page } = yield* make()
+      const context = yield* Contexts.createUserContext(state, options)
+      // A page of the default context wants the cache the new route has the session bypass, so is set on its own
+      page("closing")
+      session.rejects = (entry) =>
+        entry.method === "network.setCacheBehavior" &&
+        (entry.params as { readonly contexts?: ReadonlyArray<string> }).contexts?.includes("closing") === true
+      if (!closed) {
+        session.around = (entry, next) =>
+          next.pipe(Effect.mapError(() =>
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: entry.method,
+                reason: "InvalidArgument",
+                code: "invalid argument",
+                description: "no"
+              })
+            })
+          ))
+      }
+      const exit = yield* Declare.declare(state, { _tag: "UserContext", context }, {
+        _tag: "Intercept",
+        patterns: ["https://example.test/*"],
+        phases: ["response"]
+      }).pipe(Effect.exit)
+      assert.isTrue(sent.some((entry) => entry.method === "network.setCacheBehavior" && "contexts" in entry.params!))
+      assert.strictEqual(Exit.isSuccess(exit), closed, String(exit))
+    }).pipe(Effect.scoped))
+}

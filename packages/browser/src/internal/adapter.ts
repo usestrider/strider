@@ -1479,7 +1479,11 @@ export interface AdapterConnection {
     obligation: ObligationId,
     decision: Decision
   ) => Effect.Effect<void | "CloseRequestsResolved", AdapterError>
-  /** Registers a declaration for the scope: applied to every target in scope before this returns, and to new targets before their scripts run. */
+  /**
+   * Registers a declaration for the scope: applied to every target in scope before this returns, and to new targets
+   * before their scripts run. Fails as `Gone` for a page or context that has ended, or ends while its own declaration
+   * is applied. A context's or the browser's skips what ends while being written to and applies the rest.
+   */
   readonly declare: (
     scope: DeclarationScope,
     declaration: Declaration

@@ -340,6 +340,14 @@ export const declarations = (
           yield* removed.closed
 
           const wrong: Array<string> = []
+          // A step on a clock installed before its page closed declares the new time, which has nowhere to go
+          const timed = yield* context.newPage
+          yield* timed.clock.install({ mode: "fixed", at: "2027-01-01T08:00:00Z" })
+          yield* timed.close()
+          const stepped = yield* timed.clock.setTime("2027-01-02T08:00:00Z").pipe(Effect.flip)
+          if (stepped._tag !== "TargetGone" || stepped.reason._tag !== "PageClosed") {
+            wrong.push(`closed page | clock.setTime | ${stepped._tag}: ${stepped.message}`)
+          }
           for (
             const [label, target, reason] of [
               ["closed page", page, "PageClosed"],

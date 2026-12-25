@@ -14,7 +14,9 @@ import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Emulation from "../../bidi-protocol/Emulation.ts"
 import * as Network from "../../bidi-protocol/Network.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
+import type * as Deadline from "../../Deadline.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
+import * as L1Target from "../../Target.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as DeclarationCleanup from "../declarationCleanup.ts"
@@ -27,7 +29,7 @@ import * as WorldNames from "../worldNames.ts"
 import * as Cleanup from "./cleanup.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { bidiHeaders, coveringPattern } from "./mapping.ts"
-import { contextOf, navigableById, placement, scopeParams, type State } from "./state.ts"
+import { contextOf, navigableById, placement, reportingGone, scopeParams, type State } from "./state.ts"
 import * as SystemAccess from "./systemAccess.ts"
 
 /** Where a document's preload scripts keep which of them ran. */
@@ -107,7 +109,8 @@ const addRoutingScripts = Effect.fnUntraced(function*(
   entries: ReadonlyArray<
     Declarations.Registered & { declaration: Extract<Adapter.Declaration, { _tag: "InitScript" }> }
   >,
-  next: Array<State["preloads"][number]>
+  next: Array<State["preloads"][number]>,
+  declaring?: Adapter.RegistrationId
 ) {
   let secret = secrets.get(state)
   if (secret === undefined) {
@@ -137,12 +140,21 @@ const addRoutingScripts = Effect.fnUntraced(function*(
     const body = routes.map((route) => route.declaration.source).join("\n")
     const prologue = routing ? Shim.join(secret) : `let ${Shim.holder};`
     const epilogue = routing ? Shim.retain(live) : ""
-    const { script } = yield* state.send(Script.addPreloadScript({
+    const add = state.send(Script.addPreloadScript({
       functionDeclaration: `(...sends) => { ${prologue} ${bindings} ${body} ${epilogue} }`,
       arguments: bridges.map(HostBridge.channel),
       ...where
     }))
-    next.push({ script, declaration: routes[0]!.id, owners: routes.map((route) => route.id) })
+    const added = yield* add.pipe(
+      Effect.map(Option.some),
+      Effect.catchIf(
+        (error) => routes.every((route) => route.id !== declaring) && targetGone(error),
+        () => Effect.succeedNone
+      )
+    )
+    if (Option.isSome(added)) {
+      next.push({ script: added.value.script, declaration: routes[0]!.id, owners: routes.map((route) => route.id) })
+    }
   }
 })
 
@@ -150,7 +162,7 @@ const addRoutingScripts = Effect.fnUntraced(function*(
  * Registers the preload scripts for the scopes in order, environment phase first and broader scopes first. Any
  * change registers them all again, which only affects documents created after it.
  */
-const reconcileScripts = Effect.fnUntraced(function*(state: State) {
+const reconcileScripts = Effect.fnUntraced(function*(state: State, declaring?: Adapter.RegistrationId) {
   const entries = state.registry.all()
     .filter((
       entry
@@ -178,7 +190,7 @@ const reconcileScripts = Effect.fnUntraced(function*(state: State) {
       if (entry.declaration.hostBridge !== undefined) {
         if (routed) continue
         routed = true
-        yield* addRoutingScripts(state, entries, next)
+        yield* addRoutingScripts(state, entries, next, declaring)
         continue
       }
       // Its page or context may have gone before the declaration is released
@@ -192,14 +204,19 @@ const reconcileScripts = Effect.fnUntraced(function*(state: State) {
       const gated = entry.declaration.after.length === 0
         ? body
         : `if (${JSON.stringify(entry.declaration.after)}.every((id) => ${ran}.has(id))) { ${body} }`
-      const { script } = yield* state.send(Script.addPreloadScript({
+      const add = state.send(Script.addPreloadScript({
         functionDeclaration: `() => { ${gated} }`,
         ...(entry.declaration.world._tag === "Isolated"
           ? { sandbox: WorldNames.wire(state.worlds, entry.declaration.world.name) }
           : {}),
         ...where
       }))
-      next.push({ script, declaration: entry.id })
+      // Another declaration's page or context may be going, which leaves this one to be declared all the same
+      const added = yield* add.pipe(
+        Effect.map(Option.some),
+        Effect.catchIf((error) => entry.id !== declaring && targetGone(error), () => Effect.succeedNone)
+      )
+      if (Option.isSome(added)) next.push({ script: added.value.script, declaration: entry.id })
     }
   }).pipe(Effect.exit)
   if (Exit.isFailure(installed)) {
@@ -217,7 +234,7 @@ const reconcileScripts = Effect.fnUntraced(function*(state: State) {
   state.preloads = [...next, ...yield* removePreloads(state, previous)]
 }, Effect.uninterruptible)
 
-const applyScripts = Effect.fnUntraced(function*(state: State) {
+const applyScripts = Effect.fnUntraced(function*(state: State, declaring?: Adapter.RegistrationId) {
   scriptLocks ??= new WeakMap()
   let lock = scriptLocks.get(state)
   if (lock === undefined) {
@@ -225,7 +242,7 @@ const applyScripts = Effect.fnUntraced(function*(state: State) {
     scriptLocks.set(state, lock)
   }
   // Snapshot the registry only after preceding native replacements have completed.
-  yield* lock.withPermits(1)(reconcileScripts(state))
+  yield* lock.withPermits(1)(reconcileScripts(state, declaring))
 })
 
 /** A time zone as written, which the declaration checked, in the form Firefox takes. */
@@ -401,7 +418,15 @@ export const applyKind = (
   if (where === undefined) return Effect.void
   switch (kind) {
     case "Viewport":
-      return applyViewport(state, scope, (command) => command)
+      // A page that closed meanwhile, or a context removed, fails only a declaration that names it
+      return applyViewport(
+        state,
+        scope,
+        (command, target) =>
+          scope._tag === "Page" || (scope._tag === "UserContext" && "userContexts" in target!)
+            ? command
+            : unlessGone(command)
+      )
     case "UserAgent":
       return state.send(Emulation.setUserAgentOverride({
         userAgent: override?._tag === "UserAgent" ? override.userAgent : null,
@@ -461,7 +486,7 @@ export const applyKind = (
         ...where
       }))
     case "CacheDisabled":
-      return applyCache(state)
+      return applyCache(state, scope)
     case "FocusEmulation":
       return override === undefined
         ? Effect.void
@@ -496,7 +521,10 @@ const bypass = (state: State, at: Declarations.Placement) => {
  * reload past the cache in flight bypasses it whatever its declarations say, since WebDriver BiDi's reload takes no
  * other way to.
  */
-export const applyCache = (state: State): Effect.Effect<void, Protocol.ProtocolError> =>
+export const applyCache = (
+  state: State,
+  declaring?: Adapter.DeclarationScope
+): Effect.Effect<void, Protocol.ProtocolError> =>
   state.cache.lock.withPermits(1)(Effect.gen(function*() {
     const session = [...state.contexts.values()].some((context) =>
       !context.removing && bypass(state, { context: context.id })
@@ -517,10 +545,12 @@ export const applyCache = (state: State): Effect.Effect<void, Protocol.ProtocolE
       const wanted = state.cache.reloads.has(key) || bypass(state, placement(navigable))
       if (wanted === (state.cache.pages.get(key) ?? session)) continue
       state.cache.pages.set(key, "unknown")
-      yield* state.send(Network.setCacheBehavior({
+      const write = state.send(Network.setCacheBehavior({
         cacheBehavior: wanted ? "bypass" : "default",
         contexts: [navigable.bidi]
       }))
+      // A page that closed meanwhile has no cache to set, and fails only its own declaration
+      yield* declaring?._tag === "Page" && declaring.page === navigable.id ? write : unlessGone(write)
       if (wanted === session) state.cache.pages.delete(key)
       else state.cache.pages.set(key, wanted)
     }
@@ -550,6 +580,31 @@ const addIntercept = Effect.fnUntraced(function*(
     phases: declaration.phases
   })
 })
+
+/**
+ * A declaration's failure, reported as `Gone` where the page or context it names went while it was being written. A
+ * command that names a page's own browsing context, or a user context, and finds none says it went.
+ */
+const whyRefused = <E extends Adapter.AdapterError | Deadline.Timeout>(
+  state: State,
+  scope: Adapter.DeclarationScope,
+  error: E
+): Effect.Effect<never, E | Adapter.AdapterError> =>
+  Effect.suspend(() => {
+    const failure = Effect.fail(error)
+    if (error._tag !== "AdapterError" || scope._tag === "Browser") return failure
+    if (scope._tag === "Page") {
+      const page = state.navigablesById.get(scope.page)
+      return page === undefined
+        ? declaredParams(state, scope).pipe(Effect.andThen(failure))
+        : Effect.fail(error as Adapter.AdapterError).pipe(reportingGone(state, page, true))
+    }
+    const removed = error.reason._tag === "Protocol" && error.reason.error.reason._tag === "Rejected" &&
+      error.reason.error.reason.code === "no such user context"
+    return removed
+      ? Effect.fail(Kit.gone({ _tag: "UserContext" }, new L1Target.UserContextRemoved({})))
+      : declaredParams(state, scope).pipe(Effect.andThen(failure))
+  })
 
 /** What Firefox can't do, refused before anything is declared. */
 const refusal = (state: State, declaration: Adapter.Declaration): Adapter.AdapterError | undefined => {
@@ -700,53 +755,56 @@ export const declare = Effect.fnUntraced(
         yield* Cleanup.owned(work, state.cleanupScope)
       })
     )
-    switch (declaration._tag) {
-      case "InitScript":
-        yield* Kit.protocol(applyScripts(state))
-        break
-      case "Override":
-        yield* Kit.protocol(applyKind(state, declaration.override._tag, scope))
-        break
-      case "Intercept":
-        if (declaration.phases.includes("request")) {
+    const applying = Effect.gen(function*() {
+      switch (declaration._tag) {
+        case "InitScript":
+          yield* Kit.protocol(applyScripts(state, id))
+          break
+        case "Override":
+          yield* Kit.protocol(applyKind(state, declaration.override._tag, scope))
+          break
+        case "Intercept":
+          if (declaration.phases.includes("request")) {
+            const { collector } = yield* Kit.protocol(state.send(Network.addDataCollector({
+              dataTypes: ["request"],
+              maxEncodedDataSize: 10 * 1024 * 1024,
+              ...yield* declaredParams(state, scope)
+            })))
+            state.requestCollectors.set(id, collector)
+          }
+          yield* addIntercept(state, id, scope, declaration)
+          yield* Kit.protocol(applyCache(state))
+          break
+        case "Challenges":
+          // An intercept at the challenge alone, for every URL, which pauses nothing else. WebDriver BiDi can't
+          // scope one to a user context, so a context's is the session's, and a challenge in another context
+          // goes on as the browser answers it
+          yield* addIntercept(state, id, scope, { _tag: "Intercept", patterns: [], phases: ["auth"] })
+          break
+        case "BodyCollection": {
           const { collector } = yield* Kit.protocol(state.send(Network.addDataCollector({
-            dataTypes: ["request"],
-            maxEncodedDataSize: 10 * 1024 * 1024,
+            dataTypes: [...declaration.bodies],
+            // Request binary data can be counted as base64 by Firefox; L1 enforces the decoded byte limit.
+            maxEncodedDataSize: declaration.decodedRequestBytes === true
+              ? Math.ceil(declaration.maxBytes / 3) * 4
+              : declaration.maxBytes,
             ...yield* declaredParams(state, scope)
           })))
-          state.requestCollectors.set(id, collector)
+          state.collectors.set(id, collector)
+          break
         }
-        yield* addIntercept(state, id, scope, declaration)
-        yield* Kit.protocol(applyCache(state))
-        break
-      case "Challenges":
-        // An intercept at the challenge alone, for every URL, which pauses nothing else. WebDriver BiDi can't
-        // scope one to a user context, so a context's is the session's, and a challenge in another context
-        // goes on as the browser answers it
-        yield* addIntercept(state, id, scope, { _tag: "Intercept", patterns: [], phases: ["auth"] })
-        break
-      case "BodyCollection": {
-        const { collector } = yield* Kit.protocol(state.send(Network.addDataCollector({
-          dataTypes: [...declaration.bodies],
-          // Request binary data can be counted as base64 by Firefox; L1 enforces the decoded byte limit.
-          maxEncodedDataSize: declaration.decodedRequestBytes === true
-            ? Math.ceil(declaration.maxBytes / 3) * 4
-            : declaration.maxBytes,
-          ...yield* declaredParams(state, scope)
-        })))
-        state.collectors.set(id, collector)
-        break
+        case "Downloads":
+          yield* Kit.protocol(applyDownloads(state, scope))
+          break
+        case "ConsoleArguments":
+          break
+        case "FileChooser":
+          // File dialogs are always reported, and dismissed so none stays open (unhandledPromptBehavior.file is
+          // "dismiss"): the page sees `cancel` before the decision, and files set after it still arrive
+          break
       }
-      case "Downloads":
-        yield* Kit.protocol(applyDownloads(state, scope))
-        break
-      case "ConsoleArguments":
-        break
-      case "FileChooser":
-        // File dialogs are always reported, and dismissed so none stays open (unhandledPromptBehavior.file is
-        // "dismiss"): the page sees `cancel` before the decision, and files set after it still arrive
-        break
-    }
+    })
+    yield* applying.pipe(Effect.catch((error) => whyRefused(state, scope, error)))
     return id
   }
 )

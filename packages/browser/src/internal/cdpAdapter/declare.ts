@@ -37,14 +37,17 @@ import {
   autoAttachLock,
   type ContextEntry,
   contextLock,
+  contextOf,
   credentialsScope,
   downloadDirectory,
   forgetRetiredFrames,
   type PageEntry,
   pageless,
+  pageNow,
   placement,
   placementOf,
   rendererGone,
+  reportingGone,
   type State,
   streamOwner,
   type TargetEntry
@@ -613,11 +616,17 @@ const detachSide = (state: State, side: ProtocolClient.Session) =>
     Effect.ignore
   )
 
+/** Failures of a second session to a target, whose end says nothing of the target's own session. */
+const sideErrors = new WeakSet<Protocol.ProtocolError>()
+
 /** A command's failure on the way to a target that is gone, as one sent on the target's own session fails then. */
-const sideFailure = (target: TargetEntry, error: Protocol.ProtocolError) =>
-  error.reason._tag !== "SessionEnded" && (target.ended || Kit.isTargetGone(error))
+const sideFailure = (target: TargetEntry, error: Protocol.ProtocolError) => {
+  const failure = error.reason._tag !== "SessionEnded" && (target.ended || Kit.isTargetGone(error))
     ? new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
     : error
+  sideErrors.add(failure)
+  return failure
+}
 
 const sessionGone = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
 
@@ -1668,37 +1677,89 @@ const applyToWorker = (state: State, declaration: Adapter.Declaration, target: T
   }
 }
 
+/** The page or context a declaration names, which fails as `Gone` where it has ended. Never waits on a page's sync. */
+const liveScope = (state: State, scope: Adapter.DeclarationScope): Effect.Effect<unknown, Adapter.AdapterError> =>
+  scope._tag === "Page"
+    ? pageNow(state, scope.page)
+    : scope._tag === "UserContext"
+    ? contextOf(state, scope.context)
+    : Effect.void
+
+/**
+ * Settles a failed write of a declaration to one target. A target that ended takes nothing more, so it's skipped,
+ * unless it's the own target of the page the declaration names; a page's end fails that page's declaration as `Gone`.
+ */
+const writeFailed = (
+  state: State,
+  scope: Adapter.DeclarationScope,
+  target: TargetEntry,
+  error: Protocol.ProtocolError,
+  skip: Effect.Effect<void>
+): Effect.Effect<void, Adapter.AdapterError> => {
+  const page = target.page
+  const own = page !== undefined && target === page.target
+  if (
+    !(scope._tag === "Page" && own) && (Kit.endedAlone(error) || (target.ended && error.reason._tag === "Rejected"))
+  ) {
+    return skip
+  }
+  const failure = Effect.fail(Kit.protocolError(error))
+  if (page === undefined) return failure
+  return failure.pipe(
+    reportingGone(state, page, own && !sideErrors.has(error)),
+    Effect.catch((reported) =>
+      // Another page's end leaves a context's or the browser's declaration to the rest
+      scope._tag !== "Page" && reported.reason._tag === "Gone" && page.ended ? skip : Effect.fail(reported)
+    )
+  )
+}
+
 // A page in its initial sync discards the events received before the frame tree's reply, so a declaration writes
 // to it only once that reply is in: one sent before could pause a request that no one continues, which also keeps
 // Chromium from answering the tree. It doesn't wait for the rest of the sync, which can be held up by a dialog or
 // the renderer. A release doesn't wait at all, since what it sends causes no events the model needs.
 const applyDeclaration = (state: State, declaration: Adapter.Declaration, scope: Adapter.DeclarationScope) =>
-  Effect.forEach(targetsInScope(state, scope), (target) => {
-    if (target.ended) return Effect.void
-    // A frame target whose renderer is gone answers no renderer commands, though `Fetch.enable`/`Fetch.disable` run
-    // in the browser process and apply immediately. Wait until the browser has said whether its renderer is live
-    // (unless already known gone), then apply browser-process Fetch writes directly while recording renderer-side
-    // declarations so `reconcileTarget` applies them after the frame reloads (`reloaded` in targets.ts).
-    const write = Effect.suspend(() => {
-      if (target.ended) return Effect.void
-      const effect = rendererGone(target)
-        ? applyWhileCrashed(state, declaration, target)
-        : applyToTarget(state, declaration, target)
-      return effect.pipe(
-        Effect.catchIf(
-          (error) =>
-            crashedIframe(target) &&
-            error.reason._tag === "SessionEnded" && error.reason.why === "crashed",
-          () => Effect.sync(() => noteMissed(target, declaration))
-        )
-      )
+  Effect.suspend(() => {
+    let skipped = false
+    const skip = Effect.sync(() => {
+      skipped = true
     })
-    if (rendererGone(target)) return write
-    const read = target.kind === "iframe" ? (target.rendererChecked ??= Deferred.makeUnsafe()) : target.page?.treeRead
-    return read === undefined || Deferred.isDoneUnsafe(read) ? write : Deferred.await(read).pipe(Effect.andThen(write))
-  }, {
-    concurrency: "unbounded",
-    discard: true
+    return Effect.forEach(targetsInScope(state, scope), (target) => {
+      if (target.ended) return skip
+      // A frame target whose renderer is gone answers no renderer commands, though `Fetch.enable`/`Fetch.disable`
+      // run in the browser process and apply immediately. Wait until the browser has said whether its renderer is
+      // live (unless already known gone), then apply browser-process Fetch writes directly while recording
+      // renderer-side declarations so `reconcileTarget` applies them after the frame reloads (`reloaded` in
+      // targets.ts).
+      const write = Effect.suspend(() => {
+        if (target.ended) return skip
+        const effect = rendererGone(target)
+          ? applyWhileCrashed(state, declaration, target)
+          : applyToTarget(state, declaration, target)
+        return effect.pipe(
+          Effect.catchIf(
+            (error) =>
+              crashedIframe(target) &&
+              error.reason._tag === "SessionEnded" && error.reason.why === "crashed",
+            () => Effect.sync(() => noteMissed(target, declaration))
+          ),
+          Effect.catchTag("ProtocolError", (error) => writeFailed(state, scope, target, error, skip))
+        )
+      })
+      if (rendererGone(target)) return write
+      const read = target.kind === "iframe"
+        ? (target.rendererChecked ??= Deferred.makeUnsafe())
+        : target.page?.treeRead
+      return read === undefined || Deferred.isDoneUnsafe(read)
+        ? write
+        : Deferred.await(read).pipe(Effect.andThen(write))
+    }, {
+      concurrency: "unbounded",
+      discard: true
+    }).pipe(
+      // What was skipped may have been the page or context the declaration names
+      Effect.andThen(Effect.suspend(() => skipped ? Effect.asVoid(liveScope(state, scope)) : Effect.void))
+    )
   })
 
 const releaseDeclaration = (state: State, declaration: Adapter.Declaration, scope: Adapter.DeclarationScope) =>
@@ -1825,6 +1886,7 @@ export const declare = Effect.fnUntraced(function*(
   scope: Adapter.DeclarationScope,
   declaration: Adapter.Declaration
 ) {
+  yield* liveScope(state, scope)
   // A page's bridge is gated through its context's gates, which prepare for each target only the bridges that
   // cover it; each registration holds the gates until its scope closes, whichever scope it was declared at
   if (declaration._tag === "InitScript" && declaration.hostBridge !== undefined && scope._tag !== "Browser") {
@@ -1833,6 +1895,8 @@ export const declare = Effect.fnUntraced(function*(
       : state.pages.get(scope.page)?.context
     if (context !== undefined) yield* installHostBridgeGates(context, yield* Effect.scope, declaration.workers)
   }
+  // Looked up in the same step that registers it: a page or context can end while the bridge's gates are installed
+  yield* liveScope(state, scope)
   const id = state.ids.registration()
   state.registry.add(scope, declaration, id)
   const downloadsIn = () =>
@@ -1913,13 +1977,22 @@ export const declare = Effect.fnUntraced(function*(
       )
     })
   )
-  if (declaration._tag === "Downloads") {
-    const affected = scope._tag === "UserContext"
-      ? [state.contexts.get(scope.context)].filter((context) => context !== undefined)
-      : [...state.contexts.values()]
-    yield* Kit.protocol(Effect.forEach(affected, (context) => applyDownloads(state, context), { discard: true }))
-  } else {
-    yield* Kit.protocol(applyDeclaration(state, declaration, scope))
-  }
+  const applying = declaration._tag === "Downloads"
+    ? Effect.forEach(
+      downloadsIn(),
+      (context) =>
+        Kit.protocol(applyDownloads(state, context)).pipe(
+          // A context removed meanwhile takes nothing more; the others are still written
+          Effect.catch((error) =>
+            context.disposed || !state.contexts.has(context.id) ? Effect.void : Effect.fail(error)
+          )
+        ),
+      { discard: true }
+    )
+    : applyDeclaration(state, declaration, scope)
+  // A page or context that went while being written to is why it failed
+  yield* applying.pipe(
+    Effect.catch((error) => liveScope(state, scope).pipe(Effect.andThen(Effect.fail(error))))
+  )
   return id
 })

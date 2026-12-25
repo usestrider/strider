@@ -2117,11 +2117,12 @@ describe("CDP crash session cleanup", () => {
       handlers.apply("Inspector.targetCrashed", {}, { state, target: pageTarget, received: 1 })
       assert.isFalse(pageTarget.ended)
       assert.isTrue(State.rendererGone(pageTarget))
-      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+      const failure = yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
         _tag: "Intercept",
         patterns: ["https://example.test/*"],
         phases: ["request"]
-      })
+      }).pipe(Effect.flip)
+      assert.strictEqual((failure as Adapter.AdapterError).reason?._tag, "Gone")
       assert.deepStrictEqual(sent, [])
     }).pipe(Effect.scoped))
 
@@ -2420,8 +2421,9 @@ describe("CDP crash session cleanup", () => {
           }
           if (ending === "page crash") {
             const error = yield* Effect.flip(Fiber.join(declaring))
-            assert.strictEqual(error.reason._tag, "Protocol")
-            if (error.reason._tag === "Protocol") assert.deepStrictEqual(error.reason.error.reason, crashedReply.reason)
+            // The crash ended the page, so its declaration fails as any other operation on it does
+            assert.strictEqual(error.reason._tag, "Gone")
+            if (error.reason._tag === "Gone") assert.deepStrictEqual(error.reason.reason, new Target.PageCrashed({}))
           } else {
             yield* Fiber.join(declaring)
           }
@@ -21067,6 +21069,58 @@ describe("CDP element and page commands on an ending session", () => {
 })
 
 describe("CDP declarations on a page or context that has gone", () => {
+  for (const kind of ["iframe", "worker"] as const) {
+    for (const ends of [true, false]) {
+      const name = ends
+        ? `declares on a page whose ${kind} ends before answering`
+        : `fails a page's declaration that its live ${kind} refuses`
+      it.effect(name, () =>
+        Effect.gen(function*() {
+          const sent: Array<string> = []
+          const child = {
+            ...session,
+            key: "child",
+            send: (command: Protocol.Command<string, unknown, unknown>) =>
+              Effect.suspend(() => {
+                sent.push(command.method)
+                return Effect.fail(
+                  new Protocol.ProtocolError({
+                    reason: ends
+                      ? new Protocol.SessionEnded({ why: "detached" })
+                      : new Protocol.Rejected({
+                        method: command.method,
+                        reason: "InvalidArgument",
+                        code: -32000,
+                        description: "no"
+                      })
+                  })
+                )
+              })
+          } as unknown as ProtocolClient.Session
+          const answering = { ...session, send: () => Effect.succeed({}) } as unknown as ProtocolClient.Session
+          const { state, page, target } = yield* withPage(answering)
+          target.configured = true
+          Object.assign(target, { page })
+          state.targets.set(answering, target)
+          state.targets.set(child, {
+            ...target,
+            kind,
+            targetId: "C1",
+            session: child,
+            scripts: new Map(),
+            rendererChecked: Deferred.makeUnsafe()
+          })
+          Deferred.doneUnsafe(state.targets.get(child)!.rendererChecked!, Effect.void)
+          const exit = yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+            _tag: "Override",
+            override: { _tag: "Locale", locale: "de-DE" }
+          }).pipe(Effect.exit)
+          assert.strictEqual(Exit.isSuccess(exit), ends, String(exit))
+          assert.isNotEmpty(sent)
+        }).pipe(Effect.scoped))
+    }
+  }
+
   const headers: Adapter.Declaration = {
     _tag: "Override",
     override: { _tag: "ExtraHeaders", headers: { "x-gone": "yes" } }
