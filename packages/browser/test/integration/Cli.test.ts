@@ -7,7 +7,7 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
-import { assert, describe, it } from "@effect/vitest"
+import { afterAll, assert, describe, it } from "@effect/vitest"
 import { Browser } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import { Firefox } from "@usestrider/browser/firefox"
@@ -170,7 +170,12 @@ const assertWebM = (file: string) => {
 const names = (listing: { readonly out: string }) =>
   listing.out.split("\n").filter((line) => line.includes("  ")).map((line) => line.split("  ")[0]!)
 
+// Every command and session daemon is a Node process running `strider` from source. Sharing one compile cache saves
+// each from stripping the types and compiling every module again.
+const compileCache = fs.mkdtempSync(path.join(os.tmpdir(), "strider-cli-compiled-"))
+
 const environment = () => ({
+  NODE_COMPILE_CACHE: compileCache,
   XDG_RUNTIME_DIR: fs.mkdtempSync(path.join(os.tmpdir(), "strider-cli-")),
   // The ledger's own, so a test sees only its sessions' records
   XDG_STATE_HOME: fs.mkdtempSync(path.join(os.tmpdir(), "strider-cli-state-")),
@@ -197,6 +202,9 @@ const app = `<title>shop</title>
 </script>`
 
 describe("strider", () => {
+  // A stopped session's daemon may still be writing to it as it exits
+  afterAll(() => fs.rmSync(compileCache, { recursive: true, force: true, maxRetries: 5 }))
+
   it.live(
     "reports a failed call's digest through MCP and only once with JSON",
     () =>
