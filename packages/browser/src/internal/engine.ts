@@ -6039,9 +6039,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     dom.dispatchEvent(element, new Event(type, { bubbles: true, composed: type === "input" }))
 
   /**
-   * The editing host of an element in a design-mode document: `null` for the document itself, else the outermost
-   * editable element around it inside content that isn't editable, or inside its shadow tree. Chromium says all content
-   * of such a document `isContentEditable`, so this reads what each element declares.
+   * The editing host of an element in a document a fill found in design mode: `null` for the document itself, which is
+   * the host while design mode is on, unless content that isn't editable or a shadow tree lies between. Else the
+   * outermost editable element around the element. Chromium says all content of a design-mode document
+   * `isContentEditable`, so this reads what each element declares.
    */
   const designHost = (element: Element): Element | null => {
     let host: Element | null = null
@@ -6050,7 +6051,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (declared === "false") return host
       if (declared !== "inherit") host = node
     }
-    return isShadowRoot(dom.getRootNode(element)) ? host : null
+    return dom.designMode(document) !== "on" || isShadowRoot(dom.getRootNode(element)) ? host : null
   }
 
   /** Focuses an element and selects its contents, so text inserted next replaces them. */
