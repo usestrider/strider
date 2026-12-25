@@ -82,19 +82,19 @@ const firefoxAutomation: Prefs = {
   "browser.aboutwelcome.enabled": false,
   "datareporting.policy.dataSubmissionEnabled": false,
   "toolkit.telemetry.reportingpolicy.firstRun": false,
-  // Firefox answers the session request only once its startup tasks have run, and among them the experiment loader
-  // records its targeting values as telemetry. The loader's schema checks stay on, since without them an experiment
-  // or rollout Firefox would reject enrolls, and so does the enrollment database, since a launch without it on a
-  // kept profile can lose track of what a rollout changed
+  // Firefox gathers targeting values for telemetry during startup, competing with work that delays the BiDi
+  // session. Leave schema validation alone so Firefox can reject invalid recipes. Leave the enrollment database
+  // alone so a reused profile remembers what rollouts changed
   "nimbus.telemetry.targetingContextEnabled": false
 }
 
 /**
  * Each profile's preferences. `automation` turns off update, first-run and data-reporting prompts and experiment
- * targeting telemetry, nothing a page can observe, and the JSON viewer, so a JSON response is the document the
- * server sent, and opens new pages as windows, so a page behind a popup keeps rendering, and preloads no new-tab
- * page, which a window would announce as a context of the default user context; `concurrent` adds background-timer
- * throttling off, which pages can observe, so it is opt-in.
+ * targeting telemetry, none of which a page can observe.
+ * It turns off the JSON viewer, so a JSON response is the document the server sent.
+ * It opens new pages as windows, so a page behind a popup keeps rendering.
+ * It preloads no new-tab page, which a window would announce as a context of the default user context.
+ * `concurrent` adds background-timer throttling off, which pages can observe, so it is opt-in.
  */
 export const firefoxPrefs: Readonly<Record<Profile, Prefs>> = {
   stock: {},

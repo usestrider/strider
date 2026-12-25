@@ -2552,19 +2552,21 @@ user_pref("browser.startup.homepage", "https://example.com/");
               `user_pref("${name}", false);`,
               profile
             )
+            assert.strictEqual(FirefoxLauncher.prefsFor({ profile, prefs: { [name]: true } })[name], true, profile)
           }
           assert.notProperty(FirefoxLauncher.prefsFor({ profile: "stock" }), name)
-          assert.strictEqual(FirefoxLauncher.prefsFor({ prefs: { [name]: true } })[name], true)
           // These decide what enrolls and where enrollments are kept, so they stay Firefox's own defaults
-          for (
-            const kept of [
-              "nimbus.rollouts.enabled",
-              "app.shield.optoutstudies.enabled",
-              "nimbus.validation.enabled",
-              "nimbus.profilesdatastoreservice.enabled"
-            ]
-          ) {
-            assert.notProperty(FirefoxLauncher.prefsFor({}), kept)
+          for (const profile of ["stock", "automation", "concurrent"] as const) {
+            for (
+              const kept of [
+                "nimbus.rollouts.enabled",
+                "app.shield.optoutstudies.enabled",
+                "nimbus.validation.enabled",
+                "nimbus.profilesdatastoreservice.enabled"
+              ]
+            ) {
+              assert.notProperty(FirefoxLauncher.prefsFor({ profile }), kept, profile)
+            }
           }
         }))
 

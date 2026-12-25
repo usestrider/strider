@@ -2,4 +2,4 @@
 "@usestrider/browser": patch
 ---
 
-The `automation` and `concurrent` profiles turn off Firefox's experiment targeting telemetry, which Firefox would otherwise record as it starts. Whether experiments and rollouts enroll is unchanged.
+Firefox launches slightly faster with the `automation` and `concurrent` profiles. It no longer records, as telemetry, the values it uses to decide which experiments and rollouts apply. The profiles leave Firefox's enrollment settings alone.

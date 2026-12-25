@@ -55,7 +55,8 @@ export const stock: LaunchProfile = new LaunchProfile({
  *   public host fails there when Chromium loads Strider's hidden page for it over HTTPS. If the HTTPS attempt fails,
  *   Chromium can fall back to HTTP, and it succeeds; with `HttpsFirstBalancedMode` on, Chromium can block the page
  *   instead, and it fails.
- * - Firefox records no experiment targeting telemetry. Experiments and rollouts stay at Firefox's own defaults.
+ * - Firefox skips recording the values it uses to decide which experiments and rollouts apply. The profile leaves
+ *   Firefox's enrollment settings alone.
  * - Firefox's new-tab preloading is off, preventing hidden new-tab browsers from being loaded and announced as pages.
  * - Firefox's JSON viewer is off, which a page can tell: a JSON response's document is the JSON as served, as in
  *   Chromium and WebKit, not the viewer's page.
