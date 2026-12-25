@@ -1284,6 +1284,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     dispatchEvent: method(EventTarget.prototype, "dispatchEvent"),
     addEventListener: method(EventTarget.prototype, "addEventListener"),
     removeEventListener: method(EventTarget.prototype, "removeEventListener"),
+    contentEditable: getter(HTMLElement.prototype, "contentEditable"),
     isContentEditable: getter(HTMLElement.prototype, "isContentEditable"),
     offsetWidth: getter(HTMLElement.prototype, "offsetWidth"),
     offsetHeight: getter(HTMLElement.prototype, "offsetHeight"),
@@ -6037,6 +6038,22 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const fire = (element: Element, type: "input" | "change") =>
     dom.dispatchEvent(element, new Event(type, { bubbles: true, composed: type === "input" }))
 
+  /**
+   * The editing host of an element in a document a fill found in design mode: `null` for the document itself, which is
+   * the host while design mode is on, unless content that isn't editable or a shadow tree lies between. Else the
+   * outermost editable element around the element. Chromium says all content of a design-mode document
+   * `isContentEditable`, so this reads what each element declares.
+   */
+  const designHost = (element: Element): Element | null => {
+    let host: Element | null = null
+    for (let node: Element | null = element; node !== null; node = dom.parentElement(node)) {
+      const declared = isHTMLElement(node) ? dom.contentEditable(node) : "inherit"
+      if (declared === "false") return host
+      if (declared !== "inherit") host = node
+    }
+    return dom.designMode(document) !== "on" || isShadowRoot(dom.getRootNode(element)) ? host : null
+  }
+
   /** Focuses an element and selects its contents, so text inserted next replaces them. */
   const selectContents = (element: HTMLElement) => {
     if (isHTML(element, "input") || isHTML(element, "textarea")) {
@@ -6324,6 +6341,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     const beforeInputs: Array<Event> = []
     const beforeCanceled = (): boolean => beforeInputs.some((event) => defaultPrevented(event))
+    // Where each event is due, noted as the guard is set: a `window` listener the page added before the fill may have
+    // moved the target or these by the time the guard sees one. A key goes to what has the focus, and the `beforeinput`
+    // that follows it to the target's editing host
+    const active = deepActive()
+    const focused = active !== null && element !== null && flatContains(active, element) ? active : null
+    const host = element === null ? null : designHost(element)
+    let pressed = false
     let changes: MutationObserver | undefined
     let unobserve: (() => void) | undefined
     const took = (event: Event) => {
@@ -6332,6 +6356,20 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       settleFill()
     }
     const noteInput = (event: Event) => current.noteInput(event)
+    // Whether an event was aimed at the target. Its path is fixed as it's dispatched, so it still holds the target
+    // where a listener has since removed the child that got the event. A field is never the target, even one inside it.
+    // Any `body` or root is the document's, as the page may replace them. A `beforeinput` that isn't canceled is judged
+    // by the selection too (`blocker`), so only a canceled one needs its host
+    const aimedAtTarget = (event: Event, recipient: Element, target: Element): boolean => {
+      if (isHTML(recipient, "input") || isHTML(recipient, "textarea")) return false
+      if (event.composedPath().includes(target)) return true
+      const top = isHTML(recipient, "body") || isHTML(recipient, "html")
+      if (pressed && event.type === "beforeinput" && defaultPrevented(event)) {
+        const dueTo = (due: Element | null) => due === null ? top : due === recipient
+        return dueTo(host) || (dom.isConnected(target) && dueTo(designHost(target)))
+      }
+      return top || recipient === focused || flatContains(recipient, target)
+    }
     const handler = (event: Event) => {
       if (!event.isTrusted) return
       if (event.type === "keyup" && current.blocked === null) {
@@ -6342,13 +6380,15 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const recipient = event.composedPath()[0]
       const elsewhere = ancestor ?
         (isElement(recipient) ? describe(recipient) : "another document")
-        : isElement(recipient) && element !== null &&
-            !flatContains(recipient, element) && !flatContains(element, recipient)
+        : isElement(recipient) && element !== null && !aimedAtTarget(event, recipient, element)
         ? describe(recipient) :
         null
-      const blocked = current.blocked ?? elsewhere ?? blocker()
+      // The page may have canceled this event and moved the focus or selection before the guard ran. A canceled event
+      // edits nothing, so where they are now says nothing of it
+      const blocked = current.blocked ?? elsewhere ?? (defaultPrevented(event) ? null : blocker())
       if (blocked === null) {
         current.accepted = true
+        if (event.type === "keydown") pressed = true
         if (event.type === "beforeinput") {
           current.inserting = true
           current.noteBefore(event)
