@@ -15,6 +15,12 @@
  * through its budget, a wait still waiting logs a warning naming the target and what it waits on, and again if it
  * stops waiting with the target still open. A target that has ended already, as everything has once the connection
  * is lost, is never waited for.
+ *
+ * A scope releases its pages one after another, so a browser that answers nothing would cost each its whole budget.
+ * Once a page's release stops with the page still open for want of an answer, its budget out or its close without a
+ * reply, the scope's later releases send their closes and hand their waits on, to a finalizer the scope got before
+ * its first page's release (`closesIn`), which so runs after all of them and waits for those pages at once, each
+ * under a full budget from then. A release that comes once that finalizer has started waits alone.
  */
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
@@ -22,7 +28,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
-import type * as Scope from "effect/Scope"
+import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
@@ -47,6 +53,11 @@ export interface Ownership {
     page: Target.NavigableId,
     options: Adapter.ClosePage
   ) => Effect.Effect<Fiber.Fiber<void, Adapter.AdapterError>>
+  /**
+   * Readies `scope` to release pages; to run before its first page's release is added to it, which every page's
+   * owner gets through `UserContext.newPage` or a transfer. A popup's owner is its opener's.
+   */
+  readonly closesIn: (scope: Scope.Scope) => Effect.Effect<void>
   /**
    * Closes a page its owner's scope released, unless it already closed, and waits for the page's end under the
    * default budget: a page created right after must not meet a browser still closing this one (QUIRKS.md, Q119
@@ -81,6 +92,15 @@ export interface Ownership {
   ) => Effect.Effect<boolean, E, R>
 }
 
+/** What the page releases of one closing scope share. */
+interface Releases {
+  /** Whether one of them stopped with its page still open for want of an answer. */
+  gaveUp: boolean
+  /** Whether the finalizer that waits for those handed on has started: a release from then on waits alone. */
+  waiting: boolean
+  readonly handedOn: Array<Effect.Effect<boolean>>
+}
+
 /** How a wait's warnings name its target and what the browser was asked to do to it. */
 interface Words {
   /** The target, as a warning starts: `Page N1`. */
@@ -91,6 +111,8 @@ interface Words {
   readonly doing: string
   /** The wait, as its warnings name it: `release`. */
   readonly wait: string
+  /** What the wait's time counts from, when not from the wait itself: `its scope released its pages`. */
+  readonly from?: { readonly after: string; readonly of: string } | undefined
   /** What ends: `page`. */
   readonly what: string
   /** What the browser was asked to do: `close`. */
@@ -129,21 +151,24 @@ const listed = (pages: ReadonlyArray<Model.PageEntry>): string =>
     ? pages.map((page) => page.id).join(" and ")
     : `${pages.slice(0, -1).map((page) => page.id).join(", ")}, and ${pages.at(-1)!.id}`
 
+/** Whether a command ran out of time waiting for the browser's reply. */
+const unanswered = (exit: Exit.Exit<void, Adapter.AdapterError>): boolean =>
+  Exit.isFailure(exit) &&
+  exit.cause.reasons.some((reason) => reason._tag === "Fail" && BoundedAdapter.noReply(reason.error))
+
 /**
- * Sends `command` in a fiber of `scope`, which runs to its own end, and waits for `ended` under the default budget
- * from now; it warns halfway through and on giving up, and when the browser refused the command.
+ * Waits for `ended`, which the command `sent` asks for, under the default budget from now; it warns halfway through
+ * and on giving up, and when the command failed, refused or never answered. True when it stops with the target still
+ * open for want of an answer: the budget ran out, or the command got no reply.
  */
 const awaitEnd = Effect.fnUntraced(function*(
-  scope: Scope.Scope,
-  command: Effect.Effect<void, Adapter.AdapterError>,
+  sent: Fiber.Fiber<void, Adapter.AdapterError>,
   ended: Deferred.Deferred<Target.CloseReason>,
   words: Words
 ) {
   const budget = yield* Operation.budget
   const half = Duration.divideUnsafe(budget.budget, 2)
   const halfway = yield* BrowserClock.after(Duration.toMillis(half))
-  // In the model's scope, so it ends with the connection at the latest, and never with the wait
-  const sent = yield* Effect.forkIn(command, scope)
   // The target's end; or the command's failure, after which nothing will end it, or the fold reports what did
   const done = Effect.raceFirst(
     Deferred.await(ended),
@@ -156,40 +181,57 @@ const awaitEnd = Effect.fnUntraced(function*(
   const warn = (message: string) =>
     Effect.logWarning(`${words.target} ${message}`).pipe(Effect.annotateLogs(words.annotation[0], words.annotation[1]))
   if (Option.isNone(yield* done.pipe(BrowserClock.until(halfway)))) {
+    const { from } = words
     yield* warn(
-      `${words.doing} after ${Duration.format(half)}: ${waitingOn()}; ` +
-        `its ${words.wait} waits up to ${Duration.format(budget.budget)} for the ${words.what} to end`
+      `${words.doing} ${
+        from === undefined ? `after ${Duration.format(half)}` : `${Duration.format(half)} after ${from.after}`
+      }: ${waitingOn()}; its ${words.wait} waits up to ${Duration.format(budget.budget)}${
+        from === undefined ? "" : " from then"
+      } for the ${words.what} to end`
     )
     if (Option.isNone(yield* done.pipe(BrowserClock.until(budget.at)))) {
-      return yield* warn(
-        `didn't end within ${Duration.format(budget.budget)} of its ${words.wait}: ${waitingOn()}; ` +
+      yield* warn(
+        `didn't end within ${Duration.format(budget.budget)} of ${from?.of ?? `its ${words.wait}`}: ${waitingOn()}; ` +
           `its ${words.wait} stopped waiting`
       )
+      return true
     }
   }
-  if (Option.isSome(yield* Deferred.poll(ended))) return
-  const failure = Option.flatMap(Option.fromUndefinedOr(sent.pollUnsafe()), refused)
+  if (Option.isSome(yield* Deferred.poll(ended))) return false
+  const exit = sent.pollUnsafe()
+  if (exit === undefined) return false
+  const failure = refused(exit)
   if (Option.isSome(failure)) {
-    yield* warn(`${words.undone}: the browser refused the command to ${words.command} it (${failure.value})`)
+    const why = unanswered(exit) ? "didn't answer" : "refused"
+    yield* warn(`${words.undone}: the browser ${why} the command to ${words.command} it (${failure.value})`)
   }
+  return unanswered(exit)
 })
 
 export const make = Effect.fnUntraced(function*() {
   const modelScope = yield* Effect.scope
   const skipped = new WeakMap<Model.ContextEntry, Set<Model.PageEntry>>()
   const removers = new WeakMap<Model.ContextEntry, { readonly scope: Scope.Scope; readonly removes: () => boolean }>()
-  /** Closes a page and waits for its end, under the default budget. */
-  const closing = (adapter: Adapter.AdapterConnection, page: Model.PageEntry) =>
-    awaitEnd(modelScope, adapter.closePage(page.id, { runBeforeUnload: false }), page.closed, {
+  const releases = new WeakMap<Scope.Scope, Releases>()
+  /** Sends a page's close, in the model's scope, so it ends with the connection at the latest, never with a wait. */
+  const sendClose = (adapter: Adapter.AdapterConnection, page: Model.PageEntry) =>
+    Effect.forkIn(adapter.closePage(page.id, { runBeforeUnload: false }), modelScope)
+  /** Waits for the end of a page whose close was sent, under the default budget. */
+  const awaitPage = (sent: Fiber.Fiber<void, Adapter.AdapterError>, page: Model.PageEntry, from?: Words["from"]) =>
+    awaitEnd(sent, page.closed, {
       target: `Page ${page.id}`,
       annotation: ["browser.page.id", page.id],
       doing: "is still closing",
       wait: "release",
+      from,
       what: "page",
       command: "close",
       undone: "wasn't closed",
       remaining: () => "the page hasn't ended"
     })
+  /** Closes a page and waits for its end, under the default budget. */
+  const closing = (adapter: Adapter.AdapterConnection, page: Model.PageEntry) =>
+    Effect.flatMap(sendClose(adapter, page), (sent) => awaitPage(sent, page))
   const connected = yield* Deferred.make<Adapter.AdapterConnection>()
   let handoffClaims: BoundedAdapter.Bounded["claims"]
   const isClosing = (page: Model.PageEntry): boolean => {
@@ -227,6 +269,19 @@ export const make = Effect.fnUntraced(function*() {
         Deferred.await(connected),
         (adapter) => Effect.forkIn(adapter.closePage(page, options), modelScope)
       ),
+    closesIn: (scope) =>
+      Effect.suspend(() => {
+        if (releases.has(scope)) return Effect.void
+        const shared: Releases = { gaveUp: false, waiting: false, handedOn: [] }
+        releases.set(scope, shared)
+        return Scope.addFinalizer(
+          scope,
+          Effect.suspend(() => {
+            shared.waiting = true
+            return Effect.all(shared.handedOn, { concurrency: "unbounded", discard: true })
+          })
+        )
+      }),
     release: Effect.fnUntraced(
       function*(page: Model.PageEntry, by?: Scope.Scope) {
         const state = yield* page.state.get
@@ -244,7 +299,20 @@ export const make = Effect.fnUntraced(function*() {
           skipped.set(page.contextEntry, pending)
           return
         }
-        yield* closing(adapter, page)
+        const shared = by === undefined ? undefined : releases.get(by)
+        const sent = yield* sendClose(adapter, page)
+        // With its own release's budget, clock and logger, whenever it runs
+        const context = yield* Effect.context<never>()
+        if (shared !== undefined && shared.gaveUp && !shared.waiting) {
+          shared.handedOn.push(
+            awaitPage(sent, page, {
+              after: "its scope released its pages",
+              of: "its scope releasing its pages"
+            }).pipe(Effect.provideContext(context))
+          )
+        } else if ((yield* awaitPage(sent, page)) && shared !== undefined) {
+          shared.gaveUp = true
+        }
       },
       // Cleanup: its budget is its own, never the deadline of the operation whose scope it finalizes
       Operation.detached
@@ -253,7 +321,8 @@ export const make = Effect.fnUntraced(function*() {
       function*(context: Model.ContextEntry) {
         if (Option.isSome(yield* Deferred.poll(context.closed))) return
         const adapter = yield* Deferred.await(connected)
-        yield* awaitEnd(modelScope, adapter.removeUserContext(context.id), context.closed, {
+        const sent = yield* Effect.forkIn(adapter.removeUserContext(context.id), modelScope)
+        yield* awaitEnd(sent, context.closed, {
           target: `Context ${context.id}`,
           annotation: ["browser.context.id", context.id],
           doing: "is still being removed",

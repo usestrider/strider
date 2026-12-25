@@ -947,6 +947,8 @@ export const reconcile = (
   ) => {
     const withParent: BrowsingContext.Info = { ...info, parent: info.parent ?? parent ?? null }
     seen.add(withParent.context)
+    // The adapter's own blank tabs are neither held nor added, as their creation events aren't
+    if (Windows.hidden(state, withParent.context)) return
     // A possible blank tab whose creation hasn't answered is held back, with its frames, as its creation event would be
     if (Windows.hold(state, withParent, true, true)) {
       Preloads.holdParked(state, withParent, 0, true)
