@@ -1254,6 +1254,9 @@ export interface ReadonlyLocator
  * editable, and not inert; `focus`, `press`, and `pressSequentially` check not inert; `blur` has no checks by default; `selectOption` checks enabled;
  * `selectText` checks only visibility; `scrollIntoView` checks stability. `setInputFiles` runs no readiness checks.
  *
+ * An element is inert when it or an ancestor has the `inert` attribute, or it is outside the topmost open modal
+ * dialog. In a frame, it is also inert when an iframe on the way to it is, cross-origin ones too.
+ *
  * Pointer actions, `scrollIntoView`, and the `inViewport` and `receivesPointer` checks require a layout box on
  * the target and on each ancestor iframe. They wait with `NotVisible` while a box is missing, even with
  * `checks: { visible: false }`. A `display: contents` target can use the boxes of its rendered content.

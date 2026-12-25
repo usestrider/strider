@@ -457,9 +457,14 @@ export type Clip = typeof Clip.Type
  */
 export type FrameShown = "visible" | "rendered" | "hidden" | "boxless"
 
-/** A request routed into a frame carries how the iframes on the way show its document. */
+/**
+ * A request routed into a frame carries how the iframes on the way show its document, and, for an action that checks
+ * it, whether one of them is inert. Only that it is: the reason quotes the embedding page, which the document asked
+ * may not read, so the caller keeps it and puts it in the answer.
+ */
 interface Embedded {
   readonly frameShown?: FrameShown
+  readonly frameInert?: boolean
 }
 
 /** What the engine's `element` is asked: the one match of `steps`, or all of them. */
@@ -476,6 +481,11 @@ interface ElementRequest extends Embedded {
    * `[element, identity, shown]`.
    */
   readonly identify?: boolean
+  /**
+   * With `identify`: add why this document makes the iframe inert, as JSON, or `null` when it doesn't. An inert
+   * iframe isn't scrolled into view.
+   */
+  readonly inert?: boolean
   /** Answer the control the element stands for, as a form action acts on: a label's control. */
   readonly control?: boolean
   /**
@@ -633,6 +643,8 @@ export type Request =
     readonly point: { readonly x: number; readonly y: number } | null
     /** The identity the iframe's lookup answered: the answer says whether the iframe found has it still. */
     readonly identity?: string
+    /** Answer why this document makes the iframe inert, if it does; an inert one isn't scrolled or hit-tested. */
+    readonly inert?: boolean
   }
   /**
    * Whether an iframe on the way to an input action's element holds the focus: this document's focused element,
@@ -655,6 +667,8 @@ export type Request =
     readonly steps: ReadonlyArray<Step>
     readonly identity: string
     readonly current: FrameShown
+    /** Whether this document made the iframe inert, to watch for a change in that too. */
+    readonly inert?: boolean
     readonly cap: number
     readonly token?: string | undefined
   }
@@ -945,7 +959,9 @@ export const Response = Schema.Union([
     /** Given an identity, whether the iframe found has it: the same iframe, holding the same frame. */
     held: Schema.optionalKey(Schema.Boolean),
     /** How the iframe shows the document it holds, in this document alone. */
-    shown: Schema.optionalKey(Schema.Literals(["visible", "rendered", "hidden", "boxless"]))
+    shown: Schema.optionalKey(Schema.Literals(["visible", "rendered", "hidden", "boxless"])),
+    /** Given `inert`, why this document makes the iframe inert, when it does. */
+    inert: Schema.optionalKey(NotReady)
   }),
   /**
    * A `frameFocus`'s answer: whether the steps still find the iframe with the identity given, and who has this
@@ -979,6 +995,8 @@ export const Response = Schema.Union([
 export type Response = typeof Response.Type
 
 /** Decodes the engine's answer: the JSON text it returns. */
+export const decodeNotReady = Schema.decodeUnknownEffect(Schema.fromJsonString(NotReady))
+
 export const decodeResponse = Schema.decodeUnknownEffect(Schema.fromJsonString(Response))
 
 /**
@@ -5274,6 +5292,16 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return modal !== null ? { _tag: "BlockedByModal", dialog: describe(modal) } : null
   }
 
+  /**
+   * `inertReason` for an action's readiness. With an iframe on the way inert, the element is too, whatever its own
+   * document says: the answer is an `Inert` that names nothing, which the caller replaces with the iframe's reason.
+   */
+  const actionInert = (
+    element: Element,
+    shown: FrameShown | undefined,
+    frameInert: boolean | undefined
+  ): NotReady | null => frameInert === true ? { _tag: "Inert", by: "" } : inertReason(element, shown)
+
   /** Geometric bounds only; the browser's hit test determines whether ancestors or overlays block a centre. */
   const viewportBounds = (inherited?: Clip): Clip => ({
     left: Math.max(0, inherited?.left ?? 0),
@@ -6930,8 +6958,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         )
       ) reason = { _tag: "Disabled" }
       else if (checks.editable && readOnly(controlTarget(element))) reason = { _tag: "ReadOnly" }
-      else if (checks.notInert && (inert = inertReason(element, shown)) !== null) reason = inert
-      else if (
+      else if (checks.notInert && (inert = actionInert(element, shown, (request as Embedded).frameInert)) !== null) {
+        reason = inert
+      } else if (
         (action._tag === "Scroll" || action._tag === "Point" || checks.inViewport || checks.receivesPointer) &&
         (shown === "boxless" || !hasBox(element))
       ) reason = { _tag: "NotVisible" }
@@ -7021,7 +7050,16 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         }
         // `ready` runs page code, such as focus handlers, which can change the tree: what follows walks it afresh
         treeScope = null
-        let response = ready(element, action, request.apply, state.scrolled, point, checks, shown)
+        let response = ready(
+          element,
+          action,
+          request.apply,
+          state.scrolled,
+          point,
+          checks,
+          shown,
+          (request as Embedded).frameInert
+        )
         if (response._tag === "Retry") {
           reason = response.reason
         } else {
@@ -7201,7 +7239,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     scrolled: boolean,
     point: { x: number; y: number } | null,
     checks: Checks,
-    shown: FrameShown | undefined
+    shown: FrameShown | undefined,
+    frameInert: boolean | undefined
   ): Response | { readonly _tag: "Retry"; readonly reason: NotReady } => {
     const answer = {
       _tag: "Ready" as const,
@@ -7315,7 +7354,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           if (checks.visible && !rendered(element, false, shown)) reason = { _tag: "NotVisible" }
           else if (checks.enabled && !enabledControl(element)) reason = { _tag: "Disabled" }
           else if (checks.editable && readOnly(field)) reason = { _tag: "ReadOnly" }
-          else if (checks.notInert) reason = inertReason(element, shown)
+          else if (checks.notInert) reason = actionInert(element, shown, frameInert)
           return reason === null ? undefined : { _tag: "Retry", reason }
         }
         if (settable(field)) {
@@ -8977,7 +9016,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * `setInputFiles`, `Locator.evaluate` and a frame's iframe need. Otherwise a `Response` as JSON text: no match,
    * several, an invalid selector, or, for an iframe, an element that isn't one.
    */
-  const element = (text: string): Element | Array<Element> | readonly [Element, string | null, FrameShown] | string => {
+  const element = (text: string): ReturnType<typeof elementOf> => {
     const request = JSON.parse(text) as ElementRequest
     return elementOf(request)
   }
@@ -8999,7 +9038,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   const elementOf = (
     request: ElementRequest
-  ): Element | Array<Element> | readonly [Element, string | null, FrameShown] | string => {
+  ):
+    | Element
+    | Array<Element>
+    | readonly [Element, string | null, FrameShown]
+    | readonly [Element, string | null, FrameShown, string | null]
+    | string =>
+  {
     clearTreeCaches()
     if (request.at !== undefined) {
       const recipient = shownRecipient?.deref()
@@ -9039,11 +9084,19 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         } satisfies Response
       )
     }
-    if (request.scroll === true && request.frameShown !== "boxless" && !inViewport(one) && hasBox(one)) {
+    const inertness = request.inert === true ? inertReason(one, request.frameShown) : null
+    if (
+      request.scroll === true && request.frameShown !== "boxless" && request.frameInert !== true &&
+      inertness === null &&
+      !inViewport(one) && hasBox(one)
+    ) {
       scrollIntoView(one, "center", "center")
     }
     if (request.control === true) return controlTarget(one)
-    return request.identify === true ? [one, frameIdentity(one), frameShown(one)] : one
+    if (request.identify !== true) return one
+    return request.inert === true
+      ? [one, frameIdentity(one), frameShown(one), inertness === null ? null : JSON.stringify(inertness)]
+      : [one, frameIdentity(one), frameShown(one)]
   }
 
   /** An iframe's content box origin, scrolled into view when asked, and what the pointer would hit at a point. */
@@ -9059,7 +9112,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       ownShown !== "boxless" && shown !== "boxless" &&
       !(request.visible === true && (ownShown === "hidden" || shown === "hidden"))
     let scrolled = false
-    if (request.scroll && canUseGeometry()) {
+    const inertness = request.inert === true ? inertReason(iframe, shown) : null
+    if (request.scroll && inertness === null && canUseGeometry()) {
       let outside = visibleFragment(iframe, request.clip) === null
       if (!outside) {
         const observation = clippedByScroller(iframe, request.cap ?? 1000, request.clip)
@@ -9084,7 +9138,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       y: rect.top + parseFloat(style.borderTopWidth) + parseFloat(style.paddingTop)
     }
     let covered: NotReady | null = null
-    if (request.point !== null && canUseGeometry()) {
+    if (request.point !== null && inertness === null && canUseGeometry()) {
       const point = { x: origin.x + request.point.x, y: origin.y + request.point.y }
       const hit = hitTarget(point.x, point.y)
       // `scroll` is the inViewport check
@@ -9108,6 +9162,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       covered,
       scroll: { x: scrollX, y: scrollY },
       shown: ownShown,
+      ...(inertness === null ? {} : { inert: inertness }),
       ...(request.identity === undefined ? {} : { held: frameIdentity(iframe) === request.identity })
     }
   }
@@ -9142,7 +9197,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         const found = resolve(request.steps, shown)
         if (found.length !== 1) return true
         const iframe = found[0]!
-        return frameIdentity(iframe) !== request.identity || frameShown(iframe) !== request.current
+        return frameIdentity(iframe) !== request.identity || frameShown(iframe) !== request.current ||
+          (request.inert !== undefined && inert(iframe) !== request.inert)
       } catch {
         return true
       }
@@ -9630,6 +9686,7 @@ export type CooperativeCommand =
       readonly clip?: Clip
       readonly frameOrigin?: { readonly x: number; readonly y: number }
       readonly frameShown?: FrameShown
+      readonly frameInert?: boolean
     }
     | { readonly command: "cancel" }
     | { readonly command: "finish" }
@@ -9926,6 +9983,7 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
     if (command.frameShown !== undefined) {
       session.request = { ...session.request, frameShown: command.frameShown }
     }
+    if (command.frameInert !== undefined) session.request = { ...session.request, frameInert: command.frameInert }
     if (command.decision === "invalidate" && session.request.op === "act") {
       // Do not consume a stale shared capture token when a callback has changed DOM/focus/scroll.
       const { clip: _clip, frameOrigin: _frameOrigin, stability: _capture, ...fresh } = session.request

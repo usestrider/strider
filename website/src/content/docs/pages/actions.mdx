@@ -281,7 +281,8 @@ A point already in view scrolls nothing. Otherwise the action finds the containe
 
 - "Stable": stopped moving. "In the viewport": scrolled there. "Receives the pointer": nothing outside the element that must receive the pointer covers the point.
   "Not inert": not under an `inert` attribute, nor outside the topmost open modal dialog, the one last in the
-  document. That dialog and its content aren't inert even when an ancestor has `inert`.
+  document. That dialog and its content aren't inert even when an ancestor has `inert`. In a frame, an iframe on
+  the way that is inert by the same rule, in the document it is in, makes the whole frame inert.
 - After the checks pass, it checks once more and sends. With `receivesPointer` on, if something outside the element
   that must receive the pointer covers the point in between, the page never sees the click, and the action checks again.
 - If a cross-document navigation is already pending in the target frame (or an ancestor, including the main frame),

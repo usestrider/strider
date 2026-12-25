@@ -914,7 +914,8 @@ describe("cooperative runtime", () => {
             owner,
             () =>
               Effect.sync(() => {
-                assert.strictEqual(frameRequests.length, 0)
+                // Only an iframe that starts shown and not inert is prepared
+                assert.strictEqual(frameRequests.length, turnsInert ? 1 : 0)
                 hopShown = next
                 hopInert = turnsInert
                 return "continue" as const
@@ -927,16 +928,18 @@ describe("cooperative runtime", () => {
           const resume = commands[1]!
           assert(start.command === "start" && start.request.op === "act")
           assert.strictEqual((start.request as { readonly frameShown?: Engine.FrameShown }).frameShown, previous)
-          assert.isUndefined(start.request.clip)
-          assert.isUndefined(start.request.frameOrigin)
+          if (!turnsInert) {
+            assert.isUndefined(start.request.clip)
+            assert.isUndefined(start.request.frameOrigin)
+          }
           assert(resume.command === "resume")
           assert.strictEqual(resume.decision, "invalidate")
           assert.strictEqual(resume.frameShown, next)
           assert.strictEqual((resume as { readonly frameInert?: boolean }).frameInert, turnsInert)
           if (turnsInert) {
-            // An inert iframe isn't prepared, so nothing is scrolled into view for it
+            // An inert iframe isn't prepared again, so nothing is scrolled into view for it
             assert.isUndefined(resume.clip)
-            assert.strictEqual(frameRequests.length, 0)
+            assert.strictEqual(frameRequests.length, 1)
             return
           }
           assert.deepStrictEqual(resume.clip, viewport)

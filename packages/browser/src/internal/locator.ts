@@ -2058,7 +2058,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const translated = yield* this.translate(
         answer.routed,
         response.point,
-        { visible: true, inViewport: true, receivesPointer: false },
+        { visible: true, notInert: true, inViewport: true, receivesPointer: false },
         id
       ).pipe(Effect.mapError((failure) => this.sendFailure("Locator.dragTo", failure, record)))
       if (translated._tag === "Navigating") return translated
@@ -3023,7 +3023,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   translate(
     routed: Runtime.Routed,
     point: { readonly x: number; readonly y: number },
-    checks: { readonly visible: boolean; readonly inViewport: boolean; readonly receivesPointer: boolean },
+    checks: {
+      readonly visible: boolean
+      readonly notInert: boolean
+      readonly inViewport: boolean
+      readonly receivesPointer: boolean
+    },
     id: Diagnostics.OperationId
   ): Effect.Effect<
     | {
@@ -3056,6 +3061,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               cap: Runtime.roundCap((yield* Operation.record).left()),
               point: checks.receivesPointer ? at : null,
               identity: hop.identity,
+              ...(checks.notInert ? { inert: true } : {}),
               ...Runtime.shownAt(routed.hops, index)
             }, id),
             (value) => ({ _tag: "Answer" as const, value })
@@ -3070,6 +3076,24 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         const frame = answer.value.value
         if (frame.shown === "boxless" || (checks.visible && frame.shown === "hidden")) {
           return { _tag: "NotReady", reason: { _tag: "NotVisible" } } as const
+        }
+        // One that turned inert since the round: inert, not covered, naming the outermost, since that's the one a
+        // round watches. A document inside an inert iframe is hit by nothing, so a miss asks the outer ones too
+        if (checks.notInert && (frame.inert !== undefined || frame.covered !== null)) {
+          for (const [outer, each] of routed.hops.entries()) {
+            const read = yield* Runtime.sendToDocument(runtime, page, each.document, {
+              op: "frame",
+              steps: each.steps,
+              scroll: false,
+              point: null,
+              inert: true,
+              ...Runtime.shownAt(routed.hops, outer)
+            }, id)
+            if (Option.isSome(read) && read.value._tag === "Frame" && read.value.inert !== undefined) {
+              return { _tag: "NotReady", reason: read.value.inert } as const
+            }
+          }
+          if (frame.inert !== undefined) return { _tag: "NotReady", reason: frame.inert } as const
         }
         // The iframe moved into view: the point inside it is right, but the next round reads it again
         if (frame.scrolled) return { _tag: "NotReady", reason: { _tag: "OutsideViewport" } } as const
