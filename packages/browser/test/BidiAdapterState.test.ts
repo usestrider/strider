@@ -7444,6 +7444,31 @@ describe("BidiAdapter state", () => {
       }))
   }
 
+  it.effect("keeps the replacement provisional when the middle request aborts before the third request", () =>
+    Effect.gen(function*() {
+      const { ends, event, facts, info, reply, request, slow, state, url } = yield* overtakenGoto()
+      event("browsingContext.navigationStarted", info("A", 100, url))
+      event("network.beforeRequestSent", request("A", "goto", 100, url))
+      event("browsingContext.navigationFailed", info("A", 101, url))
+      event("browsingContext.navigationStarted", info("N", 101, slow))
+      const n = state.navigations.get("N")!.id
+      yield* reply
+      event("network.beforeRequestSent", request("N", "slow", 102, slow))
+      event("browsingContext.navigationFailed", info("N", 103, slow))
+      event("browsingContext.navigationStarted", info("M", 103, url))
+      // The abort says N lost, but only M's own request distinguishes M from a restart of A.
+      event("network.fetchError", { ...request("N", "slow", 104, slow), errorText: "NS_BINDING_ABORTED" })
+      event("network.beforeRequestSent", request("M", "third", 105, url))
+      const m = state.navigations.get("M")!.id
+      event("browsingContext.navigationCommitted", info("M", 106, url))
+      assert.deepStrictEqual((yield* ends).map((fact) => fact.outcome), [{ _tag: "Superseded", by: n }])
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === n)
+          .map((fact) => fact.outcome),
+        [{ _tag: "Superseded", by: m }]
+      )
+    }))
+
   it.effect("keeps a same-URL start until its own request arrives after the evaluation reply", () =>
     Effect.gen(function*() {
       const { ends, event, facts, info, reply, request, url } = yield* overtakenGoto()
