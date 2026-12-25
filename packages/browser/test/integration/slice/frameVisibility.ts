@@ -132,79 +132,53 @@ export const frameVisibility = <R>(
       }
     }).pipe(Effect.scoped))
 
-  it.effect("refuses to click a button in a hidden iframe as not visible", () =>
+  it.effect("reports NotVisible when clicking inside a hidden, empty or display:none iframe", () =>
     Effect.gen(function*() {
       const { origin } = yield* site
       const page = yield* newPage
+      const button = (id: string, style: string, name: string) =>
+        `<iframe id="${id}" style="${style}" src="${fixtureUrl(origin, counter(name))}"></iframe>`
       yield* page.goto(
         fixtureUrl(
           origin,
-          `<iframe id="hidden" style="visibility:hidden" src="${fixtureUrl(origin, counter("Hidden"))}"></iframe>`
+          button("hidden", "visibility:hidden", "Hidden") + button("empty", "width:0;height:0;border:0", "Empty") +
+            button("none", "display:none", "Hidden")
         ),
         { waitUntil: "load" }
       )
-      const frame = page.frame(page.locator("#hidden"))
-      const error = yield* frame.getByRole("button", { name: "Add" }).click().pipe(
-        Deadline.within("1 second"),
-        Effect.flip
-      )
-      assert(Deadline.isTimeout(error), String(error))
-      assert(
-        error.history.some((entry) => (entry.value as { _tag: string })._tag === "NotVisible"),
-        JSON.stringify(error.history)
-      )
-      assert.strictEqual(yield* frame.locator("#count").readText, "0")
-    }).pipe(Effect.scoped))
-
-  it.effect("reports NotVisible when clicking inside an empty iframe", () =>
-    Effect.gen(function*() {
-      const { origin } = yield* site
-      const page = yield* newPage
-      yield* page.goto(
-        fixtureUrl(
-          origin,
-          `<iframe style="width:0;height:0;border:0" src="${fixtureUrl(origin, counter("Empty"))}"></iframe>`
-        ),
-        { waitUntil: "load" }
-      )
-      const frame = page.frame(page.locator("iframe"))
-      const button = frame.locator("button")
-      assert.isFalse(yield* button.isVisible)
-      const error = yield* button.click().pipe(Deadline.within("1 second"), Effect.flip)
-      assert(Deadline.isTimeout(error), String(error))
-      assert(
-        error.history.some((entry) => (entry.value as { _tag: string })._tag === "NotVisible"),
-        JSON.stringify(error.history)
-      )
-      assert.strictEqual(yield* frame.locator("#count").readText, "0")
-    }).pipe(Effect.scoped))
-
-  it.effect("reports NotVisible when clicking inside a display:none iframe with the visible check off", () =>
-    Effect.gen(function*() {
-      const { origin } = yield* site
-      const page = yield* newPage
-      yield* page.goto(
-        fixtureUrl(
-          origin,
-          `<iframe id="none" style="display:none" src="${fixtureUrl(origin, counter("Hidden"))}"></iframe>`
-        ),
-        { waitUntil: "load" }
-      )
-      const frame = page.frame(page.locator("#none"))
-      const error = yield* frame.locator("button").click({ checks: { visible: false } }).pipe(
-        Deadline.within("1 second"),
-        Effect.flip
-      )
-      assert(Deadline.isTimeout(error), String(error))
+      const hidden = page.frame(page.locator("#hidden"))
+      const empty = page.frame(page.locator("#empty"))
+      const none = page.frame(page.locator("#none"))
+      assert.isFalse(yield* empty.locator("button").isVisible)
+      // Three frames, and no click sends anything, so they wait out their deadlines together
+      const errors = yield* Effect.all({
+        hidden: hidden.getByRole("button", { name: "Add" }).click().pipe(Deadline.within("1 second"), Effect.flip),
+        empty: empty.locator("button").click().pipe(Deadline.within("1 second"), Effect.flip),
+        // With the visible check off, where only the missing box refuses it
+        none: none.locator("button").click({ checks: { visible: false } }).pipe(
+          Deadline.within("1 second"),
+          Effect.flip
+        )
+      }, { concurrency: "unbounded" })
+      for (const error of [errors.hidden, errors.empty]) {
+        assert(Deadline.isTimeout(error), String(error))
+        assert(
+          error.history.some((entry) => (entry.value as { _tag: string })._tag === "NotVisible"),
+          JSON.stringify(error.history)
+        )
+      }
+      assert(Deadline.isTimeout(errors.none), String(errors.none))
       assert.strictEqual(
-        Option.match(error.last, {
+        Option.match(errors.none.last, {
           onNone: () => undefined,
           onSome: ({ value }) => (value as { _tag?: string })._tag
         }),
         "NotVisible",
-        `${JSON.stringify(error.history)} (${error.message})`
+        `${JSON.stringify(errors.none.history)} (${errors.none.message})`
       )
-      assert.strictEqual(yield* frame.locator("#count").readText, "0")
+      for (const frame of [hidden, empty, none]) {
+        assert.strictEqual(yield* frame.locator("#count").readText, "0")
+      }
     }).pipe(Effect.scoped))
 
   it.effect("excludes a visible-filtered inner iframe when its outer iframe is hidden", () =>
