@@ -2543,6 +2543,33 @@ user_pref("browser.startup.homepage", "https://example.com/");
           assert.strictEqual(own["ui.allPointerCapabilities"], 6)
         }))
 
+      it.effect("turns off experiment targeting telemetry in the automation and concurrent profiles", () =>
+        Effect.sync(() => {
+          const name = "nimbus.telemetry.targetingContextEnabled"
+          for (const profile of ["automation", "concurrent"] as const) {
+            assert.include(
+              FirefoxLauncher.userJs(FirefoxLauncher.prefsFor({ profile })),
+              `user_pref("${name}", false);`,
+              profile
+            )
+            assert.strictEqual(FirefoxLauncher.prefsFor({ profile, prefs: { [name]: true } })[name], true, profile)
+          }
+          assert.notProperty(FirefoxLauncher.prefsFor({ profile: "stock" }), name)
+          // These decide what enrolls and where enrollments are kept, so they stay Firefox's own defaults
+          for (const profile of ["stock", "automation", "concurrent"] as const) {
+            for (
+              const kept of [
+                "nimbus.rollouts.enabled",
+                "app.shield.optoutstudies.enabled",
+                "nimbus.validation.enabled",
+                "nimbus.profilesdatastoreservice.enabled"
+              ]
+            ) {
+              assert.notProperty(FirefoxLauncher.prefsFor({ profile }), kept, profile)
+            }
+          }
+        }))
+
       it.effect("writes the caller's preferences last, over the profile's and Strider's own", () =>
         Effect.sync(() => {
           const prefs = FirefoxLauncher.prefsFor({

@@ -57,8 +57,8 @@ const AdasFirefox = Firefox.layer({
 - No endpoint by the launch's [deadline](/docs/deadlines) fails the layer with `Deadline.Timeout`, or
   [`ProcessExited`](/docs/api/browser/Browser#ProcessExited) if Firefox exited.
 - On Firefox, a launch profile is the preferences it writes to the profile's `user.js`; its Chromium switches are
-  ignored. `LaunchProfile.automation`, the default, writes: no first-run page,
-  no updates, no telemetry, the JSON viewer and new-tab preloading off, and popups opened as windows.
+  ignored. `LaunchProfile.automation`, the default, writes: no update, first-run, or data-reporting prompts, the JSON
+  viewer and new-tab preloading off, and popups opened as windows.
 - `LaunchProfile.stock` sets nothing, for Firefox as a person's install shows it, with its first-run page, JSON
   viewer, and popups in tabs. [`LaunchProfile.concurrent`](/docs/tools/testing#concurrent-pages) also turns off
   background timer throttling, for pages that run side by side.
