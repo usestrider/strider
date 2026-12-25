@@ -78,8 +78,10 @@ const AdasFirefox = Firefox.layer({
 - A launch reads a `userDataDir`'s `user.js` and `prefs.js`, restores any leftover `prefs.js`, and writes `user.js`
   before Firefox starts. If any of those fails, or if the profile directory can't be created or resolved, the layer
   fails with [`ProfileUnavailable`](/docs/api/browser/Browser#ProfileUnavailable).
-- Closing the layer's scope asks Firefox to quit and waits up to five seconds for it to exit, since Firefox writes
-  cookies and localStorage to the profile as it quits. A Firefox still running after that is stopped with signals.
+- Closing the layer's scope on a `userDataDir` asks Firefox to quit and waits up to five seconds for it to exit,
+  since Firefox writes cookies and localStorage to the profile as it quits. A Firefox still running after that is
+  stopped with signals. A temporary profile is deleted anyway, so its Firefox is stopped with signals at once. For it
+  to quit by itself, run `browser.close` on the `Browser` service before the layer closes.
 
 ### Preferences
 

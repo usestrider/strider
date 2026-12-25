@@ -390,7 +390,8 @@ export const command = (
  * process release's signals, run. It waits for the exit, not the reply: Firefox answers `browser.close` before it
  * has written its profile's cookies and localStorage. Only the exit, by a signal too, or the five seconds end the
  * wait: a close that fails or a connection lost first doesn't, since the browser may still be writing its profile.
- * Neither the caller's interruption nor its deadline shortens the five seconds.
+ * Neither the caller's interruption nor its deadline shortens the five seconds. A Firefox whose temporary profile goes
+ * with it has nothing to write, so its `close` signals it in place of asking.
  */
 export const closeGracefully: (
   name: string,
@@ -550,7 +551,8 @@ const emptyGroup: (
 /**
  * Starts the browser in the scope. Closing the scope terminates it, killing it after `forceKillAfter` if it
  * hasn't exited. This raw process release sends a signal immediately; a connected Chromium or Firefox layer first
- * asks the browser to close and waits for it to exit (`closeGracefully`), with its own five-second budget. A
+ * ends the browser and waits for it to exit (`closeGracefully`), with its own five-second budget, asking it to close,
+ * or signaling a Firefox on a temporary profile. A
  * browser that has exited cleanly by then has what is left of its process group ended first, and on Linux a crash
  * handler of Chromium's that holds it (`emptyGroup`). Core dumps are off unless `coreDumps` is true (see `command`).
  */

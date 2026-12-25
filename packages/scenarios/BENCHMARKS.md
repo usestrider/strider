@@ -703,7 +703,8 @@ For a scenario use `-f workload=scenarios -f only=login`. Scenarios requiring de
 when recordings are absent; this workflow never records from live sites or silently replaces recordings.
 The ordinary paired modes, described here, are every mode but the two
 [comparisons with Playwright](#hosted-comparison-with-playwright-at-two-commits), which have their own pins and run
-each ref's own harness. In the ordinary paired modes only pinned stock Chromium is supported. Different `flake.lock`, `flake.nix` or browser version pins
+each ref's own harness, and [`firefox-launch-phases`](#firefox-launch-phases), which runs on Firefox and has its own
+pins. In the ordinary paired modes only pinned stock Chromium is supported. Different `flake.lock`, `flake.nix` or browser version pins
 in the driver, base or head are rejected so the browser and system environment remain common. Before workers start, the driver records its executable path, SHA-256 and
 version output and checks the version against its pins. Dependencies and builds are separate for each ref.
 In these modes the dispatched branch supplies the measurement driver, overlaid onto both checkouts, so a base predating
@@ -1052,6 +1053,25 @@ Evidence for the placement change (hosted Chromium 155.0.8059.79): a trace of th
 twenty windows taking about 22 ms each, serially inside the browser, so that closing them concurrently saved nothing
 (release 430.5 ms against 427.3 ms). The default path measured 1.578× Playwright [1.560, 1.597] and the emulated
 variant 0.907× [0.898, 0.916], head against base main (32 rounds, one job).
+
+## Firefox launch phases
+
+`workload=bench`, `only=firefox-launch-phases` times the parts of the `launch` scenario on Firefox: two Strider
+refs on the pinned stock Firefox and `playwright-core` on its patched one, one attempt of each per round in rotated
+order, after 3 warmup rounds. Leave `browser` at `chromium`. The boundaries are the endpoint Firefox is ready on
+(Strider only), the browser available, the page open, loaded and read, the page closed, and the browser closed.
+
+The refs may differ in `flake.nix` and `browsers.json`, since every arm runs in the driver's environment, but not in
+`flake.lock` or the Firefox version. The summary gives each phase's medians and paired differences in milliseconds.
+Five further untimed rounds per ref log every WebSocket message (`messages.ndjson`) and count the ones Firefox held
+for about 40 ms behind the one before.
+That count is an estimate: it takes messages received 35 to 50 ms after the one before with nothing sent between,
+which shows a gap and not its cause.
+
+```sh
+gh workflow run benchmarks.yml --ref <branch> -f base=<sha> -f head=<sha> -f workload=bench \
+  -f only=firefox-launch-phases -f runs=40
+```
 
 ## Transfer scaling and retention diagnostics
 

@@ -1729,18 +1729,21 @@ session state most callers don't use; leaving `args: ["--no-startup-window"]` as
 flag with no stated trade; and deferring Strider's attach work on the startup page, which recovered nothing and
 would have dropped that page's early events.
 
-## Owned Chromium and Firefox attempt graceful close before termination
+## An owned Chromium, or a Firefox on a kept profile, is asked to close before termination
 
-A successfully connected, owned Chromium or Firefox launch sends its protocol's close command (CDP's Browser.close,
-BiDi's browser.close, before session.end, which it ends itself) while the protocol client is alive and waits for
-actual process exit for up to five seconds on the browser clock, independently of the caller's deadline. Both
-adapters share the one finalizer. The wait is on the exit, not the reply: Firefox 158.0 answers browser.close
-before it writes the profile's cookies and localStorage. The existing signal termination and five-second force-kill
-fallback follow, so a hung process can take roughly ten seconds plus process-group cleanup. This best effort helps
-preserve recent supplied-profile storage without promising durability on crashes or forced termination. Signal-only
-teardown was rejected because the reproduced normal shutdown lost a recent write on both browsers; an unbounded
-wait could hang scope closure, and a caller-configurable budget would add public configuration for a bounded
-internal cleanup policy. Attached browsers and failed connections retain their existing release behavior.
+A successfully connected, owned Chromium launch, or Firefox launch on a `userDataDir`, sends its protocol's close
+command (CDP's Browser.close, BiDi's browser.close, before session.end, which it ends itself) while the protocol
+client is alive and waits for actual process exit for up to five seconds on the browser clock, independently of the
+caller's deadline. Both adapters share the one finalizer. The wait is on the exit, not the reply: Firefox 158.0
+answers browser.close before it writes the profile's cookies and localStorage. The existing signal termination and
+five-second force-kill fallback follow, so a hung process can take roughly ten seconds plus process-group cleanup.
+This best effort helps preserve recent supplied-profile storage without promising durability on crashes or forced
+termination. A Firefox on a temporary profile is signaled in place of being asked, under the same five seconds: the
+profile is deleted once it exits, so quitting saves nothing, and takes about 300 ms longer than the signal does;
+`browser.close` still asks it, for a program that wants its shutdown. Signal-only teardown of every profile was
+rejected because the reproduced normal shutdown lost a recent write on both browsers; an unbounded wait could hang
+scope closure, and a caller-configurable budget would add public configuration for a bounded internal cleanup policy.
+Attached browsers and failed connections retain their existing release behavior.
 
 On Linux, Chromium's crash handler, which runs outside the browser's process group, can deadlock with a renderer that
 exits while the handler attaches to it, and signals to the group end neither. When a cleanly exited browser's group
@@ -1764,14 +1767,15 @@ transport loss and cannot supply its exit code or signal.
 
 Closing the scope of a layer that connected to a running browser disconnects from it and never closes it, while
 `browser.close` ends the browser for every client, attached or launched: CDP's Browser.close, BiDi's browser.close,
-then a wait for a launched browser's exit, or else the connection's end. On a launched browser it is the layer's own
-graceful close run early, so the release then has nothing left to do. An attached browser is often someone else's,
-such as a developer's Chrome or a shared remote browser, so ending it as a side effect of a scope closing would
-surprise its other clients; closing it is an action the program asks for. Closing attached browsers on release was
-rejected for that reason, and a `close` that only disconnects an attached browser, as Playwright's does for
-`connectOverCDP`, was rejected because disconnecting is already what the scope does. Stock WebKit's inspector and
-Automation protocols have no command that ends the browser, so its capability table lists `browser.close` as
-unsupported rather than `close` doing nothing there.
+then a wait for a launched browser's exit, or else the connection's end. On a launched browser it is the close the
+layer would send as its scope closes, run early, or, for a Firefox on a temporary profile, the quit the layer skips
+for a signal; either way the release then has nothing left to do. An attached browser is often someone else's, such
+as a developer's Chrome or a shared remote browser, so ending it as a side effect of a scope closing would surprise
+its other clients; closing it is an action the program asks for. Closing attached browsers on release was rejected
+for that reason, and a `close` that only disconnects an attached browser, as Playwright's does for `connectOverCDP`,
+was rejected because disconnecting is already what the scope does. Stock WebKit's inspector and Automation protocols
+have no command that ends the browser, so its capability table lists `browser.close` as unsupported rather than
+`close` doing nothing there.
 
 ## Declarations belong to the connection that made them
 

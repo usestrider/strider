@@ -617,5 +617,5 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
     Effect.catch((error) => Launch.webSocketRefused(launched, error.message, deadline))
   )
   yield* Launch.waiting("Firefox to start its WebDriver BiDi session")
-  return { launched, transport }
+  return { launched, transport, temporaryProfile: options.userDataDir === undefined }
 }, (effect, options) => Launch.span("Firefox.launch", options)(effect))
