@@ -13,6 +13,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
+import * as Scheduler from "effect/Scheduler"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
@@ -799,6 +800,37 @@ describe("BiDi closePage", () => {
 
   const settle = Effect.forEach(Array.from({ length: 20 }), () => Effect.yieldNow, { discard: true })
 
+  it.effect("clears the blank tab reservation when interrupted before creation starts", () =>
+    Effect.gen(function*() {
+      const { page, sent, state } = yield* makeBidi(({ method }) =>
+        Effect.succeed(method === "browsingContext.create" ? { context: "blank" } : {})
+      )
+      const windows = Windows.of(state)
+      windows.pages.set("P1", undefined)
+      const parent = yield* Scheduler.Scheduler
+      let yielded = false
+      const first = yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: true }).pipe(
+        Effect.provideService(Scheduler.Scheduler, {
+          executionMode: parent.executionMode,
+          makeDispatcher: () => parent.makeDispatcher(),
+          shouldYield: () => {
+            if (yielded || !windows.adding.has("P1")) return false
+            yielded = true
+            return true
+          }
+        }),
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* Fiber.interrupt(first)
+      assert.isTrue(yielded)
+      const second = yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* settle
+      assert.isTrue(closeSent(sent, "P1"), "a later close is still waiting for the interrupted creation")
+      assert.isDefined(second.pollUnsafe())
+    }))
+
   it.effect("closes a page that needs its own blank tab while another window's creation is unanswered", () =>
     Effect.gen(function*() {
       const { page, sent, state } = yield* makeBidi(({ method, params }) =>
@@ -967,6 +999,48 @@ describe("BiDi closePage", () => {
       yield* settle
       assert.isFalse(state.navigables.has(blank))
     }))
+
+  for (const how of ["event", "tree"]) {
+    it.effect(`forgets a spare seen in a rebuild and removed by ${how} while another creation is pending`, () =>
+      Effect.gen(function*() {
+        const reply = yield* Deferred.make<void>()
+        const { page, state } = yield* makeBidi(({ method, params }) => {
+          if (method !== "browsingContext.create") return Effect.succeed({})
+          return params.referenceContext === "P1"
+            ? Effect.succeed({ context: "blank-P1" })
+            : Effect.as(Deferred.await(reply), { context: "blank-P2" })
+        })
+        const other = addPage(state, "P2")
+        Windows.of(state).pages.set("P1", undefined).set("P2", undefined)
+        const events = BidiContexts.register(Kit.handlers<BidiState.Event>())
+        yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: false })
+        events.apply("browsingContext.contextDestroyed", { context: page.bidi }, { state })
+        const second = yield* BidiContexts.closePage(state, other.id, { runBeforeUnload: false }).pipe(
+          Effect.forkChild({ startImmediately: true })
+        )
+        yield* settle
+        const info = (context: string) => ({
+          context: context as BrowsingContext.BrowsingContext,
+          userContext: "default" as BrowserBidi.UserContext,
+          originalOpener: null,
+          url: "about:blank",
+          children: null,
+          clientWindow: context as BrowserBidi.ClientWindow,
+          parent: null
+        })
+        const blank = info("blank-P1")
+        BidiTree.reconcile(state, { contexts: [blank, info("P2")] })
+        if (how === "event") {
+          events.apply("browsingContext.contextDestroyed", { context: blank.context }, { state })
+        } else {
+          BidiTree.reconcile(state, { contexts: [info("P2")] })
+        }
+        yield* Deferred.succeed(reply, undefined)
+        yield* Fiber.join(second)
+        assert.isFalse(state.navigables.has(blank.context), "the ended spare entered the model")
+        assert.isUndefined(Windows.take(state), "a window whose blank tab ended remained reusable")
+      }))
+  }
 
   it.effect("records an external page end during the last-tab check before sending the close", () =>
     Effect.gen(function*() {
