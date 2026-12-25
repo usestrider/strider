@@ -14,7 +14,7 @@ interface Attempt {
 }
 
 // Set for the round in progress, so the socket wrapper writes into it
-let current: { started: number; log: boolean; marks: Marks; messages: Array<WireMessage> }
+let current: { started: number; log: boolean; cache?: string | undefined; marks: Marks; messages: Array<WireMessage> }
 const now = () => performance.now() - current.started
 const mark = (name: keyof Marks) => {
   current.marks[name] = now()
@@ -55,10 +55,14 @@ const strider = async (): Promise<() => Promise<string>> => {
       return socket
     })
   ).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
-  const layer = Firefox.layer({ executablePath }).pipe(Layer.provide(sockets), Layer.provideMerge(NodeServices.layer))
+  // Typed loosely: an older checkout's options have no `startupCacheDirectory`
+  const layerFor = (startupCacheDirectory: string | undefined) => {
+    const options = { executablePath, ...(startupCacheDirectory === undefined ? {} : { startupCacheDirectory }) }
+    return Firefox.layer(options).pipe(Layer.provide(sockets), Layer.provideMerge(NodeServices.layer))
+  }
 
   return async () => {
-    const runtime = ManagedRuntime.make(layer)
+    const runtime = ManagedRuntime.make(layerFor(current.cache))
     try {
       await runtime.runPromise(Effect.void)
       mark("available")
@@ -105,9 +109,9 @@ const playwright = async (): Promise<() => Promise<string>> => {
 
 const run = await (library === "strider" ? strider() : playwright())
 
-process.on("message", async (message: { log: boolean } | "exit") => {
+process.on("message", async (message: { log: boolean; cache?: string | undefined } | "exit") => {
   if (message === "exit") return process.exit(0)
-  current = { started: performance.now(), log: message.log, marks: {}, messages: [] }
+  current = { started: performance.now(), log: message.log, cache: message.cache, marks: {}, messages: [] }
   try {
     const value = await run()
     process.send!({ marks: current.marks, messages: current.messages, value } satisfies Attempt)

@@ -1057,9 +1057,12 @@ variant 0.907× [0.898, 0.916], head against base main (32 rounds, one job).
 ## Firefox launch phases
 
 `workload=bench`, `only=firefox-launch-phases` times the parts of the `launch` scenario on Firefox: two Strider
-refs on the pinned stock Firefox and `playwright-core` on its patched one, one attempt of each per round in rotated
-order, after 3 warmup rounds. Leave `browser` at `chromium`. The boundaries are the endpoint Firefox is ready on
-(Strider only), the browser available, the page open, loaded and read, the page closed, and the browser closed.
+refs on the pinned stock Firefox, the head one a second time with `startupCacheDirectory` (the cached arm), and
+`playwright-core` on its patched one, one attempt of each per round in a balanced order, after 3 warmup rounds. The
+cached arm's directory is filled by one launch before the rounds; the run fails if head saves nothing there. After the
+rounds, 8 pairs compare a plain head launch with one that fills an empty directory, reported apart. Leave `browser` at
+`chromium`. The boundaries are the endpoint Firefox is ready on (Strider only), the browser available, the page open,
+loaded and read, the page closed, and the browser closed.
 
 The refs may differ in `flake.nix` and `browsers.json`, since every arm runs in the driver's environment, but not in
 `flake.lock` or the Firefox version. The summary gives each phase's medians and paired differences in milliseconds.
