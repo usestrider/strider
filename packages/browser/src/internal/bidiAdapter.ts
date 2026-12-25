@@ -21,14 +21,12 @@
 import * as Effect from "effect/Effect"
 import type * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
-import type * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as BidiBrowser from "../bidi-protocol/Browser.ts"
 import * as BrowsingContext from "../bidi-protocol/BrowsingContext.ts"
 import * as BidiNetwork from "../bidi-protocol/Network.ts"
 import * as Session from "../bidi-protocol/Session.ts"
 import * as Browser from "../Browser.ts"
-import type * as Deadline from "../Deadline.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import type * as Transport from "../protocol/Transport.ts"
 import * as L1Target from "../Target.ts"
@@ -484,25 +482,15 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
 
 // ── Connecting ────────────────────────────────────────────────────────────────────────────────────────────
 
-/** Only a launched browser's connection runs under its operation's deadline, so only it can time out. */
-type Connect = {
-  (
-    transport: Transport.Transport,
-    options: (ConnectOptions) & { readonly ownership: "attached" }
-  ): Effect.Effect<Adapter.AdapterConnection, Browser.BrowserError, Scope.Scope>
-  (
-    transport: Transport.Transport,
-    options: ConnectOptions
-  ): Effect.Effect<Adapter.AdapterConnection, Browser.BrowserError | Deadline.Timeout, Scope.Scope>
-}
-
 /**
  * Connects the BiDi adapter over a transport. The connection lives as long as the scope.
  *
  * For a launched browser, a lost connection during the handshake waits up to the launch deadline for a confirmed
  * exit. A confirmed exit fails with `ProcessExited` and includes the exit code and stderr. If no exit is confirmed
- * by the deadline, the failure is `ConnectionFailed`. Attached connections and other handshake errors fail with
- * `ConnectionFailed` immediately. When `options.exited` is omitted, the launched process supplies it for graceful close.
+ * by the deadline, the failure is `ConnectionFailed`. A launched browser's command unanswered at its operation's
+ * deadline fails with the operation's `Timeout`, naming it (`Launch.byCommandDeadline`). Attached connections and
+ * other handshake errors fail with `ConnectionFailed` immediately. When `options.exited` is omitted, the launched
+ * process supplies it for graceful close.
  */
 export const connect = Effect.fnUntraced(
   function*(transport: Transport.Transport, options: ConnectOptions) {
@@ -748,4 +736,4 @@ export const connect = Effect.fnUntraced(
       cancelDownload: (download) => Contexts.cancelDownload(state, download)
     } satisfies Adapter.AdapterConnection
   }
-) as Connect
+) as Launch.Connect<ConnectOptions>

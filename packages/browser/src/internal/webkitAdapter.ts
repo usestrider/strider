@@ -15,11 +15,9 @@
 import * as Cache from "effect/Cache"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
-import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Browser from "../Browser.ts"
-import type * as Deadline from "../Deadline.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import type * as Transport from "../protocol/Transport.ts"
 import type * as L1Target from "../Target.ts"
@@ -107,18 +105,6 @@ const noClose =
   "scope a launched browser's layer runs in, which ends its processes"
 
 const noPages = "stock WebKit's inspector makes no contexts or pages, and closes none"
-
-/** Only a launched browser's connection runs under its operation's deadline, so only it can time out. */
-type Connect = {
-  (
-    transport: Transport.Transport,
-    options: (Options) & { readonly ownership: "attached" }
-  ): Effect.Effect<Adapter.AdapterConnection, Browser.BrowserError, Scope.Scope>
-  (
-    transport: Transport.Transport,
-    options: Options
-  ): Effect.Effect<Adapter.AdapterConnection, Browser.BrowserError | Deadline.Timeout, Scope.Scope>
-}
 
 /**
  * Connects the WebKit adapter over a transport. The connection lives as long as the scope.
@@ -302,4 +288,4 @@ export const connect = Effect.fnUntraced(
       contentFrame: (node) => Input.contentFrameLaunched(state, node)
     } satisfies Adapter.AdapterConnection
   }
-) as Connect
+) as Launch.Connect<Options>
