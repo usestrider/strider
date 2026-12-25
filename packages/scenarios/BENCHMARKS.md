@@ -754,9 +754,13 @@ head; other differences among the pinned files, such as `flake.nix`, are recorde
 scenario leaves its harness's measurements in place: the other ref still runs, and the job fails at the end. So does a
 `measurements.json` that doesn't parse, which is kept and reported with its parse error. Each harness has 45 minutes,
 after which it is killed, keeping what it had written. However a harness ends, whatever it started and left running is
-killed before the next one starts. The
-artifact holds each ref's `run/` (`measurements.json`, `attempts.jsonl`) and `worker.log`, `comparison-halves.json`
-with each ref's exit and duration, and `comparison-summary.md`, which the job summary shows.
+killed before the next one starts. On Linux, each harness starts with a POSIX message queue limit (`ulimit -q`) of its
+own, below the driver's, which everything it starts inherits and keeps when its parent exits or its environment is
+emptied; the driver kills every process that has that limit, and a harness whose limit it can't set doesn't run.
+Without a `/proc`, it kills the harness's process group, which misses a process that left the group. The artifact holds
+each ref's `run/` (`measurements.json`, `attempts.jsonl`) and `worker.log`, `comparison-halves.json` with each ref's
+exit, duration and number of processes left running (`leftover`), and `comparison-summary.md`, which the job summary
+shows.
 
 The checked-in [RESULTS.md](RESULTS.md) is generated from each ref's `measurements.json` by `pnpm scenarios:report`
 with `--baseline`, as [the scenario instructions](README.md#regenerating-the-combined-report) describe. Base always

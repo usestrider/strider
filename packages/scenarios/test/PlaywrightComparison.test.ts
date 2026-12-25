@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -324,3 +324,32 @@ ${measured}`)
     expect(halves[1]?.code).toBe(0)
   }
 )
+
+it.runIf(process.platform === "linux")("counts what each half left running", async () => {
+  const leaves = harness(`spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+  detached: true, stdio: "ignore"
+}).unref()
+${measured}`)
+  const { halves } = await run(leaves, harness(measured))
+  expect(halves.map((half) => half.leftover)).toEqual([1, 0])
+})
+
+it.runIf(process.platform === "linux")("fails a half it can't mark, without running it", () => {
+  const output = directory()
+  const module = new URL("../src/benchmarks/playwright-comparison.ts", import.meta.url).href
+  const driver = `const { halvesProblem, runHalves } = await import(${JSON.stringify(module)})
+const halves = await runHalves({
+  roots: { base: ${JSON.stringify(harness(measured))}, head: ${JSON.stringify(harness(measured))} },
+  output: ${JSON.stringify(output)}, runs: 4, browser: "chromium", deadlineMs: 30_000, env: process.env
+})
+console.log(halvesProblem(halves))`
+  // With a limit of nothing, there is none below it to mark a half with
+  const printed = execFileSync(
+    "bash",
+    ["-c", `ulimit -q 0 && exec "$@"`, "bash", process.execPath, "--input-type=module", "-e", driver],
+    { encoding: "utf8" }
+  )
+  expect(printed).toContain("base harness didn't run: the driver found no free message queue limit")
+  expect(printed).toContain("head harness didn't run")
+  expect(fs.existsSync(path.join(output, "order.txt"))).toBe(false)
+})
