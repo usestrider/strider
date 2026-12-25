@@ -223,3 +223,34 @@ describe("summary", () => {
     expect(written).toContain("| login (head only) |")
   })
 })
+
+it("still runs head when base exits partway through writing measurements", async () => {
+  const base = harness(`fs.writeFileSync(path.join(out, "measurements.json"), "{")
+process.exit(1)`)
+  const { halves } = await run(base, harness(measured))
+  expect(halves[0]).toMatchObject({ code: 1, measurements: undefined })
+  expect(halves[1]).toMatchObject({ code: 0, measurements: { scenarios: [] } })
+})
+
+it.runIf(process.platform === "linux")(
+  "ends a detached browser after an early harness exit before starting head",
+  async () => {
+    const base = harness(`const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], {
+  detached: true, stdio: "ignore"
+})
+fs.writeFileSync(path.join(out, "../../pid"), String(child.pid))
+process.exit(1)`)
+    const head = harness(`const pid = Number(fs.readFileSync(path.join(out, "../../pid"), "utf8"))
+try {
+  if (fs.readFileSync("/proc/" + pid + "/stat", "utf8").split(") ")[1][0] !== "Z") {
+    process.kill(pid, "SIGKILL")
+    process.exit(2)
+  }
+} catch (error) {
+  if (error.code !== "ENOENT") throw error
+}
+${measured}`)
+    const { halves } = await run(base, head)
+    expect(halves[1]?.code).toBe(0)
+  }
+)

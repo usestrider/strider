@@ -158,3 +158,24 @@ it("is added to the combined report from saved measurements", () => {
   expect(written).toContain("## Before and after")
   expect(written).toContain("| firefox | login | +0.0% [+0.0%, +0.0%] |")
 })
+
+it("reports failures seen only with the commits in the opposite order", () => {
+  const baseline = run("old", [{ name: "login", ratio: 1 }])
+  const written = beforeAfter({
+    main: [run("new", [{ name: "login", ratio: 1 }])],
+    baseline: [baseline],
+    swapped: [run("new", [{ name: "login", ratio: 1, error: "missing login confirmation" }]), baseline]
+  }).join("\n")
+  expect(written).toContain("missing login confirmation")
+})
+
+it("does not claim a second run when only one half matches the compared commits", () => {
+  const login = [{ name: "login", ratio: 1 }]
+  expect(() =>
+    beforeAfter({
+      main: [run("new", login)],
+      baseline: [run("old", login)],
+      swapped: [run("new", login), run("unrelated", login)]
+    })
+  ).toThrow()
+})
