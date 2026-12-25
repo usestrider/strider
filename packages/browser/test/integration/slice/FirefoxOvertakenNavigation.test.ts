@@ -4,7 +4,9 @@ import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
 import { Browser, Page } from "@usestrider/browser"
 import { Firefox } from "@usestrider/browser/firefox"
+import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as http from "node:http"
@@ -37,20 +39,27 @@ const server = Effect.acquireRelease(
 
 describe("Firefox navigation overtaken by the page's own", () => {
   layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
-    // Firefox starts the goto, fails it as the page's load starts, then starts the goto again and loads it
-    it.effect("loads a goto that Firefox fails and then restarts", () =>
+    // Firefox starts the goto, fails it as the page's load starts, then usually starts the goto again and loads it, and
+    // now and then drops it instead: either way the goto says which page it left
+    it.effect("loads a goto that Firefox fails and then restarts, or reports the one it drops as superseded", () =>
       Effect.scoped(Effect.gen(function*() {
         assertPinned("Firefox", (yield* Browser.Browser).info.version, firefox.version)
         const { origin } = yield* server
         const page = yield* Browser.newPage()
-        yield* page.goto(`${origin}/`)
+        yield* page.goto(`${origin}/`, { waitUntil: "load" })
         // Not awaited, so the goto is sent while the page's timer is still to run
         const navigating = yield* page.evaluateInMainWorld(() => {
           setTimeout(() => location.href = "/slow-page", 0)
         }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
-        yield* page.goto(`${origin}/arrived`)
+        const exit = yield* Effect.exit(page.goto(`${origin}/arrived`, { waitUntil: "load" }))
         yield* Fiber.join(navigating)
-        assert.strictEqual(yield* page.evaluate(() => document.title), "Arrived")
+        if (Exit.isSuccess(exit)) {
+          assert.strictEqual(yield* page.evaluate(() => document.title), "Arrived")
+        } else {
+          const error = Cause.squash(exit.cause)
+          assert(Page.isPageError(error) && error.reason._tag === "NavigationSuperseded", String(error))
+          yield* page.url.waitFor((url) => url === `${origin}/slow-page`)
+        }
       })))
 
     // Firefox starts the goto, fails it, and goes on with the navigation the page started as it was unloading
@@ -58,7 +67,7 @@ describe("Firefox navigation overtaken by the page's own", () => {
       Effect.scoped(Effect.gen(function*() {
         const { origin } = yield* server
         const page = yield* Browser.newPage()
-        yield* page.goto(`${origin}/`)
+        yield* page.goto(`${origin}/`, { waitUntil: "load" })
         yield* page.evaluateInMainWorld(() => {
           addEventListener("beforeunload", () => {
             setTimeout(() => location.href = "/slow-page", 0)
