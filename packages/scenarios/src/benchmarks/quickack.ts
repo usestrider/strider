@@ -226,7 +226,8 @@ const worker = async (patched: string) => {
 
 const host = (files: ReadonlyArray<string>) => files.find((file) => fs.existsSync(file))!
 
-const open = async (quickack: 0 | 1, patched: string, output: string) => {
+/** `null` runs the worker on the runner's own network, as the hosted comparisons do */
+const open = async (quickack: 0 | 1 | null, patched: string, output: string) => {
   const ip = host(["/usr/sbin/ip", "/usr/bin/ip", "/run/current-system/sw/bin/ip"])
   const unshare = host(["/usr/bin/unshare", "/run/current-system/sw/bin/unshare"])
   const script = [
@@ -240,11 +241,13 @@ const open = async (quickack: 0 | 1, patched: string, output: string) => {
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([name]) => !name.startsWith("STRIDER_RECORDINGS_"))
   )
-  const child = spawn(
-    unshare,
-    ["-rn", "/bin/sh", "-c", script, "sh", process.execPath, import.meta.filename, "--worker", patched],
-    { env, stdio: ["ignore", log, log, "ipc"] }
-  )
+  const args = [import.meta.filename, "--worker", patched]
+  const child = quickack === null
+    ? spawn(process.execPath, args, { env, stdio: ["ignore", log, log, "ipc"] })
+    : spawn(unshare, ["-rn", "/bin/sh", "-c", script, "sh", process.execPath, ...args], {
+      env,
+      stdio: ["ignore", log, log, "ipc"]
+    })
   fs.closeSync(log)
   const next = <A>() =>
     new Promise<A>((resolve, reject) => {
@@ -276,7 +279,76 @@ const median = (values: ReadonlyArray<number>) => {
 }
 const mean = (values: ReadonlyArray<number>) => values.reduce((a, b) => a + b, 0) / values.length
 
+/** The Internet's login alone, adding the runner's own network, where the unrecorded site icon is fetched live */
+const live = async (patched: string, output: string, runs: number) => {
+  const settings = ["host", "quickack0", "quickack1"] as const
+  const workers = [
+    await open(null, patched, output),
+    await open(0, patched, output),
+    await open(1, patched, output)
+  ] as const
+  const arms = settings.flatMap((_, setting) =>
+    (["strider", "playwright"] as const).map((library) => ({ library, setting }))
+  )
+  const rounds: Array<Array<Reply>> = []
+  for (let round = -2; round < runs; round++) {
+    const replies: Array<Reply> = []
+    const order = arms.map((_, i) => (i + round + arms.length) % arms.length)
+    for (const index of round % 2 === 0 ? order : order.reverse()) {
+      const { library, setting } = arms[index]!
+      const reply = await workers[setting].run({ scenario: "the-internet", library, trace: false })
+      replies[index] = reply
+      fs.appendFileSync(
+        path.join(output, "samples.ndjson"),
+        `${JSON.stringify({ scenario: "the-internet", library, setting: settings[setting], round, ...reply })}\n`
+      )
+    }
+    if (round >= 0) rounds.push(replies)
+  }
+  const good = rounds.filter((r) => r.every((reply) => reply.error === null))
+  const summary = [
+    "## The Internet's login, with the runner's network",
+    "",
+    "| Setting | Strider | Playwright | ratio (95% CI) | Strider gaps >=30ms: n / ms |",
+    "| --- | --- | --- | --- | --- |"
+  ]
+  settings.forEach((setting, i) => {
+    const strider = good.map((r) => r[2 * i]!.ms)
+    const playwright = good.map((r) => r[2 * i + 1]!.ms)
+    const c = pairedInterval(strider, playwright)
+    const gaps = good.map((r) => r[2 * i]!.gaps)
+    summary.push(
+      `| ${setting} | ${median(strider).toFixed(0)} | ${median(playwright).toFixed(0)} | ${c.ratio.toFixed(3)} [${
+        c.low.toFixed(3)
+      }, ${c.high.toFixed(3)}] | ${mean(gaps.map((g) => g.length)).toFixed(2)} / ${
+        mean(gaps.map((g) => g.reduce((a, b) => a + b, 0))).toFixed(0)
+      } |`
+    )
+  })
+  summary.push("", `Failed rounds: ${rounds.length - good.length}`, "", "Login steps, median ms:", "")
+  const stepNames = Object.keys(good[0]![0]!.steps!)
+  summary.push(`| Arm | ${stepNames.join(" | ")} |`, `| --- |${stepNames.map(() => " --- |").join("")}`)
+  arms.forEach(({ library, setting }, index) => {
+    summary.push(
+      `| ${library} ${settings[setting]} | ${
+        stepNames.map((step) => median(good.map((r) => r[index]!.steps![step]!)).toFixed(1)).join(" | ")
+      } |`
+    )
+  })
+  for (const [setting, name] of settings.entries()) {
+    for (const library of ["strider", "playwright"] as const) {
+      for (let i = 0; i < 5; i++) {
+        const reply = await workers[setting]!.run({ scenario: "the-internet", library, trace: true })
+        fs.writeFileSync(path.join(output, `trace-${library}-${name}-${i}.json`), JSON.stringify(reply))
+      }
+    }
+  }
+  for (const w of workers) w.close()
+  fs.writeFileSync(path.join(output, "quickack.md"), summary.join("\n") + "\n")
+}
+
 export const quickackDiagnostic = async (options: {
+  readonly live?: boolean | undefined
   readonly output: string
   readonly runs: number
   readonly only?: ReadonlyArray<string> | undefined
@@ -303,6 +375,7 @@ export const quickackDiagnostic = async (options: {
     }).trim(),
     "firefox/firefox"
   )
+  if (options.live === true) return live(patched, output, runs)
   const workers = [await open(0, patched, output), await open(1, patched, output)] as const
   const arms = [
     { library: "strider", quickack: 0 },

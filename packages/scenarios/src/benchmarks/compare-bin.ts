@@ -37,7 +37,8 @@ const launchMode = values.workload === "bench" && values.only === "launch-diagno
 const phaseMode = values.workload === "bench" && values.only === "phase-diagnostic"
 const roleMode = values.workload === "bench" && values.only === "role-engine-diagnostic"
 const transferResetMode = values.workload === "bench" && values.only === "transfer-reset-diagnostic"
-const quickackMode = values.workload === "scenarios" && values.only === "quickack-diagnostic"
+const liveMode = values.workload === "scenarios" && values.only === "quickack-live-diagnostic"
+const quickackMode = liveMode || values.workload === "scenarios" && values.only === "quickack-diagnostic"
 if (transferResetMode && runs > 40) throw new Error("The transfer reset diagnostic permits at most 40 repetitions")
 const output = path.resolve(values.output)
 fs.mkdirSync(output, { recursive: true })
@@ -144,7 +145,7 @@ try {
     // Its own limit is per sample; the comparison's idle deadline doesn't apply
     deadline.close()
     const { quickackDiagnostic } = await import("./quickack.ts")
-    await quickackDiagnostic({ output, runs })
+    await quickackDiagnostic({ output, runs, live: liveMode })
   } else if (values.workload === "bench" && values.only === "navigation-diagnostic") {
     const { navigationDiagnostic } = await import("./navigation-diagnostic.ts")
     navigationDiagnostic({ roots, output, runs })
