@@ -83,22 +83,18 @@ const firefoxAutomation: Prefs = {
   "datareporting.policy.dataSubmissionEnabled": false,
   "toolkit.telemetry.reportingpolicy.firstRun": false,
   // Firefox answers the session request only once its startup tasks have run, and among them the experiment loader
-  // records its targeting values as telemetry, checks recipes against their schemas, and keeps enrollments in a
-  // database that profiles share. Whether experiments and rollouts enroll stays Firefox's own default, since a
-  // rollout can switch a web feature
-  "nimbus.telemetry.targetingContextEnabled": false,
-  "nimbus.validation.enabled": false,
-  "nimbus.profilesdatastoreservice.enabled": false,
-  "nimbus.profilesdatastoreservice.read.enabled": false,
-  "nimbus.profilesdatastoreservice.sync.enabled": false
+  // records its targeting values as telemetry. The loader's schema checks stay on, since without them an experiment
+  // or rollout Firefox would reject enrolls, and so does the enrollment database, since a launch without it on a
+  // kept profile can lose track of what a rollout changed
+  "nimbus.telemetry.targetingContextEnabled": false
 }
 
 /**
- * Each profile's preferences. `automation` turns off update, first-run and data-reporting prompts, and some of the
- * experiment loader's startup work, nothing a page can observe, and the JSON viewer, so a JSON response is the document the server sent, and opens new pages
- * as windows, so a page behind a popup keeps rendering, and preloads no new-tab page, which a window would
- * announce as a context of the default user context; `concurrent` adds background-timer throttling off, which
- * pages can observe, so it is opt-in.
+ * Each profile's preferences. `automation` turns off update, first-run and data-reporting prompts and experiment
+ * targeting telemetry, nothing a page can observe, and the JSON viewer, so a JSON response is the document the
+ * server sent, and opens new pages as windows, so a page behind a popup keeps rendering, and preloads no new-tab
+ * page, which a window would announce as a context of the default user context; `concurrent` adds background-timer
+ * throttling off, which pages can observe, so it is opt-in.
  */
 export const firefoxPrefs: Readonly<Record<Profile, Prefs>> = {
   stock: {},

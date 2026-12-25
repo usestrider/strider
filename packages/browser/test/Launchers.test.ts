@@ -2543,29 +2543,28 @@ user_pref("browser.startup.homepage", "https://example.com/");
           assert.strictEqual(own["ui.allPointerCapabilities"], 6)
         }))
 
-      it.effect("turns off the experiment loader's startup work in the automation and concurrent profiles", () =>
+      it.effect("turns off experiment targeting telemetry in the automation and concurrent profiles", () =>
         Effect.sync(() => {
-          const off = [
-            "nimbus.telemetry.targetingContextEnabled",
-            "nimbus.validation.enabled",
-            "nimbus.profilesdatastoreservice.enabled",
-            "nimbus.profilesdatastoreservice.read.enabled",
-            "nimbus.profilesdatastoreservice.sync.enabled"
-          ]
-          for (const name of off) {
-            for (const profile of ["automation", "concurrent"] as const) {
-              assert.include(
-                FirefoxLauncher.userJs(FirefoxLauncher.prefsFor({ profile })),
-                `user_pref("${name}", false);`,
-                profile
-              )
-            }
-            assert.notProperty(FirefoxLauncher.prefsFor({ profile: "stock" }), name)
-            assert.strictEqual(FirefoxLauncher.prefsFor({ prefs: { [name]: true } })[name], true)
+          const name = "nimbus.telemetry.targetingContextEnabled"
+          for (const profile of ["automation", "concurrent"] as const) {
+            assert.include(
+              FirefoxLauncher.userJs(FirefoxLauncher.prefsFor({ profile })),
+              `user_pref("${name}", false);`,
+              profile
+            )
           }
-          // A rollout can switch a web feature, so whether Firefox enrolls stays its own default
-          for (const name of ["nimbus.rollouts.enabled", "app.shield.optoutstudies.enabled"]) {
-            assert.notProperty(FirefoxLauncher.prefsFor({}), name)
+          assert.notProperty(FirefoxLauncher.prefsFor({ profile: "stock" }), name)
+          assert.strictEqual(FirefoxLauncher.prefsFor({ prefs: { [name]: true } })[name], true)
+          // These decide what enrolls and where enrollments are kept, so they stay Firefox's own defaults
+          for (
+            const kept of [
+              "nimbus.rollouts.enabled",
+              "app.shield.optoutstudies.enabled",
+              "nimbus.validation.enabled",
+              "nimbus.profilesdatastoreservice.enabled"
+            ]
+          ) {
+            assert.notProperty(FirefoxLauncher.prefsFor({}), kept)
           }
         }))
 
