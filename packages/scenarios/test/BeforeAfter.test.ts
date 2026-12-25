@@ -205,3 +205,17 @@ it("refuses a swapped run of a browser that isn't compared", () => {
     })
   ).toThrow("firefox")
 })
+
+it("includes a diagnostic failure seen only with main first", () => {
+  const old = run("old", [])
+  const current = run("new", [])
+  const diagnosticFailures = [{ section: "Q82", error: "renderer probe failed" }]
+  const written = beforeAfter({
+    main: [current],
+    baseline: [old],
+    swapped: [current, { ...old, metadata: { ...old.metadata, diagnosticFailures } }]
+  })
+  expect(written.filter((line) => line.includes("renderer probe failed"))).toEqual([
+    expect.stringContaining("main first")
+  ])
+})

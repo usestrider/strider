@@ -293,3 +293,34 @@ ${measured}`)
   },
   20_000
 )
+
+it.runIf(process.platform === "linux")(
+  "ends a helper whose detached browser exited before the harness",
+  async () => {
+    const browser = `const helper = require("node:child_process").spawn(
+  process.execPath, ["-e", "setTimeout(() => {}, 15000)"], { stdio: "ignore", env: {} }
+)
+require("node:fs").writeFileSync(process.argv[1], String(helper.pid))
+helper.unref()`
+    const base = harness(
+      `const browser = spawn(process.execPath, ["-e", ${JSON.stringify(browser)}, path.join(out, "helper")], {
+  detached: true, stdio: "ignore"
+})
+await new Promise((resolve) => browser.once("exit", resolve))
+${measured}`
+    )
+    const head = harness(`const pid = Number(fs.readFileSync(path.join(out, "../../base/run/helper"), "utf8"))
+try {
+  if (fs.readFileSync("/proc/" + pid + "/stat", "utf8").split(") ")[1][0] !== "Z") {
+    process.kill(pid, "SIGKILL")
+    process.exit(2)
+  }
+} catch (error) {
+  if (error.code !== "ENOENT") throw error
+}
+${measured}`)
+    const { halves } = await run(base, head)
+    expect(halves[0]?.code).toBe(0)
+    expect(halves[1]?.code).toBe(0)
+  }
+)
