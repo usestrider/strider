@@ -22,6 +22,7 @@ import * as Browser from "../Browser.ts"
 import * as BrowserCdp from "../cdp/Browser.ts"
 import * as Runtime from "../cdp/Runtime.ts"
 import * as Target from "../cdp/Target.ts"
+import type * as Deadline from "../Deadline.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import type * as Transport from "../protocol/Transport.ts"
 import * as VideoWriter from "../VideoWriter.ts"
@@ -375,6 +376,26 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
 
 // ── Connecting ────────────────────────────────────────────────────────────────────────────────────────────
 
+/** Only a launched browser's connection runs under its operation's deadline, so only it can time out. */
+type Connect = {
+  (
+    transport: Transport.Transport,
+    options:
+      & (Adapter.ConnectOptions & {
+        readonly exited?: Effect.Effect<unknown, unknown> | undefined
+        readonly launched?: Launch.Launched | undefined
+      })
+      & { readonly ownership: "attached" }
+  ): Effect.Effect<Adapter.AdapterConnection, Browser.BrowserError, Scope.Scope>
+  (
+    transport: Transport.Transport,
+    options: Adapter.ConnectOptions & {
+      readonly exited?: Effect.Effect<unknown, unknown> | undefined
+      readonly launched?: Launch.Launched | undefined
+    }
+  ): Effect.Effect<Adapter.AdapterConnection, Browser.BrowserError | Deadline.Timeout, Scope.Scope>
+}
+
 /**
  * Connects the CDP adapter over a transport. The connection lives as long as the scope.
  *
@@ -383,13 +404,7 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
  * by the deadline, the failure is `ConnectionFailed`. Attached connections and other handshake errors fail with
  * `ConnectionFailed` immediately. When `options.exited` is omitted, the launched process supplies it for graceful close.
  */
-export const connect: (
-  transport: Transport.Transport,
-  options: Adapter.ConnectOptions & {
-    readonly exited?: Effect.Effect<unknown, unknown> | undefined
-    readonly launched?: Launch.Launched | undefined
-  }
-) => Effect.Effect<Adapter.AdapterConnection, Browser.BrowserError, Scope.Scope> = Effect.fnUntraced(
+export const connect = Effect.fnUntraced(
   function*(
     transport: Transport.Transport,
     options: Adapter.ConnectOptions & {
@@ -523,9 +538,12 @@ export const connect: (
       })
       return { info, version }
     })
-    const { info, version } = yield* (options.launched === undefined
+    const connecting = options.launched === undefined
       ? handshake
-      : Launch.duringHandshake(options.launched, "The browser exited during the CDP handshake", handshake))
+      : Launch.duringHandshake(options.launched, "The browser exited during the CDP handshake", handshake)
+    const { info, version } = yield* (options.ownership === "launched"
+      ? Launch.byCommandDeadline(connecting)
+      : connecting)
     const writer = yield* Effect.serviceOption(VideoWriter.VideoWriter)
     const capabilitySet = yield* SubscriptionRef.make(
       capabilities(info, options.ownership, version.userAgent.includes("HeadlessChrome"), Option.isSome(writer))
@@ -613,4 +631,4 @@ export const connect: (
       cancelDownload: (download) => Contexts.cancelDownload(state, download)
     } satisfies Adapter.AdapterConnection
   }
-)
+) as Connect

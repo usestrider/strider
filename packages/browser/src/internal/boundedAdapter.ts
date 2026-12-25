@@ -22,6 +22,9 @@
  *
  * Outside an operation, as in the model's own fibers and finalizers, a call is the adapter's, under
  * `CommandTimeout`.
+ *
+ * A launch's handshake comes before there is an adapter to wrap; `Launch.byCommandDeadline` gives its commands the
+ * launch's deadline.
  */
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"

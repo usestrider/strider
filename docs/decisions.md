@@ -307,7 +307,10 @@ clock for a real browser, even under `TestClock`, and Effect's clock for `Browse
 - **Rejected:** `Effect.timeout` around each operation, which interrupts and loses what the operation knew; and one
   clock for both, either way round.
 
-**An operation's deadline bounds every command it sends.** L1 calls the adapter through one wrapper
+**An operation's deadline bounds every command it sends.** A launch's connection to its browser, made before there
+is an adapter to call, gives its commands the launch's deadline itself (`Launch.byCommandDeadline`), and one
+unanswered by then is the launch's `Timeout`; attaching runs in no operation and keeps
+`Protocol.CommandTimeout`. From then on L1 calls the adapter through one wrapper
 (`src/internal/boundedAdapter.ts`): inside an operation, each call ends at the operation's deadline with its
 `Timeout`, and each command waits for its reply until that instant rather than for `Protocol.CommandTimeout`. Each
 adapter method is classified once by what it does to the browser: a read, a write (marked sent before it goes), a

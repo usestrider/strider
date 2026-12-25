@@ -28,6 +28,7 @@ import * as BrowsingContext from "../bidi-protocol/BrowsingContext.ts"
 import * as BidiNetwork from "../bidi-protocol/Network.ts"
 import * as Session from "../bidi-protocol/Session.ts"
 import * as Browser from "../Browser.ts"
+import type * as Deadline from "../Deadline.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import type * as Transport from "../protocol/Transport.ts"
 import * as L1Target from "../Target.ts"
@@ -483,6 +484,18 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
 
 // ── Connecting ────────────────────────────────────────────────────────────────────────────────────────────
 
+/** Only a launched browser's connection runs under its operation's deadline, so only it can time out. */
+type Connect = {
+  (
+    transport: Transport.Transport,
+    options: (ConnectOptions) & { readonly ownership: "attached" }
+  ): Effect.Effect<Adapter.AdapterConnection, Browser.BrowserError, Scope.Scope>
+  (
+    transport: Transport.Transport,
+    options: ConnectOptions
+  ): Effect.Effect<Adapter.AdapterConnection, Browser.BrowserError | Deadline.Timeout, Scope.Scope>
+}
+
 /**
  * Connects the BiDi adapter over a transport. The connection lives as long as the scope.
  *
@@ -491,10 +504,7 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
  * by the deadline, the failure is `ConnectionFailed`. Attached connections and other handshake errors fail with
  * `ConnectionFailed` immediately. When `options.exited` is omitted, the launched process supplies it for graceful close.
  */
-export const connect: (
-  transport: Transport.Transport,
-  options: ConnectOptions
-) => Effect.Effect<Adapter.AdapterConnection, Browser.BrowserError, Scope.Scope> = Effect.fnUntraced(
+export const connect = Effect.fnUntraced(
   function*(transport: Transport.Transport, options: ConnectOptions) {
     const buffer = yield* Kit.makeFactBuffer(options.sink)
     const cleanupScope = yield* Effect.scope
@@ -557,7 +567,14 @@ export const connect: (
         // Firefox keeps a session after its socket closes, and allows one: a session this connection started ends
         // with it, or every later client is refused until the browser restarts
         yield* Effect.addFinalizer(() =>
-          Session.end().pipe(on, Effect.timeoutOption("1 second"), Effect.ignore, BrowserClock.onLive)
+          Session.end().pipe(
+            on,
+            // It runs as the connection closes, long after the launch's deadline
+            Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
+            Effect.timeoutOption("1 second"),
+            Effect.ignore,
+            BrowserClock.onLive
+          )
         )
       }
       const info = new Browser.Info({ product, version, protocol: "bidi", revision: version })
@@ -608,9 +625,10 @@ export const connect: (
       }
       return info
     })
-    const info = yield* (options.launched === undefined
+    const connecting = options.launched === undefined
       ? handshake
-      : Launch.duringHandshake(options.launched, "The browser exited during the WebDriver BiDi handshake", handshake))
+      : Launch.duringHandshake(options.launched, "The browser exited during the WebDriver BiDi handshake", handshake)
+    const info = yield* (options.ownership === "launched" ? Launch.byCommandDeadline(connecting) : connecting)
     connected = true
     const capabilitySet = yield* SubscriptionRef.make(
       capabilities(info, options.ownership, { scripts: state.systemAccess, downloads: state.downloadAccess })
@@ -730,4 +748,4 @@ export const connect: (
       cancelDownload: (download) => Contexts.cancelDownload(state, download)
     } satisfies Adapter.AdapterConnection
   }
-)
+) as Connect

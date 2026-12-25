@@ -27,6 +27,7 @@ import * as BrowserClock from "./browserClock.ts"
 import * as EndpointSource from "./endpointSource.ts"
 import * as Operation from "./operation.ts"
 import * as Paths from "./paths.ts"
+import * as ProtocolClient from "./protocolClient.ts"
 import * as Spans from "./spans.ts"
 
 /** A browser process, started. */
@@ -683,6 +684,48 @@ export const waiting = (what: string): Effect.Effect<void> =>
     record.value.observeValue(`Waiting for ${what}`)
   })
 
+/** The command each launch operation's browser left unanswered at its deadline. */
+const unanswering = new WeakMap<Operation.Record, string>()
+
+/** Where a launch stopped, for its `Timeout`: what it was waiting for, and the command its browser never answered. */
+const stoppedIn = (record: Operation.Record): Option.Option<string> => {
+  const what = waits.get(record)
+  const method = unanswering.get(record)
+  const parts = [
+    ...(what === undefined ? [] : [`The launch was waiting for ${what}`]),
+    ...(method === undefined ? [] : [`The browser didn't answer ${method} before the deadline`])
+  ]
+  return parts.length === 0 ? Option.none() : Option.some(parts.join(". "))
+}
+
+/**
+ * Runs `self`, the commands that connect a browser an operation starts, such as a protocol handshake: each waits for
+ * its reply until the operation's deadline, in place of `Protocol.CommandTimeout`, and one unanswered by then fails
+ * with the operation's `Timeout`, naming it. Outside an operation, as when attaching, `self` runs as it is.
+ *
+ * A finalizer `self` registers, or a fiber it forks, keeps the deadline unless it provides
+ * `ProtocolClient.CommandDeadline` itself, and one that outlives the operation must.
+ */
+export const byCommandDeadline = <A, E, R>(
+  self: Effect.Effect<A, E, R>
+): Effect.Effect<A, E | Deadline.Timeout, R> =>
+  Effect.flatMap(Operation.current, (current): Effect.Effect<A, E | Deadline.Timeout, R> => {
+    if (Option.isNone(current)) return self
+    const record = current.value
+    return self.pipe(
+      Effect.provideService(ProtocolClient.CommandDeadline, Option.some(record.budget.at)),
+      Effect.provideService(ProtocolClient.Unanswered, (method) => {
+        unanswering.set(record, method)
+      }),
+      // A browser known to have exited stays the failure
+      Effect.catchIf(
+        (error): error is E =>
+          unanswering.has(record) && error instanceof Browser.BrowserError && error.reason._tag === "ConnectionFailed",
+        () => Effect.fail(record.timeout(stoppedIn(record)))
+      )
+    )
+  })
+
 /**
  * Runs `self`, a launch, as the operation `record` until its deadline. If the launch noted a known failure through
  * `decide` before the deadline passes — such as a browser exit still collecting its stderr, or an ownership or access
@@ -693,10 +736,7 @@ export const bound = <A, E, R>(
   record: Operation.Record,
   self: Effect.Effect<A, E, R>
 ): Effect.Effect<A, E | LaunchError | Deadline.Timeout, R> =>
-  record.bound(
-    self,
-    () => Option.map(Option.fromUndefinedOr(waits.get(record)), (what) => `The launch was waiting for ${what}`)
-  ).pipe(
+  record.bound(self, () => stoppedIn(record)).pipe(
     Effect.catchIf(
       (error): error is Deadline.Timeout =>
         Deadline.isTimeout(error) && error.diagnostics.operationId === record.id && decided.has(record),

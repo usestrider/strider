@@ -19,6 +19,7 @@ import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Browser from "../Browser.ts"
+import type * as Deadline from "../Deadline.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import type * as Transport from "../protocol/Transport.ts"
 import type * as L1Target from "../Target.ts"
@@ -107,13 +108,22 @@ const noClose =
 
 const noPages = "stock WebKit's inspector makes no contexts or pages, and closes none"
 
+/** Only a launched browser's connection runs under its operation's deadline, so only it can time out. */
+type Connect = {
+  (
+    transport: Transport.Transport,
+    options: (Options) & { readonly ownership: "attached" }
+  ): Effect.Effect<Adapter.AdapterConnection, Browser.BrowserError, Scope.Scope>
+  (
+    transport: Transport.Transport,
+    options: Options
+  ): Effect.Effect<Adapter.AdapterConnection, Browser.BrowserError | Deadline.Timeout, Scope.Scope>
+}
+
 /**
  * Connects the WebKit adapter over a transport. The connection lives as long as the scope.
  */
-export const connect: (
-  transport: Transport.Transport,
-  options: Options
-) => Effect.Effect<Adapter.AdapterConnection, Browser.BrowserError, Scope.Scope> = Effect.fnUntraced(
+export const connect = Effect.fnUntraced(
   function*(transport: Transport.Transport, options: Options) {
     // Launched, the session names the browser; attached, the inspector server says nothing of it, and has no
     // session of its own to ask (QUIRKS.md, Q203)
@@ -176,10 +186,11 @@ export const connect: (
     root = client.root
     yield* buffer.run(() => buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true }))
     // Pages that existed before are announced before the reply, and adopted
-    yield* Envelope.enable().pipe(
+    const enabling = Envelope.enable().pipe(
       Protocol.on(root),
       Effect.catch((error) => Launch.handshakeFailed(error))
     )
+    yield* (options.ownership === "launched" ? Launch.byCommandDeadline(enabling) : enabling)
     yield* root.drainObserved
     state.attachedAtConnect = false
     connected = true
@@ -291,4 +302,4 @@ export const connect: (
       contentFrame: (node) => Input.contentFrameLaunched(state, node)
     } satisfies Adapter.AdapterConnection
   }
-)
+) as Connect

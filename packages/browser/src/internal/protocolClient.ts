@@ -144,6 +144,15 @@ export const CommandDeadline: Context.Reference<Option.Option<MonotonicInstant.M
 )
 
 /**
+ * Told the method of a command left unanswered at its `CommandDeadline`, whether it failed with `NoReply` or was
+ * interrupted once the deadline had passed, as by the wait of the operation it ran in (`launch.ts`).
+ */
+export const Unanswered: Context.Reference<((method: string) => void) | undefined> = Context.Reference(
+  "@usestrider/browser/internal/ProtocolClient/Unanswered",
+  { defaultValue: (): ((method: string) => void) | undefined => undefined }
+)
+
+/**
  * Signaled by `boundedAdapter.ts` when an operation stops waiting on a creation (by deadline or interruption),
  * so a creation that has already acquired its browser resource can stop waiting on held facts and dispose it at once.
  */
@@ -739,17 +748,27 @@ export const make: (
       Effect.tap(() => caughtUp(entry)),
       Effect.tapError(() => caughtUp(entry))
     )
+    const onUnanswered = Option.isSome(deadline) ? yield* Unanswered : undefined
+    const unanswered = Effect.sync(() => {
+      if (Option.isSome(deadline) && BrowserClock.millisLeft(replyBrowserClock, deadline.value) <= 0) {
+        onUnanswered?.(method)
+      }
+    })
     // The browser clock rechecks the monotonic deadline when a timer fires early.
-    const awaited = Duration.isFinite(timeout)
+    const bounded = Duration.isFinite(timeout)
       ? replied.pipe(
         BrowserClock.timeoutOn(replyBrowserClock, Duration.toMillis(timeout)),
         Effect.flatMap((reply) =>
           Option.isSome(reply)
             ? Effect.succeed(reply.value)
-            : Effect.andThen(abandon, Effect.fail(failure(new Protocol.NoReply({ method, timeout }))))
+            : abandon.pipe(
+              Effect.andThen(unanswered),
+              Effect.andThen(Effect.fail(failure(new Protocol.NoReply({ method, timeout }))))
+            )
         )
       )
       : replied
+    const awaited = onUnanswered === undefined ? bounded : bounded.pipe(Effect.onInterrupt(() => unanswered))
     const tracing = yield* Tracing.TraceProtocolCommands
     return {
       write: transport.send(wire.encode(entry.id, method, encoded, state.key)).pipe(
