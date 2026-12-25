@@ -1026,6 +1026,8 @@ The refs may differ in `flake.nix` and `browsers.json`, since every arm runs in 
 `flake.lock` or the Firefox version. The summary gives each phase's medians and paired differences in milliseconds.
 Five further untimed rounds per ref log every WebSocket message (`messages.ndjson`) and count the ones Firefox held
 for about 40 ms behind the one before.
+That count is an estimate: it takes messages received 35 to 50 ms after the one before with nothing sent between,
+which shows a gap and not its cause.
 
 ```sh
 gh workflow run benchmarks.yml --ref <branch> -f base=<sha> -f head=<sha> -f workload=bench \

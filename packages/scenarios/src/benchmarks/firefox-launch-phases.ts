@@ -110,8 +110,9 @@ export const summarize = (samples: ReadonlyArray<Sample>): string => {
 }
 
 /**
- * Messages Firefox held back: received 35 to 50 ms after the one received just before, with nothing sent between.
- * That is the delayed acknowledgement's wait on a second small write. Each is counted in the phase it arrived in.
+ * An estimate of the messages Firefox held back: those received 35 to 50 ms after the one received just before, with
+ * nothing sent between. That matches the delayed acknowledgement's wait on a second small write, but it shows a gap
+ * and not its cause. Each is counted in the phase it arrived in.
  */
 export const stalls = (marks: Marks, messages: ReadonlyArray<WireMessage>) => {
   const boundaries = ["available", "pageOpen", "read", "pageClosed", "browserClosed"] as const
@@ -149,6 +150,7 @@ const stallSummary = (logged: ReadonlyArray<{ arm: Arm; marks: Marks; messages: 
   })
   return [
     "Messages and 40 ms waits in the untimed, logged rounds, median per round. A phase is named by its end boundary.",
+    "Waits are estimates: messages received 35 to 50 ms after the one before with nothing sent between, which shows a gap and not its cause.",
     "",
     "| Arm | Phase | Sent | Received | Waits | Waited ms |",
     "|---|---|---|---|---|---|",
