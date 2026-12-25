@@ -462,6 +462,101 @@ describe("A scope with several contexts, closing", () => {
       closePage: () => Effect.never
     }))
 
+  /**
+   * A browser whose first context is made only once `reply` is done, `creating` saying it was asked for; `steps`
+   * lists the removals and deleted folders.
+   */
+  const holdingTheFirst = (
+    steps: Array<string>,
+    creating: Deferred.Deferred<void>,
+    reply: Deferred.Deferred<void>
+  ) => {
+    let first = true
+    return layer(
+      (fake) => ({
+        createUserContext: (options) => {
+          if (!first) return fake.createUserContext(options)
+          first = false
+          return Deferred.succeed(creating, undefined).pipe(
+            Effect.andThen(Deferred.await(reply)),
+            Effect.andThen(fake.createUserContext(options))
+          )
+        },
+        removeUserContext: (id) =>
+          Effect.suspend(() => {
+            steps.push(`remove ${id}`)
+            return fake.removeUserContext(id)
+          })
+      }),
+      "",
+      downloading
+    ).pipe(Layer.provide(folders((folder) => Effect.sync(() => void steps.push(`deleted ${folder}`)))))
+  }
+
+  it.effect("removes contexts created at once in the reverse of the order the browser made them", () => {
+    const steps: Array<string> = []
+    const creating = Deferred.makeUnsafe<void>()
+    const reply = Deferred.makeUnsafe<void>()
+    return Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const scope = yield* Scope.make()
+      const create = browser.newContext().pipe(Scope.provide(scope))
+      const first = yield* create.pipe(Effect.forkChild)
+      yield* Deferred.await(creating)
+      const second = yield* create
+      yield* Deferred.succeed(reply, undefined)
+      const context = yield* Fiber.join(first)
+      yield* Scope.close(scope, Exit.void)
+      assert.deepStrictEqual(steps.filter((step) => step.startsWith("remove ")), [
+        `remove ${context.id}`,
+        `remove ${second.id}`
+      ])
+    }).pipe(Effect.provide(holdingTheFirst(steps, creating, reply)))
+  })
+
+  it.effect("removes a context, and its folder, made after its caller's scope closed", () => {
+    const steps: Array<string> = []
+    const creating = Deferred.makeUnsafe<void>()
+    const reply = Deferred.makeUnsafe<void>()
+    return Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const scope = yield* Scope.make()
+      const opening = yield* browser.newContext().pipe(Scope.provide(scope), Effect.forkChild)
+      yield* Deferred.await(creating)
+      yield* Scope.close(scope, Exit.void)
+      yield* Deferred.succeed(reply, undefined)
+      const context = yield* Fiber.join(opening)
+      assert.sameMembers(steps, ["deleted /downloads/0", `remove ${context.id}`])
+    }).pipe(Effect.provide(holdingTheFirst(steps, creating, reply)))
+  })
+
+  it.effect("deletes the folder of a context the browser didn't create, as the scope closes", () => {
+    const steps: Array<string> = []
+    return Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const scope = yield* Scope.make()
+      yield* browser.newContext().pipe(Scope.provide(scope), Effect.flip)
+      assert.deepStrictEqual(steps, [])
+      yield* Scope.close(scope, Exit.void)
+      assert.deepStrictEqual(steps, ["deleted /downloads/0"])
+    }).pipe(
+      Effect.provide(
+        layer(
+          () => ({
+            createUserContext: () =>
+              Effect.fail(
+                new Adapter.AdapterError({
+                  reason: { _tag: "Unsupported", capability: "userContexts", hint: "in the test" }
+                })
+              )
+          }),
+          "",
+          downloading
+        ).pipe(Layer.provide(folders((folder) => Effect.sync(() => void steps.push(`deleted ${folder}`)))))
+      )
+    )
+  })
+
   for (const count of [3, 6]) {
     it.effect(`waits 90 s for ${count} contexts when the browser answers nothing`, () =>
       Effect.gen(function*() {
