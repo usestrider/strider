@@ -32,7 +32,7 @@ export interface WireMessage {
 }
 
 /** Temporary: the head checkout with its new profile filled from a part of a prepared one */
-const copyArms = ["whole", "cache", "cache-state", "no-cache", "build-only"] as const
+const copyArms = ["whole", "cache", "cache-state", "no-cache"] as const
 export const arms = ["base", "head", "playwright", ...copyArms] as const
 export type Arm = typeof arms[number]
 
@@ -48,12 +48,7 @@ const parts: Record<typeof copyArms[number], (all: ReadonlyArray<string>) => Rea
   whole: (all) => all,
   cache: () => cacheEntries,
   "cache-state": () => [...cacheEntries, ...stateEntries],
-  "no-cache": (all) => all.filter((entry) => entry !== "startupCache"),
-  // The cache without its two files that hold the preparing profile's add-on UUIDs and path
-  "build-only": () => [
-    "compatibility.ini",
-    ...["scriptCache.bin", "scriptCache-child.bin", "startupCache.8.little"].map((file) => `startupCache/${file}`)
-  ]
+  "no-cache": (all) => all.filter((entry) => entry !== "startupCache")
 }
 
 const listing = (directory: string): Array<{ file: string; bytes: number }> =>
@@ -69,8 +64,8 @@ export interface Sample {
 }
 
 /**
- * A Williams design: over every block of as many rounds as there are arms, an even number, each arm follows each
- * other one once and holds each position once
+ * A Williams design: over every 14 rounds each arm follows each other one equally often and holds each position
+ * equally often
  */
 export const order = (round: number): ReadonlyArray<Arm> => {
   const n = arms.length
@@ -236,7 +231,7 @@ const warmups = 3
 const logRounds = 5
 const workerFile = "firefox-launch-phases-worker.ts"
 const traceFile = "firefox-launch-trace.ts"
-const traced = ["base", "cache", "build-only", "whole"] as const
+const traced = ["base", "cache", "whole"] as const
 
 export const firefoxLaunchPhases = async (options: {
   readonly roots: Record<"driver" | "base" | "head", string>
@@ -311,7 +306,6 @@ export const firefoxLaunchPhases = async (options: {
     const sizes = copyArms.map((arm) => {
       fs.mkdirSync(part(arm))
       for (const entry of parts[arm](entries)) {
-        fs.mkdirSync(path.dirname(path.join(part(arm), entry)), { recursive: true })
         fs.cpSync(path.join(profiles, entry), path.join(part(arm), entry), {
           recursive: true,
           preserveTimestamps: true
