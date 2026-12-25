@@ -5395,14 +5395,17 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               backend,
               `<div contenteditable><p data-t role="none">a</p><p data-t contenteditable role="none">b</p>
 <svg><foreignObject><p data-t contenteditable role="none">c</p></foreignObject></svg><a data-t href="#a" role="none">d</a>
+<svg><a data-t href="#chart" role="none"><text y="20">Chart</text></a></svg>
 <img data-t alt=""><ul role="none"><li data-t>e</li></ul>
 <span contenteditable="false"><a data-t href="#f" role="none">f</a><p data-t contenteditable role="none">g</p></span>
 <div><template shadowrootmode="open"><p data-t contenteditable role="none">h</p></template></div></div>
 <div><template shadowrootmode="open"><div contenteditable><slot></slot></div></template><p data-t role="none">i</p></div>
 <div data-t contenteditable role="none">j</div><a data-t href="#k" contenteditable role="none">k</a>
-<details data-t role="none"><summary>l</summary></details>`
+<details data-t role="none"><summary>l</summary></details>
+<svg><a data-t href="#chart" role="none"><text y="20">Chart</text></a></svg>`
             )
             assert.deepStrictEqual(rolesOf(yield* send(marked)), [
+              "none",
               "none",
               "none",
               "none",
@@ -5415,7 +5418,8 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               "none",
               "generic",
               "link",
-              "none"
+              "none",
+              "link"
             ])
           }), timeout)
 
