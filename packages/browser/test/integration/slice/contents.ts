@@ -8099,7 +8099,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             const context = yield* Browser.newContext()
             const page = yield* context.newPage
             yield* page.goto(fixtureUrl(origin, `<a target="_blank" href="${origin}/slow-page">Open popup</a>`))
-            const opened = yield* Popup.next(page)
+            // With `url`, the popup is given once its first load has started. Firefox can drop a `goto` sent
+            // before then for that load
+            const opened = yield* Popup.next(page, { url: `${origin}/slow-page` })
             yield* page.getByRole("link", { name: "Open popup" }).click()
             const popup = yield* opened
             const top = yield* popup.frameById(popup.id)
