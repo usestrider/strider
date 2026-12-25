@@ -327,8 +327,8 @@ The commands that set up a new page or worker are sent by the connection, since 
 answers the command that asked for it. Each waits for `Protocol.CommandTimeout`, or until whoever waits for the page
 stops if that is later (`src/internal/setupWait.ts`): the latest deadline of the `newPage` calls in flight in its
 context, or the launch's for a page or worker the launched browser already had. The wait runs a second past that
-deadline, so the operation ends with its own `Timeout` rather than with the page's end, and `newPage` then closes the
-tab. A popup, which no operation asked for, waits for `CommandTimeout` alone: its events are held in memory while its
+deadline, so the operation ends with its own `Timeout` rather than with the page's end, and on Chromium `newPage` then
+closes the tab. A popup, which no operation asked for, waits for `CommandTimeout` alone: its events are held in memory while its
 setup runs, so something has to end it. Rejected: giving setup the operation's deadline in place of
 `CommandTimeout`, which would give a first tab less time after a short launch than it has otherwise.
 
