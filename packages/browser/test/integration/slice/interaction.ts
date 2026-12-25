@@ -5263,7 +5263,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         outer.append(island)
         document.body.prepend(outer)`
       // Renders again on the Delete key, without canceling it, so another body receives the input that follows
-      const newBodyOnKeydown = `window.addEventListener("keydown", () => {
+      // A window capture listener runs before the guard, a document capture listener after it.
+      const newBodyOnKeydown = (on: "window" | "document") =>
+        `${on}.addEventListener("keydown", () => {
           const target = document.getElementById("target")
           const body = document.createElement("body")
           body.append(target)
@@ -5278,7 +5280,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             { value: "clear", type: "keydown", write: savePreviousBody },
             { value: "new", type: "beforeinput", write: savePreviousBody },
             { value: "clear", type: "beforeinput", write: writeReplacement, setup: inIsland },
-            { value: "clear", type: "beforeinput", write: writeReplacement, setup: newBodyOnKeydown }
+            { value: "clear", type: "beforeinput", write: writeReplacement, setup: newBodyOnKeydown("window") },
+            { value: "clear", type: "beforeinput", write: writeReplacement, setup: newBodyOnKeydown("document") }
           ]),
         timeout
       )
