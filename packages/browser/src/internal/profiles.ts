@@ -81,15 +81,20 @@ const firefoxAutomation: Prefs = {
   "browser.startup.homepage_override.mstone": "ignore",
   "browser.aboutwelcome.enabled": false,
   "datareporting.policy.dataSubmissionEnabled": false,
-  "toolkit.telemetry.reportingpolicy.firstRun": false
+  "toolkit.telemetry.reportingpolicy.firstRun": false,
+  // Firefox gathers targeting values for telemetry during startup, competing with work that delays the BiDi
+  // session. Leave schema validation alone so Firefox can reject invalid recipes. Leave the enrollment database
+  // alone so a reused profile remembers what rollouts changed
+  "nimbus.telemetry.targetingContextEnabled": false
 }
 
 /**
- * Each profile's preferences. `automation` turns off update, first-run and data-reporting prompts, nothing a
- * page can observe, and the JSON viewer, so a JSON response is the document the server sent, and opens new pages
- * as windows, so a page behind a popup keeps rendering, and preloads no new-tab page, which a window would
- * announce as a context of the default user context; `concurrent` adds background-timer throttling off, which
- * pages can observe, so it is opt-in.
+ * Each profile's preferences. `automation` turns off update, first-run and data-reporting prompts and experiment
+ * targeting telemetry, none of which a page can observe.
+ * It turns off the JSON viewer, so a JSON response is the document the server sent.
+ * It opens new pages as windows, so a page behind a popup keeps rendering.
+ * It preloads no new-tab page, which a window would announce as a context of the default user context.
+ * `concurrent` adds background-timer throttling off, which pages can observe, so it is opt-in.
  */
 export const firefoxPrefs: Readonly<Record<Profile, Prefs>> = {
   stock: {},
