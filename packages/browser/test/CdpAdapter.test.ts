@@ -5935,6 +5935,46 @@ describe("Chromium video writer lifetime", () => {
       })
     ).pipe(onTestClock))
 
+  it.effect("writes the still, not a screencast frame that arrives while it is being taken", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const written: Array<VideoWriter.Frame> = []
+        const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+          write: (frames, target) =>
+            frames.pipe(Stream.runForEach((frame) => Effect.sync(() => written.push(frame))), Effect.as(target.path))
+        }))
+        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+          _tag: "Downloads",
+          behavior: { _tag: "Allow", directory: "/tmp" }
+        })
+        const page = yield* h.page.control
+        const scope = yield* Scope.make()
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(scope)
+        )
+        yield* drain
+        const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
+        yield* drain
+        const still = yield* Queue.take(h.captures)
+        // Chromium's first frame can show the surface from before the page's first paint, and arrive first.
+        yield* frame(h, 71)
+        yield* drain
+        assert.deepStrictEqual(
+          h.commands.filter((c) => c.method === "Page.screencastFrameAck").map((c) => c.params?.sessionId),
+          [71]
+        )
+        yield* h.browser.receive({ id: still.id, sessionId: still.sessionId, result: { data: "/9j//gAC/9k=" } })
+        yield* drain
+        yield* Fiber.join(closing)
+        assert.match(yield* video.file, /^\/tmp\/strider-.*\.webm$/)
+        assert.isAbove(written.length, 0)
+        assert.deepStrictEqual(
+          written.map((frame) => Array.from(frame.data)),
+          written.map(() => [255, 216, 255, 254, 0, 2, 255, 217])
+        )
+      })
+    ).pipe(onTestClock))
+
   it.effect("keeps the empty-recording error when the page closes during its first still", () =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
