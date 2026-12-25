@@ -765,8 +765,16 @@ describe("cooperative runtime", () => {
       }).pipe(Effect.scoped, Effect.provide(layer))
     }))
 
-  for (const [previous, next] of [["hidden", "visible"], ["boxless", "visible"], ["boxless", "hidden"]] as const) {
-    it.effect(`invalidates a cooperative action when frame visibility changes from ${previous} to ${next}`, () =>
+  for (
+    const [previous, next, turnsInert] of [
+      ["hidden", "visible", false],
+      ["boxless", "visible", false],
+      ["boxless", "hidden", false],
+      ["visible", "visible", true]
+    ] as const
+  ) {
+    const change = turnsInert ? "the iframe turns inert" : `frame visibility changes from ${previous} to ${next}`
+    it.effect(`invalidates a cooperative action when ${change}`, () =>
       Effect.gen(function*() {
         const childFrame = Target.NavigableId.make("frame-child")
         const childDoc = Target.DocumentId.make("doc-child")
@@ -774,6 +782,7 @@ describe("cooperative runtime", () => {
         const frameRequests: Array<Extract<Engine.Request, { readonly op: "frame" }>> = []
         const commands: Array<Engine.CooperativeCommand> = []
         let hopShown: string = previous
+        let hopInert = false
         const origin = { x: 24, y: 30 }
         const viewport: Engine.Clip = { left: 0, top: 0, right: 240, bottom: 160 }
 
@@ -819,14 +828,20 @@ describe("cooperative runtime", () => {
                 const arg = call.arguments[0]
                 assert(arg?._tag === "Value" && arg.value.type === "string")
                 if (call.functionDeclaration === Engine.element) {
+                  const lookup = JSON.parse(arg.value.value) as { readonly inert?: boolean }
                   return {
                     _tag: "Value",
                     value: {
                       type: "array",
                       value: [
-                        { type: "node", node: { document, binding: "child-iframe" } },
-                        { type: "string", value: "id-child" },
-                        { type: "string", value: hopShown }
+                        { type: "node", node: { document, binding: "child-iframe" } } as const,
+                        { type: "string", value: "id-child" } as const,
+                        { type: "string", value: hopShown } as const,
+                        ...(lookup.inert !== true ? [] : [
+                          hopInert
+                            ? { type: "string", value: JSON.stringify({ _tag: "Inert", by: "iframe" }) } as const
+                            : { type: "null" } as const
+                        ])
                       ]
                     }
                   } as const
@@ -899,8 +914,10 @@ describe("cooperative runtime", () => {
             owner,
             () =>
               Effect.sync(() => {
-                assert.strictEqual(frameRequests.length, 0)
+                // Only an iframe that starts shown and not inert is prepared
+                assert.strictEqual(frameRequests.length, turnsInert ? 1 : 0)
                 hopShown = next
+                hopInert = turnsInert
                 return "continue" as const
               }),
             act
@@ -911,11 +928,20 @@ describe("cooperative runtime", () => {
           const resume = commands[1]!
           assert(start.command === "start" && start.request.op === "act")
           assert.strictEqual((start.request as { readonly frameShown?: Engine.FrameShown }).frameShown, previous)
-          assert.isUndefined(start.request.clip)
-          assert.isUndefined(start.request.frameOrigin)
+          if (!turnsInert) {
+            assert.isUndefined(start.request.clip)
+            assert.isUndefined(start.request.frameOrigin)
+          }
           assert(resume.command === "resume")
           assert.strictEqual(resume.decision, "invalidate")
           assert.strictEqual(resume.frameShown, next)
+          assert.strictEqual((resume as { readonly frameInert?: boolean }).frameInert, turnsInert)
+          if (turnsInert) {
+            // An inert iframe isn't prepared again, so nothing is scrolled into view for it
+            assert.isUndefined(resume.clip)
+            assert.strictEqual(frameRequests.length, 1)
+            return
+          }
           assert.deepStrictEqual(resume.clip, viewport)
           assert.deepStrictEqual(resume.frameOrigin, origin)
           assert.strictEqual(frameRequests.length, 1)

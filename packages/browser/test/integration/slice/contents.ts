@@ -268,7 +268,7 @@ export const contents = (
       overlays(it)
       pageConstructors(name, it)
       animations(it)
-      frameVisibility(it)
+      frameVisibility(name, it)
       garbage(name, it)
 
       it.effect("preserves viewport assertions while a locator handler is registered", () =>
