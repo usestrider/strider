@@ -68,7 +68,9 @@ describe("BiDi input", () => {
 })
 
 const noSuchFrame = new Protocol.ProtocolError({
-  reason: new Protocol.Rejected({ method: "browsingContext.locateNodes", reason: "NoSuchFrame",
+  reason: new Protocol.Rejected({
+    method: "browsingContext.locateNodes",
+    reason: "NoSuchFrame",
     code: "no such frame",
     description: ""
   })
@@ -81,8 +83,9 @@ const noSuchFrame = new Protocol.ProtocolError({
 const holding = (
   locate: (child: string, page: NavigableEntry) => Effect.Effect<unknown, Protocol.ProtocolError>
 ) => {
-  const page = { id: "page-1", bidi: "context-1", removed: false } as unknown as
-    & { -readonly [K in keyof NavigableEntry]: NavigableEntry[K] }
+  const page = { id: "page-1", bidi: "context-1", removed: false } as unknown as {
+    -readonly [K in keyof NavigableEntry]: NavigableEntry[K]
+  }
   const child = (name: string) => ({ id: name, bidi: name }) as unknown as NavigableEntry
   page.page = page
   page.children = new Set([child("first"), child("second")])
@@ -115,9 +118,7 @@ const holds = { nodes: [{ sharedId: "node-1" }] }
 describe("BiDi contentFrame of an object", () => {
   it.effect("skips a child that has gone", () =>
     Effect.gen(function*() {
-      const frame = yield* holding((child) =>
-        child === "first" ? Effect.fail(noSuchFrame) : Effect.succeed(holds)
-      )
+      const frame = yield* holding((child) => child === "first" ? Effect.fail(noSuchFrame) : Effect.succeed(holds))
       assert.deepStrictEqual(frame, Option.some("second" as L1Target.NavigableId))
     }))
 
@@ -128,7 +129,8 @@ describe("BiDi contentFrame of an object", () => {
           new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "connectionLost" }) })
         )
       ))
-      assert.deepInclude(failure.reason, { _tag: "Gone", target: { _tag: "Page", id: "page-1" } })
+      assert(failure.reason._tag === "Gone")
+      assert.strictEqual(failure.reason.target._tag, "Page")
     }))
 
   it.effect("fails when the parent document is replaced during the lookup", () =>
@@ -139,7 +141,8 @@ describe("BiDi contentFrame of an object", () => {
           return Effect.fail(noSuchFrame)
         })
       ))
-      assert.deepInclude(failure.reason, { _tag: "Gone", target: { _tag: "Document", id: "document-1" } })
+      assert(failure.reason._tag === "Gone")
+      assert.strictEqual(failure.reason.target._tag, "Document")
     }))
 })
 

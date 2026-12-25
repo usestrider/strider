@@ -18,6 +18,7 @@ import * as WorldNames from "../worldNames.ts"
 import { buttons, keyValue } from "./mapping.ts"
 import {
   closingReason,
+  type DocumentEntry,
   documentOf,
   navigableById,
   type NavigableEntry,
@@ -622,25 +623,36 @@ export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adap
   )
   const holds = named.type === "success" && named.result.type === "string" &&
     (named.result.value === "object" || named.result.value === "embed")
-  return holds ? yield* containedFrame(state, document.navigable, node) : Option.none<L1Target.NavigableId>()
+  return holds ? yield* containedFrame(state, document, node) : Option.none<L1Target.NavigableId>()
 })
 
-/** The child of `parent` that `node` holds, by locating each child's container. */
+/** The child of `document`'s navigable that `node` holds, by locating each child's container. */
 const containedFrame = Effect.fnUntraced(function*(
   state: State,
-  parent: NavigableEntry,
+  document: DocumentEntry,
   node: Adapter.NodeBinding
 ) {
+  const parent = document.navigable
   for (const child of Array.from(parent.children)) {
     const located = yield* Kit.protocol(state.send(BrowsingContext.locateNodes({
       context: parent.bidi,
       locator: { type: "context", value: { context: child.bidi } }
     }))).pipe(
       Effect.map((reply) => reply.nodes[0]?.sharedId),
-      // A child that has gone since holds nothing
-      Effect.orElseSucceed(() => undefined)
+      // A child that has gone since holds nothing. The parent's going is answered the same way, so it is checked
+      // before answering that no child is held
+      Effect.catch((failure) =>
+        failure.reason._tag === "Protocol" && failure.reason.error.reason._tag === "Rejected" &&
+          failure.reason.error.reason.reason === "NoSuchFrame"
+          ? Effect.succeed(undefined)
+          : Effect.fail(failure)
+      ),
+      reportingGone(state, parent.page, parent === parent.page, node.document)
     )
     if (located === node.binding) return Option.some(child.id)
+  }
+  if (parent.removed || parent.document !== document) {
+    return yield* Effect.fail(Kit.gone({ _tag: "Document", id: node.document }, new L1Target.DocumentReplaced({})))
   }
   return Option.none<L1Target.NavigableId>()
 })
