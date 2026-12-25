@@ -3,7 +3,7 @@
  * element's own document computes, same-origin or cross-site.
  */
 import { assert } from "@effect/vitest"
-import { Deadline, Expect } from "@usestrider/browser"
+import { AriaPattern, Deadline, Expect, Locator } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
@@ -52,7 +52,7 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
     Effect.gen(function*() {
       const { crossSite, origin } = yield* site
       const page = yield* newPage
-      const button = "<button>b</button>"
+      const button = `<button aria-describedby="d">b</button><p id="d">d</p>`
       const iframe = (id: string, attributes: string, src: string) =>
         `<iframe id="${id}" ${attributes} src="${src}"></iframe>`
       yield* page.goto(
@@ -74,9 +74,18 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
         { waitUntil: "load" }
       )
       const framed = (id: string) => page.frame(page.locator(`#${id}`))
-      const read = Effect.fnUntraced(function*(frame: ReturnType<typeof framed>) {
+      // A CSS locator finds the button either way, and reads no name or description from a boxless frame
+      const read = Effect.fnUntraced(function*(frame: ReturnType<typeof framed>, boxless = false) {
         // Waits for the document by a query that judges no accessibility
         yield* frame.locator("button").pipe(Expect.toHaveCount(1), Deadline.within("1 second"))
+        yield* frame.locator("button").pipe(
+          Expect.toHaveAccessibleName(boxless ? "" : "b"),
+          Deadline.within("1 second")
+        )
+        yield* frame.locator("button").pipe(
+          Expect.toHaveAccessibleDescription(boxless ? "" : "d"),
+          Deadline.within("1 second")
+        )
         const body = yield* frame.locator("body").snapshot({ sources: "aria" })
         return {
           exposed: yield* frame.getByRole("button").count,
@@ -88,9 +97,9 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
       const shown = { exposed: 1, all: 1, snapshot: true }
       assert.deepStrictEqual(
         {
-          same: yield* read(framed("same")),
-          cross: yield* read(framed("cross")),
-          nested: yield* read(framed("outer").frame(framed("outer").locator("#inner"))),
+          same: yield* read(framed("same"), true),
+          cross: yield* read(framed("cross"), true),
+          nested: yield* read(framed("outer").frame(framed("outer").locator("#inner")), true),
           invisible: yield* read(framed("invisible")),
           aria: yield* read(framed("aria")),
           inert: yield* read(framed("inert"))
@@ -98,9 +107,9 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
         { same: hidden, cross: hidden, nested: hidden, invisible: shown, aria: shown, inert: shown }
       )
       // A snapshot of the iframe element itself stitches in the frame's tree, which holds nothing
-      for (const id of ["same", "cross"]) {
-        const snapshot = yield* page.locator(`#${id}`).snapshot({ sources: "aria" })
-        assert.notInclude(snapshot.text, "button", id)
+      for (const iframe of [page.locator("#same"), page.locator("#cross"), framed("outer").locator("#inner")]) {
+        const snapshot = yield* iframe.snapshot({ sources: "aria" })
+        assert.notInclude(snapshot.text, "button")
       }
     }).pipe(Effect.scoped))
 
@@ -559,7 +568,9 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
 <iframe id="transparent-wait" style="opacity:0" src="${fixtureUrl(origin, counter("Transparent"))}"></iframe>
 <iframe id="hidden-click" style="visibility:hidden" src="${fixtureUrl(origin, counter("Click"))}"></iframe>
 <iframe id="boxless-click" style="display:none" src="${fixtureUrl(origin, counter("Boxless"))}"></iframe>
-<iframe id="boxless-count" style="display:none" src="${fixtureUrl(origin, counter("Count"))}"></iframe>`
+<iframe id="boxless-count" style="display:none" src="${fixtureUrl(origin, counter("Count"))}"></iframe>
+<iframe id="boxless-aria" style="display:none" src="${fixtureUrl(origin, counter("Aria"))}"></iframe>
+<iframe id="boxless-has" style="display:none" src="${fixtureUrl(origin, counter("Has"))}"></iframe>`
         ),
         { waitUntil: "load" }
       )
@@ -594,7 +605,17 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
         Effect.sync(() => Object.assign(adapter, { evaluate: evaluateAndReveal })),
         () => Effect.sync(() => Object.assign(adapter, { evaluate }))
       )
-      for (const id of ["hidden-wait", "transparent-wait", "hidden-click", "boxless-click", "boxless-count"]) {
+      for (
+        const id of [
+          "hidden-wait",
+          "transparent-wait",
+          "hidden-click",
+          "boxless-click",
+          "boxless-count",
+          "boxless-aria",
+          "boxless-has"
+        ]
+      ) {
         const frame = page.frame(page.locator(`#${id}`))
         const button = frame.getByRole("button", { name: "Add" })
         started = undefined
@@ -602,7 +623,12 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
         if (id === "hidden-click") yield* within(button.click())
         else if (id === "boxless-click") yield* within(button.click({ checks: { visible: false } }))
         else if (id === "boxless-count") yield* within(Expect.toHaveCount(button, 1))
-        else yield* within(Expect.toBeVisible(button))
+        else if (id === "boxless-aria") {
+          yield* within(Expect.toMatchAria(frame.locator("button"), AriaPattern.node("button", "Add", AriaPattern.unchecked)))
+        } else if (id === "boxless-has") {
+          const holding = frame.locator("body").filter({ has: Locator.relative.getByRole("button", { name: "Add" }) })
+          yield* within(Expect.toHaveCount(holding, 1))
+        } else yield* within(Expect.toBeVisible(button))
         assert(started !== undefined, `${id} must watch the blocked iframe`)
         assert.isBelow((BrowserClock.now() - started) / 1e6, 1000, `${id} must wake before the round cap`)
       }
