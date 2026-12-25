@@ -57,7 +57,7 @@ it("sets both commits' paired gaps and intervals side by side, with Playwright's
     baseline: [run("old", [{ name: "steady", ratio: 1.5 }])]
   }).join("\n")
   expect(row(written, "steady")).toBe(
-    "| chromium | steady | +50.0% [+50.0%, +50.0%] | +20.0% [+20.0%, +20.0%] | +10.0% / +10.0% | behind |"
+    "| chromium | steady | +50.0% [+50.0%, +50.0%] | +20.0% [+20.0%, +20.0%] | -20.0% [-20.0%, -20.0%] | +10.0% / +10.0% | behind |"
   )
 })
 
@@ -88,12 +88,27 @@ it("calls a regression only when it shows with the commits run in both orders", 
   expect(row(written, "once")).toContain("| not confirmed swapped |")
 })
 
+// Firefox launch with the commits swapped: each gap's interval reaches into the other's, yet the gap clearly grew
+it("calls a regression from the change's own interval, though the two gaps' intervals overlap", () => {
+  const commits = (main: number, spread: number) => ({
+    main: [run("new", [{ name: "launch", ratio: main, spread }])],
+    baseline: [run("old", [{ name: "launch", ratio: 1, spread }])]
+  })
+  const grown = commits(1.2, 0.08)
+  const written = row(beforeAfter({ ...grown, swapped: [...grown.main, ...grown.baseline] }).join("\n"), "launch")
+  // The baseline's interval ends above where main's begins
+  expect(written).toContain("| -0.3% [-14.0%, +15.5%] | +19.7% [+5.9%, +35.4%] | +20.1% [+2.9%, +40.2%] |")
+  expect(written).toContain("| inconclusive; regressed |")
+  const unclear = commits(1.05, 0.08)
+  expect(row(beforeAfter(unclear).join("\n"), "launch")).toContain("| – |")
+})
+
 it("marks scenarios at one commit and changed programs, and lists failures at either", () => {
   const written = beforeAfter({
     main: [run("new", [{ name: "login", ratio: 1 }, { name: "added", ratio: 1 }], "two")],
     baseline: [run("old", [{ name: "login", ratio: 1, error: "it broke" }, { name: "removed", ratio: 1 }])]
   }).join("\n")
-  expect(row(written, "login †")).toContain("| incomplete | +0.0% [+0.0%, +0.0%] |")
+  expect(row(written, "login †")).toContain("| incomplete | +0.0% [+0.0%, +0.0%] | – |")
   expect(row(written, "added")).toContain("| main only |")
   expect(row(written, "removed")).toContain("| baseline only |")
   expect(written).toContain("- chromium, `old`, login, strider, timed repetitions 1, 2: it broke")
