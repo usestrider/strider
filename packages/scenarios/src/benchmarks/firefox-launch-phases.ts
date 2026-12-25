@@ -32,7 +32,7 @@ export interface WireMessage {
 }
 
 /** Temporary: the head checkout with its new profile filled from a part of a prepared one */
-const copyArms = ["whole", "cache-state", "no-storage", "no-session", "no-places"] as const
+const copyArms = ["whole", "cache", "cache-state", "no-cache", "build-only"] as const
 export const arms = ["base", "head", "playwright", ...copyArms] as const
 export type Arm = typeof arms[number]
 
@@ -44,15 +44,16 @@ const stateEntries = [
   "extension-preferences.json",
   "extension-store"
 ]
-const without = (...names: ReadonlyArray<string>) => (all: ReadonlyArray<string>) =>
-  all.filter((entry) => !names.some((name) => entry.startsWith(name)))
-// The whole profile less one group at a time, to find which one the slower first page comes from
 const parts: Record<typeof copyArms[number], (all: ReadonlyArray<string>) => ReadonlyArray<string>> = {
   whole: (all) => all,
+  cache: () => cacheEntries,
   "cache-state": () => [...cacheEntries, ...stateEntries],
-  "no-storage": without("storage"),
-  "no-session": without("session"),
-  "no-places": without("places.sqlite", "favicons.sqlite")
+  "no-cache": (all) => all.filter((entry) => entry !== "startupCache"),
+  // The cache without its two files that hold the preparing profile's add-on UUIDs and path
+  "build-only": () => [
+    "compatibility.ini",
+    ...["scriptCache.bin", "scriptCache-child.bin", "startupCache.8.little"].map((file) => `startupCache/${file}`)
+  ]
 }
 
 const listing = (directory: string): Array<{ file: string; bytes: number }> =>
@@ -235,7 +236,7 @@ const warmups = 3
 const logRounds = 5
 const workerFile = "firefox-launch-phases-worker.ts"
 const traceFile = "firefox-launch-trace.ts"
-const traced: ReadonlyArray<Arm> = []
+const traced = ["base", "cache", "build-only", "whole"] as const
 
 export const firefoxLaunchPhases = async (options: {
   readonly roots: Record<"driver" | "base" | "head", string>
@@ -365,7 +366,7 @@ export const firefoxLaunchPhases = async (options: {
       for (const arm of traced) {
         const directory = path.join(scratch, `trace-${arm}-${round}`)
         if (arm === "base") fs.mkdirSync(directory)
-        else fs.cpSync(part(arm as typeof copyArms[number]), directory, { recursive: true, preserveTimestamps: true })
+        else fs.cpSync(part(arm), directory, { recursive: true, preserveTimestamps: true })
         const file = path.join(output, "gecko", `${arm}-${round}.json`)
         const marks = execFileSync(process.execPath, [
           path.join(import.meta.dirname, traceFile),
