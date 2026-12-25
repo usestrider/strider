@@ -10,6 +10,7 @@
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Browser from "../Browser.ts"
+import * as Ledger from "../Ledger.ts"
 import * as Launch from "./launch.ts"
 
 /** Each file's place in a profile; `compatibility.ini` last, since Firefox takes the rest only with it. */
@@ -103,8 +104,16 @@ export const save = Effect.fnUntraced(function*(cache: StartupCache, profile: st
   const { directory, prefix } = cache
   const compatibility = yield* fs.readFileString(`${profile}/compatibility.ini`)
   const set = `${directory}/${prefix}${yield* hash(compatibility)}`
+  // Recorded while it exists, so `strider prune` can reclaim one a killed program left
+  const ledger = yield* Ledger.CurrentLedger
+  let recorded: string | undefined
+  yield* Effect.addFinalizer(() =>
+    recorded === undefined ? Effect.void : ledger.remove({ _tag: "Directory", path: recorded })
+  )
   // Made in the directory, so that renaming into place is one step on its filesystem
   const scratch = yield* fs.makeTempDirectoryScoped({ directory, prefix: ".saving-" })
+  recorded = scratch
+  yield* ledger.add({ _tag: "Directory", path: scratch })
   const made = `${scratch}/set`
   yield* fs.makeDirectory(made, { mode: 0o700 })
   for (const file of files) yield* fs.copyFile(`${profile}/${file}`, `${made}/${nameOf(file)}`)

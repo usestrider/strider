@@ -53,6 +53,7 @@ import * as Launch from "../src/internal/launch.ts"
 import * as LaunchOptions from "../src/internal/launchOptions.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as WebKitAutomation from "../src/internal/webkitAutomation.ts"
+import * as Ledger from "../src/Ledger.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import * as SocketConnector from "../src/protocol/SocketConnector.ts"
 import * as Transport from "../src/protocol/Transport.ts"
@@ -5495,6 +5496,26 @@ describe("Firefox startup cache", () => {
           )
           assert.strictEqual(file.reason._tag, "ProfileUnavailable")
           assert.deepStrictEqual(firefox.state.found, [])
+        }))
+
+      it.effect("records the directory a set is made in while it exists, for a program killed meanwhile", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          const recorded: Array<readonly [string, string, boolean]> = []
+          const record = (change: string) => (item: Ledger.Item) =>
+            item._tag === "Directory" && item.path.startsWith(`${firefox.directory}/`)
+              ? Effect.flatMap(firefox.fs.exists(item.path).pipe(Effect.orDie), (exists) =>
+                Effect.sync(() => {
+                  recorded.push([change, item.path.slice(firefox.directory.length + 1), exists])
+                }))
+              : Effect.void
+          yield* firefox.launch().pipe(
+            Effect.provideService(Ledger.CurrentLedger, { add: record("add"), remove: record("remove") })
+          )
+          yield* firefox.onlySet("one")
+          const name = recorded[0]?.[1] ?? ""
+          assert.match(name, /^\.saving-/)
+          assert.deepStrictEqual(recorded, [["add", name, true], ["remove", name, false]])
         }))
 
       it.effect.skipIf(process.getuid?.() === 0)(
