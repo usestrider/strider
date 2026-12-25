@@ -623,6 +623,18 @@ const decide = (
   }
 }
 
+/**
+ * Gives up a request's collected body, which Firefox otherwise keeps, to each collector whose scope covers the
+ * request. Where its page isn't known, to every collector: one that doesn't hold it only refuses.
+ */
+const giveUpBody = (state: State, request: Network.Request, entry: RequestEntry | undefined) => {
+  const navigable = entry?.hopNavigable ?? entry?.navigable
+  for (const { collector, scope } of state.requestCollectors.values()) {
+    if (navigable !== undefined && !Declarations.covers(scope, placement(navigable))) continue
+    state.buffer.start(state.send(Network.disownData({ dataType: "request", collector, request })))
+  }
+}
+
 export const resolve = Effect.fnUntraced(function*(state: State, id: Adapter.ObligationId, decision: Adapter.Decision) {
   const obligation = yield* obligationOf(state, id)
   switch (obligation._tag) {
@@ -637,14 +649,13 @@ export const resolve = Effect.fnUntraced(function*(state: State, id: Adapter.Obl
       const credentials = decision._tag === "ProvideCredentials" &&
         (decision.once !== true || (entry !== undefined && entry.credentialsAttempted !== true))
       if (obligation.phase === "auth" && !credentials) yield* state.buffer.run(() => settleChallenge(state, entry))
+      // Read before the answer: the request sent again can arrive before the answer's reply
+      const held = entry?.heldBody
       yield* Kit.protocol(decide(state, obligation, decision))
       state.obligations.delete(id)
-      // A request's collected body is kept until it is given up
-      for (const collector of state.requestCollectors.values()) {
-        state.buffer.start(
-          state.send(Network.disownData({ dataType: "request", collector, request: obligation.request }))
-        )
-      }
+      // A request without an entry may hold a body
+      if (entry === undefined || held !== undefined) giveUpBody(state, obligation.request, entry)
+      if (entry !== undefined && entry.heldBody === held) entry.heldBody = undefined
       yield* state.buffer.run(() =>
         state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "resolved", evidence: "bidi:network" })
       )
@@ -689,6 +700,9 @@ export const resolve = Effect.fnUntraced(function*(state: State, id: Adapter.Obl
 export const pausedRequestBody = Effect.fnUntraced(function*(state: State, id: Adapter.ObligationId) {
   const obligation = yield* obligationOf(state, id)
   if (obligation._tag !== "PausedRequest") return yield* Effect.fail(Kit.foreign(id))
+  const entry = state.requests.get(obligation.request)
+  // A request's data is its first body, which a hop that sent none would still be given (QUIRKS.md, Q183)
+  if (entry?.bodySizes[entry.redirects] === 0) return Option.none<Uint8Array>()
   const data = yield* state.send(Network.getData({ dataType: "request", request: obligation.request })).pipe(
     Effect.map((result) => Option.some(result.bytes)),
     // A request without a body has no data to give
