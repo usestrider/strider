@@ -319,9 +319,17 @@ const writing =
     )
 
 /**
+ * Whether a dialog is open that may hold the page's replies: on the page, or on another page of its context, as on a
+ * popup, which shares its opener's web process. Stock WebKit names no page's opener, and each context is a process
+ * of its own, so no page of another context shares it.
+ */
+const dialogHolds = (state: State, page: PageEntry) =>
+  [...state.obligations.values()].some((each) => each._tag === "Prompt" && each.page.context === page.context)
+
+/**
  * Sends a release's commands for a page and waits for their replies. On a page that is closing, only until a dialog
- * is open on it: the page answers nothing while one is, and its close, which ends the dialog, comes after the
- * releases. The commands run on in the connection's scope.
+ * is open that may hold them: the page answers nothing while it is, and its close comes after the releases. The
+ * commands run on in the connection's scope.
  */
 const releaseOn = <E extends Protocol.ProtocolError | Adapter.AdapterError>(
   state: State,
@@ -338,7 +346,7 @@ const releaseOn = <E extends Protocol.ProtocolError | Adapter.AdapterError>(
     return Effect.flatMap(Effect.forkIn(running, state.cleanupScope), (fiber) =>
       Effect.raceFirst(
         Fiber.join(fiber),
-        state.buffer.waitFor(() => page.dialog !== undefined || undefined).pipe(
+        state.buffer.waitFor(() => dialogHolds(state, page) || undefined).pipe(
           Effect.map(() => {
             abandoned = true
           })
