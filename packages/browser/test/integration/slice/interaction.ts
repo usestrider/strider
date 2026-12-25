@@ -5203,14 +5203,18 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           readonly value: "clear" | "" | "new"
           readonly type: "beforeinput" | "keydown"
           readonly write: string
+          /** What the page does before that: how it lays itself out, or another listener. */
+          readonly setup?: string
         }>
       ) {
         const outcomes = []
-        for (const { type, value, write } of pages) {
+        for (const entry of pages) {
+          const { setup = "", type, value, write } = entry
           outcomes.push(
             yield* Effect.scoped(Effect.gen(function*() {
               const { page, target } = yield* designModePage(
-                `window.events = 0
+                `${setup}
+                window.events = 0
                 window.addEventListener("${type}", () => { window.events++ }, true)
                 window.addEventListener("${type}", (event) => {
                   event.preventDefault()
@@ -5219,9 +5223,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               )
               const result = yield* (value === "clear" ? target.clear() : target.fill(value)).pipe(Effect.result)
               return {
-                value,
-                type,
-                write,
+                ...entry,
                 failure: result._tag === "Failure" ? String(result.failure) : undefined,
                 text: yield* target.readText,
                 events: yield* page.evaluateInMainWorld(() => (window as unknown as { events: number }).events)
@@ -5241,36 +5243,45 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         body.append(target)
         document.body = body`
 
-      it.effect(
-        "keeps a design-mode edit when the listener moves the paragraph into a new body",
-        () =>
-          handledByPage([
-            { value: "clear", type: "keydown", write: writeInNewBody },
-            { value: "new", type: "beforeinput", write: writeInNewBody }
-          ]),
-        timeout
-      )
+      const writeInPlace = `document.getElementById("target").textContent = "written"`
+      const writeReplacement = `const written = document.createElement("p")
+        written.id = "target"
+        written.textContent = "written"
+        document.getElementById("target").replaceWith(written)`
 
       const savePreviousBody = `const previous = document.body
         ${writeInNewBody}
         window.snapshot = document.implementation.createHTMLDocument()
         window.snapshot.body = previous`
 
+      // The paragraph in an editable island, itself inside content that isn't editable
+      const inIsland = `const outer = document.createElement("div")
+        outer.contentEditable = "false"
+        const island = document.createElement("div")
+        island.contentEditable = "true"
+        island.append(document.getElementById("target"))
+        outer.append(island)
+        document.body.prepend(outer)`
+      // Renders again on the Delete key, without canceling it, so another body receives the input that follows
+      const newBodyOnKeydown = `window.addEventListener("keydown", () => {
+          const target = document.getElementById("target")
+          const body = document.createElement("body")
+          body.append(target)
+          document.body = body
+          getSelection().selectAllChildren(target)
+        }, { capture: true, once: true })`
+
       it.effect(
-        "keeps a design-mode edit when the listener saves the previous body in another document",
+        "keeps a design-mode edit when the page moves what received the input or the paragraph",
         () =>
           handledByPage([
             { value: "clear", type: "keydown", write: savePreviousBody },
-            { value: "new", type: "beforeinput", write: savePreviousBody }
+            { value: "new", type: "beforeinput", write: savePreviousBody },
+            { value: "clear", type: "beforeinput", write: writeReplacement, setup: inIsland },
+            { value: "clear", type: "beforeinput", write: writeReplacement, setup: newBodyOnKeydown }
           ]),
         timeout
       )
-
-      const writeInPlace = `document.getElementById("target").textContent = "written"`
-      const writeReplacement = `const written = document.createElement("p")
-        written.id = "target"
-        written.textContent = "written"
-        document.getElementById("target").replaceWith(written)`
 
       it.effect(
         "accepts a design-mode fill or clear the page's window listener cancels and writes itself",
