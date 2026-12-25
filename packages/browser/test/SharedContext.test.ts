@@ -502,6 +502,31 @@ describe("SharedContext", () => {
     })
   })
 
+  it.effect("does not report a skip when interrupted during the cookie check in settle", () =>
+    Effect.gen(function*() {
+      const { context, result } = skippable()
+      const { adapter } = modelOf(yield* SharedContext.current)
+      const cookies = adapter.cookies
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      ;(adapter as { cookies: typeof cookies }).cookies = (id, within) =>
+        Deferred.succeed(entered, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+          Effect.andThen(cookies(id, within))
+        )
+
+      const running = yield* Effect.forkChild(
+        guarded("skipped before settle", (context) => Effect.sync(() => context.skip()), context)
+      )
+      yield* Deferred.await(entered)
+      const interrupting = yield* Effect.forkChild(Fiber.interrupt(running), { startImmediately: true })
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(interrupting)
+      const exit = yield* Fiber.await(running)
+      assert.isTrue(Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause))
+      assert.isFalse(result.pending)
+    }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(Browser.layerTest("")))))
+
   it.effect("replaces the shared context before re-raising when cookies.list fails in settle", () =>
     Effect.gen(function*() {
       const shared = yield* SharedContext.Shared
