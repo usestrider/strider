@@ -3,9 +3,10 @@
  */
 import { assert, describe, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
 import * as Adapter from "../src/internal/adapter.ts"
-import { dispatchInput, setFilesError } from "../src/internal/bidiAdapter/input.ts"
-import type { State } from "../src/internal/bidiAdapter/state.ts"
+import { contentFrame, dispatchInput, setFilesError } from "../src/internal/bidiAdapter/input.ts"
+import type { NavigableEntry, State } from "../src/internal/bidiAdapter/state.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import type * as L1Target from "../src/Target.ts"
 
@@ -63,6 +64,82 @@ describe("BiDi input", () => {
           ]
         }]
       }])
+    }))
+})
+
+const noSuchFrame = new Protocol.ProtocolError({
+  reason: new Protocol.Rejected({ method: "browsingContext.locateNodes", reason: "NoSuchFrame",
+    code: "no such frame",
+    description: ""
+  })
+})
+
+/**
+ * A focused `object` that gives no window, in a page with two child frames: `locate` answers the lookup of each
+ * child's container.
+ */
+const holding = (
+  locate: (child: string, page: NavigableEntry) => Effect.Effect<unknown, Protocol.ProtocolError>
+) => {
+  const page = { id: "page-1", bidi: "context-1", removed: false } as unknown as
+    & { -readonly [K in keyof NavigableEntry]: NavigableEntry[K] }
+  const child = (name: string) => ({ id: name, bidi: name }) as unknown as NavigableEntry
+  page.page = page
+  page.children = new Set([child("first"), child("second")])
+  const document = "document-1" as L1Target.DocumentId
+  page.document = { id: document, navigable: page } as unknown as NavigableEntry["document"]
+  const state = {
+    ids: {},
+    worlds: { suffix: "" },
+    endedPages: new Map(),
+    navigables: new Map(),
+    documents: new Map([[document, page.document]]),
+    send: (command: {
+      readonly method: string
+      readonly params: { readonly functionDeclaration?: string; readonly locator?: any }
+    }) =>
+      command.method === "browsingContext.locateNodes"
+        ? locate(command.params.locator.value.context, page)
+        : Effect.succeed({
+          type: "success",
+          result: command.params.functionDeclaration === "(element) => element.localName"
+            ? { type: "string", value: "object" }
+            : { type: "null" }
+        })
+  } as unknown as State
+  return contentFrame(state, { document, binding: "node-1" } as unknown as Adapter.NodeBinding)
+}
+
+const holds = { nodes: [{ sharedId: "node-1" }] }
+
+describe("BiDi contentFrame of an object", () => {
+  it.effect("skips a child that has gone", () =>
+    Effect.gen(function*() {
+      const frame = yield* holding((child) =>
+        child === "first" ? Effect.fail(noSuchFrame) : Effect.succeed(holds)
+      )
+      assert.deepStrictEqual(frame, Option.some("second" as L1Target.NavigableId))
+    }))
+
+  it.effect("fails when the connection is lost during the lookup", () =>
+    Effect.gen(function*() {
+      const failure = yield* Effect.flip(holding(() =>
+        Effect.fail(
+          new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "connectionLost" }) })
+        )
+      ))
+      assert.deepInclude(failure.reason, { _tag: "Gone", target: { _tag: "Page", id: "page-1" } })
+    }))
+
+  it.effect("fails when the parent document is replaced during the lookup", () =>
+    Effect.gen(function*() {
+      const failure = yield* Effect.flip(holding((_, page) =>
+        Effect.suspend(() => {
+          page.document = undefined
+          return Effect.fail(noSuchFrame)
+        })
+      ))
+      assert.deepInclude(failure.reason, { _tag: "Gone", target: { _tag: "Document", id: "document-1" } })
     }))
 })
 
