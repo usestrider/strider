@@ -166,6 +166,7 @@ export const pause = (
     request: params.request.request,
     phase,
     headers: params.request.headers,
+    bodySize: params.request.bodySize,
     carried,
     url: params.request.url,
     navigation: params.navigation !== null,
@@ -700,9 +701,8 @@ export const resolve = Effect.fnUntraced(function*(state: State, id: Adapter.Obl
 export const pausedRequestBody = Effect.fnUntraced(function*(state: State, id: Adapter.ObligationId) {
   const obligation = yield* obligationOf(state, id)
   if (obligation._tag !== "PausedRequest") return yield* Effect.fail(Kit.foreign(id))
-  const entry = state.requests.get(obligation.request)
   // A request's data is its first body, which a hop that sent none would still be given (QUIRKS.md, Q183)
-  if (entry?.bodySizes[entry.redirects] === 0) return Option.none<Uint8Array>()
+  if (obligation.bodySize === 0) return Option.none<Uint8Array>()
   const data = yield* state.send(Network.getData({ dataType: "request", request: obligation.request })).pipe(
     Effect.map((result) => Option.some(result.bytes)),
     // A request without a body has no data to give

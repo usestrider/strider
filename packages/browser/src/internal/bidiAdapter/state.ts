@@ -425,6 +425,8 @@ export type ObligationEntry =
     readonly phase: Phase
     /** The headers it was sent with, which a new body's `Content-Length` replaces one of. */
     readonly headers: ReadonlyArray<Network.Header>
+    /** The body size it was sent with, `null` where Firefox doesn't say. */
+    readonly bodySize: number | null
     /** For a later hop of a redirect chain: the header change an earlier hop's continue made, which it carries. */
     readonly carried: Kit.HeaderChange | undefined
     /** The URL it was paused at. */
