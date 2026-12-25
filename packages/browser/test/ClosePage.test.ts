@@ -831,6 +831,35 @@ describe("BiDi closePage", () => {
       assert.isDefined(second.pollUnsafe())
     }))
 
+  it.effect("leaves no blank tab creation counted when interrupted before the command is sent", () =>
+    Effect.gen(function*() {
+      const { page, state } = yield* makeBidi(({ method }) =>
+        method === "browsingContext.create" ? Effect.never : Effect.succeed({})
+      )
+      const windows = Windows.of(state)
+      windows.pages.set("P1", undefined)
+      const parent = yield* Scheduler.Scheduler
+      let yielded = false
+      const close = yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(
+        Effect.provideService(Scheduler.Scheduler, {
+          executionMode: parent.executionMode,
+          makeDispatcher: () => parent.makeDispatcher(),
+          shouldYield: () => {
+            if (yielded || windows.pending === 0) return false
+            yielded = true
+            return true
+          }
+        }),
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* Fiber.interrupt(close)
+      assert.isTrue(yielded)
+      // A creation left counted would hold back new default-context tabs for good
+      assert.strictEqual(windows.pending, 0)
+      assert.strictEqual(windows.creating.size, 0)
+      assert.strictEqual(windows.adding.size, 0)
+    }))
+
   it.effect("closes a page that needs its own blank tab while another window's creation is unanswered", () =>
     Effect.gen(function*() {
       const { page, sent, state } = yield* makeBidi(({ method, params }) =>

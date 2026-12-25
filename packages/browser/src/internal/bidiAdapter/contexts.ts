@@ -499,15 +499,17 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
 
 /**
  * Opens a blank tab, in the default user context, in the window of `page`, so the window outlives the page and its
- * user context. Contexts held back while it was unanswered are folded once it answers, except the blank tab itself.
+ * user context. The blank tab is dropped if held back once its own creation answers; other contexts held back are
+ * folded once no creation is unanswered. To run uninterruptibly, `restore` letting the command be interrupted, so
+ * what it counts is always uncounted.
  */
-const openBlank = (state: State, page: BrowsingContext.BrowsingContext) =>
+const openBlank = (state: State, page: BrowsingContext.BrowsingContext, restore: Restore) =>
   Effect.suspend(() => {
     const windows = Windows.of(state)
     windows.pending++
     const answered = Deferred.makeUnsafe<void>()
     windows.creating.add(answered)
-    return state.send(
+    return restore(state.send(
       BrowsingContext.create({
         type: "tab",
         referenceContext: page,
@@ -515,7 +517,7 @@ const openBlank = (state: State, page: BrowsingContext.BrowsingContext) =>
         // Firefox puts a tab in its reference context's user context unless told otherwise
         userContext: Windows.blankUserContext as BrowserBidi.UserContext
       })
-    ).pipe(
+    )).pipe(
       // It is known at once, and dropped if held back: other creations may still be unanswered when it ends
       Effect.tap((created) =>
         state.buffer.run(() => {
@@ -658,6 +660,8 @@ const hasCloseActivity = (navigable: NavigableEntry): boolean =>
   navigable.closeConfirmed === true ||
   (navigable.promptPreparing ?? 0) > 0
 
+type Restore = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+
 const reclaimBlank = (state: State, navigable: NavigableEntry): Effect.Effect<void> => {
   const blank = Windows.refused(state, navigable.bidi)
   return blank === undefined ? Effect.void : Effect.ignore(Cleanup.bounded(Windows.close(state, blank)))
@@ -666,6 +670,15 @@ const reclaimBlank = (state: State, navigable: NavigableEntry): Effect.Effect<vo
 const prepareClose = (
   state: State,
   navigable: NavigableEntry
+): Effect.Effect<void, Protocol.ProtocolError> =>
+  // Uninterruptible but for the browser's commands and the wait for another close's mark: what a close marks or
+  // counts is cleared however it ends, and an answered blank tab is always entered
+  Effect.uninterruptibleMask((restore) => prepareBlank(state, navigable, restore))
+
+const prepareBlank = (
+  state: State,
+  navigable: NavigableEntry,
+  restore: Restore
 ): Effect.Effect<void, Protocol.ProtocolError> => {
   const windows = Windows.of(state)
   // Marks the page as adding its tab as it is called, so the decision and the mark are one step
@@ -676,16 +689,16 @@ const prepareClose = (
       if (windows.adding.get(navigable.bidi) === added) windows.adding.delete(navigable.bidi)
       Deferred.doneUnsafe(added, Effect.void)
     }
-    return openBlank(state, navigable.bidi).pipe(
+    return openBlank(state, navigable.bidi, restore).pipe(
       Effect.flatMap((created) => {
         if (navigable.removed) {
           done()
-          if (windows.ending) return Windows.close(state, created.context)
+          if (windows.ending) return restore(Windows.close(state, created.context))
           const excess = Windows.idle(state, created.context)
-          return Effect.forEach(excess, (blank) => Windows.close(state, blank), {
+          return restore(Effect.forEach(excess, (blank) => Windows.close(state, blank), {
             concurrency: "unbounded",
             discard: true
-          })
+          }))
         }
         windows.pages.set(navigable.bidi, created.context)
         windows.added.add(navigable.bidi)
@@ -710,12 +723,12 @@ const prepareClose = (
     if (navigable.removed || windows.ending) return Effect.void
     // Another close of the page is adding its tab: once it has, or has failed to, decide again
     const adding = windows.adding.get(navigable.bidi)
-    if (adding !== undefined) return Effect.andThen(Deferred.await(adding), prepare)
+    if (adding !== undefined) return Effect.andThen(restore(Deferred.await(adding)), prepare)
     if (Windows.owes(state, navigable.bidi)) return addBlank(false)
     if (windows.pages.has(navigable.bidi)) return Effect.void
     if (count === undefined) {
       return Effect.flatMap(
-        state.send(BrowsingContext.getTree({ maxDepth: 0 })),
+        restore(state.send(BrowsingContext.getTree({ maxDepth: 0 }))),
         ({ contexts }) => decide(contexts)
       )
     }
