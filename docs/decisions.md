@@ -1663,6 +1663,17 @@ replaces the whole profile and can't override what a launch writes after it. Str
 `dom.testing.testutils.enabled`, give way rather than refuse the launch: overriding one turns off what it gives, which
 the option's documentation names.
 
+## Firefox's startup cache is kept only in a directory the caller names
+
+`Firefox.LaunchOptions.startupCacheDirectory` keeps what a new profile would otherwise build again: Firefox's compiled
+code. A launch copies it into its temporary profile before Firefox starts, and a launch Firefox can't use it in saves
+it anew after quitting. It's off by default, since the library writes nothing outside temporary directories unasked; a
+cache in the user's cache directory, on by default, was rejected for that. Only `compatibility.ini`, `scriptCache.bin`,
+`scriptCache-child.bin`, and `startupCache.8.little` are kept. They come from the build alone. The rest of a profile
+holds IDs and state that launches would then share, `webext.sc.lz4` among them with its add-on UUIDs, so keeping a
+whole prepared profile was rejected. Each set is written once, under a name of its own for the executable and build,
+and renamed into place, so no launch reads files of two builds together.
+
 ## A Firefox launch takes back its preferences as it closes
 
 In a profile directory the caller keeps, the preferences a Firefox launch writes last as long as the launch, as
@@ -1744,7 +1755,8 @@ five-second force-kill fallback follow, so a hung process can take roughly ten s
 This best effort helps preserve recent supplied-profile storage without promising durability on crashes or forced
 termination. A Firefox on a temporary profile is signaled in place of being asked, under the same five seconds: the
 profile is deleted once it exits, so quitting saves nothing, and takes about 300 ms longer than the signal does;
-`browser.close` still asks it, for a program that wants its shutdown. Signal-only teardown of every profile was
+`browser.close` still asks it, for a program that wants its shutdown. One launch on a temporary profile is asked too:
+one that is to save its startup cache, which Firefox writes as it quits. Signal-only teardown of every profile was
 rejected because the reproduced normal shutdown lost a recent write on both browsers; an unbounded wait could hang
 scope closure, and a caller-configurable budget would add public configuration for a bounded internal cleanup policy.
 Attached browsers and failed connections retain their existing release behavior.
