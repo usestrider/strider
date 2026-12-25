@@ -121,6 +121,8 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   ) => Effect.Effect<void> | undefined
   /** A method the page's target never answers. With it, the harness doesn't wait for the page to be ready. */
   readonly unanswered?: string | undefined
+  /** `newPage`'s deadline where `unanswered` is set; 300 ms unless given. */
+  readonly deadline?: "20 seconds" | undefined
   /** A method the page's target answers 80 ms late. */
   readonly delayed?: string | undefined
   /** A launched browser whose Automation session makes the first page, in place of an attached one's. */
@@ -286,7 +288,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   if (options.launched === true) {
     yield* BoundedAdapter.make(connection).createPage(connection.defaultContext).pipe(
       Operation.named("UserContext.newPage"),
-      Deadline.within(options.unanswered === undefined ? "5 seconds" : "300 millis"),
+      Deadline.within(options.unanswered === undefined ? "5 seconds" : options.deadline ?? "300 millis"),
       Effect.exit,
       Effect.flatMap((exit) => Deferred.succeed(created, exit)),
       Effect.forkScoped
@@ -340,6 +342,20 @@ describe("A new stock WebKit page's setup", () => {
       const closed = yield* Deferred.await(h.closed).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
       assert(Option.isSome(closed), "the unfinished page was never closed")
     }).pipe(Protocol.withCommandTimeout("20 millis"), Effect.scoped))
+
+  it.live("fails newPage at once with its page's end when the page closes during setup", () =>
+    Effect.gen(function*() {
+      const h = yield* makeHarness({ launched: true, unanswered: "Page.enable", deadline: "20 seconds" })
+      yield* h.until("PageAdded")
+      yield* BrowserClock.live.sleep(200)
+      yield* h.browser.receive({ method: "Envelope.pageProxyDestroyed", params: { pageProxyId: "5" } })
+      const exit = yield* Deferred.await(h.created).pipe(BrowserClock.timeoutOn(BrowserClock.live, 2000))
+      assert(Option.isSome(exit), "newPage was still waiting 2 s after its page closed")
+      const error = Option.getOrThrow(Exit.findErrorOption(exit.value)) as Adapter.AdapterError
+      assert(error.reason._tag === "Gone", String(error.reason._tag))
+      assert.strictEqual(error.reason.target._tag, "Page")
+      assert.strictEqual(error.reason.reason._tag, "PageClosed")
+    }).pipe(Protocol.withCommandTimeout("30 seconds"), Effect.scoped), 15_000)
 })
 
 describe("WebKit per-target frame discovery", () => {

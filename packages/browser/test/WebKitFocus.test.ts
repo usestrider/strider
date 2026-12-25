@@ -463,6 +463,20 @@ describe("WebKit focus confirmation", () => {
       assert.deepStrictEqual(other, Exit.succeed(f.second.id))
     }).pipe(Effect.scoped))
 
+  it.live("fails a creation with its own page's end while another's page stays open", () =>
+    Effect.gen(function*() {
+      const f = yield* unpairedCreationFixture({ another: true })
+      const ready = yield* Deferred.make<void, Adapter.AdapterError>()
+      Object.assign(f.second, { ready })
+      const creating = yield* Effect.forkChild(Effect.flip(f.create))
+      yield* BrowserClock.live.sleep(100)
+      f.second.ended = true
+      const gone = Kit.gone({ _tag: "Page", id: f.second.id }, new L1Target.Vanished({}))
+      yield* Deferred.fail(ready, gone)
+      assert.strictEqual(yield* Fiber.join(creating), gone)
+      assert.notInclude(f.sent, "Automation.closeBrowsingContext first")
+    }).pipe(Effect.scoped), 15_000)
+
   it.effect("closes a created page and preserves its activation rejection", () =>
     Effect.gen(function*() {
       const error = new Protocol.ProtocolError({
