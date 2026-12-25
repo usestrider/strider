@@ -20,6 +20,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as BrowserClock from "../browserClock.ts"
 import * as ProtocolClient from "../protocolClient.ts"
+import * as SetupWait from "../setupWait.ts"
 import * as WebKitAutomation from "../webkitAutomation.ts"
 import * as FileChooser from "./fileChooser.ts"
 import { navigateByScript } from "./navigation.ts"
@@ -185,7 +186,12 @@ const pairStep = (
         if (fresh === undefined) return Effect.succeed(Option.some(handle))
         const setup = inBackground(handle)
           ? Effect.sync(() =>
-            state.buffer.start(afterPairing(state, page, handle, fresh).pipe(Effect.onExit(settleSetup(page))))
+            state.buffer.start(
+              afterPairing(state, page, handle, fresh).pipe(
+                SetupWait.waitingUntil(page.setupUntil ?? Option.none()),
+                Effect.onExit(settleSetup(page))
+              )
+            )
           )
           : restore(afterPairing(state, page, handle, fresh)).pipe(Effect.onExit(settleSetup(page)))
         return Effect.as(setup, Option.some(handle))
@@ -658,7 +664,10 @@ export const closeFailedPage = Effect.fnUntraced(function*(
   return known !== undefined || ![...state.pages.values()].some(unpaired)
 })
 
-export const createPageLaunched = Effect.fnUntraced(function*(state: State, id: UserContext.Id) {
+export const createPageLaunched = (state: State, id: UserContext.Id) =>
+  state.setupWait.creating(id)(newPageLaunched(state, id))
+
+const newPageLaunched = Effect.fnUntraced(function*(state: State, id: UserContext.Id) {
   const context = yield* contextOf(state, id)
   const process = yield* processOfContext(state, context)
   const key = context.browserContextId ?? "default"

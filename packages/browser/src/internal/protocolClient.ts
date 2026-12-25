@@ -143,6 +143,15 @@ export const CommandDeadline: Context.Reference<Option.Option<MonotonicInstant.M
   { defaultValue: () => Option.none() }
 )
 
+/**
+ * An instant a command sent outside any operation waits at least until: it waits `Protocol.CommandTimeout`, or until
+ * then if that is later. A `CommandDeadline` replaces both. Set for the setup of a new page or worker (`setupWait.ts`).
+ */
+export const CommandFloor: Context.Reference<Option.Option<MonotonicInstant.MonotonicInstant>> = Context.Reference(
+  "@usestrider/browser/internal/ProtocolClient/CommandFloor",
+  { defaultValue: () => Option.none() }
+)
+
 /** The commands left unanswered at a `CommandDeadline`, as the one who sets the deadline keeps them. */
 export interface UnansweredCommands {
   /** The first command noted, after which no other with a deadline is sent: it fails with `NoReply` at once. */
@@ -516,7 +525,8 @@ interface SessionState {
 const apart = <R>(context: Context.Context<R>): Context.Context<R> =>
   Context.omit(Context.Service<never, unknown>(OperationKey.CurrentKey), Tracer.ParentSpan)(context).pipe(
     Context.add(Deadline.CurrentDeadline, Option.none()),
-    Context.add(CommandDeadline, Option.none())
+    Context.add(CommandDeadline, Option.none()),
+    Context.add(CommandFloor, Option.none())
   ) as Context.Context<R>
 
 /**
@@ -718,9 +728,16 @@ export const make: (
         Effect.mapError((error) => failure(new Protocol.Encode({ method, issue: error.message })))
       )
     const deadline = yield* CommandDeadline
-    const timeout = Option.isSome(deadline)
-      ? Duration.millis(BrowserClock.millisLeft(replyBrowserClock, deadline.value))
-      : yield* Protocol.CommandTimeout
+    const floor = yield* CommandFloor
+    let timeout: Duration.Duration
+    if (Option.isSome(deadline)) {
+      timeout = Duration.millis(BrowserClock.millisLeft(replyBrowserClock, deadline.value))
+    } else {
+      timeout = yield* Protocol.CommandTimeout
+      if (Option.isSome(floor)) {
+        timeout = Duration.max(timeout, Duration.millis(BrowserClock.millisLeft(replyBrowserClock, floor.value)))
+      }
+    }
     const unansweredCommands = Option.isSome(deadline) ? yield* Unanswered : undefined
     if (unansweredCommands?.first() !== undefined) {
       return yield* Effect.fail(failure(new Protocol.NoReply({ method, timeout })))

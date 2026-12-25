@@ -256,7 +256,12 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     automation: {
       subscribe: () => Effect.succeed(Stream.never),
       send: (command: { readonly method: string }) =>
-        command.method === "Automation.createBrowsingContext"
+        command.method === "Automation.closeBrowsingContext"
+          ? Effect.as(
+            browser.receive({ method: "Envelope.pageProxyDestroyed", params: { pageProxyId: "5" } }),
+            {}
+          )
+          : command.method === "Automation.createBrowsingContext"
           ? Effect.as(report, { handle: "h1" })
           : command.method === "Automation.waitForNavigationToComplete"
           ? Effect.succeed({})

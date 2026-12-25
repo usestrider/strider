@@ -484,7 +484,13 @@ describe("A new tab's setup", () => {
     deadline: "5 seconds" | "300 millis"
   ) {
     const browser = yield* scriptedBrowser({
-      results: { ...cdpResults, ...pageSetupResults("T2"), "Target.createTarget": { targetId: "T2" } },
+      results: {
+        ...cdpResults,
+        ...pageSetupResults("T2"),
+        "Target.createTarget": { targetId: "T2" },
+        "Page.getNavigationHistory": { currentIndex: 0, entries: [] },
+        "Target.closeTarget": { success: true }
+      },
       events: { "Target.createTarget": [attachedTarget("T2", "S2", "page")] },
       delays: { "Page.enable": 80 },
       delay: 0,

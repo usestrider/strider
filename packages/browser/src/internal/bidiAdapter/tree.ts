@@ -17,6 +17,7 @@ import type * as PageNavigation from "../../PageNavigation.ts"
 import * as L1Target from "../../Target.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as SetupWait from "../setupWait.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
@@ -861,17 +862,25 @@ export const addNavigable = (state: State, info: {
     undefined,
     "bidi:browsingContext.contextCreated"
   )
-  state.buffer.later(askReadiness(state, document))
+  state.buffer.later(
+    askReadiness(state, document).pipe(SetupWait.waitingUntil(setupUntil(state, document.navigable)))
+  )
   // BiDi scopes declarations natively, so a new page is ready as it appears, but for Firefox's scripts-off
   // switch, which an observer sets outside BiDi: it is held, published and returned once the switch is confirmed off
   if (parent === undefined) {
     if (confirming) {
       navigable.confirmation = Deferred.makeUnsafe<void>()
-      state.buffer.later(SystemAccess.confirmNewPage(state, navigable))
+      state.buffer.later(
+        SystemAccess.confirmNewPage(state, navigable).pipe(SetupWait.waitingUntil(setupUntil(state, navigable)))
+      )
     } else state.buffer.emit({ _tag: "PageReady", page: navigable.id })
   }
   return navigable
 }
+
+/** Until when the setup of a new page, or of one the launched browser had, waits for its replies. */
+const setupUntil = (state: State, navigable: NavigableEntry) =>
+  Option.orElse(state.setupWait.atLaunch(), () => state.setupWait.asked(navigable.context.id))
 
 /**
  * Asks a context's first document how far it has loaded. Firefox sends no navigation or load events for a

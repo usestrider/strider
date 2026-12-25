@@ -240,14 +240,24 @@ const waitCreationDelivered = Effect.fnUntraced(function*(
   restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
 ) {
   if (!state.buffer.hasPending()) return
+  yield* untilAbandoned(Responses.waitDelivered(state, method), method, cleanup, restore)
+})
+
+/** `wait`, for a resource a creation has acquired, with `cleanup` if it fails or the creation is abandoned. */
+const untilAbandoned = Effect.fnUntraced(function*<A, E, R>(
+  waited: Effect.Effect<A, E, R>,
+  method: string,
+  cleanup: Effect.Effect<void>,
+  restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+) {
   const abandoned = yield* ProtocolClient.CreationAbandoned
   const wait = Option.isNone(abandoned)
-    ? Responses.waitDelivered(state, method)
+    ? waited
     : Effect.suspend(() =>
       Deferred.isDoneUnsafe(abandoned.value)
         ? abandonedFailure(method)
         : Effect.raceFirst(
-          Responses.waitDelivered(state, method),
+          waited,
           Deferred.await(abandoned.value).pipe(Effect.andThen(abandonedFailure(method)))
         )
     )
@@ -387,24 +397,30 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
   const context = yield* contextOf(state, id)
   // Where focus is emulated for the context's life, every page reports it, so a tab behind another still renders.
   // A declaration that can be released or overridden later doesn't last as long as the tab, so it doesn't decide.
-  const { targetId } = yield* Kit.protocol(
-    Target.createTarget({
-      url: "about:blank",
-      // Otherwise a window of its own, so a page opened after it doesn't put it in the background, where headless
-      // Chromium renders nothing
-      ...(context.focusEmulated ? {} : { newWindow: true }),
-      ...(context.isDefault || context.browserContextId === undefined
-        ? {}
-        : { browserContextId: context.browserContextId as BrowserCdp.BrowserContextID })
-    }).pipe(Protocol.on(state.root()))
-  )
-  // The target attached before the reply; its attach is folded once this returns
-  yield* state.root().drainObserved
+  const { targetId } = yield* state.setupWait.creating(context.id)(Effect.gen(function*() {
+    const created = yield* Kit.protocol(
+      Target.createTarget({
+        url: "about:blank",
+        // Otherwise a window of its own, so a page opened after it doesn't put it in the background, where headless
+        // Chromium renders nothing
+        ...(context.focusEmulated ? {} : { newWindow: true }),
+        ...(context.isDefault || context.browserContextId === undefined
+          ? {}
+          : { browserContextId: context.browserContextId as BrowserCdp.BrowserContextID })
+      }).pipe(Protocol.on(state.root()))
+    )
+    // The target attached before the reply; its attach is folded once this returns
+    yield* state.root().drainObserved
+    return created
+  }))
   const page = state.targetsById.get(targetId)?.page
   if (page === undefined) {
     return yield* Effect.fail(Kit.gone({ _tag: "Browser" }, new L1Target.Vanished({})))
   }
-  yield* Deferred.await(page.ready)
+  // The tab is closed if `newPage` stops waiting for its setup, which may never finish
+  yield* Effect.uninterruptibleMask((restore) =>
+    untilAbandoned(Deferred.await(page.ready), "Target.createTarget", rollbackPage(state, page.id), restore)
+  )
   yield* Effect.uninterruptibleMask((restore) =>
     waitCreationDelivered(state, "Target.createTarget", rollbackPage(state, page.id), restore)
   )

@@ -29,6 +29,7 @@ import * as Worker from "../../webkit-stock-protocol/Worker.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Engine from "../engine.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
+import * as SetupWait from "../setupWait.ts"
 import * as Urls from "../urls.ts"
 import * as Envelope from "../webkitEnvelope.ts"
 import * as WebKitWire from "../webkitWire.ts"
@@ -78,8 +79,14 @@ const pageProxyCreated = (state: State, params: Envelope.PageProxyCreatedParams)
   const launchedCreated = state.automation !== undefined && !state.attachedAtConnect && pending > 0
   const launchedPopup = state.automation !== undefined && !state.attachedAtConnect && pending === 0
   if (launchedCreated) state.creating.set(params.browserContextId, pending - 1)
+  const setupUntil = state.attachedAtConnect
+    ? state.setupWait.atLaunch()
+    : launchedCreated
+    ? state.setupWait.asked(context.id)
+    : Option.none()
   const page: PageEntry = {
     event: undefined as unknown as Event,
+    setupUntil,
     id,
     pageProxyId: params.pageProxyId,
     session,
@@ -126,7 +133,7 @@ const pageProxyCreated = (state: State, params: Envelope.PageProxyCreatedParams)
   })
   // The proxy has no snapshot. Fold its events in order as they arrive so initial target setup can start
   // while the pause request for future targets is still pending.
-  state.control.sync(session, pageProxyGate(page), () => true)
+  state.control.sync(session, SetupWait.syncUntil(setupUntil)(pageProxyGate(page)), () => true)
 }
 
 const targetCreated = (state: State, page: PageEntry, params: Target.TargetCreatedParams) => {
@@ -155,7 +162,10 @@ const targetCreated = (state: State, page: PageEntry, params: Target.TargetCreat
   const first = page.target === undefined && page.provisional === undefined
   if (target.provisional) page.provisional = target
   else page.target = target
-  state.control.sync(session, gate(state, target, first, info.isPaused === true))
+  state.control.sync(
+    session,
+    SetupWait.syncUntil(page.setupUntil ?? Option.none())(gate(state, target, first, info.isPaused === true))
+  )
 }
 
 /**

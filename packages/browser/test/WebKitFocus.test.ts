@@ -16,6 +16,7 @@ import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Declarations from "../src/internal/declarations.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as SetupWait from "../src/internal/setupWait.ts"
 import * as WebKitAdapter from "../src/internal/webkitAdapter.ts"
 import * as Focus from "../src/internal/webkitAdapter/automation.ts"
 import { declare } from "../src/internal/webkitAdapter/declare.ts"
@@ -51,6 +52,7 @@ const fixture = Effect.fnUntraced(function*(
     pageHandles: new Map([[first, handles[0]!], [second, handles[1]!]]),
     errorPageFor: new Map(),
     pairing: yield* Semaphore.make(1),
+    setupWait: SetupWait.make(),
     focusPermit: yield* Semaphore.make(1),
     capabilities: yield* SubscriptionRef.make({ entries: [{ name: "emulation.focus", status: "supported" }] }),
     automation: { process: () => process }

@@ -310,7 +310,7 @@ clock for a real browser, even under `TestClock`, and Effect's clock for `Browse
 **An operation's deadline bounds every command it sends.** A launch's connection to its browser, made before there
 is an adapter to call, gives the commands it sends itself the launch's deadline (`Launch.byCommandDeadline`); once
 one is unanswered by then, no other is sent and the launch fails with its `Timeout`, even where that command is
-optional. Setting up a tab isn't one of them, and attaching runs in no operation and keeps
+optional. Setting up a tab or a worker isn't one of them (below), and attaching runs in no operation and keeps
 `Protocol.CommandTimeout`. From then on L1 calls the adapter through one wrapper
 (`src/internal/boundedAdapter.ts`): inside an operation, each call ends at the operation's deadline with its
 `Timeout`, and each command waits for its reply until that instant rather than for `Protocol.CommandTimeout`. Each
@@ -322,6 +322,15 @@ its request and its reply would leave untrue. It runs to its end in work the con
 `Protocol.CommandTimeout`, while the caller waits for it only until its deadline. A script removal that gets no
 reply even then is kept as unconfirmed and sent again by the next write, on CDP and BiDi alike. On CDP the browser's
 "not found" answer settles any removal as done; on BiDi, only an unconfirmed identifier's.
+
+The commands that set up a new page or worker are sent by the connection, since a browser announces a page before it
+answers the command that asked for it. Each waits for `Protocol.CommandTimeout`, or until whoever waits for the page
+stops if that is later (`src/internal/setupWait.ts`): the latest deadline of the `newPage` calls in flight in its
+context, or the launch's for a page or worker the launched browser already had. The wait runs a second past that
+deadline, so the operation ends with its own `Timeout` rather than with the page's end, and `newPage` then closes the
+tab. A popup, which no operation asked for, waits for `CommandTimeout` alone: its events are held in memory while its
+setup runs, so something has to end it. Rejected: giving setup the operation's deadline in place of
+`CommandTimeout`, which would give a first tab less time after a short launch than it has otherwise.
 
 - **Why.** Each operation bounded its own calls by hand, and 32 of 44 didn't: a cookie read, a declaration, or a
   page's creation waited for the protocol's 30 seconds whatever the deadline, then failed as a `BackendFailure` the
