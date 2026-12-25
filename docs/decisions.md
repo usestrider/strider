@@ -364,20 +364,20 @@ still open, and when the browser refused the close.
   with the release; a setting of its own for the warning, a second knob for one wait; and waiting out the budget
   after a refused close, which waits for nothing.
 
-A scope releases its pages and removes its contexts one after another, so their budgets added up. Once one stops
-with its target still open for want of an answer, its budget out or its command without a reply, the scope's later
-releases and removals start and hand their waits on, to a finalizer the scope got before the first of them, which runs
-after all of them and waits for those at once. A page handed on gets a full budget from then; a context handed on keeps
-the budgets of its own cleanup's steps, each from when that step starts. A browser that answers nothing keeps the close
+A scope releases its pages and removes its contexts one after another, so their budgets added up. Once one stops with
+its target still open for want of an answer, its budget out or its command without a reply, the scope's later releases
+and removals start and hand their waits on, to a finalizer the scope got before the first of them, which runs after all
+of them and waits for those at once. A page handed on gets a full budget from then; a context handed on keeps the
+budgets of its own cleanup's steps, each from when that step starts. A browser that answers nothing keeps the close
 about two budgets for its pages, and three for its contexts with pages (the first removal, then the others' removals and
 the closes of the pages they leave open), however many the scope holds. A context the library creates has its
 finalizers, those of its settings, its removal, its certificate proxy, and its download folder, in a scope of its own,
 which one finalizer of the creator's scope closes. Handing on the wait hands on that whole close, so the folder and
 proxy of a context made before its scope closes still go only after the context's own removal has ended or used up its
 wait. If the scope closes while the browser is still making the context, they go first, and the context is removed once
-it exists. The finalizer is added once the browser has made the context, so what a program adds to the scope while the context is being made, such as a page of
-another context or a finalizer of its own, is released after the context is removed, since the context may still use
-it.
+it exists. The finalizer is added once the browser has made the context, so what a program adds to the scope while the
+context is being made, such as a page of another context or a finalizer of its own, is released after the context is
+removed, since the context may still use it.
 
 - **Why.** A browser stopped with its connection open made a scope's close wait a whole budget for each page, and two
   for each context, each finding out again. A healthy page or context after a hung one is still waited for, and the

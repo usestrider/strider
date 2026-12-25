@@ -642,8 +642,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
    * Sets up a context. One Strider creates has a scope of its own, which the caller's closes (`Model.holdContext`),
    * from a finalizer added once the browser has made the context. For a context acquired while the caller's scope is
    * open, that is the finalizer's place, so what the caller adds to its scope while the context is being made is
-   * released after the context is removed. One it recovers, and a launch's default, add their
-   * finalizers to the caller's scope as they are.
+   * released after the context is removed. One it recovers, and a launch's default, add their finalizers to the
+   * caller's scope as they are.
    */
   const setupContext = (
     options?: UserContext.Options,

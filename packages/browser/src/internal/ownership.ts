@@ -25,13 +25,13 @@
  * order, though their commands may not be sent in order, and a finalizer the program added never finds a context or
  * page created before it already closed.
  *
- * A context a scope creates has more to clean up than its removal: its settings, its certificate proxy, and its
- * download folder, which go after the removal. They are added to a scope of the context's own (`holdContext`), which
- * one finalizer of the creator's scope closes, so they keep their order and their waits however the wait for the whole
- * is handed on. That finalizer is added when the browser has made the context, not when setup starts: for a context
- * acquired while the creator's scope is open, its place is that of the acquisition, so what the program adds to the
- * scope while the context is being made is released after the context is removed. The
- * removal, or the close of a page it left open, says when it has given up.
+ * A context a scope creates has more to clean up than its removal: its settings, which go before the removal, and its
+ * certificate proxy and download folder, which go after it. They are added to a scope of the context's own
+ * (`holdContext`), which one finalizer of the creator's scope closes, so they keep their order and their waits however
+ * the wait for the whole is handed on. That finalizer is added when the browser has made the context, not when setup
+ * starts: for a context acquired while the creator's scope is open, its place is that of the acquisition, so what the
+ * program adds to the scope while the context is being made is released after the context is removed. The removal, or
+ * the close of a page it left open, says when it has given up.
  */
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
