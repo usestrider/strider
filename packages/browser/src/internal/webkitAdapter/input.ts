@@ -425,8 +425,9 @@ const nodeHandleOf = Effect.fnUntraced(function*(
 })
 
 /**
- * The frame an iframe, a frame or an object holds, as Automation resolves it (an object's by its place among the
- * window's frames), then the inspector's frame showing the same document.
+ * The frame an iframe, a frame, an object, or an embed holds, as Automation resolves it (an object's or embed's by
+ * its place among the window's frames), then the inspector's frame showing the same document. An object or embed whose
+ * frame can't be told that way is refused as `Unsupported`.
  */
 export const contentFrameLaunched = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
   const { frame: held } = yield* documentOf(state, node.document)
