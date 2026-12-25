@@ -2375,11 +2375,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         ...(events.some((event) => event._tag === "InsertText")
           ? {
             method: "insertText",
-            hint: "Nothing was inserted: the element stopped taking text before the text reached it"
+            hint: "The element is unchanged: it stopped taking text or lost the focus before the text reached it. " +
+              "Another field may have changed"
           }
           : {
             method: "input",
-            hint: "Nothing was deleted: the element stopped taking text before the deletion"
+            hint: "The element is unchanged: it stopped taking text or lost the focus before the deletion. " +
+              "Another field may have changed"
           })
       }),
       record.id,

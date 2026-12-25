@@ -864,3 +864,120 @@ describe("BidiAdapter viewports", () => {
       }).pipe(Effect.provideService(BrowserClock.CurrentClock, clock))
     }))
 })
+
+it.effect("fails a page's declaration as gone when Firefox refuses its command because the page closed", () =>
+  Effect.gen(function*() {
+    const { state, session, page } = yield* make()
+    const closing = page("closing")
+    session.rejects = (entry) => entry.method === "network.setExtraHeaders"
+    const failure = yield* Declare.declare(state, { _tag: "Page", page: closing.id }, {
+      _tag: "Override",
+      override: { _tag: "ExtraHeaders", headers: { "x-gone": "yes" } }
+    }).pipe(Effect.flip)
+    assert.strictEqual((failure as Adapter.AdapterError).reason?._tag, "Gone", String(failure))
+  }).pipe(Effect.scoped))
+
+for (const closed of [true, false]) {
+  const name = closed
+    ? "declares a context's route while another page closes"
+    : "fails a context's route that a live page refuses"
+  it.effect(name, () =>
+    Effect.gen(function*() {
+      const { state, sent, session, page } = yield* make()
+      const context = yield* Contexts.createUserContext(state, options)
+      // A page of the default context wants the cache the new route has the session bypass, so is set on its own
+      page("closing")
+      session.rejects = (entry) =>
+        entry.method === "network.setCacheBehavior" &&
+        (entry.params as { readonly contexts?: ReadonlyArray<string> }).contexts?.includes("closing") === true
+      if (!closed) {
+        session.around = (entry, next) =>
+          next.pipe(Effect.mapError(() =>
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: entry.method,
+                reason: "InvalidArgument",
+                code: "invalid argument",
+                description: "no"
+              })
+            })
+          ))
+      }
+      const exit = yield* Declare.declare(state, { _tag: "UserContext", context }, {
+        _tag: "Intercept",
+        patterns: ["https://example.test/*"],
+        phases: ["response"]
+      }).pipe(Effect.exit)
+      assert.isTrue(sent.some((entry) => entry.method === "network.setCacheBehavior" && "contexts" in entry.params!))
+      assert.strictEqual(Exit.isSuccess(exit), closed, String(exit))
+    }).pipe(Effect.scoped))
+}
+
+it.effect("fails a page route as gone when its own cache command finds no page", () =>
+  Effect.gen(function*() {
+    const { state, session, page, sent } = yield* make()
+    const closing = page("closing")
+    session.rejects = (entry) => entry.method === "network.setCacheBehavior" && "contexts" in entry.params
+    const exit = yield* Declare.declare(state, { _tag: "Page", page: closing.id }, {
+      _tag: "Intercept",
+      patterns: ["https://example.test/*"],
+      phases: ["response"]
+    }).pipe(Effect.exit)
+    assert.isTrue(sent.some(session.rejects))
+    assert.strictEqual(Option.getOrUndefined(Exit.findErrorOption(exit))?.reason._tag, "Gone")
+  }).pipe(Effect.scoped))
+
+for (const kind of ["viewport", "preload", "bridge preload"] as const) {
+  for (const closed of [true, false]) {
+    it.effect(`reapplies a ${kind} to a page that ${closed ? "closes" : "refuses while live"} during another declaration`, () =>
+      Effect.gen(function*() {
+        const { state, session, page } = yield* make()
+        const first = page("first")
+        const second = page("second")
+        const setting: Adapter.Declaration = kind === "viewport" ? viewport(640) : kind === "preload" ? script : {
+          ...script,
+          hostBridge: {
+            name: "bridge",
+            token: "token",
+            scope: yield* Effect.scope,
+            captured: () => Effect.void,
+            receive: () => false,
+            ended: () => {},
+            failed: () => {}
+          }
+        }
+        state.registry.add({ _tag: "Page", page: first.id }, setting, state.ids.registration())
+        let refused = false
+        session.around = (entry, next) => {
+          const matches = kind === "viewport" ?
+            entry.params?.context === "first" :
+            entry.method === "script.addPreloadScript" &&
+            (entry.params as { contexts?: Array<string> }).contexts?.includes("first")
+          if (!matches || refused) return next
+          refused = true
+          if (closed) {
+            Tree.removeNavigable(state, first, new Target.PageClosed({ by: "command" }), "test")
+            return Effect.fail(rejected(entry.method))
+          }
+          return Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: entry.method,
+                reason: "InvalidArgument",
+                code: "invalid argument",
+                description: "refused"
+              })
+            })
+          )
+        }
+        const exit = yield* (kind === "viewport"
+          ? Declare.declare(state, { _tag: "UserContext", context: state.defaultContext }, viewport(800))
+          : Declare.declare(state, { _tag: "Page", page: second.id }, script)).pipe(Effect.exit)
+        assert.isTrue(refused)
+        assert.strictEqual(Exit.isSuccess(exit), closed, String(exit))
+        if (kind !== "viewport" && Exit.isSuccess(exit)) {
+          assert.isTrue(state.preloads.some((entry) => entry.declaration === exit.value))
+        }
+      }).pipe(Effect.scoped))
+  }
+}
