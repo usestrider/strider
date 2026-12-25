@@ -272,6 +272,11 @@ export interface Keyboard {
    *   untrusted: its `isTrusted` is `false`.
    * - On Chromium, `"\n"` alone is also inserted as `"\r\n"` where Strider can't tell what has the focus, as while a
    *   navigation is pending.
+   * - Stock WebKit can't say which frame an `embed` holds when it shows another site's document, or which an `object`
+   *   or `embed` in a shadow root holds. There Strider inserts into the child frame that says it has the focus, and
+   *   where none does, as may happen when the page's window has no system focus, the call fails with
+   *   `Reason.Unsupported` (`frames.contentFrame`). So does a focused `embed` that shows no document, in a shadow root
+   *   or on a page with another site's frame.
    *
    * **Example** (Entering text an input method composes)
    *

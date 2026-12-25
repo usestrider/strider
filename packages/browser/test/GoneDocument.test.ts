@@ -89,7 +89,7 @@ const harness = Effect.fnUntraced(function*() {
                 return Effect.succeed(
                   {
                     _tag: "Value",
-                    value: { type: "string", value: JSON.stringify({ _tag: "InFrame", index: 0 }) }
+                    value: { type: "string", value: JSON.stringify({ _tag: "InFrame", selector: "iframe", index: 0 }) }
                   } as const
                 )
               }

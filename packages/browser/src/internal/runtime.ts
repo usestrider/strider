@@ -2433,6 +2433,7 @@ export const insertText = (
     let document = (yield* openState(page, id)).document.id
     const follow = followDocuments(runtime, page, at)
     let again = follow()
+    let current: Target.NavigableId = page.id
     // Each round goes one frame deeper; a document that ends before its request is sent starts the walk again
     // from the top, until the operation's deadline
     while (true) {
@@ -2458,6 +2459,7 @@ export const insertText = (
         yield* again(gone)
         again = follow()
         document = (yield* openState(page, id)).document.id
+        current = page.id
         continue
       }
       const response = answer.value
@@ -2469,7 +2471,7 @@ export const insertText = (
         runtime,
         document,
         [
-          { _tag: "Css", selector: "iframe, frame" },
+          { _tag: "Css", selector: response.selector },
           { _tag: "Nth", index: response.index }
         ],
         null,
@@ -2479,12 +2481,61 @@ export const insertText = (
       )
       if (Option.isNone(found) || found.value._tag !== "Found") return "nothing"
       const frame = yield* runtime.model.adapter.contentFrame(found.value.node).pipe(
-        Effect.mapError((error) => fromAdapter(error, id, runtime.backend))
+        Effect.catch((error) =>
+          !Deadline.isTimeout(error) && error.reason._tag === "Unsupported"
+            ? Effect.asSome(focusedChild(runtime, page, current, id))
+            : Effect.fail(fromAdapter(error, id, runtime.backend))
+        )
       )
-      const next = Option.isNone(frame) ? Option.none() : yield* runtime.model.documentOf(frame.value)
+      if (Option.isNone(frame)) return "nothing"
+      const next = yield* runtime.model.documentOf(frame.value)
       if (Option.isNone(next)) return "nothing"
       document = next.value
+      current = frame.value
     }
+  })
+
+/**
+ * The child frame of `parent` whose document has the focus, for a focused element whose frame the backend can't name.
+ * The children are asked at once and the first to say so wins, so one that is navigating or can't answer counts as
+ * not having it. Fails as unsupported when none has it, as when the page's window has no system focus.
+ */
+const focusedChild = (
+  runtime: Runtime,
+  page: Model.PageEntry,
+  parent: Target.NavigableId,
+  id: Diagnostics.OperationId
+): Effect.Effect<Target.NavigableId, SendFailure> =>
+  Effect.suspend(() => {
+    const state = page.state.getUnsafe()
+    const unfocused: SendFailure = {
+      _tag: "Reason",
+      reason: new Reason.Unsupported({
+        capability: "frames.contentFrame",
+        backend: runtime.backend,
+        hint: "the focus is in an element whose frame this browser can't name, and no child frame says it has the focus"
+      })
+    }
+    const asked = state.frames
+      .filter((frame) => frame.parent === parent && pendingNavigation(state, page.id, frame.id) === undefined)
+      .map((frame) =>
+        Effect.gen(function*() {
+          const document = yield* runtime.model.documentOf(frame.id)
+          if (Option.isNone(document)) return yield* Effect.fail(unfocused)
+          const answer = yield* Effect.raceFirst(
+            askIn(runtime, document.value, { op: "hasFocus" }, id),
+            navigationPending<Engine.Response>(page, frame.id)
+          )
+          return Option.isSome(answer) && answer.value._tag === "HasFocus" && answer.value.focused
+            ? frame.id
+            : yield* Effect.fail(unfocused)
+        })
+      )
+    if (asked.length === 0) return Effect.fail(unfocused)
+    return Effect.raceFirst(
+      Effect.raceAll(asked).pipe(Effect.catch(() => Effect.fail(unfocused))),
+      promptBlocked(page)
+    )
   })
 
 /** The elements that show a document of their own, which the focus can lead into. */
