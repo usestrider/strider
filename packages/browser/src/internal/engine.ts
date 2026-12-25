@@ -659,8 +659,8 @@ export type Request =
   }
   /**
    * Waits in an ancestor document until the iframe named by `steps` and `identity` no longer matches with visibility
-   * `current` (or stops being a single match, changes identity, or throws while resolving), or `cap` milliseconds
-   * pass.
+   * `current` and inertness `inert` (or stops being a single match, changes identity, or throws while resolving), or
+   * `cap` milliseconds pass.
    */
   | {
     readonly op: "frameVisibility"
@@ -969,7 +969,8 @@ export const Response = Schema.Union([
    */
   Schema.TaggedStruct("FrameFocus", { held: Schema.Boolean, active: Schema.NullOr(Schema.String) }),
   /**
-   * A `frameVisibility`'s answer: whether the iframe's visibility, identity, or match changed before `cap` ran out.
+   * A `frameVisibility`'s answer: whether the iframe's visibility, inertness, identity, or match changed before `cap`
+   * ran out.
    */
   Schema.TaggedStruct("FrameVisibility", { changed: Schema.Boolean }),
   Schema.TaggedStruct("Snapshot", { root: SnapNode, generation: Schema.Number }),
@@ -994,9 +995,10 @@ export const Response = Schema.Union([
 ])
 export type Response = typeof Response.Type
 
-/** Decodes the engine's answer: the JSON text it returns. */
+/** Decodes one reason, as the lookup of an inert iframe answers it: JSON text. */
 export const decodeNotReady = Schema.decodeUnknownEffect(Schema.fromJsonString(NotReady))
 
+/** Decodes the engine's answer: the JSON text it returns. */
 export const decodeResponse = Schema.decodeUnknownEffect(Schema.fromJsonString(Response))
 
 /**
@@ -7188,6 +7190,18 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
   }
 
+  /**
+   * Whether a call applying an action in a frame ends at the blocker it found, so the action is routed again: how the
+   * iframes on the way are shown, and whether one is inert, is what the call was sent, and nothing in the frame reads
+   * it again. Every blocker is found before anything is written. The actions are those `appliesInRound` names.
+   */
+  const routesAgain = (request: Extract<Request, { op: "act" }>, state: ActionState) => {
+    const tag = request.action._tag
+    return request.apply && state.history.length > 0 && shownOf(request) !== undefined &&
+      (tag === "Focus" || tag === "Scroll" || tag === "Fill" || tag === "Select" || tag === "SelectText" ||
+        tag === "Blur")
+  }
+
   const actRounds = async (request: Extract<Request, { op: "act" }>, state: ActionState): Promise<Response> => {
     if (request.diagnoseBlockedFrame === true) {
       return (await checkAction(request, state)) ?? actionTimeout(request, state)
@@ -7228,6 +7242,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       // The first round returns early only when its first sample observed a blocker; after a stability
       // baseline it keeps waiting like any round, through later samples too.
       if (request.sample === true && first && state.history.length > 0) return actionTimeout(request, state)
+      if (routesAgain(request, state)) return actionTimeout(request, state)
     }
   }
 
@@ -9184,8 +9199,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   }
 
   /**
-   * Waits in an ancestor document until an iframe's visibility, identity, or match changes from `current`, or `cap`
-   * milliseconds pass. Uses the same mutation, event, animation-frame, and cap-timer loop as `expect`.
+   * Waits in an ancestor document until an iframe's visibility, inertness, identity, or match changes from what the
+   * request says, or `cap` milliseconds pass. Uses the same mutation, event, animation-frame, and cap-timer loop as `expect`.
    */
   const frameVisibility = (
     request: Extract<Request, { op: "frameVisibility" }>
