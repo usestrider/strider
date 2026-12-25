@@ -804,9 +804,11 @@ over selected text does. Chromium takes inserted text that is exactly `"\n"` as 
 sent `"\r\n"`.
 A `fill` with text that none of went in, because the element stopped taking text first, fails with `BackendFailure`
 (`method: "insertText"`): the element is unchanged, the focus is nowhere that takes text, and the page didn't cancel
-`beforeinput`. This holds in a design-mode document too, as where the page turns design mode off. An empty `fill`, and
-`clear`, fail the same way with `method: "input"` when nothing was deleted; a `keydown` the page cancels on the field
-also counts as handled.
+`beforeinput`. The focus decides, not the selection, which can stay in an editor whose focus the page moved to a button
+or a frame. The watch can't see an edit in another document, so it can fail where the focus moved to a field in a frame,
+although that field may have changed. This holds in a design-mode document too, as where the page turns design mode off.
+An empty `fill`, and `clear`, fail the same way with `method: "input"` when nothing was deleted; a `keydown` the page
+cancels on the field also counts as handled.
 On Chromium, a cancellation an earlier listener hides goes unseen where Strider couldn't listen first, as in a document
 already open when it attached or rewritten by `document.open()`. On stock WebKit, a fill that inserted nothing succeeds
 when earlier window listeners stop both `beforeinput` and `input` in a document `document.open()` rewrote.

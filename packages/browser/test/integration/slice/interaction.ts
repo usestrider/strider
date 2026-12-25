@@ -5696,6 +5696,15 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         "clear and an empty fill fail when the field stops taking input before anything is deleted",
         () =>
           Effect.scoped(Effect.gen(function*() {
+            const focusOnDelete = (move: string) =>
+              `<button>b</button><iframe></iframe><script>{ const button = document.querySelector("button")
+                document.addEventListener("keydown", () => { ${move} }, { once: true }) }</script>`
+            const saysUnchanged = (failure: unknown) =>
+              isUndeleted(failure) && String(failure).includes("stopped taking text or lost the focus")
+            const framedOnSelection = {
+              input: `<input id="field" value="old">`,
+              editor: `<div id="field" contenteditable>old</div>`
+            }
             const pages = {
               replacedOnFocus: `<input id="field" value="old" ${replacesOnFocus}>`,
               readOnlyOnFocus:
@@ -5711,7 +5720,19 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 }">old</div>`,
               // The field is gone, so the key lands on the body, whose cancellation says nothing of the field
               replacedAndKeyCanceledElsewhere: `<input id="field" value="old" ${replacesOnFocus}><script>
-                document.body.addEventListener("keydown", event => event.preventDefault())</script>`
+                document.body.addEventListener("keydown", event => event.preventDefault())</script>`,
+              // The selection stays in the field, but Delete goes by the focus
+              buttonOnKeyDown: `<input id="field" value="old">${focusOnDelete("button.focus()")}`,
+              editorButtonOnKeyDown: `<div id="field" contenteditable>old</div>${focusOnDelete("button.focus()")}`,
+              editorFrameOnKeyDown: `<div id="field" contenteditable>old</div>${
+                focusOnDelete(`document.querySelector("iframe").focus()`)
+              }`,
+              editorBlurOnKeyDown: `<div id="field" contenteditable>old</div>${
+                focusOnDelete("document.activeElement.blur()")
+              }`,
+              editorOwnButtonOnKeyDown: `<div contenteditable><p id="field">old</p><span contenteditable="false">${
+                focusOnDelete("button.focus()")
+              }</span></div>`
             }
             const page = yield* newPage
             const wrong: Array<string> = []
@@ -5721,12 +5742,79 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               for (const [action, run] of [["clear", field.clear()], ["fill", field.fill("")]] as const) {
                 yield* page.goto(url, { waitUntil: "load" })
                 const result = yield* run.pipe(Effect.result)
-                const left = name === "editingOffInBeforeInput" || name === "formattedAndLocked"
+                const left = /^editor|^editingOff|^formatted/.test(name)
                   ? yield* field.readText
                   : yield* field.readValue
                 if (result._tag === "Success") wrong.push(`${name} ${action}: succeeded`)
                 else if (!isUndeleted(result.failure)) wrong.push(`${name} ${action}: ${String(result.failure)}`)
                 if (left !== "old") wrong.push(`${name} ${action}: left ${left}`)
+              }
+            }
+            // A button inside the target can take the focus without taking the deletion.
+            const nested = yield* fixture(() =>
+              `<div id="field" contenteditable>old<span contenteditable="false"><button>b</button></span></div>
+                <script>document.addEventListener("keydown", () => document.querySelector("button").focus(),
+                  { once: true })</script>`
+            )
+            yield* page.goto(nested.url, { waitUntil: "load" })
+            const editor = page.locator("#field")
+            const cleared = yield* editor.clear().pipe(Effect.result)
+            const remaining = yield* editor.readText
+            if (cleared._tag === "Success" ? remaining !== "" : !isUndeleted(cleared.failure) || remaining !== "oldb") {
+              wrong.push(`nested button: ${cleared._tag}, left ${remaining}`)
+            }
+            // The watch can't see into a frame's document, so it fails wherever the target is unchanged
+            const inFrame = yield* fixture(() =>
+              `<div id="field" contenteditable>old</div><iframe srcdoc="<input value=other>"></iframe>
+                <script>document.addEventListener("keydown",
+                  () => document.querySelector("iframe").contentDocument.querySelector("input").focus(),
+                  { once: true })</script>`
+            )
+            yield* page.goto(inFrame.url, { waitUntil: "load" })
+            const outer = page.locator("#field")
+            const moved = yield* outer.clear().pipe(Effect.result)
+            const kept = yield* outer.readText
+            if (moved._tag === "Success" ? kept !== "" : !saysUnchanged(moved.failure) || kept !== "old") {
+              wrong.push(
+                `input in a frame: ${moved._tag === "Success" ? "Success" : String(moved.failure)}, left ${kept}`
+              )
+            }
+            // Text too, where the focus leaves once the contents are selected
+            for (const [name, html] of Object.entries(framedOnSelection)) {
+              const { url } = yield* fixture(() =>
+                `${html}<iframe></iframe><script>document.addEventListener("selectionchange",
+                  () => document.querySelector("iframe").focus(), { once: true })</script>`
+              )
+              yield* page.goto(url, { waitUntil: "load" })
+              const field = page.locator("#field")
+              const result = yield* field.fill("new").pipe(Effect.result)
+              const left = name === "editor" ? yield* field.readText : yield* field.readValue
+              // WebKit's text can still go in, so it succeeds only if it did
+              if ((result._tag === "Success") !== (left === "new")) {
+                wrong.push(`${name} fill on selection: ${result._tag}, left ${left}`)
+              } else if (result._tag === "Failure" && !isUninserted(result.failure)) {
+                wrong.push(`${name} fill on selection: ${String(result.failure)}`)
+              }
+            }
+            // A design-mode document takes keys on some backends wherever its selection is: it succeeds only if it did
+            for (const framed of [false, true]) {
+              const button = framed ? "parent.document.querySelector('button')" : "document.querySelector('button')"
+              const markup = `<p id="field">old</p><script>document.designMode = "on"
+                document.addEventListener("keydown", () => ${button}.focus(), { once: true })</script>`
+              const { url } = yield* fixture(() =>
+                framed
+                  ? `<button>b</button><iframe srcdoc="${markup.replaceAll("\"", "&quot;")}"></iframe>`
+                  : `<button>b</button>${markup}`
+              )
+              const root = framed ? page.frame(page.locator("iframe")) : page
+              for (const action of ["clear", "fill"] as const) {
+                yield* page.goto(url, { waitUntil: "load" })
+                const field = root.locator("#field")
+                const result = yield* (action === "clear" ? field.clear() : field.fill("")).pipe(Effect.result)
+                const left = yield* field.readText
+                if ((result._tag === "Success") !== (left === "")) {
+                  wrong.push(`design mode${framed ? " in a frame" : ""} ${action}: ${result._tag}, left ${left}`)
+                }
               }
             }
             assert.deepStrictEqual(wrong, [])
@@ -5764,6 +5852,27 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               ],
               restoredAndLocked: [
                 `<input id="field" value="old" oninput="this.value = 'old'; this.readOnly = true">`,
+                "old"
+              ],
+              // The page's own doing, so the focus it leaves on a button says nothing
+              keyCanceledThenButton: [
+                `<input id="field" value="old" onkeydown="event.preventDefault(); this.nextElementSibling.focus()">
+                  <button>b</button>`,
+                "old"
+              ],
+              canceledThenButton: [
+                `<input id="field" value="old" onbeforeinput="event.preventDefault(); this.nextElementSibling.focus()">
+                  <button>b</button>`,
+                "old"
+              ],
+              restoredThenButton: [
+                `<input id="field" value="old" oninput="this.value = 'old'; this.nextElementSibling.focus()">
+                  <button>b</button>`,
+                "old"
+              ],
+              // The key goes to the other field
+              movedToAnotherField: [
+                `<input id="field" value="old" onkeydown="this.nextElementSibling.focus()"><input value="other">`,
                 "old"
               ]
             } as const
