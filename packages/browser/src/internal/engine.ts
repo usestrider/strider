@@ -4571,7 +4571,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   let selectorProbe: Element | undefined
 
   /** The candidates of one query under `scope`, in tree order. */
-  const query = (scope: Document | Element, step: Step): Array<Element> => {
+  const query = (scope: Document | Element, step: Step, shown: FrameShown | undefined): Array<Element> => {
     if (step._tag === "XPath") {
       const found = xpathQuery(scope, step.expression)
       return overlayHost === null && maskHost === null ? found : found.filter((element) => !drawn(element))
@@ -4629,8 +4629,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         return candidates.filter((element) => says(element) && !flatChildElements(element).some(says))
       }
       case "Role":
+        // An iframe with no box exposes nothing, which the frame's own document may not say: WebKit, and Firefox
+        // cross-site, lay it out as if it were shown
         return under.filter((element) =>
-          roleOf(element) === step.role && (step.includeHidden || !hiddenFromAccessibility(element)) &&
+          roleOf(element) === step.role &&
+          (step.includeHidden || (shown !== "boxless" && !hiddenFromAccessibility(element))) &&
           (step.name === null || matches(step.name, collapse(accessibleName(element, step.includeHidden)))) &&
           (step.description === null ||
             matches(step.description, collapse(accessibleDescription(element, step.includeHidden)))) &&
@@ -4785,7 +4788,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           break
         default: {
           const found = new Set<Element>()
-          for (const scope of current) for (const element of query(scope, step)) found.add(element)
+          for (const scope of current) for (const element of query(scope, step, shown)) found.add(element)
           current = current.length === 1 ? Array.from(found) : treeOrder(found)
         }
       }
@@ -7497,7 +7500,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       return { passed: expected(expectation.expected, title), observed: title }
     }
     if (expectation._tag === "Aria" && expectation.document) {
-      const root = documentNode(walkOf(false, null))
+      const root = documentNode(walkOf(false, null, shown))
       const matches = matchPattern(expectation.pattern, root)
       return { passed: expectation.not ? !matches : matches, observed: render(root) }
     }
@@ -7675,7 +7678,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         return { passed: expectation.not ? !matches : matches, observed: value }
       }
       case "Aria": {
-        const root = rootNode(element, walkOf(false, null))
+        const root = rootNode(element, walkOf(false, null, shown))
         const matches = matchPattern(expectation.pattern, root)
         return { passed: expectation.not ? !matches : matches, observed: render(root) }
       }
@@ -8011,6 +8014,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   interface Walk {
     readonly interactivity: boolean
     readonly depth: number | null
+    /** Whether an iframe with no box embeds the document, so its nodes hold and are named by nothing. */
+    readonly boxless: boolean
     /** The elements each owner owns through `aria-owns`, in its order; an owned element appears only under its owner. */
     readonly owns: Map<Element, Array<Element>>
     readonly owned: Set<Element>
@@ -8027,7 +8032,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * The first reachable, shown owner in tree order wins. An element can't own itself or any element above it,
    * by its flat-tree parents, its owners, or any mix of the two.
    */
-  const walkOf = (interactivity: boolean, depth: number | null): Walk => {
+  const walkOf = (interactivity: boolean, depth: number | null, shown: FrameShown | undefined): Walk => {
     const owns = new Map<Element, Array<Element>>()
     const owners = new Map<Element, Element>()
     // Above along either edge: an element's flat-tree parent and its owner both contain it
@@ -8066,6 +8071,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     return {
       interactivity,
+      boxless: shown === "boxless",
       depth,
       owns,
       owned: new Set(owners.keys()),
@@ -8520,7 +8526,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * reads as the node's own text; past it they aren't walked.
    */
   const childrenWithin = (parent: Node, level: number, walk: Walk): Array<SnapNode> => {
-    if (walk.depth !== null && level > walk.depth) return []
+    if (walk.boxless || (walk.depth !== null && level > walk.depth)) return []
     const children = childrenOf(parent, level + 1, walk)
     if (walk.depth === null || level < walk.depth) return children
     return children.length === 1 && children[0]!.role._tag === "Aria" && children[0]!.role.role === "text"
@@ -8563,9 +8569,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     frame: boolean
   ): SnapNode => {
     // A snapshot is text to read, so its names show a non-breaking space as a space
-    const accessible = collapse(accessibleName(element, false))
+    const accessible = walk.boxless ? "" : collapse(accessibleName(element, false))
     const field = provenance && fieldOf(element)
-    const name: SnapNode["name"] = role._tag === "Inferred" && !role.evidence.includes("password")
+    const name: SnapNode["name"] = !walk.boxless && role._tag === "Inferred" && !role.evidence.includes("password")
       ? inferredName(element)
       : accessible === ""
       ? { _tag: "None" }
@@ -8618,7 +8624,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   const snapshot = (request: Extract<Request, { op: "snapshot" }>): Response => {
     provenance = request.provenance === true
-    const walk = walkOf(request.interactivity, request.depth)
+    const walk = walkOf(request.interactivity, request.depth, shownOf(request))
     if (request.steps === null) return { _tag: "Snapshot", root: documentNode(walk), generation }
     const found = resolve(request.steps, shownOf(request))
     if (found.length > 1) return strict(found, shownOf(request))
@@ -8711,13 +8717,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         break
       }
     }
-    const nearest = anchor === null ? null : render(rootNode(anchor, walkOf(false, 2)))
+    const nearest = anchor === null ? null : render(rootNode(anchor, walkOf(false, 2, shown)))
     const suggestions: Array<{ role: string; name: string }> = []
     const last = steps.at(-1)
     if (last !== undefined && last._tag === "Role" && last.name !== null && last.name._tag === "String") {
       const wanted = collapse(last.name.value).toLowerCase()
       for (const element of elementsUnder(anchor ?? document)) {
-        if (roleOf(element) !== last.role || hiddenFromAccessibility(element)) continue
+        if (roleOf(element) !== last.role || shown === "boxless" || hiddenFromAccessibility(element)) continue
         const name = accessibleName(element, false)
         const lower = collapse(name).toLowerCase()
         if (name === "" || suggestions.some((each) => each.name === name)) continue
@@ -9479,7 +9485,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
               roles: resolve(request.steps, shown).map((element) => ({
                 role: roleOf(element),
                 // A hidden element's name counts its hidden content; a shown one's, what a reader gets
-                name: accessibleName(element, hiddenFromAccessibility(element))
+                name: accessibleName(element, shown === "boxless" || hiddenFromAccessibility(element))
               }))
             } satisfies Response
           )

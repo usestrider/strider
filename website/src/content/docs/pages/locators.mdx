@@ -400,6 +400,9 @@ const payByCard = Effect.fn("payByCard")(function*(page: Page.Page) {
 
 It finds the iframe again on every attempt, so a frame that reloads or arrives late is waited for like any
 element. Cross-site frames work the same, and frames nest: `payment.frame(payment.locator("iframe"))`.
+Inside a frame, `getByRole` and snapshots judge what's hidden from accessibility by the frame's own document, so an
+iframe with `aria-hidden`, `inert`, or `visibility: hidden` still shows its content to them. An iframe with no layout
+box, as under `display: none`, exposes nothing: `getByRole` matches there only with `includeHidden: true`.
 A frame locator's `locator(other)` runs a page locator, or one built from the same frame locator, in the iframe's
 document, as in `payment.locator(page.getByLabel("Email"))`. On WebKit that Strider launches, an iframe created in
 another window's document and adopted into this one can't be entered

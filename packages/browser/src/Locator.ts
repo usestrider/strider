@@ -255,8 +255,8 @@ export interface RoleOptions {
    */
   readonly exact?: boolean | undefined
   /**
-   * Match elements hidden from the accessibility tree too, inert ones and those outside an open modal dialog
-   * included.
+   * Match elements hidden from the accessibility tree too, inert ones, those outside an open modal dialog, and
+   * those in a frame whose iframe has no layout box included.
    *
    * @default false
    */
@@ -309,7 +309,9 @@ export interface Queries<L> {
    * `aria-describedby` names the elements its ids name, or, when it names no ids, those set through its element
    * property, such as `ariaLabelledByElements`. Elements outside the accessibility tree (`aria-hidden`,
    * `display: none`, `visibility: hidden`, the `hidden` attribute, and inert elements) aren't matched unless
-   * `includeHidden` is set. What a closed `<select>` holds, its options and their content, is in the tree while the
+   * `includeHidden` is set. In a frame, this is judged in the frame's own document: `aria-hidden`, `inert`, or
+   * `visibility: hidden` on an iframe or around it doesn't hide the content from the query, but an iframe with no
+   * layout box, as under `display: none`, exposes nothing without `includeHidden`. What a closed `<select>` holds, its options and their content, is in the tree while the
    * select is, unless its own styles hide it or the select or an ancestor hides or skips its content.
    * Where `content-visibility: hidden` applies, the element stays eligible for a role match and its skipped
    * contents, including text and pseudo-elements, are omitted from its name. Table cells and captions contribute
@@ -1126,6 +1128,9 @@ export interface ReadonlyLocator
    * The subtree follows `aria-owns`: it includes the elements the match and its descendants own, anywhere in the
    * owner's own document or shadow root, where `aria-owns` ids resolve, and leaves out an element inside it that an
    * element outside it owns.
+   *
+   * In a frame whose iframe has no layout box, as under `display: none`, the snapshot holds nothing under the
+   * match, and the match has no name.
    *
    * **Example** (Describing the cart to an agent)
    *

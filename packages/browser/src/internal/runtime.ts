@@ -1480,6 +1480,31 @@ const stepsRequireVisibleFrame = (steps: ReadonlyArray<Engine.Step>): boolean =>
   return required
 }
 
+/** Whether `steps` can't match in an iframe with no box, which exposes nothing to a role query. */
+const stepsRequireBox = (steps: ReadonlyArray<Engine.Step>): boolean => {
+  let required = false
+  for (const step of steps) {
+    switch (step._tag) {
+      case "Role":
+        if (!step.includeHidden) required = true
+        break
+      case "Filter":
+        if (step.has !== null && stepsRequireBox(step.has)) required = true
+        break
+      case "And":
+        if (stepsRequireBox(step.other)) required = true
+        break
+      case "Chain":
+        if (stepsRequireBox(step.steps)) required = true
+        break
+      case "Or":
+        required = required && stepsRequireBox(step.other)
+        break
+    }
+  }
+  return required
+}
+
 /** Whether a match can change when its embedding visibility changes, including in either operand of a composition. */
 const stepsFilterVisibility = (steps: ReadonlyArray<Engine.Step>): boolean =>
   steps.some((step) => {
@@ -1544,11 +1569,12 @@ const blockingHopIndex = (
     ) {
       needsVisible = true
     }
+    needsBox = positiveExpectation(request.expectation) && stepsRequireBox(last)
   } else if (request.op === "act") {
     needsVisible = stepsRequireVisibleFrame(last)
     needsRendered = request.checks.visible
     needsBox = request.action._tag === "Scroll" || request.action._tag === "Point" ||
-      request.checks.inViewport || request.checks.receivesPointer
+      request.checks.inViewport || request.checks.receivesPointer || stepsRequireBox(last)
   }
   if (!needsVisible && !needsRendered && !needsBox) return undefined
   const index = hops.findIndex((hop) =>
@@ -2851,12 +2877,14 @@ export const elementInDocument = (
   steps: ReadonlyArray<Engine.Step>,
   id: Diagnostics.OperationId,
   /** The iframes entered on the way to `document`, whose visibility its lookup judges by. */
-  hops: ReadonlyArray<Hop> | undefined
+  hops: ReadonlyArray<Hop> | undefined,
+  /** Answer an iframe with how its document shows it. */
+  identify = false
 ): Effect.Effect<Option.Option<Element>, SendFailure> =>
   Effect.raceFirst(
     Effect.suspend(() =>
       Option.isSome(runtime.model.document(document))
-        ? elementIn(runtime, document, steps, null, id, hops)
+        ? elementIn(runtime, document, steps, identify ? { scroll: false, identify } : null, id, hops)
         : Effect.succeedNone
     ),
     promptBlocked(page)
