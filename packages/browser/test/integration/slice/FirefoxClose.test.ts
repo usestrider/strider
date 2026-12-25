@@ -84,6 +84,14 @@ describe("Closing a launched Firefox's layer", () => {
     timeout
   )
 
+  it.live("lets Firefox quit on a temporary profile when the caller closes the browser", () =>
+    Effect.gen(function*() {
+      const { exit, layer, sent } = observed()
+      yield* Effect.flatMap(Browser.Browser, (browser) => browser.close).pipe(Effect.provide(layer))
+      assert.include(sent, "browser.close")
+      assert.strictEqual(yield* exit, "code 0")
+    }), timeout)
+
   it.live("asks a Firefox on a kept profile to quit, and waits for it to exit by itself", () =>
     Effect.gen(function*() {
       const { exit, layer, sent } = observed({ userDataDir: yield* directory })
