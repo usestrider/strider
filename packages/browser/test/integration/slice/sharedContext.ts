@@ -541,7 +541,9 @@ export const guard = <R>(it: { readonly effect: Vitest.Tester<R | Shared | Scope
                   ))
               // `skip` marked the result pending, which Vitest reports as skipped whatever is thrown after
               yield* skipped
-                ? Effect.onError(checked, () =>
+                // The check is uninterruptible, so an interrupt that arrived during it, as Vitest's timeout does, is let
+                // through here, while `pending` can still be cleared
+                ? Effect.onError(Effect.andThen(checked, restore(Effect.void)), () =>
                   Effect.sync(() => {
                     // Set by `skip`, and left out of `TaskResult`'s public type
                     ;(context.task.result as unknown as { pending: boolean }).pending = false
