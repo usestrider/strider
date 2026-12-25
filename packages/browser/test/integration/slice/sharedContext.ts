@@ -14,6 +14,9 @@
  * gets a new context, so one case's leftovers don't fail the rest; so does one whose frame's partition or timed-out
  * read no live realm could read, without failing.
  *
+ * A case that skips itself (`context.skip()`) is checked as a passing one is, so it keeps the context when it left
+ * nothing, and fails, naming what it left, when it did.
+ *
  * A case that fails or is interrupted resets the shared context uninterruptibly (`reset`), draining notes and replacing
  * the context (recycling the browser if at the page limit) without probing old origins or reading cookies, and without
  * masking the case's own failure. `newPage`'s finalizer skips `readStorage` (and stalled-read probes) and `shared.read`
@@ -494,9 +497,16 @@ export const newPage = Effect.gen(function*() {
   return page
 })
 
+/** Whether a case ended only by skipping itself: Vitest's `context.skip()` throws to stop the case. */
+const isSkip = (cause: Cause.Cause<unknown>): boolean =>
+  cause.reasons.every((reason) =>
+    Cause.isDieReason(reason) && (reason.defect as { readonly code?: unknown } | null)?.code === "VITEST_PENDING"
+  )
+
 /**
- * The suite's cases, serialized through `Shared.exclusive` and checked once each case's scope has closed: a passing
- * case that left anything in the shared context fails, naming what it left. A case that failed or was interrupted
+ * The suite's cases, serialized through `Shared.exclusive` and checked once each case's scope has closed: a passing or
+ * skipped case that left anything in the shared context fails, naming what it left, and a skipped one that left nothing
+ * is still reported skipped. A case that failed or was interrupted
  * resets the shared context uninterruptibly before releasing the turn, so even if teardown outlasts Vitest's hook
  * timeout the next guarded case waits for `reset` to finish, and reports its own failure.
  */
@@ -512,16 +522,26 @@ export const guard = <R>(it: { readonly effect: Vitest.Tester<R | Shared | Scope
           Effect.uninterruptibleMask((restore) =>
             Effect.gen(function*() {
               const exit = yield* Effect.exit(restore(Effect.scoped(self(context))))
-              if (Exit.isFailure(exit)) {
+              const skipped = Exit.isFailure(exit) && isSkip(exit.cause)
+              if (Exit.isFailure(exit) && !skipped) {
                 const reset = yield* Effect.exit(shared.reset)
                 if (Exit.isFailure(reset)) {
                   yield* Effect.logError("Shared context reset failed", reset.cause)
                 }
                 return yield* exit
               }
-              const left = yield* shared.settle
-              assert.deepStrictEqual(left, [], `"${name}" left in the shared context: ${left.join("; ")}`)
-              return exit.value
+              const checked = Effect.flatMap(shared.settle, (left) =>
+                Effect.sync(() =>
+                  assert.deepStrictEqual(left, [], `"${name}" left in the shared context: ${left.join("; ")}`)
+                ))
+              // `skip` marked the result pending, which Vitest reports as skipped whatever is thrown after
+              yield* skipped
+                ? Effect.onError(checked, () =>
+                  Effect.sync(() => {
+                    context.task.result!.pending = false
+                  }))
+                : checked
+              return yield* exit
             })
           )
         )), timeout)
