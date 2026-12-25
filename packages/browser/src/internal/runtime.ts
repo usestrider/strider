@@ -38,7 +38,6 @@ import * as Reason from "../Reason.ts"
 import * as Target from "../Target.ts"
 import type * as Url from "../Url.ts"
 import type * as Adapter from "./adapter.ts"
-import * as AdapterKit from "./adapterKit.ts"
 import * as BrowserClock from "./browserClock.ts"
 import type * as Clock from "./clock.ts"
 import * as Engine from "./engine.ts"
@@ -2509,14 +2508,14 @@ const focusedChild = (
 ): Effect.Effect<Target.NavigableId, SendFailure> =>
   Effect.suspend(() => {
     const state = page.state.getUnsafe()
-    const unfocused = fromAdapter(
-      AdapterKit.unsupported(
-        "frames.contentFrame",
-        "the focus is in an element whose frame this browser can't name, and no child frame says it has the focus"
-      ),
-      id,
-      runtime.backend
-    )
+    const unfocused: SendFailure = {
+      _tag: "Reason",
+      reason: new Reason.Unsupported({
+        capability: "frames.contentFrame",
+        backend: runtime.backend,
+        hint: "the focus is in an element whose frame this browser can't name, and no child frame says it has the focus"
+      })
+    }
     const asked = state.frames
       .filter((frame) => frame.parent === parent && pendingNavigation(state, page.id, frame.id) === undefined)
       .map((frame) =>
