@@ -53,11 +53,18 @@ const make = (send: Send = () => Effect.succeed({})) => {
     frames: new Map([["main", { page, removed: false, document: { realms: [realm] } }]]),
     automation: {},
     pausedRequests: new Map(),
+    obligations: new Map(),
     buffer: { waitFor },
     capabilities: Effect.runSync(SubscriptionRef.make({ entries: [] }))
   } as unknown as State.State
   const scope: Adapter.DeclarationScope = { _tag: "Page", page: page.id }
-  return { state, page, scope, sent }
+  /** A dialog open on a page, as the adapter keeps one. */
+  const dialogOn = (on: State.PageEntry) => {
+    const id = ids.obligation()
+    state.obligations.set(id, { _tag: "Prompt", id, page: on } as State.ObligationEntry)
+    on.dialog = id
+  }
+  return { state, page, context, scope, sent, dialogOn }
 }
 
 describe("WebKit declaration releases", () => {
@@ -76,17 +83,17 @@ describe("WebKit declaration releases", () => {
     it.effect(`stops waiting on a closing page with a dialog ${dialog}`, () =>
       Effect.gen(function*() {
         let blocked = false
-        const { state, page, scope, sent } = make(() => blocked ? Effect.never : Effect.succeed({}))
+        const { state, page, scope, sent, dialogOn } = make(() => blocked ? Effect.never : Effect.succeed({}))
         Object.assign(state, { cleanupScope: yield* Effect.scope, pageClosing: () => true })
         const declared = yield* Scope.make()
         yield* Declare.declare(state, scope, headers).pipe(Scope.provide(declared))
         blocked = true
-        if (dialog === "already open") page.dialog = state.ids.obligation()
+        if (dialog === "already open") dialogOn(page)
         const closing = yield* Scope.close(declared, Exit.void).pipe(Effect.forkChild)
         yield* settle
         if (dialog === "opening during the wait") {
           assert.isUndefined(closing.pollUnsafe())
-          page.dialog = state.ids.obligation()
+          dialogOn(page)
           yield* settle
         }
         assert.isDefined(closing.pollUnsafe(), "the close still waits for the page's reply")
@@ -94,16 +101,31 @@ describe("WebKit declaration releases", () => {
       }).pipe(Effect.scoped))
   }
 
+  // A popup shares its opener's web process, so its dialog holds the opener's replies
+  it.effect("stops waiting on a closing page with a dialog open on another page of its context", () =>
+    Effect.gen(function*() {
+      let blocked = false
+      const { state, context, scope, dialogOn } = make(() => blocked ? Effect.never : Effect.succeed({}))
+      Object.assign(state, { cleanupScope: yield* Effect.scope, pageClosing: () => true })
+      const declared = yield* Scope.make()
+      yield* Declare.declare(state, scope, headers).pipe(Scope.provide(declared))
+      blocked = true
+      dialogOn({ id: state.ids.navigable(), context } as State.PageEntry)
+      const closing = yield* Scope.close(declared, Exit.void).pipe(Effect.forkChild)
+      yield* settle
+      assert.isDefined(closing.pollUnsafe(), "the close still waits for the page's reply")
+    }).pipe(Effect.scoped))
+
   it.effect("waits for a page that stays open, dialog or not", () =>
     Effect.gen(function*() {
       const reply = yield* Deferred.make<unknown>()
       let blocked = false
-      const { state, page, scope } = make(() => blocked ? Deferred.await(reply) : Effect.succeed({}))
+      const { state, page, scope, dialogOn } = make(() => blocked ? Deferred.await(reply) : Effect.succeed({}))
       Object.assign(state, { cleanupScope: yield* Effect.scope, pageClosing: () => false })
       const declared = yield* Scope.make()
       yield* Declare.declare(state, scope, headers).pipe(Scope.provide(declared))
       blocked = true
-      page.dialog = state.ids.obligation()
+      dialogOn(page)
       const closing = yield* Scope.close(declared, Exit.void).pipe(Effect.forkChild)
       yield* settle
       assert.isUndefined(closing.pollUnsafe())
