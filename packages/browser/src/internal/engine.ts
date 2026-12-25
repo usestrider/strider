@@ -2249,7 +2249,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       (isHTML(element, "input") && element.type !== "hidden")
     ) return true
     const link = (tag === "a" || tag === "area") && dom.hasAttribute(element, "href")
-    if (!isHTMLElement(element) || !dom.isContentEditable(element) || !declaredEditable(element)) return link
+    // Only an HTML element has `isContentEditable`, so another link, as in SVG, is judged by what is declared alone
+    if (!isHTMLElement(element)) return link && !declaredEditable(element)
+    if (!dom.isContentEditable(element) || !declaredEditable(element)) return link
     // In an editor only the editing host takes focus, not even a link does; an editable page's body has it by default
     return designHost(element) === element || element === dom.body(document)
   }
@@ -6057,10 +6059,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     dom.dispatchEvent(element, new Event(type, { bubbles: true, composed: type === "input" }))
 
   /**
-   * The editing host of an element in a document a fill found in design mode: `null` for the document itself, which is
-   * the host while design mode is on, unless content that isn't editable or a shadow tree lies between. Else the
-   * outermost editable element around the element. Chromium says all content of a design-mode document
-   * `isContentEditable`, so this reads what each element declares.
+   * The editing host of an element, among those declared by `contenteditable`: the outermost element declared editable,
+   * from the element itself up through its tree, short of any declared not editable. `null` when there is none, and in a
+   * design-mode document also when nothing declared not editable and no shadow tree lies above the element, since the
+   * document is then the host. Chromium says all content of a design-mode document `isContentEditable`, so this reads
+   * what each element declares.
    */
   const designHost = (element: Element): Element | null => {
     let host: Element | null = null
