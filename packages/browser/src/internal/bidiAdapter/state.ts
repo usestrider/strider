@@ -305,7 +305,11 @@ export interface NavigationEntry extends Kit.NavigationNode {
    * stays open: until the page answers with none started, or, once one has (`by`), until it is seen which of the
    * two goes on.
    */
-  interrupted?: { by: NavigationEntry | undefined } | undefined
+  interrupted?: {
+    by: NavigationEntry | undefined
+    /** `by` restarted, so this one goes when that one ends. */
+    lost?: boolean | undefined
+  } | undefined
   /** The navigation it overlapped, either way round: Firefox can label one's document request as the other's. */
   overlaps?: NavigationEntry | undefined
 }

@@ -99,6 +99,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           const timestamp = navigation.starts.get(params.navigation!)!
           navigation.navigable.navigations.delete(params.navigation!)
           state.navigations.delete(params.navigation!)
+          // Nor did it restart after all, so the one that interrupted it still stands
+          const lost = navigation.overlaps
+          if (lost?.interrupted?.lost) {
+            lost.interrupted.by = undefined
+            lost.interrupted.lost = false
+            navigation.interrupted = { by: lost }
+          }
           navigation = startNavigation(
             state,
             navigation.navigable,

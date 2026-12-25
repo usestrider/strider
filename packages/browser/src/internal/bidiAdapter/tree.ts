@@ -741,7 +741,7 @@ export const startNavigation = (
     // Another navigation of the page ends a reload's hold on the cache, which the reload's own keeps
     releaseCacheHold(state, navigable, (hold) => hold.navigation !== navigation.id)
     // A navigable has one cross-document navigation at a time: a new one replaces the one in flight
-    for (const pending of Array.from(navigable.navigations.values())) {
+    for (const pending of new Set(navigable.navigations.values())) {
       if (pending.sameDocument || pending.ended) continue
       const held = pending.interrupted
       if (held !== undefined) {

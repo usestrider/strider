@@ -296,7 +296,7 @@ const failed = (
   // With no cause and no command to replace it, another navigation may be about to start, such as the page's own
   if (
     replacement === undefined && !aborted && !navigation.ended && !navigation.sameDocument &&
-    navigation.fetchFailed === undefined && !navigation.documentAborted
+    navigation.fetchFailed === undefined
   ) {
     if (navigation.interrupted !== undefined) return
     navigation.interrupted = { by: undefined }
@@ -365,11 +365,11 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
   const early = navigable.earlyDocumentRequests.get(params.navigation)
   navigable.earlyDocumentRequests.delete(params.navigation)
   // An interrupted navigation whose URL starts again, after the one that interrupted it was interrupted too, is
-  // that navigation restarted, unless a document request of its own says it is another
+  // that navigation restarted, unless its request was aborted or a document request of this identity says it is another
   const url = Kit.normalize(intended(params.url ?? ""))
   const restarted = pending.find((entry) =>
-    entry.interrupted?.by?.interrupted !== undefined && !entry.interrupted.by.ended &&
-    Kit.normalize(entry.url) === url
+    entry.interrupted?.by?.interrupted !== undefined && !entry.interrupted.by.ended && !entry.interrupted.lost &&
+    !entry.documentAborted && Kit.normalize(entry.url) === url
   )
   if (
     restarted !== undefined && !early?.urls.has(url) && navigable.expected.list.length === 0 &&
@@ -382,13 +382,16 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     navigable.navigations.set(params.navigation, restarted)
     state.navigations.set(params.navigation, restarted)
     if (early !== undefined) early.request.navigation = by
-    endNavigation(state, by, { _tag: "Superseded", by: restarted.id }, "bidi:browsingContext.navigationStarted")
+    // The other has lost, but ends only with this one: a document request may yet show this identity is a third
+    by.interrupted!.by = restarted
+    by.interrupted!.lost = true
     return
   }
   const previous = pending.length === 1 ? pending[0] : undefined
   if (
     early === undefined &&
-    previous !== undefined && previous.documentHop !== undefined && navigable.expected.list.length === 0 &&
+    previous !== undefined && previous.documentHop !== undefined && !previous.documentAborted &&
+    navigable.expected.list.length === 0 &&
     navigable.commandNavigations.size === 0 && navigable.navigationCommands.size <= 1 &&
     (navigable.navigationCommands.size === 0 || navigable.navigationCommands.has(previous.id)) &&
     params.timestamp > Math.max(...previous.starts.values()) &&
@@ -398,6 +401,8 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     // a delayed old-document load or over an interrupted load; that identity then commits the first one's
     // response. Correlate provisionally: a distinct document request for this identity separates it again.
     previous.starts.set(params.navigation, params.timestamp)
+    // This is the start the page was asked about
+    previous.interrupted = undefined
     navigable.navigations.set(params.navigation, previous)
     state.navigations.set(params.navigation, previous)
     return
