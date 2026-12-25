@@ -15,7 +15,6 @@
 import * as Cache from "effect/Cache"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
-import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Browser from "../Browser.ts"
@@ -110,10 +109,7 @@ const noPages = "stock WebKit's inspector makes no contexts or pages, and closes
 /**
  * Connects the WebKit adapter over a transport. The connection lives as long as the scope.
  */
-export const connect: (
-  transport: Transport.Transport,
-  options: Options
-) => Effect.Effect<Adapter.AdapterConnection, Browser.BrowserError, Scope.Scope> = Effect.fnUntraced(
+export const connect = Effect.fnUntraced(
   function*(transport: Transport.Transport, options: Options) {
     // Launched, the session names the browser; attached, the inspector server says nothing of it, and has no
     // session of its own to ask (QUIRKS.md, Q203)
@@ -176,10 +172,11 @@ export const connect: (
     root = client.root
     yield* buffer.run(() => buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true }))
     // Pages that existed before are announced before the reply, and adopted
-    yield* Envelope.enable().pipe(
+    const enabling = Envelope.enable().pipe(
       Protocol.on(root),
       Effect.catch((error) => Launch.handshakeFailed(error))
     )
+    yield* (options.ownership === "launched" ? Launch.byCommandDeadline(enabling) : enabling)
     yield* root.drainObserved
     state.attachedAtConnect = false
     connected = true
@@ -291,4 +288,4 @@ export const connect: (
       contentFrame: (node) => Input.contentFrameLaunched(state, node)
     } satisfies Adapter.AdapterConnection
   }
-)
+) as Launch.Connect<Options>

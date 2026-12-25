@@ -62,7 +62,7 @@ try {
   // CHROME_HEADLESS marks an unattended bot, disabling uploads even if user consent is present.
   // No Chromium flags or test deadlines change. The workflow collects the database after profile cleanup.
   // Headed Chromium uses the runner's native WindowServer, never Xvfb. Browser profiles remain scope-owned.
-  run("pnpm", ["exec", "vitest", "--run", "--config", "vitest.integration.macos.config.ts", ...process.argv.slice(2)], {
+  const env = {
     ...process.env,
     ...(crashDatabase ? { BREAKPAD_DUMP_LOCATION: crashDatabase, CHROME_HEADLESS: "1" } : {}),
     STRIDER_ENVIRONMENT: "macos-integration",
@@ -77,7 +77,57 @@ try {
     TZ: "UTC",
     LANG: "en_US.UTF-8",
     LC_ALL: "en_US.UTF-8"
-  })
+  }
+  // The first start of a freshly unpacked browser takes seconds longer than later ones, so it happens here, outside
+  // any test's deadline. A failure is only logged: the tests judge the browser, and keep traces.
+  const page = "data:text/html,<p>warm-up</p>"
+  const warmUps = {
+    chromium: (profile) => [
+      env.STRIDER_CHROMIUM,
+      [
+        "--headless",
+        "--dump-dom",
+        "--no-first-run",
+        "--use-mock-keychain",
+        "--password-store=basic",
+        `--user-data-dir=${profile}`,
+        page
+      ]
+    ],
+    firefox: (profile) => [
+      env.STRIDER_FIREFOX,
+      ["--headless", "--no-remote", "--profile", profile, "--screenshot", path.join(profile, "warm-up.png"), page]
+    ]
+  }
+  // The config refuses a job it doesn't know
+  const job = process.env.STRIDER_INTEGRATION_JOB
+  for (const [name, warmUp] of Object.entries(warmUps)) {
+    if (job && job !== name) continue
+    const [executable, args] = warmUp(await mkdtemp(path.join(directory, `${name}-warm-up-`)))
+    const started = performance.now()
+    const result = spawnSync(executable, args, {
+      env,
+      encoding: "utf8",
+      stdio: ["ignore", "ignore", "pipe"],
+      timeout: 60_000,
+      killSignal: "SIGKILL"
+    })
+    const elapsed = Math.round(performance.now() - started)
+    if (result.error || result.status !== 0) {
+      console.log(
+        `${name} warm-up failed after ${elapsed} ms: status ${result.status}, signal ${result.signal}${
+          result.error ? `, ${result.error.message}` : ""
+        }\n${result.stderr}`
+      )
+    } else {
+      console.log(`${name} warm-up: ${elapsed} ms`)
+    }
+  }
+  run(
+    "pnpm",
+    ["exec", "vitest", "--run", "--config", "vitest.integration.macos.config.ts", ...process.argv.slice(2)],
+    env
+  )
 } finally {
   await rm(directory, { recursive: true, force: true })
 }

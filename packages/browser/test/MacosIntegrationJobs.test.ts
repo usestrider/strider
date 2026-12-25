@@ -30,6 +30,12 @@ describe("macOS integration jobs", () => {
     }
   })
 
+  it("sets a 60 s Vitest test timeout for every job selection", () => {
+    for (const job of [...macosIntegrationJobs, undefined]) {
+      assert.strictEqual(macosIntegrationConfig(job).test.testTimeout, 60_000)
+    }
+  })
+
   it("selects every adapter and slice file but WebKit's when unset", () => {
     const files = ["adapter", "slice"].flatMap((directory) =>
       readdirSync(`${root}test/integration/${directory}`)

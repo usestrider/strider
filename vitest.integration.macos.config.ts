@@ -33,6 +33,9 @@ export const macosIntegrationConfig = (job: MacosIntegrationJob | undefined) =>
     resolve,
     plugins: [failureTracePlugin()],
     test: {
+      // Above Strider's 30 s default operation budget so slow CI starts hit Strider's own Deadline.Timeout
+      // instead of Vitest's 5 s default; refusal and timing cases still bound themselves with Deadline.within.
+      testTimeout: 60_000,
       runner: path.join(import.meta.dirname, "packages/browser/test/integration/failureTraceRunner.ts"),
       projects: [{
         extends: true,

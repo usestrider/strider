@@ -61,6 +61,23 @@ Both downloaded archives' calculated SHA-256 matched the publisher's `.zip.sha25
 [the versioned build page](https://ffmpeg.martin-riedl.de/info/detail/macos/arm64/1785863997_9.0).
 Updating these pins requires downloading and hashing both archives and validating the macOS recording tests.
 
+## Browser warm-up
+
+After unpacking, and before Vitest, the entry point starts each browser the run uses once: the plain browser,
+headless, with a fresh profile in the temporary directory and the environment the tests get, loading a small page and
+exiting. A `chromium` or `firefox` job starts its own browser, and an unset `STRIDER_INTEGRATION_JOB` starts both.
+It logs `chromium warm-up: <time> ms` or `firefox warm-up: <time> ms`.
+
+The first start of a freshly unpacked browser takes seconds longer than later ones on a hosted Mac, and without this
+the job's first test case pays for it out of its own deadline. Measured on `macos-15` runners a few minutes after
+boot, in two runs on 2026-12-25: Chrome's first start took 7.1 and 4.6 s and its second 4.9 and 1.5 s, and a second
+unpacked copy paid the first start's cost again (6.9 and 4.5 s, then 2.6 and 2.3 s), so Chrome charges it for each
+copy, not once for the machine. Firefox's first start took 3.2 and 3.9 s and its second 1.7 and 1.6 s, and its second
+copy paid less of it (2.1 and 1.5 s first).
+
+A start has 60 s. One that fails or runs out logs its exit status, signal and stderr, and the tests run anyway:
+they judge the browser, and they keep traces.
+
 ## Scope and platform boundaries
 
 - Every Chromium and Firefox test file in `adapter/` and `slice/` is included, including backend-specific,

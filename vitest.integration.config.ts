@@ -54,6 +54,9 @@ export const integrationConfig = (
     plugins: [failureTracePlugin()],
     test: {
       fileParallelism: false,
+      // Above Strider's 30 s default operation budget so slow CI starts hit Strider's own Deadline.Timeout
+      // instead of Vitest's 5 s default; refusal and timing cases still bound themselves with Deadline.within.
+      testTimeout: 60_000,
       tags: [{ name: "heavy", description: "Large local-file uploads (32, 256 and 600 MiB)" }],
       reporters: ["default", ["./packages/browser/test/integration/timingReporter.ts", {
         directory: `.data/integration-timings/${group}/${job ?? "all"}`,

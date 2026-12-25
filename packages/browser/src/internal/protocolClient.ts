@@ -143,6 +143,19 @@ export const CommandDeadline: Context.Reference<Option.Option<MonotonicInstant.M
   { defaultValue: () => Option.none() }
 )
 
+/** The commands left unanswered at a `CommandDeadline`, as the one who sets the deadline keeps them. */
+export interface UnansweredCommands {
+  /** The first command noted, after which no other with a deadline is sent: it fails with `NoReply` at once. */
+  readonly first: () => string | undefined
+  /** A command left unanswered at its deadline: it failed with `NoReply`, or was interrupted once it had passed. */
+  readonly note: (method: string) => void
+}
+
+export const Unanswered: Context.Reference<UnansweredCommands | undefined> = Context.Reference(
+  "@usestrider/browser/internal/ProtocolClient/Unanswered",
+  { defaultValue: (): UnansweredCommands | undefined => undefined }
+)
+
 /**
  * Signaled by `boundedAdapter.ts` when an operation stops waiting on a creation (by deadline or interruption),
  * so a creation that has already acquired its browser resource can stop waiting on held facts and dispose it at once.
@@ -708,6 +721,10 @@ export const make: (
     const timeout = Option.isSome(deadline)
       ? Duration.millis(BrowserClock.millisLeft(replyBrowserClock, deadline.value))
       : yield* Protocol.CommandTimeout
+    const unansweredCommands = Option.isSome(deadline) ? yield* Unanswered : undefined
+    if (unansweredCommands?.first() !== undefined) {
+      return yield* Effect.fail(failure(new Protocol.NoReply({ method, timeout })))
+    }
     const onLate = definition.traits.createsResource === true ? yield* Protocol.CurrentLateReplyHandler : undefined
     const decode = definition.Result === undefined
       ? undefined
@@ -739,17 +756,26 @@ export const make: (
       Effect.tap(() => caughtUp(entry)),
       Effect.tapError(() => caughtUp(entry))
     )
+    const unanswered = Effect.sync(() => {
+      if (Option.isSome(deadline) && BrowserClock.millisLeft(replyBrowserClock, deadline.value) <= 0) {
+        unansweredCommands?.note(method)
+      }
+    })
     // The browser clock rechecks the monotonic deadline when a timer fires early.
-    const awaited = Duration.isFinite(timeout)
+    const bounded = Duration.isFinite(timeout)
       ? replied.pipe(
         BrowserClock.timeoutOn(replyBrowserClock, Duration.toMillis(timeout)),
         Effect.flatMap((reply) =>
           Option.isSome(reply)
             ? Effect.succeed(reply.value)
-            : Effect.andThen(abandon, Effect.fail(failure(new Protocol.NoReply({ method, timeout }))))
+            : abandon.pipe(
+              Effect.andThen(unanswered),
+              Effect.andThen(Effect.fail(failure(new Protocol.NoReply({ method, timeout }))))
+            )
         )
       )
       : replied
+    const awaited = unansweredCommands === undefined ? bounded : bounded.pipe(Effect.onInterrupt(() => unanswered))
     const tracing = yield* Tracing.TraceProtocolCommands
     return {
       write: transport.send(wire.encode(entry.id, method, encoded, state.key)).pipe(

@@ -20,10 +20,11 @@ import * as Option from "effect/Option"
 import * as PlatformError from "effect/PlatformError"
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import type * as CommandLine from "effect/process/CommandLine"
+import * as Queue from "effect/Queue"
 import * as Random from "effect/Random"
 import * as Redacted from "effect/Redacted"
 import * as Schedule from "effect/Schedule"
-import type * as Scope from "effect/Scope"
+import * as Scope from "effect/Scope"
 import * as Sink from "effect/Sink"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
@@ -50,6 +51,7 @@ import * as Launch from "../src/internal/launch.ts"
 import * as LaunchOptions from "../src/internal/launchOptions.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as WebKitAutomation from "../src/internal/webkitAutomation.ts"
+import * as Protocol from "../src/protocol/Protocol.ts"
 import * as SocketConnector from "../src/protocol/SocketConnector.ts"
 import * as Transport from "../src/protocol/Transport.ts"
 import type * as UserContext from "../src/UserContext.ts"
@@ -290,6 +292,177 @@ const onPlatform = (platform: NodeJS.Platform) => <A, E, R>(effect: Effect.Effec
         Object.defineProperty(process, "platform", descriptor)
       })
   )
+
+/** The launch's `Timeout`, saying which command went unanswered. */
+const assertUnanswered = (exit: Exit.Exit<unknown, unknown>, method: string) => {
+  const error = Exit.findErrorOption(exit)
+  assert(Option.isSome(error) && Deadline.isTimeout(error.value), inspect(exit))
+  assert.strictEqual(error.value.operation, "Browser.launch")
+  assert.include(error.value.message, method)
+}
+
+/**
+ * A browser that answers each command with `results`' entry for its method, `{}` otherwise, after `delay`
+ * milliseconds, and never answers `unanswered`.
+ */
+const scriptedBrowser = Effect.fnUntraced(function*(options: {
+  readonly frame?: ((id: number, result: unknown) => unknown) | undefined
+  readonly results: Record<string, unknown>
+  readonly delay: number
+  readonly unanswered?: string | undefined
+}) {
+  const replies = yield* Queue.make<string>()
+  const sent: Array<string> = []
+  const answered: Array<string> = []
+  const transport: Transport.Transport = {
+    send: (text) => {
+      const { id, method } = JSON.parse(text) as { id: number; method: string }
+      sent.push(method)
+      if (method === options.unanswered) return Effect.void
+      const result = options.results[method] ?? {}
+      const reply = JSON.stringify(options.frame === undefined ? { id, result } : options.frame(id, result))
+      return BrowserClock.live.sleep(options.delay).pipe(
+        Effect.andThen(Effect.sync(() => {
+          answered.push(method)
+          Queue.offerUnsafe(replies, reply)
+        })),
+        Effect.forkDetach,
+        Effect.asVoid
+      )
+    },
+    messages: Stream.fromQueue(replies),
+    closed: Effect.never
+  }
+  return { transport, sent, answered }
+})
+
+const cdpResults = {
+  "Browser.getVersion": {
+    protocolVersion: "1.3",
+    product: "Chrome/1.0",
+    revision: "@0",
+    userAgent: "Chrome/1.0",
+    jsVersion: "1.0"
+  },
+  "Target.getBrowserContexts": { browserContextIds: [] }
+}
+
+const bidiResults = {
+  "session.new": {
+    sessionId: "session",
+    capabilities: {
+      acceptInsecureCerts: false,
+      browserName: "firefox",
+      browserVersion: "1.0",
+      platformName: "linux",
+      setWindowRect: false,
+      userAgent: "Firefox/1.0"
+    }
+  },
+  "session.subscribe": { subscription: "subscription" },
+  "browsingContext.getTree": { contexts: [] }
+}
+
+describe("A launch's handshake", () => {
+  const backends = [
+    {
+      name: "CDP",
+      connect: (transport: Transport.Transport, ownership: "launched" | "attached") =>
+        CdpAdapter.connect(transport, { sink: () => Effect.void, ownership }),
+      browser: { results: cdpResults },
+      command: "Browser.getVersion"
+    },
+    {
+      name: "BiDi",
+      connect: (transport: Transport.Transport, ownership: "launched" | "attached") =>
+        BidiAdapter.connect(transport, { sink: () => Effect.void, ownership }),
+      browser: {
+        results: bidiResults,
+        frame: (id: number, result: unknown) => ({ type: "success", id, result })
+      },
+      command: "session.new"
+    }
+  ]
+  const launching = (deadline: "5 seconds" | "300 millis") => <A, E, R>(connect: Effect.Effect<A, E, R>) =>
+    Effect.flatMap(Operation.record, (record) => Launch.bound(record, connect)).pipe(
+      Operation.named("Browser.launch"),
+      Deadline.within(deadline),
+      Protocol.withCommandTimeout("5 millis")
+    )
+
+  // Without `Launch.bound`, whose timer can end the launch before the handshake goes on past the ignored command
+  it.live("CDP: names the unanswered context lookup even though a refused lookup is optional", () =>
+    Effect.gen(function*() {
+      const method = "Target.getBrowserContexts"
+      const browser = yield* scriptedBrowser({ results: cdpResults, delay: 0, unanswered: method })
+      const exit = yield* CdpAdapter.connect(browser.transport, {
+        ownership: "launched",
+        sink: () => Effect.void
+      }).pipe(
+        Operation.named("Browser.launch"),
+        Deadline.within("300 millis"),
+        Protocol.withCommandTimeout("5 millis"),
+        Effect.scoped,
+        Effect.exit
+      )
+      assertUnanswered(exit, method)
+      assert.strictEqual(browser.sent.at(-1), method, browser.sent.join(" "))
+    }))
+
+  for (const backend of backends) {
+    it.live(`${backend.name}: waits for a reply past the command timeout, until the launch's deadline`, () =>
+      Effect.gen(function*() {
+        const browser = yield* scriptedBrowser({ ...backend.browser, delay: 30 })
+        yield* launching("5 seconds")(backend.connect(browser.transport, "launched"))
+        assert.include(browser.answered, backend.command)
+      }).pipe(Effect.scoped))
+
+    it.live(`${backend.name}: fails with the launch's Timeout, naming the command never answered`, () =>
+      Effect.gen(function*() {
+        const browser = yield* scriptedBrowser({ ...backend.browser, delay: 0, unanswered: backend.command })
+        const exit = yield* launching("300 millis")(backend.connect(browser.transport, "launched")).pipe(
+          Effect.scoped,
+          Effect.exit
+        )
+        assertUnanswered(exit, backend.command)
+      }))
+
+    it.live(`${backend.name}: an attach ends at the command timeout`, () =>
+      Effect.gen(function*() {
+        const browser = yield* scriptedBrowser({ ...backend.browser, delay: 0, unanswered: backend.command })
+        const error = yield* backend.connect(browser.transport, "attached").pipe(
+          Protocol.withCommandTimeout("5 millis"),
+          Effect.scoped,
+          Effect.flip
+        )
+        assert(error._tag === "BrowserError" && error.reason._tag === "ConnectionFailed", String(error))
+        assert.include(error.reason.hint, "got no reply within 5ms")
+      }))
+  }
+
+  it.live("BiDi: the commands that close a launched browser are waited for after the launch's deadline", () =>
+    Effect.gen(function*() {
+      const browser = yield* scriptedBrowser({
+        results: bidiResults,
+        frame: (id, result) => ({ type: "success", id, result }),
+        delay: 50
+      })
+      const scope = yield* Scope.make()
+      yield* Effect.flatMap(Operation.record, (record) =>
+        Launch.bound(
+          record,
+          BidiAdapter.connect(browser.transport, {
+            sink: () => Effect.void,
+            ownership: "launched",
+            exited: BrowserClock.live.sleep(200).pipe(Effect.as(ChildProcessSpawner.ExitCode(0)))
+          })
+        )).pipe(Operation.named("Browser.launch"), Deadline.within("300 millis"), Scope.provide(scope))
+      yield* BrowserClock.live.sleep(350)
+      yield* Scope.close(scope, Exit.void)
+      assert.includeMembers(browser.sent, ["browser.close", "session.end"], browser.sent.join(" "))
+      assert.includeMembers(browser.answered, ["browser.close", "session.end"])
+    }))
+})
 
 describe("launch default-context cleanup", () => {
   for (const interrupt of [false, true]) {
@@ -3429,6 +3602,10 @@ describe("WebKit launcher", () => {
         readonly held: boolean
         readonly silentSession?: boolean | undefined
         readonly completeHandshake?: boolean | undefined
+        /** Each of the completed handshake's replies comes this long after its command. */
+        readonly replyAfterMillis?: number | undefined
+        /** Which command the browser leaves unanswered, claiming the first window or hiding the anchor. */
+        readonly unanswered?: "claim" | "hide" | undefined
         readonly closeHandshake?:
           | "before session reply"
           | "before automation target"
@@ -3452,7 +3629,11 @@ describe("WebKit launcher", () => {
       },
       connect: Effect.Effect<void, never, Scope.Scope> = Effect.void,
       timeout = "200 millis",
-      around: <A, E, R>(start: Effect.Effect<A, E, R>) => Effect.Effect<unknown, E, R> = (start) => start
+      around: <A, E, R>(
+        start: Effect.Effect<A, E, R>
+      ) => Effect.Effect<unknown, E | Browser.BrowserError | Deadline.Timeout, R> = (
+        start
+      ) => start
     ) {
       const fs = yield* FileSystem.FileSystem
       const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-test-" })
@@ -3637,8 +3818,10 @@ describe("WebKit launcher", () => {
                     [[1n, "Automation", "", "", false], [2n, "WebPage", "", "", false]]
                   ]))
                 }
+                if (step === 3 && spawnBehavior.unanswered === "claim") return Effect.never
                 if (step >= 2 && step <= 4) {
                   return Deferred.await(commands[step - 2]!).pipe(
+                    Effect.delay(spawnBehavior.replyAfterMillis ?? 0),
                     Effect.map((id) =>
                       frame("SendMessageToFrontend", "(tts)", [
                         1n,
@@ -3661,7 +3844,9 @@ describe("WebKit launcher", () => {
                   ]))
                 }
                 if (step === 6) {
+                  if (spawnBehavior.unanswered === "hide") return Effect.never
                   return Deferred.await(commands[3]!).pipe(
+                    Effect.delay(spawnBehavior.replyAfterMillis ?? 0),
                     Effect.map((id) =>
                       frame("SendMessageToFrontend", "(tts)", [
                         1n,
@@ -3741,6 +3926,55 @@ describe("WebKit launcher", () => {
       )
       return { exit, ports, stopped, stoppedOnSuccess, connected, closed, written, setupTargets }
     })
+
+    /** A launch as `Browser.launch` runs it, under a command timeout shorter than the fake browser takes to reply. */
+    const asLaunch = (deadline: "5 seconds" | "300 millis") => <A, E, R>(start: Effect.Effect<A, E, R>) =>
+      Effect.flatMap(Operation.record, (record) => Launch.bound(record, start)).pipe(
+        Operation.named("Browser.launch"),
+        Deadline.within(deadline),
+        Protocol.withCommandTimeout("5 millis"),
+        Effect.catchTag("InvalidInput", Effect.die)
+      )
+
+    it.effect("waits for a session reply past the command timeout, until the launch's deadline", () =>
+      Effect.gen(function*() {
+        const result = yield* scriptedLaunch(
+          () => ({ held: true, completeHandshake: true, replyAfterMillis: 30 }),
+          undefined,
+          "5 seconds",
+          asLaunch("5 seconds")
+        )
+        assert(Exit.isSuccess(result.exit), inspect(result.exit))
+      }))
+
+    it.effect("fails with the launch's Timeout, naming the command its browser never answered", () =>
+      Effect.gen(function*() {
+        const result = yield* scriptedLaunch(
+          () => ({ held: true, completeHandshake: true, unanswered: "claim" }),
+          undefined,
+          "5 seconds",
+          asLaunch("300 millis")
+        )
+        assertUnanswered(result.exit, "Automation.createBrowsingContext")
+      }))
+
+    // Without `Launch.bound`, whose timer can end the launch before it goes on past the ignored command
+    it.effect("times out when hiding the anchor uses up the launch deadline", () =>
+      Effect.gen(function*() {
+        const result = yield* scriptedLaunch(
+          () => ({ held: true, completeHandshake: true, unanswered: "hide" }),
+          undefined,
+          "5 seconds",
+          (start) =>
+            start.pipe(
+              Operation.named("Browser.launch"),
+              Deadline.within("300 millis"),
+              Protocol.withCommandTimeout("5 millis"),
+              Effect.catchTag("InvalidInput", Effect.die)
+            )
+        )
+        assertUnanswered(result.exit, "Automation.hideWindowOfBrowsingContext")
+      }))
 
     for (const stage of ["before session reply", "before automation target", "before anchor announcement"] as const) {
       it.effect(`reports socket loss ${stage} instead of waiting for the startup deadline`, () =>
