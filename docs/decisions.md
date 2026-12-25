@@ -367,19 +367,23 @@ still open, and when the browser refused the close.
 A scope releases its pages and removes its contexts one after another, so their budgets added up. Once one stops
 with its target still open for want of an answer, its budget out or its command without a reply, the scope's later
 releases and removals start and hand their waits on, to a finalizer the scope got before the first of them, which runs
-after all of them and waits for those at once, each under full budgets from then. A browser that answers nothing keeps
-the close about two budgets for its pages, and three for its contexts (the first removal, then the others' removals and
+after all of them and waits for those at once. A page handed on gets a full budget from then; a context handed on keeps
+the budgets of its own cleanup's steps, each from when that step starts. A browser that answers nothing keeps the close
+about two budgets for its pages, and three for its contexts with pages (the first removal, then the others' removals and
 the closes of the pages they leave open), however many the scope holds. A context the library creates has its
 finalizers, those of its settings, its removal, its certificate proxy, and its download folder, in a scope of its own,
 which one finalizer of the creator's scope closes. Handing on the wait hands on that whole close, so the folder and
-proxy still go only after the context's own removal has ended or used up its wait.
+proxy still go only after the context's own removal has ended or used up its wait. The finalizer is added once the
+browser has made the context, so what a program adds to the scope while the context is being made, such as a page of
+another context or a finalizer of its own, is released before the context is removed.
 
 - **Why.** A browser stopped with its connection open made a scope's close wait a whole budget for each page, and two
   for each context, each finding out again. A healthy page or context after a hung one is still waited for, and the
   scope is not closed until each has ended or had its full budgets. A refused command is an answer, so it changes
   nothing, and a healthy browser's scope closes in the same order as ever. Past the first target left open, a
-  finalizer the program added between two of them may run before the later one has ended; the commands are still sent
-  in order, so it never finds an earlier one closed.
+  finalizer the program added between two of them may run before the later one has ended. The cleanups still start in
+  order, though their commands may not be sent in order (a context's settings are reset before its removal), so a
+  program's finalizer never finds a context or page created before it already closed.
 - **Rejected:** one budget for the whole scope, which a hung page or context would use up, leaving the healthy ones
   after it unwaited for; closing everything at once, which would end a page before a program's own cleanup between
   two had used it; always waiting at the end, which would take one budget less, but let such a cleanup run on a healthy

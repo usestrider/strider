@@ -639,8 +639,10 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
     })
 
   /**
-   * Sets up a context. One Strider creates has a scope of its own, which the caller's closes (`Model.holdContext`);
-   * one it recovers, and a launch's default, add their finalizers to the caller's scope as they are.
+   * Sets up a context. One Strider creates has a scope of its own, which the caller's closes (`Model.holdContext`),
+   * from a finalizer added once the browser has made the context, so what the caller adds to its scope while it is
+   * being made is released before the context is removed. One it recovers, and a launch's default, add their
+   * finalizers to the caller's scope as they are.
    */
   const setupContext = (
     options?: UserContext.Options,
@@ -657,15 +659,15 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
       ? setUp(options, mode)
       : Effect.gen(function*() {
         const ownerScope = yield* Effect.scope
-        const { gaveUp, scope } = yield* model.holdContext(ownerScope)
-        return yield* setUp(options, mode, { ownerScope, gaveUp }).pipe(Scope.provide(scope))
+        const { scope, ...held } = yield* model.holdContext(ownerScope)
+        return yield* setUp(options, mode, { ...held, ownerScope }).pipe(Scope.provide(scope))
       })
 
   /** `setupContext`, adding its finalizers to the scope it runs in. */
   const setUp = (
     options: UserContext.Options | undefined,
     mode: Parameters<typeof setupContext>[1],
-    held?: { readonly ownerScope: Scope.Scope; readonly gaveUp: () => void }
+    held?: { readonly ownerScope: Scope.Scope; readonly acquired: Effect.Effect<void>; readonly gaveUp: () => void }
   ): Effect.Effect<UserContext.UserContext, UserContext.UserContextError | Deadline.Timeout, Scope.Scope> => {
     const operation = mode === undefined || !("context" in mode)
       ? "Browser.newContext"
@@ -971,6 +973,10 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
                 else contexts.delete(entry.id)
               }))
             )
+      ).pipe(
+        // With the acquisition, so the context never exists without what removes it
+        Effect.tap(() => held?.acquired ?? Effect.void),
+        Effect.uninterruptible
       )
       // A context this scope created is removed with it, which closes the pages it released in it
       if (mode === undefined || !("context" in mode)) {

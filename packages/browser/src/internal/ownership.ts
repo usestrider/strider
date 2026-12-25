@@ -19,13 +19,18 @@
  * A scope releases its pages and removes its contexts one after another, so a browser that answers nothing would cost
  * each its whole budget. Once one stops with its target still open for want of an answer, its budget out or its
  * command without a reply, the scope's later ones start and hand their waits on, to a finalizer the scope got before
- * the first of them (`closesIn`), which so runs after all of them and waits for those at once, each under full budgets
- * from then. One that comes once that finalizer has started waits alone.
+ * the first of them (`closesIn`), which so runs after all of them and waits for those at once. A page handed on gets a
+ * full budget from then; a context handed on keeps the budgets of its own cleanup's steps, each from when that step
+ * starts. One that comes once that finalizer has started waits alone. Past the first handed on, the cleanups start in
+ * order, though their commands may not be sent in order, and a finalizer the program added never finds a context or
+ * page created before it already closed.
  *
  * A context a scope creates has more to clean up than its removal: its settings, its certificate proxy, and its
  * download folder, which go after the removal. They are added to a scope of the context's own (`holdContext`), which
  * one finalizer of the creator's scope closes, so they keep their order and their waits however the wait for the whole
- * is handed on. The removal, or the close of a page it left open, says when it has given up.
+ * is handed on. That finalizer is added when the browser has made the context, not when setup starts, so what the
+ * program adds to the creator's scope while the context is being made is released before the context is removed. The
+ * removal, or the close of a page it left open, says when it has given up.
  */
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
@@ -71,13 +76,17 @@ export interface Ownership {
    */
   readonly release: (page: Model.PageEntry, by?: Scope.Scope) => Effect.Effect<void>
   /**
-   * A scope for the finalizers of a context `scope` creates, which `scope` closes with its own exit, in its place
-   * among `scope`'s finalizers. `scope` waits for it, or, once a release or a removal of `scope`'s has given up,
-   * waits for it with the others at the end. `gaveUp` is for the context's removal to call.
+   * A scope for the finalizers of a context `scope` creates. `acquired` adds the finalizer that closes it, with
+   * `scope`'s exit, in `scope`'s place for the context: to run in the same uninterruptible step as the context's
+   * acquisition. `scope` waits for it, or, once a release or a removal of `scope`'s has given up, waits for it with the
+   * others at the end. Until `acquired`, as when setup fails before the context exists, `scope` closes it as any fork
+   * of its own, from where setup started. `gaveUp` is for the context's removal to call.
    */
-  readonly holdContext: (
-    scope: Scope.Scope
-  ) => Effect.Effect<{ readonly scope: Scope.Closeable; readonly gaveUp: () => void }>
+  readonly holdContext: (scope: Scope.Scope) => Effect.Effect<{
+    readonly scope: Scope.Closeable
+    readonly acquired: Effect.Effect<void>
+    readonly gaveUp: () => void
+  }>
   /**
    * Removes a context its creator's scope released, unless it already ended, and waits for its end, which follows
    * its pages', under the default budget. Calls `gaveUp` once the removal, or the close of a page it left open, stops
@@ -314,7 +323,7 @@ export const make = Effect.fnUntraced(function*() {
       // Done once the context's scope has closed, or its removal has given up
       const moved = yield* Deferred.make<void>()
       // Added after the fork, so it runs before the fork's own finalizer, which then finds the scope closed
-      yield* Scope.addFinalizerExit(
+      const acquired = Scope.addFinalizerExit(
         scope,
         Effect.fnUntraced(function*(exit) {
           // In a fiber of its own, which carries on with what follows the removal once its wait is handed on
@@ -329,6 +338,7 @@ export const make = Effect.fnUntraced(function*() {
       )
       return {
         scope: held,
+        acquired,
         gaveUp: () => {
           shared.gaveUp = true
           Deferred.doneUnsafe(moved, Effect.void)
