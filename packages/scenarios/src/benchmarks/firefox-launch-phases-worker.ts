@@ -5,12 +5,7 @@
 import type * as SocketModule from "effect/socket/Socket"
 import type { Marks, WireMessage } from "./firefox-launch-phases.ts"
 
-const [library, origin, executablePath, prefs] = process.argv.slice(2) as [
-  "strider" | "playwright",
-  string,
-  string,
-  string
-]
+const [library, origin, executablePath] = process.argv.slice(2) as ["strider" | "playwright", string, string]
 
 interface Attempt {
   readonly marks: Marks
@@ -60,10 +55,7 @@ const strider = async (): Promise<() => Promise<string>> => {
       return socket
     })
   ).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
-  const layer = Firefox.layer({ executablePath, prefs: JSON.parse(prefs) }).pipe(
-    Layer.provide(sockets),
-    Layer.provideMerge(NodeServices.layer)
-  )
+  const layer = Firefox.layer({ executablePath }).pipe(Layer.provide(sockets), Layer.provideMerge(NodeServices.layer))
 
   return async () => {
     const runtime = ManagedRuntime.make(layer)
