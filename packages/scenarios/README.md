@@ -83,14 +83,16 @@ pnpm scenarios:report --output packages/scenarios/RESULTS.md --context packages/
 
 To set a run beside an earlier commit's, pass that commit's saved measurements with `--baseline`, one file a
 browser. The report then has a **Before and after** table: each scenario's gap to Playwright at both commits, as the
-geometric mean of the paired Strider / Playwright ratios with its 95% interval, Playwright's own drift, scenarios at
-only one commit, and failures at either. A scenario is behind Playwright when the whole interval is above +10%, and
-inconclusive when only its middle is. It has regressed when its interval lies wholly above the baseline's in two
-runs, one with the commits in each order: pass both measurements of the second with `--swapped`. The checked-in
+geometric mean of the paired Strider / Playwright ratios with its 95% interval, the change between the two,
+Playwright's own drift, scenarios at only one commit, and failures at either. A scenario is behind Playwright when the
+whole interval is above +10%, and inconclusive when only its middle is. The change is the new commit's ratio over the
+baseline's, with Welch's 95% interval on the logs of the paired ratios. A scenario has regressed when that interval is
+wholly above zero in two runs, one with the commits in each order: pass both measurements of the second with
+`--swapped`. The checked-in
 report's inputs come from the [hosted comparison](BENCHMARKS.md#hosted-comparison-with-playwright-at-two-commits):
 
 ```sh
-pnpm scenarios:report --output packages/scenarios/RESULTS.md --context packages/scenarios/report-context.json --baseline /absolute/evidence/chromium/base.json --baseline /absolute/evidence/firefox/base.json --swapped /absolute/evidence/firefox-swapped/base.json --swapped /absolute/evidence/firefox-swapped/head.json /absolute/evidence/chromium/head.json /absolute/evidence/firefox/head.json
+pnpm scenarios:report --output packages/scenarios/RESULTS.md --context packages/scenarios/report-context.json --baseline /absolute/evidence/chromium/base.json --baseline /absolute/evidence/firefox/base.json --swapped /absolute/evidence/chromium-swapped/base.json --swapped /absolute/evidence/chromium-swapped/head.json --swapped /absolute/evidence/firefox-swapped/base.json --swapped /absolute/evidence/firefox-swapped/head.json /absolute/evidence/chromium/head.json /absolute/evidence/firefox/head.json
 ```
 
 `report-context.json` preserves the reviewed correctness observations for the source commit named in that file.
@@ -101,7 +103,7 @@ Do not attach the existing observations to new measurements.
 To verify regeneration, write a second copy and compare it byte for byte:
 
 ```sh
-pnpm scenarios:report --output /absolute/evidence/regenerated.md --context packages/scenarios/report-context.json --baseline /absolute/evidence/chromium/base.json --baseline /absolute/evidence/firefox/base.json --swapped /absolute/evidence/firefox-swapped/base.json --swapped /absolute/evidence/firefox-swapped/head.json /absolute/evidence/chromium/measurements.json /absolute/evidence/firefox/measurements.json
+pnpm scenarios:report --output /absolute/evidence/regenerated.md --context packages/scenarios/report-context.json --baseline /absolute/evidence/chromium/base.json --baseline /absolute/evidence/firefox/base.json --swapped /absolute/evidence/chromium-swapped/base.json --swapped /absolute/evidence/chromium-swapped/head.json --swapped /absolute/evidence/firefox-swapped/base.json --swapped /absolute/evidence/firefox-swapped/head.json /absolute/evidence/chromium/head.json /absolute/evidence/firefox/head.json
 cmp packages/scenarios/RESULTS.md /absolute/evidence/regenerated.md
 ```
 

@@ -756,8 +756,10 @@ with each ref's exit and duration, and `comparison-summary.md`, which the job su
 
 The checked-in [RESULTS.md](RESULTS.md) is generated from each ref's `measurements.json` by `pnpm scenarios:report`
 with `--baseline`, as [the scenario instructions](README.md#regenerating-the-combined-report) describe. Base always
-runs first, so a difference between the two halves can come from their order. Before calling a scenario regressed,
-dispatch that browser again with `base` and `head` exchanged and pass both halves with `--swapped`.
+runs first, so a difference between the two halves can come from their order. A scenario has regressed when the
+change in its gap to Playwright, the new commit's paired ratio over the old one's with Welch's 95% interval on the
+logs, is wholly above zero in both orders. Before calling it that, dispatch that browser again with `base` and `head`
+exchanged and pass both halves with `--swapped`. Two gap intervals that overlap don't rule a regression out.
 
 ### Hosted repeatability, 2026-11-09
 

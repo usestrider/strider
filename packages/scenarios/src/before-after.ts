@@ -2,7 +2,7 @@
  * The combined report's before and after: each scenario's gap to Playwright at a baseline commit and now, with the
  * 95% interval of the paired Strider / Playwright ratio. Kept apart from `report.ts`, which the harness loads.
  */
-import { pairedInterval } from "./benchmarks/paired.ts"
+import { pairedInterval, tCritical } from "./benchmarks/paired.ts"
 import { gap, type Measurements } from "./report.ts"
 
 type Result = Measurements["scenarios"][number]
@@ -25,17 +25,35 @@ const interval = (result: Result | undefined) => {
     result.samples.filter((sample) => sample.library === library)
       .toSorted((a, b) => a.repetition - b.repetition)
       .map((sample) => sample.ms)
-  return pairedInterval(times("strider"), times("playwright"))
+  const [strider, playwright] = [times("strider"), times("playwright")]
+  const found = pairedInterval(strider, playwright)
+  const variance = strider.reduce((sum, ms, i) => sum + Math.log(ms / playwright[i]! / found.ratio) ** 2, 0) /
+    (found.pairs - 1)
+  return { ...found, variance }
 }
 type Interval = ReturnType<typeof interval>
 
 const percent = (ratio: number) => gap(ratio, 1)
+const bounds = (found: { ratio: number; low: number; high: number }) =>
+  `${percent(found.ratio)} [${percent(found.low)}, ${percent(found.high)}]`
 const text = (result: Result | undefined, found: Interval) =>
-  found === undefined
-    ? result !== undefined && failed(result) ? "incomplete" : "–"
-    : `${percent(found.ratio)} [${percent(found.low)}, ${percent(found.high)}]`
+  found === undefined ? result !== undefined && failed(result) ? "incomplete" : "–" : bounds(found)
 
-const higher = (now: Interval, before: Interval) => now !== undefined && before !== undefined && now.low > before.high
+/** Main's gap ratio over the baseline's, with Welch's 95% interval on the logs of each commit's paired ratios */
+const change = (now: Interval, before: Interval) => {
+  if (now === undefined || before === undefined) return undefined
+  const difference = Math.log(now.ratio) - Math.log(before.ratio)
+  const [a, b] = [now.variance, before.variance]
+  const se = Math.sqrt(a / now.pairs + b / before.pairs)
+  // Welch–Satterthwaite; without any variance there is no interval to widen
+  const df = se === 0
+    ? 1
+    : se ** 4 / ((a / now.pairs) ** 2 / (now.pairs - 1) + (b / before.pairs) ** 2 / (before.pairs - 1))
+  const margin = tCritical(df) * se
+  return { ratio: Math.exp(difference), low: Math.exp(difference - margin), high: Math.exp(difference + margin) }
+}
+
+const grew = (now: Interval, before: Interval) => (change(now, before)?.low ?? 0) > 1
 
 const failures = (m: Measurements) =>
   m.scenarios.flatMap((result) =>
@@ -81,11 +99,12 @@ export const beforeAfter = (runs: {
       if (before === undefined) statuses.push("main only")
       if (after === undefined) statuses.push("baseline only")
       if (a !== undefined && a.ratio > behind) statuses.push(a.low > behind ? "behind" : "inconclusive")
-      if (higher(a, b)) {
+      const moved = change(a, b)
+      if (grew(a, b)) {
         statuses.push(
           swappedMain === undefined || swappedBaseline === undefined
             ? "higher, one order only"
-            : higher(interval(nowAgain!.get(name)), interval(thenAgain!.get(name)))
+            : grew(interval(nowAgain!.get(name)), interval(thenAgain!.get(name)))
             ? "regressed"
             : "not confirmed swapped"
         )
@@ -99,7 +118,7 @@ export const beforeAfter = (runs: {
       rows.push(
         `| ${engine(main)} | ${(after ?? before)!.scenario.title}${changed ? " †" : ""} | ${text(before, b)} | ${
           text(after, a)
-        } | ${drift} | ${statuses.join("; ") || "–"} |`
+        } | ${moved === undefined ? "–" : bounds(moved)} | ${drift} | ${statuses.join("; ") || "–"} |`
       )
     }
     listed.push(...failures(baseline), ...failures(main))
@@ -110,9 +129,9 @@ export const beforeAfter = (runs: {
     "",
     `Baseline ${commits(runs.baseline)} against main ${
       commits(runs.main)
-    }, each running its own harness. For each browser both ran on one hosted runner, the baseline first. A gap is the geometric mean of the paired Strider / Playwright ratios, minus one, with its two-sided 95% Student t interval. Drift is Playwright's own time on main over its time at the baseline, p50 / p90.`,
+    }, each running its own harness. For each browser both ran on one hosted runner, the baseline first. A gap is the geometric mean of the paired Strider / Playwright ratios, minus one, with its two-sided 95% Student t interval. Change is main's Strider / Playwright ratio over the baseline's, minus one, with Welch's 95% interval on the logs of the paired ratios. Drift is Playwright's own time on main over its time at the baseline, p50 / p90.`,
     "",
-    `**behind**: the interval on main lies wholly above +10%. **inconclusive**: only its middle does, so it isn't a pass. **regressed**: the interval on main lies wholly above the baseline's, also with the two commits run in the opposite order; **not confirmed swapped** and **higher, one order only** are not regressions.`,
+    `**behind**: the interval on main lies wholly above +10%. **inconclusive**: only its middle does, so it isn't a pass. **regressed**: the change's interval lies wholly above zero, also with the two commits run in the opposite order; **not confirmed swapped** and **higher, one order only** are not regressions.`,
     "",
     ...(runs.swapped === undefined || runs.swapped.length === 0 ? [] : [
       `Run a second time in the opposite order: ${[...new Set(runs.swapped.map(engine))].join(", ")}.`,
@@ -120,8 +139,8 @@ export const beforeAfter = (runs: {
     ]),
     "† The scenario's program differs between the two commits, so its change includes the program's.",
     "",
-    "| Browser | Scenario | Baseline gap | Main gap | Playwright drift | Status |",
-    "|---|---|---:|---:|---:|---|",
+    "| Browser | Scenario | Baseline gap | Main gap | Change | Playwright drift | Status |",
+    "|---|---|---:|---:|---:|---:|---|",
     ...rows,
     "",
     "### Failures at either commit",

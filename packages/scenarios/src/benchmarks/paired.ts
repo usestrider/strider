@@ -13,7 +13,12 @@ export const pairedInterval = (head: ReadonlyArray<number>, base: ReadonlyArray<
   const logs = head.map((n, i) => Math.log(n / base[i]!))
   const mean = logs.reduce((a, b) => a + b, 0) / logs.length
   const se = Math.sqrt(logs.reduce((a, b) => a + (b - mean) ** 2, 0) / (logs.length - 1) / logs.length)
-  // Conservative table: round degrees of freedom down, including the large-sample tail.
+  const t = tCritical(logs.length - 1)
+  return { ratio: Math.exp(mean), low: Math.exp(mean - t * se), high: Math.exp(mean + t * se), pairs: logs.length }
+}
+
+/** Two-sided 95% Student t critical value, conservative: degrees of freedom round down to the table's. */
+export const tCritical = (degreesOfFreedom: number) => {
   const table = [
     [1, 12.707],
     [2, 4.303],
@@ -31,6 +36,5 @@ export const pairedInterval = (head: ReadonlyArray<number>, base: ReadonlyArray<
     [60, 2.001],
     [120, 1.98]
   ]
-  const t = table.findLast(([df]) => df! <= logs.length - 1)![1]!
-  return { ratio: Math.exp(mean), low: Math.exp(mean - t * se), high: Math.exp(mean + t * se), pairs: logs.length }
+  return table.findLast(([df]) => df! <= degreesOfFreedom)![1]!
 }
