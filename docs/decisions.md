@@ -1729,7 +1729,7 @@ session state most callers don't use; leaving `args: ["--no-startup-window"]` as
 flag with no stated trade; and deferring Strider's attach work on the startup page, which recovered nothing and
 would have dropped that page's early events.
 
-## Owned Chromium and Firefox attempt graceful close before termination
+## An owned Chromium, or a Firefox on a kept profile, is asked to close before termination
 
 A successfully connected, owned Chromium launch, or Firefox launch on a `userDataDir`, sends its protocol's close
 command (CDP's Browser.close, BiDi's browser.close, before session.end, which it ends itself) while the protocol
@@ -1767,14 +1767,15 @@ transport loss and cannot supply its exit code or signal.
 
 Closing the scope of a layer that connected to a running browser disconnects from it and never closes it, while
 `browser.close` ends the browser for every client, attached or launched: CDP's Browser.close, BiDi's browser.close,
-then a wait for a launched browser's exit, or else the connection's end. On a launched browser it is the layer's own
-graceful close run early, so the release then has nothing left to do. An attached browser is often someone else's,
-such as a developer's Chrome or a shared remote browser, so ending it as a side effect of a scope closing would
-surprise its other clients; closing it is an action the program asks for. Closing attached browsers on release was
-rejected for that reason, and a `close` that only disconnects an attached browser, as Playwright's does for
-`connectOverCDP`, was rejected because disconnecting is already what the scope does. Stock WebKit's inspector and
-Automation protocols have no command that ends the browser, so its capability table lists `browser.close` as
-unsupported rather than `close` doing nothing there.
+then a wait for a launched browser's exit, or else the connection's end. On a launched browser it is the close the
+layer would send as its scope closes, run early, or, for a Firefox on a temporary profile, the quit the layer skips
+for a signal; either way the release then has nothing left to do. An attached browser is often someone else's, such
+as a developer's Chrome or a shared remote browser, so ending it as a side effect of a scope closing would surprise
+its other clients; closing it is an action the program asks for. Closing attached browsers on release was rejected
+for that reason, and a `close` that only disconnects an attached browser, as Playwright's does for `connectOverCDP`,
+was rejected because disconnecting is already what the scope does. Stock WebKit's inspector and Automation protocols
+have no command that ends the browser, so its capability table lists `browser.close` as unsupported rather than
+`close` doing nothing there.
 
 ## Declarations belong to the connection that made them
 

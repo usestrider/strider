@@ -123,11 +123,11 @@ export interface LaunchOptions extends Browser.LaunchOptions {
  * **Details**
  *
  * The browser gets a temporary profile, created before it starts and deleted after it exits, unless `userDataDir` names
- * one you own. Once `Firefox.layer` connects to the browser it launched, closing the layer's scope ends it and waits up
- * to five seconds for the process to exit. On a temporary profile, which nothing is kept from, Strider sends SIGTERM at
- * once. On a `userDataDir`, it asks Firefox to quit, so the profile is saved, and sends SIGTERM only if Firefox is
- * still running after the five seconds. SIGKILL follows five seconds after SIGTERM, so a hung browser can take roughly
- * ten seconds to stop, plus process-group cleanup. If startup fails after spawning the browser, cleanup uses signals.
+ * one you own. Once `Firefox.layer` connects to the browser it launched, closing the layer's scope ends it. On a
+ * temporary profile, which nothing is kept from, Strider sends SIGTERM at once. On a `userDataDir`, it asks Firefox to
+ * quit, so the profile is saved. Either way, if Firefox is still running five seconds later, Strider sends SIGTERM,
+ * again on a temporary profile, and SIGKILL five seconds after that, so a hung browser can take roughly ten seconds to
+ * stop, plus process-group cleanup. If startup fails after spawning the browser, cleanup uses signals.
  *
  * For Firefox to quit by itself on a temporary profile too, run `browser.close` on the `Browser` service before the
  * layer closes.
