@@ -444,10 +444,10 @@ const childFrameOf = Effect.fnUntraced(function*(state: State, node: Adapter.Nod
     Automation.resolveChildFrameHandle({ browsingContextHandle: handle, frameHandle, ...by })
       .pipe(Protocol.on(process.automation), Effect.map(({ result }) => result), answered)
   let child = yield* resolveChild({ nodeHandle })
-  // Automation finds an iframe's or a frame's frame by its element, and an object's only by its place among the
-  // window's frames
+  // Automation finds an iframe's or a frame's frame by its element, and an object's or embed's only by its place
+  // among the window's frames
   if (Option.isNone(child) || child.value === mainFrameHandle) {
-    const ordinal = yield* objectFrameOrdinal(state, node)
+    const ordinal = yield* heldFrameOrdinal(state, node)
     if (ordinal !== undefined) child = yield* resolveChild({ ordinal })
   }
   // An element that holds no frame, or one whose document hasn't loaded yet; the main frame's handle is
@@ -460,17 +460,32 @@ const childFrameOf = Effect.fnUntraced(function*(state: State, node: Adapter.Nod
   return Option.some(matched.value.id)
 })
 
-/** Where an `object`'s window is among its window's frames: `undefined` for another element, or one not there. */
-const objectFrameOrdinal = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
+/**
+ * Where the window an `object` or `embed` holds is among its window's frames: `undefined` for another element, or one
+ * that holds none. An `embed` gives no window of its own, so it is the one whose `frameElement` it is, which only a
+ * window of the same site says: where none does and one can't be read, the `embed` may hold it, and this fails.
+ */
+const heldFrameOrdinal = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
   const document = yield* documentOf(state, node.document)
   const target = yield* targetOf(document.frame.page)
   const { result } = yield* Runtime.callFunctionOn({
     objectId: node.binding as Runtime.RemoteObjectId,
-    functionDeclaration: "function() { const held = this instanceof HTMLObjectElement ? this.contentWindow : null; " +
-      "for (let i = 0; held !== null && i < window.length && i < 1000; i++) if (window[i] === held) return i; " +
-      "return -1 }",
+    functionDeclaration: "function() { const object = this instanceof HTMLObjectElement; " +
+      "if (!object && !(this instanceof HTMLEmbedElement)) return -1; " +
+      "const held = object ? this.contentWindow : undefined; let unread = false; " +
+      "for (let i = 0; held !== null && i < window.length && i < 1000; i++) { " +
+      "if (object) { if (window[i] === held) return i; continue } " +
+      "let element; try { element = window[i].frameElement } catch {} " +
+      "if (element === this) return i; if (element === undefined) unread = true } " +
+      "return unread ? -2 : -1 }",
     returnByValue: true
   }).pipe(Protocol.on(target.session), Effect.mapError(Kit.protocolError))
+  if (result.value === -2) {
+    return yield* Effect.fail(Kit.unsupported(
+      "frames.contentFrame",
+      "stock WebKit can't say which frame an embed holds when it shows another site's document"
+    ))
+  }
   return typeof result.value === "number" && result.value >= 0 ? result.value : undefined
 })
 

@@ -5,6 +5,7 @@
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Input from "../../bidi-protocol/Input.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
 import type * as Protocol from "../../protocol/Protocol.ts"
@@ -593,7 +594,10 @@ export const setFilesError =
     return Kit.protocolError(error)
   }
 
-/** An iframe's window proxy names its browsing context, which is the frame. */
+/**
+ * An iframe's window proxy names its browsing context, which is the frame. An `object` or `embed` may give no window,
+ * so its frame is the child whose container the browser says is that element.
+ */
 export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
   const document = yield* documentOf(state, node.document)
   const reply = yield* Kit.protocol(state.send(Script.callFunction({
@@ -606,5 +610,37 @@ export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adap
     reportingGone(state, document.navigable.page, document.navigable === document.navigable.page, node.document)
   )
   const context = reply.type === "success" && reply.result.type === "window" ? reply.result.value.context : undefined
-  return Option.fromUndefinedOr(navigableOf(state, context)?.id)
+  if (context !== undefined) return Option.fromUndefinedOr(navigableOf(state, context)?.id)
+  const named = yield* Kit.protocol(state.send(Script.callFunction({
+    functionDeclaration: "(element) => element.localName",
+    target: { context: document.navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
+    arguments: [{ sharedId: node.binding as Script.SharedId }],
+    awaitPromise: false,
+    resultOwnership: "none"
+  }))).pipe(
+    reportingGone(state, document.navigable.page, document.navigable === document.navigable.page, node.document)
+  )
+  const holds = named.type === "success" && named.result.type === "string" &&
+    (named.result.value === "object" || named.result.value === "embed")
+  return holds ? yield* containedFrame(state, document.navigable, node) : Option.none<L1Target.NavigableId>()
+})
+
+/** The child of `parent` that `node` holds, by locating each child's container. */
+const containedFrame = Effect.fnUntraced(function*(
+  state: State,
+  parent: NavigableEntry,
+  node: Adapter.NodeBinding
+) {
+  for (const child of Array.from(parent.children)) {
+    const located = yield* Kit.protocol(state.send(BrowsingContext.locateNodes({
+      context: parent.bidi,
+      locator: { type: "context", value: { context: child.bidi } }
+    }))).pipe(
+      Effect.map((reply) => reply.nodes[0]?.sharedId),
+      // A child that has gone since holds nothing
+      Effect.orElseSucceed(() => undefined)
+    )
+    if (located === node.binding) return Option.some(child.id)
+  }
+  return Option.none<L1Target.NavigableId>()
 })

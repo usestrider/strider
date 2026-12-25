@@ -1082,7 +1082,8 @@ export const conformance = (backend: Backend) =>
           Effect.gen(function*() {
             const world = yield* setup(backend)
             const { page } = yield* newPage(world)
-            const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+            const fixture = (origin: string, html: string) =>
+              `${origin}/fixture?html=${encodeURIComponent(html)}`
             const child = (name: string) =>
               `<body data-name="${name}"><script>top.postMessage('${name}', '*')</script></body>`
             const cases = [
@@ -1116,7 +1117,8 @@ export const conformance = (backend: Backend) =>
               })
             yield* run(`() => window.got.length === ${cases.length}`).pipe(
               Effect.filterOrFail(
-                (result) => result._tag === "Value" && json(result.value) === true,
+                (result) =>
+                  result._tag === "Value" && json(result.value) === true,
                 () => "a child document did not load"
               ),
               Effect.retry({ times: 50, schedule: Schedule.spaced("100 millis") })
@@ -1157,8 +1159,7 @@ export const conformance = (backend: Backend) =>
           Effect.gen(function*() {
             const world = yield* setup(backend)
             const { page } = yield* newPage(world)
-            const fixture = (origin: string, html: string) =>
-              `${origin}/fixture?html=${encodeURIComponent(html)}`
+            const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
             const child = (name: string) =>
               `<!doctype html><body style="margin:0" data-name="${name}"><button style="position:absolute;left:0;top:0;width:100%;height:100%" onmouseenter="parent.postMessage('${name}:enter', '*')" onmouseleave="parent.postMessage('${name}:leave', '*')">${name}</button><script>parent.postMessage('${name}:loaded', '*')</script></body>`
             const iframe = (id: string, left: number, name: string) =>
@@ -1795,8 +1796,7 @@ export const conformance = (backend: Backend) =>
               result: "value",
               userActivation: false
             }).pipe(Effect.forkChild)
-            const opened = yield* world.facts.when("ObligationOpened", (fact) =>
-              fact.subject._tag === "Prompt")
+            const opened = yield* world.facts.when("ObligationOpened", (fact) => fact.subject._tag === "Prompt")
             // A backend that can't say a dialog's kind says it's unknown, with no default text
             assert.deepInclude(
               opened.subject,

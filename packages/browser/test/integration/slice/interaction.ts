@@ -32,6 +32,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import * as Result from "effect/Result"
 import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as fs from "node:fs"
@@ -4376,7 +4377,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         `<style>html,body{margin:0}${field}{display:block;width:100vw;height:100vh}</style><${field} id="field"></${field}>
         <script>
           const field = document.getElementById("field")
-          const report = () => top.postMessage({ name: "${documentName}", value: field.value, focused: document.activeElement === field }, "*")
+          const report = () => top.postMessage({ name: "${documentName}", value: field.value, focused: document.activeElement === field, selected: field.selectionEnd - field.selectionStart }, "*")
           field.onfocus = field.oninput = report
           addEventListener("message", (event) => {
             if (event.data.name !== "${documentName}") return
@@ -4406,7 +4407,23 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
 
       const readFields = (page: Page.Page) =>
         page.evaluateInMainWorld(() =>
-          (window as unknown as { fields: Record<string, { value: string; focused: boolean }> }).fields
+          (window as unknown as { fields: Record<string, { value: string; focused: boolean; selected: number }> })
+            .fields
+        )
+
+      // What a document reports arrives after the call that changed it, across sites
+      const whenShown = (
+        page: Page.Page,
+        documentName: string,
+        holds: (field: { value: string; focused: boolean; selected: number }) => boolean
+      ) =>
+        readFields(page).pipe(
+          Effect.filterOrFail(
+            (fields) => fields[documentName] !== undefined && holds(fields[documentName]),
+            (fields) => `${documentName} reports ${JSON.stringify(fields[documentName])}`
+          ),
+          Effect.map((fields) => fields[documentName]!.value),
+          Effect.retry({ times: 50, schedule: Schedule.spaced("100 millis") })
         )
 
       // Focuses the field a frame element shows: a gesture, since stock WebKit gives a cross-site frame's script no
@@ -4414,16 +4431,14 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       const focusShown = Effect.fnUntraced(function*(page: Page.Page, documentName: string, locator: Locator.Locator) {
         if (name === "Firefox") {
           yield* page.evaluateInMainWorld(
-            (documentName) => (window as unknown as { send: (name: string, action: string) => void }).send(documentName, "focus"),
+            (documentName) =>
+              (window as unknown as { send: (name: string, action: string) => void }).send(documentName, "focus"),
             documentName
           )
         } else {
           yield* locator.click()
         }
-        yield* readFields(page).pipe(
-          Effect.filterOrFail((fields) => fields[documentName]?.focused === true, () => `${documentName} has no focus`),
-          Effect.retry({ times: 50, schedule: Schedule.spaced("100 millis") })
-        )
+        yield* whenShown(page, documentName, (field) => field.focused)
       })
 
       it.effect(
@@ -4450,14 +4465,15 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               yield* focusShown(page, documentName, page.locator(`#${documentName}`))
               assert.strictEqual(yield* page.evaluateInMainWorld(() => document.activeElement?.id), documentName)
               yield* page.keyboard.insertText("x")
-              inserted[documentName] = (yield* readFields(page))[documentName]!.value
+              inserted[documentName] = yield* whenShown(page, documentName, (field) => field.value !== "")
               yield* page.evaluateInMainWorld(
                 (documentName) =>
                   (window as unknown as { send: (name: string, action: string) => void }).send(documentName, "select"),
                 documentName
               )
+              yield* whenShown(page, documentName, (field) => field.selected > 0)
               yield* page.keyboard.insertText("\n")
-              replaced[documentName] = (yield* readFields(page))[documentName]!.value
+              replaced[documentName] = yield* whenShown(page, documentName, (field) => field.selected === 0)
             }
             assert.deepStrictEqual(inserted, Object.fromEntries(cases.map(([, documentName]) => [documentName, "x"])))
             // What a line break leaves of a selected value is the browser's, so the iframe's field says what it is
@@ -4476,14 +4492,17 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           Effect.scoped(Effect.gen(function*() {
             const { origin, crossSite } = yield* site
             const page = yield* newPage
-            const child = fixtureUrl(origin, shown("object", "nested", fixtureUrl(crossSite, shownField("input", "nested"))))
+            const child = fixtureUrl(
+              origin,
+              shown("object", "nested", fixtureUrl(crossSite, shownField("input", "nested")))
+            )
             yield* page.goto(fixtureUrl(origin, `${report}<iframe id="outer" src="${child}"></iframe>`), {
               waitUntil: "load"
             })
             yield* focusShown(page, "nested", page.frame(page.locator("#outer")).locator("#nested"))
             assert.strictEqual(yield* page.evaluateInMainWorld(() => document.activeElement?.id), "outer")
             yield* page.keyboard.insertText("x")
-            assert.strictEqual((yield* readFields(page)).nested!.value, "x")
+            assert.strictEqual(yield* whenShown(page, "nested", (field) => field.value !== ""), "x")
           })),
         timeout
       )
@@ -4502,6 +4521,35 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             yield* page.locator("#empty").focus()
             assert.strictEqual(yield* page.evaluateInMainWorld(() => document.activeElement?.id), "empty")
             yield* page.keyboard.insertText("x")
+          })),
+        timeout
+      )
+
+      // An `embed` gives no window of its own, so a browser that names a frame only by its window can't tell an empty
+      // one from one showing another site's document
+      it.effect(
+        "says why where the focused embed's frame can't be told and no child frame has the focus",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const page = yield* newPage
+            const child = fixtureUrl(crossSite, shownField("input", "other"))
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `${report}<embed id="empty" tabindex="0" type="image/gif" src="data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="><iframe src="${child}"></iframe>`
+              ),
+              { waitUntil: "load" }
+            )
+            yield* page.locator("#empty").focus()
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.activeElement?.id), "empty")
+            const exit = yield* Effect.result(page.keyboard.insertText("x"))
+            if (yield* fullySupports("frames.contentFrame")) assert(Result.isSuccess(exit))
+            else {
+              assert(Result.isFailure(exit))
+              assert.include(String(exit.failure), "no child frame says it has the focus")
+            }
+            assert.strictEqual((yield* readFields(page)).other?.value ?? "", "")
           })),
         timeout
       )
