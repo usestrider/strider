@@ -14,6 +14,7 @@ import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import * as Result from "effect/Result"
 import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
@@ -1077,6 +1078,84 @@ export const conformance = (backend: Backend) =>
             yield* clicked.pipe(Effect.retry({ times: 30, schedule: Schedule.spaced("100 millis") }))
           }), timeout)
 
+        it.effect("names the frame an object or embed element holds", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            const { page } = yield* newPage(world)
+            const fixture = (origin: string, html: string) =>
+              `${origin}/fixture?html=${encodeURIComponent(html)}`
+            const child = (name: string) =>
+              `<body data-name="${name}"><script>top.postMessage('${name}', '*')</script></body>`
+            const cases = [
+              ["object", "sameObject", world.site.origin],
+              ["object", "crossObject", world.site.crossSite],
+              ["embed", "sameEmbed", world.site.origin],
+              ["embed", "crossEmbed", world.site.crossSite]
+            ] as const
+            const elements = cases.map(([tag, name, from]) => {
+              const attribute = tag === "object" ? "data" : "src"
+              return `<${tag} id="${name}" type="text/html" ${attribute}="${fixture(from, child(name))}">${
+                tag === "object" ? "</object>" : ""
+              }`
+            }).join("")
+            yield* goto(
+              world,
+              page,
+              fixture(
+                world.site.origin,
+                `<script>window.got = []; addEventListener('message', (e) => got.push(e.data))</script>${elements}<object id="empty"></object>`
+              )
+            )
+            const realm = yield* mainRealm(world, page)
+            const run = (functionDeclaration: string) =>
+              world.adapter.evaluate(realm, {
+                functionDeclaration,
+                arguments: [],
+                awaitPromise: false,
+                result: "value",
+                userActivation: false
+              })
+            yield* run(`() => window.got.length === ${cases.length}`).pipe(
+              Effect.filterOrFail(
+                (result) =>
+                  result._tag === "Value" && json(result.value) === true,
+                () => "a child document did not load"
+              ),
+              Effect.retry({ times: 50, schedule: Schedule.spaced("100 millis") })
+            )
+            const contentFrame = Effect.fnUntraced(function*(id: string) {
+              const element = yield* run(`() => document.getElementById('${id}')`)
+              assert(element._tag === "Value" && element.value.type === "node" && element.value.node !== undefined)
+              return yield* world.adapter.contentFrame(element.value.node)
+            })
+            if (!(yield* supports(world, "frames.contentFrame"))) return
+            const capability = (yield* SubscriptionRef.get(world.adapter.capabilities)).entries.find((entry) =>
+              entry.name === "frames.contentFrame"
+            )?.status
+            for (const [, name] of cases) {
+              const exit = yield* Effect.result(contentFrame(name))
+              if (Result.isFailure(exit)) {
+                // A backend that names some frames only may refuse another site's embed, and says so
+                assert.strictEqual(capability, "partial", String(exit.failure))
+                assert.strictEqual(name, "crossEmbed", String(exit.failure))
+                assert.deepInclude(exit.failure.reason, { _tag: "Unsupported", capability: "frames.contentFrame" })
+                continue
+              }
+              assert(Option.isSome(exit.success), `${name} holds a frame`)
+              const held = yield* mainRealm(world, exit.success.value)
+              const shown = yield* world.adapter.evaluate(held, {
+                functionDeclaration: "() => document.body.dataset.name",
+                arguments: [],
+                awaitPromise: false,
+                result: "value",
+                userActivation: false
+              })
+              assert.deepStrictEqual(shown, { _tag: "Value", value: { type: "string", value: name } })
+            }
+            // An object that shows no document holds no frame
+            assert.deepStrictEqual(yield* contentFrame("empty"), Option.none())
+          }), timeout)
+
         // The pointer crossing a cross-site frame's edge, either way or straight into another, updates both sides: the
         // document it leaves sees it leave, the one it enters sees it enter, and the parent's hover follows it to the
         // iframe element
@@ -1084,8 +1163,7 @@ export const conformance = (backend: Backend) =>
           Effect.gen(function*() {
             const world = yield* setup(backend)
             const { page } = yield* newPage(world)
-            const fixture = (origin: string, html: string) =>
-              `${origin}/fixture?html=${encodeURIComponent(html)}`
+            const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
             const child = (name: string) =>
               `<!doctype html><body style="margin:0" data-name="${name}"><button style="position:absolute;left:0;top:0;width:100%;height:100%" onmouseenter="parent.postMessage('${name}:enter', '*')" onmouseleave="parent.postMessage('${name}:leave', '*')">${name}</button><script>parent.postMessage('${name}:loaded', '*')</script></body>`
             const iframe = (id: string, left: number, name: string) =>
@@ -1722,8 +1800,7 @@ export const conformance = (backend: Backend) =>
               result: "value",
               userActivation: false
             }).pipe(Effect.forkChild)
-            const opened = yield* world.facts.when("ObligationOpened", (fact) =>
-              fact.subject._tag === "Prompt")
+            const opened = yield* world.facts.when("ObligationOpened", (fact) => fact.subject._tag === "Prompt")
             // A backend that can't say a dialog's kind says it's unknown, with no default text
             assert.deepInclude(
               opened.subject,

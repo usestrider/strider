@@ -490,6 +490,7 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     ]],
     "frames.contentFrame": ["partial", [
       "found through Automation, by its document",
+      "an embed that shows another site's document, and an object or embed in a shadow root, is refused: stock WebKit names no frame for it, so keyboard.insertText goes to the child frame that says it has the focus",
       "an iframe that keeps another window's prototypes, such as one created in an iframe's document and adopted, is refused: stock WebKit's Automation makes no node handle for it",
       "an iframe that isn't an instanceof the page's current global Node is refused, as every iframe is while a page's replacement doesn't recognize elements or Node is removed: Automation makes a node handle only for an instance of the page's current Node"
     ]]

@@ -572,6 +572,7 @@ export type Request =
    * that arrives after this arms no watch for it.
    */
   | { readonly op: "insertionRead"; readonly watch: string }
+  | { readonly op: "hasFocus" }
   | { readonly op: "read"; readonly steps: ReadonlyArray<Step>; readonly read: Read }
   /**
    * The one match, named by the first of the queries a person would write that finds only it in this document:
@@ -863,8 +864,9 @@ export const Response = Schema.Union([
    */
   Schema.TaggedStruct("Inserted", { inserted: Schema.Boolean, declined: Schema.Boolean }),
   Schema.TaggedStruct("Insertion", { nothing: Schema.Boolean }),
-  /** The focused element is the `index`th of the document's frames, in the order a `"iframe, frame"` query finds them. */
-  Schema.TaggedStruct("InFrame", { index: Schema.Number }),
+  /** The focused element shows a document: the `index`th element, from 0, that a `selector` query finds. */
+  Schema.TaggedStruct("InFrame", { selector: Schema.String, index: Schema.Number }),
+  Schema.TaggedStruct("HasFocus", { focused: Schema.Boolean }),
   Schema.TaggedStruct("FillGuard", {
     blocked: Schema.NullOr(Schema.String),
     unsafe: Schema.Boolean,
@@ -6728,11 +6730,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       return guard.blocked !== null
     }
     if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
-    if (isHTML(active, "iframe") || isHTML(active, "frame")) {
-      return {
-        _tag: "InFrame",
-        index: resolve([{ _tag: "Css", selector: "iframe, frame" }], undefined).indexOf(active)
-      }
+    // An `object` or `embed` can show a document too, which takes the text as an iframe's does
+    const selector = "iframe, frame, object, embed"
+    if (isHTML(active, "iframe") || isHTML(active, "frame") || isHTML(active, "object") || isHTML(active, "embed")) {
+      return { _tag: "InFrame", selector, index: resolve([{ _tag: "Css", selector }], undefined).indexOf(active) }
     }
     if (beforeInput && active !== null) {
       const event = new InputEvent("beforeinput", {
@@ -9424,6 +9425,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           return JSON.stringify(insert(request.text, request.beforeInput, request.fill === true) satisfies Response)
         case "insertionRead":
           return JSON.stringify(insertionRead(request.watch) satisfies Response)
+        case "hasFocus":
+          return JSON.stringify({ _tag: "HasFocus", focused: dom.hasFocus(document) } satisfies Response)
         case "disarm": {
           const guarded = disarm(request.guard)
           return JSON.stringify(
