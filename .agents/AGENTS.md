@@ -208,7 +208,11 @@ Run the full integration suite on CI, not on a shared machine: push the branch a
 `gh workflow run integration.yml --ref <branch>` (add `-f macos=false` when nothing macOS-specific changed), then follow
 it with `gh run watch`. Each branch runs on its own, so branches validate side by side, and the Linux jobs take about
 twenty minutes. On a machine others use, run only what a change needs locally: `pnpm all`, and the integration files or
-cases it touches. The full suite's timing and five-second deadlines make two suites on one machine fail each other.
+cases it touches. The full suite's timing and tight internal deadlines make two suites on one machine fail each other.
+Both integration Vitest configs (`vitest.integration.config.ts` and `vitest.integration.macos.config.ts`) set
+`testTimeout: 60_000` (above Strider's 30-second default operation budget, matching `@usestrider/vitest`'s guidance) so
+slow CI starts do not trip Vitest's 5-second default before Strider's own `Deadline.Timeout` fires; keep explicit
+internal `Deadline.within(...)` bounds short and tight in the library and tests rather than loosening them.
 
 An integration case costs a page, and on stock WebKit a context costs a browser process, so the suites grow by
 rules, not combinations. Write a case for each rule the code has, run on every backend, and a cross-product of

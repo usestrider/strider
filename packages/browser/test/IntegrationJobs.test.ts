@@ -17,6 +17,7 @@ describe("Linux integration jobs", () => {
       for (const job of [...integrationJobs, undefined]) {
         const config = integrationConfig(group, job)
         assert.strictEqual(config.test.fileParallelism, false)
+        assert.strictEqual(config.test.testTimeout, 60_000)
         const reporters = config.test.reporters
         assert.strictEqual(reporters[0], "default")
         const reporter = reporters[1]
