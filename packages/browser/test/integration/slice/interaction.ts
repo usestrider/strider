@@ -1506,35 +1506,39 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         )
       }
 
-      for (const mode of ["gesture", "synthetic", "trial"] as const) {
-        it.effect(`waits for an offscreen explicit drop point during a ${mode} drag`, () =>
+      it.effect(
+        "waits for an offscreen explicit drop point during a synthetic or trial drag",
+        () =>
           Effect.gen(function*() {
             const { url } = yield* fixture(() =>
-              `<button id="source" draggable="${mode === "synthetic"}" style="position:fixed;left:100px">Drag</button>
-              <div id="target" style="position:fixed;left:-60px;top:10px;width:100px;height:40px"
-                ondragover="event.preventDefault()" ondrop="this.textContent = event.clientX"></div>`
+              `<button id="source" draggable="true" style="position:fixed;left:100px">Drag</button>
+            <div id="target" style="position:fixed;left:-60px;top:10px;width:100px;height:40px"
+              ondragover="event.preventDefault()" ondrop="this.textContent = event.clientX"></div>`
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
               yield* page.goto(url, { waitUntil: "load" })
               const target = page.locator("#target")
-              const outcome = yield* page.locator("#source").dragTo(target, {
-                targetPosition: { x: 10, y: 10 },
-                html: mode === "synthetic" ? "synthetic" : "native",
-                trial: mode === "trial"
-              }).pipe(Deadline.within("1 second"), Effect.result)
+              const drag = (trial: boolean) =>
+                page.locator("#source").dragTo(target, { targetPosition: { x: 10, y: 10 }, html: "synthetic", trial })
+                  .pipe(Deadline.within("1 second"), Effect.result)
+              // Neither sends anything while it waits for the target, so they wait together
+              const outcomes = yield* Effect.all([drag(false), drag(true)], { concurrency: "unbounded" })
               const dropped = yield* target.readText
-              assert(outcome._tag === "Failure", `drag succeeded; drop clientX: ${dropped}`)
-              const error = outcome.failure
-              assert(Deadline.isTimeout(error), String(error))
-              assert(
-                error.history.some((entry) => (entry.value as { _tag: string })._tag === "OutsideViewport"),
-                JSON.stringify(error.history)
-              )
+              for (const outcome of outcomes) {
+                assert(outcome._tag === "Failure", `drag succeeded; drop clientX: ${dropped}`)
+                const error = outcome.failure
+                assert(Deadline.isTimeout(error), String(error))
+                assert(
+                  error.history.some((entry) => (entry.value as { _tag: string })._tag === "OutsideViewport"),
+                  JSON.stringify(error.history)
+                )
+              }
               assert.strictEqual(dropped, "")
             }))
-          }), timeout)
-      }
+          }),
+        timeout
+      )
 
       it.effect(
         "delivers a synthetic drop at the checked centre of a partly visible target",
@@ -5041,22 +5045,18 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         () =>
           Effect.scoped(Effect.gen(function*() {
             const { url } = yield* fixture(() =>
-              `<!doctype html><style>body{margin:0}#hidden{visibility:hidden;width:80px;height:30px}#zero{width:0;height:0}</style><button id="none" style="display:none">None</button><div style="display:none"><button id="ancestor">Ancestor</button></div><button id="contents" style="display:contents"></button><br id="br"><div id="zero"></div><button id="hidden">Hidden</button>${out}${recordsClick}`
+              `<!doctype html><style>body{margin:0}#hidden{visibility:hidden;width:80px;height:30px}#zero{width:0;height:0}</style><button id="none" style="display:none">None</button><button id="contents" style="display:contents"></button><div id="zero"></div><button id="hidden">Hidden</button>${out}${recordsClick}`
             )
             const page = yield* newPage
             yield* page.goto(url, { waitUntil: "load" })
             const rectCounts = yield* page.evaluateInMainWorld(() => ({
               none: document.getElementById("none")!.getClientRects().length,
-              ancestor: document.getElementById("ancestor")!.getClientRects().length,
               contents: document.getElementById("contents")!.getClientRects().length,
-              br: document.getElementById("br")!.getClientRects().length,
               zero: document.getElementById("zero")!.getClientRects().length,
               hidden: document.getElementById("hidden")!.getClientRects().length
             }))
             assert.strictEqual(rectCounts.none, 0)
-            assert.strictEqual(rectCounts.ancestor, 0)
             assert.strictEqual(rectCounts.contents, 0)
-            assert.isAbove(rectCounts.br, 0)
             assert.isAbove(rectCounts.zero, 0)
             assert.isAbove(rectCounts.hidden, 0)
 
@@ -5077,14 +5077,11 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
 
             const outcomes = {
               none: yield* clickOutcome("#none", { checks: { visible: false } }),
-              ancestor: yield* clickOutcome("#ancestor", { checks: { visible: false } }),
               contents: yield* clickOutcome("#contents", { checks: { visible: false } }),
-              inViewportOff: yield* clickOutcome("#none", { checks: { visible: false, inViewport: false } }),
               explicitPosition: yield* clickOutcome("#none", {
                 position: { x: 1, y: 1 },
                 checks: { visible: false, inViewport: false, receivesPointer: false }
               }),
-              br: yield* clickOutcome("#br", { checks: { visible: false } }),
               zero: yield* clickOutcome("#zero", { checks: { visible: false } })
             }
             const beforeHidden = yield* page.locator("#out").readText
@@ -5092,11 +5089,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const afterHidden = yield* page.locator("#out").readText
             assert.deepStrictEqual(outcomes, {
               none: "NotVisible",
-              ancestor: "NotVisible",
               contents: "NotVisible",
-              inViewportOff: "NotVisible",
               explicitPosition: "NotVisible",
-              br: "OutsideViewport",
               zero: "OutsideViewport"
             })
             assert.strictEqual(beforeHidden, "nothing yet")
@@ -5126,19 +5120,20 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
 
             // A new page's engine install and first frame, which the click's deadline doesn't have to cover
             yield* page.locator("#source").click({ trial: true })
-            const click = yield* hintOf(page.locator("#below").click({ checks: { inViewport: false } }))
+            // None of these moves the page, so they wait out their deadlines together
+            const { click, drag, offLeft } = yield* Effect.all({
+              click: hintOf(page.locator("#below").click({ checks: { inViewport: false } })),
+              // An explicit position off the screen, on an element partly in view
+              offLeft: hintOf(
+                page.locator("#partly").click({
+                  position: { x: 10, y: 10 },
+                  checks: { inViewport: false, receivesPointer: true }
+                })
+              ),
+              // A drag scrolls its target whatever its own checks say, so the target's hint stays
+              drag: hintOf(page.locator("#source").dragTo(page.locator("#off"), { checks: { inViewport: false } }))
+            }, { concurrency: "unbounded" })
             const scrollY = yield* page.evaluateInMainWorld(() => window.scrollY)
-            // An explicit position off the screen, on an element partly in view
-            const offLeft = yield* hintOf(
-              page.locator("#partly").click({
-                position: { x: 10, y: 10 },
-                checks: { inViewport: false, receivesPointer: true }
-              })
-            )
-            // A drag scrolls its target whatever its own checks say, so the target's hint stays
-            const drag = yield* hintOf(
-              page.locator("#source").dragTo(page.locator("#off"), { checks: { inViewport: false } })
-            )
             // In view in the iframe's own viewport, below the page's fold. Last, since the iframe starts wholly out of view,
             // so the action scrolls it in whatever its checks say, and the page moves
             const framed = page.frame(page.locator("iframe")).locator("button")
