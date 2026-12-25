@@ -1,6 +1,7 @@
 /**
- * Visibility inside a frame: an element is hidden when the iframe that embeds its document is, whatever the
- * element's own document computes, same-origin or cross-site.
+ * Visibility and inertness inside a frame: an element is hidden when the iframe that embeds its document is, whatever
+ * the element's own document computes, and inert to an action when that iframe is inert or outside the topmost modal
+ * dialog, same-origin or cross-site.
  */
 import { assert } from "@effect/vitest"
 import { AriaPattern, Deadline, Expect, Locator } from "@usestrider/browser"
@@ -658,7 +659,7 @@ export const frameVisibility = <R>(
       }
     }).pipe(Effect.scoped))
 
-  it.effect("refuses a fill inside an inert iframe as inert, cross-site and nested too", () =>
+  it.effect("refuses actions inside an inert iframe as inert, cross-site and nested too", () =>
     Effect.gen(function*() {
       const { crossSite, origin } = yield* site
       const page = yield* newPage
@@ -671,26 +672,51 @@ export const frameVisibility = <R>(
             `<div id="wrapper" inert><iframe id="cross" src="${fixtureUrl(crossSite, "<input>")}"></iframe></div>`,
             `<iframe id="outer" inert src="${
               fixtureUrl(origin, `<iframe id="inner" src="${fixtureUrl(crossSite, "<input>")}"></iframe>`)
+            }"></iframe>`,
+            `<iframe id="modal" inert src="${
+              fixtureUrl(origin, `<dialog id="d"><input></dialog><script>d.showModal()</script>`)
+            }"></iframe>`,
+            `<div id="source" draggable="true">drag</div>`,
+            `<iframe id="actions" inert src="${
+              fixtureUrl(origin, `${counter("Inert")}<div id="target">drop</div>`)
             }"></iframe>`
           ].join("")
         ),
         { waitUntil: "load" }
       )
       const framed = (id: string) => page.frame(page.locator(`#${id}`))
-      for (
-        const [name, frame, by] of [
-          ["same", framed("same"), "iframe#same"],
-          ["cross", framed("cross"), "div#wrapper"],
-          ["nested", framed("outer").frame(framed("outer").locator("#inner")), "iframe#outer"]
-        ] as const
-      ) {
-        const input = frame.locator("input")
-        const error = yield* input.fill("typed").pipe(Deadline.within("1 second"), Effect.flip)
-        const reason = lastReason(error)
-        assert.strictEqual(reason._tag, "Inert", `${name}: ${JSON.stringify(reason)}`)
-        assert.include(reason.by, by, name)
-        assert.strictEqual(yield* input.readValue, "", name)
-      }
+      const fills = [
+        ["same", framed("same"), "iframe#same"],
+        ["cross", framed("cross"), "div#wrapper"],
+        ["nested", framed("outer").frame(framed("outer").locator("#inner")), "iframe#outer"],
+        ["modal", framed("modal"), "iframe#modal"]
+      ] as const
+      const actions = framed("actions")
+      // Each waits out its deadline, so they wait it out together
+      yield* Effect.all([
+        Effect.forEach(fills, ([name, frame, by]) =>
+          Effect.gen(function*() {
+            const input = frame.locator("input")
+            const error = yield* input.fill("typed").pipe(Deadline.within("1 second"), Effect.flip)
+            const reason = lastReason(error)
+            assert.strictEqual(reason._tag, "Inert", `${name}: ${JSON.stringify(reason)}`)
+            assert.include(reason.by, by, name)
+            assert.strictEqual(yield* input.readValue, "", name)
+          }), { concurrency: "unbounded", discard: true }),
+        Effect.forEach([actions.locator("button"), page.anyFrame.locator("button")], (button) =>
+          Effect.gen(function*() {
+            const error = yield* button.click().pipe(Deadline.within("1 second"), Effect.flip)
+            assert.strictEqual(lastReason(error)._tag, "Inert", String(error))
+          }), { concurrency: "unbounded", discard: true }),
+        Effect.gen(function*() {
+          const error = yield* page.locator("#source").dragTo(actions.locator("#target"), { html: "synthetic" }).pipe(
+            Deadline.within("1 second"),
+            Effect.flip
+          )
+          assert.strictEqual(lastReason(error)._tag, "Inert", String(error))
+        })
+      ], { concurrency: "unbounded", discard: true })
+      assert.strictEqual(yield* actions.locator("#count").readText, "0")
     }).pipe(Effect.scoped))
 
   it.effect("leaves focus to the browser for a fill with notInert off inside an inert iframe", () =>
@@ -711,22 +737,6 @@ export const frameVisibility = <R>(
         assert.include(error.message, "the focus on the element")
         assert.strictEqual(yield* input.readValue, "")
       }
-    }).pipe(Effect.scoped))
-
-  it.effect("reports a click and a search across frames into an inert iframe as inert", () =>
-    Effect.gen(function*() {
-      const { origin } = yield* site
-      const page = yield* newPage
-      yield* page.goto(
-        fixtureUrl(origin, `<iframe inert src="${fixtureUrl(origin, counter("Inert"))}"></iframe>`),
-        { waitUntil: "load" }
-      )
-      const frame = page.frame(page.locator("iframe"))
-      for (const button of [frame.locator("button"), page.anyFrame.locator("button")]) {
-        const error = yield* button.click().pipe(Deadline.within("1 second"), Effect.flip)
-        assert.strictEqual(lastReason(error)._tag, "Inert", String(error))
-      }
-      assert.strictEqual(yield* frame.locator("#count").readText, "0")
     }).pipe(Effect.scoped))
 
   it.effect("refuses a fill in an iframe outside the topmost modal dialog, and fills one inside it", () =>
@@ -751,45 +761,6 @@ export const frameVisibility = <R>(
       const inside = page.frame(page.locator("#inside")).locator("input")
       yield* inside.fill("typed").pipe(Deadline.within("3 seconds"))
       assert.strictEqual(yield* inside.readValue, "typed")
-    }).pipe(Effect.scoped))
-
-  it.effect("refuses a fill in a modal dialog opened inside an inert iframe", () =>
-    Effect.gen(function*() {
-      const { origin } = yield* site
-      const page = yield* newPage
-      yield* page.goto(
-        fixtureUrl(
-          origin,
-          `<iframe id="inert" inert src="${
-            fixtureUrl(origin, `<dialog id="d"><input></dialog><script>d.showModal()</script>`)
-          }"></iframe>`
-        ),
-        { waitUntil: "load" }
-      )
-      const input = page.frame(page.locator("#inert")).locator("input")
-      const error = yield* input.fill("typed").pipe(Deadline.within("1 second"), Effect.flip)
-      assert.strictEqual(lastReason(error)._tag, "Inert", String(error))
-      assert.strictEqual(yield* input.readValue, "")
-    }).pipe(Effect.scoped))
-
-  it.effect("refuses a drag onto an element in an inert iframe", () =>
-    Effect.gen(function*() {
-      const { origin } = yield* site
-      const page = yield* newPage
-      yield* page.goto(
-        fixtureUrl(
-          origin,
-          `<div id="source" draggable="true">drag</div>
-<iframe id="inert" inert src="${fixtureUrl(origin, `<div id="target">drop</div>`)}"></iframe>`
-        ),
-        { waitUntil: "load" }
-      )
-      const target = page.frame(page.locator("#inert")).locator("#target")
-      const error = yield* page.locator("#source").dragTo(target, { html: "synthetic" }).pipe(
-        Deadline.within("1 second"),
-        Effect.flip
-      )
-      assert.strictEqual(lastReason(error)._tag, "Inert", String(error))
     }).pipe(Effect.scoped))
 
   it.effect("wakes a waiting fill promptly once the embedding page stops making the iframe inert", () =>
@@ -942,6 +913,21 @@ export const frameVisibility = <R>(
       assert.strictEqual(lastReason(error)._tag, "BlockedByModal", String(error))
       assert.isTrue(yield* input.isEnabled)
       assert.strictEqual(yield* input.readValue, "")
+    }).pipe(Effect.scoped))
+
+  it.effect("fills a design-mode paragraph in a frame whose input has the focus", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      const child =
+        `<input><p>old</p><script>document.designMode = "on"; document.querySelector("input").focus()</script>`
+      yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(origin, child)}"></iframe>`), {
+        waitUntil: "load"
+      })
+      const paragraph = page.frame(page.locator("iframe")).locator("p")
+      // The applying call blurs the input and returns, and the next check routes into the frame again
+      yield* paragraph.fill("new").pipe(Deadline.within("3 seconds"))
+      assert.strictEqual(yield* paragraph.readText, "new")
     }).pipe(Effect.scoped))
 
   it.effect("rechecks the iframe when a focus handler delays applying a fill until a modal opens", () =>
