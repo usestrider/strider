@@ -887,11 +887,13 @@ export interface Model {
     page: Target.NavigableId,
     options: Adapter.ClosePage
   ) => Effect.Effect<Fiber.Fiber<void, Adapter.AdapterError>>
+  /** A scope for a created context's finalizers, which its creator's scope closes (`ownership.ts`). */
+  readonly holdContext: Ownership.Ownership["holdContext"]
   /**
    * Removes a context its creator's scope released, and waits for its end, after its pages', under the default
    * budget.
    */
-  readonly remove: (context: ContextEntry) => Effect.Effect<void>
+  readonly remove: Ownership.Ownership["remove"]
   readonly removedWith: (context: ContextEntry, scope: Scope.Scope, removes: () => boolean) => void
   /** Runs a page's cleanup, waiting for it unless the page is closing and may hold its answer (`ownership.ts`). */
   readonly inPage: Ownership.Ownership["inPage"]
@@ -1012,6 +1014,7 @@ export const make = Effect.fnUntraced(function*() {
         release,
         closesIn: ownership.closesIn,
         closeApart: ownership.closeApart,
+        holdContext: ownership.holdContext,
         remove: ownership.remove,
         removedWith: ownership.removedWith,
         inPage: ownership.inPage,

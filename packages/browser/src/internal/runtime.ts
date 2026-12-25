@@ -1480,6 +1480,31 @@ const stepsRequireVisibleFrame = (steps: ReadonlyArray<Engine.Step>): boolean =>
   return required
 }
 
+/** Whether `steps` can't match in an iframe with no box, which exposes nothing to a role query. */
+const stepsRequireBox = (steps: ReadonlyArray<Engine.Step>): boolean => {
+  let required = false
+  for (const step of steps) {
+    switch (step._tag) {
+      case "Role":
+        if (!step.includeHidden) required = true
+        break
+      case "Filter":
+        if (step.has !== null && stepsRequireBox(step.has)) required = true
+        break
+      case "And":
+        if (stepsRequireBox(step.other)) required = true
+        break
+      case "Chain":
+        if (stepsRequireBox(step.steps)) required = true
+        break
+      case "Or":
+        required = required && stepsRequireBox(step.other)
+        break
+    }
+  }
+  return required
+}
+
 /** Whether a match can change when its embedding visibility changes, including in either operand of a composition. */
 const stepsFilterVisibility = (steps: ReadonlyArray<Engine.Step>): boolean =>
   steps.some((step) => {
@@ -1500,6 +1525,11 @@ const stepsFilterVisibility = (steps: ReadonlyArray<Engine.Step>): boolean =>
 /** Matchers that use the routed visibility themselves. Viewport intersection comes from the browser's observer. */
 const matcherUsesEmbeddingVisibility = (expectation: Engine.Expectation): boolean =>
   expectation._tag === "Visible" || expectation._tag === "Hidden"
+
+/** Matchers of what an element exposes to accessibility, which in an iframe with no box is nothing. */
+const matcherNeedsBox = (expectation: Engine.Expectation): boolean =>
+  expectation._tag === "AccessibleName" ||
+  ((expectation._tag === "Aria" || expectation._tag === "AccessibleDescription") && !expectation.not)
 
 /** Whether `expectation` requires at least one matching element to pass. */
 const positiveExpectation = (expectation: Engine.Expectation): boolean => {
@@ -1544,11 +1574,13 @@ const blockingHopIndex = (
     ) {
       needsVisible = true
     }
+    needsBox = positiveExpectation(request.expectation) &&
+      (stepsRequireBox(last) || matcherNeedsBox(request.expectation))
   } else if (request.op === "act") {
     needsVisible = stepsRequireVisibleFrame(last)
     needsRendered = request.checks.visible
     needsBox = request.action._tag === "Scroll" || request.action._tag === "Point" ||
-      request.checks.inViewport || request.checks.receivesPointer
+      request.checks.inViewport || request.checks.receivesPointer || stepsRequireBox(last)
   }
   if (!needsVisible && !needsRendered && !needsBox) return undefined
   const index = hops.findIndex((hop) =>
@@ -2433,6 +2465,7 @@ export const insertText = (
     let document = (yield* openState(page, id)).document.id
     const follow = followDocuments(runtime, page, at)
     let again = follow()
+    let current: Target.NavigableId = page.id
     // Each round goes one frame deeper; a document that ends before its request is sent starts the walk again
     // from the top, until the operation's deadline
     while (true) {
@@ -2458,6 +2491,7 @@ export const insertText = (
         yield* again(gone)
         again = follow()
         document = (yield* openState(page, id)).document.id
+        current = page.id
         continue
       }
       const response = answer.value
@@ -2469,7 +2503,7 @@ export const insertText = (
         runtime,
         document,
         [
-          { _tag: "Css", selector: "iframe, frame" },
+          { _tag: "Css", selector: response.selector },
           { _tag: "Nth", index: response.index }
         ],
         null,
@@ -2479,12 +2513,61 @@ export const insertText = (
       )
       if (Option.isNone(found) || found.value._tag !== "Found") return "nothing"
       const frame = yield* runtime.model.adapter.contentFrame(found.value.node).pipe(
-        Effect.mapError((error) => fromAdapter(error, id, runtime.backend))
+        Effect.catch((error) =>
+          !Deadline.isTimeout(error) && error.reason._tag === "Unsupported"
+            ? Effect.asSome(focusedChild(runtime, page, current, id))
+            : Effect.fail(fromAdapter(error, id, runtime.backend))
+        )
       )
-      const next = Option.isNone(frame) ? Option.none() : yield* runtime.model.documentOf(frame.value)
+      if (Option.isNone(frame)) return "nothing"
+      const next = yield* runtime.model.documentOf(frame.value)
       if (Option.isNone(next)) return "nothing"
       document = next.value
+      current = frame.value
     }
+  })
+
+/**
+ * The child frame of `parent` whose document has the focus, for a focused element whose frame the backend can't name.
+ * The children are asked at once and the first to say so wins, so one that is navigating or can't answer counts as
+ * not having it. Fails as unsupported when none has it, as when the page's window has no system focus.
+ */
+const focusedChild = (
+  runtime: Runtime,
+  page: Model.PageEntry,
+  parent: Target.NavigableId,
+  id: Diagnostics.OperationId
+): Effect.Effect<Target.NavigableId, SendFailure> =>
+  Effect.suspend(() => {
+    const state = page.state.getUnsafe()
+    const unfocused: SendFailure = {
+      _tag: "Reason",
+      reason: new Reason.Unsupported({
+        capability: "frames.contentFrame",
+        backend: runtime.backend,
+        hint: "the focus is in an element whose frame this browser can't name, and no child frame says it has the focus"
+      })
+    }
+    const asked = state.frames
+      .filter((frame) => frame.parent === parent && pendingNavigation(state, page.id, frame.id) === undefined)
+      .map((frame) =>
+        Effect.gen(function*() {
+          const document = yield* runtime.model.documentOf(frame.id)
+          if (Option.isNone(document)) return yield* Effect.fail(unfocused)
+          const answer = yield* Effect.raceFirst(
+            askIn(runtime, document.value, { op: "hasFocus" }, id),
+            navigationPending<Engine.Response>(page, frame.id)
+          )
+          return Option.isSome(answer) && answer.value._tag === "HasFocus" && answer.value.focused
+            ? frame.id
+            : yield* Effect.fail(unfocused)
+        })
+      )
+    if (asked.length === 0) return Effect.fail(unfocused)
+    return Effect.raceFirst(
+      Effect.raceAll(asked).pipe(Effect.catch(() => Effect.fail(unfocused))),
+      promptBlocked(page)
+    )
   })
 
 /** The elements that show a document of their own, which the focus can lead into. */

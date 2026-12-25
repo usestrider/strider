@@ -572,6 +572,7 @@ export type Request =
    * that arrives after this arms no watch for it.
    */
   | { readonly op: "insertionRead"; readonly watch: string }
+  | { readonly op: "hasFocus" }
   | { readonly op: "read"; readonly steps: ReadonlyArray<Step>; readonly read: Read }
   /**
    * The one match, named by the first of the queries a person would write that finds only it in this document:
@@ -863,8 +864,9 @@ export const Response = Schema.Union([
    */
   Schema.TaggedStruct("Inserted", { inserted: Schema.Boolean, declined: Schema.Boolean }),
   Schema.TaggedStruct("Insertion", { nothing: Schema.Boolean }),
-  /** The focused element is the `index`th of the document's frames, in the order a `"iframe, frame"` query finds them. */
-  Schema.TaggedStruct("InFrame", { index: Schema.Number }),
+  /** The focused element shows a document: the `index`th element, from 0, that a `selector` query finds. */
+  Schema.TaggedStruct("InFrame", { selector: Schema.String, index: Schema.Number }),
+  Schema.TaggedStruct("HasFocus", { focused: Schema.Boolean }),
   Schema.TaggedStruct("FillGuard", {
     blocked: Schema.NullOr(Schema.String),
     unsafe: Schema.Boolean,
@@ -2237,18 +2239,36 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   // Trailing text is ignored; Number/trim accept different inputs (notably non-ASCII whitespace).
   const HTML_INTEGER_PREFIX = /^[\t\n\f\r ]*[+-]?[0-9]/
   const DISABLABLE_TAGS = new Set(["button", "fieldset", "input", "optgroup", "option", "select", "textarea"])
-  const NATIVE_FOCUSABLE_TAGS = new Set(["button", "details", "select", "textarea"])
+  const NATIVE_FOCUSABLE_TAGS = new Set(["button", "select", "textarea"])
   const focusable = (element: Element): boolean => {
     const tag = dom.localName(element)
     // Custom-element definitions live in the main world. A hyphen conservatively includes form-associated hosts.
     // Keep the native selector for these and built-in controls: it includes disabled fieldsets and legend exceptions.
     if ((DISABLABLE_TAGS.has(tag) || tag.includes("-")) && dom.matches(element, ":disabled")) return false
     const tabindex = dom.getAttribute(element, "tabindex")
-    return (tabindex !== null && HTML_INTEGER_PREFIX.test(tabindex)) ||
-      ((tag === "a" || tag === "area") && dom.hasAttribute(element, "href")) ||
+    if (
+      (tabindex !== null && HTML_INTEGER_PREFIX.test(tabindex)) ||
       NATIVE_FOCUSABLE_TAGS.has(tag) ||
-      (isHTML(element, "input") && element.type !== "hidden") ||
-      (isHTMLElement(element) && dom.isContentEditable(element))
+      (isHTML(element, "input") && element.type !== "hidden")
+    ) return true
+    const link = (tag === "a" || tag === "area") && dom.hasAttribute(element, "href")
+    // Only an HTML element has `isContentEditable`, so another link, as in SVG, is judged by what is declared alone
+    if (!isHTMLElement(element)) return link && !declaredEditable(element)
+    if (!dom.isContentEditable(element) || !declaredEditable(element)) return link
+    // In an editor only the editing host takes focus, not even a link does; an editable page's body has it by default
+    return designHost(element) === element || element === dom.body(document)
+  }
+
+  /**
+   * Whether the nearest declared `contenteditable`, or else design mode, makes an element editable. Chromium says all
+   * content of a design-mode document `isContentEditable`, so this reads what each element declares.
+   */
+  const declaredEditable = (element: Element): boolean => {
+    for (let node: Element | null = element; node !== null; node = dom.parentElement(node)) {
+      const declared = isHTMLElement(node) ? dom.contentEditable(node) : "inherit"
+      if (declared !== "inherit") return declared !== "false"
+    }
+    return dom.designMode(document) === "on" && !isShadowRoot(dom.getRootNode(element))
   }
 
   // ARIA 1.2 global properties; deprecated globals follow the pinned role-query contract.
@@ -4137,12 +4157,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * `aria-invalid` other than blank or exactly `false` in any ASCII case, or its own failed constraint validation;
    * else empty.
    */
-  const accessibleErrorMessage = (element: Element): string => {
+  const accessibleErrorMessage = (element: Element, shown: FrameShown | undefined): string => {
     const invalid = dom.getAttribute(element, "aria-invalid")
     const ariaInvalid = invalid !== null && invalid.trim() !== "" && asciiLowercase(invalid) !== "false"
     const validity = "validity" in element ? (element as { readonly validity?: ValidityState }).validity : undefined
     if (!ariaInvalid && validity?.valid !== false) return ""
-    return flatString(referencedText(element, "aria-errormessage", false) ?? "")
+    // In an iframe with no box the reference is hidden, so its hidden content counts
+    return flatString(referencedText(element, "aria-errormessage", shown === "boxless") ?? "")
   }
 
   /**
@@ -4553,7 +4574,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   let selectorProbe: Element | undefined
 
   /** The candidates of one query under `scope`, in tree order. */
-  const query = (scope: Document | Element, step: Step): Array<Element> => {
+  const query = (scope: Document | Element, step: Step, shown: FrameShown | undefined): Array<Element> => {
     if (step._tag === "XPath") {
       const found = xpathQuery(scope, step.expression)
       return overlayHost === null && maskHost === null ? found : found.filter((element) => !drawn(element))
@@ -4611,8 +4632,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         return candidates.filter((element) => says(element) && !flatChildElements(element).some(says))
       }
       case "Role":
+        // An iframe with no box exposes nothing, which the frame's own document may not say: WebKit, and Firefox
+        // cross-site, lay it out as if it were shown
         return under.filter((element) =>
-          roleOf(element) === step.role && (step.includeHidden || !hiddenFromAccessibility(element)) &&
+          roleOf(element) === step.role &&
+          (step.includeHidden || (shown !== "boxless" && !hiddenFromAccessibility(element))) &&
           (step.name === null || matches(step.name, collapse(accessibleName(element, step.includeHidden)))) &&
           (step.description === null ||
             matches(step.description, collapse(accessibleDescription(element, step.includeHidden)))) &&
@@ -4767,7 +4791,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           break
         default: {
           const found = new Set<Element>()
-          for (const scope of current) for (const element of query(scope, step)) found.add(element)
+          for (const scope of current) for (const element of query(scope, step, shown)) found.add(element)
           current = current.length === 1 ? Array.from(found) : treeOrder(found)
         }
       }
@@ -6042,10 +6066,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     dom.dispatchEvent(element, new Event(type, { bubbles: true, composed: type === "input" }))
 
   /**
-   * The editing host of an element in a document a fill found in design mode: `null` for the document itself, which is
-   * the host while design mode is on, unless content that isn't editable or a shadow tree lies between. Else the
-   * outermost editable element around the element. Chromium says all content of a design-mode document
-   * `isContentEditable`, so this reads what each element declares.
+   * The editing host of an element, among those declared by `contenteditable`: the outermost element declared editable,
+   * from the element itself up through its tree, short of any declared not editable. `null` when there is none, and in a
+   * design-mode document also when nothing declared not editable and no shadow tree lies above the element, since the
+   * document is then the host. Chromium says all content of a design-mode document `isContentEditable`, so this reads
+   * what each element declares.
    */
   const designHost = (element: Element): Element | null => {
     let host: Element | null = null
@@ -6706,11 +6731,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       return guard.blocked !== null
     }
     if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
-    if (isHTML(active, "iframe") || isHTML(active, "frame")) {
-      return {
-        _tag: "InFrame",
-        index: resolve([{ _tag: "Css", selector: "iframe, frame" }], undefined).indexOf(active)
-      }
+    // An `object` or `embed` can show a document too, which takes the text as an iframe's does
+    const selector = "iframe, frame, object, embed"
+    if (isHTML(active, "iframe") || isHTML(active, "frame") || isHTML(active, "object") || isHTML(active, "embed")) {
+      return { _tag: "InFrame", selector, index: resolve([{ _tag: "Css", selector }], undefined).indexOf(active) }
     }
     if (beforeInput && active !== null) {
       const event = new InputEvent("beforeinput", {
@@ -7478,7 +7502,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       return { passed: expected(expectation.expected, title), observed: title }
     }
     if (expectation._tag === "Aria" && expectation.document) {
-      const root = documentNode(walkOf(false, null))
+      const root = documentNode(walkOf(false, null, shown))
       const matches = matchPattern(expectation.pattern, root)
       return { passed: expectation.not ? !matches : matches, observed: render(root) }
     }
@@ -7612,14 +7636,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         return { passed: role === expectation.expected, observed: role }
       }
       case "AccessibleName": {
-        const name = accessibleName(element, false)
+        const name = shown === "boxless" ? "" : accessibleName(element, false)
         return { passed: accessibleTextMatches(name, expectation.expected, expectation.ignoreCase), observed: name }
       }
       case "AccessibleDescription":
       case "AccessibleErrorMessage": {
         const text = expectation._tag === "AccessibleDescription"
-          ? accessibleDescription(element, false)
-          : accessibleErrorMessage(element)
+          ? shown === "boxless" ? "" : accessibleDescription(element, false)
+          : accessibleErrorMessage(element, shown)
         const matches = accessibleTextMatches(text, expectation.expected, expectation.ignoreCase)
         return { passed: expectation.not ? !matches : matches, observed: text }
       }
@@ -7656,7 +7680,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         return { passed: expectation.not ? !matches : matches, observed: value }
       }
       case "Aria": {
-        const root = rootNode(element, walkOf(false, null))
+        const root = rootNode(element, walkOf(false, null, shown))
         const matches = matchPattern(expectation.pattern, root)
         return { passed: expectation.not ? !matches : matches, observed: render(root) }
       }
@@ -7992,6 +8016,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   interface Walk {
     readonly interactivity: boolean
     readonly depth: number | null
+    /** Whether an iframe with no box embeds the document, so its nodes hold and are named by nothing. */
+    readonly boxless: boolean
     /** The elements each owner owns through `aria-owns`, in its order; an owned element appears only under its owner. */
     readonly owns: Map<Element, Array<Element>>
     readonly owned: Set<Element>
@@ -8008,7 +8034,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * The first reachable, shown owner in tree order wins. An element can't own itself or any element above it,
    * by its flat-tree parents, its owners, or any mix of the two.
    */
-  const walkOf = (interactivity: boolean, depth: number | null): Walk => {
+  const walkOf = (interactivity: boolean, depth: number | null, shown: FrameShown | undefined): Walk => {
     const owns = new Map<Element, Array<Element>>()
     const owners = new Map<Element, Element>()
     // Above along either edge: an element's flat-tree parent and its owner both contain it
@@ -8047,6 +8073,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     return {
       interactivity,
+      boxless: shown === "boxless",
       depth,
       owns,
       owned: new Set(owners.keys()),
@@ -8501,7 +8528,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * reads as the node's own text; past it they aren't walked.
    */
   const childrenWithin = (parent: Node, level: number, walk: Walk): Array<SnapNode> => {
-    if (walk.depth !== null && level > walk.depth) return []
+    if (walk.boxless || (walk.depth !== null && level > walk.depth)) return []
     const children = childrenOf(parent, level + 1, walk)
     if (walk.depth === null || level < walk.depth) return children
     return children.length === 1 && children[0]!.role._tag === "Aria" && children[0]!.role.role === "text"
@@ -8544,9 +8571,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     frame: boolean
   ): SnapNode => {
     // A snapshot is text to read, so its names show a non-breaking space as a space
-    const accessible = collapse(accessibleName(element, false))
+    const accessible = walk.boxless ? "" : collapse(accessibleName(element, false))
     const field = provenance && fieldOf(element)
-    const name: SnapNode["name"] = role._tag === "Inferred" && !role.evidence.includes("password")
+    const name: SnapNode["name"] = !walk.boxless && role._tag === "Inferred" && !role.evidence.includes("password")
       ? inferredName(element)
       : accessible === ""
       ? { _tag: "None" }
@@ -8574,7 +8601,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       ...(field ? { editable: true } : {}),
       validationMessage: validationMessageOf(element),
       children,
-      frame
+      // An iframe with no box holds nothing to stitch in
+      frame: frame && !walk.boxless && hasBox(element)
     }
   }
 
@@ -8599,7 +8627,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   const snapshot = (request: Extract<Request, { op: "snapshot" }>): Response => {
     provenance = request.provenance === true
-    const walk = walkOf(request.interactivity, request.depth)
+    const walk = walkOf(request.interactivity, request.depth, shownOf(request))
     if (request.steps === null) return { _tag: "Snapshot", root: documentNode(walk), generation }
     const found = resolve(request.steps, shownOf(request))
     if (found.length > 1) return strict(found, shownOf(request))
@@ -8692,13 +8720,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         break
       }
     }
-    const nearest = anchor === null ? null : render(rootNode(anchor, walkOf(false, 2)))
+    const nearest = anchor === null ? null : render(rootNode(anchor, walkOf(false, 2, shown)))
     const suggestions: Array<{ role: string; name: string }> = []
     const last = steps.at(-1)
     if (last !== undefined && last._tag === "Role" && last.name !== null && last.name._tag === "String") {
       const wanted = collapse(last.name.value).toLowerCase()
       for (const element of elementsUnder(anchor ?? document)) {
-        if (roleOf(element) !== last.role || hiddenFromAccessibility(element)) continue
+        if (roleOf(element) !== last.role || shown === "boxless" || hiddenFromAccessibility(element)) continue
         const name = accessibleName(element, false)
         const lower = collapse(name).toLowerCase()
         if (name === "" || suggestions.some((each) => each.name === name)) continue
@@ -9398,6 +9426,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           return JSON.stringify(insert(request.text, request.beforeInput, request.fill === true) satisfies Response)
         case "insertionRead":
           return JSON.stringify(insertionRead(request.watch) satisfies Response)
+        case "hasFocus":
+          return JSON.stringify({ _tag: "HasFocus", focused: dom.hasFocus(document) } satisfies Response)
         case "disarm": {
           const guarded = disarm(request.guard)
           return JSON.stringify(
@@ -9460,7 +9490,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
               roles: resolve(request.steps, shown).map((element) => ({
                 role: roleOf(element),
                 // A hidden element's name counts its hidden content; a shown one's, what a reader gets
-                name: accessibleName(element, hiddenFromAccessibility(element))
+                name: accessibleName(element, shown === "boxless" || hiddenFromAccessibility(element))
               }))
             } satisfies Response
           )

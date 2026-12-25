@@ -1449,8 +1449,8 @@ export interface AdapterConnection {
     lands?: ReadonlyArray<Target.NavigableId>
   ) => Effect.Effect<void, AdapterError>
   /**
-   * The frame an element that shows a document holds, such as an iframe or an object, by the element's binding; `None`
-   * while it holds none, or where the backend can't name an object's or embed's.
+   * The frame an element that shows a document holds, such as an iframe, an object, or an embed, by the element's
+   * binding; `None` while it holds none. Fails as `Unsupported` where the backend can't tell whether it holds one.
    */
   readonly contentFrame: (node: NodeBinding) => Effect.Effect<Option.Option<Target.NavigableId>, AdapterError>
   /**
