@@ -347,7 +347,75 @@ const live = async (patched: string, output: string, runs: number) => {
   fs.writeFileSync(path.join(output, "quickack.md"), summary.join("\n") + "\n")
 }
 
+/** The harness itself, unmodified, on the runner's network and under each setting */
+const harness = async (patched: string, output: string, runs: number) => {
+  const ip = host(["/usr/sbin/ip", "/usr/bin/ip", "/run/current-system/sw/bin/ip"])
+  const unshare = host(["/usr/bin/unshare", "/run/current-system/sw/bin/unshare"])
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([name]) => !name.startsWith("STRIDER_RECORDINGS_") && name !== "STRIDER_PAIRED")
+  )
+  const summary = [
+    "## The unmodified harness",
+    "",
+    "| Setting | Scenario | Strider | Playwright | ratio (95% CI) |",
+    "| --- | --- | --- | --- | --- |"
+  ]
+  for (const setting of ["quickack0", "quickack1", "host"] as const) {
+    const run = fs.mkdtempSync(path.join(os.tmpdir(), "strider-harness-"))
+    const results = path.join(run, "run")
+    const args = [
+      path.join(root, "packages/scenarios/src/bin.ts"),
+      "--browser",
+      "firefox",
+      "--playwright-firefox",
+      patched,
+      "--only",
+      names.join(","),
+      "--runs",
+      String(runs),
+      "--output",
+      results
+    ]
+    const quickack = setting === "quickack1" ? 1 : 0
+    const script = [
+      `"${ip}" link set lo up`,
+      `"${ip}" route replace local 127.0.0.0/8 dev lo table local quickack ${quickack}`,
+      `"${ip}" route replace local 127.0.0.1 dev lo table local quickack ${quickack}`,
+      `exec "$@"`
+    ].join(" && ")
+    const log = fs.openSync(path.join(output, `harness-${setting}.log`), "w")
+    const child = setting === "host"
+      ? spawn(process.execPath, args, { cwd: root, env, stdio: ["ignore", log, log] })
+      : spawn(unshare, ["-rn", "/bin/sh", "-c", script, "sh", process.execPath, ...args], {
+        cwd: root,
+        env,
+        stdio: ["ignore", log, log]
+      })
+    fs.closeSync(log)
+    const code = await new Promise((resolve) => child.once("exit", resolve))
+    const attempts = fs.readFileSync(path.join(results, "attempts.jsonl"), "utf8").trim().split("\n")
+      .map((line) => JSON.parse(line) as { scenario: string; library: Library; repetition: number; ms: number })
+    fs.writeFileSync(path.join(output, `harness-${setting}.jsonl`), attempts.map((a) => JSON.stringify(a)).join("\n"))
+    for (const name of names) {
+      const times = (library: Library) =>
+        attempts.filter((a) => a.scenario === name && a.library === library)
+          .sort((a, b) => a.repetition - b.repetition).map((a) => a.ms)
+      const strider = times("strider")
+      const playwright = times("playwright")
+      const c = pairedInterval(strider, playwright)
+      summary.push(
+        `| ${setting} | ${name} | ${median(strider).toFixed(0)} | ${median(playwright).toFixed(0)} | ${
+          c.ratio.toFixed(3)
+        } [${c.low.toFixed(3)}, ${c.high.toFixed(3)}] |`
+      )
+    }
+    summary.push(`| ${setting} | exit code | ${code} | | |`)
+    fs.writeFileSync(path.join(output, "quickack.md"), summary.join("\n") + "\n")
+  }
+}
+
 export const quickackDiagnostic = async (options: {
+  readonly harness?: boolean | undefined
   readonly live?: boolean | undefined
   readonly output: string
   readonly runs: number
@@ -375,6 +443,7 @@ export const quickackDiagnostic = async (options: {
     }).trim(),
     "firefox/firefox"
   )
+  if (options.harness === true) return harness(patched, output, runs)
   if (options.live === true) return live(patched, output, runs)
   const workers = [await open(0, patched, output), await open(1, patched, output)] as const
   const arms = [
