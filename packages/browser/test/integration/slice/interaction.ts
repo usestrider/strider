@@ -5048,6 +5048,21 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect(
+        "clears a design-mode paragraph when the page focuses a button after the selection is made",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { target } = yield* designModePage(
+              `const button = document.createElement("button")
+              document.body.append(button)
+              document.addEventListener("selectionchange", () => setTimeout(() => button.focus()), { once: true })`
+            )
+            yield* target.clear()
+            assert.strictEqual(yield* target.readText, "")
+          })),
+        timeout
+      )
+
       const offInBeforeInput =
         `document.addEventListener("beforeinput", () => { document.designMode = "off" }, { capture: true, once: true })`
 
