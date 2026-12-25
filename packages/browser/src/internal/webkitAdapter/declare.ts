@@ -31,7 +31,17 @@ import {
 import { noChallenges, overrideCapability } from "./capabilities.ts"
 import * as FileChooser from "./fileChooser.ts"
 import * as HostBridge from "./hostBridge.ts"
-import { type ContextEntry, type PageEntry, placement, type State, type TargetEntry } from "./state.ts"
+import {
+  type ContextEntry,
+  contextOf,
+  livePageOf,
+  type PageEntry,
+  placement,
+  reportingGone,
+  type State,
+  type TargetEntry,
+  targetOf
+} from "./state.ts"
 import * as Viewport from "./viewport.ts"
 
 // ── Applying ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -230,70 +240,156 @@ const targetsOf = (page: PageEntry) =>
 // is checked too. The handles are found first, outside the permit, since a page's setup, which finding its handle
 // may wait on, takes the permit itself. Released, a page keeps the focus it was given: there's no taking it back
 // short of focusing another
-const applyFocus = Effect.fnUntraced(function*(state: State, scope: Adapter.DeclarationScope) {
+const applyFocus = Effect.fnUntraced(function*(
+  state: State,
+  scope: Adapter.DeclarationScope,
+  written: Written
+) {
   const pages = pagesInScope(state, scope).filter((page) => focusEmulated(state, page))
   const handles = new Map<PageEntry, Automation.BrowsingContextHandle>()
-  for (const page of pages) handles.set(page, yield* pageHandleOf(state, page))
+  for (const page of pages) {
+    yield* written(page, Effect.map(pageHandleOf(state, page), (handle) => void handles.set(page, handle)))
+  }
   if (pages.length === 0) return
   yield* withFocusPermit(
     state,
     Effect.gen(function*() {
       for (const [page, handle] of handles) {
         if (page.ended || page.closing !== undefined) continue
-        yield* activateWindow(handle, yield* processOfContext(state, page.context))
-        page.focusGiven = true
+        yield* written(
+          page,
+          Effect.gen(function*() {
+            yield* activateWindow(handle, yield* processOfContext(state, page.context))
+            page.focusGiven = true
+          })
+        )
       }
       yield* confirmFocus(state, focusedPages(state))
     })
   )
 })
 
+/** The page or context a declaration names, which fails as `Gone` where it has ended. Never waits on a page's setup. */
+const liveScope = (state: State, scope: Adapter.DeclarationScope): Effect.Effect<unknown, Adapter.AdapterError> =>
+  scope._tag === "Page"
+    ? Effect.flatMap(livePageOf(state, scope.page), (page) =>
+      // A committed target that ended with no other loading, as a crash leaves it, takes nothing more
+      page.target?.ended === true && (page.provisional === undefined || page.provisional.ended)
+        ? targetOf(page)
+        : Effect.void)
+    : scope._tag === "UserContext"
+    ? contextOf(state, scope.context)
+    : Effect.void
+
+/** Runs a declaration's write to a page, or to one of its targets. */
+type Written = (
+  page: PageEntry,
+  write: Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError>,
+  target?: TargetEntry
+) => Effect.Effect<void, Adapter.AdapterError>
+
+/** Whether a failure says the connection or the model was lost, which is never one page's own end. */
+const isLost = (failure: Adapter.AdapterError): boolean =>
+  failure.reason._tag === "Protocol"
+    ? Kit.isLost(failure.reason.error)
+    : failure.reason._tag === "Gone" &&
+      (failure.reason.reason._tag === "ConnectionLost" || failure.reason.reason._tag === "ModelUnavailable")
+
+/**
+ * A target or page that ended takes nothing more, so it's skipped, unless it's the current target of the page the
+ * declaration names, or the connection or the model was lost.
+ */
+const writing =
+  (state: State, scope: Adapter.DeclarationScope, skip: Effect.Effect<void>): Written => (page, write, target) =>
+    write.pipe(
+      Effect.catch((error) => {
+        const failure = error._tag === "AdapterError" ? error : Kit.protocolError(error)
+        const refused = failure.reason._tag === "Protocol" ? failure.reason.error : undefined
+        const own = scope._tag === "Page" && (target === undefined || target === page.target)
+        if (!own && refused !== undefined && Kit.endedAlone(refused)) return skip
+        return Effect.fail(failure).pipe(
+          reportingGone(state, page),
+          Effect.catch((reported) =>
+            // Another page's end leaves a context's or the browser's declaration to the rest
+            scope._tag !== "Page" && page.ended && !isLost(failure) && !isLost(reported) ? skip : Effect.fail(reported)
+          )
+        )
+      })
+    )
+
 const applyDeclaration = (
   state: State,
   declaration: Adapter.Declaration,
   scope: Adapter.DeclarationScope,
   restoring = false
-) => {
-  switch (declaration._tag) {
-    case "Override": {
-      const kind = declaration.override._tag
-      if (kind === "FocusEmulation") return applyFocus(state, scope)
-      return Effect.forEach(pagesInScope(state, scope), (page) => {
-        const override = state.registry.overrides(placement(page)).get(kind)
-        const applying = pageKinds.has(kind)
-          ? applyPageOverride(state, page, kind, override)
-          : Effect.forEach(targetsOf(page), (target) => applyTargetOverride(target, kind, override), {
+): Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError> =>
+  Effect.suspend(() => {
+    let skipped = false
+    const written = writing(
+      state,
+      scope,
+      Effect.sync(() => {
+        skipped = true
+      })
+    )
+    const targets = (
+      write: (target: TargetEntry) => Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError>
+    ) =>
+      Effect.forEach(
+        pagesInScope(state, scope),
+        (page) =>
+          Effect.forEach(targetsOf(page), (target) => written(page, write(target), target), {
+            concurrency: "unbounded",
+            discard: true
+          }),
+        { concurrency: "unbounded", discard: true }
+      )
+    const apply = (): Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError> => {
+      switch (declaration._tag) {
+        case "Override": {
+          const kind = declaration.override._tag
+          if (kind === "FocusEmulation") return applyFocus(state, scope, written)
+          return Effect.forEach(pagesInScope(state, scope), (page) => {
+            const override = state.registry.overrides(placement(page)).get(kind)
+            const applying = pageKinds.has(kind)
+              ? written(page, applyPageOverride(state, page, kind, override))
+              : Effect.forEach(
+                targetsOf(page),
+                (target) => written(page, applyTargetOverride(target, kind, override), target),
+                { discard: true }
+              )
+            return restoring ?
+              applying.pipe(
+                Effect.catch((error) => page.ended || Viewport.isGone(error) ? Effect.void : Effect.fail(error))
+              ) :
+              applying
+          }, { concurrency: "unbounded", discard: true })
+        }
+        case "InitScript":
+          return targets((target) => applyBootstrap(state, target))
+        case "Intercept":
+          return targets((target) => applyIntercepts(state, target))
+        // Documents loaded before their page's script was set queue nothing until it's run in them
+        case "FileChooser":
+          return Effect.forEach(pagesInScope(state, scope), (page) => written(page, FileChooser.install(state, page)), {
             discard: true
           })
-        return restoring ?
-          applying.pipe(
-            Effect.catch((error) => page.ended || Viewport.isGone(error) ? Effect.void : Effect.fail(error))
-          ) :
-          applying
-      }, { concurrency: "unbounded", discard: true })
+        // Refused as they're declared: stock WebKit reports no download, and pauses no challenge
+        case "Downloads":
+        case "Challenges":
+        case "ConsoleArguments":
+        // WebKit keeps response bodies on its own, so there is nothing to collect
+        case "BodyCollection":
+          return Effect.void
+      }
     }
-    case "InitScript":
-      return Effect.forEach(pagesInScope(state, scope).flatMap(targetsOf), (target) => applyBootstrap(state, target), {
-        concurrency: "unbounded",
-        discard: true
-      })
-    case "Intercept":
-      return Effect.forEach(pagesInScope(state, scope).flatMap(targetsOf), (target) => applyIntercepts(state, target), {
-        concurrency: "unbounded",
-        discard: true
-      })
-    // Documents loaded before their page's script was set queue nothing until it's run in them
-    case "FileChooser":
-      return Effect.forEach(pagesInScope(state, scope), (page) => FileChooser.install(state, page), { discard: true })
-    // Refused as they're declared: stock WebKit reports no download, and pauses no challenge
-    case "Downloads":
-    case "Challenges":
-    case "ConsoleArguments":
-    // WebKit keeps response bodies on its own, so there is nothing to collect
-    case "BodyCollection":
-      return Effect.void
-  }
-}
+    return apply().pipe(
+      // What was skipped may have been the page or context the declaration names; a release has none to report
+      Effect.andThen(
+        Effect.suspend(() => skipped && !restoring ? Effect.asVoid(liveScope(state, scope)) : Effect.void)
+      )
+    )
+  })
 
 // ── Declaring ─────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -349,10 +445,17 @@ export const declare = Effect.fnUntraced(
     }
     // Pair before registering a page override, so afterPairing cannot apply this new setting twice.
     if (declaration._tag === "Override" && pageKinds.has(declaration.override._tag)) {
-      yield* Effect.forEach(pagesInScope(state, scope), (page) => pageHandleOf(state, page), { discard: true })
+      const written = writing(state, scope, Effect.void)
+      yield* Effect.forEach(
+        pagesInScope(state, scope),
+        (page) => written(page, Effect.asVoid(pageHandleOf(state, page))),
+        { discard: true }
+      )
     }
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function*() {
+        // Looked up in the same step that registers it, so nothing is registered for what has ended
+        yield* liveScope(state, scope)
         const id = state.ids.registration()
         state.registry.add(scope, declaration, id)
         const remove = Effect.suspend(() => {
@@ -370,6 +473,8 @@ export const declare = Effect.fnUntraced(
         yield* applyDeclaration(state, declaration, scope).pipe(
           restore,
           Effect.mapError((error) => error._tag === "AdapterError" ? error : Kit.protocolError(error)),
+          // A page or context that went while being written to is why it failed
+          Effect.catch((error) => liveScope(state, scope).pipe(Effect.andThen(Effect.fail(error)))),
           Effect.onError(() =>
             viewport
               ? Viewport.cleanup(remove).pipe(

@@ -46,6 +46,7 @@ const fixture = Effect.fnUntraced(function*(
   const state = {
     ids,
     registry,
+    contexts: new Map([[context.id, context]]),
     pages: new Map([[first.id, first], [second.id, second]]),
     pageHandles: new Map([[first, handles[0]!], [second, handles[1]!]]),
     errorPageFor: new Map(),
