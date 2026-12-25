@@ -5389,6 +5389,58 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             ])
           }), timeout)
 
+        it.effect("role=none is ignored only where focus goes: in an editor, its editing host", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div contenteditable><p data-t role="none">a</p><p data-t contenteditable role="none">b</p>
+<svg><foreignObject><p data-t contenteditable role="none">c</p></foreignObject></svg><a data-t href="#a" role="none">d</a>
+<img data-t alt=""><ul role="none"><li data-t>e</li></ul>
+<span contenteditable="false"><a data-t href="#f" role="none">f</a><p data-t contenteditable role="none">g</p></span>
+<div><template shadowrootmode="open"><p data-t contenteditable role="none">h</p></template></div></div>
+<div><template shadowrootmode="open"><div contenteditable><slot></slot></div></template><p data-t role="none">i</p></div>
+<div data-t contenteditable role="none">j</div><a data-t href="#k" contenteditable role="none">k</a>
+<details data-t role="none"><summary>l</summary></details>`
+            )
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), [
+              "none",
+              "none",
+              "none",
+              "none",
+              "presentation",
+              "none",
+              "link",
+              "paragraph",
+              "paragraph",
+              "none",
+              "generic",
+              "link",
+              "none"
+            ])
+          }), timeout)
+
+        it.effect("in design mode, the document is the editing host that takes focus", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<body data-t role="none"><p data-t role="none">a</p><p data-t contenteditable role="none">b</p>
+<a data-t href="#c" role="none">c</a><img data-t alt=""><ul role="none"><li data-t>d</li></ul>
+<div contenteditable="false"><a data-t href="#e" role="none">e</a><p data-t contenteditable role="none">f</p></div>`,
+              `() => { document.designMode = "on" }`
+            )
+            // The body keeps its own implicit role, which is none at all
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), [
+              null,
+              "none",
+              "none",
+              "none",
+              "presentation",
+              "none",
+              "link",
+              "paragraph"
+            ])
+          }), timeout)
+
         it.effect("an element that lists itself in aria-labelledby gives its own label there", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
